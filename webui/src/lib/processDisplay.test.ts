@@ -250,7 +250,7 @@ test('model switches, notices, and rate-limit markers stay standalone outside th
           { kind: 'rate_limited', text: '限流暂停，稍后自动恢复' },
           { kind: 'tool', tool: { id: 'c3', name: 'read', args: '{"path":"b.ts"}', status: 'done' } },
         ],
-        { switchTo: 'new/model' },
+        { switchTo: 'new/model', switchEffort: 'high' },
       ),
       origIdx: 2,
     },
@@ -278,6 +278,8 @@ test('model switches, notices, and rate-limit markers stay standalone outside th
     'process_group',
     'reply',
   ]);
+  const switchBlock = turn.blocks.find((block) => block.kind === 'model_switch');
+  assert.equal(switchBlock?.kind === 'model_switch' && switchBlock.effort, 'high');
   assert.deepEqual(
     turn.processGroups[0]!.items.map((item) => item.kind),
     ['reasoning', 'tool'],
@@ -530,7 +532,7 @@ test('shouldAutoOpenProcessGroup keeps key-details cards collapsed on errors whi
   assert.equal(shouldAutoOpenProcessGroup(approvalTurn.processGroups[0]!), true);
 });
 
-test('Key Details folds progress_pulse into process_group and isolates other system_events', () => {
+test('Key Details folds all system_events into process_group and splits at replies and switches', () => {
   const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
     { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '执行构建并巡检' }] }, origIdx: 0 },
     {
@@ -600,24 +602,81 @@ test('Key Details folds progress_pulse into process_group and isolates other sys
       },
       origIdx: 3,
     },
+    {
+      msg: assistantRecord('m2', [{ kind: 'text', text: '构建阶段完成，继续等待服务结果。' }]),
+      origIdx: 4,
+    },
+    {
+      msg: {
+        role: 'user',
+        id: 'ev-fail',
+        systemEvent: {
+          kind: 'task_failed',
+          tasks: [
+            {
+              task_id: 'job_2',
+              kind: 'detached_service',
+              command: 'npm run dev',
+              exit_code: 1,
+              duration_secs: 210,
+              error_snippet: 'EADDRINUSE port 4173',
+            },
+          ],
+        },
+        parts: [{ kind: 'text', text: 'Service crashed' }],
+      },
+      origIdx: 5,
+    },
+    {
+      msg: assistantRecord(
+        'm3',
+        [{ kind: 'text', text: '已捕获服务异常。' }],
+        { switchTo: 'claude-sonnet-4.5', switchEffort: 'high' },
+      ),
+      origIdx: 6,
+    },
   ];
-  const projected = projectTimelineForKeyDetails(msgs, { busy: false, lastNonSystemIdx: 1 });
-  assert.equal(projected.length, 3);
+  const projected = projectTimelineForKeyDetails(msgs, {
+    busy: false,
+    lastNonSystemIdx: 6,
+    searchTrim: 'EADDRINUSE',
+  });
+  assert.equal(projected.length, 2);
   assert.equal(projected[0]?.kind, 'user');
-  assert.equal(projected[1]?.kind, 'assistant_turn');
-  assert.equal(projected[2]?.kind, 'system_event');
-  if (projected[1]?.kind === 'assistant_turn') {
-    const group = projected[1].processGroups[0]!;
-    assert.equal(group.summary.promotedCount, 1);
-    assert.equal(group.summary.detachedCount, 1);
-    assert.equal(group.summary.progressPulseCount, 1);
-    assert.equal(group.summary.isRunning, false);
-    assert.equal(group.items.some((it) => it.kind === 'progress_pulse'), true);
-  }
+  const turn = projected[1];
+  assert.equal(turn?.kind, 'assistant_turn');
+  if (turn?.kind !== 'assistant_turn') return;
+  assert.deepEqual(turn.blocks.map((b) => b.kind), [
+    'process_group',
+    'reply',
+    'process_group',
+    'model_switch',
+    'reply',
+  ]);
+  const g0 = turn.processGroups[0]!;
+  assert.equal(g0.summary.promotedCount, 1);
+  assert.equal(g0.summary.detachedCount, 1);
+  assert.equal(g0.summary.progressPulseCount, 1);
+  assert.equal(g0.summary.systemEventCount, 1);
+  assert.equal(g0.summary.completedEventCount, 1);
+  assert.equal(g0.items.some((it) => it.kind === 'progress_pulse'), true);
+  assert.equal(g0.items.some((it) => it.kind === 'system_event'), true);
+  assert.equal(shouldAutoOpenProcessGroup(g0), false);
+
+  const g1 = turn.processGroups[1]!;
+  assert.equal(g1.summary.systemEventCount, 1);
+  assert.equal(g1.summary.failedEventCount, 1);
+  assert.deepEqual(g1.summary.rankedCategories, ['events']);
+  assert.equal(shouldAutoOpenProcessGroup(g1), true);
 });
 
-test('Key Details coalesces multiple progress_pulse rows inside a group down to the latest 1 item', () => {
-  const pulse = (id: string, summary: string, origIdx: number): { msg: CanvasRecord; origIdx: number } => ({
+test('Key Details merges consecutive same-task progress_pulse blocks and counts pulses accurately', () => {
+  const pulse = (
+    id: string,
+    taskId: string,
+    summary: string,
+    origIdx: number,
+  ): { msg: CanvasRecord; origIdx: number } => ({
     msg: {
       role: 'user',
       id,
@@ -625,10 +684,10 @@ test('Key Details coalesces multiple progress_pulse rows inside a group down to 
         kind: 'progress_pulse',
         tasks: [
           {
-            task_id: 'job_1',
-            kind: 'promoted_foreground',
-            command: 'cargo test --workspace',
-            duration_secs: origIdx * 120,
+            task_id: taskId,
+            kind: taskId.startsWith('svc') ? 'detached_service' : 'promoted_foreground',
+            command: taskId.startsWith('svc') ? 'npm run dev' : 'cargo test --workspace',
+            duration_secs: origIdx * 60,
             progress_summary: summary,
           },
         ],
@@ -656,19 +715,35 @@ test('Key Details coalesces multiple progress_pulse rows inside a group down to 
       ]),
       origIdx: 1,
     },
-    pulse('p1', 'first pulse check (2m)', 2),
-    pulse('p2', 'second pulse check (6m)', 3),
-    pulse('p3', 'latest pulse check (10m)', 4),
+    pulse('p1', 'job_1', 'first pulse check (2m)', 2),
+    pulse('p2', 'job_1', 'second pulse check (3m)', 3),
+    pulse('p3', 'job_1', 'latest pulse check (4m)', 4),
+    pulse('p4', 'svc_2', 'service alive', 5),
+    {
+      msg: assistantRecord('m2', [
+        { kind: 'tool', tool: { id: 't2', name: 'read', args: '{"path":"Cargo.toml"}', status: 'done' } },
+      ]),
+      origIdx: 6,
+    },
+    pulse('p5', 'job_1', 'resumed pulse after tool', 7),
   ];
 
-  const projected = projectTimelineForKeyDetails(msgs, { busy: true, lastNonSystemIdx: 1 });
+  const projected = projectTimelineForKeyDetails(msgs, { busy: true, lastNonSystemIdx: 6 });
   assert.equal(projected.length, 2);
   if (projected[1]?.kind === 'assistant_turn') {
     const group = projected[1].processGroups[0]!;
-    const pulseItems = group.items.filter((it) => it.kind === 'progress_pulse');
-    assert.equal(pulseItems.length, 1);
-    assert.equal(pulseItems[0]?.kind === 'progress_pulse' && pulseItems[0].key, 'p3');
-    assert.equal(group.summary.progressPulseCount, 3);
-    assert.equal(projected[1].turnSummary?.progressPulseCount, 3);
+    const pulseItems = group.items.filter(
+      (it): it is Extract<typeof it, { kind: 'progress_pulse' }> => it.kind === 'progress_pulse',
+    );
+    assert.equal(pulseItems.length, 3);
+    assert.equal(pulseItems[0]?.key, 'p1');
+    assert.equal(pulseItems[0]?.pulseCount, 3);
+    assert.equal(pulseItems[0]?.text, 'latest pulse check (4m)');
+    assert.equal(pulseItems[1]?.key, 'p4');
+    assert.equal(pulseItems[1]?.pulseCount, 1);
+    assert.equal(pulseItems[2]?.key, 'p5');
+    assert.equal(pulseItems[2]?.pulseCount, 1);
+    assert.equal(group.summary.progressPulseCount, 5);
+    assert.equal(projected[1].turnSummary?.progressPulseCount, 5);
   }
 });

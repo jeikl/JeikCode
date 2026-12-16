@@ -20,6 +20,8 @@ pub struct ModelSwitchRecord {
     pub v: u32,
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// `queued` | `applied`
     pub status: String,
     /// Epoch ms the user requested the switch.
@@ -89,19 +91,31 @@ impl SessionManager {
         Ok(out)
     }
 
-    /// `message_id -> model` for applied switches (last switch wins). Used by
-    /// session-detail cold-start annotation.
-    pub fn applied_model_switches(&self, id: &str) -> HashMap<String, String> {
+    /// `message_id -> (model, reasoning_effort)` for applied switches (last switch wins).
+    /// Used by session-detail cold-start annotation.
+    pub fn applied_model_switch_details(
+        &self,
+        id: &str,
+    ) -> HashMap<String, (String, Option<String>)> {
         let mut out = HashMap::new();
         for record in self.read_model_switches(id).unwrap_or_default() {
             if record.status != "applied" {
                 continue;
             }
             if let Some(message_id) = record.message_id.filter(|id| !id.is_empty()) {
-                out.insert(message_id, record.model);
+                out.insert(message_id, (record.model, record.reasoning_effort));
             }
         }
         out
+    }
+
+    /// `message_id -> model` for applied switches (last switch wins). Used by
+    /// session-detail cold-start annotation.
+    pub fn applied_model_switches(&self, id: &str) -> HashMap<String, String> {
+        self.applied_model_switch_details(id)
+            .into_iter()
+            .map(|(k, (model, _))| (k, model))
+            .collect()
     }
 }
 
@@ -119,6 +133,7 @@ mod tests {
                 v: MODEL_SWITCH_VERSION,
                 provider: "a".into(),
                 model: "model-a".into(),
+                reasoning_effort: None,
                 status: "queued".into(),
                 requested_at: 10,
                 applied_at: None,
@@ -133,6 +148,7 @@ mod tests {
                 v: MODEL_SWITCH_VERSION,
                 provider: "b".into(),
                 model: "model-b".into(),
+                reasoning_effort: Some("high".into()),
                 status: "applied".into(),
                 requested_at: 10,
                 applied_at: Some(25),
@@ -144,6 +160,11 @@ mod tests {
 
         let map = mgr.applied_model_switches("s1");
         assert_eq!(map.get("m-1").map(String::as_str), Some("model-b"));
+        let details = mgr.applied_model_switch_details("s1");
+        assert_eq!(
+            details.get("m-1"),
+            Some(&("model-b".to_string(), Some("high".to_string())))
+        );
         assert_eq!(mgr.read_model_switches("s1").unwrap().len(), 2);
     }
 }

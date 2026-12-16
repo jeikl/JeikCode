@@ -33,6 +33,7 @@ export type ProcessCategory =
   | 'subagents'
   | 'plan'
   | 'questions'
+  | 'events'
   | 'tools';
 
 export type ProcessItem =
@@ -40,8 +41,23 @@ export type ProcessItem =
   | { kind: 'tool'; key: string; tool: ToolRow; origIdx: number }
   | { kind: 'notice'; key: string; part: Extract<MsgPart, { kind: 'notice' }>; origIdx: number }
   | { kind: 'rate_limited'; key: string; text: string; origIdx: number }
-  | { kind: 'model_switch'; key: string; model: string; origIdx: number }
-  | { kind: 'progress_pulse'; key: string; text: string; systemEvent: SystemEventMeta; origIdx: number };
+  | { kind: 'model_switch'; key: string; model: string; effort?: string; origIdx: number }
+  | {
+      kind: 'progress_pulse';
+      key: string;
+      text: string;
+      systemEvent: SystemEventMeta;
+      pulseCount: number;
+      origIdx: number;
+    }
+  | {
+      kind: 'system_event';
+      key: string;
+      msg: CanvasRecord;
+      text: string;
+      systemEvent: SystemEventMeta;
+      origIdx: number;
+    };
 
 export interface ProcessGroupSummary {
   toolCount: number;
@@ -50,10 +66,16 @@ export interface ProcessGroupSummary {
   waitingApprovalCount: number;
   /** 本过程组内已转入前台托管的蓝卡工具数（20s 退让）。 */
   promotedCount: number;
-  /** 本过程组内主动转入后台常驻的紫卡工具数。 */
+  /** 本过程组内主动转入后台常驻的青绿卡工具数。 */
   detachedCount: number;
   /** “关键细节”模式下收拢进过程组的进度巡检次数。 */
   progressPulseCount: number;
+  /** 收拢进过程组的非巡检类任务中断卡数量及语义计数。 */
+  systemEventCount: number;
+  completedEventCount: number;
+  failedEventCount: number;
+  warningEventCount: number;
+  stoppedEventCount: number;
   /** Errors after the latest successful tool; earlier failures count as recovered. */
   errorCount: number;
   incompleteCount: number;
@@ -80,7 +102,7 @@ export type TurnAssistantBlock =
   | { kind: 'reply'; key: string; text: string; origIdx: number }
   | { kind: 'notice'; key: string; part: Extract<MsgPart, { kind: 'notice' }>; origIdx: number }
   | { kind: 'rate_limited'; key: string; text: string; origIdx: number }
-  | { kind: 'model_switch'; key: string; model: string; origIdx: number };
+  | { kind: 'model_switch'; key: string; model: string; effort?: string; origIdx: number };
 
 export interface AssistantTurnSegment {
   kind: 'assistant_turn';
@@ -235,6 +257,32 @@ function shouldComputeDiffForTool(tool: ToolRow): boolean {
   return isWritingTool(tool.name, tool.args) || isViewOnlyShellDiff(tool.name, tool.output, tool.args);
 }
 
+function systemEventMatchesSearch(
+  meta: SystemEventMeta,
+  bodyText: string,
+  searchTrim: string,
+): boolean {
+  return (
+    textMatchesSearch(bodyText, searchTrim) ||
+    meta.tasks.some(
+      (t) =>
+        textMatchesSearch(t.command, searchTrim) ||
+        textMatchesSearch(t.task_id, searchTrim) ||
+        (t.progress_summary ? textMatchesSearch(t.progress_summary, searchTrim) : false) ||
+        (t.error_snippet ? textMatchesSearch(t.error_snippet, searchTrim) : false),
+    )
+  );
+}
+
+function pulseTaskSignature(meta: SystemEventMeta): string {
+  if (!meta.tasks || meta.tasks.length === 0) return 'empty';
+  return meta.tasks
+    .map((task) => task.task_id || task.command)
+    .slice()
+    .sort()
+    .join('\u0000');
+}
+
 export function summarizeProcessItems(
   items: ProcessItem[],
   opts?: { isActiveGroupRunning?: boolean; pulseCountOverride?: number },
@@ -248,6 +296,11 @@ export function summarizeProcessItems(
   let promotedCount = 0;
   let detachedCount = 0;
   let progressPulseCount = 0;
+  let systemEventCount = 0;
+  let completedEventCount = 0;
+  let failedEventCount = 0;
+  let warningEventCount = 0;
+  let stoppedEventCount = 0;
   let errorCount = 0;
   let incompleteCount = 0;
   let additions = 0;
@@ -264,11 +317,32 @@ export function summarizeProcessItems(
       continue;
     }
     if (item.kind === 'progress_pulse') {
-      progressPulseCount += 1;
+      progressPulseCount += item.pulseCount;
       const summary =
         item.systemEvent.tasks.find((t) => t.progress_summary)?.progress_summary ??
         latestReasoningSingleLine(item.text);
       if (summary) latestPulseDetail = truncateLiveDetail(summary);
+      continue;
+    }
+    if (item.kind === 'system_event') {
+      systemEventCount += 1;
+      switch (item.systemEvent.kind) {
+        case 'task_completed':
+          completedEventCount += 1;
+          break;
+        case 'task_failed':
+        case 'hard_timeout':
+          failedEventCount += 1;
+          break;
+        case 'hard_timeout_warning':
+        case 'daemon_restarted':
+          warningEventCount += 1;
+          break;
+        case 'user_terminated':
+        case 'external_killed':
+          stoppedEventCount += 1;
+          break;
+      }
       continue;
     }
     if (item.kind !== 'tool') continue;
@@ -309,6 +383,10 @@ export function summarizeProcessItems(
     }
   }
 
+  if (counts.size === 0 && (systemEventCount > 0 || (reasoningCount === 0 && progressPulseCount > 0))) {
+    firstSeenOrder.push('events');
+    counts.set('events', systemEventCount || progressPulseCount);
+  }
   const orderIndex = new Map<ProcessCategory, number>();
   firstSeenOrder.forEach((cat, idx) => orderIndex.set(cat, idx));
   const rankedCategories = [...counts.entries()]
@@ -319,21 +397,23 @@ export function summarizeProcessItems(
     .map(([cat]) => cat);
 
   const isRunning = runningCount > 0 || Boolean(opts?.isActiveGroupRunning);
-  let liveCategory: ProcessCategory = 'thinking';
+  let liveCategory: ProcessCategory = systemEventCount > 0 && toolCount === 0 ? 'events' : 'thinking';
   let liveDetail = '';
 
   if (activeRunningTool) {
     liveCategory = classifyToolProcessCategory(activeRunningTool.name);
     liveDetail = extractToolLiveDetail(activeRunningTool);
   } else if (opts?.isActiveGroupRunning) {
-    if (latestReasoningText) {
+    if (systemEventCount > 0 && toolCount === 0) {
+      liveCategory = 'events';
+    } else if (latestReasoningText) {
       liveCategory = 'thinking';
       liveDetail = extractReasoningPreview(latestReasoningText);
     } else if (latestTool) {
       liveCategory = classifyToolProcessCategory(latestTool.name);
       liveDetail = extractToolLiveDetail(latestTool);
     } else if (latestPulseDetail) {
-      liveCategory = 'commands';
+      liveCategory = 'events';
       liveDetail = latestPulseDetail;
     }
   }
@@ -346,6 +426,11 @@ export function summarizeProcessItems(
     promotedCount,
     detachedCount,
     progressPulseCount: opts?.pulseCountOverride ?? progressPulseCount,
+    systemEventCount,
+    completedEventCount,
+    failedEventCount,
+    warningEventCount,
+    stoppedEventCount,
     errorCount,
     incompleteCount,
     additions,
@@ -417,44 +502,41 @@ export function buildAssistantTurnSegment(
       if (item.kind === 'tool') return toolMatchesSearch(item.tool, opts.searchTrim);
       if (item.kind === 'notice') return textMatchesSearch(item.part.text, opts.searchTrim);
       if (item.kind === 'rate_limited') return textMatchesSearch(item.text, opts.searchTrim);
-      if (item.kind === 'progress_pulse') {
-        return (
-          textMatchesSearch(item.text, opts.searchTrim) ||
-          item.systemEvent.tasks.some(
-            (t) =>
-              textMatchesSearch(t.command, opts.searchTrim) ||
-              textMatchesSearch(t.task_id, opts.searchTrim) ||
-              (t.progress_summary ? textMatchesSearch(t.progress_summary, opts.searchTrim) : false),
-          )
-        );
+      if (item.kind === 'progress_pulse' || item.kind === 'system_event') {
+        return systemEventMatchesSearch(item.systemEvent, item.text, opts.searchTrim);
       }
       return textMatchesSearch(item.model, opts.searchTrim);
     };
 
     const hasSearchHit = Boolean(opts.searchTrim && rawItems.some(matchesItemSearch));
 
-    // “关键细节”模式下同一过程折叠组内只呈现最新 1 条进度巡检（保留累计次数用于汇总徽章），
-    // 防止长任务连续脉冲把工具与思考细节淹没成流水账。
-    let rawPulseCount = 0;
-    let lastPulseIdx = -1;
-    let lastSearchHitPulseIdx = -1;
-    rawItems.forEach((item, idx) => {
+    // 连续的相同任务脉冲块合并为一个脉冲块，只保留最新状态并累加脉冲次数；
+    // 不同任务的脉冲或被工具/思考/其他事件打断的脉冲保持各自独立块顺序。
+    const items: ProcessItem[] = [];
+    let lastPulseSig: string | null = null;
+    for (const item of rawItems) {
       if (item.kind === 'progress_pulse') {
-        rawPulseCount += 1;
-        lastPulseIdx = idx;
-        if (matchesItemSearch(item)) lastSearchHitPulseIdx = idx;
+        const sig = pulseTaskSignature(item.systemEvent);
+        const prev = items[items.length - 1];
+        if (prev && prev.kind === 'progress_pulse' && lastPulseSig === sig) {
+          items[items.length - 1] = {
+            ...item,
+            key: prev.key,
+            pulseCount: prev.pulseCount + item.pulseCount,
+          };
+          continue;
+        }
+        lastPulseSig = sig;
+        items.push(item);
+        continue;
       }
-    });
-    const keptPulseIdx = lastSearchHitPulseIdx >= 0 ? lastSearchHitPulseIdx : lastPulseIdx;
-    const items =
-      rawPulseCount > 1
-        ? rawItems.filter((item, idx) => item.kind !== 'progress_pulse' || idx === keptPulseIdx)
-        : rawItems;
+      lastPulseSig = null;
+      items.push(item);
+    }
 
     const keyBase = firstEntry.msg.id ?? `idx-${firstEntry.origIdx}`;
     const summary = summarizeProcessItems(items, {
       isActiveGroupRunning: isTrailingGroup && opts.isLive,
-      pulseCountOverride: rawPulseCount,
     });
     blocks.push({
       kind: 'process_group',
@@ -468,19 +550,31 @@ export function buildAssistantTurnSegment(
 
   for (const entry of entries) {
     const { msg, origIdx } = entry;
-    if (msg.role === 'user' && msg.systemEvent?.kind === 'progress_pulse') {
-      const text = msg.parts
+    if (entry.msg.role === 'user' && entry.msg.systemEvent) {
+      const text = entry.msg.parts
         .map((p) => (p.kind === 'text' ? p.text : ''))
         .join('\n')
         .trim();
-      pendingProcess.push({
-        kind: 'progress_pulse',
-        key: msg.id ?? `${origIdx}:pp`,
-        text,
-        systemEvent: msg.systemEvent,
-        origIdx,
-      });
-      pendingOrigSet.add(origIdx);
+      if (entry.msg.systemEvent.kind === 'progress_pulse') {
+        pendingProcess.push({
+          kind: 'progress_pulse',
+          key: entry.msg.id ?? `${entry.origIdx}:pp`,
+          text,
+          systemEvent: entry.msg.systemEvent,
+          pulseCount: 1,
+          origIdx: entry.origIdx,
+        });
+      } else {
+        pendingProcess.push({
+          kind: 'system_event',
+          key: entry.msg.id ?? `${entry.origIdx}:se`,
+          msg: entry.msg,
+          text,
+          systemEvent: entry.msg.systemEvent,
+          origIdx: entry.origIdx,
+        });
+      }
+      pendingOrigSet.add(entry.origIdx);
       continue;
     }
     if (msg.switchTo) {
@@ -491,6 +585,7 @@ export function buildAssistantTurnSegment(
         kind: 'model_switch',
         key: `${msg.id ?? origIdx}:sw`,
         model: msg.switchTo,
+        ...(msg.switchEffort ? { effort: msg.switchEffort } : {}),
         origIdx,
       });
     }
@@ -646,13 +741,8 @@ export function projectTimelineForKeyDetails(
   // 边界标记或轮次属性回执，必须在时间线上独立可见，不随工具/推理折叠。
   for (let [index, entry] of visibleMessages.entries()) {
     if (entry.msg.role === 'user' && entry.msg.systemEvent) {
-      // 定时进度巡检在“关键细节”模式下收入过程折叠组内部；其余 7 类系统事件卡独立外置在对话流中。
-      if (entry.msg.systemEvent.kind === 'progress_pulse') {
-        pendingAssistants.push(entry);
-        continue;
-      }
-      flushAssistants();
-      out.push({ kind: 'system_event', entry });
+      // 中断任务卡与进度巡检在“关键细节”模式下统一收入过程折叠组，仅由正文、系统通知、压缩线与模型切换分段。
+      pendingAssistants.push(entry);
       continue;
     }
     if (entry.msg.role === 'user') {

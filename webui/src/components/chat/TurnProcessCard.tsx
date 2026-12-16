@@ -3,8 +3,12 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { VNode } from 'preact';
 import {
   Activity,
+  AlertTriangle,
   Brain,
   ChevronRight,
+  CircleCheck,
+  CircleStop,
+  CircleX,
   Compass,
   FilePlus2,
   FileText,
@@ -13,11 +17,11 @@ import {
   ListChecks,
   MessageCircleQuestion,
   Pencil,
-  ScrollText,
   Search,
   Terminal,
   Users,
   Wrench,
+  Zap,
 } from 'lucide-react';
 import type { Lang, MsgKey } from '../../i18n';
 import {
@@ -53,6 +57,7 @@ import { NoticeCard } from './NoticeCard';
 import { ReasoningBlock } from './ReasoningBlock';
 import { SessionTodoPanel } from './SessionTodoPanel';
 import { DiffStatBadge } from './ToolBits';
+import { SystemEventCard, TaskCommandBar } from './SystemEventCard';
 import { ToolGroupView, ToolStatusTime } from './ToolViews';
 import { useTaskActions } from './taskActionsContext';
 
@@ -132,6 +137,8 @@ function ProcessCategoryIcon({ category }: { category: ProcessCategory }) {
       return <ListChecks {...props} />;
     case 'questions':
       return <MessageCircleQuestion {...props} />;
+    case 'events':
+      return <Zap {...props} />;
     case 'tools':
     default:
       return <Wrench {...props} />;
@@ -145,7 +152,12 @@ function ProcessSummaryBadges({
   summary: ProcessGroupSummary;
   t: (key: MsgKey, params?: Record<string, string | number>) => string;
 }) {
-  const stepTotal = summary.toolCount > 0 ? summary.toolCount : summary.reasoningCount;
+  const stepTotal =
+    summary.toolCount > 0
+      ? summary.toolCount
+      : summary.systemEventCount > 0
+        ? summary.systemEventCount
+        : summary.reasoningCount;
   const hasStats =
     stepTotal > 0 ||
     summary.additions > 0 ||
@@ -154,6 +166,7 @@ function ProcessSummaryBadges({
     summary.promotedCount > 0 ||
     summary.detachedCount > 0 ||
     summary.progressPulseCount > 0 ||
+    summary.systemEventCount > 0 ||
     summary.errorCount > 0 ||
     summary.incompleteCount > 0;
   if (!hasStats) return null;
@@ -176,20 +189,73 @@ function ProcessSummaryBadges({
         </span>
       )}
       {summary.promotedCount > 0 && (
-        <span class="tool-group-badge promoted">
+        <span
+          class="tool-group-badge promoted"
+          title={t('process.promotedSummary', { count: summary.promotedCount })}
+          aria-label={t('process.promotedSummary', { count: summary.promotedCount })}
+        >
           <span class="task-kind-dot kind-promoted" aria-hidden="true" />
-          {t('process.promotedSummary', { count: summary.promotedCount })}
+          <span class="notranslate" translate={false}>{summary.promotedCount}</span>
         </span>
       )}
       {summary.detachedCount > 0 && (
-        <span class="tool-group-badge detached">
+        <span
+          class="tool-group-badge detached"
+          title={t('process.detachedSummary', { count: summary.detachedCount })}
+          aria-label={t('process.detachedSummary', { count: summary.detachedCount })}
+        >
           <span class="task-kind-dot kind-detached" aria-hidden="true" />
-          {t('process.detachedSummary', { count: summary.detachedCount })}
+          <span class="notranslate" translate={false}>{summary.detachedCount}</span>
         </span>
       )}
       {summary.progressPulseCount > 0 && (
-        <span class="tool-group-badge pulse">
-          {t('process.pulseCount', { count: summary.progressPulseCount })}
+        <span
+          class="tool-group-badge pulse"
+          title={t('process.pulseCount', { count: summary.progressPulseCount })}
+          aria-label={t('process.pulseCount', { count: summary.progressPulseCount })}
+        >
+          <Activity size={11} strokeWidth={2.2} aria-hidden="true" />
+          <span class="notranslate" translate={false}>{summary.progressPulseCount}</span>
+        </span>
+      )}
+      {summary.completedEventCount > 0 && (
+        <span
+          class="tool-group-badge ev-completed"
+          title={t('systemEvent.header.taskCompleted')}
+          aria-label={t('systemEvent.header.taskCompleted')}
+        >
+          <CircleCheck size={11} strokeWidth={2.2} aria-hidden="true" />
+          <span class="notranslate" translate={false}>{summary.completedEventCount}</span>
+        </span>
+      )}
+      {summary.failedEventCount > 0 && (
+        <span
+          class="tool-group-badge ev-failed"
+          title={t('systemEvent.header.taskFailed')}
+          aria-label={t('systemEvent.header.taskFailed')}
+        >
+          <CircleX size={11} strokeWidth={2.2} aria-hidden="true" />
+          <span class="notranslate" translate={false}>{summary.failedEventCount}</span>
+        </span>
+      )}
+      {summary.warningEventCount > 0 && (
+        <span
+          class="tool-group-badge ev-warning"
+          title={t('systemEvent.header.hardTimeoutWarning')}
+          aria-label={t('systemEvent.header.hardTimeoutWarning')}
+        >
+          <AlertTriangle size={11} strokeWidth={2.2} aria-hidden="true" />
+          <span class="notranslate" translate={false}>{summary.warningEventCount}</span>
+        </span>
+      )}
+      {summary.stoppedEventCount > 0 && (
+        <span
+          class="tool-group-badge ev-stopped"
+          title={t('systemEvent.header.userTerminated')}
+          aria-label={t('systemEvent.header.userTerminated')}
+        >
+          <CircleStop size={11} strokeWidth={2.2} aria-hidden="true" />
+          <span class="notranslate" translate={false}>{summary.stoppedEventCount}</span>
         </span>
       )}
       {summary.errorCount > 0 && (
@@ -208,75 +274,60 @@ function ProcessSummaryBadges({
 
 function ProcessPulseRow({
   item,
+  sessionId,
   search,
 }: {
   item: Extract<ProcessItem, { kind: 'progress_pulse' }>;
+  sessionId?: string;
   search: string;
 }) {
   const t = useT();
-  const taskActions = useTaskActions();
   const tasks = item.systemEvent.tasks;
+  if (tasks.length === 0) return null;
+  const pulseTitle = t('systemEvent.header.progressPulse');
+  if (tasks.length === 1) {
+    const task = tasks[0]!;
+    return (
+      <TaskCommandBar
+        task={task}
+        sessionId={sessionId}
+        search={search}
+        showMetaPills
+        tone="sky"
+        statusIcon={<Activity size={13.5} strokeWidth={2.05} />}
+        statusTitle={pulseTitle}
+        pulseCount={item.pulseCount}
+        variant="card"
+      />
+    );
+  }
   return (
     <div class="process-pulse-row" dir="auto">
-      <div class="process-pulse-head">
-        <Activity size={13} strokeWidth={2} class="process-pulse-icon" />
-        <span class="process-pulse-title">{t('systemEvent.header.progressPulse')}</span>
-      </div>
-      {tasks.length > 0 ? (
-        <div class="process-pulse-tasks">
-          {tasks.map((task, idx) => {
-            const isDetached = task.kind === 'detached_service';
-            return (
-              <div class="process-pulse-task" key={`${task.task_id}:${idx}`}>
-                <span
-                  class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
-                  aria-hidden="true"
-                />
-                <button
-                  type="button"
-                  class="process-pulse-task-id notranslate"
-                  translate={false}
-                  title={t('tool.locateTask')}
-                  onClick={() => taskActions?.locateTaskInDock(task.task_id)}
-                >
-                  {task.task_id}
-                </button>
-                {task.command && (
-                  <span class="process-pulse-cmd notranslate" translate={false}>
-                    {highlightText(task.command, search)}
-                  </span>
-                )}
-                {task.progress_summary && (
-                  <span class="process-pulse-summary">
-                    {highlightText(task.progress_summary, search)}
-                  </span>
-                )}
-                {taskActions && (
-                  <button
-                    type="button"
-                    class="process-pulse-log-btn"
-                    onClick={() =>
-                      taskActions.openTaskLog({
-                        taskId: task.task_id,
-                        command: task.command,
-                        kind: task.kind,
-                        logPath: task.log_path,
-                      })
-                    }
-                  >
-                    <ScrollText size={11} />
-                    <span>{t('tasks.viewLog')}</span>
-                  </button>
-                )}
-              </div>
-            );
-          })}
+      {item.pulseCount > 1 && (
+        <div class="process-pulse-multi-head">
+          <span
+            class="system-event-pulse-pill notranslate"
+            translate={false}
+            title={t('process.pulseCount', { count: String(item.pulseCount) })}
+          >
+            ×{item.pulseCount}
+          </span>
         </div>
-      ) : (
-        item.text && (
-          <div class="process-pulse-summary">{highlightText(item.text, search)}</div>
-        )
       )}
+      <div class="process-pulse-tasks">
+        {tasks.map((task, idx) => (
+          <TaskCommandBar
+            key={`${task.task_id}:${idx}`}
+            task={task}
+            sessionId={sessionId}
+            search={search}
+            showMetaPills
+            tone="sky"
+            statusIcon={<Activity size={13.5} strokeWidth={2.05} />}
+            statusTitle={pulseTitle}
+          />
+        ))}
+      </div>
     </div>
   );
 }
@@ -284,6 +335,7 @@ function ProcessPulseRow({
 function renderProcessItems(
   items: ProcessItem[],
   search: string,
+  sessionId: string | undefined,
   registerRef: (origIdx: number, el: HTMLElement | null) => void,
 ): VNode[] {
   const out: VNode[] = [];
@@ -362,7 +414,7 @@ function renderProcessItems(
           class="process-entry-anchor"
           ref={(el) => registerRef(owner, el)}
         >
-          <ModelSwitchBadge model={item.model} />
+          <ModelSwitchBadge model={item.model} effort={item.effort} />
         </div>,
       );
       i += 1;
@@ -376,7 +428,25 @@ function renderProcessItems(
           class="process-entry-anchor"
           ref={(el) => registerRef(owner, el)}
         >
-          <ProcessPulseRow item={item} search={search} />
+          <ProcessPulseRow item={item} sessionId={sessionId} search={search} />
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+    if (item.kind === 'system_event') {
+      const owner = item.origIdx;
+      out.push(
+        <div
+          key={item.key}
+          class="process-entry-anchor"
+        >
+          <SystemEventCard
+            msg={item.msg}
+            sessionId={sessionId}
+            search={search}
+            cardRef={(el) => registerRef(owner, el)}
+          />
         </div>,
       );
       i += 1;
@@ -418,10 +488,12 @@ const PROCESS_BODY_BOTTOM_SLACK = 48;
 
 export const ProcessGroupCard = memo(function ProcessGroupCard({
   group,
+  sessionId,
   search,
   registerRef,
 }: {
   group: ProcessGroupBlock;
+  sessionId?: string;
   search: string;
   registerRef: (origIdx: number, el: HTMLElement | null) => void;
 }) {
@@ -472,7 +544,9 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   const liveTool =
     summary.isRunning && latestItem?.kind === 'tool' ? latestItem.tool : null;
   const liveReasoning =
-    latestItem?.kind === 'reasoning' && (summary.isRunning || summary.toolCount === 0)
+    latestItem?.kind === 'reasoning' &&
+    summary.systemEventCount === 0 &&
+    (summary.isRunning || summary.toolCount === 0)
       ? latestItem
       : null;
 
@@ -639,7 +713,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
           ref={bodyRef}
           onScroll={handleBodyScroll}
         >
-          {renderProcessItems(group.items, search, registerRef)}
+          {renderProcessItems(group.items, search, sessionId, registerRef)}
         </div>
       )}
     </div>
@@ -654,6 +728,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
 export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   segment,
   isLastVisibleTurn,
+  isLastInTurn,
   busy,
   timeLabel,
   timeFull,
@@ -665,6 +740,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   turnAllText,
   isCompacting,
   search,
+  sessionId,
   onRegisterMatchRef,
   onRegenerate,
   onFork,
@@ -673,6 +749,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
 }: {
   segment: AssistantTurnSegment;
   isLastVisibleTurn: boolean;
+  isLastInTurn: boolean;
   busy: boolean;
   timeLabel?: string;
   timeFull?: string;
@@ -684,6 +761,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   turnAllText: string;
   isCompacting?: boolean;
   search: string;
+  sessionId?: string;
   onRegisterMatchRef: (origIdx: number, el: HTMLElement | null) => void;
   onRegenerate?: () => void;
   onFork?: (anchorEl: HTMLElement) => void;
@@ -703,8 +781,9 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   const showDoneTime = !streaming && !!timeLabel;
   const showDoneFallbackTime = !timeLabel && !streaming && turnTotalMs != null;
   const showLiveTime = streaming && (liveAnchorMs != null || segment.entries.some((e) => e.msg.elapsedMs != null));
+  // 仅在整轮真正收尾的分段渲染底部操作栏，避免被前置系统事件卡截断的中间分段保留 24px 隐藏空行导致大留白。
   const copyBtn = useTurnFooterActions({
-    visible: !streaming,
+    visible: isLastInTurn && !streaming,
     turnLastText,
     turnAllText,
     onRegenerate,
@@ -736,6 +815,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
             <ProcessGroupCard
               key={block.key}
               group={block}
+              sessionId={sessionId}
               search={search}
               registerRef={registerItemRef}
             />
@@ -787,7 +867,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
               class="turn-notice-segment"
               ref={(el) => registerItemRef(block.origIdx, el)}
             >
-              <ModelSwitchBadge model={block.model} />
+              <ModelSwitchBadge model={block.model} effort={block.effort} />
             </div>
           );
         }
@@ -824,7 +904,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
         liveAnchorMs={liveAnchorMs}
         livePausedAtMs={livePausedAtMs}
         livePausedOffsetMs={livePausedOffsetMs}
-        readOnly={footerEntry.msg.readOnly === true}
+        readOnly={isLastInTurn && footerEntry.msg.readOnly === true}
         copyBtn={copyBtn}
       />
     </div>

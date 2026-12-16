@@ -1,26 +1,28 @@
+import type { JSX } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import {
   Activity,
-  AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronRight,
+  CircleCheck,
+  CircleStop,
+  CircleX,
   Copy,
-  ScrollText,
-  XCircle,
+  Hourglass,
+  PowerOff,
+  RotateCcw,
 } from 'lucide-react';
 import type { SystemEventKind, SystemEventMeta, SystemEventTaskRef } from '../../api';
 import type { MsgKey } from '../../i18n';
 import type { CanvasRecord } from '../../lib/canvas/records';
 import { copyTextToClipboard } from '../../lib/clipboard';
-import { formatMsgTime, formatMsgTimeFull } from '../../lib/messageTime';
 import { formatTurnElapsed } from '../../lib/turnTimer';
 import { useT } from '../../settings';
 import { showToast } from '../Toast';
 import { highlightText } from './highlight';
 import { useTaskActions } from './taskActionsContext';
 
-type CardTone = 'green' | 'rose' | 'amber' | 'sky' | 'purple' | 'fuchsia';
+export type CardTone = 'green' | 'rose' | 'amber' | 'neutral' | 'sky';
 
 function headerKeyForKind(kind: SystemEventKind): MsgKey {
   switch (kind) {
@@ -43,7 +45,7 @@ function headerKeyForKind(kind: SystemEventKind): MsgKey {
   }
 }
 
-/** 根据强类型 `SystemEventMeta` 决定五色视觉变体，严禁依赖文本正则猜测。 */
+/** 根据强类型 `SystemEventMeta` 决定卡片语义色板（完成绿 / 失败红 / 预警重启琥珀 / 终止淡灰 / 巡检天蓝）。 */
 function resolveCardTone(meta: SystemEventMeta): CardTone {
   switch (meta.kind) {
     case 'task_completed':
@@ -51,32 +53,34 @@ function resolveCardTone(meta: SystemEventMeta): CardTone {
     case 'task_failed':
     case 'hard_timeout':
       return 'rose';
-    case 'user_terminated':
     case 'hard_timeout_warning':
-      return 'amber';
-    case 'external_killed':
     case 'daemon_restarted':
-      return 'fuchsia';
+      return 'amber';
+    case 'user_terminated':
+    case 'external_killed':
+      return 'neutral';
     case 'progress_pulse':
-      if (meta.tasks.length > 0 && meta.tasks.every((task) => task.kind === 'detached_service')) {
-        return 'purple';
-      }
       return 'sky';
   }
 }
 
-function CardIcon({ tone }: { tone: CardTone }) {
-  switch (tone) {
-    case 'green':
-      return <CheckCircle2 size={15} strokeWidth={2} />;
-    case 'rose':
-      return <XCircle size={15} strokeWidth={2} />;
-    case 'amber':
-    case 'fuchsia':
-      return <AlertTriangle size={15} strokeWidth={2} />;
-    case 'sky':
-    case 'purple':
-      return <Activity size={15} strokeWidth={2} />;
+function CardIcon({ kind }: { kind: SystemEventKind }): JSX.Element {
+  switch (kind) {
+    case 'task_completed':
+      return <CircleCheck size={13.5} strokeWidth={2.05} />;
+    case 'task_failed':
+    case 'hard_timeout':
+      return <CircleX size={13.5} strokeWidth={2.05} />;
+    case 'hard_timeout_warning':
+      return <Hourglass size={13.5} strokeWidth={2.05} />;
+    case 'user_terminated':
+      return <CircleStop size={13.5} strokeWidth={2.05} />;
+    case 'external_killed':
+      return <PowerOff size={13.5} strokeWidth={2.05} />;
+    case 'daemon_restarted':
+      return <RotateCcw size={13.5} strokeWidth={2.05} />;
+    case 'progress_pulse':
+      return <Activity size={13.5} strokeWidth={2.05} />;
   }
 }
 
@@ -86,6 +90,184 @@ function stripSystemEventWrapper(raw: string): string {
     .replace(/^\s*<system-event\b[^>]*>\s*/i, '')
     .replace(/\s*<\/system-event>\s*$/i, '')
     .trim();
+}
+
+/** 单行可点击后台任务条：全图标化状态 + 蓝/紫光点 + 单行自适应省略命令 + 仅耗时/报错退出码。 */
+export function TaskCommandBar({
+  task,
+  sessionId,
+  search = '',
+  showMetaPills = true,
+  tone,
+  statusIcon,
+  statusTitle,
+  pulseCount,
+  variant = 'bar',
+  rootId,
+  rootRef,
+  isActiveSearchMatch = false,
+}: {
+  task: SystemEventTaskRef;
+  sessionId?: string;
+  search?: string;
+  showMetaPills?: boolean;
+  tone?: CardTone;
+  statusIcon?: JSX.Element;
+  statusTitle?: string;
+  pulseCount?: number;
+  variant?: 'card' | 'bar';
+  rootId?: string;
+  rootRef?: (el: HTMLElement | null) => void;
+  isActiveSearchMatch?: boolean;
+}) {
+  const t = useT();
+  const taskActions = useTaskActions();
+  const [copied, setCopied] = useState(false);
+
+  const isDetached = task.kind === 'detached_service';
+  const kindLabel = t(
+    isDetached ? 'systemEvent.kind.detachedService' : 'systemEvent.kind.promotedForeground',
+  );
+  const durStr = formatTurnElapsed(task.duration_secs * 1000);
+  const canOpenLog = Boolean((task.log_path || task.task_id) && taskActions);
+  const displayCommand = task.command.trim() || kindLabel;
+
+  const handleOpenLog = () => {
+    if (!canOpenLog || !taskActions) return;
+    taskActions.openTaskLog({
+      taskId: task.task_id,
+      sessionId,
+      command: task.command,
+      kind: task.kind,
+      logPath: task.log_path,
+    });
+  };
+
+  const tooltipParts: string[] = [];
+  if (statusTitle) {
+    let head = `${statusTitle} (${kindLabel})`;
+    if (tone === 'rose' && task.exit_code != null && task.exit_code !== 0) {
+      head += ` · ${t('systemEvent.exitCode', { code: String(task.exit_code) })}`;
+    }
+    if (task.duration_secs > 0) {
+      head += ` · ${t('systemEvent.duration', { duration: durStr })}`;
+    }
+    tooltipParts.push(head);
+  }
+  if (task.command) tooltipParts.push(task.command);
+  if (canOpenLog) tooltipParts.push(t('systemEvent.viewFullLog'));
+
+  const resolvedTone = tone ?? 'sky';
+  const rootClass =
+    variant === 'card'
+      ? 'system-event-card is-single-line variant-' +
+        resolvedTone +
+        (canOpenLog ? ' is-clickable' : '') +
+        (isActiveSearchMatch ? ' is-active-search-match' : '')
+      : 'system-event-command-bar' +
+        (tone ? ' tone-' + tone : '') +
+        (canOpenLog ? ' is-clickable' : '');
+
+  return (
+    <div
+      ref={rootRef}
+      id={rootId}
+      class={rootClass}
+      role={canOpenLog ? 'button' : variant === 'card' ? 'status' : undefined}
+      tabIndex={canOpenLog ? 0 : undefined}
+      dir="auto"
+      title={tooltipParts.join('\n') || kindLabel}
+      aria-label={
+        canOpenLog
+          ? `${statusTitle ? `${statusTitle} · ` : ''}${kindLabel}: ${displayCommand} (${t('systemEvent.viewFullLog')})`
+          : `${statusTitle ? `${statusTitle} · ` : ''}${kindLabel}: ${displayCommand}`
+      }
+      onClick={canOpenLog ? handleOpenLog : undefined}
+      onKeyDown={
+        canOpenLog
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                handleOpenLog();
+              }
+            }
+          : undefined
+      }
+    >
+      {statusIcon && (
+        <span
+          class={'system-event-icon-pill tone-' + resolvedTone}
+          aria-hidden="true"
+          title={statusTitle}
+        >
+          {statusIcon}
+        </span>
+      )}
+      <span
+        class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
+        aria-hidden="true"
+        title={kindLabel}
+      />
+      <code class="system-event-command-text notranslate" translate={false} dir="auto">
+        {highlightText(displayCommand, search)}
+      </code>
+      {showMetaPills && tone === 'rose' && task.exit_code != null && task.exit_code !== 0 && (
+        <span
+          class="system-event-exit-pill is-err notranslate"
+          translate={false}
+          title={t('systemEvent.exitCode', { code: String(task.exit_code) })}
+        >
+          {task.exit_code}
+        </span>
+      )}
+      {pulseCount != null && pulseCount > 1 && (
+        <span
+          class="system-event-pulse-pill notranslate"
+          translate={false}
+          title={t('process.pulseCount', { count: String(pulseCount) })}
+          aria-label={t('process.pulseCount', { count: String(pulseCount) })}
+        >
+          ×{pulseCount}
+        </span>
+      )}
+      {showMetaPills && task.duration_secs > 0 && (
+        <span
+          class="system-event-duration-text notranslate"
+          translate={false}
+          title={t('systemEvent.duration', { duration: durStr })}
+        >
+          {durStr}
+        </span>
+      )}
+      {task.command && (
+        <button
+          type="button"
+          class={'system-event-btn is-icon' + (copied ? ' is-copied' : '')}
+          title={copied ? t('copy.copied') : t('systemEvent.copyCommand')}
+          aria-label={copied ? t('copy.copied') : t('systemEvent.copyCommand')}
+          onClick={(e) => {
+            e.stopPropagation();
+            void copyTextToClipboard(task.command).then((ok) => {
+              if (!ok) {
+                showToast(t('copy.failed'), 'error');
+                return;
+              }
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1200);
+            });
+          }}
+          onKeyDown={(e) => e.stopPropagation()}
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+        </button>
+      )}
+      {canOpenLog && (
+        <span class="system-event-command-chevron" aria-hidden="true">
+          <ChevronRight size={13} />
+        </span>
+      )}
+    </div>
+  );
 }
 
 export function SystemEventCard({
@@ -102,28 +284,21 @@ export function SystemEventCard({
   cardRef?: (el: HTMLElement | null) => void;
 }) {
   const t = useT();
-  const taskActions = useTaskActions();
   const meta = msg.systemEvent;
   if (!meta) return null;
 
   const isPulse = meta.kind === 'progress_pulse';
   const [pulseExpanded, setPulseExpanded] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const searchLower = search.trim().toLowerCase();
   const hasSearchMatch = Boolean(
     searchLower &&
-      (meta.tasks.some(
-        (task) =>
-          task.command.toLowerCase().includes(searchLower) ||
-          task.task_id.toLowerCase().includes(searchLower) ||
-          (task.error_snippet ?? '').toLowerCase().includes(searchLower) ||
-          (task.progress_summary ?? '').toLowerCase().includes(searchLower),
-      ) ||
-        msg.parts.some(
-          (part) =>
-            part.kind === 'text' && part.text.toLowerCase().includes(searchLower),
-        )),
+      (meta.tasks.length > 0
+        ? meta.tasks.some((task) => task.command.toLowerCase().includes(searchLower))
+        : msg.parts.some(
+            (part) =>
+              part.kind === 'text' && part.text.toLowerCase().includes(searchLower),
+          )),
   );
 
   useEffect(() => {
@@ -139,98 +314,25 @@ export function SystemEventCard({
       .map((part) => (part.kind === 'text' ? part.text : ''))
       .join('\n'),
   );
-  const timeLabel = formatMsgTime(msg.ts, t);
-  const timeFull = formatMsgTimeFull(msg.ts);
+  const singleTask = meta.tasks.length === 1 ? meta.tasks[0]! : null;
 
-  const renderTaskRow = (task: SystemEventTaskRef, idx: number) => {
-    const isDetached = task.kind === 'detached_service';
-    const kindLabel = t(
-      isDetached ? 'systemEvent.kind.detachedService' : 'systemEvent.kind.promotedForeground',
-    );
-    const durStr = formatTurnElapsed(task.duration_secs * 1000);
-    const copied = copiedId === `${task.task_id}:${idx}`;
+  if (singleTask) {
     return (
-      <div class={'system-event-task-row is-' + (isDetached ? 'detached' : 'promoted')} key={`${task.task_id}:${idx}`}>
-        <div class="system-event-task-head">
-          <button
-            type="button"
-            class={'system-event-task-id kind-' + (isDetached ? 'detached' : 'promoted')}
-            onClick={() => taskActions?.locateTaskInDock(task.task_id)}
-            title={t('tool.locateTask')}
-          >
-            <span class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')} aria-hidden="true" />
-            <span class="notranslate" translate={false}>{task.task_id}</span>
-          </button>
-          <span class={'system-event-kind-pill kind-' + (isDetached ? 'detached' : 'promoted')}>
-            {kindLabel}
-          </span>
-          {task.exit_code != null && (
-            <span class={'system-event-exit-pill' + (task.exit_code === 0 ? ' is-ok' : ' is-err')}>
-              {t('systemEvent.exitCode', { code: String(task.exit_code) })}
-            </span>
-          )}
-          <span class="system-event-duration-pill">
-            {t('systemEvent.duration', { duration: durStr })}
-          </span>
-          <div class="system-event-task-actions">
-            {task.command && (
-              <button
-                type="button"
-                class="system-event-btn"
-                title={t('systemEvent.copyCommand')}
-                onClick={() => {
-                  void copyTextToClipboard(task.command).then((ok) => {
-                    if (!ok) {
-                      showToast(t('copy.failed'), 'error');
-                      return;
-                    }
-                    setCopiedId(`${task.task_id}:${idx}`);
-                    window.setTimeout(() => setCopiedId((prev) => (prev === `${task.task_id}:${idx}` ? null : prev)), 1200);
-                  });
-                }}
-              >
-                {copied ? <Check size={12} /> : <Copy size={12} />}
-                <span>{copied ? t('copy.copied') : t('systemEvent.copyCommand')}</span>
-              </button>
-            )}
-            {(task.log_path || task.task_id) && taskActions && (
-              <button
-                type="button"
-                class="system-event-btn is-primary"
-                onClick={() =>
-                  taskActions.openTaskLog({
-                    taskId: task.task_id,
-                    sessionId,
-                    command: task.command,
-                    kind: task.kind,
-                    logPath: task.log_path,
-                  })
-                }
-              >
-                <ScrollText size={12} />
-                <span>{t('systemEvent.viewFullLog')}</span>
-              </button>
-            )}
-          </div>
-        </div>
-        {task.command && (
-          <div class="system-event-command notranslate" translate={false} dir="auto">
-            <code>{highlightText(task.command, search)}</code>
-          </div>
-        )}
-        {task.progress_summary && (
-          <div class="system-event-snippet is-progress" dir="auto">
-            {highlightText(task.progress_summary, search)}
-          </div>
-        )}
-        {task.error_snippet && (
-          <pre class="system-event-snippet is-error notranslate" translate={false} dir="auto">
-            {highlightText(task.error_snippet, search)}
-          </pre>
-        )}
-      </div>
+      <TaskCommandBar
+        task={singleTask}
+        sessionId={sessionId}
+        search={search}
+        showMetaPills
+        tone={tone}
+        statusIcon={<CardIcon kind={meta.kind} />}
+        statusTitle={titleText}
+        variant="card"
+        rootId={msg.id}
+        rootRef={cardRef}
+        isActiveSearchMatch={isActiveSearchMatch}
+      />
     );
-  };
+  }
 
   return (
     <div
@@ -248,53 +350,52 @@ export function SystemEventCard({
         class={'system-event-header' + (isPulse ? ' is-collapsible' : '')}
         onClick={isPulse ? () => setPulseExpanded((prev) => !prev) : undefined}
       >
-        <span class="system-event-icon" aria-hidden="true">
-          <CardIcon tone={tone} />
+        <span class={'system-event-icon-pill tone-' + tone} aria-hidden="true" title={titleText}>
+          <CardIcon kind={meta.kind} />
         </span>
-        <span class="system-event-title">{titleText}</span>
-        {meta.tasks.length > 0 && (
+        {meta.tasks.length > 0 ? (
           <span class="system-event-count">{meta.tasks.length}</span>
+        ) : (
+          <span class="system-event-title">{rawBodyText ? highlightText(rawBodyText, search) : titleText}</span>
         )}
-        {isPulse && (
+        {isPulse && meta.tasks.length > 0 && (
           <button
             type="button"
             class="system-event-pulse-toggle"
             aria-expanded={pulseExpanded}
+            aria-label={pulseExpanded ? t('systemEvent.pulseCollapse') : titleText}
             onClick={(e) => {
               e.stopPropagation();
               setPulseExpanded((prev) => !prev);
             }}
           >
-            <span>
-              {pulseExpanded
-                ? t('systemEvent.pulseCollapse')
-                : t('systemEvent.pulseExpand', { count: String(Math.max(1, meta.tasks.length)) })}
-            </span>
-            <ChevronRight
-              size={13}
+            <span
               class={'system-event-chevron' + (pulseExpanded ? ' is-open' : '')}
-            />
+              aria-hidden="true"
+            >
+              <ChevronRight size={13} />
+            </span>
           </button>
         )}
-        {timeLabel && (
-          <span class="system-event-time" title={timeFull}>
-            {timeLabel}
-          </span>
-        )}
       </div>
-      {(!isPulse || pulseExpanded) && (
+      {meta.tasks.length > 0 && (!isPulse || pulseExpanded) && (
         <div class="system-event-body">
-          {meta.tasks.length > 0 ? (
-            <div class="system-event-tasks">
-              {meta.tasks.map((task, idx) => renderTaskRow(task, idx))}
-            </div>
-          ) : (
-            rawBodyText && (
-              <div class="system-event-fallback-text" dir="auto">
-                {highlightText(rawBodyText, search)}
+          <div class="system-event-tasks">
+            {meta.tasks.map((task, idx) => (
+              <div
+                class={'system-event-task-row is-' + (task.kind === 'detached_service' ? 'detached' : 'promoted')}
+                key={`${task.task_id}:${idx}`}
+              >
+                <TaskCommandBar
+                  task={task}
+                  sessionId={sessionId}
+                  search={search}
+                  showMetaPills
+                  tone={tone}
+                />
               </div>
-            )
-          )}
+            ))}
+          </div>
         </div>
       )}
     </div>

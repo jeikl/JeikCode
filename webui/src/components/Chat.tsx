@@ -129,7 +129,6 @@ import { ReasoningBlock } from './chat/ReasoningBlock';
 import { SessionTodoPanel } from './chat/SessionTodoPanel';
 import { RunningTasksPanel } from './chat/RunningTasksPanel';
 import { SystemEventCard } from './chat/SystemEventCard';
-import { TaskLogDrawer } from './chat/TaskLogDrawer';
 import { TaskActionsContext, type OpenTaskLogPayload, type TaskActionsContextValue } from './chat/taskActionsContext';
 import { backgroundKindToToolStatus } from '../lib/toolRows';
 import { highlightText } from './chat/highlight';
@@ -198,7 +197,7 @@ import { onSoftRefresh } from '../lib/appRefresh';
 // 动态懒加载非首屏必需的重型 Git / Diff 面板，削减初始 JS 主包体积，加速桌面端冷启动与弱网访问
 import { dropEditorTabSnapshot, mainEditorStateKey } from '../lib/editorTabState';
 import { dispatchOrQueueTerminalCommand, getSavedTerminalCount } from '../lib/terminalStorage';
-import { ensurePreviewOpenQueue, getSavedPreviewCount } from '../lib/previewStorage';
+import { dispatchOpenTaskLogInPreview, ensurePreviewOpenQueue, getSavedPreviewCount } from '../lib/previewStorage';
 import { RightInspector, isRightPanelTab, type RightPanelTab } from './RightInspectorPanel';
 import {
   fetchGitFileDiff,
@@ -2203,9 +2202,8 @@ export function Chat({
   activeTodosRef.current = activeTodos;
   // 底部运行中任务看板、日志抽屉与高亮脉冲定位状态。
   const [sessionTasks, setSessionTasks] = useState<TaskView[]>([]);
-  const [configuredMaxTimeoutSecs, setConfiguredMaxTimeoutSecs] = useState<number>(1800);
+  const [configuredMaxTimeoutSecs, setConfiguredMaxTimeoutSecs] = useState<number>(3600);
   const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
-  const [logDrawerTask, setLogDrawerTask] = useState<OpenTaskLogPayload | null>(null);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [dockLocateVersion, setDockLocateVersion] = useState(0);
   const taskHighlightTimerRef = useRef<number | null>(null);
@@ -2252,7 +2250,9 @@ export function Chat({
   const taskActionsValue = useMemo<TaskActionsContextValue>(
     () => ({
       openTaskLog: (payload) => {
-        setLogDrawerTask({
+        setRightPanelTab('preview');
+        setRightPanelCollapsed(false);
+        dispatchOpenTaskLogInPreview({
           ...payload,
           sessionId: payload.sessionId ?? activeIdRef.current ?? sessionId ?? undefined,
         });
@@ -2272,7 +2272,6 @@ export function Chat({
   );
 
   useEffect(() => {
-    setLogDrawerTask(null);
     setHighlightedTaskId(null);
     if (!sessionId) {
       setSessionTasks([]);
@@ -7162,7 +7161,7 @@ export function Chat({
         // Server text wins. The legacy adapter is the only place that parses
         // protocol strings, and only when `display_text` is absent.
         const visible = resolveUserDisplayText(msg);
-        if (!visible && !(msg.images && msg.images.length)) continue;
+        if (!visible && !msg.system_event && !(msg.images && msg.images.length)) continue;
         // 身份优先：同 id 才是同一条提问；位置不再参与判重。
         const lastLoaded = loaded[loaded.length - 1];
         const isDuplicateUser =
@@ -7324,6 +7323,7 @@ export function Chat({
           id: msg.id,
           readOnly,
           ...(msg.switch_to ? { switchTo: msg.switch_to } : {}),
+          ...(msg.switch_effort ? { switchEffort: msg.switch_effort } : {}),
         });
       } else if (msg.role === 'tool' && msg.tool_result) {
         const result = msg.tool_result;
@@ -10591,6 +10591,7 @@ export function Chat({
           type: 'model_switch',
           messageId: event.message_id,
           model: event.model,
+          ...(event.reasoning_effort ? { effort: event.reasoning_effort } : {}),
         });
         break;
       case 'tool_timing': {
@@ -11366,6 +11367,7 @@ export function Chat({
           type: 'model_switch',
           messageId: event.message_id,
           model: event.model,
+          ...(event.reasoning_effort ? { effort: event.reasoning_effort } : {}),
         });
         break;
       }
@@ -16528,7 +16530,7 @@ export function Chat({
             highlightedTaskId={highlightedTaskId}
             locateVersion={dockLocateVersion}
             onOpenLog={(task) =>
-              setLogDrawerTask({
+              taskActionsValue.openTaskLog({
                 taskId: task.task_id,
                 sessionId: sessionId ?? activeIdRef.current ?? undefined,
                 command: task.command,
@@ -16914,6 +16916,7 @@ export function Chat({
                   key={item.key}
                   segment={item}
                   isLastVisibleTurn={idx === lastProjIdx}
+                  isLastInTurn={isLastInTurn}
                   busy={busy}
                   timeLabel={isLastInTurn ? timeLabel : undefined}
                   timeFull={isLastInTurn ? timeFull : undefined}
@@ -16925,6 +16928,7 @@ export function Chat({
                   turnAllText={turnAllTexts.get(footerOrigIdx) ?? ''}
                   isCompacting={isCompactingRow}
                   search={search}
+                  sessionId={currentSidForRow || undefined}
                   onRegisterMatchRef={(origIdx, el) => {
                     matchRefs.current[origIdx] = el;
                   }}
@@ -17240,12 +17244,6 @@ export function Chat({
             if (!forkSubmitting) setForkTarget(null);
           }}
           onSubmit={(opts) => void handleForkSubmit(opts)}
-        />
-      )}
-      {logDrawerTask && (
-        <TaskLogDrawer
-          task={logDrawerTask}
-          onClose={() => setLogDrawerTask(null)}
         />
       )}
       {confirmModal.open && (

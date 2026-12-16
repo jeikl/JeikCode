@@ -217,6 +217,11 @@ impl SwappableProvider {
             .model_name
             .write()
             .unwrap_or_else(|error| error.into_inner()) = leak_model(&swap.model);
+        let reasoning_effort = swap
+            .chat_options
+            .as_ref()
+            .and_then(|opts| opts.reasoning_effort.as_ref())
+            .map(|effort| effort.as_str().to_string());
         if swap.chat_options.is_some() {
             *self
                 .chat_options
@@ -236,6 +241,7 @@ impl SwappableProvider {
             let _ = tx.send(CodingRuntimeEvent::ModelSwitched {
                 provider: swap.provider_name,
                 model: swap.model,
+                reasoning_effort,
                 requested_at: swap.requested_at_ms,
                 applied_at,
             });

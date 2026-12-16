@@ -4105,18 +4105,23 @@ enum QueueRuntimeSwitchOutcome {
 }
 
 /// Queue a provider for the next kernel round without stopping the active turn.
-/// Returns `(requested_at, provider_name, model)` for the ops log/UI.
+/// Returns `(requested_at, provider_name, model, reasoning_effort)` for the ops log/UI.
 async fn queue_runtime_model_switch(
     handle: &jeikcode_coding::CodingRuntimeHandle,
     runtime_config: &jeikcode_coding::CodingRuntimeConfig,
-) -> Result<(u64, String, String), jeikcode_coding::RuntimeError> {
+) -> Result<(u64, String, String, Option<String>), jeikcode_coding::RuntimeError> {
     let next = crate::kernel_runtime::coding_config_from_runtime(runtime_config);
     let provider_name = next.provider_name.clone();
     let model = next.model.clone();
+    let reasoning_effort = next
+        .chat_options
+        .reasoning_effort
+        .as_ref()
+        .map(|effort| effort.as_str().to_string());
     let requested_at = handle
         .swap_provider_for_next_round(next, provider_name.clone(), model.clone())
         .await?;
-    Ok((requested_at, provider_name, model))
+    Ok((requested_at, provider_name, model, reasoning_effort))
 }
 
 /// 若已开启运行中切换模型，则在活跃运行态上排队登记下一小轮热切换（切模型与改思考等级共用）。
@@ -4154,7 +4159,7 @@ async fn try_queue_runtime_switch(
             telemetry,
         )
     };
-    if let Ok((requested_at, provider_name, model)) =
+    if let Ok((requested_at, provider_name, model, reasoning_effort)) =
         queue_runtime_model_switch(handle, &runtime_config).await
     {
         log_model_switch_queued_async(
@@ -4162,6 +4167,7 @@ async fn try_queue_runtime_switch(
             sid.to_string(),
             provider_name,
             model,
+            reasoning_effort,
             requested_at,
         )
         .await;
@@ -4381,10 +4387,18 @@ async fn log_model_switch_queued_async(
     session_id: String,
     provider: String,
     model: String,
+    reasoning_effort: Option<String>,
     requested_at: u64,
 ) {
     let _ = crate::spawn_blocking_isolated(move || {
-        log_model_switch_queued(&working_dir, &session_id, &provider, &model, requested_at);
+        log_model_switch_queued(
+            &working_dir,
+            &session_id,
+            &provider,
+            &model,
+            reasoning_effort,
+            requested_at,
+        );
     })
     .await;
 }
@@ -4394,6 +4408,7 @@ fn log_model_switch_queued(
     session_id: &str,
     provider: &str,
     model: &str,
+    reasoning_effort: Option<String>,
     requested_at: u64,
 ) {
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
@@ -4401,6 +4416,7 @@ fn log_model_switch_queued(
         v: jeikcode_capabilities::session::MODEL_SWITCH_VERSION,
         provider: provider.to_string(),
         model: model.to_string(),
+        reasoning_effort,
         status: "queued".to_string(),
         requested_at,
         applied_at: None,

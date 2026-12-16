@@ -59,6 +59,8 @@ export interface ProjectionMessage {
   streamSeq?: number;
   /** Display-only runtime model-switch marker for this assistant round. */
   switchTo?: string;
+  /** Optional reasoning effort paired with `switchTo`. */
+  switchEffort?: string;
   /** 后台调度产生的强类型系统事件元数据。 */
   systemEvent?: SystemEventMeta;
   /** 所属用户提问根消息 UUID（与内核 turn_id 独立）。 */

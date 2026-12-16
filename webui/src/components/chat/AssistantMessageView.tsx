@@ -1,6 +1,7 @@
 import { memo } from 'preact/compat';
 import { useState } from 'preact/hooks';
 import type { VNode } from 'preact';
+import type { MsgKey } from '../../i18n';
 import { useT } from '../../settings';
 import { formatTurnElapsed } from '../../lib/turnTimer';
 import type { TodoItem } from '../../lib/todos';
@@ -19,27 +20,62 @@ import { messageHasTools, messageText } from './messageText';
 import type { CanvasRecord as Message } from '../../lib/canvas/records';
 import type { MsgPart } from '../../lib/toolRows';
 
-/** Modern display-only chip: this assistant round runs on a model that was
+function formatSwitchEffort(
+  effort: string | null | undefined,
+  t: (key: MsgKey) => string,
+): string {
+  if (!effort) return '';
+  const trimmed = effort.trim();
+  if (!trimmed) return '';
+  const key = `effort.${trimmed.toLowerCase()}` as MsgKey;
+  try {
+    const translated = t(key);
+    if (translated && translated !== key) return translated;
+  } catch {}
+  return trimmed;
+}
+
+/** Modern display-only chip: this assistant round runs on a model/effort that was
  *  switched in at the round boundary. Never part of the model context. */
-export function ModelSwitchBadge({ model }: { model: string }) {
+export function ModelSwitchBadge({ model, effort }: { model: string; effort?: string | null }) {
   const t = useT();
+  const effortText = formatSwitchEffort(effort, t);
+  const label = effortText
+    ? `${t('chat.modelSwitch')} ${model} · ${effortText}`
+    : `${t('chat.modelSwitch')} ${model}`;
   return (
-    <div class="model-switch-badge notranslate" translate={false} role="note">
-      <svg
-        class="model-switch-icon"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.8"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M4 7h11l-3-3" />
-        <path d="M20 17H9l3 3" />
-      </svg>
-      <span class="model-switch-label">{t('chat.modelSwitch')}</span>
-      <code class="model-switch-model">{model}</code>
+    <div
+      class="model-switch-badge notranslate"
+      translate={false}
+      role="note"
+      title={label}
+      aria-label={label}
+    >
+      <span class="model-switch-line" aria-hidden="true" />
+      <span class="model-switch-center">
+        <svg
+          class="model-switch-icon"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.9"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M4 7h11l-3-3" />
+          <path d="M20 17H9l3 3" />
+        </svg>
+        <span class="model-switch-label">{t('chat.modelSwitch')}</span>
+        <code class="model-switch-model">{model}</code>
+        {effortText && (
+          <>
+            <span class="model-switch-sep" aria-hidden="true">·</span>
+            <span class="model-switch-effort">{effortText}</span>
+          </>
+        )}
+      </span>
+      <span class="model-switch-line" aria-hidden="true" />
     </div>
   );
 }
@@ -172,7 +208,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
 
   return (
     <div class={cls + liveCls} ref={searchRef}>
-      {msg.switchTo ? <ModelSwitchBadge model={msg.switchTo} /> : null}
+      {msg.switchTo ? <ModelSwitchBadge model={msg.switchTo} effort={msg.switchEffort} /> : null}
       {/* Error turns are pure injected text — render flat. */}
       {isError ? (
         <div class="error-message-content" dir="auto">

@@ -150,7 +150,7 @@ export type CanvasEventAction =
     }
   | { type: 'tool_finished'; id: string; success: boolean }
   /** Display-only runtime model-switch marker bound to the assistant round. */
-  | { type: 'model_switch'; messageId: string; model: string }
+  | { type: 'model_switch'; messageId: string; model: string; effort?: string }
   | {
       type: 'tool_output';
       id: string;
@@ -854,7 +854,11 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
         next = rows;
       } else {
         next = rows.slice();
-        next[target] = { ...next[target], switchTo: action.model } as T;
+        next[target] = {
+          ...next[target],
+          switchTo: action.model,
+          ...(action.effort ? { switchEffort: action.effort } : {}),
+        } as T;
       }
       break;
     }

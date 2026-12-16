@@ -39,6 +39,16 @@
   --app-serif-font-family:'Tiempos Text','Source Serif 4','Songti SC',ui-serif,Georgia,Cambria,'Times New Roman',serif;
   --app-monospace-font-family:ui-monospace,'SFMono-Regular','Menlo','Monaco','Courier New',monospace;
   --app-monospace-font-size:13px; --app-monospace-font-size-small:12px;
+  --app-fold-font-family:'JetBrains Mono',ui-monospace,'SFMono-Regular',Menlo,Monaco,Consolas,'Liberation Mono','Microsoft YaHei UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif;
+  --app-fold-bg:rgba(255, 255, 255, 0.036);
+  --app-fold-bg-hover:rgba(255, 255, 255, 0.072);
+  --app-fold-bg-open:rgba(255, 255, 255, 0.020);
+  --app-fold-border:rgba(255, 255, 255, 0.060);
+  --app-fold-rail:rgba(255, 255, 255, 0.14);
+  --app-fold-fg:rgba(203, 213, 225, 0.76);
+  --app-fold-fg-strong:rgba(226, 232, 240, 0.92);
+  --app-fold-fg-muted:rgba(148, 163, 184, 0.72);
+  --app-fold-tool-name:#8ab4f8;
 }
 /* Light palette — refined, low-glare eye-care matte slate (Linear, GitHub & Apple HIG inspired).
    Avoids harsh blinding pure-white canvas; uses soothing #f4f5f7 canvas + #eaecee structured surfaces
@@ -72,6 +82,15 @@
   --ansi-blue:#60a5fa; --ansi-magenta:#c084fc; --ansi-cyan:#38bdf8; --ansi-white:#f3f4f6;
   --ansi-bright-black:#6b7280;
   --app-json-key:#1d4ed8; --app-json-string:#15803d; --app-json-number:#b45309; --app-json-boolean:#6d28d9; --app-json-null:#475569; --app-json-punct:#64748b;
+  --app-fold-bg:rgba(15, 23, 42, 0.042);
+  --app-fold-bg-hover:rgba(15, 23, 42, 0.078);
+  --app-fold-bg-open:rgba(15, 23, 42, 0.024);
+  --app-fold-border:rgba(15, 23, 42, 0.068);
+  --app-fold-rail:rgba(15, 23, 42, 0.16);
+  --app-fold-fg:#475569;
+  --app-fold-fg-strong:#1e293b;
+  --app-fold-fg-muted:#64748b;
+  --app-fold-tool-name:#3b5ea8;
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']):not([data-theme='light']) {
@@ -103,6 +122,15 @@
     --ansi-blue:#60a5fa; --ansi-magenta:#c084fc; --ansi-cyan:#38bdf8; --ansi-white:#f3f4f6;
     --ansi-bright-black:#6b7280;
     --app-json-key:#1d4ed8; --app-json-string:#15803d; --app-json-number:#b45309; --app-json-boolean:#6d28d9; --app-json-null:#475569; --app-json-punct:#64748b;
+    --app-fold-bg:rgba(15, 23, 42, 0.042);
+    --app-fold-bg-hover:rgba(15, 23, 42, 0.078);
+    --app-fold-bg-open:rgba(15, 23, 42, 0.024);
+    --app-fold-border:rgba(15, 23, 42, 0.068);
+    --app-fold-rail:rgba(15, 23, 42, 0.16);
+    --app-fold-fg:#475569;
+    --app-fold-fg-strong:#1e293b;
+    --app-fold-fg-muted:#64748b;
+    --app-fold-tool-name:#3b5ea8;
   }
 }
 

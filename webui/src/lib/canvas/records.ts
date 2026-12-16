@@ -62,6 +62,8 @@ export interface CanvasRecord {
   clientInputId?: string;
   /** Display-only runtime model-switch marker (`Switch to <model>`). */
   switchTo?: string;
+  /** Display-only reasoning effort paired with `switchTo`. */
+  switchEffort?: string;
   /** Rebuilt from the append-only JSONL after compaction: edit/delete disabled. */
   readOnly?: boolean;
   /** 后台调度产生的强类型系统事件卡元数据（严禁文本猜想）。 */

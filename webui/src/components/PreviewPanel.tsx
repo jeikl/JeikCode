@@ -1,10 +1,17 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'preact/hooks';
+import { ScrollText } from 'lucide-react';
 import { useT } from '../settings';
 import { modalConfirm } from './ConfirmDialog';
 import { CodeEditorTab } from './CodeEditorTab';
+import { TaskLogPanelView } from './chat/TaskLogDrawer';
 import { showToast } from './Toast';
 import { parseFilePathAndLines } from '../lib/displayPath';
-import { getSavedPreviewCount, registerPreviewOpenHandler } from '../lib/previewStorage';
+import {
+  getSavedPreviewCount,
+  registerPreviewOpenHandler,
+  registerPreviewTaskLogHandler,
+  type PendingPreviewTaskLogDetail,
+} from '../lib/previewStorage';
 import { fetchGitWorkingDiff } from '../api';
 import { lookupMarkdownGitFile } from '../lib/markdownGitFile';
 import { DiffViewer } from './DiffViewer';
@@ -20,11 +27,13 @@ import {
 
 export interface PreviewTab {
   id: string;
+  kind?: 'file' | 'task_log';
   filePath: string;
   fileName: string;
   fileStatus?: string;
   startLine?: number;
   endLine?: number;
+  taskLog?: PendingPreviewTaskLogDetail;
 }
 
 export interface PreviewPanelProps {
@@ -257,9 +266,53 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
     [cwd],
   );
 
+  // 打开或复用任务日志标签（已存在同 taskId 标签则就地复用并刷新切换到该标签）
+  const openTaskLogTab = useCallback((detail: PendingPreviewTaskLogDetail) => {
+    const taskId = (detail.taskId || '').trim();
+    if (!taskId) return;
+    const tabId = `tasklog_${taskId}`;
+    let reusedExisting = false;
+
+    setTabs((prev) => {
+      const existingIdx = prev.findIndex(
+        (t) => t.id === tabId || (t.kind === 'task_log' && t.taskLog?.taskId === taskId),
+      );
+      if (existingIdx !== -1) {
+        reusedExisting = true;
+        const next = [...prev];
+        const existing = next[existingIdx]!;
+        next[existingIdx] = {
+          ...existing,
+          filePath: detail.logPath || existing.filePath || taskId,
+          fileName: taskId,
+          taskLog: {
+            ...existing.taskLog,
+            ...detail,
+            taskId,
+          },
+        };
+        return next;
+      }
+      const newTab: PreviewTab = {
+        id: tabId,
+        kind: 'task_log',
+        filePath: detail.logPath || taskId,
+        fileName: taskId,
+        fileStatus: 'LOG',
+        taskLog: { ...detail, taskId },
+      };
+      return [...prev, newTab];
+    });
+
+    if (reusedExisting) {
+      setReloadTokens((prev) => bumpReloadToken(prev, tabId));
+    }
+    setActiveTabId(tabId);
+  }, []);
+
   // 监听全局打开预览事件并消费懒加载前暂存的打开请求
   useEffect(() => {
-    const unregister = registerPreviewOpenHandler((detail) => {
+    const unregisterFile = registerPreviewOpenHandler((detail) => {
       if (!detail?.filePath) return;
       openTab(detail);
       if (detail.viewMode === 'diff') {
@@ -271,12 +324,18 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
         setTabViewModes((prev) => withTabViewMode(prev, tabId, 'diff'));
       }
     });
-    return unregister;
-  }, [openTab, cwd]);
+    const unregisterTaskLog = registerPreviewTaskLogHandler((detail) => {
+      openTaskLogTab(detail);
+    });
+    return () => {
+      unregisterFile();
+      unregisterTaskLog();
+    };
+  }, [openTab, openTaskLogTab, cwd]);
 
   // 当前右侧文件是否在 Git 工作区有改动：决定是否显示「查看差异」按钮。
   useEffect(() => {
-    if (!activeTab) return;
+    if (!activeTab || activeTab.kind === 'task_log') return;
     const tabId = activeTab.id;
     if (changedByTab[tabId] !== undefined) return;
     let cancelled = false;
@@ -321,7 +380,9 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
   // 关闭标签：有未保存修改时先确认，避免静默丢草稿。
   const closeTabNow = (tabId: string) => {
     const closing = tabs.find((t) => t.id === tabId);
-    if (closing) dropEditorTabSnapshot(previewEditorStateKey(closing.filePath));
+    if (closing && closing.kind !== 'task_log') {
+      dropEditorTabSnapshot(previewEditorStateKey(closing.filePath));
+    }
     forgetTab(tabId);
     setTabs((prev) => {
       const next = prev.filter((t) => t.id !== tabId);
@@ -362,7 +423,9 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
       });
       if (!ok) return;
     }
-    for (const tab of tabs) dropEditorTabSnapshot(previewEditorStateKey(tab.filePath));
+    for (const tab of tabs) {
+      if (tab.kind !== 'task_log') dropEditorTabSnapshot(previewEditorStateKey(tab.filePath));
+    }
     setTabViewModes({});
     setVisitedTabIds({});
     setReloadTokens({});
@@ -512,9 +575,12 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
     } catch {}
   };
 
-  // 获取文件类型图标（保留资源管理器的识别度）
-  const getTabIcon = (filePath: string) => {
-    const ext = (filePath.split('.').pop() || '').toLowerCase();
+  // 获取标签图标（日志标签保留日志图标与前后台色调区分，文件保留类型图标）
+  const getTabIcon = (tab: PreviewTab) => {
+    if (tab.kind === 'task_log') {
+      return <ScrollText size={12.5} aria-hidden="true" />;
+    }
+    const ext = (tab.filePath.split('.').pop() || '').toLowerCase();
     if (IMAGE_EXTS.has(ext)) return '🖼️';
     if (ext === 'md' || ext === 'markdown') return '📖';
     if (ext === 'rs') return '🦀';
@@ -595,9 +661,9 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
                   setDraggedTabIndex(null);
                   setDragOverIndex(null);
                 }}
-                title={tab.filePath}
+                title={tab.kind === 'task_log' ? (tab.taskLog?.command || tab.fileName) : tab.filePath}
               >
-                <span class="preview-tab-icon">{getTabIcon(tab.filePath)}</span>
+                <span class={'preview-tab-icon' + (tab.kind === 'task_log' ? ' is-task-log' : '')}>{getTabIcon(tab)}</span>
                 <span class="preview-tab-name">{tab.fileName}</span>
                 {dirtyTabIds[tab.id] && (
                   <span
@@ -656,7 +722,7 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
             </button>
           )}
 
-          {activeTab && activeChanged && (
+          {activeTab && activeTab.kind !== 'task_log' && activeChanged && (
             <button
               type="button"
               class={'preview-action-btn' + (activeViewMode === 'diff' ? ' active' : '')}
@@ -670,7 +736,7 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
             </button>
           )}
 
-          {activeTab && activeViewMode !== 'diff' && (
+          {activeTab && activeTab.kind !== 'task_log' && activeViewMode !== 'diff' && (
             <button
               type="button"
               class={'preview-action-btn' + (activeViewMode === 'edit' ? ' active' : '')}
@@ -690,7 +756,7 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
             </button>
           )}
 
-          {activeTab && activeViewMode === 'edit' && (
+          {activeTab && activeTab.kind !== 'task_log' && activeViewMode === 'edit' && (
             <button
               type="button"
               class="preview-action-btn"
@@ -776,6 +842,22 @@ export function PreviewPanel({ cwd, onTabsCountChange, surfaceActive = true }: P
             .filter((tab) => visitedTabIds[tab.id] || tab.id === activeTabId)
             .map((tab) => {
               const isActiveTab = tab.id === activeTabId;
+              if (tab.kind === 'task_log' && tab.taskLog) {
+                return (
+                  <div
+                    key={tab.id}
+                    class="preview-editor-slot"
+                    style={{ display: isActiveTab ? 'flex' : 'none' }}
+                  >
+                    <TaskLogPanelView
+                      task={tab.taskLog}
+                      embedded={true}
+                      active={surfaceActive && isActiveTab}
+                      reloadToken={reloadTokens[tab.id] ?? 0}
+                    />
+                  </div>
+                );
+              }
               const mode = tabViewModes[tab.id] ?? 'preview';
               const isDiff = mode === 'diff';
               const changed = changedByTab[tab.id];

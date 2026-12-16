@@ -3071,6 +3071,7 @@ mod tests {
                 event: CodingRuntimeEvent::ModelSwitched {
                     provider: "provider-a".into(),
                     model: "model-a".into(),
+                    reasoning_effort: None,
                     requested_at: 10,
                     applied_at: 11,
                 },

@@ -57,9 +57,7 @@ export function RunningTasksPanel({
 
   const promotedTasks = tasks.filter((task) => task.kind === 'promoted_foreground');
   const detachedTasks = tasks.filter((task) => task.kind === 'detached_service');
-  const fallbackLimitSecs = configuredMaxTimeoutSecs > 0 ? configuredMaxTimeoutSecs : 1800;
-  const fgHardLimitSecs = promotedTasks[0]?.hard_limit_secs || fallbackLimitSecs;
-  const fgHardLimitMins = Math.max(1, Math.round(fgHardLimitSecs / 60));
+  const fallbackLimitSecs = configuredMaxTimeoutSecs > 0 ? configuredMaxTimeoutSecs : 3600;
 
   const renderTaskRow = (task: TaskView) => {
     const isDetached = task.kind === 'detached_service';
@@ -68,7 +66,7 @@ export function RunningTasksPanel({
         ? Math.max(task.uptime_secs * 1000, nowMs - task.started_at_ms)
         : task.uptime_secs * 1000;
     const elapsedLabel = formatTurnElapsed(elapsedMs);
-    const limitSecs = task.hard_limit_secs || fallbackLimitSecs;
+    const limitSecs = configuredMaxTimeoutSecs > 0 ? configuredMaxTimeoutSecs : (task.hard_limit_secs || fallbackLimitSecs);
     const limitMins = Math.max(1, Math.round(limitSecs / 60));
     const ratio = !isDetached && limitSecs > 0 ? Math.min(1, elapsedMs / 1000 / limitSecs) : 0;
     const killing = killingIds.has(task.task_id);
@@ -130,28 +128,28 @@ export function RunningTasksPanel({
         <div class="running-task-actions">
           <button
             type="button"
-            class="running-task-btn"
+            class="running-task-btn is-icon"
             onClick={(e) => {
               e.stopPropagation();
               onOpenLog(task);
             }}
             title={t('tasks.viewLog')}
+            aria-label={t('tasks.viewLog')}
           >
-            <ScrollText size={12} />
-            <span>{t('tasks.viewLog')}</span>
+            <ScrollText size={13} />
           </button>
           <button
             type="button"
-            class="running-task-btn is-danger"
+            class="running-task-btn is-icon is-danger"
             disabled={killing}
             onClick={(e) => {
               e.stopPropagation();
               onKill(task.task_id);
             }}
-            title={t('tasks.kill')}
+            title={killing ? t('tasks.killing') : t('tasks.kill')}
+            aria-label={killing ? t('tasks.killing') : t('tasks.kill')}
           >
-            <Square size={11} />
-            <span>{killing ? t('tasks.killing') : t('tasks.kill')}</span>
+            <Square size={12} />
           </button>
         </div>
       </div>
@@ -187,28 +185,11 @@ export function RunningTasksPanel({
             </span>
           )}
         </span>
-        <span class="running-tasks-summary">
-          {t('tasks.activeCountBadge', { count: String(tasks.length) })}
-        </span>
       </div>
       {!collapsed && (
         <div class="running-tasks-list">
-          {promotedTasks.length > 0 && (
-            <div class="running-tasks-group">
-              <div class="running-tasks-group-label kind-promoted">
-                {t('tasks.foregroundGroup', { mins: String(fgHardLimitMins) })}
-              </div>
-              {promotedTasks.map(renderTaskRow)}
-            </div>
-          )}
-          {detachedTasks.length > 0 && (
-            <div class="running-tasks-group">
-              <div class="running-tasks-group-label kind-detached">
-                {t('tasks.detachedGroup')}
-              </div>
-              {detachedTasks.map(renderTaskRow)}
-            </div>
-          )}
+          {promotedTasks.map(renderTaskRow)}
+          {detachedTasks.map(renderTaskRow)}
         </div>
       )}
     </div>

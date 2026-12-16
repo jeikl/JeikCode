@@ -96,6 +96,7 @@ pub enum CodingRuntimeEvent {
     ModelSwitched {
         provider: String,
         model: String,
+        reasoning_effort: Option<String>,
         requested_at: u64,
         applied_at: u64,
     },

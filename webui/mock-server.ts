@@ -24,18 +24,52 @@ type MockToolCall = {
   finished_at?: number;
   duration_ms?: number;
   switch_ms?: number;
-  status?: 'running' | 'done' | 'error' | 'incomplete';
+  status?: 'running' | 'done' | 'error' | 'incomplete' | 'promoted' | 'detached';
+  task_id?: string;
+  background_kind?: 'promoted_foreground' | 'detached_service';
   output?: string;
 };
 type MockMsg = {
   id?: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
   created_at: number;
   reasoning?: string;
   tool_calls?: MockToolCall[];
   elapsed_ms?: number;
+  elapsed_authoritative?: boolean;
   switch_to?: string;
+  switch_effort?: string;
+  internal_origin?: string;
+  turn_id?: number;
+  notice?: {
+    event_id?: string;
+    part_id?: string;
+    notice_kind?: 'retry' | 'timeout' | 'rate_limit' | 'compaction' | 'truncation' | 'command' | 'error' | 'warning';
+    severity?: 'info' | 'warning' | 'error';
+    status?: 'active' | 'settled';
+  };
+  system_event?: {
+    kind:
+      | 'task_completed'
+      | 'task_failed'
+      | 'user_terminated'
+      | 'external_killed'
+      | 'hard_timeout'
+      | 'hard_timeout_warning'
+      | 'daemon_restarted'
+      | 'progress_pulse';
+    tasks: Array<{
+      task_id: string;
+      kind: 'promoted_foreground' | 'detached_service';
+      command: string;
+      exit_code?: number;
+      duration_secs: number;
+      log_path?: string;
+      error_snippet?: string;
+      progress_summary?: string;
+    }>;
+  };
 };
 type MockSession = {
   id: string;
@@ -952,6 +986,7 @@ export function mockApiPlugin(): Plugin {
   const sidebarPinnedSessions: Record<string, number> = {};
   const sidebarLockedProjects: Record<string, number> = {};
   const sidebarLockedSessions: Record<string, number> = {};
+  const mockLiveTaskLogs = new Map<string, { extra: number; lastTickAt: number }>();
   const nextMockPinTs = (map: Record<string, number>) => {
     const vals = Object.values(map);
     const maxTs = vals.length > 0 ? Math.max(...vals) : 0;
@@ -1227,9 +1262,472 @@ export function mockApiPlugin(): Plugin {
       role: 'assistant',
       reasoning: '整理最终验收指标与各场景对比。',
       content:
-        '交叉验证全部通过！\n\n| 验证项 | 关键细节模式表现 | 完整过程模式表现 |\n|---|---|---|\n| 纯工具多轮聚合 | 顶部折叠为 1 条核心过程摘要，附带 `+N -M` 与步骤数 | 全量思考块与各轮工具逐行平铺 |\n| 含阶段汇报的长轮次 | 外层自动收起全部过程组，点击顶栏按因果顺序逐段展开 | 过程行与阶段汇报穿插平铺 |\n| 冷启动与异地刷新 | `/api/bootstrap` 首帧即直出设置，零闪跳切换 | 首帧直出平铺全量视角 |\n\n> 💬 **试试发送一条新消息**：Mock 服务器还会为你实时演示 **「运行中单行闪烁状态 → 完成后自动收敛」** 的动态效果（发送包含 `失败` 的消息还可演示报错自动豁免展开）。',
+        '交叉验证全部通过！\n\n| 验证项 | 关键细节模式表现 | 完整过程模式表现 |\n|---|---|---|\n| 纯工具多轮聚合 | 顶部折叠为 1 条核心过程摘要，附带 `+N -M` 与步骤数 | 全量思考块与各轮工具逐行平铺 |\n| 含阶段汇报的长轮次 | 外层自动收起全部过程组，点击顶栏按因果顺序逐段展开 | 过程行与阶段汇报穿插平铺 |\n| 冷启动与异地刷新 | `/api/bootstrap` 首帧即直出设置，零闪跳切换 | 首帧直出平铺全量视角 |\n\n<details>\n<summary>展开查看跨端基准对比明细（Markdown 内嵌折叠块）</summary>\n\n- 首帧完整度：冷启动直读 `/api/bootstrap`，无需二次拉取设置。\n- 搜索定位：命中折叠块内部文字或工具参数时，自动展开对应分组并滚动锚点。\n- Diff 聚合：多轮连续写入统一合并 `+31 -7` 并按最终态刷新颜色。\n\n</details>\n\n> 💬 **提示**：下方接着演示「上下文压缩分割线、模型热切换徽章、后台任务托管、多工具并发 + 五色系统中断卡」的完整长程链路。',
       created_at: mockShowcaseNow - 168000,
       elapsed_ms: 10500,
+    },
+    {
+      id: 'kd_diag_compact_1',
+      role: 'assistant',
+      internal_origin: 'turn_diagnostic',
+      content: '已自动预压缩早期历史 · 保留最近 14 条关键轨迹 · ~48.6K → ~11.2K tokens',
+      created_at: mockShowcaseNow - 150000,
+      notice: {
+        event_id: 'evt_compact_1',
+        part_id: 'evt_compact_1:1:notice',
+        notice_kind: 'compaction',
+        severity: 'info',
+        status: 'settled',
+      },
+    },
+    {
+      id: 'kd_u3',
+      role: 'user',
+      content: '现在触发一轮长程并发任务：同时启动 20s 转后台压测、常驻本地预览服务，并顺便拉起一组并发巡检与异常测试，让我完整观察中断卡、折叠块、报错自展与工具链交互效果。',
+      created_at: mockShowcaseNow - 140000,
+    },
+    {
+      id: 'kd_diag_retry_1',
+      role: 'assistant',
+      internal_origin: 'turn_diagnostic',
+      content: '上游模型节点短暂波动（HTTP 502），已自动退避 1.2s 并切换备用链路继续输出。',
+      created_at: mockShowcaseNow - 139000,
+      notice: {
+        event_id: 'evt_retry_1',
+        part_id: 'evt_retry_1:1:notice',
+        notice_kind: 'retry',
+        severity: 'warning',
+        status: 'settled',
+      },
+    },
+    {
+      id: 'kd_t3_r1',
+      role: 'assistant',
+      switch_to: 'claude-sonnet-4.5',
+      switch_effort: 'high',
+      reasoning:
+        '切换至长程推演模型后，并行编排本轮工作：1）读取中断状态机核心代码；2）通过 MCP 检查页面基准；3）同时拉起前台长时 cargo bench（触发 20s 自动转后台托管）以及常驻 vite mock daemon。',
+      content:
+        '已发起并发执行队列：长时压测 `job_cargo_bench_01` 已在跑满 20s 后自动转入前台托管，常驻调试服务 `svc_mock_api_02` 已在后台就绪监听。现在进入挂起等待周期进度巡检与完成中断通知。',
+      created_at: mockShowcaseNow - 135000,
+      tool_calls: [
+        {
+          id: 'kd_c31',
+          name: 'read',
+          arguments: JSON.stringify({ path: 'crates/jeikcode-coding/src/interrupt_queue.rs', offset: 1, limit: 160 }),
+          status: 'done',
+          started_at: mockShowcaseNow - 135000,
+          finished_at: mockShowcaseNow - 134850,
+          duration_ms: 150,
+          output: 'Loaded InterruptQueue state machine (Idle -> WaitingInterrupt -> Resumed), 160 lines.',
+        },
+        {
+          id: 'kd_c32',
+          name: 'mcp__chrome-devtools__evaluate_script',
+          arguments: JSON.stringify({ expression: 'window.performance.getEntriesByType("paint")' }),
+          status: 'done',
+          started_at: mockShowcaseNow - 134800,
+          finished_at: mockShowcaseNow - 134480,
+          duration_ms: 320,
+          output: 'first-paint: 142ms, first-contentful-paint: 168ms',
+        },
+        {
+          id: 'kd_c33',
+          name: 'run_command',
+          arguments: JSON.stringify({
+            summary: '运行完整 Rust 内核并发压测套件（20s 转后台托管）',
+            command: 'cargo test -p jeikcode-coding --test concurrency_stress -- --nocapture',
+          }),
+          status: 'promoted',
+          task_id: 'job_cargo_bench_01',
+          background_kind: 'promoted_foreground',
+          started_at: mockShowcaseNow - 134400,
+          finished_at: mockShowcaseNow - 114400,
+          duration_ms: 20000,
+          output: 'Foreground command promoted to managed background task job_cargo_bench_01 (PID 41820).',
+        },
+        {
+          id: 'kd_c34',
+          name: 'run_command',
+          arguments: JSON.stringify({
+            summary: '启动常驻本地遥测聚合服务（:4173）',
+            command: 'node scripts/telemetry_watch.mjs --port 4173',
+            background: true,
+            settle_secs: 3,
+          }),
+          status: 'detached',
+          task_id: 'svc_mock_api_02',
+          background_kind: 'detached_service',
+          started_at: mockShowcaseNow - 134300,
+          finished_at: mockShowcaseNow - 131200,
+          duration_ms: 3100,
+          output: 'Detached service svc_mock_api_02 started (PID 41956, listening on 127.0.0.1:4173).',
+        },
+      ],
+    },
+    {
+      id: 'kd_se_pulse_fg_1',
+      role: 'user',
+      content: '<system-event type="progress_pulse" task_id="job_cargo_bench_01">后台托管任务运行巡检</system-event>',
+      created_at: mockShowcaseNow - 118000,
+      system_event: {
+        kind: 'progress_pulse',
+        tasks: [
+          {
+            task_id: 'job_cargo_bench_01',
+            kind: 'promoted_foreground',
+            command: 'cargo test -p jeikcode-coding --test concurrency_stress -- --nocapture',
+            duration_secs: 25,
+            log_path: 'F:/temp/jeikcode-job_cargo_bench_01.log',
+            progress_summary: '已完成 10/24 组并发仲裁案例，正在进入高并发竞争压测阶段。',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_se_pulse_fg',
+      role: 'user',
+      content: '<system-event type="progress_pulse" task_id="job_cargo_bench_01">后台托管任务运行巡检</system-event>',
+      created_at: mockShowcaseNow - 102000,
+      system_event: {
+        kind: 'progress_pulse',
+        tasks: [
+          {
+            task_id: 'job_cargo_bench_01',
+            kind: 'promoted_foreground',
+            command: 'cargo test -p jeikcode-coding --test concurrency_stress -- --nocapture',
+            duration_secs: 45,
+            log_path: 'F:/temp/jeikcode-job_cargo_bench_01.log',
+            progress_summary: '已完成 18/24 组并发仲裁案例，当前吞吐稳定、无死锁或锁超时告警。',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_se_pulse_svc',
+      role: 'user',
+      content: '<system-event type="progress_pulse" task_id="svc_mock_api_02">常驻服务运行巡检</system-event>',
+      created_at: mockShowcaseNow - 98000,
+      system_event: {
+        kind: 'progress_pulse',
+        tasks: [
+          {
+            task_id: 'svc_mock_api_02',
+            kind: 'detached_service',
+            command: 'node scripts/telemetry_watch.mjs --port 4173',
+            duration_secs: 48,
+            log_path: 'F:/temp/jeikcode-svc_mock_api_02.log',
+            progress_summary: '服务监听 127.0.0.1:4173 正常，已采集 1,240 条事件帧（P99 延迟 3.4ms）。',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_t3_r2',
+      role: 'assistant',
+      reasoning:
+        '收到定时巡检卡片，后台任务推进正常；利用挂起窗口先并行读取日志指标并对并发配置文件做一次小幅修改，顺便演示工具报错自动豁免展开的行为。',
+      content:
+        '收到进度巡检：压测已跑完 18/24 组案例，常驻服务 P99 仅 3.4ms。顺手补充修改了熔断阈值配置；其中 `grep` 在排查旧遗留符号时触发了一次语法异常（见上方展开细节）。',
+      created_at: mockShowcaseNow - 94000,
+      tool_calls: [
+        {
+          id: 'kd_c35',
+          name: 'grep',
+          arguments: JSON.stringify({ pattern: '(unclosed[regex', path: 'crates/jeikcode-coding/src' }),
+          status: 'error',
+          started_at: mockShowcaseNow - 94000,
+          finished_at: mockShowcaseNow - 93940,
+          duration_ms: 60,
+          output: 'regex parse error: unclosed character class `[regex`',
+        },
+        {
+          id: 'kd_c36',
+          name: 'edit',
+          arguments: JSON.stringify({
+            path: 'crates/jeikcode-coding/src/scheduler_budget.rs',
+            old_string: 'const MAX_BG_TASKS_PER_TURN: usize = 8;',
+            new_string: 'const MAX_BG_TASKS_PER_TURN: usize = 12;',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 93800,
+          finished_at: mockShowcaseNow - 93620,
+          duration_ms: 180,
+          output: 'Updated scheduler_budget.rs (+1 -1).',
+        },
+      ],
+    },
+    {
+      id: 'kd_se_completed',
+      role: 'user',
+      content: '<system-event type="task_completed" task_id="job_cargo_bench_01">后台任务已完成</system-event>',
+      created_at: mockShowcaseNow - 62000,
+      system_event: {
+        kind: 'task_completed',
+        tasks: [
+          {
+            task_id: 'job_cargo_bench_01',
+            kind: 'promoted_foreground',
+            command: 'cargo test -p jeikcode-coding --test concurrency_stress -- --nocapture',
+            exit_code: 0,
+            duration_secs: 84,
+            log_path: 'F:/temp/jeikcode-job_cargo_bench_01.log',
+            progress_summary: 'test result: ok. 24 passed; 0 failed; 0 ignored; 耗时 84.12s',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_se_terminated',
+      role: 'user',
+      content: '<system-event type="user_terminated" task_id="svc_mock_api_02">任务已被手动终止</system-event>',
+      created_at: mockShowcaseNow - 56000,
+      system_event: {
+        kind: 'user_terminated',
+        tasks: [
+          {
+            task_id: 'svc_mock_api_02',
+            kind: 'detached_service',
+            command: 'node scripts/telemetry_watch.mjs --port 4173',
+            duration_secs: 78,
+            log_path: 'F:/temp/jeikcode-svc_mock_api_02.log',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_t3_r3',
+      role: 'assistant',
+      reasoning:
+        '收到 `job_cargo_bench_01` 完成中断与 `svc_mock_api_02` 用户手动终止信号，整理压测核心吞吐指标并附带关键代码片段归档。',
+      content:
+        '已接收绿色完成中断与用户手动终止信号。\n\n```rust\n// crates/jeikcode-coding/src/interrupt_queue.rs\npub enum InterruptWakeReason {\n    TaskCompleted { task_id: String, exit_code: i32 },\n    UserTerminated { task_id: String },\n    ProgressPulse { active_count: usize },\n}\n```\n\n> [!NOTE]\n> 直接点击中断卡里的单行命令条即可在右侧 **「预览」** 面板查看完整日志流与执行详情，行末复制图标可快速复制命令；所有折叠行整行任意位置都可点击展开/收起。',
+      created_at: mockShowcaseNow - 50000,
+      elapsed_ms: 42800,
+    },
+    {
+      id: 'kd_u4',
+      role: 'user',
+      content: '再演示一组异常失败（task_failed）与守护进程重启恢复（daemon_restarted）的中断卡，并附带最终任务核对清单。',
+      created_at: mockShowcaseNow - 40000,
+    },
+    {
+      id: 'kd_t4_r1',
+      role: 'assistant',
+      reasoning: '触发一次会故意超阈值退出的集成测试并模拟守护重启恢复事件，确保红色报错中断卡与洋红恢复卡渲染清晰。',
+      content: '已触发端到端压力断言脚本 `job_e2e_fail_03`，正在等待执行反馈。',
+      created_at: mockShowcaseNow - 36000,
+      tool_calls: [
+        {
+          id: 'kd_c41',
+          name: 'task',
+          arguments: JSON.stringify({
+            tasks: [
+              { description: '校验中断队列幂等去重逻辑', subagent_type: 'explore', prompt: '确认相同 task_id 的完成帧不会重复入队。' },
+              { description: '核对五色系统事件卡暗亮对比度', subagent_type: 'worker', prompt: '检查 green/rose/amber/sky/purple/fuchsia 视觉呈现。' },
+            ],
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 36000,
+          finished_at: mockShowcaseNow - 34200,
+          duration_ms: 1800,
+          output: 'Subagent verification complete: dedup key validated across all 5 card tones.',
+        },
+        {
+          id: 'kd_c42',
+          name: 'run_command',
+          arguments: JSON.stringify({
+            summary: '执行异常断言集成验证',
+            command: 'cargo test -p jeikcode-daemon --test e2e_interrupt_fail',
+          }),
+          status: 'promoted',
+          task_id: 'job_e2e_fail_03',
+          background_kind: 'promoted_foreground',
+          started_at: mockShowcaseNow - 34000,
+          finished_at: mockShowcaseNow - 24000,
+          duration_ms: 10000,
+          output: 'Promoted to job_e2e_fail_03.',
+        },
+      ],
+    },
+    {
+      id: 'kd_se_failed',
+      role: 'user',
+      content: '<system-event type="task_failed" task_id="job_e2e_fail_03">后台任务执行失败</system-event>',
+      created_at: mockShowcaseNow - 18000,
+      system_event: {
+        kind: 'task_failed',
+        tasks: [
+          {
+            task_id: 'job_e2e_fail_03',
+            kind: 'promoted_foreground',
+            command: 'cargo test -p jeikcode-daemon --test e2e_interrupt_fail',
+            exit_code: 101,
+            duration_secs: 65,
+            log_path: 'F:/temp/jeikcode-job_e2e_fail_03.log',
+            error_snippet:
+              "thread 'interrupt_timeout_guard' panicked at crates/jeikcode-daemon/tests/e2e_interrupt_fail.rs:84:9:\nassertion `left == right` failed: expected settle grace window <= 3000ms, got 4120ms",
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_se_restart',
+      role: 'user',
+      content: '<system-event type="daemon_restarted">守护进程已重启并恢复状态台账</system-event>',
+      created_at: mockShowcaseNow - 14000,
+      system_event: {
+        kind: 'daemon_restarted',
+        tasks: [
+          {
+            task_id: 'job_restart_orphan_04',
+            kind: 'promoted_foreground',
+            command: 'cargo test -p jeikcode-kernel --test journal_recovery_stress',
+            duration_secs: 65,
+            log_path: 'F:/temp/jeikcode-job_restart_orphan_04.log',
+            progress_summary: '已从持久态恢复中断摘要与日志路径，未接管孤儿进程。',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_t4_r2',
+      role: 'assistant',
+      reasoning: '失败断言与重启恢复卡均已准确回传；整理阈值差异并准备继续覆盖超时预警、硬超时与外部终止中断卡。',
+      content:
+        '已捕获失败断言（退出码 `101`）与守护进程重启恢复通知，相关 `settle grace` 阈值已在 [e2e_interrupt_fail.rs](file:///E:/code/jeikcode/crates/jeikcode-daemon/tests/e2e_interrupt_fail.rs#L84) 对齐说明；点击上方命令条即可在右侧预览详细堆栈与恢复日志。',
+      created_at: mockShowcaseNow - 12000,
+      elapsed_ms: 19500,
+    },
+    {
+      id: 'kd_u5',
+      role: 'user',
+      content: '把即将超时（hard_timeout_warning）、硬超时失败（hard_timeout）和外部终止（external_killed）这几类中断卡也一起演示出来，并附上全部组件核对清单。',
+      created_at: mockShowcaseNow - 10000,
+    },
+    {
+      id: 'kd_t5_r1',
+      role: 'assistant',
+      reasoning: '启动全量串行回归与外部网关模拟进程，触发即将超时预警、硬超时强杀与外部 SIGKILL 信号测试链路。',
+      content: '已拉起全量串行测试与辅助网关，正在演示剩余超时与外部信号中断场景。',
+      created_at: mockShowcaseNow - 9000,
+      tool_calls: [
+        {
+          id: 'kd_c51',
+          name: 'run_command',
+          arguments: JSON.stringify({
+            summary: '运行全量串行耗时压测（触发超时预警与硬超时）',
+            command: 'cargo test --workspace --all-targets -- --test-threads=1',
+          }),
+          status: 'promoted',
+          task_id: 'job_timeout_long_05',
+          background_kind: 'promoted_foreground',
+          started_at: mockShowcaseNow - 9000,
+          finished_at: mockShowcaseNow - 8000,
+          duration_ms: 1000,
+          output: 'Promoted to job_timeout_long_05.',
+        },
+        {
+          id: 'kd_c52',
+          name: 'run_command',
+          arguments: JSON.stringify({
+            summary: '启动常驻测试网关监听端口 18080',
+            command: 'python scripts/mock_gateway.py --listen 0.0.0.0:18080 --workers 4',
+            background: true,
+          }),
+          status: 'detached',
+          task_id: 'svc_external_sigkill_06',
+          background_kind: 'detached_service',
+          started_at: mockShowcaseNow - 8200,
+          finished_at: mockShowcaseNow - 7200,
+          duration_ms: 1000,
+          output: 'Detached service svc_external_sigkill_06 started (PID 52104, listening on 0.0.0.0:18080).',
+        },
+      ],
+    },
+    {
+      id: 'kd_se_timeout_warn',
+      role: 'user',
+      content: '<system-event type="hard_timeout_warning" task_id="job_timeout_long_05">前台托管任务即将达到硬超时上限</system-event>',
+      created_at: mockShowcaseNow - 6000,
+      system_event: {
+        kind: 'hard_timeout_warning',
+        tasks: [
+          {
+            task_id: 'job_timeout_long_05',
+            kind: 'promoted_foreground',
+            command: 'cargo test --workspace --all-targets -- --test-threads=1',
+            duration_secs: 3300,
+            log_path: 'F:/temp/jeikcode-job_timeout_long_05.log',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_se_hard_timeout',
+      role: 'user',
+      content: '<system-event type="hard_timeout" task_id="job_timeout_long_05">任务已达到 60m 硬超时上限并退出</system-event>',
+      created_at: mockShowcaseNow - 4500,
+      system_event: {
+        kind: 'hard_timeout',
+        tasks: [
+          {
+            task_id: 'job_timeout_long_05',
+            kind: 'promoted_foreground',
+            command: 'cargo test --workspace --all-targets -- --test-threads=1',
+            exit_code: 124,
+            duration_secs: 3600,
+            log_path: 'F:/temp/jeikcode-job_timeout_long_05.log',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_se_external_killed',
+      role: 'user',
+      content: '<system-event type="external_killed" task_id="svc_external_sigkill_06">进程被外部信号终止</system-event>',
+      created_at: mockShowcaseNow - 3000,
+      system_event: {
+        kind: 'external_killed',
+        tasks: [
+          {
+            task_id: 'svc_external_sigkill_06',
+            kind: 'detached_service',
+            command: 'python scripts/mock_gateway.py --listen 0.0.0.0:18080 --workers 4',
+            duration_secs: 192,
+            log_path: 'F:/temp/jeikcode-svc_external_sigkill_06.log',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_t5_r2',
+      role: 'assistant',
+      switch_to: 'claude-sonnet-4.5',
+      switch_effort: 'max',
+      reasoning: '8 类中断事件与前后台双色标记已全部演示完毕，补充最终核对清单供验收。',
+      content:
+        '### 全组件覆盖清单\n- **极简无边框折叠层**：思考过程、过程组汇总、工具执行行均支持**整行点击**展开，与 `15px` 无衬线正文形成清晰的字号、字体与色调对比；所有中断卡与连续同任务巡检脉冲均按正文边界收拢进折叠卡，仅系统通知、压缩线与模型切换线外置独立显示。\n- **全部 8 类单行纯图标事件卡**：`task_completed`（已完成·绿）、`progress_pulse`（进度巡检·天蓝底，连续同任务自动合并并累计次数）、`user_terminated` 与 `external_killed`（手动/外部终止·淡灰）、`hard_timeout_warning` 与 `daemon_restarted`（即将超时/重启未完成·琥珀）、`task_failed` 与 `hard_timeout`（失败·玫红，仅失败态展示数字退出码）。\n- **模型与思考强度热切换徽章**：同时展示目标模型名与思考强度（如 `claude-sonnet-4.5 · High` / `Max`）。\n- **单行精简命令条**：隐藏内部 ID 与内联摘要，点击任意卡片命令条即在右侧「预览」面板打开/复用对应完整日志标签。\n- **系统分割与通知**：含历史预压缩分割线、重试提示与模型/思考强度切换徽章。',
+      created_at: mockShowcaseNow - 1500,
+      elapsed_ms: 21400,
+      tool_calls: [
+        {
+          id: 'kd_c43',
+          name: 'todo_write',
+          arguments: JSON.stringify({
+            plan: [
+              { content: '切换极简无边框折叠样式并保留整行热区', status: 'completed' },
+              { content: '隐藏中断卡内部 ID 与内联摘要，点击命令条右侧预览日志', status: 'completed' },
+              { content: 'Mock 完整覆盖全部 8 类 SystemEventKind 中断卡片', status: 'completed' },
+            ],
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 2000,
+          finished_at: mockShowcaseNow - 1920,
+          duration_ms: 80,
+          output: 'Todo list updated (3/3 completed).',
+        },
+      ],
     },
   ];
   const showcaseTools: MockToolCall[] = [
@@ -1756,8 +2254,30 @@ export function mockApiPlugin(): Plugin {
         created_at: m.created_at,
         ...(m.reasoning ? { reasoning: m.reasoning } : {}),
         ...(m.elapsed_ms != null ? { elapsed_ms: m.elapsed_ms } : {}),
+        ...(m.elapsed_authoritative != null ? { elapsed_authoritative: m.elapsed_authoritative } : {}),
         ...(m.switch_to ? { switch_to: m.switch_to } : {}),
-        ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
+        ...(m.switch_effort ? { switch_effort: m.switch_effort } : {}),
+        ...(m.internal_origin ? { internal_origin: m.internal_origin } : {}),
+        ...(m.turn_id != null ? { turn_id: m.turn_id } : {}),
+        ...(m.notice ? { notice: m.notice } : {}),
+        ...(m.system_event ? { system_event: m.system_event } : {}),
+        ...(m.tool_calls
+          ? {
+              tool_calls: m.tool_calls.map((tc) => ({
+                id: tc.id,
+                name: tc.name,
+                arguments: tc.arguments,
+                ...(tc.display ? { display: tc.display } : {}),
+                ...(tc.started_at != null ? { started_at: tc.started_at } : {}),
+                ...(tc.finished_at != null ? { finished_at: tc.finished_at } : {}),
+                ...(tc.duration_ms != null ? { duration_ms: tc.duration_ms } : {}),
+                ...(tc.switch_ms != null ? { switch_ms: tc.switch_ms } : {}),
+                ...(tc.status ? { status: tc.status } : {}),
+                ...(tc.task_id ? { task_id: tc.task_id } : {}),
+                ...(tc.background_kind ? { background_kind: tc.background_kind } : {}),
+              })),
+            }
+          : {}),
       });
       if (m.role === 'assistant' && m.tool_calls) {
         for (const tc of m.tool_calls) {
@@ -1774,6 +2294,8 @@ export function mockApiPlugin(): Plugin {
                 ...(tc.started_at != null ? { started_at: tc.started_at } : {}),
                 ...(tc.finished_at != null ? { finished_at: tc.finished_at } : {}),
                 ...(tc.switch_ms != null ? { switch_ms: tc.switch_ms } : {}),
+                ...(tc.task_id ? { task_id: tc.task_id } : {}),
+                ...(tc.background_kind ? { background_kind: tc.background_kind } : {}),
               },
             });
           }
@@ -1798,7 +2320,7 @@ export function mockApiPlugin(): Plugin {
       slice = all.slice(offset);
     }
     const turns = all
-      .map((m, index) => (m.role === 'user' ? { index, text: String(m.content || '').slice(0, 80) } : null))
+      .map((m, index) => (m.role === 'user' && !m.system_event ? { index, text: String(m.content || '').slice(0, 80) } : null))
       .filter((t): t is { index: number; text: string } => t != null)
       .map((t, i) => ({ ...t, ordinal: i + 1 }));
     return {
@@ -3370,6 +3892,183 @@ export function mockApiPlugin(): Plugin {
               return sendJson({ ok: true });
             }
             return sendJson(toDetail(sess, parsedUrl.searchParams));
+          }
+        }
+
+        {
+          const tasksMatch = pathname.match(/^\/sessions\/([^/]+)\/tasks$/);
+          if (tasksMatch) {
+            const targetSid = decodeURIComponent(tasksMatch[1]);
+            const nowMs = Date.now();
+            let configuredTimeoutSecs = 3600;
+            try {
+              const cfgPath = pathMod.join(os.homedir(), '.jeikcode', 'config.toml');
+              if (fs.existsSync(cfgPath)) {
+                const rawCfg = fs.readFileSync(cfgPath, 'utf8');
+                const bashSection = rawCfg.match(/\[tools\.bash\]([\s\S]*?)(?=\n\[|$)/);
+                const m = bashSection?.[1]?.match(/^\s*max_timeout_secs\s*=\s*(\d+)/m);
+                if (m && Number(m[1]) > 0) {
+                  configuredTimeoutSecs = Number(m[1]);
+                }
+              }
+            } catch {}
+            const liveTasks =
+              targetSid === 'sess_ag_stream'
+                ? [
+                    {
+                      task_id: 'task_ag_fg_1',
+                      kind: 'promoted_foreground',
+                      pid: 24108,
+                      command: 'cargo test -p antigravity-kernel --release',
+                      uptime_secs: 70,
+                      log_path: 'F:/temp/jeikcode-task_ag_fg_1.log',
+                      hard_limit_secs: configuredTimeoutSecs,
+                      started_at_ms: nowMs - 70000,
+                    },
+                    {
+                      task_id: 'task_ag_bg_2',
+                      kind: 'detached_service',
+                      pid: 24512,
+                      command: 'npm run dev -- --port 4173',
+                      uptime_secs: 185,
+                      log_path: 'F:/temp/jeikcode-task_ag_bg_2.log',
+                      hard_limit_secs: 0,
+                      started_at_ms: nowMs - 185000,
+                    },
+                  ]
+                : [];
+            return sendJson({
+              tasks: liveTasks,
+              configured_max_timeout_secs: configuredTimeoutSecs,
+              server_now_ms: nowMs,
+            });
+          }
+        }
+
+        {
+          const taskLogMatch = pathname.match(/^\/tasks\/([^/]+)\/log$/);
+          if (taskLogMatch) {
+            const taskId = decodeURIComponent(taskLogMatch[1]);
+            const sessParam = parsedUrl.searchParams.get('session_id') || 'sess_key_details_showcase';
+            const sampleLinesByTask: Record<string, string[]> = {
+              job_e2e_fail_03: [
+                '[09:14:02.110] compiling jeikcode-daemon v7.6.0-beta.7',
+                '[09:14:21.480] running 3 tests in e2e_interrupt_fail',
+                "[09:15:07.822] thread 'interrupt_timeout_guard' panicked at crates/jeikcode-daemon/tests/e2e_interrupt_fail.rs:84:9:",
+                '[09:15:07.823] assertion `left == right` failed: expected settle grace window <= 3000ms, got 4120ms',
+                '[09:15:07.840] exit code: 101',
+              ],
+              job_restart_orphan_04: [
+                '[09:15:09.104] daemon booting recovery ledger (previous PID 38120 exited uncleanly)',
+                '[09:15:09.218] recovered task checkpoint: cargo test -p jeikcode-kernel --test journal_recovery_stress',
+                '[09:15:09.225] notice: orphan OS process not adopted across daemon restart; state marked interrupted',
+                '[09:15:09.240] log snapshot sealed after 65s elapsed',
+              ],
+              job_timeout_long_05: [
+                '[08:16:00.012] running workspace serial test suite (--test-threads=1)',
+                ...Array.from({ length: 34 }, (_, idx) => {
+                  const n = idx + 1;
+                  const min = String(16 + Math.floor((n * 3) / 2)).padStart(2, '0');
+                  const sec = String((n * 19) % 60).padStart(2, '0');
+                  return `[08:${min}:${sec}.${String((n * 73) % 900 + 100)}] test workspace::serial_suite::case_${String(n).padStart(2, '0')} ... ok (${420 + (n % 17) * 55}ms)`;
+                }),
+                '[09:11:00.044] [hard_timeout_warning] elapsed 55:00 / 60:00 hard cap approaching',
+                '[09:16:00.089] [hard_timeout] elapsed 60:00 hard timeout reached; sending process tree termination',
+                '[09:16:01.102] exit code: 124 (timed out)',
+              ],
+              svc_external_sigkill_06: [
+                '[09:13:10.008] mock_gateway listening on 0.0.0.0:18080 (workers=4)',
+                '[09:14:45.210] served 4,820 requests (0 errors)',
+                '[09:16:22.019] [external_killed] process vanished with SIGKILL (external cgroup OOM / OS kill)',
+              ],
+              svc_mock_api_02: [
+                '[09:12:40.015] telemetry_watch starting on 127.0.0.1:4173',
+                '[09:13:12.400] ingested 620 frames (p99=3.2ms)',
+                '[09:13:58.910] ingested 1,240 frames (p99=3.4ms)',
+                '[09:14:18.004] received SIGTERM from user abort request, shutting down cleanly',
+              ],
+              task_ag_fg_1: [
+                '[09:12:04.100] Compiling antigravity-kernel v0.9.4 (release)',
+                '[09:12:24.115] Promoted to foreground managed task after 20s settle window',
+                ...Array.from({ length: 30 }, (_, idx) => {
+                  const caseId = idx + 1;
+                  const sec = String((idx * 2) % 60).padStart(2, '0');
+                  return `[09:12:${sec}.${String((caseId * 131) % 900 + 100)}] [kernel-it] integration_case_${String(caseId).padStart(2, '0')} ... ok (${18 + (caseId % 11) * 7}ms)`;
+                }),
+                '[09:13:14.880] running 64 release integration cases (48/64 complete)...',
+              ],
+              task_ag_bg_2: [
+                '[09:10:02.004] VITE v6.1.0 ready in 412 ms',
+                '[09:10:02.006] Local: http://localhost:4173/',
+                ...Array.from({ length: 28 }, (_, idx) => {
+                  const seq = idx + 1;
+                  const sec = String((idx * 3) % 60).padStart(2, '0');
+                  return `[09:11:${sec}.${String((seq * 149) % 900 + 100)}] [vite] request GET /assets/chunk-${String(seq).padStart(2, '0')}.js 200 (${2 + (seq % 6)}ms)`;
+                }),
+                '[09:13:10.420] [hmr] hot update /src/components/Chat.tsx synced',
+              ],
+            };
+            const sampleLines = sampleLinesByTask[taskId] ?? [
+              '[09:12:10.002] compiling concurrency_stress benchmark harness',
+              '[09:12:30.005] promoted to managed foreground task after 20s threshold',
+              '[09:12:55.440] progress: 18/24 stress suites passed (0 deadlocks)',
+              '[09:13:34.120] test result: ok. 24 passed; 0 failed; elapsed 84.12s',
+            ];
+            const isLiveTask = taskId === 'task_ag_fg_1' || taskId === 'task_ag_bg_2';
+            const afterLine = Math.max(0, Number.parseInt(parsedUrl.searchParams.get('after_line') || '0', 10) || 0);
+            const limit = Math.max(
+              1,
+              Math.min(2000, Number.parseInt(parsedUrl.searchParams.get('limit') || '400', 10) || 400),
+            );
+            let allLines = sampleLines;
+            if (isLiveTask) {
+              let liveState = mockLiveTaskLogs.get(taskId);
+              if (!liveState) {
+                liveState = { extra: 0, lastTickAt: Date.now() };
+                mockLiveTaskLogs.set(taskId, liveState);
+              } else if (
+                afterLine >= sampleLines.length + liveState.extra &&
+                Date.now() - liveState.lastTickAt >= 1200 &&
+                liveState.extra < 80
+              ) {
+                liveState.extra += 1;
+                liveState.lastTickAt = Date.now();
+              }
+              if (liveState.extra > 0) {
+                const extraLines = Array.from({ length: liveState.extra }, (_, idx) => {
+                  const seq = idx + 1;
+                  const totalSec = 15 + idx * 2;
+                  const min = String(13 + Math.floor(totalSec / 60)).padStart(2, '0');
+                  const sec = String(totalSec % 60).padStart(2, '0');
+                  return taskId === 'task_ag_fg_1'
+                    ? `[09:${min}:${sec}.${String((seq * 137) % 900 + 100)}] [live-stream #${seq}] release_batch_${49 + (idx % 16)}/64 — passed in ${14 + (idx % 9) * 4}ms`
+                    : `[09:${min}:${sec}.${String((seq * 193) % 900 + 100)}] [vite] [hmr #${seq}] websocket ping OK (clients=1, rss=${128 + (idx % 12)}MB)`;
+                });
+                allLines = [...sampleLines, ...extraLines];
+              }
+            }
+            const sliced = allLines.slice(afterLine, afterLine + limit);
+            return sendJson({
+              task_id: taskId,
+              session_id: sessParam,
+              log_path: `F:/temp/jeikcode-${taskId}.log`,
+              lines: sliced,
+              total_lines: allLines.length,
+              next_after_line: afterLine + sliced.length,
+              running: isLiveTask,
+            });
+          }
+        }
+
+        {
+          const taskKillMatch = pathname.match(/^\/tasks\/([^/]+)\/kill$/);
+          if (taskKillMatch && req.method === 'POST') {
+            return sendJson({
+              ok: true,
+              task_id: decodeURIComponent(taskKillMatch[1]),
+              session_id: 'sess_key_details_showcase',
+              killed: 1,
+            });
           }
         }
 

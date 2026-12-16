@@ -836,6 +836,7 @@ export type SSEEvent =
       type: 'model_switch';
       provider: string;
       model: string;
+      reasoning_effort?: string | null;
       message_id: string;
       requested_at: number;
       applied_at: number;
@@ -2060,6 +2061,8 @@ export interface SessionMessage {
   elapsed_authoritative?: boolean;
   /** Display-only `Switch to <model>` marker for this assistant round. */
   switch_to?: string;
+  /** Optional reasoning effort paired with `switch_to` (e.g. `high`). */
+  switch_effort?: string | null;
   /** v5 结构化显示通知元数据（事件 id / 因果锚点 / 状态与修订号）。 */
   notice?: MessageNoticeInfo;
   /** 后台调度产生的强类型系统事件元数据（五色系统事件卡及只读隔离基准）。 */

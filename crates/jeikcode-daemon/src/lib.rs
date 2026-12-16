@@ -7531,6 +7531,8 @@ pub struct MessageInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<MessageNoticeInfo>,
     /// 后台调度产生的结构化系统事件元数据（供前端渲染对应五色系统事件卡及隔离只读交互）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7665,7 +7667,7 @@ fn annotate_model_switches(
     manager: &NativeSessionManager,
     session_id: &str,
 ) {
-    let switches = manager.applied_model_switches(session_id);
+    let switches = manager.applied_model_switch_details(session_id);
     if switches.is_empty() {
         return;
     }
@@ -7676,8 +7678,9 @@ fn annotate_model_switches(
         let Some(id) = message.id.as_deref() else {
             continue;
         };
-        if let Some(model) = switches.get(id) {
+        if let Some((model, effort)) = switches.get(id) {
             message.switch_to = Some(model.clone());
+            message.switch_effort = effort.clone();
         }
     }
 }
@@ -7882,6 +7885,7 @@ impl MessageInfo {
             elapsed_ms: msg.meta.as_ref().map(|m| m.elapsed_ms).filter(|&ms| ms > 0),
             elapsed_authoritative: None,
             switch_to: None,
+            switch_effort: None,
             notice: notice_info_from_kernel_message(msg),
             system_event: msg.system_event.clone(),
             turn_root_message_id: msg.turn_root_message_id.clone(),
@@ -16482,6 +16486,8 @@ pub enum ChatEvent {
     ModelSwitch {
         provider: String,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
         message_id: String,
         requested_at: u64,
         applied_at: u64,
@@ -17441,6 +17447,7 @@ mod chat_event_type_tests {
             CodingRuntimeEvent::ModelSwitched {
                 provider: "provider-b".into(),
                 model: "model-b".into(),
+                reasoning_effort: Some("high".into()),
                 requested_at: 10,
                 applied_at: 25,
             },
@@ -17461,6 +17468,7 @@ mod chat_event_type_tests {
         let ChatEvent::ModelSwitch {
             provider,
             model,
+            reasoning_effort,
             message_id,
             requested_at,
             applied_at,
@@ -17473,6 +17481,7 @@ mod chat_event_type_tests {
         };
         assert_eq!(provider, "provider-b");
         assert_eq!(model, "model-b");
+        assert_eq!(reasoning_effort.as_deref(), Some("high"));
         assert_eq!(message_id, "m-next");
         assert_eq!(*requested_at, 10);
         assert_eq!(*applied_at, 25);
@@ -17495,6 +17504,7 @@ mod chat_event_type_tests {
             CodingRuntimeEvent::ModelSwitched {
                 provider: "provider-b".into(),
                 model: "model-b".into(),
+                reasoning_effort: None,
                 requested_at: 10,
                 applied_at: 20,
             },
@@ -18930,6 +18940,7 @@ struct LiveToolTiming {
 struct PendingModelSwitch {
     provider: String,
     model: String,
+    reasoning_effort: Option<String>,
     requested_at: u64,
     applied_at: u64,
 }
@@ -19243,6 +19254,7 @@ impl ChatRuntimeProjector {
             CodingRuntimeEvent::ModelSwitched {
                 provider,
                 model,
+                reasoning_effort,
                 requested_at,
                 applied_at,
             } => {
@@ -19251,6 +19263,7 @@ impl ChatRuntimeProjector {
                 self.pending_model_switch = Some(PendingModelSwitch {
                     provider,
                     model,
+                    reasoning_effort,
                     requested_at,
                     applied_at,
                 });
@@ -19633,6 +19646,7 @@ impl ChatRuntimeProjector {
                     events.push(ChatEvent::ModelSwitch {
                         provider: switch.provider,
                         model: switch.model,
+                        reasoning_effort: switch.reasoning_effort,
                         message_id,
                         requested_at: switch.requested_at,
                         applied_at: switch.applied_at,
@@ -21542,6 +21556,7 @@ pub(crate) async fn process_chat_request(
             if let ChatEvent::ModelSwitch {
                 provider,
                 model,
+                reasoning_effort,
                 message_id,
                 requested_at,
                 applied_at,
@@ -21551,6 +21566,7 @@ pub(crate) async fn process_chat_request(
                     v: jeikcode_capabilities::session::MODEL_SWITCH_VERSION,
                     provider: provider.clone(),
                     model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
                     status: "applied".to_string(),
                     requested_at: *requested_at,
                     applied_at: Some(*applied_at),

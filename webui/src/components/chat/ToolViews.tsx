@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { ScrollText } from 'lucide-react';
 import { useT } from '../../settings';
 import { toolMatchesSearch } from '../../lib/canvasSearch';
 import { copyTextToClipboard } from '../../lib/clipboard';
@@ -70,15 +71,23 @@ export function ToolGroupView({ tools, search }: { tools: ToolRow[]; search: str
               </span>
             )}
             {promotedCount > 0 && (
-              <span class="tool-group-badge promoted">
+              <span
+                class="tool-group-badge promoted"
+                title={t('process.promotedSummary', { count: promotedCount })}
+                aria-label={t('process.promotedSummary', { count: promotedCount })}
+              >
                 <span class="task-kind-dot kind-promoted" aria-hidden="true" />
-                {t('process.promotedSummary', { count: promotedCount })}
+                <span class="notranslate" translate={false}>{promotedCount}</span>
               </span>
             )}
             {detachedCount > 0 && (
-              <span class="tool-group-badge detached">
+              <span
+                class="tool-group-badge detached"
+                title={t('process.detachedSummary', { count: detachedCount })}
+                aria-label={t('process.detachedSummary', { count: detachedCount })}
+              >
                 <span class="task-kind-dot kind-detached" aria-hidden="true" />
-                {t('process.detachedSummary', { count: detachedCount })}
+                <span class="notranslate" translate={false}>{detachedCount}</span>
               </span>
             )}
             {errorCount > 0 && (
@@ -386,23 +395,6 @@ export function ToolRowView({
         {diffStats && (
           <DiffStatBadge additions={diffStats.additions} deletions={diffStats.deletions} />
         )}
-        {tool.task_id && (tool.status === 'promoted' || tool.status === 'detached') && (
-          <button
-            type="button"
-            class={'tool-bg-task-pill kind-' + (tool.status === 'detached' ? 'detached' : 'promoted')}
-            title={t('tool.locateTask')}
-            onClick={(e) => {
-              e.stopPropagation();
-              taskActions?.locateTaskInDock(tool.task_id!);
-            }}
-          >
-            <span
-              class={'task-kind-dot kind-' + (tool.status === 'detached' ? 'detached' : 'promoted')}
-              aria-hidden="true"
-            />
-            <span>{tool.task_id}</span>
-          </button>
-        )}
         <ToolStatusTime tool={tool} />
         {hasDetail && (
           <span class={'tool-chevron' + (expanded ? ' expanded' : '')}>▾</span>
@@ -420,17 +412,30 @@ export function ToolRowView({
             {tool.task_id && taskActions && (
               <button
                 type="button"
-                class="tool-detail-log-btn"
+                class="tool-detail-log-btn is-icon"
+                title={t('tasks.viewLog')}
+                aria-label={t('tasks.viewLog')}
                 onClick={(e) => {
                   e.stopPropagation();
+                  let rawCommand: string | undefined;
+                  if (tool.args) {
+                    try {
+                      const parsed = JSON.parse(tool.args) as { command?: unknown };
+                      if (typeof parsed.command === 'string' && parsed.command.trim()) {
+                        rawCommand = parsed.command.trim();
+                      }
+                    } catch {
+                      // 回退到摘要展示文本
+                    }
+                  }
                   taskActions.openTaskLog({
                     taskId: tool.task_id!,
-                    command: compactDisplay.params.map((p) => p.text).join('') || undefined,
+                    command: rawCommand ?? (compactDisplay.params.map((p) => p.text).join('') || undefined),
                     kind: tool.background_kind,
                   });
                 }}
               >
-                {t('tasks.viewLog')}
+                <ScrollText size={12} />
               </button>
             )}
           </div>
