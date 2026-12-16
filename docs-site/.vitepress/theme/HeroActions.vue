@@ -11,6 +11,7 @@ import {
   mergeInstallMirrors,
   normalizeMirrorUrl,
   probeMirrorLatency,
+  resolveDefaultInstallRegion,
   savePersistedInstallSource,
   type InstallRegion,
   type MirrorPreset,
@@ -28,7 +29,7 @@ const open = ref(false)
 const mirrorMenuOpen = ref(false)
 const copied = ref<'ai' | 'unix' | 'windows' | null>(null)
 
-const region = ref<InstallRegion>(langCode.value === 'zh' ? 'china' : 'global')
+const region = ref<InstallRegion>(resolveDefaultInstallRegion(langCode.value))
 const selectedMirror = ref<string>(DEFAULT_CHINA_MIRROR)
 const customMirrors = ref<string[]>([])
 const customInput = ref('')
@@ -82,6 +83,7 @@ function selectRegion(nextRegion: InstallRegion) {
     if (!mirrorList.value.some((item) => item.url === selectedMirror.value)) {
       selectedMirror.value = DEFAULT_CHINA_MIRROR
     }
+    open.value = false
     mirrorMenuOpen.value = true
     persistSourceState()
     void runLatencyProbes()
@@ -94,6 +96,7 @@ function selectRegion(nextRegion: InstallRegion) {
 function toggleMirrorMenu() {
   mirrorMenuOpen.value = !mirrorMenuOpen.value
   if (mirrorMenuOpen.value) {
+    open.value = false
     void runLatencyProbes()
   }
 }
@@ -194,11 +197,15 @@ async function copyCommand(target: 'ai' | 'unix' | 'windows') {
 }
 
 onMounted(() => {
-  const fallbackRegion: InstallRegion = langCode.value === 'zh' ? 'china' : 'global'
-  const restored = loadPersistedInstallSource(fallbackRegion)
-  region.value = restored.region
-  selectedMirror.value = restored.selectedMirror
+  const recommendedRegion = resolveDefaultInstallRegion(langCode.value)
+  const restored = loadPersistedInstallSource(recommendedRegion)
+  const availableMirrors = mergeInstallMirrors(restored.customMirrors)
+  // 进入页面时始终按当前语种推荐下载源（简体中文 -> 中国大陆，非简体中文 -> 全球），仅恢复镜像与自定义列表。
+  region.value = recommendedRegion
   customMirrors.value = restored.customMirrors
+  selectedMirror.value = availableMirrors.some((item) => item.url === restored.selectedMirror)
+    ? restored.selectedMirror
+    : DEFAULT_CHINA_MIRROR
   if (region.value === 'china') {
     void runLatencyProbes()
   }
@@ -208,14 +215,12 @@ onMounted(() => {
 
 watch(langCode, (code) => {
   if (typeof window === 'undefined') return
-  try {
-    if (!localStorage.getItem('jeikcode_docs_install_source_v1')) {
-      region.value = code === 'zh' ? 'china' : 'global'
-      if (region.value === 'china') {
-        void runLatencyProbes()
-      }
-    }
-  } catch {}
+  // 手动或自动切换语种时同步切换推荐下载源。
+  region.value = resolveDefaultInstallRegion(code)
+  mirrorMenuOpen.value = false
+  if (region.value === 'china') {
+    void runLatencyProbes()
+  }
 })
 
 onBeforeUnmount(() => {
@@ -226,80 +231,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="rootRef" class="hero-actions">
-    <div class="hero-cta-row">
-      <div class="install-wrap">
-        <button
-          type="button"
-          class="install-trigger"
-          :aria-expanded="open"
-          aria-controls="hero-install-menu"
-          @click="toggleOpen"
-        >
-          <span>{{ m.quickInstall }}</span>
-          <span class="install-chevron" :class="{ open }" aria-hidden="true">⌄</span>
-        </button>
-
-        <div v-if="open" id="hero-install-menu" class="install-menu">
-          <div class="install-option ai-install-option">
-            <div class="install-option-head">
-              <span class="install-option-title">
-                <strong>{{ m.aiInstallTitle }}</strong>
-              </span>
-              <button type="button" @click="copyCommand('ai')">
-                {{ copied === 'ai' ? m.copied : m.copy }}
-              </button>
-            </div>
-            <p class="ai-prompt-text">{{ m.aiInstallPrompt }}</p>
-          </div>
-
-          <div class="install-option">
-            <div class="install-option-head">
-              <span class="install-option-title">
-                <strong>macOS / Linux / OpenWrt</strong>
-                <small class="install-option-note">{{ m.autoInstallHint }}</small>
-              </span>
-              <button type="button" @click="copyCommand('unix')">
-                {{ copied === 'unix' ? m.copied : m.copy }}
-              </button>
-            </div>
-            <code v-if="region === 'china'"><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">{{ commandInfo.shUrl }}</span> <span class="syntax-pipe">|</span> <span class="syntax-env">JEIKCODE_MIRROR</span>=<span class="syntax-url">"{{ commandInfo.activeMirror }}"</span> <span class="syntax-command">sh</span></code>
-            <code v-else><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">{{ commandInfo.shUrl }}</span> <span class="syntax-pipe">|</span> <span class="syntax-command">sh</span></code>
-          </div>
-
-          <div class="install-option">
-            <div class="install-option-head">
-              <span class="install-option-title">
-                <strong>Windows (PowerShell)</strong>
-                <small class="install-option-note">{{ m.autoInstallHint }}</small>
-              </span>
-              <button type="button" @click="copyCommand('windows')">
-                {{ copied === 'windows' ? m.copied : m.copy }}
-              </button>
-            </div>
-            <code v-if="region === 'china'"><span class="syntax-env">$env:JEIKCODE_MIRROR</span>=<span class="syntax-url">"{{ commandInfo.activeMirror }}"</span>; <span class="syntax-command">irm</span> <span class="syntax-url">{{ commandInfo.ps1Url }}</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
-            <code v-else><span class="syntax-command">irm</span> <span class="syntax-url">{{ commandInfo.ps1Url }}</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
-          </div>
-
-          <a class="desktop-option" :href="commandInfo.desktopUrl" target="_blank" rel="noopener noreferrer">
-            <span>
-              <strong>{{ m.desktopApp }}</strong>
-              <small>Windows · macOS · Linux</small>
-            </span>
-            <span aria-hidden="true">↓</span>
-          </a>
-
-          <a class="all-options" :href="withBase(`${prefix}/guide/installation`)">
-            {{ m.allInstallOptions }}
-            <span aria-hidden="true">→</span>
-          </a>
-        </div>
-      </div>
-
-      <a class="docs-button" :href="withBase(`${prefix}/guide/introduction`)">
-        {{ m.readDocs }}
-      </a>
-    </div>
-
     <!-- Download Source Bar (Matches Update Dialog Design) -->
     <div ref="sourceRef" class="hero-source-wrap">
       <div class="hero-source-bar">
@@ -414,6 +345,80 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="customError" class="mirror-custom-error">{{ customError }}</p>
       </div>
+    </div>
+
+    <div class="hero-cta-row">
+      <div class="install-wrap">
+        <button
+          type="button"
+          class="install-trigger"
+          :aria-expanded="open"
+          aria-controls="hero-install-menu"
+          @click="toggleOpen"
+        >
+          <span>{{ m.quickInstall }}</span>
+          <span class="install-chevron" :class="{ open }" aria-hidden="true">⌄</span>
+        </button>
+
+        <div v-if="open" id="hero-install-menu" class="install-menu">
+          <div class="install-option ai-install-option">
+            <div class="install-option-head">
+              <span class="install-option-title">
+                <strong>{{ m.aiInstallTitle }}</strong>
+              </span>
+              <button type="button" @click="copyCommand('ai')">
+                {{ copied === 'ai' ? m.copied : m.copy }}
+              </button>
+            </div>
+            <p class="ai-prompt-text">{{ m.aiInstallPrompt }}</p>
+          </div>
+
+          <div class="install-option">
+            <div class="install-option-head">
+              <span class="install-option-title">
+                <strong>macOS / Linux / OpenWrt</strong>
+                <small class="install-option-note">{{ m.autoInstallHint }}</small>
+              </span>
+              <button type="button" @click="copyCommand('unix')">
+                {{ copied === 'unix' ? m.copied : m.copy }}
+              </button>
+            </div>
+            <code v-if="region === 'china'"><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">{{ commandInfo.shUrl }}</span> <span class="syntax-pipe">|</span> <span class="syntax-env">JEIKCODE_MIRROR</span>=<span class="syntax-url">"{{ commandInfo.activeMirror }}"</span> <span class="syntax-command">sh</span></code>
+            <code v-else><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">{{ commandInfo.shUrl }}</span> <span class="syntax-pipe">|</span> <span class="syntax-command">sh</span></code>
+          </div>
+
+          <div class="install-option">
+            <div class="install-option-head">
+              <span class="install-option-title">
+                <strong>Windows (PowerShell)</strong>
+                <small class="install-option-note">{{ m.autoInstallHint }}</small>
+              </span>
+              <button type="button" @click="copyCommand('windows')">
+                {{ copied === 'windows' ? m.copied : m.copy }}
+              </button>
+            </div>
+            <code v-if="region === 'china'"><span class="syntax-env">$env:JEIKCODE_MIRROR</span>=<span class="syntax-url">"{{ commandInfo.activeMirror }}"</span>; <span class="syntax-command">irm</span> <span class="syntax-url">{{ commandInfo.ps1Url }}</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
+            <code v-else><span class="syntax-command">irm</span> <span class="syntax-url">{{ commandInfo.ps1Url }}</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
+          </div>
+
+          <a class="desktop-option" :href="commandInfo.desktopUrl" target="_blank" rel="noopener noreferrer">
+            <span>
+              <strong>{{ m.desktopApp }}</strong>
+              <small>Windows · macOS · Linux</small>
+            </span>
+            <span aria-hidden="true">↓</span>
+          </a>
+
+          <a class="all-options" :href="withBase(`${prefix}/guide/installation`)">
+            {{ m.allInstallOptions }}
+            <span aria-hidden="true">→</span>
+          </a>
+        </div>
+      </div>
+
+      <a class="docs-button" :href="withBase(`${prefix}/guide/introduction`)">
+        {{ m.readDocs }}
+      </a>
     </div>
   </div>
 </template>

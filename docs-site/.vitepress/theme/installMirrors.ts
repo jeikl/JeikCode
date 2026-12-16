@@ -29,6 +29,11 @@ export const RAW_DESKTOP_LATEST_URL =
 
 export const INSTALL_SOURCE_STORAGE_KEY = 'jeikcode_docs_install_source_v1'
 
+/** 仅简体中文自动推荐中国大陆源，其余语种自动选择全球直连。 */
+export function resolveDefaultInstallRegion(langCode: string): InstallRegion {
+  return langCode === 'zh' ? 'china' : 'global'
+}
+
 export interface PersistedInstallSource {
   region: InstallRegion
   selectedMirror: string

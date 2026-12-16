@@ -1,5 +1,6 @@
 import { defineConfig, type DefaultTheme, type LocaleSpecificConfig } from 'vitepress'
 import { LOCALE_METAS, type LocaleMeta } from './locales'
+import { buildDetectLangInlineScript } from './theme/localeDetect'
 
 const base = process.env.VITEPRESS_BASE || '/'
 
@@ -158,40 +159,7 @@ export default defineConfig({
     [
       'script',
       { id: 'detect-lang' },
-      `
-      (function() {
-        try {
-          var basePath = ${JSON.stringify(base)}.replace(/\\/+$/, '');
-          var p = window.location.pathname;
-          if (basePath && p.indexOf(basePath) === 0) {
-            p = p.slice(basePath.length) || '/';
-          }
-          if (p === '/' || p === '/index.html') {
-            var target = '';
-            var saved = localStorage.getItem('jeikcode_docs_locale');
-            if (saved === 'en') return;
-            if (saved && ['vi','zh','zh-TW','ja','ko','ru','fr','es','de','ar'].indexOf(saved) !== -1) {
-              target = saved;
-            } else {
-              var lang = (navigator.language || navigator.userLanguage || '').toLowerCase();
-              if (lang === 'zh-tw' || lang === 'zh-hk' || lang === 'zh-mo' || lang.indexOf('hant') !== -1) target = 'zh-TW';
-              else if (lang.indexOf('zh') === 0) target = 'zh';
-              else if (lang.indexOf('vi') === 0) target = 'vi';
-              else if (lang.indexOf('ja') === 0) target = 'ja';
-              else if (lang.indexOf('ko') === 0) target = 'ko';
-              else if (lang.indexOf('ru') === 0) target = 'ru';
-              else if (lang.indexOf('fr') === 0) target = 'fr';
-              else if (lang.indexOf('es') === 0) target = 'es';
-              else if (lang.indexOf('de') === 0) target = 'de';
-              else if (lang.indexOf('ar') === 0) target = 'ar';
-            }
-            if (target) {
-              window.location.replace(basePath + '/' + target + '/');
-            }
-          }
-        } catch (e) {}
-      })();
-      `,
+      buildDetectLangInlineScript(base),
     ],
   ],
 
