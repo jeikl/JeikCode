@@ -37,7 +37,10 @@
   --corner-radius-small:6px; --corner-radius-medium:10px; --corner-radius-large:14px;
   --app-sans-font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','微软雅黑','Source Han Sans SC','Noto Sans SC',sans-serif,'Apple Color Emoji','Segoe UI Emoji';
   --app-serif-font-family:'Tiempos Text','Source Serif 4','Songti SC',ui-serif,Georgia,Cambria,'Times New Roman',serif;
-  --app-monospace-font-family:ui-monospace,'SFMono-Regular','Menlo','Monaco','Courier New',monospace;
+  --app-monospace-font-family:'JetBrains Mono',ui-monospace,'SFMono-Regular',Menlo,Monaco,Consolas,'Liberation Mono','Microsoft YaHei UI','PingFang SC','Noto Sans CJK SC',monospace;
+  --app-mono-font-family:var(--app-monospace-font-family);
+  --app-font-mono:var(--app-monospace-font-family);
+  --font-mono:var(--app-monospace-font-family);
   --app-monospace-font-size:13px; --app-monospace-font-size-small:12px;
   --app-fold-font-family:'JetBrains Mono',ui-monospace,'SFMono-Regular',Menlo,Monaco,Consolas,'Liberation Mono','Microsoft YaHei UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif;
   --app-fold-bg:rgba(255, 255, 255, 0.036);
@@ -48,7 +51,7 @@
   --app-fold-fg:rgba(203, 213, 225, 0.76);
   --app-fold-fg-strong:rgba(226, 232, 240, 0.92);
   --app-fold-fg-muted:rgba(148, 163, 184, 0.72);
-  --app-fold-tool-name:#8ab4f8;
+  --app-fold-tool-name:#6da8ff;
 }
 /* Light palette — refined, low-glare eye-care matte slate (Linear, GitHub & Apple HIG inspired).
    Avoids harsh blinding pure-white canvas; uses soothing #f4f5f7 canvas + #eaecee structured surfaces
@@ -90,7 +93,7 @@
   --app-fold-fg:#475569;
   --app-fold-fg-strong:#1e293b;
   --app-fold-fg-muted:#64748b;
-  --app-fold-tool-name:#3b5ea8;
+  --app-fold-tool-name:#1e40af;
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']):not([data-theme='light']) {
@@ -130,7 +133,7 @@
     --app-fold-fg:#475569;
     --app-fold-fg-strong:#1e293b;
     --app-fold-fg-muted:#64748b;
-    --app-fold-tool-name:#3b5ea8;
+    --app-fold-tool-name:#1e40af;
   }
 }
 

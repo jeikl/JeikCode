@@ -21,7 +21,9 @@ use jeikcode_capabilities::tools::bash_runtime::BashRuntimeState;
 use jeikcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
 use jeikcode_kernel::agent::AgentHandle;
 use jeikcode_kernel::checkpoint::CompactionCheckpointError;
-use jeikcode_kernel::event::{AgentCommand, AgentEvent, RequestId, StopReason};
+use jeikcode_kernel::event::{
+    AgentCommand, AgentEvent, RequestId, StopReason, VisibleSystemEventInput,
+};
 pub use jeikcode_kernel::message::CompactTrigger;
 use jeikcode_kernel::message::{
     CompactionStrategy, CompactionView, Conversation, ImageContent, Message, MessageMeta, Role,
@@ -69,6 +71,11 @@ pub enum CodingRuntimeEvent {
     /// A compaction attempt reached exactly one terminal state.
     CompactionFinished {
         completion: CompactionCompletion,
+    },
+    /// Turn entered or left an API-idle suspended sleep state (`held_turn` State B
+    /// waiting on background tasks or `/loop` wakeup timer).
+    TurnSleepChanged {
+        sleeping: bool,
     },
     /// Exactly-once runtime terminal on the native event stream.
     RuntimeStopped(RuntimeExit),
@@ -2909,7 +2916,7 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut goal: Option<GoalState> = None;
         let mut loop_state: Option<LoopState> = None;
         let mut pending_wakeup: Option<WakeupRequest> = None;
-        let mut held_turn: Option<(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)> = None;
+        let mut held_turn = HeldTurnSlot::default();
         let mut active_turn_root_message_id: Option<String> = None;
         let mut pulse_scheduler_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut next_turn_id = 0u64;
@@ -3304,7 +3311,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                     }
                     if let Some(reason) = finish_reason {
-                        if let Some((turn_id, _held_reason, snapshot, stats)) = held_turn.take() {
+                        if let Some((turn_id, _held_reason, snapshot, stats)) =
+                            held_turn.take(&runtime_event_tx)
+                        {
                             active_turn = None;
                             active_turn_root_message_id = None;
                             // GoalResult::Met keeps the goal registered (phase=Satisfied);
@@ -3325,7 +3334,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 turn_root_message_id: None,
                             },
                         ) {
-                            held_turn = None;
+                            held_turn.clear(&runtime_event_tx);
                             terminal_reason = None;
                             turn_stats = RuntimeTurnStats::default();
                         } else {
@@ -3341,7 +3350,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
                                 "goal stopped: continuation dispatch failed".into(),
                             ));
-                            if let Some((turn_id, _held_reason, snapshot, stats)) = held_turn.take() {
+                            if let Some((turn_id, _held_reason, snapshot, stats)) =
+                                held_turn.take(&runtime_event_tx)
+                            {
                                 active_turn = None;
                                 active_turn_root_message_id = None;
                                 terminal_reason = None;
@@ -3378,7 +3389,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                         }
                         if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
-                        if let Some((turn_id, _held_reason, snapshot, stats)) = held_turn.take() {
+                        if let Some((turn_id, _held_reason, snapshot, stats)) =
+                            held_turn.take(&runtime_event_tx)
+                        {
                             active_turn = None;
                             active_turn_root_message_id = None;
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
@@ -3396,7 +3409,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                         }
                         if send_agent_command(&agent, AgentCommand::SendMessage { text: wakeup.prompt, images: vec![] }) {
-                            held_turn = None;
+                            held_turn.clear(&runtime_event_tx);
                             terminal_reason = None;
                             turn_stats = RuntimeTurnStats::default();
                         } else {
@@ -3413,7 +3426,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
                                 "loop stopped: continuation dispatch failed".into(),
                             ));
-                            if let Some((turn_id, _held_reason, snapshot, stats)) = held_turn.take() {
+                            if let Some((turn_id, _held_reason, snapshot, stats)) =
+                                held_turn.take(&runtime_event_tx)
+                            {
                                 active_turn = None;
                                 active_turn_root_message_id = None;
                                 terminal_reason = None;
@@ -3436,23 +3451,29 @@ fn spawn_runtime_owner_with_optional_agent(
                         .as_ref()
                         .map(|runtime| Arc::clone(&runtime.parts.task_coordinator))
                     {
+                        if coord.has_draining_exit_tasks() || coord.has_running_promoted() {
+                            for _ in 0..3 {
+                                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                if !coord.has_draining_exit_tasks() {
+                                    break;
+                                }
+                            }
+                        }
+                        while task_wakeup_rx.try_recv().is_ok() {}
                         let drained = coord.clear_held_turn_and_drain();
-                        if !drained.is_empty() {
-                            let (text, meta) = TaskCoordinator::format_interrupt_message(&drained);
-                            if send_agent_command(
-                                &agent,
-                                AgentCommand::SendSyntheticMessage {
-                                    text,
-                                    system_event: Some(meta),
-                                    turn_root_message_id: active_turn_root_message_id.clone(),
-                                },
-                            ) {
-                                held_turn = None;
+                        if let Some(cmd) = build_system_events_command(
+                            &drained,
+                            active_turn_root_message_id.clone(),
+                        ) {
+                            if send_agent_command(&agent, cmd) {
+                                held_turn.clear(&runtime_event_tx);
                                 terminal_reason = None;
                                 turn_stats = RuntimeTurnStats::default();
                             } else {
                                 agent_available = false;
-                                if let Some((turn_id, _held_reason, snapshot, stats)) = held_turn.take() {
+                                if let Some((turn_id, _held_reason, snapshot, stats)) =
+                                    held_turn.take(&runtime_event_tx)
+                                {
                                     active_turn = None;
                                     active_turn_root_message_id = None;
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
@@ -3470,7 +3491,9 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                             }
                         } else if !coord.has_running_promoted() && goal.is_none() && loop_state.is_none() {
-                            if let Some((turn_id, reason, snapshot, stats)) = held_turn.take() {
+                            if let Some((turn_id, reason, snapshot, stats)) =
+                                held_turn.take(&runtime_event_tx)
+                            {
                                 active_turn = None;
                                 active_turn_root_message_id = None;
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
@@ -3737,29 +3760,24 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                             }
                         }
-                        let was_held_turn = held_turn.take().is_some();
-                        let (mut merged_context, mut context_system_event) = if was_held_turn {
+                        let was_held_turn = held_turn.take(&runtime_event_tx).is_some();
+                        let mut merged_context = recovery_context;
+                        let mut context_system_event = None;
+                        let mut extra_context_system_events: Vec<VisibleSystemEventInput> =
+                            Vec::new();
+                        if was_held_turn {
                             terminal_reason = None;
                             let drained = resources
                                 .as_ref()
                                 .map(|r| r.parts.task_coordinator.clear_held_turn_and_drain())
                                 .unwrap_or_default();
-                            if drained.is_empty() {
-                                (recovery_context, None)
-                            } else {
-                                let (ev_text, ev_meta) =
-                                    TaskCoordinator::format_interrupt_message(&drained);
-                                let merged = match recovery_context {
-                                    Some(rc) if !rc.trim().is_empty() => {
-                                        format!("{rc}\n\n{ev_text}")
-                                    }
-                                    _ => ev_text,
-                                };
-                                (Some(merged), Some(ev_meta))
-                            }
-                        } else {
-                            (recovery_context, None)
-                        };
+                            merge_interrupts_into_user_context(
+                                &drained,
+                                &mut merged_context,
+                                &mut context_system_event,
+                                &mut extra_context_system_events,
+                            );
+                        }
                         if starting_new_turn && !was_held_turn {
                             if let Some(runtime) = resources.as_ref() {
                                 if let Some((ledger_path, boot_id)) =
@@ -3780,15 +3798,12 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 &closed,
                                                 dropped,
                                             );
-                                            let (ev_text, ev_meta) =
-                                                TaskCoordinator::format_interrupt_message(&events);
-                                            merged_context = Some(match merged_context {
-                                                Some(rc) if !rc.trim().is_empty() => {
-                                                    format!("{rc}\n\n{ev_text}")
-                                                }
-                                                _ => ev_text,
-                                            });
-                                            context_system_event = Some(ev_meta);
+                                            merge_interrupts_into_user_context(
+                                                &events,
+                                                &mut merged_context,
+                                                &mut context_system_event,
+                                                &mut extra_context_system_events,
+                                            );
                                         }
                                     }
                                 }
@@ -3893,6 +3908,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let command = if was_held_turn
                             || is_steer
                             || context_system_event.is_some()
+                            || !extra_context_system_events.is_empty()
                             || explicit_input_display.is_some()
                             || input.text != raw_display_text
                         {
@@ -3902,6 +3918,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 message_id: input.id,
                                 context: merged_context.take(),
                                 context_system_event,
+                                extra_context_system_events,
                                 display_text: Some(raw_display_text),
                                 is_steer,
                                 turn_root_message_id: active_turn_root_message_id.clone(),
@@ -4281,7 +4298,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         if !native_protocol || request_generation != generation || !agent_available {
                             let _ = done.send(Err(RuntimeError::Unavailable));
-                        } else if let Some((turn_id, _, snapshot, stats)) = held_turn.take() {
+                        } else if let Some((turn_id, _, snapshot, stats)) =
+                            held_turn.take(&runtime_event_tx)
+                        {
                             if let Some(runtime) = resources.as_ref() {
                                 let drained =
                                     runtime.parts.task_coordinator.clear_held_turn_and_drain();
@@ -4432,7 +4451,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             .send(CodingRuntimeEvent::GoalChanged(state.progress()));
                         pending_wakeup = None;
 
-                        if let Some((turn_id, _, snapshot, stats)) = held_turn.take() {
+                        if let Some((turn_id, _, snapshot, stats)) =
+                            held_turn.take(&runtime_event_tx)
+                        {
                             if let Some(runtime) = resources.as_ref() {
                                 runtime.parts.task_coordinator.clear_held_turn_and_drain();
                             }
@@ -6006,7 +6027,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             current.finish(GoalTerminal::Cancelled, "cleared by user");
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(current.progress()));
                         }
-                        if let Some((turn_id, _, snapshot, stats)) = held_turn.take() {
+                        if let Some((turn_id, _, snapshot, stats)) =
+                            held_turn.take(&runtime_event_tx)
+                        {
                             if let Some(runtime) = resources.as_ref() {
                                 runtime.parts.task_coordinator.clear_held_turn_and_drain();
                             }
@@ -6084,7 +6107,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
                         pending_wakeup = None;
-                        if let Some((turn_id, _, snapshot, stats)) = held_turn.take() {
+                        if let Some((turn_id, _, snapshot, stats)) =
+                            held_turn.take(&runtime_event_tx)
+                        {
                             if let Some(runtime) = resources.as_ref() {
                                 runtime.parts.task_coordinator.clear_held_turn_and_drain();
                             }
@@ -6257,7 +6282,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             pending_requests.clear();
                             pending_wakeup = None;
                             terminal_reason = None;
-                            held_turn = None;
+                            held_turn.clear(&runtime_event_tx);
                             if let Some(mut state) = goal.take() {
                                 state.cancel.cancel();
                                 state.finish(
@@ -6678,7 +6703,10 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 )
                                                 .ok()
                                             });
-                                            held_turn = Some((turn_id, reason, snapshot.clone(), stats));
+                                            held_turn.enter_controller_hold(
+                                                (turn_id, reason, snapshot.clone(), stats),
+                                                &runtime_event_tx,
+                                            );
                                             let tx = goal_eval_tx.clone();
                                             if let Some(provider) = provider {
                                                 tokio::spawn(async move {
@@ -6716,7 +6744,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                                     state.last_reason.as_deref().unwrap_or("round failed"),
                                                     &state.condition,
                                                 );
-                                                held_turn = None;
+                                                held_turn.clear(&runtime_event_tx);
                                                 if send_agent_command(
                                                     &agent,
                                                     AgentCommand::SendSyntheticMessage {
@@ -6768,7 +6796,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                                     "paused after repeated provider/timeout failures; check provider/network status, or run /compact if the context is full, then send a message to continue",
                                                 );
                                                 keep_goal_registered = true;
-                                                held_turn = None;
+                                                held_turn.clear(&runtime_event_tx);
                                                 completion_reason = StopReason::ProviderError;
                                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning("goal paused after repeated provider/timeout failures — check provider/network status, or run /compact if context is full, then continue".into()));
@@ -6796,7 +6824,10 @@ fn spawn_runtime_owner_with_optional_agent(
                                                         _ = cancel.cancelled() => {}
                                                     }
                                                 });
-                                                held_turn = Some((turn_id, reason, snapshot, stats));
+                                                held_turn.enter_controller_hold(
+                                                    (turn_id, reason, snapshot, stats),
+                                                    &runtime_event_tx,
+                                                );
                                                 continue;
                                             }
                                             state.active = false;
@@ -6833,57 +6864,48 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 }
                                                 match coord.try_enter_held_turn() {
                                                     Ok(()) => {
-                                                        held_turn = Some((
-                                                            turn_id,
-                                                            reason,
-                                                            snapshot.clone(),
-                                                            stats,
-                                                        ));
+                                                        held_turn.enter_sleep(
+                                                            (turn_id, reason, snapshot.clone(), stats),
+                                                            &runtime_event_tx,
+                                                        );
                                                         continue;
                                                     }
                                                     Err(drained) if !drained.is_empty() => {
-                                                        let (text, meta) =
-                                                            TaskCoordinator::format_interrupt_message(
+                                                        if let Some(cmd) =
+                                                            build_system_events_command(
                                                                 &drained,
-                                                            );
-                                                        if send_agent_command(
-                                                            &agent,
-                                                            AgentCommand::SendSyntheticMessage {
-                                                                text,
-                                                                system_event: Some(meta),
-                                                                turn_root_message_id:
-                                                                    active_turn_root_message_id
-                                                                        .clone(),
-                                                            },
-                                                        ) {
-                                                            held_turn = None;
-                                                            terminal_reason = None;
-                                                            turn_stats =
-                                                                RuntimeTurnStats::default();
-                                                            continue;
-                                                        } else {
-                                                            agent_available = false;
-                                                            active_turn = None;
-                                                            active_turn_root_message_id = None;
-                                                            let _ = runtime_event_tx.send(
-                                                                CodingRuntimeEvent::TurnFinished(
-                                                                    TurnCompletion::Completed {
-                                                                        turn_id,
-                                                                        reason: StopReason::ProviderError,
-                                                                        snapshot,
-                                                                        stats,
-                                                                    },
-                                                                ),
-                                                            );
-                                                            controls.state.store(
-                                                                runtime_phase_state(
-                                                                    generation,
-                                                                    RuntimePhase::Failed,
-                                                                ),
-                                                                Ordering::Release,
-                                                            );
-                                                            continue;
+                                                                active_turn_root_message_id.clone(),
+                                                            )
+                                                        {
+                                                            if send_agent_command(&agent, cmd) {
+                                                                held_turn.clear(&runtime_event_tx);
+                                                                terminal_reason = None;
+                                                                turn_stats =
+                                                                    RuntimeTurnStats::default();
+                                                                continue;
+                                                            }
                                                         }
+                                                        agent_available = false;
+                                                        active_turn = None;
+                                                        active_turn_root_message_id = None;
+                                                        let _ = runtime_event_tx.send(
+                                                            CodingRuntimeEvent::TurnFinished(
+                                                                TurnCompletion::Completed {
+                                                                    turn_id,
+                                                                    reason: StopReason::ProviderError,
+                                                                    snapshot,
+                                                                    stats,
+                                                                },
+                                                            ),
+                                                        );
+                                                        controls.state.store(
+                                                            runtime_phase_state(
+                                                                generation,
+                                                                RuntimePhase::Failed,
+                                                            ),
+                                                            Ordering::Release,
+                                                        );
+                                                        continue;
                                                     }
                                                     Err(_) => {}
                                                 }
@@ -7398,6 +7420,8 @@ fn spawn_pulse_scheduler(
                 }
             }
 
+            let mut pending_batch: Vec<InterruptEvent> = Vec::new();
+
             // 2. 硬超时前 120s 一次性临界预警
             for t in &snapshot_now {
                 if t.kill.is_cancelled() || t.warning_sent || t.hard_limit_secs <= 180 {
@@ -7433,7 +7457,7 @@ fn spawn_pulse_scheduler(
                             summary.push('\n');
                         }
                     }
-                    let ev = InterruptEvent {
+                    pending_batch.push(InterruptEvent {
                         task_id: t.task_id.clone(),
                         kind: t.kind,
                         event_kind: SystemEventKind::HardTimeoutWarning,
@@ -7449,12 +7473,11 @@ fn spawn_pulse_scheduler(
                             format_duration_compact(remaining)
                         )),
                         is_terminal: false,
-                    };
-                    coord.push_interrupt_blocking_gate(ev).await;
+                    });
                 }
             }
 
-            // 3. 120s -> 240s 梯度保活进度巡检
+            // 3. 120s -> 240s 梯度保活进度巡检（整批并行采样后原子投递，绝不拆成多次单任务唤醒）
             if coord
                 .next_pulse_deadline()
                 .is_some_and(|d| std::time::Instant::now() >= d)
@@ -7466,48 +7489,116 @@ fn spawn_pulse_scheduler(
                     .collect();
                 if !active_promoted.is_empty() {
                     coord.advance_pulse_after_emit();
-                    for t in active_promoted {
-                        let elapsed = t.started_at.elapsed().as_secs();
-                        let live = bash_runtime.find_live_bash_by_task_id(&t.task_id);
-                        let log_path = live
-                            .as_ref()
-                            .and_then(|l| l.log_path())
-                            .or_else(|| t.log_path.clone());
-                        let (prev_line, total_lines, tail) = live
-                            .as_ref()
-                            .map(|l| l.delta_tail_since_last_report(8))
-                            .unwrap_or((0, 0, Vec::new()));
-                        let vitals = bash_runtime.sample_pulse_vitals(&t.task_id).await;
-                        let (progress_summary, summary_text) = format_pulse_progress_summary(
-                            &t.task_id,
-                            &t.command,
-                            elapsed,
-                            t.pid,
-                            log_path.as_deref(),
-                            prev_line,
-                            total_lines,
-                            &tail,
-                            vitals.as_ref(),
-                        );
-                        let ev = InterruptEvent {
-                            task_id: t.task_id.clone(),
-                            kind: t.kind,
-                            event_kind: SystemEventKind::ProgressPulse,
-                            command: t.command.clone(),
-                            exit_code: None,
-                            duration_secs: elapsed,
-                            log_path,
-                            summary_text,
-                            error_snippet: None,
-                            progress_summary: Some(progress_summary),
-                            is_terminal: false,
-                        };
-                        coord.push_interrupt_blocking_gate(ev).await;
+                    let mut probes = tokio::task::JoinSet::new();
+                    for (idx, t) in active_promoted.into_iter().enumerate() {
+                        let bash_rt = Arc::clone(&bash_runtime);
+                        probes.spawn(async move {
+                            let elapsed = t.started_at.elapsed().as_secs();
+                            let live = bash_rt.find_live_bash_by_task_id(&t.task_id);
+                            let log_path = live
+                                .as_ref()
+                                .and_then(|l| l.log_path())
+                                .or_else(|| t.log_path.clone());
+                            let (prev_line, total_lines, tail) = live
+                                .as_ref()
+                                .map(|l| l.delta_tail_since_last_report(8))
+                                .unwrap_or((0, 0, Vec::new()));
+                            let vitals = bash_rt.sample_pulse_vitals(&t.task_id).await;
+                            let (progress_summary, summary_text) = format_pulse_progress_summary(
+                                &t.task_id,
+                                &t.command,
+                                elapsed,
+                                t.pid,
+                                log_path.as_deref(),
+                                prev_line,
+                                total_lines,
+                                &tail,
+                                vitals.as_ref(),
+                            );
+                            let ev = InterruptEvent {
+                                task_id: t.task_id.clone(),
+                                kind: t.kind,
+                                event_kind: SystemEventKind::ProgressPulse,
+                                command: t.command.clone(),
+                                exit_code: None,
+                                duration_secs: elapsed,
+                                log_path,
+                                summary_text,
+                                error_snippet: None,
+                                progress_summary: Some(progress_summary),
+                                is_terminal: false,
+                            };
+                            (idx, t, ev)
+                        });
                     }
+                    let mut sampled: Vec<(usize, InterruptEvent)> = Vec::new();
+                    while let Some(joined) = probes.join_next().await {
+                        if let Ok((idx, t, ev)) = joined {
+                            if !t.kill.is_cancelled() && coord.is_task_running(&t.task_id) {
+                                sampled.push((idx, ev));
+                            }
+                        }
+                    }
+                    sampled.sort_by_key(|(idx, _)| *idx);
+                    pending_batch.extend(sampled.into_iter().map(|(_, ev)| ev));
                 }
+            }
+
+            if !pending_batch.is_empty() {
+                coord
+                    .push_interrupt_batch_blocking_gate(pending_batch)
+                    .await;
             }
         }
     })
+}
+
+fn build_system_events_command(
+    events: &[InterruptEvent],
+    turn_root_message_id: Option<String>,
+) -> Option<AgentCommand> {
+    let mut formatted = TaskCoordinator::format_interrupt_messages(events);
+    match formatted.len() {
+        0 => None,
+        1 => {
+            let (text, meta) = formatted.pop().unwrap();
+            Some(AgentCommand::SendSyntheticMessage {
+                text,
+                system_event: Some(meta),
+                turn_root_message_id,
+            })
+        }
+        _ => Some(AgentCommand::SendSystemEvents {
+            events: formatted
+                .into_iter()
+                .map(|(text, system_event)| VisibleSystemEventInput { text, system_event })
+                .collect(),
+            turn_root_message_id,
+        }),
+    }
+}
+
+fn merge_interrupts_into_user_context(
+    events: &[InterruptEvent],
+    merged_context: &mut Option<String>,
+    context_system_event: &mut Option<jeikcode_kernel::task_coordinator::SystemEventMeta>,
+    extra_context_system_events: &mut Vec<VisibleSystemEventInput>,
+) {
+    let mut formatted = TaskCoordinator::format_interrupt_messages(events);
+    if formatted.is_empty() {
+        return;
+    }
+    let (first_text, first_meta) = formatted.remove(0);
+    *merged_context = Some(match merged_context.take() {
+        Some(rc) if !rc.trim().is_empty() => format!("{rc}\n\n{first_text}"),
+        _ => first_text,
+    });
+    *context_system_event = Some(first_meta);
+    extra_context_system_events.extend(
+        formatted
+            .into_iter()
+            .map(|(text, system_event)| VisibleSystemEventInput { text, system_event }),
+    );
 }
 
 fn bind_and_spawn_pulse_scheduler(
@@ -8469,6 +8560,65 @@ fn finish_stopped_native_turn(
     *terminal_reason = None;
 }
 
+#[derive(Default)]
+struct HeldTurnSlot {
+    inner: Option<(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)>,
+    sleeping: bool,
+}
+
+impl HeldTurnSlot {
+    fn is_some(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    fn is_none(&self) -> bool {
+        self.inner.is_none()
+    }
+
+    fn as_ref(&self) -> Option<&(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)> {
+        self.inner.as_ref()
+    }
+
+    fn set_sleeping(&mut self, sleeping: bool, tx: &RuntimeEventEmitter) {
+        if self.sleeping != sleeping {
+            self.sleeping = sleeping;
+            let _ = tx.send(CodingRuntimeEvent::TurnSleepChanged { sleeping });
+        }
+    }
+
+    fn enter_sleep(
+        &mut self,
+        value: (u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats),
+        tx: &RuntimeEventEmitter,
+    ) {
+        self.inner = Some(value);
+        self.set_sleeping(true, tx);
+    }
+
+    /// Hold turn for `/goal` evaluation or `/loop` wakeup timer without emitting task-sleep UI state.
+    fn enter_controller_hold(
+        &mut self,
+        value: (u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats),
+        tx: &RuntimeEventEmitter,
+    ) {
+        self.set_sleeping(false, tx);
+        self.inner = Some(value);
+    }
+
+    fn take(
+        &mut self,
+        tx: &RuntimeEventEmitter,
+    ) -> Option<(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)> {
+        self.set_sleeping(false, tx);
+        self.inner.take()
+    }
+
+    fn clear(&mut self, tx: &RuntimeEventEmitter) {
+        self.set_sleeping(false, tx);
+        self.inner = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fail_close_after_stopped_persistence(
     report: &StopReport,
@@ -8476,7 +8626,7 @@ fn fail_close_after_stopped_persistence(
     goal: &mut Option<GoalState>,
     loop_state: &mut Option<LoopState>,
     pending_wakeup: &mut Option<WakeupRequest>,
-    held_turn: &mut Option<(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)>,
+    held_turn: &mut HeldTurnSlot,
     active_turn: &mut Option<u64>,
     terminal_reason: &mut Option<StopReason>,
     turn_stats: &mut RuntimeTurnStats,
@@ -8488,6 +8638,7 @@ fn fail_close_after_stopped_persistence(
     runtime_event_tx: &RuntimeEventEmitter,
 ) -> Option<RuntimeError> {
     let error = report.persistence_failure.as_ref()?;
+    held_turn.clear(runtime_event_tx);
     finish_stopped_native_turn(
         report,
         resources,
@@ -8516,7 +8667,6 @@ fn fail_close_after_stopped_persistence(
         runtime.loop_active.store(false, Ordering::Release);
     }
     *pending_wakeup = None;
-    *held_turn = None;
     *active_turn = None;
     *terminal_reason = None;
     *agent_available = false;
@@ -8542,7 +8692,7 @@ fn fail_close_after_forced_provider_stop(
     goal: &mut Option<GoalState>,
     loop_state: &mut Option<LoopState>,
     pending_wakeup: &mut Option<WakeupRequest>,
-    held_turn: &mut Option<(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)>,
+    held_turn: &mut HeldTurnSlot,
     active_turn: &mut Option<u64>,
     terminal_reason: &mut Option<StopReason>,
     turn_stats: &mut RuntimeTurnStats,
@@ -8555,6 +8705,7 @@ fn fail_close_after_forced_provider_stop(
 ) {
     *conversation_revision =
         (*conversation_revision).wrapping_add(u64::from(active_turn.is_some()));
+    held_turn.clear(runtime_event_tx);
     let unavailable = RuntimeError::SnapshotUnavailable(message.to_string());
     for waiter in snapshot_waiters.drain(..) {
         let _ = waiter.send(Err(unavailable.clone()));
@@ -8589,7 +8740,6 @@ fn fail_close_after_forced_provider_stop(
         runtime.loop_active.store(false, Ordering::Release);
     }
     *pending_wakeup = None;
-    *held_turn = None;
     *terminal_reason = None;
     *agent_available = false;
     state.store(
@@ -8608,7 +8758,7 @@ fn cancel_controllers_and_finish_held(
     goal: &mut Option<GoalState>,
     loop_state: &mut Option<LoopState>,
     pending_wakeup: &mut Option<WakeupRequest>,
-    held_turn: &mut Option<(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)>,
+    held_turn: &mut HeldTurnSlot,
     active_turn: &mut Option<u64>,
     terminal_reason: &mut Option<StopReason>,
     loop_active: Option<&std::sync::atomic::AtomicBool>,
@@ -8634,7 +8784,7 @@ fn cancel_controllers_and_finish_held(
         loop_active.store(false, Ordering::Release);
     }
     *pending_wakeup = None;
-    if let Some((turn_id, _, snapshot, stats)) = held_turn.take() {
+    if let Some((turn_id, _, snapshot, stats)) = held_turn.take(runtime_event_tx) {
         *active_turn = None;
         *terminal_reason = None;
         let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
@@ -16180,10 +16330,15 @@ anchored summary
             })
             .unwrap();
 
-        // 等待短窗口确认状态 B 拦截了 TurnFinished（保持在 held_turn 挂起态）。
+        // 等待短窗口确认状态 B 拦截了 TurnFinished（保持在 held_turn 挂起态），
+        // 且已发出 TurnSleepChanged { sleeping: true }。
+        let mut saw_sleep_enter = false;
         let unexpected = tokio::time::timeout(std::time::Duration::from_millis(80), async {
             loop {
                 match runtime_events.recv().await {
+                    Some(CodingRuntimeEvent::TurnSleepChanged { sleeping: true }) => {
+                        saw_sleep_enter = true;
+                    }
                     Some(CodingRuntimeEvent::TurnFinished(c)) => break Some(c),
                     Some(_) => {}
                     None => break None,
@@ -16194,6 +16349,10 @@ anchored summary
         assert!(
             unexpected.is_err(),
             "held_turn 期间不得提前发出 TurnFinished"
+        );
+        assert!(
+            saw_sleep_enter,
+            "进入 held_turn 时必须发出 TurnSleepChanged(true)"
         );
 
         coord
@@ -16230,6 +16389,19 @@ anchored summary
             }
             other => panic!("expected SendSyntheticMessage with meta, got {other:?}"),
         }
+
+        let mut saw_sleep_exit = false;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(ev) = runtime_events.recv().await {
+                if matches!(ev, CodingRuntimeEvent::TurnSleepChanged { sleeping: false }) {
+                    saw_sleep_exit = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("唤醒退出 held_turn 时必须发出 TurnSleepChanged(false)");
+        assert!(saw_sleep_exit);
 
         handle.shutdown().await.unwrap();
     }
@@ -16377,10 +16549,14 @@ anchored summary
         );
 
         let mut saw_cancelled_turn = false;
+        let mut saw_sleep_exit = false;
         let mut saw_interrupted_compaction = false;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(ev) = runtime_events.recv().await {
                 match ev {
+                    CodingRuntimeEvent::TurnSleepChanged { sleeping: false } => {
+                        saw_sleep_exit = true;
+                    }
                     CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
                         reason: StopReason::Cancelled,
                         ..
@@ -16400,6 +16576,10 @@ anchored summary
         .await
         .expect("State E Cancel 未发出 TurnFinished(Cancelled)");
         assert!(saw_cancelled_turn);
+        assert!(
+            saw_sleep_exit,
+            "State E Cancel 离开 held_turn 前必须发出 TurnSleepChanged(false)"
+        );
         assert!(
             !saw_interrupted_compaction,
             "State E Cancel 不得打断进行中的预压缩"
@@ -16430,6 +16610,110 @@ anchored summary
             .await,
             Ok(CompactionCompletion::Completed(ref outcome)) if outcome.committed
         ));
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn held_turn_concurrent_draining_exits_coalesce_into_single_wakeup() {
+        let (handle, mut kernel_commands, kernel_events, _runtime_events, coord, _adapter) =
+            sentry_test_runtime().await;
+        coord.register_task(tracked_entry(
+            "job_conc_1",
+            jeikcode_kernel::tool::TaskKind::PromotedForeground,
+        ));
+        coord.register_task(tracked_entry(
+            "job_conc_2",
+            jeikcode_kernel::tool::TaskKind::PromotedForeground,
+        ));
+
+        handle
+            .submit(UserInput {
+                id: Some("root-conc".into()),
+                text: "run two tasks".into(),
+                images: vec![],
+                display_text: None,
+            })
+            .await
+            .unwrap();
+        let _ = kernel_commands.recv().await;
+
+        kernel_events
+            .send(AgentEvent::TurnComplete {
+                reason: StopReason::Stopped,
+            })
+            .unwrap();
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::Snapshot)
+        ));
+        kernel_events
+            .send(AgentEvent::Snapshot {
+                snapshot: SessionSnapshot::new(vec![Message::assistant("waiting", vec![])]),
+            })
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // 两项任务同时进入退出态，第一项完成写通知时第二项仍在 DrainingExit。
+        assert!(coord.claim_task_exit("job_conc_1"));
+        assert!(coord.claim_task_exit("job_conc_2"));
+
+        coord
+            .push_interrupt_blocking_gate(InterruptEvent {
+                task_id: "job_conc_1".into(),
+                kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                event_kind: SystemEventKind::TaskFailed,
+                command: "sleep 600 # A".into(),
+                exit_code: Some(1),
+                duration_secs: 600,
+                log_path: Some("/tmp/job_conc_1.log".into()),
+                summary_text: "- Task [job_conc_1] failed (Exit Code 1)".into(),
+                error_snippet: None,
+                progress_summary: None,
+                is_terminal: true,
+            })
+            .await;
+
+        let coord_delayed = Arc::clone(&coord);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+            coord_delayed
+                .push_interrupt_blocking_gate(InterruptEvent {
+                    task_id: "job_conc_2".into(),
+                    kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                    event_kind: SystemEventKind::TaskCompleted,
+                    command: "sleep 600 # B".into(),
+                    exit_code: Some(0),
+                    duration_secs: 600,
+                    log_path: Some("/tmp/job_conc_2.log".into()),
+                    summary_text: "- Task [job_conc_2] completed (Exit Code 0)".into(),
+                    error_snippet: None,
+                    progress_summary: None,
+                    is_terminal: true,
+                })
+                .await;
+        });
+
+        let wakeup_cmd =
+            tokio::time::timeout(std::time::Duration::from_secs(2), kernel_commands.recv())
+                .await
+                .expect("coalesced wakeup must fire");
+        match wakeup_cmd {
+            Some(AgentCommand::SendSystemEvents {
+                events,
+                turn_root_message_id: Some(root),
+            }) => {
+                assert_eq!(root, "root-conc");
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].system_event.kind, SystemEventKind::TaskFailed);
+                assert_eq!(events[1].system_event.kind, SystemEventKind::TaskCompleted);
+            }
+            other => panic!("expected coalesced SendSystemEvents batch, got {other:?}"),
+        }
+        assert!(
+            kernel_commands.try_recv().is_err(),
+            "must not fire a second separate wakeup command"
+        );
 
         handle.shutdown().await.unwrap();
     }

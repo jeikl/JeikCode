@@ -7,6 +7,7 @@ import { formatTurnElapsed } from '../../lib/turnTimer';
 import type { TodoItem } from '../../lib/todos';
 import type { ToolRow } from '../../lib/toolRows';
 import { copyTextToClipboard } from '../../lib/clipboard';
+import { resolveInlineStatusMode } from '../../lib/compactionPhase';
 import { showToast } from '../Toast';
 import { Markdown } from '../Markdown';
 import { ReasoningBlock } from './ReasoningBlock';
@@ -15,6 +16,7 @@ import { ToolGroupView } from './ToolViews';
 import { NoticeCard } from './NoticeCard';
 import { ElapsedBadge } from './ElapsedBadge';
 import { LiveElapsedText } from './LiveElapsedText';
+import { statusLabelForMode } from './StatusRow';
 import { highlightText } from './highlight';
 import { messageHasTools, messageText } from './messageText';
 import type { CanvasRecord as Message } from '../../lib/canvas/records';
@@ -86,6 +88,7 @@ function assistantMessagePropsEqual(prev: any, next: any): boolean {
     && prev.busy === next.busy
     && prev.isLastInTurn === next.isLastInTurn
     && prev.isCompacting === next.isCompacting
+    && prev.isSleeping === next.isSleeping
     && prev.isActiveSearchMatch === next.isActiveSearchMatch
     && prev.timeLabel === next.timeLabel
     && prev.timeFull === next.timeFull
@@ -121,6 +124,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   liveElapsedMs,
   turnTotalMs,
   isCompacting,
+  isSleeping,
   search,
   isActiveSearchMatch,
   onRegenerate,
@@ -145,6 +149,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   /** User-bubble → this final answer. Only set on the last assistant of the turn. */
   turnTotalMs?: number;
   isCompacting?: boolean;
+  isSleeping?: boolean;
   search: string;
   isActiveSearchMatch: boolean;
   onRegenerate?: () => void;
@@ -196,6 +201,13 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   const hasContent = msg.parts.some(
     (p) => (p.kind === 'text' && p.text.trim().length > 0) || p.kind === 'tool' || p.kind === 'reasoning',
   );
+  const inlineStatus = resolveInlineStatusMode({
+    streaming,
+    hasContent,
+    isTailVisible: isLast,
+    compacting: isCompacting,
+    sleeping: isSleeping,
+  });
 
   const showDoneTime = isLastInTurn && timeLabel && !streaming && !isError;
   const showDoneFallbackTime =
@@ -213,9 +225,9 @@ export const AssistantMessageView = memo(function AssistantMessageView({
       {isError ? (
         <div class="error-message-content" dir="auto">
           {highlightText(text, search)}
-          {streaming && !hasContent && (
+          {inlineStatus && (
             <span class="codex-shimmer-status" aria-live="polite">
-              {t('chat.statusWorking')}
+              {statusLabelForMode(t, inlineStatus)}
             </span>
           )}
         </div>
@@ -224,14 +236,13 @@ export const AssistantMessageView = memo(function AssistantMessageView({
           {/* Segments in chronological order: text→tool→text→tool,
               matching the TUI. Consecutive tools share one tool-list. */}
           {renderAssistantParts(msg.parts, search, cwd)}
-          {streaming && !hasContent && (
-            <span class="codex-shimmer-status" aria-live="polite">
-              {isCompacting ? t('chat.statusCompacting') : t('chat.statusWorking')}
-            </span>
-          )}
-          {streaming && hasContent && isCompacting && (
-            <span class="codex-shimmer-status" aria-live="polite" style={{ display: 'block', marginTop: '6px' }}>
-              {t('chat.statusCompacting')}
+          {inlineStatus && (
+            <span
+              class="codex-shimmer-status"
+              aria-live="polite"
+              style={hasContent ? { display: 'block', marginTop: '6px' } : undefined}
+            >
+              {statusLabelForMode(t, inlineStatus)}
             </span>
           )}
         </>

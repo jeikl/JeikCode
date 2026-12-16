@@ -1178,3 +1178,29 @@ test('postLiveReasoningEffort forwards queued and deferred flags', async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('getSessionTaskLog throws TaskLogCleanedError when server reports log_cleaned (410)', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        ok: false,
+        code: 'log_cleaned',
+        log_path: 'F:/temp/jeikcode-back-sess-123.log',
+        error: 'log file has been cleaned',
+      }),
+      { status: 410, headers: { 'Content-Type': 'application/json' } },
+    )) as typeof fetch;
+
+  try {
+    const { getSessionTaskLog, TaskLogCleanedError } = await import('./api.ts');
+    await assert.rejects(
+      () => getSessionTaskLog('job_old_1', { sessionId: 'sess' }),
+      (err: unknown) =>
+        err instanceof TaskLogCleanedError &&
+        err.logPath === 'F:/temp/jeikcode-back-sess-123.log',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

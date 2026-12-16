@@ -36,6 +36,7 @@ test('classifyToolProcessCategory maps built-in, inspect, subagent, and MCP tool
   assert.equal(classifyToolProcessCategory('write_file'), 'write');
   assert.equal(classifyToolProcessCategory('bash'), 'commands');
   assert.equal(classifyToolProcessCategory('run_command'), 'commands');
+  assert.equal(classifyToolProcessCategory('task_ctl'), 'commands');
   assert.equal(classifyToolProcessCategory('terminal_write'), 'commands');
   assert.equal(classifyToolProcessCategory('task'), 'subagents');
   assert.equal(classifyToolProcessCategory('subagent_codex'), 'subagents');
@@ -745,5 +746,54 @@ test('Key Details merges consecutive same-task progress_pulse blocks and counts 
     assert.equal(pulseItems[2]?.pulseCount, 1);
     assert.equal(group.summary.progressPulseCount, 5);
     assert.equal(projected[1].turnSummary?.progressPulseCount, 5);
+  }
+});
+
+test('Key Details classifies progress_pulse with trailing reasoning under events category', () => {
+  const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    {
+      msg: {
+        role: 'user',
+        id: 'pulse-1',
+        systemEvent: {
+          kind: 'progress_pulse',
+          tasks: [
+            {
+              task_id: 'job_6aac74ad',
+              kind: 'promoted_foreground',
+              command: 'sleep 600',
+              duration_secs: 147,
+              progress_summary: 'Task [job_6aac74ad] alive (2m27s)',
+            },
+            {
+              task_id: 'job_67006459',
+              kind: 'promoted_foreground',
+              command: 'sleep 600',
+              duration_secs: 147,
+              progress_summary: 'Task [job_67006459] alive (2m27s)',
+            },
+          ],
+        },
+        parts: [{ kind: 'text', text: '<system-event>pulse</system-event>' }],
+      },
+      origIdx: 0,
+    },
+    {
+      msg: assistantRecord('a-pulse-1', [
+        { kind: 'reasoning', text: 'Both concurrent tasks reported healthy pulse; acknowledge briefly.' },
+        { kind: 'text', text: '收到任务 A 与 B 的并发进度检查，均正常推进。' },
+      ]),
+      origIdx: 1,
+    },
+  ];
+  const projected = projectTimelineForKeyDetails(msgs, { busy: false, lastNonSystemIdx: 1 });
+  assert.equal(projected.length, 1);
+  assert.equal(projected[0]?.kind, 'assistant_turn');
+  if (projected[0]?.kind === 'assistant_turn') {
+    const g = projected[0].processGroups[0]!;
+    assert.equal(g.summary.progressPulseCount, 2);
+    assert.equal(g.summary.reasoningCount, 1);
+    assert.deepEqual(g.summary.rankedCategories, ['events']);
+    assert.equal(g.summary.liveCategory, 'events');
   }
 });

@@ -776,6 +776,11 @@ export function compactToolDetail(name: string, argsJson: string): string {
     if (base) return base;
   }
 
+  if (norm === 'taskctl') {
+    const text = taskCtlParamParts(args).map((p) => p.text).join('');
+    if (text) return text;
+  }
+
   const command = args.command ?? args.cmd ?? args.script;
   if (typeof command === 'string' && command.trim()) {
     return command.trim().split(/\r?\n/)[0].slice(0, 80);
@@ -836,6 +841,8 @@ const FRONTEND_TOOL_ALIASES: Record<string, string> = {
   create_file: 'Write',
   bash: 'Bash',
   run_command: 'Bash',
+  task_ctl: 'TaskCtl',
+  taskctl: 'TaskCtl',
   long_bash_keyword_actions: 'Keywords',
   grep: 'Grep',
   glob: 'Glob',
@@ -1023,6 +1030,23 @@ function separator(text = ' · '): ToolTextPart {
   return { text, tone: 'punct' };
 }
 
+function taskCtlParamParts(args: Record<string, unknown>): ToolTextPart[] {
+  const out: ToolTextPart[] = [];
+  const action = typeof args.action === 'string' ? args.action.trim() : '';
+  const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
+  const reason = typeof args.reason === 'string' ? firstLine(args.reason.trim(), 90) : '';
+  if (action) out.push({ text: action, tone: 'command' });
+  if (taskId) {
+    if (out.length) out.push(separator());
+    out.push({ text: taskId, tone: 'meta' });
+  }
+  if (reason) {
+    if (out.length) out.push(separator());
+    out.push({ text: reason, tone: 'summary' });
+  }
+  return out;
+}
+
 /**
  * Collapsed-row display: description first, key parameter second. The returned
  * parts carry semantic tones; CSS ellipsizes the parameter container as a whole,
@@ -1106,6 +1130,11 @@ export function compactToolDisplay(
     if (typeof command === 'string' && command.trim()) {
       params.push({ text: firstLine(command), tone: 'command' });
     }
+    return { description, params };
+  }
+
+  if (norm === 'taskctl') {
+    params.push(...taskCtlParamParts(args));
     return { description, params };
   }
 

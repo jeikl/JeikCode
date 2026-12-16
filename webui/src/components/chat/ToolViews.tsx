@@ -28,17 +28,22 @@ import { highlightText } from './highlight';
 import { DiffStatBadge, ToolStatusIcon } from './ToolBits';
 import { useTaskActions } from './taskActionsContext';
 
-export function ToolGroupView({ tools, search }: { tools: ToolRow[]; search: string }) {
+export function ToolGroupSummaryBar({
+  tools,
+  onExpandAll,
+  onCollapseAll,
+}: {
+  tools: ToolRow[];
+  onExpandAll: () => void;
+  onCollapseAll: () => void;
+}) {
   const t = useT();
-  const [batchExpanded, setBatchExpanded] = useState<boolean | null>(null);
-  const [batchVersion, setBatchVersion] = useState(0);
+  if (tools.length <= 1) return null;
 
   const doneCount = tools.filter((tool) => tool.status === 'done').length;
   // incomplete = 结果未知（工具被中断 / 结果帧丢失），既不是成功也不是失败。
   const errorCount = tools.filter((tool) => tool.status === 'error').length;
   const incompleteCount = tools.filter((tool) => tool.status === 'incomplete').length;
-  const promotedCount = tools.filter((tool) => tool.status === 'promoted').length;
-  const detachedCount = tools.filter((tool) => tool.status === 'detached').length;
   const runningCount = tools.filter((tool) => tool.status === 'pending' || tool.status === 'waiting_approval').length;
 
   // 关键过滤：只有真正执行了写/编辑/全局替换类工具或命令时，才计入“修改文件数”；git diff 等只读检查绝不计入已修改文件数！
@@ -50,89 +55,88 @@ export function ToolGroupView({ tools, search }: { tools: ToolRow[]; search: str
   const hasDiffStats = totalAdditions > 0 || totalDeletions > 0;
 
   return (
-    <div class="tool-list">
-      {tools.length > 1 && (
-        <div class="tool-group-header">
-          <span class="tool-group-summary">
-            <span>
-              {hasWritingTools && writingTools.length === tools.length
-                ? t('tool.filesChanged', { count: String(writingTools.length) })
-                : t('tool.groupSummary', {
-                    total: String(tools.length),
-                    done: String(doneCount),
-                  })}
-            </span>
-            {hasDiffStats && (
-              <DiffStatBadge additions={totalAdditions} deletions={totalDeletions} />
-            )}
-            {runningCount > 0 && (
-              <span class="tool-group-badge running">
-                {runningCount} {t('tool.running')}
-              </span>
-            )}
-            {promotedCount > 0 && (
-              <span
-                class="tool-group-badge promoted"
-                title={t('process.promotedSummary', { count: promotedCount })}
-                aria-label={t('process.promotedSummary', { count: promotedCount })}
-              >
-                <span class="task-kind-dot kind-promoted" aria-hidden="true" />
-                <span class="notranslate" translate={false}>{promotedCount}</span>
-              </span>
-            )}
-            {detachedCount > 0 && (
-              <span
-                class="tool-group-badge detached"
-                title={t('process.detachedSummary', { count: detachedCount })}
-                aria-label={t('process.detachedSummary', { count: detachedCount })}
-              >
-                <span class="task-kind-dot kind-detached" aria-hidden="true" />
-                <span class="notranslate" translate={false}>{detachedCount}</span>
-              </span>
-            )}
-            {errorCount > 0 && (
-              <span class="tool-group-badge error">
-                {errorCount} {t('tool.failed')}
-              </span>
-            )}
-            {incompleteCount > 0 && (
-              <span class="tool-group-badge warning">
-                {incompleteCount} {t('tool.incomplete')}
-              </span>
-            )}
+    <div class="tool-group-header">
+      <span class="tool-group-summary">
+        <span>
+          {hasWritingTools && writingTools.length === tools.length
+            ? t('tool.filesChanged', { count: String(writingTools.length) })
+            : t('tool.groupSummary', {
+                total: String(tools.length),
+                done: String(doneCount),
+              })}
+        </span>
+        {hasDiffStats && (
+          <DiffStatBadge additions={totalAdditions} deletions={totalDeletions} />
+        )}
+        {runningCount > 0 && (
+          <span class="tool-group-badge running">
+            {runningCount} {t('tool.running')}
           </span>
-          <div class="tool-group-actions">
-            <button
-              type="button"
-              class="tool-group-btn"
-              onClick={() => {
-                setBatchExpanded(true);
-                setBatchVersion((v) => v + 1);
-              }}
-            >
-              {t('tool.expandAll')}
-            </button>
-            <span class="tool-group-sep">·</span>
-            <button
-              type="button"
-              class="tool-group-btn"
-              onClick={() => {
-                setBatchExpanded(false);
-                setBatchVersion((v) => v + 1);
-              }}
-            >
-              {t('tool.collapseAll')}
-            </button>
-          </div>
-        </div>
+        )}
+        {errorCount > 0 && (
+          <span class="tool-group-badge error">
+            {errorCount} {t('tool.failed')}
+          </span>
+        )}
+        {incompleteCount > 0 && (
+          <span class="tool-group-badge warning">
+            {incompleteCount} {t('tool.incomplete')}
+          </span>
+        )}
+      </span>
+      <div class="tool-group-actions">
+        <button type="button" class="tool-group-btn" onClick={onExpandAll}>
+          {t('tool.expandAll')}
+        </button>
+        <span class="tool-group-sep">·</span>
+        <button type="button" class="tool-group-btn" onClick={onCollapseAll}>
+          {t('tool.collapseAll')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function ToolGroupView({
+  tools,
+  search,
+  showHeader = true,
+  forceExpanded: externalExpanded,
+  forceVersion: externalVersion,
+}: {
+  tools: ToolRow[];
+  search: string;
+  showHeader?: boolean;
+  forceExpanded?: boolean | null;
+  forceVersion?: number;
+}) {
+  const [batchExpanded, setBatchExpanded] = useState<boolean | null>(null);
+  const [batchVersion, setBatchVersion] = useState(0);
+  const activeExpanded = externalExpanded !== undefined ? externalExpanded : batchExpanded;
+  const activeVersion = externalVersion !== undefined ? externalVersion : batchVersion;
+
+  return (
+    <div class="tool-list">
+      {showHeader && (
+        <ToolGroupSummaryBar
+          tools={tools}
+          onExpandAll={() => {
+            setBatchExpanded(true);
+            setBatchVersion((v) => v + 1);
+          }}
+          onCollapseAll={() => {
+            setBatchExpanded(false);
+            setBatchVersion((v) => v + 1);
+          }}
+        />
       )}
       {tools.map((tool) => (
         <ToolRowView
           key={tool.id}
           tool={tool}
           search={search}
-          forceExpanded={batchExpanded}
-          forceVersion={batchVersion}
+          forceExpanded={activeExpanded}
+          forceVersion={activeVersion}
         />
       ))}
     </div>

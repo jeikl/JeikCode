@@ -1220,7 +1220,7 @@ body {
   color: var(--app-secondary-foreground);
 }
 .update-shell-meta-val {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--app-monospace-font-family);
   font-weight: 600;
 }
 .update-shell-meta-arrow {
@@ -5733,7 +5733,7 @@ body {
 
 .tool-name {
   font-family: var(--app-fold-font-family);
-  font-weight: 500;
+  font-weight: 600;
   font-size: 12px;
   color: var(--app-fold-tool-name);
   /* No text-transform: `displayToolName` already cases names correctly
@@ -5755,7 +5755,7 @@ body {
   text-align: center;
   font-family: var(--app-fold-font-family);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--app-fold-tool-name);
   position: relative;
   top: 2px;
@@ -6144,7 +6144,7 @@ body {
 .markdown-root hr { border: none; border-top: 1px solid var(--app-primary-border-color); margin: 0.6em 0; }
 .markdown-root :not(pre) > code,
 .markdown-root code:not(pre code) {
-  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace !important;
+  font-family: var(--app-monospace-font-family) !important;
   word-break: break-word;
   border-radius: 5px;
   padding: 0.18em 0.42em;
@@ -6223,7 +6223,7 @@ body {
 .markdown-root pre,
 .markdown-root pre code,
 .markdown-root .code-block-wrapper pre {
-  font-family: Consolas, 'SFMono-Regular', 'Liberation Mono', Menlo, Courier, monospace !important;
+  font-family: var(--app-monospace-font-family) !important;
   font-size: var(--app-monospace-font-size, 13px) !important;
 }
 .markdown-root img {
@@ -6625,18 +6625,19 @@ html[data-keyboard-open] .chat-landing {
   flex-shrink: 0;
   width: 100%;
   margin: 0 0 8px;
-  border: 1px solid var(--app-border, rgba(127, 127, 127, 0.22));
+  border: 1px solid var(--app-border, rgba(127, 127, 127, 0.18));
   border-radius: var(--corner-radius-small, 8px);
-  background: color-mix(in srgb, var(--app-secondary-background) 85%, transparent);
+  background: color-mix(in srgb, var(--app-secondary-background) 78%, transparent);
   overflow: hidden;
   max-height: 180px;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  transition: all 0.2s ease;
+  font-family: var(--app-sans-font-family);
+  transition: max-height 0.18s ease, background-color 0.14s ease;
 }
 .session-todo-panel.is-collapsed {
-  max-height: 38px;
+  max-height: 34px;
   margin-bottom: 6px;
 }
 /* Frozen under an assistant reply (timeline column already max-width constrained). */
@@ -6647,25 +6648,35 @@ html[data-keyboard-open] .chat-landing {
 .session-todo-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--app-border-color, rgba(127, 127, 127, 0.15));
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--app-border, rgba(127, 127, 127, 0.18)) 65%, transparent);
+  font-family: var(--app-sans-font-family);
   font-size: 12px;
   cursor: pointer;
   user-select: none;
-  min-height: 32px;
+  min-height: 30px;
+  box-sizing: border-box;
+  transition: background-color 140ms ease;
+}
+.session-todo-header:hover,
+.session-todo-header:focus-visible {
+  background: color-mix(in srgb, var(--app-primary-background) 36%, transparent);
+  outline: none;
 }
 .session-todo-panel.is-collapsed .session-todo-header {
   border-bottom: none;
 }
 .session-todo-collapse-icon {
-  font-size: 11px;
-  color: var(--app-secondary-foreground);
+  color: var(--app-fold-fg-muted);
   flex-shrink: 0;
-  width: 12px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: transform 0.16s ease, color 0.14s ease;
+}
+.session-todo-collapse-icon.is-open {
+  transform: rotate(90deg);
 }
 .session-todo-active-snippet {
   font-size: 11px;
@@ -6678,27 +6689,37 @@ html[data-keyboard-open] .chat-landing {
   padding: 0 4px;
 }
 .session-todo-title {
-  font-weight: 600;
-  color: var(--app-primary-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  color: var(--app-fold-fg-strong);
   flex-shrink: 0;
 }
 .session-todo-summary {
-  margin-left: auto;
-  color: var(--app-secondary-foreground);
+  margin-inline-start: auto;
+  color: var(--app-fold-fg-muted);
+  font-family: var(--app-fold-font-family);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
   flex-shrink: 0;
 }
 .session-todo-list {
   overflow: auto;
-  padding: 4px 0;
+  padding: 4px 6px 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .session-todo-row {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 4px 12px;
-  font-size: 12.5px;
-  line-height: 1.4;
+  gap: 7px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--app-fold-fg-strong);
   min-width: 0;
 }
 .session-todo-glyph {
@@ -10520,7 +10541,7 @@ html[data-keyboard-open] .chat-landing {
   overflow: auto;
   display: flex;
   flex-direction: column;
-  font-family: var(--app-font-mono, monospace);
+  font-family: var(--app-monospace-font-family);
   font-size: 12.5px;
   line-height: 1.5;
 }
@@ -19575,13 +19596,14 @@ select option {
 }
 .search-line-num {
   color: #10b981;
-  font-family: monospace;
+  font-family: var(--app-fold-font-family);
+  font-variant-numeric: tabular-nums;
 }
 .search-line-preview {
   margin-top: 3px;
   font-size: 11px;
   color: #8b949e;
-  font-family: monospace;
+  font-family: var(--app-fold-font-family);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -24750,7 +24772,7 @@ select option {
   white-space: nowrap !important;
   font-family: var(--app-fold-font-family) !important;
   font-size: 12px !important;
-  font-weight: 500 !important;
+  font-weight: 600 !important;
   color: var(--app-fold-tool-name) !important;
 }
 .tool-header .tool-name.is-short {
@@ -24789,11 +24811,11 @@ select option {
 }
 .tool-header .tool-glyph {
   font-size: 12px !important;
-  font-weight: 500 !important;
+  font-weight: 600 !important;
   color: var(--app-fold-tool-name) !important;
 }
 
-.tool-tone-name { color: var(--app-fold-tool-name); }
+.tool-tone-name { color: var(--app-fold-tool-name); font-weight: 600; }
 .tool-tone-summary { color: var(--app-fold-fg-strong); font-weight: 500; }
 .tool-tone-path { color: var(--app-tool-param-path); font-weight: 500; }
 .tool-tone-range { color: var(--app-tool-param-range); font-weight: 400; opacity: 0.9; }
@@ -24806,7 +24828,13 @@ select option {
 .tool-tone-meta { color: var(--app-fold-fg-muted); }
 .tool-tone-mcp { color: var(--app-mcp-color); font-weight: 500; }
 .tool-body.kind-mcp .tool-glyph { color: var(--app-mcp-color) !important; }
-.tool-tone-punct { color: var(--app-fold-fg-muted); opacity: 0.55; }
+.tool-tone-punct {
+  font-family: var(--app-sans-font-family);
+  color: var(--app-fold-fg-muted);
+  opacity: 0.62;
+  letter-spacing: -0.06em;
+  margin-inline: -1px;
+}
 .tool-tone-danger { color: var(--app-error-foreground); }
 
 /* Bash terminal rows: the human-readable summary gets priority, but must stop
@@ -25824,7 +25852,7 @@ select option {
   min-width: 240px;
 }
 .settings-v2-path-pill {
-  font-family: Consolas, 'Courier New', monospace;
+  font-family: var(--app-monospace-font-family);
   font-size: 11.5px;
   padding: 4px 10px;
   border-radius: 6px;
@@ -26090,7 +26118,7 @@ select option {
   outline: none;
 }
 .mcp-field-input.is-mono {
-  font-family: Consolas, 'Courier New', monospace;
+  font-family: var(--app-monospace-font-family);
 }
 :root[data-theme='light'] .mcp-field-input {
   background: #ffffff;
@@ -26389,7 +26417,7 @@ input[type="text"].prompt-block-name-input:focus {
   background: #ffffff;
 }
 .prompt-tag-chip {
-  font-family: Consolas, 'Courier New', monospace;
+  font-family: var(--app-monospace-font-family);
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 5px;
@@ -26411,7 +26439,7 @@ input[type="text"].prompt-block-name-input:focus {
   background: rgba(245, 158, 11, 0.12);
 }
 .prompt-file-pill {
-  font-family: Consolas, 'Courier New', monospace;
+  font-family: var(--app-monospace-font-family);
   font-size: 11px;
   color: var(--app-secondary-foreground, #9ca3af);
   flex: 0 1 auto;
@@ -26658,7 +26686,7 @@ button.prompt-tag-chip.is-copyable.is-copied {
   flex-wrap: wrap;
 }
 .prompt-xml-chip {
-  font-family: Consolas, 'Courier New', monospace;
+  font-family: var(--app-monospace-font-family);
   font-size: 10.5px;
   padding: 1px 5px;
   border-radius: 4px;
@@ -26953,7 +26981,7 @@ button.prompt-tag-chip.is-copyable.is-copied {
 }
 .prompt-guide-list code,
 .prompt-guide-step code {
-  font-family: Consolas, 'Courier New', monospace;
+  font-family: var(--app-monospace-font-family);
   font-size: 11.5px;
   padding: 1px 5px;
   border-radius: 4px;
@@ -27138,7 +27166,8 @@ button.prompt-tag-chip.is-copyable.is-copied {
 .chat-bottom-dock.has-both {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 }
-.chat-bottom-dock .session-todo-panel {
+.chat-bottom-dock .session-todo-panel,
+.chat-bottom-dock .running-tasks-panel {
   margin: 0;
   height: 100%;
 }
@@ -27168,215 +27197,205 @@ button.prompt-tag-chip.is-copyable.is-copied {
 .running-tasks-panel {
   flex-shrink: 0;
   width: 100%;
-  border: 1px solid var(--app-border, rgba(127, 127, 127, 0.22));
+  border: 1px solid var(--app-border, rgba(127, 127, 127, 0.18));
   border-radius: var(--corner-radius-small, 8px);
-  background: color-mix(in srgb, var(--app-secondary-background) 85%, transparent);
+  background: color-mix(in srgb, var(--app-secondary-background) 78%, transparent);
   overflow: hidden;
   max-height: 180px;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  transition: all 0.2s ease;
+  font-family: var(--app-sans-font-family);
+  transition: max-height 0.18s ease, background-color 0.14s ease;
 }
 .running-tasks-panel.is-collapsed {
-  max-height: 38px;
+  max-height: 34px;
 }
 .running-tasks-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--app-border-color, rgba(127, 127, 127, 0.15));
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--app-border, rgba(127, 127, 127, 0.18)) 65%, transparent);
+  font-family: var(--app-sans-font-family);
   font-size: 12px;
   cursor: pointer;
   user-select: none;
-  min-height: 32px;
+  min-height: 30px;
+  box-sizing: border-box;
+  transition: background-color 140ms ease;
+}
+.running-tasks-header:hover,
+.running-tasks-header:focus-visible {
+  background: color-mix(in srgb, var(--app-primary-background) 36%, transparent);
+  outline: none;
 }
 .running-tasks-panel.is-collapsed .running-tasks-header {
   border-bottom: none;
 }
 .running-tasks-collapse-icon {
-  font-size: 11px;
-  color: var(--app-secondary-foreground);
+  color: var(--app-fold-fg-muted);
   flex-shrink: 0;
-  width: 12px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: transform 0.16s ease, color 0.14s ease;
+}
+.running-tasks-collapse-icon.is-open {
+  transform: rotate(90deg);
 }
 .running-tasks-title {
-  font-weight: 600;
-  color: var(--app-primary-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  color: var(--app-fold-fg-strong);
   flex-shrink: 0;
 }
 .running-tasks-counts {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 7px;
+  margin-inline-start: 2px;
 }
 .running-tasks-count-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 6px;
-  border-radius: 999px;
+  padding: 0 2px;
+  background: transparent;
+  font-family: var(--app-fold-font-family);
   font-size: 11px;
-  font-weight: 600;
-  background: color-mix(in srgb, var(--app-primary-background) 70%, transparent);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+  color: var(--app-fold-fg-muted);
 }
-.running-tasks-summary {
-  margin-inline-start: auto;
-  color: var(--app-secondary-foreground);
-  font-size: 11px;
-  flex-shrink: 0;
+.running-tasks-count-pill .task-kind-dot {
+  width: 6px;
+  height: 6px;
 }
 .running-tasks-list {
   overflow: auto;
-  padding: 4px 0;
+  padding: 4px 6px 5px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-}
-.running-tasks-group {
-  display: flex;
-  flex-direction: column;
-}
-.running-tasks-group-label {
-  padding: 2px 12px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--app-secondary-foreground);
-}
-.running-tasks-group-label.kind-promoted {
-  color: #2563eb;
-}
-.running-tasks-group-label.kind-detached {
-  color: #0d9488;
-}
-:root[data-theme='dark'] .running-tasks-group-label.kind-promoted {
-  color: #60a5fa;
-}
-:root[data-theme='dark'] .running-tasks-group-label.kind-detached {
-  color: #2dd4bf;
+  gap: 3px;
 }
 .running-task-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 12px;
-  border-inline-start: 2px solid transparent;
-  transition: background 0.2s ease, box-shadow 0.2s ease;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 7px 4px 8px;
+  border-radius: 6px;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--app-primary-background) 42%, transparent);
+  transition: background-color 140ms ease;
 }
-.running-task-row.kind-promoted {
-  border-inline-start-color: #3b82f6;
+.running-task-row.is-clickable {
+  cursor: pointer;
+  user-select: none;
 }
-.running-task-row.kind-detached {
-  border-inline-start-color: #14b8a6;
+.running-task-row.is-clickable:hover,
+.running-task-row.is-clickable:focus-visible {
+  background: color-mix(in srgb, var(--app-primary-background) 76%, transparent);
+  outline: none;
 }
-.running-task-row:hover {
-  background: color-mix(in srgb, var(--app-list-hover-background) 60%, transparent);
+.running-task-row .task-kind-dot {
+  width: 6px;
+  height: 6px;
+}
+.running-task-row .task-kind-dot.kind-promoted {
+  box-shadow: 0 0 0 1.5px rgba(59, 130, 246, 0.22);
+}
+.running-task-row .task-kind-dot.kind-detached {
+  box-shadow: 0 0 0 1.5px rgba(20, 184, 166, 0.24);
 }
 .running-task-row.is-task-highlighted {
   animation: task-dock-pulse 1.5s ease-out;
 }
 @keyframes task-dock-pulse {
-  0% { background: rgba(59, 130, 246, 0.28); }
-  50% { background: rgba(20, 184, 166, 0.20); }
-  100% { background: transparent; }
-}
-.running-task-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.running-task-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 11px;
-}
-.running-task-id {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
-  color: var(--app-secondary-foreground);
-}
-.running-task-pid {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
-  color: var(--app-text-muted);
-}
-.running-task-clock {
-  margin-inline-start: auto;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--app-primary-foreground);
+  0% { background: rgba(59, 130, 246, 0.24); }
+  50% { background: rgba(20, 184, 166, 0.16); }
+  100% { background: color-mix(in srgb, var(--app-primary-background) 42%, transparent); }
 }
 .running-task-cmd {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
-  color: var(--app-primary-foreground);
-  white-space: nowrap;
+  flex: 1 1 0%;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--app-fold-font-family);
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 450;
+  color: var(--app-fold-fg-strong);
   text-align: start;
 }
-.running-task-progress-track {
-  height: 2px;
-  width: 100%;
-  border-radius: 2px;
-  background: rgba(59, 130, 246, 0.16);
-  overflow: hidden;
-  margin-top: 2px;
-}
-.running-task-progress-fill {
-  height: 100%;
-  background: #3b82f6;
-  transition: width 0.4s linear;
-}
-.running-task-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.running-task-clock {
   flex-shrink: 0;
+  white-space: nowrap;
+  font-family: var(--app-fold-font-family);
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+  color: var(--app-fold-fg-muted);
 }
 .running-task-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 7px;
-  border-radius: 5px;
-  border: 1px solid var(--app-border-color, rgba(127, 127, 127, 0.25));
-  background: transparent;
-  color: var(--app-primary-foreground);
-  font-size: 11px;
-  cursor: pointer;
-}
-.running-task-btn.is-icon {
-  width: 24px;
-  height: 24px;
-  padding: 0;
   justify-content: center;
   border: none;
-  border-radius: 6px;
+  background: transparent;
   color: var(--app-fold-fg-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+.running-task-btn.is-icon {
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: 5px;
+  opacity: 0.68;
+}
+.running-task-row.is-clickable:hover .running-task-btn.is-icon,
+.running-task-btn.is-icon:focus-visible {
+  opacity: 1;
 }
 .running-task-btn:hover:not(:disabled) {
   background: var(--app-list-hover-background);
 }
 .running-task-btn.is-danger {
   color: var(--app-error-foreground);
-  border-color: color-mix(in srgb, var(--app-error-foreground) 35%, transparent);
 }
-.running-task-btn.is-danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--app-error-foreground) 12%, transparent);
+.running-task-btn.is-danger:hover:not(:disabled),
+.running-task-btn.is-danger:focus-visible:not(:disabled) {
+  opacity: 1;
+  background: color-mix(in srgb, var(--app-error-foreground) 14%, transparent);
+  outline: none;
 }
 .running-task-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.45;
   cursor: not-allowed;
+}
+.running-task-chevron {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--app-fold-fg-muted);
+  opacity: 0.42;
+  transition: opacity 120ms ease, color 120ms ease, transform 120ms ease;
+}
+.running-task-row.is-clickable:hover .running-task-chevron,
+.running-task-row.is-clickable:focus-visible .running-task-chevron {
+  opacity: 0.95;
+  color: var(--app-fold-fg-strong);
+  transform: translateX(1px);
 }
 
 /* === 6 态工具卡片与折叠组微章 === */
@@ -27770,6 +27789,7 @@ button.prompt-tag-chip.is-copyable.is-copied {
   height: 100%;
   background: var(--app-primary-background, #111827);
   color: var(--app-primary-foreground);
+  font-family: var(--app-sans-font-family);
   border-inline-start: 1px solid var(--app-border-color, rgba(127, 127, 127, 0.25));
   display: flex;
   flex-direction: column;
@@ -27802,12 +27822,17 @@ button.prompt-tag-chip.is-copyable.is-copied {
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  background: var(--app-secondary-background);
+  font-weight: 500;
+  font-family: var(--app-fold-font-family);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+  color: var(--app-fold-fg-strong);
+  background: color-mix(in srgb, var(--app-secondary-background) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.22)) 65%, transparent);
 }
 .task-log-drawer-state {
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   padding: 2px 7px;
   border-radius: 999px;
 }
@@ -27820,8 +27845,11 @@ button.prompt-tag-chip.is-copyable.is-copied {
   background: var(--app-secondary-background);
 }
 .task-log-drawer-lines-count {
+  font-family: var(--app-fold-font-family);
   font-size: 11px;
-  color: var(--app-text-muted);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+  color: var(--app-fold-fg-muted);
 }
 .task-log-drawer-actions {
   display: flex;
@@ -27846,22 +27874,62 @@ button.prompt-tag-chip.is-copyable.is-copied {
   background: var(--app-list-hover-background);
 }
 .task-log-drawer-meta {
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--app-border-color, rgba(127, 127, 127, 0.15));
-  background: color-mix(in srgb, var(--app-secondary-background) 65%, transparent);
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--app-border-color, rgba(127, 127, 127, 0.14));
+  background: color-mix(in srgb, var(--app-secondary-background) 62%, transparent);
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: var(--app-fold-font-family);
+}
+.task-log-drawer-cmd-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
 }
 .task-log-drawer-cmd {
+  flex: 1 1 0%;
+  min-width: 0;
   font-size: 12px;
-  color: var(--app-primary-foreground);
+  line-height: 1.45;
+  font-weight: 500;
+  color: var(--app-fold-fg-strong);
   word-break: break-word;
+}
+.task-log-drawer-cmd-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  margin-inline-start: auto;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--app-fold-fg-muted);
+  opacity: 0.72;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+.task-log-drawer-cmd-copy:hover,
+.task-log-drawer-cmd-copy:focus-visible {
+  opacity: 1;
+  background: var(--app-list-hover-background);
+  color: var(--app-fold-fg-strong);
+  outline: none;
+}
+.task-log-drawer-cmd-copy.is-copied {
+  opacity: 1;
+  color: var(--app-success-foreground);
 }
 .task-log-drawer-path {
   font-size: 11px;
-  color: var(--app-text-muted);
+  line-height: 1.4;
+  color: var(--app-fold-fg-muted);
+  opacity: 0.92;
   word-break: break-all;
 }
 .task-log-body-wrap {
@@ -27882,13 +27950,16 @@ button.prompt-tag-chip.is-copyable.is-copied {
   flex: 1 1 0%;
   min-height: 0;
   margin: 0;
-  padding: 12px 16px;
+  padding: 12px 14px;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: var(--app-fold-font-family);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+  color: var(--app-fold-fg-strong);
   white-space: pre-wrap;
   word-break: break-word;
   text-align: start;
@@ -27907,6 +27978,7 @@ button.prompt-tag-chip.is-copyable.is-copied {
   width: 100%;
   display: flex;
   flex-direction: column;
+  font-family: var(--app-sans-font-family);
   background: var(--app-primary-background);
 }
 .task-log-drawer-header.is-embedded {

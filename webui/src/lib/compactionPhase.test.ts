@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveLiveElapsedAnchor, standaloneStatusMode } from './compactionPhase.ts';
+import {
+  resolveInlineStatusMode,
+  resolveLiveElapsedAnchor,
+  standaloneStatusMode,
+} from './compactionPhase.ts';
 import {
   drainPendingAnchoredNotices,
   enqueuePendingAnchoredNotice,
@@ -129,6 +133,78 @@ test('普通工作状态行只在最后一条有效消息是用户提问时出�
       lastRole: 'user',
     }),
     null,
+  );
+});
+
+test('休眠态（held_turn）状态行优先让位给尾部助手气泡，其余情况由独立状态行兜底且压缩优先于休眠', () => {
+  assert.equal(
+    standaloneStatusMode({
+      compacting: false,
+      sleeping: true,
+      busy: true,
+      lastVisibleRole: 'assistant',
+      lastRole: 'assistant',
+    }),
+    null,
+  );
+  assert.equal(
+    standaloneStatusMode({
+      compacting: false,
+      sleeping: true,
+      busy: true,
+      lastVisibleRole: 'system',
+      lastRole: 'assistant',
+    }),
+    'sleeping',
+  );
+  assert.equal(
+    standaloneStatusMode({
+      compacting: true,
+      sleeping: true,
+      busy: true,
+      lastVisibleRole: 'user',
+      lastRole: 'user',
+    }),
+    'compacting',
+  );
+  assert.equal(
+    resolveInlineStatusMode({
+      streaming: true,
+      hasContent: true,
+      isTailVisible: true,
+      compacting: false,
+      sleeping: true,
+    }),
+    'sleeping',
+  );
+  assert.equal(
+    resolveInlineStatusMode({
+      streaming: true,
+      hasContent: true,
+      isTailVisible: false,
+      compacting: false,
+      sleeping: true,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveInlineStatusMode({
+      streaming: true,
+      hasContent: false,
+      compacting: false,
+      sleeping: true,
+    }),
+    'sleeping',
+  );
+  // 休眠阶段保留整个回合起始提问/turn 锚点，不重置为阶段起点。
+  assert.equal(
+    resolveLiveElapsedAnchor({
+      compacting: false,
+      compactionStartedAt: 2_000,
+      turnStartedAt: 1_000,
+      userTs: 500,
+    }),
+    500,
   );
 });
 

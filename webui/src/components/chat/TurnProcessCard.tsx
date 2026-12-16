@@ -1,5 +1,5 @@
 import { memo } from 'preact/compat';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { VNode } from 'preact';
 import {
   Activity,
@@ -35,6 +35,7 @@ import {
   type ProcessGroupSummary,
   type ProcessItem,
 } from '../../lib/processDisplay';
+import { resolveInlineStatusMode } from '../../lib/compactionPhase';
 import { subtasksFromTaskArgs } from '../../lib/subtasks';
 import {
   compactToolDisplay,
@@ -58,7 +59,8 @@ import { ReasoningBlock } from './ReasoningBlock';
 import { SessionTodoPanel } from './SessionTodoPanel';
 import { DiffStatBadge } from './ToolBits';
 import { SystemEventCard, TaskCommandBar } from './SystemEventCard';
-import { ToolGroupView, ToolStatusTime } from './ToolViews';
+import { ToolGroupSummaryBar, ToolGroupView, ToolStatusTime } from './ToolViews';
+import { statusLabelForMode } from './StatusRow';
 import { useTaskActions } from './taskActionsContext';
 
 function processClosedLabelKey(category: ProcessCategory): MsgKey {
@@ -157,7 +159,9 @@ function ProcessSummaryBadges({
       ? summary.toolCount
       : summary.systemEventCount > 0
         ? summary.systemEventCount
-        : summary.reasoningCount;
+        : summary.progressPulseCount > 0
+          ? 0
+          : summary.reasoningCount;
   const hasStats =
     stepTotal > 0 ||
     summary.additions > 0 ||
@@ -302,32 +306,21 @@ function ProcessPulseRow({
     );
   }
   return (
-    <div class="process-pulse-row" dir="auto">
-      {item.pulseCount > 1 && (
-        <div class="process-pulse-multi-head">
-          <span
-            class="system-event-pulse-pill notranslate"
-            translate={false}
-            title={t('process.pulseCount', { count: String(item.pulseCount) })}
-          >
-            ×{item.pulseCount}
-          </span>
-        </div>
-      )}
-      <div class="process-pulse-tasks">
-        {tasks.map((task, idx) => (
-          <TaskCommandBar
-            key={`${task.task_id}:${idx}`}
-            task={task}
-            sessionId={sessionId}
-            search={search}
-            showMetaPills
-            tone="sky"
-            statusIcon={<Activity size={13.5} strokeWidth={2.05} />}
-            statusTitle={pulseTitle}
-          />
-        ))}
-      </div>
+    <div class="process-pulse-tasks" dir="auto">
+      {tasks.map((task, idx) => (
+        <TaskCommandBar
+          key={`${task.task_id}:${idx}`}
+          task={task}
+          sessionId={sessionId}
+          search={search}
+          showMetaPills
+          tone="sky"
+          statusIcon={<Activity size={13.5} strokeWidth={2.05} />}
+          statusTitle={pulseTitle}
+          pulseCount={item.pulseCount}
+          variant="card"
+        />
+      ))}
     </div>
   );
 }
@@ -337,6 +330,8 @@ function renderProcessItems(
   search: string,
   sessionId: string | undefined,
   registerRef: (origIdx: number, el: HTMLElement | null) => void,
+  toolBatchExpanded: boolean | null,
+  toolBatchVersion: number,
 ): VNode[] {
   const out: VNode[] = [];
   let i = 0;
@@ -466,7 +461,13 @@ function renderProcessItems(
           class="process-entry-anchor"
           ref={(el) => registerRef(owner, el)}
         >
-          <ToolGroupView tools={tools} search={search} />
+          <ToolGroupView
+            tools={tools}
+            search={search}
+            showHeader={false}
+            forceExpanded={toolBatchExpanded}
+            forceVersion={toolBatchVersion}
+          />
         </div>,
       );
     }
@@ -502,6 +503,15 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   const [open, setOpen] = useState<boolean>(() => autoOpenTrigger);
   const bodyRef = useRef<HTMLDivElement>(null);
   const followBottomRef = useRef<boolean>(true);
+  const [toolBatchExpanded, setToolBatchExpanded] = useState<boolean | null>(null);
+  const [toolBatchVersion, setToolBatchVersion] = useState(0);
+  const allGroupTools = useMemo(
+    () =>
+      group.items
+        .filter((it): it is Extract<ProcessItem, { kind: 'tool' }> => it.kind === 'tool')
+        .map((it) => it.tool),
+    [group.items],
+  );
 
   useEffect(() => {
     if (autoOpenTrigger) {
@@ -546,6 +556,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   const liveReasoning =
     latestItem?.kind === 'reasoning' &&
     summary.systemEventCount === 0 &&
+    summary.progressPulseCount === 0 &&
     (summary.isRunning || summary.toolCount === 0)
       ? latestItem
       : null;
@@ -713,7 +724,27 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
           ref={bodyRef}
           onScroll={handleBodyScroll}
         >
-          {renderProcessItems(group.items, search, sessionId, registerRef)}
+          {allGroupTools.length > 1 && (
+            <ToolGroupSummaryBar
+              tools={allGroupTools}
+              onExpandAll={() => {
+                setToolBatchExpanded(true);
+                setToolBatchVersion((v) => v + 1);
+              }}
+              onCollapseAll={() => {
+                setToolBatchExpanded(false);
+                setToolBatchVersion((v) => v + 1);
+              }}
+            />
+          )}
+          {renderProcessItems(
+            group.items,
+            search,
+            sessionId,
+            registerRef,
+            toolBatchExpanded,
+            toolBatchVersion,
+          )}
         </div>
       )}
     </div>
@@ -739,6 +770,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   turnLastText,
   turnAllText,
   isCompacting,
+  isSleeping,
   search,
   sessionId,
   onRegisterMatchRef,
@@ -760,6 +792,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   turnLastText: string;
   turnAllText: string;
   isCompacting?: boolean;
+  isSleeping?: boolean;
   search: string;
   sessionId?: string;
   onRegisterMatchRef: (origIdx: number, el: HTMLElement | null) => void;
@@ -874,21 +907,29 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
         return null;
       })}
 
-      {segment.hasEmptyLivePlaceholder && (
-        <span class="codex-shimmer-status" aria-live="polite">
-          {isCompacting ? t('chat.statusCompacting') : t('chat.statusWorking')}
-        </span>
-      )}
-
-      {streaming && !segment.hasEmptyLivePlaceholder && isCompacting && (
-        <span
-          class="codex-shimmer-status"
-          aria-live="polite"
-          style={{ display: 'block', marginTop: '6px' }}
-        >
-          {t('chat.statusCompacting')}
-        </span>
-      )}
+      {(() => {
+        const inlineStatus = resolveInlineStatusMode({
+          streaming,
+          hasContent: !segment.hasEmptyLivePlaceholder,
+          isTailVisible: isLastVisibleTurn,
+          compacting: isCompacting,
+          sleeping: isSleeping,
+        });
+        if (!inlineStatus) return null;
+        return (
+          <span
+            class="codex-shimmer-status"
+            aria-live="polite"
+            style={
+              segment.hasEmptyLivePlaceholder
+                ? undefined
+                : { display: 'block', marginTop: '6px' }
+            }
+          >
+            {statusLabelForMode(t, inlineStatus)}
+          </span>
+        );
+      })()}
 
       {segment.trailingTodos && segment.trailingTodos.length > 0 && (
         <SessionTodoPanel items={segment.trailingTodos} embedded />

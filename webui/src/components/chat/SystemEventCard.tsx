@@ -92,7 +92,7 @@ function stripSystemEventWrapper(raw: string): string {
     .trim();
 }
 
-/** 单行可点击后台任务条：全图标化状态 + 蓝/紫光点 + 单行自适应省略命令 + 仅耗时/报错退出码。 */
+/** 单行可点击后台任务条：全图标化状态 + 蓝/青绿光点 + 单行自适应省略命令 + 仅耗时/报错退出码。 */
 export function TaskCommandBar({
   task,
   sessionId,

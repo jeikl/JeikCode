@@ -5914,6 +5914,17 @@ export async function killSessionTask(taskId: string): Promise<TaskKillResponse>
   return resp.json();
 }
 
+export class TaskLogCleanedError extends Error {
+  readonly code = 'log_cleaned';
+  readonly logPath?: string;
+
+  constructor(message: string, logPath?: string) {
+    super(message);
+    this.name = 'TaskLogCleanedError';
+    this.logPath = logPath;
+  }
+}
+
 /** 分页读取后台任务日志文件（禁止直传任意路径，仅按 task_id 寻址）。 */
 export async function getSessionTaskLog(
   taskId: string,
@@ -5929,7 +5940,26 @@ export async function getSessionTaskLog(
     headers: authHeaders(),
     signal: opts?.signal,
   });
-  if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  if (!resp.ok) {
+    let body: { code?: unknown; error?: unknown; log_path?: unknown } | null = null;
+    try {
+      body = (await resp.clone().json()) as {
+        code?: unknown;
+        error?: unknown;
+        log_path?: unknown;
+      };
+    } catch {
+      body = null;
+    }
+    if (resp.status === 410 || body?.code === 'log_cleaned') {
+      const msg = typeof body?.error === 'string' && body.error.trim()
+        ? body.error
+        : `HTTP ${resp.status}`;
+      const lp = typeof body?.log_path === 'string' ? body.log_path : undefined;
+      throw new TaskLogCleanedError(msg, lp);
+    }
+    throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  }
   return resp.json();
 }
 

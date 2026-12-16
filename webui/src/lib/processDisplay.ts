@@ -167,6 +167,8 @@ export function classifyToolProcessCategory(name: string): ProcessCategory {
   if (
     lower === 'bash' ||
     lower === 'run_command' ||
+    lower === 'task_ctl' ||
+    lower === 'taskctl' ||
     lower === 'pwsh' ||
     lower === 'exec_command' ||
     lower === 'write_stdin' ||
@@ -317,7 +319,8 @@ export function summarizeProcessItems(
       continue;
     }
     if (item.kind === 'progress_pulse') {
-      progressPulseCount += item.pulseCount;
+      const taskUnits = Math.max(1, item.systemEvent.tasks.length);
+      progressPulseCount += item.pulseCount * taskUnits;
       const summary =
         item.systemEvent.tasks.find((t) => t.progress_summary)?.progress_summary ??
         latestReasoningSingleLine(item.text);
@@ -325,22 +328,23 @@ export function summarizeProcessItems(
       continue;
     }
     if (item.kind === 'system_event') {
+      const taskUnits = Math.max(1, item.systemEvent.tasks.length);
       systemEventCount += 1;
       switch (item.systemEvent.kind) {
         case 'task_completed':
-          completedEventCount += 1;
+          completedEventCount += taskUnits;
           break;
         case 'task_failed':
         case 'hard_timeout':
-          failedEventCount += 1;
+          failedEventCount += taskUnits;
           break;
         case 'hard_timeout_warning':
         case 'daemon_restarted':
-          warningEventCount += 1;
+          warningEventCount += taskUnits;
           break;
         case 'user_terminated':
         case 'external_killed':
-          stoppedEventCount += 1;
+          stoppedEventCount += taskUnits;
           break;
       }
       continue;
@@ -383,7 +387,7 @@ export function summarizeProcessItems(
     }
   }
 
-  if (counts.size === 0 && (systemEventCount > 0 || (reasoningCount === 0 && progressPulseCount > 0))) {
+  if (counts.size === 0 && (systemEventCount > 0 || progressPulseCount > 0)) {
     firstSeenOrder.push('events');
     counts.set('events', systemEventCount || progressPulseCount);
   }
@@ -397,24 +401,23 @@ export function summarizeProcessItems(
     .map(([cat]) => cat);
 
   const isRunning = runningCount > 0 || Boolean(opts?.isActiveGroupRunning);
-  let liveCategory: ProcessCategory = systemEventCount > 0 && toolCount === 0 ? 'events' : 'thinking';
+  const hasEventOnlyItems = (systemEventCount > 0 || progressPulseCount > 0) && toolCount === 0;
+  let liveCategory: ProcessCategory = hasEventOnlyItems ? 'events' : 'thinking';
   let liveDetail = '';
 
   if (activeRunningTool) {
     liveCategory = classifyToolProcessCategory(activeRunningTool.name);
     liveDetail = extractToolLiveDetail(activeRunningTool);
   } else if (opts?.isActiveGroupRunning) {
-    if (systemEventCount > 0 && toolCount === 0) {
+    if (hasEventOnlyItems) {
       liveCategory = 'events';
+      liveDetail = latestPulseDetail || (latestReasoningText ? extractReasoningPreview(latestReasoningText) : '');
     } else if (latestReasoningText) {
       liveCategory = 'thinking';
       liveDetail = extractReasoningPreview(latestReasoningText);
     } else if (latestTool) {
       liveCategory = classifyToolProcessCategory(latestTool.name);
       liveDetail = extractToolLiveDetail(latestTool);
-    } else if (latestPulseDetail) {
-      liveCategory = 'events';
-      liveDetail = latestPulseDetail;
     }
   }
 

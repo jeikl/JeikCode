@@ -234,7 +234,7 @@ eager = "auto"                  # auto | preferred | always
 
 [tools.bash]
 default_timeout_secs = 120      # 仅 !cmd 默认墙钟
-max_timeout_secs = 1800         # 所有 spawn 命令的工具共用硬寿命（秒）
+max_timeout_secs = 3600         # 所有 spawn 命令的工具共用硬寿命（秒，默认 3600 = 60 分钟）
 silent_kill_secs = 60           # 短命令复查间隔：到点只体检（交互指纹/常驻服务才杀；安静等待继续跑）
 second_levell_secs = 120        # 自动升档后的空闲窗口
 

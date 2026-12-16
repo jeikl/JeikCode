@@ -1,7 +1,18 @@
+import type { MsgKey } from '../../i18n';
 import { useT } from '../../settings';
+import type { ChatStatusMode } from '../../lib/compactionPhase';
 import { formatTurnElapsed } from '../../lib/turnTimer';
 import { ElapsedBadge } from './ElapsedBadge';
 import { LiveElapsedText } from './LiveElapsedText';
+
+export function statusLabelForMode(
+  t: (key: MsgKey) => string,
+  mode: ChatStatusMode,
+): string {
+  if (mode === 'compacting') return t('chat.statusCompacting');
+  if (mode === 'sleeping') return t('chat.statusSleeping');
+  return t('chat.statusWorking');
+}
 
 export function StatusRow({
   mode,
@@ -10,7 +21,7 @@ export function StatusRow({
   livePausedOffsetMs,
   liveElapsedMs,
 }: {
-  mode: 'working' | 'compacting';
+  mode: ChatStatusMode;
   liveAnchorMs?: number;
   livePausedAtMs?: number | null;
   livePausedOffsetMs?: number;
@@ -19,9 +30,7 @@ export function StatusRow({
   const t = useT();
   return (
     <div class="compacting-status" role="status" aria-live="polite">
-      <span class="codex-shimmer-status">
-        {mode === 'compacting' ? t('chat.statusCompacting') : t('chat.statusWorking')}
-      </span>
+      <span class="codex-shimmer-status">{statusLabelForMode(t, mode)}</span>
       {liveAnchorMs != null ? (
         <span style={{ marginLeft: '8px' }}>
           <LiveElapsedText

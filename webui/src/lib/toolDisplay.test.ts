@@ -71,6 +71,7 @@ test('compactToolDetail uses the last path segment and keeps read ranges / grep 
 test('frontend aliases shorten long tool names without touching backend names', () => {
   assert.equal(frontendToolAlias('run_command'), 'Bash');
   assert.equal(frontendToolAlias('bash'), 'Bash');
+  assert.equal(frontendToolAlias('task_ctl'), 'TaskCtl');
   assert.equal(frontendToolAlias('code_explore'), 'Explore');
   assert.equal(frontendToolAlias('long_bash_keyword_actions'), 'Keywords');
   assert.equal(frontendToolAlias('request_user_input'), 'Ask');
@@ -727,5 +728,35 @@ test('colorizeInlineJson distinguishes keys, strings, and numbers', () => {
   );
   assert.equal(colorizeInlineJson('2 subagents'), null);
   assert.equal(spans!.map((span) => span.text).join(''), '{"command": "git status", "limit": 30, "background": true}');
+});
+
+test('compactToolDisplay formats task_ctl action, task_id, and optional reason', () => {
+  assert.equal(
+    compactToolDetail(
+      'task_ctl',
+      JSON.stringify({ action: 'confirm_promote', task_id: 'job_6aac74ad' }),
+    ),
+    'confirm_promote · job_6aac74ad',
+  );
+  assert.deepEqual(
+    compactToolDisplay(
+      'task_ctl',
+      JSON.stringify({ action: 'kill', task_id: 'job_dead01', reason: 'stalled waiting prompt' }),
+    ),
+    {
+      description: [{ text: 'TaskCtl', tone: 'name' }],
+      params: [
+        { text: 'kill', tone: 'command' },
+        { text: ' · ', tone: 'punct' },
+        { text: 'job_dead01', tone: 'meta' },
+        { text: ' · ', tone: 'punct' },
+        { text: 'stalled waiting prompt', tone: 'summary' },
+      ],
+    },
+  );
+  assert.equal(
+    compactToolDetail('task_ctl', JSON.stringify({ action: 'list' })),
+    'list',
+  );
 });
 

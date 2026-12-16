@@ -5029,6 +5029,7 @@ impl ActiveChatRegistry {
             let manual_owner = manual_compaction_owner(operation_id);
             finish_compaction_phase(&sid, &manual_owner, false);
             finish_compaction_phase_prefix(&sid, COMPACTION_OWNER_TURN, false);
+            finish_sleep_phase(&sid, false);
             publish_global(GlobalWireEvent::Activity {
                 session_id: sid,
                 running: false,
@@ -5740,12 +5741,18 @@ struct CompactionPhase {
     owner: String,
 }
 
+#[derive(Clone, Debug)]
+struct SleepPhase {
+    started_at: u64,
+}
+
 /// 会话级执行阶段。`revision` 在每次阶段变化时单调递增；即使阶段结束也保留
 /// 最后一次 revision，客户端据此拒绝迟到的旧事件。
 #[derive(Clone, Debug, Default)]
 struct ExecutionPhaseState {
     revision: u64,
     phase: Option<CompactionPhase>,
+    sleeping: Option<SleepPhase>,
 }
 
 fn execution_phases() -> &'static std::sync::Mutex<HashMap<String, ExecutionPhaseState>> {
@@ -5879,6 +5886,71 @@ pub(crate) fn execution_phase_revision(session_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// 登记当前会话进入无模型请求的挂起休眠态（`held_turn` 休眠等待后台任务/定时器）。
+pub(crate) fn note_sleep_started(session_id: &str) -> u64 {
+    let started_at = u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0);
+    let result = {
+        let mut phases = execution_phases()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = phases.entry(session_id.to_string()).or_default();
+        match state.sleeping.as_ref() {
+            Some(existing) => existing.started_at,
+            None => {
+                state.revision = state.revision.saturating_add(1);
+                state.sleeping = Some(SleepPhase { started_at });
+                started_at
+            }
+        }
+    };
+    publish_runtime_activity(session_id, true);
+    result
+}
+
+/// 清除当前会话的挂起休眠态（不主动广播；供终态收尾使用）。
+pub(crate) fn note_sleep_finished(session_id: &str) -> bool {
+    let mut phases = execution_phases()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state) = phases.get_mut(session_id) else {
+        return false;
+    };
+    if state.sleeping.take().is_none() {
+        return false;
+    }
+    state.revision = state.revision.saturating_add(1);
+    true
+}
+
+/// 结束挂起休眠态并广播权威运行态（`compacting` 若仍在进行则保留优先展示）。
+pub(crate) fn finish_sleep_phase(session_id: &str, running_after: bool) -> bool {
+    if note_sleep_finished(session_id) {
+        publish_runtime_activity(session_id, running_after);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn sleep_started_at(session_id: &str) -> Option<u64> {
+    execution_phases()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .and_then(|state| state.sleeping.as_ref().map(|phase| phase.started_at))
+}
+
+pub(crate) fn running_status_for_session(session_id: &str) -> &'static str {
+    let phases = execution_phases()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match phases.get(session_id) {
+        Some(state) if state.phase.is_some() => "compacting",
+        Some(state) if state.sleeping.is_some() => "sleeping",
+        _ => "running",
+    }
+}
+
 pub(crate) fn compaction_running_session_ids() -> Vec<String> {
     execution_phases()
         .lock()
@@ -5894,34 +5966,48 @@ pub(crate) fn compaction_running_session_ids() -> Vec<String> {
 /// `RuntimeActivity` 是新客户端的唯一阶段信号；`Activity` 继续保留给旧客户端
 /// 与侧栏的活动列表，两者由同一个状态快照派生，不能再由各处自行拼装。
 pub(crate) fn publish_runtime_activity(session_id: &str, running: bool) {
-    let (started_at, owner, revision) = {
+    let (phase, phase_started_at, owner, revision) = {
         let phases = execution_phases()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match phases.get(session_id) {
-            Some(state) => (
-                state.phase.as_ref().map(|phase| phase.started_at),
-                state.phase.as_ref().map(|phase| phase.owner.clone()),
-                state.revision,
-            ),
-            None => (None, None, 0),
+            Some(state) => {
+                if let Some(compacting) = state.phase.as_ref() {
+                    (
+                        Some("compacting".to_string()),
+                        Some(compacting.started_at),
+                        Some(compacting.owner.clone()),
+                        state.revision,
+                    )
+                } else if let Some(sleeping) = state.sleeping.as_ref() {
+                    (
+                        Some("sleeping".to_string()),
+                        Some(sleeping.started_at),
+                        Some("held_turn".to_string()),
+                        state.revision,
+                    )
+                } else {
+                    (None, None, None, state.revision)
+                }
+            }
+            None => (None, None, None, 0),
         }
     };
-    let compacting = started_at.is_some();
+    let legacy_status = phase.clone().unwrap_or_else(|| "running".to_string());
     publish_global(GlobalWireEvent::RuntimeActivity {
         session_id: session_id.to_string(),
         revision,
         running,
-        phase: compacting.then(|| "compacting".to_string()),
-        phase_started_at: started_at,
-        owner: owner.clone(),
+        phase,
+        phase_started_at,
+        owner,
     });
     // 旧客户端只理解 Activity；状态字段必须与新快照保持一致。
     publish_global(GlobalWireEvent::Activity {
         session_id: session_id.to_string(),
         running,
         terminal: None,
-        status: Some(if compacting { "compacting" } else { "running" }.to_string()),
+        status: Some(legacy_status),
     });
 }
 
@@ -6271,6 +6357,30 @@ mod compaction_phase_tests {
         assert_eq!(compaction_started_at(session_id), None);
         // revision 在阶段结束后继续单调保留，客户端可拒绝迟到的旧事件。
         assert!(execution_phase_revision(session_id) > revision_while_compacting);
+    }
+
+    #[test]
+    fn sleep_phase_yields_to_compaction_and_resumes_after_compaction_finishes() {
+        let session_id = "sleep-compaction-precedence-test";
+        let _ = finish_compaction_phase(session_id, "turn", false);
+        let _ = finish_sleep_phase(session_id, false);
+
+        let sleep_at = note_sleep_started(session_id);
+        assert_eq!(sleep_started_at(session_id), Some(sleep_at));
+        assert_eq!(running_status_for_session(session_id), "sleeping");
+
+        let compact_at = note_compaction_started(session_id, "turn");
+        assert_eq!(compaction_started_at(session_id), Some(compact_at));
+        assert_eq!(running_status_for_session(session_id), "compacting");
+
+        assert!(note_compaction_finished(session_id, "turn"));
+        assert_eq!(compaction_started_at(session_id), None);
+        assert_eq!(sleep_started_at(session_id), Some(sleep_at));
+        assert_eq!(running_status_for_session(session_id), "sleeping");
+
+        assert!(note_sleep_finished(session_id));
+        assert_eq!(sleep_started_at(session_id), None);
+        assert_eq!(running_status_for_session(session_id), "running");
     }
 }
 
@@ -9733,6 +9843,101 @@ fn find_bash_runtime_owning_task(
     None
 }
 
+fn lookup_task_log_in_ledger(
+    ledger: &jeikcode_capabilities::session::SessionTaskLedger,
+    task_id: &str,
+) -> Option<String> {
+    if let Some(rec) = ledger
+        .pending_closure
+        .iter()
+        .rev()
+        .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
+    {
+        return Some(rec.log_path.clone());
+    }
+    if let Some(rec) = ledger
+        .running_tasks
+        .iter()
+        .rev()
+        .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
+    {
+        return Some(rec.log_path.clone());
+    }
+    ledger
+        .task_logs
+        .iter()
+        .rev()
+        .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
+        .map(|r| r.log_path.clone())
+}
+
+fn extract_tool_output_log_path(output: &str, task_id: &str) -> Option<String> {
+    if !output.contains(task_id) {
+        return None;
+    }
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("log path:") {
+            let path = trimmed["log path:".len()..].trim();
+            if !path.is_empty() && path != "-" {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn lookup_task_log_in_session_history(
+    manager: &NativeSessionManager,
+    sid: &str,
+    task_id: &str,
+) -> Option<String> {
+    if let Ok(Some((_, records))) = manager.read_display(sid) {
+        for rec in records.iter().rev() {
+            if let Some(meta) = rec.system_event.as_ref() {
+                if let Some(found) = meta
+                    .tasks
+                    .iter()
+                    .find(|t| t.task_id == task_id)
+                    .and_then(|t| t.log_path.as_deref())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && *p != "-")
+                {
+                    return Some(found.to_string());
+                }
+            }
+            if rec.role == "tool" {
+                if let Some(path) = extract_tool_output_log_path(&rec.content, task_id) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    if let Ok(snapshot) = manager.load_snapshot(sid) {
+        for msg in snapshot.messages.iter().rev() {
+            if let Some(meta) = msg.system_event.as_ref() {
+                if let Some(found) = meta
+                    .tasks
+                    .iter()
+                    .find(|t| t.task_id == task_id)
+                    .and_then(|t| t.log_path.as_deref())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && *p != "-")
+                {
+                    return Some(found.to_string());
+                }
+            }
+            if matches!(msg.role, jeikcode_kernel::message::Role::Tool) {
+                if let Some(path) = extract_tool_output_log_path(&msg.text, task_id) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn lookup_persisted_task_log_path(
     task_id: &str,
     session_hint: Option<&str>,
@@ -9746,32 +9951,25 @@ fn lookup_persisted_task_log_path(
             None => NativeSessionManager::for_project(fallback_working_dir),
         };
         if let Ok(ledger) = manager.read_task_ledger(sid) {
-            if let Some(rec) = ledger
-                .pending_closure
-                .iter()
-                .rev()
-                .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
-            {
-                return Some((sid.to_string(), rec.log_path.clone()));
+            if let Some(path) = lookup_task_log_in_ledger(&ledger, task_id) {
+                return Some((sid.to_string(), path));
             }
-            if let Some(rec) = ledger
-                .running_tasks
-                .iter()
-                .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
-            {
-                return Some((sid.to_string(), rec.log_path.clone()));
-            }
+        }
+        if let Some(path) = lookup_task_log_in_session_history(&manager, sid, task_id) {
+            return Some((sid.to_string(), path));
         }
     }
     let sessions_root = NativeSessionManager::sessions_root();
     let Ok(buckets) = std::fs::read_dir(&sessions_root) else {
         return None;
     };
+    let mut bucket_dirs = Vec::new();
     for bucket in buckets.flatten() {
         let bucket_path = bucket.path();
         if !bucket_path.is_dir() {
             continue;
         }
+        bucket_dirs.push(bucket_path.clone());
         let Ok(files) = std::fs::read_dir(&bucket_path) else {
             continue;
         };
@@ -9781,21 +9979,25 @@ fn lookup_persisted_task_log_path(
                 continue;
             };
             if let Ok(ledger) = jeikcode_capabilities::session::read_task_ledger_at(&file.path()) {
-                if let Some(rec) = ledger
-                    .pending_closure
-                    .iter()
-                    .rev()
-                    .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
-                {
-                    return Some((sid.to_string(), rec.log_path.clone()));
+                if let Some(path) = lookup_task_log_in_ledger(&ledger, task_id) {
+                    return Some((sid.to_string(), path));
                 }
-                if let Some(rec) = ledger
-                    .running_tasks
-                    .iter()
-                    .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
-                {
-                    return Some((sid.to_string(), rec.log_path.clone()));
-                }
+            }
+        }
+    }
+    // 兼容未传 session_id 且 .tasks.json 尚未建立 task_logs 索引的老会话历史记录
+    for bucket_path in bucket_dirs {
+        let manager = NativeSessionManager::with_root(&bucket_path);
+        let Ok(files) = std::fs::read_dir(&bucket_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let fname = file.file_name().to_string_lossy().into_owned();
+            let Some(sid) = fname.strip_suffix(".display.jsonl") else {
+                continue;
+            };
+            if let Some(path) = lookup_task_log_in_session_history(&manager, sid, task_id) {
+                return Some((sid.to_string(), path));
             }
         }
     }
@@ -9982,16 +10184,35 @@ async fn get_session_task_log(
     let Some((session_id, log_path)) = persisted else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "ok": false, "error": "task not found" })),
+            Json(serde_json::json!({ "ok": false, "code": "task_not_found", "error": "task not found" })),
         )
             .into_response();
     };
     let disk_for_read = log_path.clone();
-    let (lines, total_lines, next_after_line) = crate::spawn_blocking_isolated(move || {
-        jeikcode_capabilities::session::read_log_lines_page(&disk_for_read, after_line, limit)
+    let page = crate::spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::read_log_lines_page_if_exists(
+            &disk_for_read,
+            after_line,
+            limit,
+        )
     })
     .await
-    .unwrap_or_else(|_| (Vec::new(), 0, after_line));
+    .ok()
+    .flatten();
+    let Some((lines, total_lines, next_after_line)) = page else {
+        return (
+            StatusCode::GONE,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "log_cleaned",
+                "task_id": trimmed,
+                "session_id": session_id,
+                "log_path": log_path,
+                "error": "log file has been cleaned"
+            })),
+        )
+            .into_response();
+    };
     Json(TaskLogResponse {
         task_id: trimmed,
         session_id,
@@ -17727,6 +17948,52 @@ mod chat_event_type_tests {
     }
 
     #[test]
+    fn runtime_sleep_change_projects_session_status_and_clears_on_turn_finished() {
+        use jeikcode_coding::runtime::RuntimeTurnStats;
+        use jeikcode_coding::{CodingRuntimeEvent, TurnCompletion};
+        use jeikcode_kernel::event::StopReason;
+        use jeikcode_kernel::message::SessionSnapshot;
+
+        let sid = "runtime-sleep-phase-test";
+        let _ = finish_compaction_phase(sid, crate::COMPACTION_OWNER_TURN, false);
+        let _ = crate::finish_sleep_phase(sid, false);
+        let mut projector = ChatRuntimeProjector::default();
+
+        let entered =
+            projector.project_runtime(CodingRuntimeEvent::TurnSleepChanged { sleeping: true }, sid);
+        assert!(matches!(
+            entered.as_slice(),
+            [ChatEvent::SessionStatus { status, .. }] if status == "sleeping"
+        ));
+        assert!(crate::sleep_started_at(sid).is_some());
+
+        let exited = projector.project_runtime(
+            CodingRuntimeEvent::TurnSleepChanged { sleeping: false },
+            sid,
+        );
+        assert!(matches!(
+            exited.as_slice(),
+            [ChatEvent::SessionStatus { status, .. }] if status == "running"
+        ));
+        assert_eq!(crate::sleep_started_at(sid), None);
+
+        // 终态收尾也必须同步清理休眠状态。
+        let _ =
+            projector.project_runtime(CodingRuntimeEvent::TurnSleepChanged { sleeping: true }, sid);
+        assert!(crate::sleep_started_at(sid).is_some());
+        let _ = projector.project_runtime(
+            CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                turn_id: 1,
+                reason: StopReason::Cancelled,
+                snapshot: std::sync::Arc::new(SessionSnapshot::new(Vec::new())),
+                stats: RuntimeTurnStats::default(),
+            }),
+            sid,
+        );
+        assert_eq!(crate::sleep_started_at(sid), None);
+    }
+
+    #[test]
     fn native_steered_event_reaches_chat_projection() {
         let mut projector = ChatRuntimeProjector::default();
         projector.current_message_id = Some("assistant-before-steer".into());
@@ -19323,7 +19590,8 @@ impl ChatRuntimeProjector {
                     },
                     ChatEvent::SessionStatus {
                         session_id: permission_session_id.to_string(),
-                        status: "running".to_string(),
+                        status: crate::running_status_for_session(permission_session_id)
+                            .to_string(),
                     },
                 ]
             }
@@ -19353,7 +19621,7 @@ impl ChatRuntimeProjector {
                 };
                 events.push(ChatEvent::SessionStatus {
                     session_id: permission_session_id.to_string(),
-                    status: "running".to_string(),
+                    status: crate::running_status_for_session(permission_session_id).to_string(),
                 });
                 events
             }
@@ -19376,7 +19644,8 @@ impl ChatRuntimeProjector {
                     },
                     ChatEvent::SessionStatus {
                         session_id: permission_session_id.to_string(),
-                        status: "running".to_string(),
+                        status: crate::running_status_for_session(permission_session_id)
+                            .to_string(),
                     },
                 ]
             }
@@ -19400,7 +19669,8 @@ impl ChatRuntimeProjector {
                     },
                     ChatEvent::SessionStatus {
                         session_id: permission_session_id.to_string(),
-                        status: "running".to_string(),
+                        status: crate::running_status_for_session(permission_session_id)
+                            .to_string(),
                     },
                 ]
             }
@@ -19423,11 +19693,12 @@ impl ChatRuntimeProjector {
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
                 self.pending_model_switch = None;
-                // 回合已到达终态，清理本回合登记的压缩阶段，避免 /chat/runtime 在 complete() 之前继续报告 running。
+                // 回合已到达终态，清理本回合登记的压缩与休眠阶段，避免 /chat/runtime 在 complete() 之前继续报告 running。
                 let _ = crate::note_compaction_finished_for_prefix(
                     permission_session_id,
                     crate::COMPACTION_OWNER_TURN,
                 );
+                let _ = crate::note_sleep_finished(permission_session_id);
                 if let Some(usage) = stats.last_usage {
                     self.total_tokens = (usage.tokens.prompt + usage.tokens.completion) as usize;
                 }
@@ -19472,11 +19743,12 @@ impl ChatRuntimeProjector {
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
                 self.pending_model_switch = None;
-                // 异常终态同样需要清理本回合登记的压缩阶段。
+                // 异常终态同样需要清理本回合登记的压缩与休眠阶段。
                 let _ = crate::note_compaction_finished_for_prefix(
                     permission_session_id,
                     crate::COMPACTION_OWNER_TURN,
                 );
+                let _ = crate::note_sleep_finished(permission_session_id);
                 self.last_error = Some(error.message.clone());
                 let mut events = Vec::new();
                 if let Some(event) = self.finish() {
@@ -19544,6 +19816,17 @@ impl ChatRuntimeProjector {
                     status: "compacting".to_string(),
                 }]
             }
+            CodingRuntimeEvent::TurnSleepChanged { sleeping } => {
+                if sleeping {
+                    crate::note_sleep_started(permission_session_id);
+                } else {
+                    crate::finish_sleep_phase(permission_session_id, true);
+                }
+                vec![ChatEvent::SessionStatus {
+                    session_id: permission_session_id.to_string(),
+                    status: crate::running_status_for_session(permission_session_id).to_string(),
+                }]
+            }
             CodingRuntimeEvent::RuntimeStopped(_) => {
                 // runtime 已经死了：控制器不可能再续轮，立即从权威运行态移除，
                 // 否则 `/chat/active` 会把一个不存在的循环永久报成运行中。
@@ -19552,6 +19835,7 @@ impl ChatRuntimeProjector {
                     crate::COMPACTION_OWNER_TURN,
                     false,
                 );
+                crate::finish_sleep_phase(permission_session_id, false);
                 crate::note_loop_state(permission_session_id, false, 0, "");
                 crate::note_goal_state(permission_session_id, false);
                 Vec::new()
@@ -19988,13 +20272,21 @@ impl ChatRuntimeProjector {
                 system_event,
                 turn_root_message_id,
                 created_at_ms,
-            } => vec![ChatEvent::VisibleSystemEvent {
-                message_id,
-                text,
-                system_event,
-                turn_root_message_id,
-                created_at_ms,
-            }],
+            } => {
+                if !matches!(
+                    system_event.kind,
+                    jeikcode_kernel::task_coordinator::SystemEventKind::ProgressPulse
+                ) {
+                    publish_tasks_changed(session_id);
+                }
+                vec![ChatEvent::VisibleSystemEvent {
+                    message_id,
+                    text,
+                    system_event,
+                    turn_root_message_id,
+                    created_at_ms,
+                }]
+            }
             Agent::ModelRequestStarted { request_id } => {
                 vec![ChatEvent::ModelRequestStarted { request_id }]
             }
@@ -20174,7 +20466,7 @@ impl ChatRuntimeProjector {
                 vec![
                     ChatEvent::SessionStatus {
                         session_id: session_id.to_string(),
-                        status: "running".to_string(),
+                        status: crate::running_status_for_session(session_id).to_string(),
                     },
                     ChatEvent::ContextCompacted {
                         session_id: session_id.to_string(),
@@ -20187,7 +20479,7 @@ impl ChatRuntimeProjector {
                 vec![
                     ChatEvent::SessionStatus {
                         session_id: session_id.to_string(),
-                        status: "running".to_string(),
+                        status: crate::running_status_for_session(session_id).to_string(),
                     },
                     ChatEvent::Warning {
                         message: format!("Compaction failed: {error}"),
@@ -20203,7 +20495,7 @@ impl ChatRuntimeProjector {
                 crate::finish_compaction_phase(session_id, crate::COMPACTION_OWNER_TURN, true);
                 vec![ChatEvent::SessionStatus {
                     session_id: session_id.to_string(),
-                    status: "running".to_string(),
+                    status: crate::running_status_for_session(session_id).to_string(),
                 }]
             }
             Agent::TurnStarted
@@ -25844,6 +26136,7 @@ struct SessionExternalRuntime {
     controller: ControllerState,
     compaction_phase_started_at: Option<u64>,
     compaction_owner: Option<String>,
+    sleep_phase_started_at: Option<u64>,
     execution_revision: u64,
 }
 
@@ -25854,6 +26147,7 @@ impl SessionExternalRuntime {
             || self.controller.loop_active
             || self.controller.goal_active
             || self.compaction_phase_started_at.is_some()
+            || self.sleep_phase_started_at.is_some()
     }
 }
 
@@ -25869,6 +26163,7 @@ fn collect_session_external_runtime(session_id: &str) -> SessionExternalRuntime 
         controller: crate::controller_state_for(session_id).unwrap_or_default(),
         compaction_phase_started_at: compaction_started_at(session_id),
         compaction_owner: compaction_owner(session_id),
+        sleep_phase_started_at: sleep_started_at(session_id),
         execution_revision: execution_phase_revision(session_id),
     }
 }
@@ -25918,6 +26213,7 @@ async fn chat_runtime(
     let controller = ext.controller;
     let compaction_phase_started_at = ext.compaction_phase_started_at;
     let compaction_owner = ext.compaction_owner;
+    let sleep_phase_started_at = ext.sleep_phase_started_at;
     let execution_revision = ext.execution_revision;
     let meta = SessionRuntimeRegistry::global()
         .list_all()
@@ -25932,10 +26228,12 @@ async fn chat_runtime(
     } else {
         None
     };
-    // `/chat` 操作自己的 status 与压缩登记表取并集：自动压缩过去只广播事件、
-    // 不写操作状态，刷新后客户端就丢了 `Compacting…`；native live 更没有操作状态。
-    let status =
-        chat_status.or_else(|| compaction_phase_started_at.map(|_| "compacting".to_string()));
+    let phase = compaction_phase_started_at
+        .map(|_| "compacting")
+        .or_else(|| sleep_phase_started_at.map(|_| "sleeping"));
+    let phase_started_at = compaction_phase_started_at.or(sleep_phase_started_at);
+    // `/chat` 操作自己的 status 与压缩/休眠登记表取并集：自动压缩和休眠阶段都由服务端统一持久化到快照中。
+    let status = chat_status.or_else(|| phase.map(str::to_string));
     let source = if chat_active {
         "chat"
     } else if live_running || registry_live {
@@ -25966,8 +26264,8 @@ async fn chat_runtime(
         "server_ts": u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0),
         "source": source,
         "status": status,
-        "phase": compaction_phase_started_at.map(|_| "compacting"),
-        "phase_started_at": compaction_phase_started_at,
+        "phase": phase,
+        "phase_started_at": phase_started_at,
         "owner": compaction_owner,
         "revision": execution_revision,
         "started_at": chat_started_at,
@@ -39465,6 +39763,87 @@ mod adaptive_sentry_phase3_tests {
         assert!(
             saw_tasks_changed,
             "expected GlobalWireEvent::TasksChanged broadcast"
+        );
+
+        // 4) 已完成且已从运行表移除的任务，仍可按绑定路径读取日志；磁盘文件被清理后才返回 410 log_cleaned
+        assert_eq!(
+            extract_tool_output_log_path(
+                "Task ID: job_legacy\nLog Path: F:/temp/jeikcode-back-s-1.log\n",
+                "job_legacy"
+            )
+            .as_deref(),
+            Some("F:/temp/jeikcode-back-s-1.log")
+        );
+        let done_log_path = home.path().join("job_done_persisted.log");
+        std::fs::write(&done_log_path, "done row 1\ndone row 2\n").unwrap();
+        jeikcode_capabilities::session::upsert_running_task_at(
+            &ledger_path,
+            jeikcode_capabilities::session::PersistedRunningTask {
+                daemon_boot_id: state.daemon_instance_id.to_string(),
+                task_id: "job_done_hist".into(),
+                kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                command: "echo done".into(),
+                pid: 3344,
+                log_path: done_log_path.to_string_lossy().into_owned(),
+                started_at_ms: 1_700_000_000_500,
+                hard_limit_secs: 1800,
+            },
+        )
+        .unwrap();
+        assert!(jeikcode_capabilities::session::remove_running_task_at(
+            &ledger_path,
+            "job_done_hist"
+        )
+        .unwrap());
+
+        let done_log_resp = get_session_task_log(
+            State(state.clone()),
+            Path("job_done_hist".into()),
+            Query(TaskLogQuery {
+                after_line: Some(0),
+                limit: Some(20),
+                session_id: Some(sid.into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(done_log_resp.status(), StatusCode::OK);
+        let done_log_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(done_log_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            done_log_json["lines"],
+            serde_json::json!(["done row 1", "done row 2"])
+        );
+        assert_eq!(done_log_json["running"], false);
+
+        // 模拟被清洁工删除磁盘日志后：精确返回 410 + code=log_cleaned
+        std::fs::remove_file(&done_log_path).unwrap();
+        let cleaned_resp = get_session_task_log(
+            State(state.clone()),
+            Path("job_done_hist".into()),
+            Query(TaskLogQuery {
+                after_line: Some(0),
+                limit: Some(20),
+                session_id: Some(sid.into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(cleaned_resp.status(), StatusCode::GONE);
+        let cleaned_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(cleaned_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleaned_json["code"], "log_cleaned");
+        assert_eq!(
+            cleaned_json["log_path"],
+            done_log_path.to_string_lossy().as_ref()
         );
     }
 

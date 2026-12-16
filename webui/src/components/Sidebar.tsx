@@ -3924,6 +3924,22 @@ export function Sidebar({
               <GithubLogo variant="badge" />
             </a>
           )}
+          <button
+            type="button"
+            class="sidebar-rail-btn"
+            onMouseEnter={() => {
+              void getConfig().catch(() => {});
+              void getDesktopSettings().catch(() => {});
+            }}
+            onClick={() => {
+              onCloseDrawer?.();
+              onOpenSettings('system');
+            }}
+            title={t('settings.systemSettings')}
+            aria-label={t('settings.systemSettings')}
+          >
+            <SettingsGlyph />
+          </button>
         </div>
       </aside>
     );
@@ -4615,6 +4631,22 @@ export function Sidebar({
           </a>
         )}
         <span class="sidebar-bottom-spacer" />
+        <button
+          type="button"
+          class="sidebar-icon-btn sidebar-settings-btn"
+          onMouseEnter={() => {
+            void getConfig().catch(() => {});
+            void getDesktopSettings().catch(() => {});
+          }}
+          onClick={() => {
+            onCloseDrawer?.();
+            onOpenSettings('system');
+          }}
+          title={t('settings.systemSettings')}
+          aria-label={t('settings.systemSettings')}
+        >
+          <SettingsGlyph />
+        </button>
       </div>
       {renderSkillsMenu()}
       {renderMcpMenu()}

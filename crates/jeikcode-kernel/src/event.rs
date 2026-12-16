@@ -128,6 +128,8 @@ pub enum AgentCommand {
         context: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_system_event: Option<SystemEventMeta>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_context_system_events: Vec<VisibleSystemEventInput>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_text: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -141,6 +143,13 @@ pub enum AgentCommand {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         system_event: Option<SystemEventMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_root_message_id: Option<String>,
+    },
+    /// Batch of distinct visible `<system-event>` notifications delivered atomically
+    /// in a single wakeup turn before calling the model once.
+    SendSystemEvents {
+        events: Vec<VisibleSystemEventInput>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_root_message_id: Option<String>,
     },
@@ -174,6 +183,13 @@ pub enum AgentCommand {
 
 fn default_true() -> bool {
     true
+}
+
+/// One structured visible `<system-event>` payload inside a batched wakeup command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleSystemEventInput {
+    pub text: String,
+    pub system_event: SystemEventMeta,
 }
 
 /// 统一系统通知的分类：决定样式与去重策略。

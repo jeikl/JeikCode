@@ -247,38 +247,66 @@ impl TaskCoordinator {
         false
     }
 
-    /// 将中断事件推送到邮箱：若 `promoting_active > 0` 则异步礼让至提升门闸退出后执行；
-    /// 终结事件同步从活跃账本摘除，并在处于 `held_turn` 时按响唯一唤醒门铃。
+    /// 将单个中断事件推送到邮箱（[`Self::push_interrupt_batch_blocking_gate`] 的便捷封装）。
     pub async fn push_interrupt_blocking_gate(&self, event: InterruptEvent) {
-        let (should_wake, wakeup_tx) = loop {
+        self.push_interrupt_batch_blocking_gate(vec![event]).await;
+    }
+
+    /// 原子推送一批中断事件到邮箱：若 `promoting_active > 0` 则异步礼让至提升门闸退出后执行；
+    /// 终结事件同步从活跃账本摘除，过滤已退出任务的陈旧脉冲，并在处于 `held_turn` 时仅按响一次唤醒门铃。
+    pub async fn push_interrupt_batch_blocking_gate(&self, events: Vec<InterruptEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let (pushed_any, should_wake, wakeup_tx) = loop {
             let notified = self.barrier_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.promoting_active.load(Ordering::Acquire) == 0 {
                 let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 if self.promoting_active.load(Ordering::Acquire) == 0 {
-                    if event.is_terminal {
-                        g.tasks.remove(&event.task_id);
-                        if !g
+                    let mut pushed = 0usize;
+                    for event in events {
+                        if event.event_kind == SystemEventKind::ProgressPulse
+                            && !matches!(
+                                g.tasks.get(&event.task_id),
+                                Some(entry) if matches!(entry.state, LiveState::Running)
+                            )
+                        {
+                            continue;
+                        }
+                        if event.is_terminal {
+                            g.tasks.remove(&event.task_id);
+                        }
+                        g.events.push(event);
+                        pushed += 1;
+                    }
+                    if pushed > 0
+                        && !g
                             .tasks
                             .values()
                             .any(|t| t.kind == TaskKind::PromotedForeground)
-                        {
-                            g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
-                        }
+                    {
+                        g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
                     }
-                    g.events.push(event);
-                    let wake = std::mem::replace(&mut g.waiting_in_held_turn, false);
-                    let tx = if wake { g.wakeup_tx.clone() } else { None };
-                    break (wake, tx);
+                    let (wake, tx) = if pushed > 0 {
+                        let wake = std::mem::replace(&mut g.waiting_in_held_turn, false);
+                        let tx = if wake { g.wakeup_tx.clone() } else { None };
+                        (wake, tx)
+                    } else {
+                        (false, None)
+                    };
+                    break (pushed > 0, wake, tx);
                 }
             }
             notified.await;
         };
-        self.scheduler_notify.notify_one();
-        if should_wake {
-            if let Some(tx) = wakeup_tx {
-                let _ = tx.send(());
+        if pushed_any {
+            self.scheduler_notify.notify_one();
+            if should_wake {
+                if let Some(tx) = wakeup_tx {
+                    let _ = tx.send(());
+                }
             }
         }
     }
@@ -327,6 +355,14 @@ impl TaskCoordinator {
         g.tasks.values().any(|t| {
             t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
         })
+    }
+
+    /// 查询当前是否存在已退出、正在 2s 排空日志中的后台任务（供唤醒聚合短等窗口判定）。
+    pub fn has_draining_exit_tasks(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.tasks
+            .values()
+            .any(|t| matches!(t.state, LiveState::DrainingExit))
     }
 
     /// 查询当前是否仍有任意存活的 `DetachedService` 常驻后台任务（供看门狗豁免判定）。
@@ -426,6 +462,31 @@ impl TaskCoordinator {
         }
         self.scheduler_notify.notify_one();
         matched
+    }
+
+    /// 按事件语义类型拆组并批格式化就绪中断事件：同类事件合并入同一张消息卡，异类事件保持各自语义卡一次打包下发。
+    pub fn format_interrupt_messages(events: &[InterruptEvent]) -> Vec<(String, SystemEventMeta)> {
+        if events.is_empty() {
+            return Vec::new();
+        }
+        let mut kinds: Vec<SystemEventKind> = Vec::new();
+        for ev in events {
+            if !kinds.contains(&ev.event_kind) {
+                kinds.push(ev.event_kind);
+            }
+        }
+        kinds.sort_by_key(|k| std::cmp::Reverse(event_kind_rank(*k)));
+        kinds
+            .into_iter()
+            .map(|kind| {
+                let bucket: Vec<InterruptEvent> = events
+                    .iter()
+                    .filter(|ev| ev.event_kind == kind)
+                    .cloned()
+                    .collect();
+                Self::format_interrupt_message(&bucket)
+            })
+            .collect()
     }
 
     /// 将一批就绪中断事件合并格式化为纯净英文 `<system-event>` 正文与强类型元数据。
@@ -564,24 +625,25 @@ impl TaskCoordinator {
     }
 }
 
-fn dominant_event_kind(events: &[InterruptEvent]) -> SystemEventKind {
+fn event_kind_rank(kind: SystemEventKind) -> u8 {
     // 优先级：用户手动中止 > 硬超时 > 外部强杀 > 服务重启 > 临界预警 > 失败 > 完成 > 巡检
-    let rank = |kind: SystemEventKind| -> u8 {
-        match kind {
-            SystemEventKind::UserTerminated => 8,
-            SystemEventKind::HardTimeout => 7,
-            SystemEventKind::ExternalKilled => 6,
-            SystemEventKind::DaemonRestarted => 5,
-            SystemEventKind::HardTimeoutWarning => 4,
-            SystemEventKind::TaskFailed => 3,
-            SystemEventKind::TaskCompleted => 2,
-            SystemEventKind::ProgressPulse => 1,
-        }
-    };
+    match kind {
+        SystemEventKind::UserTerminated => 8,
+        SystemEventKind::HardTimeout => 7,
+        SystemEventKind::ExternalKilled => 6,
+        SystemEventKind::DaemonRestarted => 5,
+        SystemEventKind::HardTimeoutWarning => 4,
+        SystemEventKind::TaskFailed => 3,
+        SystemEventKind::TaskCompleted => 2,
+        SystemEventKind::ProgressPulse => 1,
+    }
+}
+
+fn dominant_event_kind(events: &[InterruptEvent]) -> SystemEventKind {
     events
         .iter()
         .map(|e| e.event_kind)
-        .max_by_key(|k| rank(*k))
+        .max_by_key(|k| event_kind_rank(*k))
         .unwrap_or(SystemEventKind::TaskCompleted)
 }
 
@@ -743,5 +805,82 @@ mod tests {
             INITIAL_PULSE_STEP_SECS
         );
         assert!(coord.next_pulse_deadline().is_none());
+    }
+
+    #[tokio::test]
+    async fn push_interrupt_batch_wakes_once_and_filters_stale_pulses() {
+        let coord = TaskCoordinator::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        coord.bind_wakeup_channel(tx);
+        coord.register_task(sample_entry("job_a", TaskKind::PromotedForeground));
+        coord.register_task(sample_entry("job_b", TaskKind::PromotedForeground));
+        assert!(coord.claim_task_exit("job_b"));
+        assert!(coord.has_draining_exit_tasks());
+        coord.try_enter_held_turn().unwrap();
+
+        let pulse = |id: &str| InterruptEvent {
+            task_id: id.into(),
+            kind: TaskKind::PromotedForeground,
+            event_kind: SystemEventKind::ProgressPulse,
+            command: format!("cmd-{id}"),
+            exit_code: None,
+            duration_secs: 120,
+            log_path: Some(format!("/tmp/{id}.log")),
+            summary_text: format!("- Task [{id}] running 2m"),
+            error_snippet: None,
+            progress_summary: Some("2m".into()),
+            is_terminal: false,
+        };
+
+        coord
+            .push_interrupt_batch_blocking_gate(vec![pulse("job_a"), pulse("job_b")])
+            .await;
+
+        assert!(rx.try_recv().is_ok());
+        assert!(
+            rx.try_recv().is_err(),
+            "batch push must ring held_turn bell only once"
+        );
+        let drained = coord.clear_held_turn_and_drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].task_id, "job_a");
+    }
+
+    #[test]
+    fn format_interrupt_messages_groups_homogeneous_and_splits_heterogeneous_kinds() {
+        let mk = |id: &str, event_kind: SystemEventKind, exit_code: Option<i32>| InterruptEvent {
+            task_id: id.into(),
+            kind: TaskKind::PromotedForeground,
+            event_kind,
+            command: format!("cmd-{id}"),
+            exit_code,
+            duration_secs: 30,
+            log_path: Some(format!("/tmp/{id}.log")),
+            summary_text: format!("- Task [{id}]"),
+            error_snippet: None,
+            progress_summary: None,
+            is_terminal: !matches!(
+                event_kind,
+                SystemEventKind::ProgressPulse | SystemEventKind::HardTimeoutWarning
+            ),
+        };
+
+        let grouped = TaskCoordinator::format_interrupt_messages(&[
+            mk("job_1", SystemEventKind::ProgressPulse, None),
+            mk("job_2", SystemEventKind::ProgressPulse, None),
+        ]);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].1.kind, SystemEventKind::ProgressPulse);
+        assert_eq!(grouped[0].1.tasks.len(), 2);
+
+        let mixed = TaskCoordinator::format_interrupt_messages(&[
+            mk("job_ok", SystemEventKind::TaskCompleted, Some(0)),
+            mk("job_err", SystemEventKind::TaskFailed, Some(1)),
+            mk("job_live", SystemEventKind::ProgressPulse, None),
+        ]);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0].1.kind, SystemEventKind::TaskFailed);
+        assert_eq!(mixed[1].1.kind, SystemEventKind::TaskCompleted);
+        assert_eq!(mixed[2].1.kind, SystemEventKind::ProgressPulse);
     }
 }

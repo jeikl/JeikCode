@@ -80,6 +80,7 @@ type MockSession = {
   updated_at: number;
   is_scheduled?: boolean;
   origin?: 'manual' | 'scheduled' | 'protocol';
+  todos?: Array<{ id?: string; content: string; status: 'pending' | 'in_progress' | 'completed' }>;
   messages: MockMsg[];
 };
 
@@ -1363,6 +1364,19 @@ export function mockApiPlugin(): Plugin {
           duration_ms: 3100,
           output: 'Detached service svc_mock_api_02 started (PID 41956, listening on 127.0.0.1:4173).',
         },
+        {
+          id: 'kd_c34b',
+          name: 'task_ctl',
+          arguments: JSON.stringify({
+            action: 'confirm_promote',
+            task_id: 'job_cargo_bench_01',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 114200,
+          finished_at: mockShowcaseNow - 114195,
+          duration_ms: 5,
+          output: 'Confirmed promoted task job_cargo_bench_01 for continued background waiting.',
+        },
       ],
     },
     {
@@ -1427,8 +1441,6 @@ export function mockApiPlugin(): Plugin {
       role: 'assistant',
       reasoning:
         '收到定时巡检卡片，后台任务推进正常；利用挂起窗口先并行读取日志指标并对并发配置文件做一次小幅修改，顺便演示工具报错自动豁免展开的行为。',
-      content:
-        '收到进度巡检：压测已跑完 18/24 组案例，常驻服务 P99 仅 3.4ms。顺手补充修改了熔断阈值配置；其中 `grep` 在排查旧遗留符号时触发了一次语法异常（见上方展开细节）。',
       created_at: mockShowcaseNow - 94000,
       tool_calls: [
         {
@@ -1456,6 +1468,48 @@ export function mockApiPlugin(): Plugin {
           output: 'Updated scheduler_budget.rs (+1 -1).',
         },
       ],
+    },
+    {
+      id: 'kd_t3_r2_say',
+      role: 'assistant',
+      content:
+        '收到进度巡检：压测已跑完 18/24 组案例，常驻服务 P99 仅 3.4ms。顺手补充修改了熔断阈值配置；其中 `grep` 在排查旧遗留符号时触发了一次语法异常（见上方展开细节）。',
+      created_at: mockShowcaseNow - 91000,
+    },
+    {
+      id: 'kd_se_pulse_batch',
+      role: 'user',
+      content:
+        '<system-event type="progress_pulse" priority="normal">[System Notice: Background Task Progress Check] job_cargo_bench_01 & svc_mock_api_02</system-event>',
+      created_at: mockShowcaseNow - 82000,
+      system_event: {
+        kind: 'progress_pulse',
+        tasks: [
+          {
+            task_id: 'job_cargo_bench_01',
+            kind: 'promoted_foreground',
+            command: 'cargo test -p jeikcode-coding --test concurrency_stress -- --nocapture',
+            duration_secs: 72,
+            log_path: 'F:/temp/jeikcode-job_cargo_bench_01.log',
+            progress_summary: '已完成 22/24 组并发仲裁案例，CPU 平稳推进。',
+          },
+          {
+            task_id: 'svc_mock_api_02',
+            kind: 'detached_service',
+            command: 'node scripts/telemetry_watch.mjs --port 4173',
+            duration_secs: 76,
+            log_path: 'F:/temp/jeikcode-svc_mock_api_02.log',
+            progress_summary: '持续监听 127.0.0.1:4173，无异常断开。',
+          },
+        ],
+      },
+    },
+    {
+      id: 'kd_t3_r2b',
+      role: 'assistant',
+      reasoning: '收到同批打包下发的双任务进度巡检与思考过程示例；精简确认后继续挂起等待任务退出。',
+      content: '已收到并发任务 `job_cargo_bench_01` 与 `svc_mock_api_02` 同批下发的进度巡检，均运行正常，继续挂起等待完成中断。',
+      created_at: mockShowcaseNow - 78000,
     },
     {
       id: 'kd_se_completed',
@@ -2058,6 +2112,12 @@ export function mockApiPlugin(): Plugin {
       project_hash: 'proj_antigravity',
       created_at: mockNow() - 950000,
       updated_at: mockNow() - 30000,
+      todos: [
+        { id: '1', content: '定位 WebSocket 重连 after_seq 锚点偏移', status: 'completed' },
+        { id: '2', content: '校验 TaskCoordinator 锁粒度与跨 await 边界', status: 'completed' },
+        { id: '3', content: '运行内核并发仲裁与实时日志回归压测', status: 'in_progress' },
+        { id: '4', content: '汇总双通道验证指标并生成可合并报告', status: 'pending' },
+      ],
       messages: [
         {
           id: 'ag_u1',
@@ -2079,6 +2139,21 @@ export function mockApiPlugin(): Plugin {
               status: 'done',
               duration_ms: 110,
               output: 'src/stream_mux.rs:142: fn resume_from(after_seq: u64)\nsrc/coordinator.rs:88: pub struct TaskCoordinator',
+            },
+            {
+              id: 'ag_c1_todo',
+              name: 'todo_write',
+              arguments: JSON.stringify({
+                plan: [
+                  { content: '定位 WebSocket 重连 after_seq 锚点偏移', status: 'completed' },
+                  { content: '校验 TaskCoordinator 锁粒度与跨 await 边界', status: 'completed' },
+                  { content: '运行内核并发仲裁与实时日志回归压测', status: 'in_progress' },
+                  { content: '汇总双通道验证指标并生成可合并报告', status: 'pending' },
+                ],
+              }),
+              status: 'done',
+              duration_ms: 15,
+              output: 'Todo list updated (2 completed, 1 in_progress, 1 pending).',
             },
             {
               id: 'ag_c2',
@@ -2333,6 +2408,9 @@ export function mockApiPlugin(): Plugin {
       offset,
       turns,
       messages: slice,
+      todos: Array.isArray(s.todos) ? s.todos : [],
+      todos_revision: Array.isArray(s.todos) ? s.todos.length : 0,
+      daemon_instance_id: 'mock_daemon_1',
       project_hash: s.project_hash,
     };
   };
@@ -3905,7 +3983,7 @@ export function mockApiPlugin(): Plugin {
               const cfgPath = pathMod.join(os.homedir(), '.jeikcode', 'config.toml');
               if (fs.existsSync(cfgPath)) {
                 const rawCfg = fs.readFileSync(cfgPath, 'utf8');
-                const bashSection = rawCfg.match(/\[tools\.bash\]([\s\S]*?)(?=\n\[|$)/);
+                const bashSection = rawCfg.match(/\[tools\.bash\]([\s\S]*?)(?=\r?\n\[|$)/);
                 const m = bashSection?.[1]?.match(/^\s*max_timeout_secs\s*=\s*(\d+)/m);
                 if (m && Number(m[1]) > 0) {
                   configuredTimeoutSecs = Number(m[1]);
@@ -3949,6 +4027,18 @@ export function mockApiPlugin(): Plugin {
           const taskLogMatch = pathname.match(/^\/tasks\/([^/]+)\/log$/);
           if (taskLogMatch) {
             const taskId = decodeURIComponent(taskLogMatch[1]);
+            if (taskId === 'job_restart_orphan_04') {
+              return sendJson(
+                {
+                  ok: false,
+                  code: 'log_cleaned',
+                  task_id: taskId,
+                  log_path: `F:/temp/jeikcode-${taskId}.log`,
+                  error: 'log file has been cleaned',
+                },
+                410,
+              );
+            }
             const sessParam = parsedUrl.searchParams.get('session_id') || 'sess_key_details_showcase';
             const sampleLinesByTask: Record<string, string[]> = {
               job_e2e_fail_03: [
@@ -4086,6 +4176,25 @@ export function mockApiPlugin(): Plugin {
         // Active chat sessions
         if (pathname === '/chat/active') {
           return sendJson(Array.from(runningChats));
+        }
+
+        if (pathname === '/chat/runtime') {
+          const sid = (parsedUrl.searchParams.get('session_id') || '').trim();
+          const running = runningChats.has(sid);
+          const sleeping = running && sid === 'sess_ag_stream';
+          const startedAt = running ? Date.now() - 75000 : null;
+          return sendJson({
+            running,
+            server_ts: Date.now(),
+            source: running ? 'chat' : 'idle',
+            status: sleeping ? 'sleeping' : running ? 'running' : null,
+            phase: sleeping ? 'sleeping' : null,
+            phase_started_at: sleeping ? Date.now() - 70000 : null,
+            owner: sleeping ? 'held_turn' : null,
+            revision: 1,
+            started_at: startedAt,
+            compaction_started_at: null,
+          });
         }
 
         if (pathname === '/runtime/sessions') {

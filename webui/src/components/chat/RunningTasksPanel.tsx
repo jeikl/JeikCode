@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { ScrollText, Square } from 'lucide-react';
+import { ChevronRight, Square } from 'lucide-react';
 import type { TaskView } from '../../api';
 import { serverNowMs } from '../../lib/serverClock';
 import { formatTurnElapsed } from '../../lib/turnTimer';
@@ -7,8 +7,9 @@ import { useT } from '../../settings';
 
 /**
  * 底部运行中任务看板（与 SessionTodoPanel 在同一停靠带内 50% / 50% 水平并排）。
- * - 蓝卡：20s 超时后由系统托管的前台任务，实时显示 `已用时 / 上限分钟` 读秒进度。
- * - 紫卡：模型主动拉起的常驻后台服务，持续显示单调运行时间，供手工停止或查看日志。
+ * - 蓝点：20s 超时后由系统托管的前台任务，单行展示命令与 `已用时 / 上限分钟` 读秒进度。
+ * - 青绿点：模型主动拉起的常驻后台服务，单行展示命令与单调运行时间。
+ * - 点击整行即可在右侧预览区打开实时日志，无需额外日志按钮。
  */
 export function RunningTasksPanel({
   tasks,
@@ -68,7 +69,6 @@ export function RunningTasksPanel({
     const elapsedLabel = formatTurnElapsed(elapsedMs);
     const limitSecs = configuredMaxTimeoutSecs > 0 ? configuredMaxTimeoutSecs : (task.hard_limit_secs || fallbackLimitSecs);
     const limitMins = Math.max(1, Math.round(limitSecs / 60));
-    const ratio = !isDetached && limitSecs > 0 ? Math.min(1, elapsedMs / 1000 / limitSecs) : 0;
     const killing = killingIds.has(task.task_id);
     const highlighted = highlightedTaskId === task.task_id;
 
@@ -79,79 +79,57 @@ export function RunningTasksPanel({
           if (el) rowRefs.current.set(task.task_id, el);
           else rowRefs.current.delete(task.task_id);
         }}
+        role="button"
+        tabIndex={0}
         class={
-          'running-task-row kind-' +
+          'running-task-row is-clickable kind-' +
           (isDetached ? 'detached' : 'promoted') +
           (highlighted ? ' is-task-highlighted' : '')
         }
+        onClick={() => onOpenLog(task)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onOpenLog(task);
+          }
+        }}
+        title={`${task.command} · ${t('tasks.viewLog')}`}
+        aria-label={`${task.command} · ${t('tasks.viewLog')}`}
       >
-        <div class="running-task-main">
-          <div class="running-task-meta">
-            <span
-              class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
-              aria-hidden="true"
-            />
-            <span class="running-task-id notranslate" translate={false}>
-              {task.task_id}
-            </span>
-            {task.pid > 0 && (
-              <span class="running-task-pid notranslate" translate={false}>
-                PID {task.pid}
-              </span>
-            )}
-            <span class="running-task-clock notranslate" translate={false}>
-              {isDetached
-                ? elapsedLabel
-                : t('tasks.elapsedLimit', {
-                    elapsed: elapsedLabel,
-                    mins: String(limitMins),
-                  })}
-            </span>
-          </div>
-          <div
-            class="running-task-cmd notranslate"
-            translate={false}
-            dir="auto"
-            title={task.command}
-          >
-            {task.command}
-          </div>
-          {!isDetached && (
-            <div class="running-task-progress-track" aria-hidden="true">
-              <div
-                class="running-task-progress-fill"
-                style={{ width: `${Math.round(ratio * 100)}%` }}
-              />
-            </div>
-          )}
-        </div>
-        <div class="running-task-actions">
-          <button
-            type="button"
-            class="running-task-btn is-icon"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenLog(task);
-            }}
-            title={t('tasks.viewLog')}
-            aria-label={t('tasks.viewLog')}
-          >
-            <ScrollText size={13} />
-          </button>
-          <button
-            type="button"
-            class="running-task-btn is-icon is-danger"
-            disabled={killing}
-            onClick={(e) => {
-              e.stopPropagation();
-              onKill(task.task_id);
-            }}
-            title={killing ? t('tasks.killing') : t('tasks.kill')}
-            aria-label={killing ? t('tasks.killing') : t('tasks.kill')}
-          >
-            <Square size={12} />
-          </button>
-        </div>
+        <span
+          class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
+          aria-hidden="true"
+        />
+        <code class="running-task-cmd notranslate" translate={false} dir="auto">
+          {task.command}
+        </code>
+        <span class="running-task-clock notranslate" translate={false}>
+          {isDetached
+            ? elapsedLabel
+            : t('tasks.elapsedLimit', {
+                elapsed: elapsedLabel,
+                mins: String(limitMins),
+              })}
+        </span>
+        <button
+          type="button"
+          class="running-task-btn is-icon is-danger"
+          disabled={killing}
+          onClick={(e) => {
+            e.stopPropagation();
+            onKill(task.task_id);
+          }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+          }}
+          title={killing ? t('tasks.killing') : t('tasks.kill')}
+          aria-label={killing ? t('tasks.killing') : t('tasks.kill')}
+        >
+          <Square size={11} />
+        </button>
+        <span class="running-task-chevron" aria-hidden="true">
+          <ChevronRight size={13} />
+        </span>
       </div>
     );
   };
@@ -164,11 +142,23 @@ export function RunningTasksPanel({
     >
       <div
         class="running-tasks-header"
+        role="button"
+        tabIndex={0}
+        aria-expanded={!collapsed}
         onClick={() => setCollapsed((prev) => !prev)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setCollapsed((prev) => !prev);
+          }
+        }}
         title={t(collapsed ? 'panel.expand' : 'panel.collapse')}
       >
-        <span class="running-tasks-collapse-icon" aria-hidden="true">
-          {collapsed ? '▸' : '▾'}
+        <span
+          class={'running-tasks-collapse-icon' + (!collapsed ? ' is-open' : '')}
+          aria-hidden="true"
+        >
+          <ChevronRight size={13} />
         </span>
         <span class="running-tasks-title">{t('tasks.panelTitle')}</span>
         <span class="running-tasks-counts">

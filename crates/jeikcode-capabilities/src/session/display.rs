@@ -978,13 +978,18 @@ impl DisplayHook {
 impl LifecycleHooks for DisplayHook {
     async fn turn_start(&self, convo: &mut Conversation) {
         let len = convo.messages.len();
+        let leading_system_event_start_id = |end_exclusive: usize| -> Option<String> {
+            convo.messages[..end_exclusive]
+                .iter()
+                .rev()
+                .take_while(|m| m.role == Role::User && m.system_event.is_some())
+                .last()
+                .and_then(|m| m.id.clone())
+        };
         let anchor = match convo.messages.last() {
             Some(last) if last.role == Role::User && !last.synthetic => {
-                // 若前面紧邻可见 Block 1 系统事件卡，将切片起点锁在 Block 1，同时保留真实提问 ID 作为回合幂等主键。
-                let slice_start_id = (len >= 2)
-                    .then(|| &convo.messages[len - 2])
-                    .filter(|prev| prev.role == Role::User && prev.system_event.is_some())
-                    .and_then(|prev| prev.id.clone())
+                // 若前面紧邻可见 Block 1（可能包含多个按类别拆组的系统事件卡），将切片起点锁在首个 Block 1。
+                let slice_start_id = leading_system_event_start_id(len.saturating_sub(1))
                     .or_else(|| last.id.clone());
                 Some(TurnAnchor {
                     id: last.id.clone(),
@@ -998,10 +1003,11 @@ impl LifecycleHooks for DisplayHook {
                 })
             }
             Some(last) if last.role == Role::User && last.system_event.is_some() => {
-                // 纯 `<system-event>` 后台唤醒回合：直接以该事件卡自身 ID 为锚点，严禁倒序滑回上一轮提问。
+                // 纯 `<system-event>` 后台唤醒回合（单卡或批量多卡）：将切片起点锁在首个前置事件卡。
+                let slice_start_id = leading_system_event_start_id(len).or_else(|| last.id.clone());
                 Some(TurnAnchor {
                     id: last.id.clone(),
-                    slice_start_id: last.id.clone(),
+                    slice_start_id,
                     text: last.text.clone(),
                     display_text: None,
                     synthetic: last.synthetic,
@@ -4360,5 +4366,49 @@ mod tests {
             .find(|r| r.id.as_deref() == Some("u-cancel"))
             .expect("cancelled Block 2 must remain in display.jsonl as transcript_archive");
         assert_eq!(b2.internal_origin.as_deref(), Some("transcript_archive"));
+
+        // 断点 5：连续双卡批次系统事件唤醒（异类事件同回合下发）两卡均完整落盘
+        let mut batch_1 = Message::visible_system_event(
+            "<system-event>failed task</system-event>",
+            SystemEventMeta {
+                kind: SystemEventKind::TaskFailed,
+                tasks: Vec::new(),
+            },
+            Some("u-1".into()),
+        );
+        batch_1.id = Some("ev-batch-1".into());
+        let mut batch_2 = Message::visible_system_event(
+            "<system-event>done task</system-event>",
+            SystemEventMeta {
+                kind: SystemEventKind::TaskCompleted,
+                tasks: Vec::new(),
+            },
+            Some("u-1".into()),
+        );
+        batch_2.id = Some("ev-batch-2".into());
+        convo.push(batch_1);
+        convo.push(batch_2);
+        hook.turn_start(&mut convo).await;
+        convo.push(Message::assistant("ack batch", vec![]));
+        let ctx4 = TurnCtx {
+            turn_id: 5,
+            ..TurnCtx::default()
+        };
+        hook.turn_complete(&convo, &jeikcode_kernel::event::StopReason::Stopped, &ctx4)
+            .await;
+
+        let (_, rows_batch) = mgr.read_display(sid).unwrap().unwrap();
+        assert!(
+            rows_batch
+                .iter()
+                .any(|r| r.id.as_deref() == Some("ev-batch-1")),
+            "first system_event of a batched wakeup must persist to display.jsonl"
+        );
+        assert!(
+            rows_batch
+                .iter()
+                .any(|r| r.id.as_deref() == Some("ev-batch-2")),
+            "second system_event of a batched wakeup must persist to display.jsonl"
+        );
     }
 }

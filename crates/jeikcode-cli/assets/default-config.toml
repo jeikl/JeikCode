@@ -46,7 +46,7 @@ eager = "auto"
 # second_levell_secs: idle after auto-promote. 0 = no post-promote idle window.
 # Compile/test/install families skip rechecks and wait on max_timeout_secs.
 default_timeout_secs = 120
-max_timeout_secs = 1800
+max_timeout_secs = 3600
 silent_kill_secs = 60
 second_levell_secs = 120
 # Persisted extra long-job tokens (whole-word). Overrides builtin short.

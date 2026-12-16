@@ -2774,6 +2774,7 @@ impl NativeLiveWireProjector {
                 }
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::TurnFinished(completion)) => {
+                let _ = crate::note_sleep_finished(&self.session_id);
                 self.tools.clear();
                 match completion {
                     jeikcode_coding::TurnCompletion::Completed { reason, .. } => {
@@ -2840,6 +2841,7 @@ impl NativeLiveWireProjector {
                     crate::COMPACTION_OWNER_LIVE,
                     false,
                 );
+                crate::finish_sleep_phase(&self.session_id, false);
                 self.tools.clear();
                 LiveWireEvent::State {
                     running: false,
@@ -2857,6 +2859,17 @@ impl NativeLiveWireProjector {
                 LiveWireEvent::SessionStatus {
                     session_id: self.session_id.clone(),
                     status: "compacting".to_string(),
+                }
+            }
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::TurnSleepChanged { sleeping }) => {
+                if sleeping {
+                    crate::note_sleep_started(&self.session_id);
+                } else {
+                    crate::finish_sleep_phase(&self.session_id, true);
+                }
+                LiveWireEvent::SessionStatus {
+                    session_id: self.session_id.clone(),
+                    status: crate::running_status_for_session(&self.session_id).to_string(),
                 }
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {

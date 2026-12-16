@@ -1781,6 +1781,8 @@ struct PromptDispatch {
     message_id: Option<String>,
     synthetic_context: Option<String>,
     context_system_event: Option<crate::task_coordinator::SystemEventMeta>,
+    extra_context_system_events: Vec<crate::event::VisibleSystemEventInput>,
+    leading_system_events: Vec<crate::event::VisibleSystemEventInput>,
     explicit_display_text: Option<String>,
     system_event: Option<crate::task_coordinator::SystemEventMeta>,
     is_steer: bool,
@@ -2883,6 +2885,8 @@ impl RunningAgent {
                                 message_id: None,
                                 synthetic_context: None,
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event: None,
                                 is_steer: false,
@@ -2920,6 +2924,8 @@ impl RunningAgent {
                                 message_id: Some(message_id),
                                 synthetic_context: None,
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event: None,
                                 is_steer: false,
@@ -2955,6 +2961,8 @@ impl RunningAgent {
                                 message_id: None,
                                 synthetic_context: Some(context),
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event: None,
                                 is_steer: false,
@@ -2978,6 +2986,7 @@ impl RunningAgent {
                     message_id,
                     context,
                     context_system_event,
+                    extra_context_system_events,
                     display_text,
                     is_steer,
                     turn_root_message_id,
@@ -2995,6 +3004,8 @@ impl RunningAgent {
                                 message_id,
                                 synthetic_context: context,
                                 context_system_event,
+                                extra_context_system_events,
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: display_text,
                                 system_event: None,
                                 is_steer,
@@ -3031,6 +3042,8 @@ impl RunningAgent {
                                 message_id: None,
                                 synthetic_context: None,
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event,
                                 is_steer: false,
@@ -3048,10 +3061,74 @@ impl RunningAgent {
                         break;
                     }
                 }
+                AgentCommand::SendSystemEvents {
+                    mut events,
+                    turn_root_message_id,
+                } => {
+                    if let Some(last) = events.pop() {
+                        let shutdown = self
+                            .process_send_message(
+                                &mut convo,
+                                &mut cmd_rx,
+                                &mut pending,
+                                &mut tool_loop_state,
+                                PromptDispatch {
+                                    kind: PromptKind::Synthetic,
+                                    text: last.text,
+                                    images: Vec::new(),
+                                    message_id: None,
+                                    synthetic_context: None,
+                                    context_system_event: None,
+                                    extra_context_system_events: Vec::new(),
+                                    leading_system_events: events,
+                                    explicit_display_text: None,
+                                    system_event: Some(last.system_event),
+                                    is_steer: false,
+                                    turn_root_message_id,
+                                },
+                            )
+                            .await;
+                        if shutdown {
+                            break;
+                        }
+                        if self
+                            .drain_pending(
+                                &mut convo,
+                                &mut cmd_rx,
+                                &mut pending,
+                                &mut tool_loop_state,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                }
             }
         }
         self.compaction.cancel_inflight_precompute();
         self.hooks.session_end(&convo).await;
+    }
+
+    fn push_visible_system_event(
+        &self,
+        convo: &mut Conversation,
+        text: String,
+        ev_meta: crate::task_coordinator::SystemEventMeta,
+        turn_root_message_id: Option<String>,
+    ) {
+        let mut ev_msg = Message::visible_system_event(text, ev_meta.clone(), turn_root_message_id);
+        ev_msg.id = None;
+        convo.push(ev_msg);
+        if let Some(pushed) = convo.messages.last() {
+            self.rt.emit(AgentEvent::VisibleSystemEvent {
+                message_id: pushed.id.clone().unwrap_or_default(),
+                text: pushed.text.clone(),
+                system_event: ev_meta,
+                turn_root_message_id: pushed.turn_root_message_id.clone(),
+                created_at_ms: pushed.created_at_ms,
+            });
+        }
     }
 
     /// Handle ONE real or synthetic prompt: run `user_prompt_submit`, the
@@ -3074,6 +3151,8 @@ impl RunningAgent {
             message_id,
             synthetic_context,
             context_system_event,
+            extra_context_system_events,
+            leading_system_events,
             explicit_display_text,
             system_event,
             is_steer,
@@ -3111,6 +3190,12 @@ impl RunningAgent {
             if let Some(ctx_text) = synthetic_context.as_deref() {
                 probe.text.push_str(ctx_text);
             }
+            for ev in &extra_context_system_events {
+                probe.text.push_str(&ev.text);
+            }
+            for ev in &leading_system_events {
+                probe.text.push_str(&ev.text);
+            }
             probe.estimate_tokens_conservative_for_wire(false)
         } else {
             0
@@ -3146,7 +3231,23 @@ impl RunningAgent {
                 });
             }
         }
+        for ev in extra_context_system_events {
+            self.push_visible_system_event(
+                convo,
+                ev.text,
+                ev.system_event,
+                turn_root_message_id.clone(),
+            );
+        }
         let rollback_len = convo.messages.len();
+        for ev in leading_system_events {
+            self.push_visible_system_event(
+                convo,
+                ev.text,
+                ev.system_event,
+                turn_root_message_id.clone(),
+            );
+        }
         let mut message = match kind {
             PromptKind::User => {
                 let mut msg = Message::user_with_images(text, images);
@@ -3289,26 +3390,14 @@ impl RunningAgent {
                     // turn after this one — NOT folded into the current turn's steer
                     // buffer (a goal-mode continuation is a distinct turn, and must
                     // reach the model marked synthetic). Drained after the turn.
-                    Some(c @ AgentCommand::SendSyntheticMessage { .. }) => {
+                    Some(c @ AgentCommand::SendSyntheticMessage { .. })
+                    | Some(c @ AgentCommand::SendSystemEvents { .. }) => {
                         pending.push_back(c);
                     }
                     // Context-bearing real input must remain one atomic future turn;
                     // steering only carries text/images and would silently discard its
                     // recovery context. Queue it at the next turn boundary instead.
                     Some(c @ AgentCommand::SendMessageWithContext { .. }) => {
-                        pending.push_back(c);
-                    }
-                    Some(
-                        c @ AgentCommand::SendUserPrompt {
-                            context: Some(_), ..
-                        },
-                    )
-                    | Some(
-                        c @ AgentCommand::SendUserPrompt {
-                            context_system_event: Some(_),
-                            ..
-                        },
-                    ) => {
                         pending.push_back(c);
                     }
                     // Route a mid-turn SendMessage into the per-turn steer buffer
@@ -3343,10 +3432,11 @@ impl RunningAgent {
                         message_id,
                         context: None,
                         context_system_event: None,
+                        extra_context_system_events,
                         display_text,
                         turn_root_message_id,
                         ..
-                    }) => {
+                    }) if extra_context_system_events.is_empty() => {
                         steer.lock().unwrap_or_else(|e| e.into_inner()).push_back(SteerInput {
                             text,
                             images,
@@ -3354,6 +3444,9 @@ impl RunningAgent {
                             display_text,
                             turn_root_message_id,
                         });
+                    }
+                    Some(c @ AgentCommand::SendUserPrompt { .. }) => {
+                        pending.push_back(c);
                     }
                     // A Compact mid-turn is QUEUED, not executed: compacting inside a
                     // running turn would reopen the within-turn cache break (and
@@ -3382,6 +3475,7 @@ impl RunningAgent {
                     message_id,
                     context: None,
                     context_system_event: None,
+                    extra_context_system_events: Vec::new(),
                     display_text: Some(display_text),
                     is_steer: false,
                     turn_root_message_id: s.turn_root_message_id,
@@ -3444,6 +3538,8 @@ impl RunningAgent {
                                 message_id: None,
                                 synthetic_context: None,
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event: None,
                                 is_steer: false,
@@ -3473,6 +3569,8 @@ impl RunningAgent {
                                 message_id: Some(message_id),
                                 synthetic_context: None,
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event: None,
                                 is_steer: false,
@@ -3502,6 +3600,8 @@ impl RunningAgent {
                                 message_id: None,
                                 synthetic_context: Some(context),
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event: None,
                                 is_steer: false,
@@ -3519,6 +3619,7 @@ impl RunningAgent {
                     message_id,
                     context,
                     context_system_event,
+                    extra_context_system_events,
                     display_text,
                     is_steer,
                     turn_root_message_id,
@@ -3536,6 +3637,8 @@ impl RunningAgent {
                                 message_id,
                                 synthetic_context: context,
                                 context_system_event,
+                                extra_context_system_events,
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: display_text,
                                 system_event: None,
                                 is_steer,
@@ -3565,6 +3668,8 @@ impl RunningAgent {
                                 message_id: None,
                                 synthetic_context: None,
                                 context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
                                 explicit_display_text: None,
                                 system_event,
                                 is_steer: false,
@@ -3574,6 +3679,38 @@ impl RunningAgent {
                         .await
                     {
                         return true;
+                    }
+                }
+                AgentCommand::SendSystemEvents {
+                    mut events,
+                    turn_root_message_id,
+                } => {
+                    if let Some(last) = events.pop() {
+                        if self
+                            .process_send_message(
+                                convo,
+                                cmd_rx,
+                                pending,
+                                tool_loop_state,
+                                PromptDispatch {
+                                    kind: PromptKind::Synthetic,
+                                    text: last.text,
+                                    images: Vec::new(),
+                                    message_id: None,
+                                    synthetic_context: None,
+                                    context_system_event: None,
+                                    extra_context_system_events: Vec::new(),
+                                    leading_system_events: events,
+                                    explicit_display_text: None,
+                                    system_event: Some(last.system_event),
+                                    is_steer: false,
+                                    turn_root_message_id,
+                                },
+                            )
+                            .await
+                        {
+                            return true;
+                        }
                     }
                 }
                 // A mid-turn /compact runs HERE — the turn boundary, the documented
@@ -4231,24 +4368,16 @@ impl RunningAgent {
                 echo_nudged = false;
             }
             if !interrupts.is_empty() {
-                // 先压 Block 1：后台任务中断信号，保持与提交顺序严格一致
-                let (ev_text, ev_meta) =
-                    crate::task_coordinator::TaskCoordinator::format_interrupt_message(&interrupts);
-                let mut ev_msg = Message::visible_system_event(
-                    ev_text,
-                    ev_meta.clone(),
-                    active_turn_root_message_id.clone(),
-                );
-                ev_msg.id = None;
-                convo.push(ev_msg);
-                if let Some(pushed) = convo.messages.last() {
-                    self.rt.emit(AgentEvent::VisibleSystemEvent {
-                        message_id: pushed.id.clone().unwrap_or_default(),
-                        text: pushed.text.clone(),
-                        system_event: ev_meta,
-                        turn_root_message_id: pushed.turn_root_message_id.clone(),
-                        created_at_ms: pushed.created_at_ms,
-                    });
+                // 先压 Block 1：按事件语义类型打包依次落盘为一条或多条可见系统事件消息，再发起单次模型请求。
+                for (ev_text, ev_meta) in
+                    crate::task_coordinator::TaskCoordinator::format_interrupt_messages(&interrupts)
+                {
+                    self.push_visible_system_event(
+                        convo,
+                        ev_text,
+                        ev_meta,
+                        active_turn_root_message_id.clone(),
+                    );
                 }
             }
             if !steered.is_empty() {
@@ -12517,6 +12646,7 @@ mod phase2_scheduler_kernel_tests {
                 message_id: Some("msg-user-2".into()),
                 context: Some("<system-event>job_k1 done</system-event>".into()),
                 context_system_event: Some(meta),
+                extra_context_system_events: Vec::new(),
                 display_text: Some("second question".into()),
                 is_steer: true,
                 turn_root_message_id: Some("msg-user-1".into()),
@@ -12664,6 +12794,108 @@ mod phase2_scheduler_kernel_tests {
             vec![1, 2],
             "mid-turn interrupt must keep round advancing 1 -> 2 without resetting to 1"
         );
+    }
+
+    #[tokio::test]
+    async fn batched_send_system_events_delivers_all_events_before_single_provider_call() {
+        use crate::provider::{ChatOptions, LlmProvider};
+        use crate::stream::{ProviderError, StreamEvent};
+        use crate::task_coordinator::{SystemEventKind, SystemEventMeta, SystemEventTaskRef};
+        use crate::tool::TaskKind;
+
+        struct RecordingProvider {
+            recorded_requests: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for RecordingProvider {
+            fn model_name(&self) -> &str {
+                "recording"
+            }
+
+            fn context_window(&self) -> u32 {
+                10_000
+            }
+
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.recorded_requests
+                    .lock()
+                    .unwrap()
+                    .push(messages.to_vec());
+                Ok(stream::iter(vec![
+                    StreamEvent::TextDelta("ack batch".into()),
+                    StreamEvent::Done { truncated: false },
+                ])
+                .boxed())
+            }
+        }
+
+        let provider = Arc::new(RecordingProvider {
+            recorded_requests: Mutex::new(Vec::new()),
+        });
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .build()
+            .spawn();
+
+        let mk_ev = |id: &str, kind: SystemEventKind, exit_code: Option<i32>| {
+            crate::event::VisibleSystemEventInput {
+                text: format!("<system-event>{id}</system-event>"),
+                system_event: SystemEventMeta {
+                    kind,
+                    tasks: vec![SystemEventTaskRef {
+                        task_id: id.into(),
+                        kind: TaskKind::PromotedForeground,
+                        command: format!("cmd-{id}"),
+                        exit_code,
+                        duration_secs: 45,
+                        log_path: None,
+                        error_snippet: None,
+                        progress_summary: None,
+                    }],
+                },
+            }
+        };
+
+        handle
+            .commands
+            .send(AgentCommand::SendSystemEvents {
+                events: vec![
+                    mk_ev("job_err", SystemEventKind::TaskFailed, Some(1)),
+                    mk_ev("job_ok", SystemEventKind::TaskCompleted, Some(0)),
+                ],
+                turn_root_message_id: Some("root-batch".into()),
+            })
+            .unwrap();
+
+        let mut visible_count = 0usize;
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::VisibleSystemEvent { .. }) {
+                visible_count += 1;
+            }
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(visible_count, 2, "both notifications must emit visibly");
+        let reqs = provider.recorded_requests.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "batched system events must trigger a single model request"
+        );
+        assert_eq!(reqs[0].len(), 2);
+        assert!(reqs[0][0].text.contains("job_err"));
+        assert!(reqs[0][1].text.contains("job_ok"));
     }
 
     #[tokio::test]

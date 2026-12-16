@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Check, Copy, ScrollText, X } from 'lucide-react';
-import { getSessionTaskLog } from '../../api';
+import { getSessionTaskLog, TaskLogCleanedError } from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { createTimelineFollow } from '../../lib/timelineFollow';
 import { useT } from '../../settings';
@@ -34,13 +34,20 @@ export function TaskLogPanelView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showJumpBtn, setShowJumpBtn] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyingAll, setCopyingAll] = useState(false);
+  const [cmdCopied, setCmdCopied] = useState(false);
 
   const nextLineRef = useRef(0);
   const runningRef = useRef(false);
+  const linesRef = useRef<string[]>([]);
+  const totalLinesRef = useRef(0);
   const scrollerRef = useRef<HTMLPreElement | null>(null);
   const atBottomRef = useRef(true);
   const followRef = useRef<ReturnType<typeof createTimelineFollow> | null>(null);
   const pointerSelectingRef = useRef(false);
+
+  linesRef.current = lines;
+  totalLinesRef.current = totalLines;
 
   const hasSelectionInsideScroller = () => {
     const el = scrollerRef.current;
@@ -95,6 +102,9 @@ export function TaskLogPanelView({
     setRunning(false);
     setLoading(true);
     setErrorMsg(null);
+    setCopied(false);
+    setCopyingAll(false);
+    setCmdCopied(false);
     atBottomRef.current = true;
     followRef.current?.reset();
     nextLineRef.current = 0;
@@ -125,14 +135,20 @@ export function TaskLogPanelView({
           setLines((prev) => (isInitial ? res.lines : [...prev, ...res.lines]));
         }
         nextLineRef.current = Math.max(nextLineRef.current, res.next_after_line);
-        if (res.running && active) {
+        const hasBacklog = res.lines.length > 0 && res.next_after_line < res.total_lines;
+        if (active && (hasBacklog || res.running)) {
           pollTimer = window.setTimeout(() => {
             if (!cancelled) void fetchChunk(false);
-          }, 1500);
+          }, hasBacklog ? 40 : 1500);
         }
       } catch (err) {
         if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) return;
         setLoading(false);
+        if (err instanceof TaskLogCleanedError) {
+          if (err.logPath) setLogPath(err.logPath);
+          setErrorMsg(t('tasks.drawerLogCleaned'));
+          return;
+        }
         setErrorMsg(err instanceof Error && err.message ? err.message : t('tasks.drawerError'));
       }
     };
@@ -152,7 +168,68 @@ export function TaskLogPanelView({
   }, [lines, loading, errorMsg]);
 
   const isDetached = task.kind === 'detached_service';
-  const fullText = lines.join('\n');
+
+  const handleCopyAllLogs = () => {
+    if (copyingAll) return;
+    const loadedLines = linesRef.current;
+    const knownTotal = Math.max(totalLinesRef.current, loadedLines.length);
+    if (nextLineRef.current >= knownTotal && loadedLines.length > 0) {
+      void copyTextToClipboard(loadedLines.join('\n')).then((ok) => {
+        if (!ok) {
+          showToast(t('copy.failed'), 'error');
+          return;
+        }
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1200);
+      });
+      return;
+    }
+
+    setCopyingAll(true);
+    void (async () => {
+      try {
+        const collected = [...loadedLines];
+        let cursor = nextLineRef.current;
+        let expectedTotal = knownTotal;
+        for (let step = 0; step < 50 && (step === 0 || cursor < expectedTotal); step += 1) {
+          const page = await getSessionTaskLog(task.taskId, {
+            afterLine: cursor,
+            limit: 2000,
+            sessionId: task.sessionId,
+          });
+          expectedTotal = Math.max(expectedTotal, page.total_lines);
+          if (page.lines.length === 0 || page.next_after_line <= cursor) break;
+          collected.push(...page.lines);
+          cursor = page.next_after_line;
+          if (cursor >= expectedTotal) break;
+        }
+        const ok = await copyTextToClipboard(collected.join('\n'));
+        if (!ok) {
+          showToast(t('copy.failed'), 'error');
+          return;
+        }
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1200);
+      } catch {
+        showToast(t('copy.failed'), 'error');
+      } finally {
+        setCopyingAll(false);
+      }
+    })();
+  };
+
+  const handleCopyCommand = () => {
+    const cmdText = task.command?.trim();
+    if (!cmdText) return;
+    void copyTextToClipboard(cmdText).then((ok) => {
+      if (!ok) {
+        showToast(t('copy.failed'), 'error');
+        return;
+      }
+      setCmdCopied(true);
+      window.setTimeout(() => setCmdCopied(false), 1200);
+    });
+  };
 
   const innerContent = (
     <div
@@ -190,19 +267,10 @@ export function TaskLogPanelView({
           <button
             type="button"
             class={'task-log-drawer-btn is-icon' + (copied ? ' is-copied' : '')}
-            disabled={lines.length === 0}
+            disabled={copyingAll || (lines.length === 0 && totalLines === 0)}
             title={copied ? t('tasks.drawerCopied') : t('tasks.drawerCopy')}
             aria-label={copied ? t('tasks.drawerCopied') : t('tasks.drawerCopy')}
-            onClick={() => {
-              void copyTextToClipboard(fullText).then((ok) => {
-                if (!ok) {
-                  showToast(t('copy.failed'), 'error');
-                  return;
-                }
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1200);
-              });
-            }}
+            onClick={handleCopyAllLogs}
           >
             {copied ? <Check size={13} /> : <Copy size={13} />}
           </button>
@@ -221,7 +289,20 @@ export function TaskLogPanelView({
       </div>
       {(task.command || logPath) && (
         <div class="task-log-drawer-meta notranslate" translate={false} dir="auto">
-          {task.command && <div class="task-log-drawer-cmd">{task.command}</div>}
+          {task.command && (
+            <div class="task-log-drawer-cmd-row">
+              <div class="task-log-drawer-cmd">{task.command}</div>
+              <button
+                type="button"
+                class={'task-log-drawer-cmd-copy' + (cmdCopied ? ' is-copied' : '')}
+                title={cmdCopied ? t('tasks.drawerCopied') : t('systemEvent.copyCommand')}
+                aria-label={cmdCopied ? t('tasks.drawerCopied') : t('systemEvent.copyCommand')}
+                onClick={handleCopyCommand}
+              >
+                {cmdCopied ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+            </div>
+          )}
           {logPath && <div class="task-log-drawer-path">{logPath}</div>}
         </div>
       )}

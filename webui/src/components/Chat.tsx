@@ -1009,33 +1009,38 @@ export function Chat({
       runtimeRevisionBySessionRef.current.set(sid, runtime.revision);
       markRuntimeAuthoritative(sid);
     }
-    const compacting =
-      runtime?.phase === 'compacting' || runtime?.status === 'compacting';
-    if (compacting && runtime?.running !== false) {
+    const phase = runtime?.phase ?? runtime?.status;
+    if (phase === 'compacting' && runtime?.running !== false) {
       // 刷新/重新聚焦后由服务端恢复压缩阶段：标记与计时起点必须一起恢复。
       setSessionCompacting(
         sid,
         true,
-        runtime.phase_started_at ?? runtime.compaction_started_at ?? runtime.started_at ?? undefined,
+        runtime?.phase_started_at ?? runtime?.compaction_started_at ?? runtime?.started_at ?? undefined,
       );
+      setSessionSleeping(sid, false);
+    } else if (phase === 'sleeping' && runtime?.running !== false) {
+      setSessionCompacting(sid, false);
+      setSessionSleeping(sid, true);
     } else if (
       runtime &&
       runtime.running === false &&
       abortRef.current === null &&
       activeStreamRequestIdRef.current === null
     ) {
-      // 只有权威空闲才结束压缩。在途 POST 尚未 admit 时旧快照仍报 idle，
-      // 不能据此把刚点下的压缩标记抹掉。
+      // 只有权威空闲才结束阶段。在途 POST 尚未 admit 时旧快照仍报 idle，
+      // 不能据此把刚点下的压缩/休眠标记抹掉。
       setSessionCompacting(sid, false);
+      setSessionSleeping(sid, false);
     } else if (
       runtime &&
       Object.prototype.hasOwnProperty.call(runtime, 'phase') &&
       abortRef.current === null &&
       activeStreamRequestIdRef.current === null
     ) {
-      // 新 daemon 显式返回 phase（null 也表示“当前不在压缩”）。revision 闸门
-      // 已经保证旧快照不会覆盖刚点下的压缩意图；这里可以安全结束幽灵标记。
+      // 新 daemon 显式返回 phase（null 也表示“当前不在压缩/休眠”）。revision 闸门
+      // 已经保证旧快照不会覆盖刚点下的状态；这里可以安全结束幽灵标记。
       setSessionCompacting(sid, false);
+      setSessionSleeping(sid, false);
     }
     const running = serverRuntimeRunning(runtime);
     const prevKnownOp = currentOperationBySessionRef.current.get(sid);
@@ -1190,6 +1195,7 @@ export function Chat({
   // can refuse to fire while the session .json is being rewritten on disk.
   const compactingRef = useRef(false);
   const compactingSessionsRef = useRef<Set<string>>(new Set());
+  const sleepingSessionsRef = useRef<Set<string>>(new Set());
   /** sync 模式 /compact 的“正在压缩”占位行：提交完成后再撤回，
    *  真正的标记由提交成功的 `/live` Warning 提供。 */
   const compactPendingNoteRef = useRef<Message | null>(null);
@@ -2152,9 +2158,23 @@ export function Chat({
   const [isCompacting, setIsCompacting] = useState(false);
   const isCompactingRef = useRef(false);
   isCompactingRef.current = isCompacting;
+  const [isSleeping, setIsSleeping] = useState(false);
   /** 当前会话压缩 pass 的墙钟起点：计时器在压缩期间必须锚定它，而不是上一轮提问。 */
   const [compactionStartedAt, setCompactionStartedAt] = useState<number | null>(null);
   const compactionStartedAtBySessionRef = useRef<Map<string, number>>(new Map());
+
+  function setSessionSleeping(targetSid: string | null | undefined, sleeping: boolean) {
+    if (!targetSid) return;
+    if (sleeping) {
+      sleepingSessionsRef.current.add(targetSid);
+    } else {
+      sleepingSessionsRef.current.delete(targetSid);
+    }
+    const currentSid = activeIdRef.current ?? sessionId;
+    if (currentSid === targetSid) {
+      setIsSleeping(sleeping);
+    }
+  }
 
   function setSessionCompacting(
     targetSid: string | null | undefined,
@@ -4244,6 +4264,8 @@ export function Chat({
       watcher.abort();
       sessionWatchersRef.current.delete(sid);
     }
+    setSessionCompacting(sid, false);
+    setSessionSleeping(sid, false);
     setBusyAndClock(false);
     busyRef.current = false;
     liveLifecycleRef.current = { running: false, terminalConsumed: true };
@@ -5162,9 +5184,14 @@ export function Chat({
           markRuntimeAuthoritative(sid);
           if (event.phase === 'compacting' && event.running !== false) {
             setSessionCompacting(sid, true, event.phase_started_at ?? undefined);
-          } else {
-            // 新 daemon 的阶段快照是权威：phase 缺失即“已结束压缩”。
+            setSessionSleeping(sid, false);
+          } else if (event.phase === 'sleeping' && event.running !== false) {
             setSessionCompacting(sid, false);
+            setSessionSleeping(sid, true);
+          } else {
+            // 新 daemon 的阶段快照是权威：phase 缺失即“已结束压缩/休眠”。
+            setSessionCompacting(sid, false);
+            setSessionSleeping(sid, false);
           }
           if (activeIdRef.current === sid) {
             if (event.running) {
@@ -5195,8 +5222,13 @@ export function Chat({
               const status = event.status;
               if (status === 'compacting') {
                 setSessionCompacting(targetSid, true);
+                setSessionSleeping(targetSid, false);
+              } else if (status === 'sleeping') {
+                setSessionCompacting(targetSid, false);
+                setSessionSleeping(targetSid, true);
               } else if (status != null || event.running === false) {
                 setSessionCompacting(targetSid, false);
+                setSessionSleeping(targetSid, false);
               }
             }
           }
@@ -5503,7 +5535,9 @@ export function Chat({
         preMountStreamBufferRef.current.set(sessionId, []);
       }
       const nextCompacting = sessionId ? compactingSessionsRef.current.has(sessionId) : false;
+      const nextSleeping = sessionId ? sleepingSessionsRef.current.has(sessionId) : false;
       setIsCompacting(nextCompacting);
+      setIsSleeping(nextSleeping);
       setCompactionStartedAt(
         nextCompacting && sessionId
           ? compactionStartedAtBySessionRef.current.get(sessionId) ?? null
@@ -6076,17 +6110,20 @@ export function Chat({
             markRuntimeAuthoritative(loadId);
           }
         }
-        const hydratedCompacting =
-          hydratedRuntime?.phase === 'compacting' || hydratedRuntime?.status === 'compacting';
-        if (hydratedCompacting) {
+        const hydratedPhase = hydratedRuntime?.phase ?? hydratedRuntime?.status;
+        if (hydratedPhase === 'compacting') {
           setSessionCompacting(
             loadId,
             true,
-            hydratedRuntime.phase_started_at ??
-              hydratedRuntime.compaction_started_at ??
-              hydratedRuntime.started_at ??
+            hydratedRuntime?.phase_started_at ??
+              hydratedRuntime?.compaction_started_at ??
+              hydratedRuntime?.started_at ??
               undefined,
           );
+          setSessionSleeping(loadId, false);
+        } else if (hydratedPhase === 'sleeping') {
+          setSessionCompacting(loadId, false);
+          setSessionSleeping(loadId, true);
         } else if (
           hydratedRuntime &&
           hydratedRevision >= knownRuntimeRevision &&
@@ -6094,9 +6131,10 @@ export function Chat({
           abortRef.current === null &&
           activeStreamRequestIdRef.current === null
         ) {
-          // 同一/更高 revision 的权威快照明确表示“不在压缩”：清掉切会话后
-          // 可能残留的本地阶段。更旧的快照（< known）不得覆盖刚点下的压缩。
+          // 同一/更高 revision 的权威快照明确表示“不在压缩/休眠”：清掉切会话后
+          // 可能残留的本地阶段。更旧的快照（< known）不得覆盖刚点下的状态。
           setSessionCompacting(loadId, false);
+          setSessionSleeping(loadId, false);
         }
         if (hydratedRuntime?.turn_id && serverRuntimeRunning(hydratedRuntime)) {
           noteTurnOperation(loadId, hydratedRuntime.turn_id);
@@ -11655,6 +11693,7 @@ export function Chat({
             bumpConfirmIdleEpoch(doneClearSid);
           }
           setSessionCompacting(doneClearSid, false);
+          setSessionSleeping(doneClearSid, false);
           if (!doneClearSid || doneClearSid === activeIdRef.current) {
             setBusyAndClock(false);
             busyRef.current = false;
@@ -11710,6 +11749,7 @@ export function Chat({
               turnStartedAtBySessionRef.current.delete(settleSid);
             }
             setSessionCompacting(settleSid, false);
+            setSessionSleeping(settleSid, false);
             if (!settleSid || settleSid === activeIdRef.current) {
               setBusyAndClock(false);
               busyRef.current = false;
@@ -11765,6 +11805,7 @@ export function Chat({
                     backgroundRunningSessionsRef.current.delete(settleSid);
                     onTurnRunningChange?.(settleSid, false);
                     setSessionCompacting(settleSid, false);
+                    setSessionSleeping(settleSid, false);
                     if (settleSid === activeIdRef.current) {
                       setBusyAndClock(false);
                       busyRef.current = false;
@@ -11920,15 +11961,21 @@ export function Chat({
         const status = (event as { status?: string }).status;
         if (status === 'compacting') {
           setSessionCompacting(targetSid, true);
-        } else if (!targetSid || !runtimeAuthoritativeBySessionRef.current.has(targetSid)) {
-          // 旧协议没有 revision：只接受非回放帧结束阶段，避免重连回放里
-          // 上一轮的 `idle/running` 把当前压缩标记误清。新协议的阶段由
-          // `runtime_activity` 单独负责，这里不再参与。
-          if ((event as { replay?: boolean }).replay !== true) {
-            // legacy 协议没有 stop_reason；权威空闲仍须停掉 ticker，但磁盘会区分
-            // 正常完成与 cancelled，不能把半成品提升成 completed 基线。
+          setSessionSleeping(targetSid, false);
+        } else if (status === 'sleeping') {
+          setSessionCompacting(targetSid, false);
+          setSessionSleeping(targetSid, true);
+        } else if ((event as { replay?: boolean }).replay !== true) {
+          if (status === 'running') {
+            setSessionSleeping(targetSid, false);
+          }
+          if (!targetSid || !runtimeAuthoritativeBySessionRef.current.has(targetSid)) {
+            // 旧协议没有 revision：只接受非回放帧结束阶段，避免重连回放里
+            // 上一轮的 `idle/running` 把当前压缩标记误清。新协议的阶段由
+            // `runtime_activity` 单独负责，这里不再参与。
             settleLostTurnTelemetry(targetSid);
             setSessionCompacting(targetSid, false);
+            setSessionSleeping(targetSid, false);
           }
         }
         break;
@@ -11952,6 +11999,7 @@ export function Chat({
         } else {
           transitionChatRecovery({ type: 'authoritative_terminal' });
           setSessionCompacting(stoppedSid, false);
+          setSessionSleeping(stoppedSid, false);
           const stoppedClearSid = stoppedSid || activeIdRef.current;
           if (stoppedClearSid) {
             backgroundRunningSessionsRef.current.delete(stoppedClearSid);
@@ -16710,6 +16758,8 @@ export function Chat({
           const currentSidForRow = sessionId ?? activeIdRef.current ?? '';
           const isCompactingRow =
             isCompacting || (!!currentSidForRow && compactingSessionsRef.current.has(currentSidForRow));
+          const isSleepingRow =
+            isSleeping || (!!currentSidForRow && sleepingSessionsRef.current.has(currentSidForRow));
 
           const renderUserEntry = (msg: Message, origIdx: number) => {
             const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
@@ -16868,6 +16918,7 @@ export function Chat({
                 livePausedOffsetMs={turnTimerPause.accumulatedPausedMs}
                 turnTotalMs={doneTotal}
                 isCompacting={isCompactingRow}
+                isSleeping={isSleepingRow}
                 search={search}
                 isActiveSearchMatch={isActiveSearchMatch}
                 onRegenerate={msg.readOnly !== true && isLastInTurn && !busy ? () => void handleRegenerateAssistant(msg.sourceIndex ?? origIdx, origIdx, msg.id) : undefined}
@@ -16927,6 +16978,7 @@ export function Chat({
                   turnLastText={turnLastTexts.get(footerOrigIdx) ?? ''}
                   turnAllText={turnAllTexts.get(footerOrigIdx) ?? ''}
                   isCompacting={isCompactingRow}
+                  isSleeping={isSleepingRow}
                   search={search}
                   sessionId={currentSidForRow || undefined}
                   onRegisterMatchRef={(origIdx, el) => {
@@ -16968,19 +17020,36 @@ export function Chat({
           const currentSid = sessionId ?? activeIdRef.current ?? '';
           const isCompactingCurrent =
             isCompacting || (!!currentSid && compactingSessionsRef.current.has(currentSid));
-          // 压缩标记由「最后一行」的 assistant shimmer 承担；Working 判据则要
-          // 跳过末尾 system 通知（如折叠提示），绝不能因一条通知画出幽灵 Working。
-          const lastVisibleRole = visibleMessages[visibleMessages.length - 1]?.msg.role;
+          const isSleepingCurrent =
+            isSleeping || (!!currentSid && sleepingSessionsRef.current.has(currentSid));
+          // 压缩/休眠标记优先由「最后一行」的 live 助手块承担；若末尾为用户消息或独立系统通知，
+          // 则由独立 StatusRow 兜底，保证全画面始终最多只有一行状态提示。
+          let lastVisibleRole: 'user' | 'assistant' | 'system' | undefined;
+          if (projectedTimeline && projectedTimeline.length > 0) {
+            const lastProj = projectedTimeline[projectedTimeline.length - 1]!;
+            if (lastProj.kind === 'assistant_turn') {
+              lastVisibleRole = lastProj.isLive ? 'assistant' : 'system';
+            } else if (lastProj.kind === 'assistant_standalone') {
+              lastVisibleRole = 'assistant';
+            } else if (lastProj.kind === 'system') {
+              lastVisibleRole = 'system';
+            } else {
+              lastVisibleRole = 'user';
+            }
+          } else {
+            lastVisibleRole = visibleMessages[visibleMessages.length - 1]?.msg.role;
+          }
           let lastRole: 'user' | 'assistant' | 'system' | undefined;
           for (let i = visibleMessages.length - 1; i >= 0; i--) {
-            const role = visibleMessages[i]?.msg.role;
-            if (role !== 'system') {
-              lastRole = role;
+            const entry = visibleMessages[i]!.msg;
+            if (entry.role !== 'system' && !(entry.role === 'user' && entry.systemEvent)) {
+              lastRole = entry.role;
               break;
             }
           }
           const mode = standaloneStatusMode({
             compacting: isCompactingCurrent,
+            sleeping: isSleepingCurrent,
             busy,
             lastVisibleRole,
             lastRole,

@@ -511,6 +511,24 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
             }
         }
 
+        // `[tools.bash]`：仅当 `max_timeout_secs` 仍严格等于旧官方默认值 `1800` 时迁回新版 `3600`；用户自定义值保留。
+        if let Some(bash) = exist_tab
+            .get_mut("tools")
+            .and_then(|t| t.as_table_mut())
+            .and_then(|tools| tools.get_mut("bash"))
+            .and_then(|v| v.as_table_mut())
+        {
+            if bash.get("max_timeout_secs").and_then(|v| v.as_integer()) == Some(1800) {
+                if let Some(new_val) = new_tab
+                    .get("tools")
+                    .and_then(|t| t.get("bash"))
+                    .and_then(|v| v.get("max_timeout_secs"))
+                {
+                    bash.insert("max_timeout_secs".to_string(), new_val.clone());
+                }
+            }
+        }
+
         // `[tools.timeouts]`：仅当 `search_secs` 仍严格等于旧官方默认值 `72` 时迁回新版 `20`；用户自定义值保留。
         if let Some(timeouts) = exist_tab
             .get_mut("tools")
@@ -1756,6 +1774,9 @@ enabled = true
 [coding]
 compact_threshold = 0.9
 
+[tools.bash]
+max_timeout_secs = 1800
+
 [tools.timeouts]
 search_secs = 72
 
@@ -1771,6 +1792,10 @@ no_fold_tools = ["code_explore", "web_fetch", "web_search"]
         assert!(val["tools"]["tool_output"]
             .get("terminal_max_bytes")
             .is_none());
+        assert_eq!(
+            val["tools"]["bash"]["max_timeout_secs"].as_integer(),
+            Some(3600)
+        );
         assert_eq!(
             val["tools"]["timeouts"]["search_secs"].as_integer(),
             Some(20)
@@ -1792,6 +1817,9 @@ no_fold_tools = ["code_explore", "web_fetch", "web_search"]
 [coding]
 compact_threshold = 0.5
 
+[tools.bash]
+max_timeout_secs = 900
+
 [tools.timeouts]
 search_secs = 60
 "#;
@@ -1800,6 +1828,10 @@ search_secs = 60
         assert_eq!(
             val_custom["coding"]["compact_threshold"].as_float(),
             Some(0.5)
+        );
+        assert_eq!(
+            val_custom["tools"]["bash"]["max_timeout_secs"].as_integer(),
+            Some(900)
         );
         assert_eq!(
             val_custom["tools"]["timeouts"]["search_secs"].as_integer(),

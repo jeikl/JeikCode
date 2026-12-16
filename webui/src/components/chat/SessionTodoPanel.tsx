@@ -1,4 +1,5 @@
 import { useState } from 'preact/hooks';
+import { ChevronRight } from 'lucide-react';
 import { useT } from '../../settings';
 import { todoCounts, type TodoItem } from '../../lib/todos';
 
@@ -28,11 +29,23 @@ export function SessionTodoPanel({
     >
       <div
         class="session-todo-header"
+        role="button"
+        tabIndex={0}
+        aria-expanded={!collapsed}
         onClick={() => setCollapsed(!collapsed)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setCollapsed(!collapsed);
+          }
+        }}
         title={t(collapsed ? 'panel.expand' : 'panel.collapse')}
       >
-        <span class="session-todo-collapse-icon" aria-hidden="true">
-          {collapsed ? '▸' : '▾'}
+        <span
+          class={'session-todo-collapse-icon' + (!collapsed ? ' is-open' : '')}
+          aria-hidden="true"
+        >
+          <ChevronRight size={13} />
         </span>
         <span class="session-todo-title">{t('todo.panelTitle')}</span>
         {collapsed && activeTask && (

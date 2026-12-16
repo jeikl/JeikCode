@@ -23,6 +23,8 @@ use super::now_ms;
 pub const MAX_CLOSED_TAIL_BYTES: usize = 2048;
 /// 单会话 `pending_closure` FIFO 上限，超额后淘汰最早条目并累计折叠计数。
 pub const MAX_PENDING_CLOSURES: usize = 16;
+/// 单会话历史任务日志索引上限，供任务完成退出后仍按绑定路径定位日志（不随 `running_tasks` 清理而丢失）。
+pub const MAX_PERSISTED_TASK_LOGS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -58,6 +60,12 @@ pub struct ClosedTaskRecord {
     pub closed_at_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedTaskLogRef {
+    pub task_id: String,
+    pub log_path: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTaskLedger {
     #[serde(default)]
@@ -66,6 +74,8 @@ pub struct SessionTaskLedger {
     pub pending_closure: Vec<ClosedTaskRecord>,
     #[serde(default)]
     pub dropped_closure_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_logs: Vec<PersistedTaskLogRef>,
 }
 
 fn ledger_write_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
@@ -165,6 +175,19 @@ pub fn read_log_lines_page(
     (out, total, next_after)
 }
 
+/// 仅当磁盘日志文件仍真实存在时分页读取，若已被清洁工删除则明确返回 `None`。
+pub fn read_log_lines_page_if_exists(
+    log_path: &str,
+    after_line: u64,
+    limit: usize,
+) -> Option<(Vec<String>, u64, u64)> {
+    let trimmed = log_path.trim();
+    if trimmed.is_empty() || trimmed == "-" || !Path::new(trimmed).is_file() {
+        return None;
+    }
+    Some(read_log_lines_page(trimmed, after_line, limit))
+}
+
 /// 无锁读取 `.tasks.json`；文件不存在时返回空账本。
 pub fn read_task_ledger_at(path: &Path) -> SessionResult<SessionTaskLedger> {
     match fs::read(path) {
@@ -237,8 +260,26 @@ fn mutate_task_ledger_at<R>(
     Ok(out)
 }
 
+fn record_task_log_ref(task_logs: &mut Vec<PersistedTaskLogRef>, task_id: &str, log_path: &str) {
+    let tid = task_id.trim();
+    let lp = log_path.trim();
+    if tid.is_empty() || lp.is_empty() || lp == "-" {
+        return;
+    }
+    task_logs.retain(|entry| entry.task_id != tid);
+    task_logs.push(PersistedTaskLogRef {
+        task_id: tid.to_string(),
+        log_path: lp.to_string(),
+    });
+    if task_logs.len() > MAX_PERSISTED_TASK_LOGS {
+        let overflow = task_logs.len() - MAX_PERSISTED_TASK_LOGS;
+        task_logs.drain(..overflow);
+    }
+}
+
 pub fn upsert_running_task_at(path: &Path, task: PersistedRunningTask) -> SessionResult<()> {
     mutate_task_ledger_at(path, |ledger| {
+        record_task_log_ref(&mut ledger.task_logs, &task.task_id, &task.log_path);
         if let Some(existing) = ledger
             .running_tasks
             .iter_mut()
@@ -262,6 +303,7 @@ pub fn remove_running_task_at(path: &Path, task_id: &str) -> SessionResult<bool>
 pub fn record_closed_task_at(path: &Path, mut record: ClosedTaskRecord) -> SessionResult<()> {
     record.incremental_tail = truncate_tail_utf8(&record.incremental_tail, MAX_CLOSED_TAIL_BYTES);
     mutate_task_ledger_at(path, |ledger| {
+        record_task_log_ref(&mut ledger.task_logs, &record.task_id, &record.log_path);
         ledger
             .running_tasks
             .retain(|item| item.task_id != record.task_id);
@@ -303,6 +345,7 @@ pub fn reconcile_daemon_restart_at(path: &Path, current_boot_id: &str) -> Sessio
                 continue;
             }
             let duration_secs = now_u64.saturating_sub(entry.started_at_ms) / 1000;
+            record_task_log_ref(&mut ledger.task_logs, &entry.task_id, &entry.log_path);
             let tail = read_log_tail_bounded(&entry.log_path, MAX_CLOSED_TAIL_BYTES);
             if !ledger
                 .pending_closure
@@ -560,5 +603,39 @@ mod tests {
         let events = format_closed_records_as_interrupt_events(&ledger.pending_closure, 0);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_kind, SystemEventKind::DaemonRestarted);
+    }
+
+    #[test]
+    fn task_log_ref_survives_task_completion_and_detects_cleaned_disk_file() {
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("sess-log.tasks.json");
+        let log_path = dir.path().join("jeikcode-back-sess-123.log");
+        fs::write(&log_path, "first line\nsecond line\n").unwrap();
+
+        upsert_running_task_at(
+            &ledger_path,
+            sample_running("job_done_1", "boot-1", log_path.to_str().unwrap()),
+        )
+        .unwrap();
+        assert!(remove_running_task_at(&ledger_path, "job_done_1").unwrap());
+
+        let ledger = read_task_ledger_at(&ledger_path).unwrap();
+        assert!(ledger.running_tasks.is_empty());
+        assert_eq!(ledger.task_logs.len(), 1);
+        assert_eq!(ledger.task_logs[0].task_id, "job_done_1");
+        assert_eq!(ledger.task_logs[0].log_path, log_path.to_str().unwrap());
+
+        let page = read_log_lines_page_if_exists(log_path.to_str().unwrap(), 0, 50);
+        assert_eq!(
+            page,
+            Some((
+                vec!["first line".to_string(), "second line".to_string()],
+                2,
+                2
+            ))
+        );
+
+        fs::remove_file(&log_path).unwrap();
+        assert!(read_log_lines_page_if_exists(log_path.to_str().unwrap(), 0, 50).is_none());
     }
 }
