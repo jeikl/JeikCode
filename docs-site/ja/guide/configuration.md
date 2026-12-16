@@ -30,23 +30,24 @@ JeikCode の設定ファイルと永続アセットはユーザーのホーム�
 default_model = "deepseek/flash"                 # 起動時に読み込まれるデフォルトモデル
 language = "zh-CN"                             # インターフェースおよび対話言語
 auto_update = false                            # 自動アップデート（デフォルトは無効）
-auto_commit = false                            # 各ターン終了後に変更を自動コミット
 keep_interrupted_context = true                # Ctrl-C / 中断時に途中のターンコンテキストを保持
 ```
 
 ---
 
-## 3. タイムアウト＆長時間コマンドホワイトリスト（`[timeouts]`）
+## 3. コマンドとツールのタイムアウト（`[tools.bash]` & `[tools.timeouts]`）
 
-サブシェルのハングや意図しない対話プロンプトによるターンのブロックを防ぐための設定です：
+起動される子プロセスの実行上限と組み込みツールのタイムアウト予算を制御します：
 
 ```toml
-[timeouts]
-# 短いコマンドでプロンプト表示またはバックグラウンド化するまでの最大アイドル時間（秒）
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # !cmd で省略された場合のデフォルトタイムアウト（秒）
+max_timeout_secs = 3600                        # 子プロセスのハード寿命上限（秒）
 
-# 早期タイムアウトを防ぐための低速なビルド／テストコマンドのホワイトリスト
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # grep / glob 検索のタイムアウト（秒）
+web_request_secs = 72                          # web_fetch / web_search リクエストのタイムアウト（秒）
+mcp_secs = 180                                 # MCP ツール単一呼び出しのタイムアウト（秒）
 ```
 
 ---

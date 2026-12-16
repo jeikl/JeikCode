@@ -11,8 +11,7 @@
 //! append-only across tool-loop rounds. An existing date reminder is never rewritten
 //! (keyword list changes land on the *next* user turn only). Session-temp long-bash
 //! keywords are included only when that overlay is non-empty — same empty-hides
-//! lifecycle as the WebUI todo panel. Global `long_bash_command_keyword` is never
-//! injected here.
+//! lifecycle as the WebUI todo panel.
 //!
 //! The body is wrapped in `<system-reminder>…</system-reminder>` so the model reads it as
 //! INJECTED CONTEXT, not the user's own words (matching `PlanModeReminderHook`'s convention).

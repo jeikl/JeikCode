@@ -329,9 +329,8 @@ pub struct ArtifactMiddleware {
     threshold_bytes: usize,
     /// Earlier line for terminal (shell) tools — their effective line is
     /// `min(threshold_bytes, this)`. `0` drops the terminal early line
-    /// (terminal tools then follow `threshold_bytes`). Wired from
-    /// `[tools.tool_output] terminal_max_bytes`; defaults to
-    /// [`TERMINAL_THRESHOLD_BYTES`].
+    /// (terminal tools then follow `threshold_bytes`). Defaults to
+    /// [`TERMINAL_THRESHOLD_BYTES`] unless overridden by env.
     terminal_threshold_bytes: usize,
     /// Threshold for MCP tool outputs. Defaults to [`MCP_THRESHOLD_BYTES`].
     mcp_threshold_bytes: usize,

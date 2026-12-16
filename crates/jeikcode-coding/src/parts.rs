@@ -512,8 +512,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 })
             };
 
-            // `[subagent]` live knobs. `timeout_secs` remains parse-only compatibility:
-            // a productive child is never cancelled for total wall-clock age.
+            // `[subagent]` live knobs (`max_concurrent` and `max_rounds`).
             let subagent_cfg = cfg
                 .subagent_config
                 .as_ref()
@@ -2106,8 +2105,7 @@ pub fn subagent_enabled_from_env(var: Option<&str>) -> bool {
     })
 }
 
-/// Resolve the live `task` subagent knobs. The legacy `timeout_secs` field is deliberately
-/// ignored: child liveness is owned by provider idle timeouts, the round cap, and cancellation.
+/// Resolve the live `task` subagent knobs (provider idle timeouts, round cap, and cancellation own liveness).
 pub fn subagent_runtime_knobs(
     cfg: &jeikcode_config::config::SubAgentConfig,
     max_rounds_env: Option<&str>,
@@ -2404,12 +2402,11 @@ mod tests {
     }
 
     #[test]
-    fn subagent_runtime_knobs_ignore_legacy_timeout_and_keep_zero_as_unbounded() {
+    fn subagent_runtime_knobs_keep_zero_as_unbounded() {
         use super::subagent_runtime_knobs;
         use jeikcode_config::config::SubAgentConfig;
         let cfg = SubAgentConfig {
             max_concurrent: 0,
-            timeout_secs: 5,
             ..SubAgentConfig::default()
         };
         let (mc, rounds) = subagent_runtime_knobs(&cfg, None);

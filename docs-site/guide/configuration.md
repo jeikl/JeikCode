@@ -30,23 +30,24 @@ Key assets inside `~/.jeikcode`:
 default_model = "deepseek/flash"                 # Default model loaded on startup
 language = "zh-CN"                             # Interface & interaction language
 auto_update = false                            # Auto-update (disabled by default)
-auto_commit = false                            # Automatically commit changes after each turn
 keep_interrupted_context = true                # Retain partial turn context on Ctrl-C / interrupt
 ```
 
 ---
 
-## 3. Timeouts & Long-Running Command Whitelist (`[timeouts]`)
+## 3. Command & Tool Timeouts (`[tools.bash]` & `[tools.timeouts]`)
 
-To prevent hanging subshells or unintended interactive prompts from blocking turns:
+To bound spawned shell processes and internal tool operations cleanly:
 
 ```toml
-[timeouts]
-# Max idle time for short commands before prompting or backgrounding (seconds)
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # Default timeout for interactive !cmd invocations (seconds)
+max_timeout_secs = 3600                        # Hard lifetime limit for spawned child processes (seconds)
 
-# Whitelist of slow build/test commands to prevent premature timeouts
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # grep / glob workspace search timeout (seconds)
+web_request_secs = 72                          # web_fetch / web_search HTTP request timeout (seconds)
+mcp_secs = 180                                 # Single MCP tool call timeout (seconds)
 ```
 
 ---

@@ -4,24 +4,19 @@ Configuration file path: `~/.jeikcode/config.toml` (or `$JEIKCODE_HOME/config.to
 
 ---
 
-## 1. Syntax Specifications & Top-Level Scalar Placement
+## 1. Global Language & Incremental Editing
 
-UI language is uniformly supported across CLI/TUI, daemon, and WebUI in 11 locales (see `language` values below). When unset, the OS/terminal locale is detected automatically (falling back to `en`); explicit choices and common aliases (such as `vi`, `zh`/`zh-CN`, `zh-TW`) normalize upon persistence.
-
-1. **Top-level scalars MUST be placed at the very top of the file**:
-   `default_model`, `default_provider`, `language`, `auto_update`, etc., must precede any `[table]` section.
-2. **Incremental editing**: When updating configuration, add or edit incrementally, preserving existing models and API keys.
-3. **Encoding**: UTF-8 without BOM.
+UI language is uniformly supported across CLI/TUI, daemon, and WebUI in 11 locales (see `language` values below). When unset, the OS/terminal locale is detected automatically (falling back to `en`); explicit choices and common aliases (such as `vi`, `zh`/`zh-CN`, `zh-TW`) normalize upon persistence. When updating configuration, edit incrementally and preserve existing models and API keys.
 
 ---
 
-## 2. Recommended Decoupled Architecture (Accounts & Models Separation)
+## 2. Decoupled Architecture (Accounts & Models Separation)
 
 Define credentials and Base URLs in `provider_accounts`, then declare and configure specific models under `models`:
 
 ```toml
 # =============================================================================
-# Top-level global defaults (MUST precede all [table] sections)
+# Global defaults
 # =============================================================================
 default_model = "deepseek/v4-pro"
 language = "en"                             # Global language: "en" | "vi-VN" | "zh_CN" | "zh_TW" | "ja" | "ko" | "ru" | "fr" | "es" | "de" | "ar" (auto-detected if unset)
@@ -70,26 +65,11 @@ image_input = true                          # Enable direct image input (multimo
 
 ---
 
-## 3. Single-Table Direct Configuration (Optional Simple Mode)
-
-```toml
-[providers.glm5]
-type = "zhipu"
-api_key = "xxxxxxxxxxxxxxxx.xxxxxxxx"
-model = "glm-5.2"
-context_window = 1000000
-max_tokens = 131072
-reasoning_model = true
-reasoning_history = "exclude"
-```
-
----
-
-## 4. Core Parameters & Behavioral Differences
+## 3. Core Parameters & Behavioral Differences
 
 | Parameter | Type / Values | Detailed Behavior & Semantics |
 | :--- | :--- | :--- |
-| `context_window` | Integer | Total context window token budget (e.g. 64000, 128000). Auto-compaction thresholds can be adjusted via `[coding]` `compact_threshold` / `compact_max_tokens` or `/compact threshold`; `max_tokens` does not count toward context window usage. |
+| `context_window` | Integer | Total context window token budget (e.g. 64000, 128000). Auto-compaction thresholds can be adjusted via `[coding]` `compact_threshold` or `/compact threshold`; `max_tokens` does not count toward context window usage. |
 | `max_tokens` | Integer | **Model output limit declaration** (default 64K if unset), sent to the upstream model as its max output budget. **Does not participate in context accounting**. |
 | `reasoning_model` | Boolean | Declares whether the model is a deep reasoning/thinking model (such as DeepSeek R1, o1, GLM-Zero). |
 | **`reasoning_history`** | `"exclude"` \| `"include"` | **Thinking history transmission across turns**:<br>• `"exclude"` (default when adding models in WebUI / TUI): Prior thinking blocks are omitted in subsequent turns to save tokens and avoid legacy API errors.<br>• `"include"`: Preserves and resends prior thinking items within the same model/protocol scope, filtering them automatically if incompatible across switches. |
@@ -102,9 +82,9 @@ reasoning_history = "exclude"
 
 ---
 
-## 5. Generic Gateway Compatibility Knobs
+## 4. Generic Gateway Compatibility Knobs
 
-When connecting directly to custom proxies, aggregators, or local engines, you can place the optional fields below flatly under `[provider_accounts.*]`, `[models.*]`, or `[providers.*]`. Model-level non-empty scalar fields override account-level ones, while `extra_headers` and `extra_body` merge by key:
+When connecting directly to custom proxies, aggregators, or local engines, you can place the optional fields below flatly under `[provider_accounts.*]` or `[models.*]`. Model-level non-empty scalar fields override account-level ones, while `extra_headers` and `extra_body` merge by key:
 
 | Parameter | Type / Values | Protocol Scope & Behavior |
 | :--- | :--- | :--- |
@@ -115,8 +95,8 @@ When connecting directly to custom proxies, aggregators, or local engines, you c
 | `max_tokens_field` | `"max_tokens"` \| `"max_completion_tokens"` | **Output limit field override** (`chat-completions`): Unset auto-selects `max_completion_tokens` for `o1`/`o3`/`o4`/`gpt-5*` reasoning models (auto-swapping on HTTP 400 within the session) and `max_tokens` elsewhere. |
 | `auth_mode` | `"x-api-key"` \| `"bearer"` \| `"both"` \| `"none"` | **Anthropic auth header format**: Defaults to `x-api-key`. Use `bearer` or `both` for OpenRouter/third-party Anthropic gateways, or `none` (or omit `api_key`) for unauthenticated local proxies. |
 | `tool_schema_sanitizer` | `"default"` \| `"gemini"` \| `"moonshot"` \| `"none"` | **Tool schema dialect projection**: Unset auto-detects by protocol/model family; override when an aggregator routes to a different downstream family, or set `"none"` to keep raw JSON Schema (with `type: "object"` root normalization only). |
-| `extra_headers` | TOML inline table / subtable | Custom HTTP headers merged onto every outbound request (e.g. `{ "HTTP-Referer" = "https://example.com", "X-Title" = "JeikCode" }`). |
-| `extra_body` | TOML inline table / subtable | Top-level JSON object merged onto outbound request bodies (e.g. `{ provider = { order = ["anthropic"] } }`). **Note**: If using `[...extra_headers]` / `[...extra_body]` subtables in TOML, keep scalar fields of the same section above subtables or use `{ ... }` inline tables. |
+| `extra_headers` | Key-value table | Custom HTTP headers merged onto every outbound request (e.g. `{ "HTTP-Referer" = "https://example.com", "X-Title" = "JeikCode" }`). |
+| `extra_body` | Key-value table | Top-level JSON object merged onto outbound request bodies (e.g. `{ provider = { order = ["anthropic"] } }`). |
 
 ---
 

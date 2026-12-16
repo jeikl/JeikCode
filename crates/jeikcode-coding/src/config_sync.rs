@@ -479,17 +479,26 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
     {
         fill_missing_defaults(exist_tab, new_tab);
 
-        // 保留 `[subagent].max_concurrent` 随官方默认值下发（允许子代理无上限并发）
+        // 清理已移出配置体系的历史顶层字段与子表废弃字段。
+        exist_tab.remove("auto_commit");
+        if let Some(toml::Value::Table(ref mut ui_tab)) = exist_tab.get_mut("ui") {
+            ui_tab.remove("auto_copy_on_select");
+        }
+
+        // `[subagent]`：清理历史残留字段并同步 `max_concurrent` 默认值（允许子代理无上限并发）
         if let (Some(toml::Value::Table(ref mut exist_sub)), Some(toml::Value::Table(tmpl_sub))) =
             (exist_tab.get_mut("subagent"), new_tab.get("subagent"))
         {
+            exist_sub.remove("enabled");
+            exist_sub.remove("initial_turns");
+            exist_sub.remove("max_turns");
+            exist_sub.remove("timeout_secs");
             if let Some(mc) = tmpl_sub.get("max_concurrent") {
                 exist_sub.insert("max_concurrent".to_string(), mc.clone());
             }
         }
 
-        // `[tools.tool_output]`：旧版 `max_bytes` / `terminal_max_bytes` 已由新版动态压缩机制取代、不再读取，
-        // 同步时直接清理，并将未改动的旧版 3 元组 `no_fold_tools` 迁回最新精简白名单。
+        // `[tools.tool_output]`：清理静态字节阈值字段，并将未改动的 3 元组 `no_fold_tools` 同步为最新默认白名单。
         if let Some(tool_out) = exist_tab.get_mut("tools").and_then(|t| {
             t.as_table_mut()
                 .and_then(|tools| tools.get_mut("tool_output"))
@@ -511,13 +520,16 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
             }
         }
 
-        // `[tools.bash]`：仅当 `max_timeout_secs` 仍严格等于旧官方默认值 `1800` 时迁回新版 `3600`；用户自定义值保留。
+        // `[tools.bash]`：清理历史残留开关；仅当 `max_timeout_secs` 严格等于早期默认值 `1800` 时迁至 `3600`。
         if let Some(bash) = exist_tab
             .get_mut("tools")
             .and_then(|t| t.as_table_mut())
             .and_then(|tools| tools.get_mut("bash"))
             .and_then(|v| v.as_table_mut())
         {
+            bash.remove("silent_kill_secs");
+            bash.remove("second_levell_secs");
+            bash.remove("long_bash_command_keyword");
             if bash.get("max_timeout_secs").and_then(|v| v.as_integer()) == Some(1800) {
                 if let Some(new_val) = new_tab
                     .get("tools")
@@ -547,8 +559,9 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
             }
         }
 
-        // `[coding]`：仅当 `compact_threshold` 仍严格等于旧官方默认值 `0.9` 时迁回新版 `0.88`；自定义比例保留。
+        // `[coding]`：清理 `compact_max_tokens`；仅当 `compact_threshold` 仍严格等于 `0.9` 时迁至 `0.88`。
         if let Some(coding_tab) = exist_tab.get_mut("coding").and_then(|v| v.as_table_mut()) {
+            coding_tab.remove("compact_max_tokens");
             let is_legacy_09 = coding_tab
                 .get("compact_threshold")
                 .and_then(|v| v.as_float())
@@ -1771,11 +1784,27 @@ enabled = true
     #[test]
     fn merge_removes_superseded_tool_output_bytes_and_migrates_exact_legacy_defaults() {
         let existing = r#"
+auto_commit = true
+
+[ui]
+auto_copy_on_select = true
+
+[subagent]
+enabled = false
+initial_turns = 4
+max_turns = 12
+timeout_secs = 900
+max_concurrent = 4
+
 [coding]
 compact_threshold = 0.9
+compact_max_tokens = 350000
 
 [tools.bash]
 max_timeout_secs = 1800
+silent_kill_secs = 60
+second_levell_secs = 120
+long_bash_command_keyword = ["make"]
 
 [tools.timeouts]
 search_secs = 72
@@ -1788,6 +1817,18 @@ no_fold_tools = ["code_explore", "web_fetch", "web_search"]
         let template = include_str!("../assets/default-config.toml");
         let merged = merge_user_config_preserving_models(existing, template);
         let val: toml::Value = toml::from_str(&merged).unwrap();
+        assert!(val.get("auto_commit").is_none());
+        assert!(val["ui"].get("auto_copy_on_select").is_none());
+        assert!(val["subagent"].get("enabled").is_none());
+        assert!(val["subagent"].get("initial_turns").is_none());
+        assert!(val["subagent"].get("max_turns").is_none());
+        assert!(val["subagent"].get("timeout_secs").is_none());
+        assert!(val["coding"].get("compact_max_tokens").is_none());
+        assert!(val["tools"]["bash"].get("silent_kill_secs").is_none());
+        assert!(val["tools"]["bash"].get("second_levell_secs").is_none());
+        assert!(val["tools"]["bash"]
+            .get("long_bash_command_keyword")
+            .is_none());
         assert!(val["tools"]["tool_output"].get("max_bytes").is_none());
         assert!(val["tools"]["tool_output"]
             .get("terminal_max_bytes")

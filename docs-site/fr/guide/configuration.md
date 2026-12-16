@@ -30,23 +30,24 @@ Ressources principales dans `~/.jeikcode` :
 default_model = "deepseek/flash"                 # Modèle par défaut chargé au démarrage
 language = "zh-CN"                             # Langue d'interface et d'interaction
 auto_update = false                            # Mise à jour automatique (désactivée par défaut)
-auto_commit = false                            # Valider automatiquement les modifications après chaque tour
 keep_interrupted_context = true                # Conserver le contexte partiel du tour lors d'un Ctrl-C / interruption
 ```
 
 ---
 
-## 3. Délais d'expiration et liste blanche de commandes longues (`[timeouts]`)
+## 3. Délais d'expiration des commandes et des outils (`[tools.bash]` & `[tools.timeouts]`)
 
-Pour éviter que des sous-shells bloqués ou des invites interactives involontaires ne figent les tours :
+Pour encadrer la durée de vie des processus enfants et les délais des opérations d'outils internes :
 
 ```toml
-[timeouts]
-# Temps d'inactivité maximal des commandes courtes avant invite ou passage en arrière-plan (secondes)
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # Délai par défaut pour les invocations interactives !cmd (secondes)
+max_timeout_secs = 3600                        # Limite maximale stricte pour les processus enfants (secondes)
 
-# Liste blanche des commandes lentes de compilation/test pour éviter les expirations prématurées
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # Délai maximal de recherche grep / glob (secondes)
+web_request_secs = 72                          # Délai maximal des requêtes HTTP web_fetch / web_search (secondes)
+mcp_secs = 180                                 # Délai maximal d'un appel d'outil MCP (secondes)
 ```
 
 ---

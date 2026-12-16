@@ -7,7 +7,7 @@
 | 编号 | 模块分类 (`topic`) | 对应文件路径 | 核心覆盖范围 |
 | :--- | :--- | :--- | :--- |
 | **01** | `prompts` | `teaches/01_prompts_and_context.md` | 内置 `Environment`、纯 Markdown 提示词块（`prompts/*.md` + `order.json`）、`preferences/user-wrap.md`（前端气泡隐藏）与热重载 |
-| **02** | `models` / `providers` | `teaches/02_models_and_providers.md` | `config.toml` 顶层标量位置、账号与模型解耦配置、思考档位、思考历史回传、Token 限制、通用网关兼容旋钮 |
+| **02** | `models` / `provider_accounts` | `teaches/02_models_and_providers.md` | 账号与模型解耦配置、全局语言、思考档位、思考历史回传、Token 限制、通用网关兼容旋钮 |
 | **03** | `mcp` / `skills` | `teaches/03_mcp_and_skills.md` | `jeikcode mcp add` CLI、`mcp.json`、WebUI/TUI `/mcp` 与刷新、`SKILL.md` 编写与 `/skills`、插件管理 |
 | **04** | `thesaurus` / `cilin` | `teaches/04_thesaurus_and_retrieval.md` | 词林 `thesaurus/*.txt` 映射格式、双语代码检索、领域专有词库配置 |
 | **05** | `tools` / `timeouts` | `teaches/05_tools_and_timeouts.md` | `[tools.bash]` 命令超时、`[tools.timeouts]` 短超时、`[tools.tool_output]` 白名单、`[coding]` 轮次与流式超时、`[subagent]` 并发、代理与界面配置 |

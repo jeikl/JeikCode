@@ -30,23 +30,24 @@ JeikCode 的設定檔與持久化資產儲存在你的使用者家目錄中：
 default_model = "deepseek/flash"                 # 啟動時預設載入的模型
 language = "zh-CN"                             # 介面與互動語言
 auto_update = false                            # 自動更新（預設停用）
-auto_commit = false                            # 每回合結束後自動提交變更
 keep_interrupted_context = true                # 按 Ctrl-C / 中斷時保留部分回合上下文
 ```
 
 ---
 
-## 3. 逾時與長時間執行指令白名單（`[timeouts]`）
+## 3. 指令與工具逾時設定（`[tools.bash]` & `[tools.timeouts]`）
 
-為避免卡住的子 Shell 或非預期的互動式提示阻塞回合：
+用於規範衍生子程序的執行壽命與內建工具的細粒度逾時上限：
 
 ```toml
-[timeouts]
-# 短指令在提示或轉入背景前允許的最大閒置時間（秒）
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # 終端 !cmd 省略逾時參數時的預設逾時（秒）
+max_timeout_secs = 3600                        # 衍生子程序的硬性存活上限（秒）
 
-# 較慢的建置/測試指令白名單，避免過早被判定逾時
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # grep / glob 搜尋走訪逾時（秒）
+web_request_secs = 72                          # web_fetch / web_search 網路請求逾時（秒）
+mcp_secs = 180                                 # 單次 MCP 工具呼叫逾時（秒）
 ```
 
 ---

@@ -37,7 +37,7 @@ use anyhow::Result;
 use jeikcode_capabilities::commands::ArgsRequirement;
 use jeikcode_capabilities::memory::MemoryStore;
 use jeikcode_config::config::{
-    sanitize_compact_max_tokens, sanitize_compact_threshold, Config, DEFAULT_COMPACT_THRESHOLD,
+    sanitize_compact_threshold, Config, DEFAULT_COMPACT_THRESHOLD, MIN_COMPACT_THRESHOLD,
 };
 
 use crate::markdown::{fence_start, is_closing_fence};
@@ -4859,6 +4859,12 @@ pub(super) fn render_context_report(state: &UiState, ctx: &LoopCtx, show_prompt:
     format_context_report(state.last_context.as_ref(), &ctx.model_name, show_prompt)
 }
 
+const MIN_COMPACT_TOKEN_INPUT: u32 = 8_000;
+
+fn sanitize_compact_token_input(tokens: u32) -> Option<u32> {
+    (tokens >= MIN_COMPACT_TOKEN_INPUT).then_some(tokens)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum CompactThresholdUpdate {
     Default,
@@ -4887,7 +4893,7 @@ fn parse_compact_threshold_arg(raw: &str) -> Option<CompactThresholdUpdate> {
         if !scaled.is_finite() || scaled < 0.0 || scaled > u32::MAX as f64 {
             return None;
         }
-        return sanitize_compact_max_tokens(scaled.round() as u32)
+        return sanitize_compact_token_input(scaled.round() as u32)
             .map(CompactThresholdUpdate::MaxTokens);
     }
     if let Some(num_str) = lower.strip_suffix('m') {
@@ -4895,7 +4901,7 @@ fn parse_compact_threshold_arg(raw: &str) -> Option<CompactThresholdUpdate> {
         if !scaled.is_finite() || scaled < 0.0 || scaled > u32::MAX as f64 {
             return None;
         }
-        return sanitize_compact_max_tokens(scaled.round() as u32)
+        return sanitize_compact_token_input(scaled.round() as u32)
             .map(CompactThresholdUpdate::MaxTokens);
     }
     if !lower.contains('.') {
@@ -4904,7 +4910,7 @@ fn parse_compact_threshold_arg(raw: &str) -> Option<CompactThresholdUpdate> {
             if tokens == 1 {
                 return Some(CompactThresholdUpdate::Off);
             }
-            return sanitize_compact_max_tokens(tokens).map(CompactThresholdUpdate::MaxTokens);
+            return sanitize_compact_token_input(tokens).map(CompactThresholdUpdate::MaxTokens);
         }
         return None;
     }
@@ -4912,26 +4918,21 @@ fn parse_compact_threshold_arg(raw: &str) -> Option<CompactThresholdUpdate> {
     sanitize_compact_threshold(frac).map(CompactThresholdUpdate::Fraction)
 }
 
-fn apply_compact_threshold_update(
-    coding: &mut jeikcode_config::config::CodingConfig,
+fn resolve_compact_threshold_fraction(
     update: CompactThresholdUpdate,
-) {
+    context_window: u32,
+) -> Option<f64> {
     match update {
-        CompactThresholdUpdate::Default => {
-            coding.compact_threshold = DEFAULT_COMPACT_THRESHOLD;
-            coding.compact_max_tokens = None;
-        }
-        CompactThresholdUpdate::Off => {
-            coding.compact_threshold = 1.0;
-            coding.compact_max_tokens = None;
-        }
-        CompactThresholdUpdate::Fraction(frac) => {
-            coding.compact_threshold = frac;
-            coding.compact_max_tokens = None;
-        }
+        CompactThresholdUpdate::Default => Some(DEFAULT_COMPACT_THRESHOLD),
+        CompactThresholdUpdate::Off => Some(1.0),
+        CompactThresholdUpdate::Fraction(frac) => Some(frac),
         CompactThresholdUpdate::MaxTokens(tokens) => {
-            coding.compact_threshold = DEFAULT_COMPACT_THRESHOLD;
-            coding.compact_max_tokens = Some(tokens);
+            let budget = jeikcode_coding::watermark_input_budget(context_window);
+            if budget == 0 || tokens >= budget {
+                return None;
+            }
+            let frac = (tokens as f64 / budget as f64).max(MIN_COMPACT_THRESHOLD);
+            sanitize_compact_threshold(frac)
         }
     }
 }
@@ -4947,7 +4948,7 @@ fn format_tok(t: usize) -> String {
 }
 
 fn format_compact_threshold_summary(coding: &jeikcode_config::config::CodingConfig) -> String {
-    let ratio = if coding.compact_threshold >= 1.0 {
+    if coding.compact_threshold >= 1.0 {
         "off".to_string()
     } else {
         format!(
@@ -4955,10 +4956,6 @@ fn format_compact_threshold_summary(coding: &jeikcode_config::config::CodingConf
             coding.compact_threshold * 100.0,
             coding.compact_threshold
         )
-    };
-    match coding.compact_max_tokens {
-        Some(cap) => format!("{ratio}, ≤ {}", format_tok(cap as usize)),
-        None => ratio,
     }
 }
 
@@ -4972,11 +4969,8 @@ fn format_effective_compact_threshold(
     } else {
         model_name
     };
-    let effective = jeikcode_coding::effective_compact_threshold_for(
-        context_window,
-        coding.compact_threshold as f32,
-        coding.compact_max_tokens,
-    );
+    let effective =
+        jeikcode_coding::effective_compact_threshold_for(coding.compact_threshold as f32);
     if effective >= 1.0 {
         return format!(
             "off  ·  {}  ·  {model}",
@@ -5080,7 +5074,9 @@ fn handle_compact_command(
         return;
     }
 
-    let Some(update) = parse_compact_threshold_arg(subarg) else {
+    let Some(target_threshold) = parse_compact_threshold_arg(subarg)
+        .and_then(|update| resolve_compact_threshold_fraction(update, window))
+    else {
         renderer.render(UiLine::Error(
             t(Msg::CompactThresholdInvalid { input: subarg }).into_owned(),
         ));
@@ -5093,7 +5089,7 @@ fn handle_compact_command(
         renderer,
         ConfigReloadSelection::KeepCurrent,
         |cfg| {
-            apply_compact_threshold_update(&mut cfg.coding, update);
+            cfg.coding.compact_threshold = target_threshold;
             Ok(cfg.coding.clone())
         },
         |coding| {
@@ -8308,28 +8304,37 @@ mod compact_threshold_tests {
     #[test]
     fn compact_threshold_update_and_effective_formatting() {
         let mut coding = jeikcode_config::config::CodingConfig::default();
-        apply_compact_threshold_update(&mut coding, CompactThresholdUpdate::MaxTokens(350_000));
-        assert_eq!(coding.compact_threshold, DEFAULT_COMPACT_THRESHOLD);
-        assert_eq!(coding.compact_max_tokens, Some(350_000));
-        assert_eq!(
-            format_compact_threshold_summary(&coding),
-            "88% (0.88), ≤ 350.0K"
-        );
+        let frac = resolve_compact_threshold_fraction(
+            CompactThresholdUpdate::MaxTokens(350_000),
+            1_000_000,
+        )
+        .expect("350K on 1M window converts to valid fraction");
+        coding.compact_threshold = frac;
+        assert!((coding.compact_threshold - 0.3571).abs() < 1e-6);
+        assert_eq!(format_compact_threshold_summary(&coding), "36% (0.3571)");
         let eff = format_effective_compact_threshold(1_000_000, &coding, "gemini-flash");
         assert!(eff.contains("350.0K"), "expected 350.0K in `{eff}`");
         assert!(eff.contains("gemini-flash"), "expected model in `{eff}`");
 
-        apply_compact_threshold_update(&mut coding, CompactThresholdUpdate::Fraction(0.5));
-        assert_eq!(coding.compact_max_tokens, None);
+        // Token counts >= watermark budget are rejected instead of turning compaction off.
+        assert_eq!(
+            resolve_compact_threshold_fraction(CompactThresholdUpdate::MaxTokens(350_000), 128_000),
+            None
+        );
+
+        coding.compact_threshold =
+            resolve_compact_threshold_fraction(CompactThresholdUpdate::Fraction(0.5), 1_000_000)
+                .unwrap();
         assert_eq!(coding.compact_threshold, 0.5);
 
-        apply_compact_threshold_update(&mut coding, CompactThresholdUpdate::Off);
+        coding.compact_threshold =
+            resolve_compact_threshold_fraction(CompactThresholdUpdate::Off, 1_000_000).unwrap();
         assert_eq!(coding.compact_threshold, 1.0);
         assert!(format_effective_compact_threshold(1_000_000, &coding, "m").starts_with("off"));
 
-        apply_compact_threshold_update(&mut coding, CompactThresholdUpdate::Default);
+        coding.compact_threshold =
+            resolve_compact_threshold_fraction(CompactThresholdUpdate::Default, 1_000_000).unwrap();
         assert_eq!(coding.compact_threshold, DEFAULT_COMPACT_THRESHOLD);
-        assert_eq!(coding.compact_max_tokens, None);
     }
 
     #[test]

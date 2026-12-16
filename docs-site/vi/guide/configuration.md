@@ -30,23 +30,24 @@ Các thành phần chính bên trong `~/.jeikcode`:
 default_model = "deepseek/flash"                 # Mô hình mặc định nạp khi khởi động
 language = "zh-CN"                             # Ngôn ngữ giao diện & tương tác
 auto_update = false                            # Tự động cập nhật (mặc định tắt)
-auto_commit = false                            # Tự động commit thay đổi sau mỗi lượt
 keep_interrupted_context = true                # Giữ lại ngữ cảnh dang dở khi bấm Ctrl-C / ngắt giữa chừng
 ```
 
 ---
 
-## 3. Thời gian chờ & Danh sách trắng lệnh chạy lâu (`[timeouts]`)
+## 3. Thời gian chờ lệnh và công cụ (`[tools.bash]` & `[tools.timeouts]`)
 
-Để tránh các tiến trình con bị treo hoặc lời nhắc tương tác ngoài ý muốn làm nghẽn lượt chạy:
+Kiểm soát giới hạn vòng đời tiến trình con và ngân sách thời gian chờ của từng công cụ:
 
 ```toml
-[timeouts]
-# Thời gian rảnh tối đa của lệnh ngắn trước khi hỏi hoặc chuyển sang chạy nền (giây)
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # Thời gian chờ mặc định cho lệnh tương tác !cmd (giây)
+max_timeout_secs = 3600                        # Giới hạn thời gian sống tối đa của tiến trình con (giây)
 
-# Danh sách trắng các lệnh build/test chậm để tránh hết thời gian chờ quá sớm
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # Thời gian chờ tìm kiếm grep / glob (giây)
+web_request_secs = 72                          # Thời gian chờ yêu cầu HTTP web_fetch / web_search (giây)
+mcp_secs = 180                                 # Thời gian chờ cho mỗi lượt gọi công cụ MCP (giây)
 ```
 
 ---

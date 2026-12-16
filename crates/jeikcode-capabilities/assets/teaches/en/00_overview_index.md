@@ -7,7 +7,7 @@ This directory serves as the progressive guide to the JeikCode global and worksp
 | No. | Module Category (`topic`) | File Path | Core Coverage |
 | :--- | :--- | :--- | :--- |
 | **01** | `prompts` | `teaches/01_prompts_and_context.md` | Built-in `Environment`, pure Markdown prompt blocks (`prompts/*.md` + `order.json`), `preferences/user-wrap.md` (hidden in UI bubbles), and hot-reload |
-| **02** | `models` / `providers` | `teaches/02_models_and_providers.md` | `config.toml` top-level scalar layout, decoupled accounts & models, reasoning gears, reasoning history back-transmission, token limits, generic gateway compatibility knobs |
+| **02** | `models` / `provider_accounts` | `teaches/02_models_and_providers.md` | Decoupled accounts & models, global language, reasoning gears, reasoning history back-transmission, token limits, generic gateway compatibility knobs |
 | **03** | `mcp` / `skills` | `teaches/03_mcp_and_skills.md` | `jeikcode mcp add` CLI, `mcp.json`, WebUI/TUI `/mcp` & reload, `SKILL.md` authoring & `/skills`, plugin management |
 | **04** | `thesaurus` / `cilin` | `teaches/04_thesaurus_and_retrieval.md` | Cilin `thesaurus/*.txt` mappings, bilingual code search relevance, domain dictionary tuning |
 | **05** | `tools` / `timeouts` | `teaches/05_tools_and_timeouts.md` | `[tools.bash]` command limits, `[tools.timeouts]` short budgets, `[tools.tool_output]` allowlist, `[coding]` rounds & streaming timeouts, `[subagent]`, proxy, and UI settings |

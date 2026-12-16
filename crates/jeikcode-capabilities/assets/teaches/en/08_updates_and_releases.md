@@ -31,11 +31,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 ## 2. Persisting Update Sources in `config.toml`
 
-Configure at the **very top of `~/.jeikcode/config.toml` (before any `[table]`)**:
+Configure at the top level of `~/.jeikcode/config.toml`:
 
 ```toml
 # ==============================================================================
-# Updates & Release Source Configurations (Top-level scalars)
+# Updates & Release Source Configurations
 # ==============================================================================
 
 # Download source region: "global" (direct GitHub) or "china" (Mainland China mirror)

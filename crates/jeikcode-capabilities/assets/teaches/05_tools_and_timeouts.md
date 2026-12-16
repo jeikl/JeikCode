@@ -36,11 +36,10 @@ idle_ttl_secs = 600         # scope="session" 的 MCP 进程闲置回收超时�
 
 ## 3. 工具输出白名单配置 (`[tools.tool_output]`)
 
-配置免折叠的工具白名单（输出直接完整保留）；旧版 `max_bytes` / `terminal_max_bytes` 已由动态治理取代，不再从 `config.toml` 读取：
+配置免折叠的工具白名单（输出直接完整保留）：
 
 ```toml
 [tools.tool_output]
-# max_bytes / terminal_max_bytes 已废弃，不再从 config.toml 读取
 no_fold_tools = [               # 白名单工具列表：输出原样保留，不参与折叠
     "code_explore",
     "web_search"
@@ -73,7 +72,6 @@ transition_secs = 360           # 思考结束到正文/工具首字
 streaming_sliding_secs = 360    # 相邻业务 token 滑动窗口
 first_token_timeout_retries = 6 # 首 Token 超时后自动重试次数
 compact_threshold = 0.88        # 自动大压缩水位比例（默认 0.88；>= 1.0 关闭按比例触发）
-# compact_max_tokens = 350000   # 可选固定自动压缩 Token 上限（取与比例换算值中更严格的一方）
 ```
 
 环境变量覆盖：`JEIKCODE_CONNECT_TIMEOUT_SECS`、`JEIKCODE_OPEN_TIMEOUT_SECS`、`JEIKCODE_TTFT_SECS`（或 `JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS`）、`JEIKCODE_TRANSITION_SECS`、`JEIKCODE_STREAMING_SECS`（或 `JEIKCODE_STREAM_TIMEOUT_SECS`）。超时项设为 `0` 表示关闭该档计时。
@@ -104,7 +102,6 @@ mode = "follow_system"          # 模式："follow_system" (跟随系统) | "def
 ## 8. 中断保护与界面配置
 
 ```toml
-# 顶层标量配置（必须在所有 [table] 之前）
 keep_interrupted_context = true # 按 Ctrl+C 中断时保留已生成上下文，方便无缝续接（WebUI / HTTP 回合始终开启）
 
 [ui]

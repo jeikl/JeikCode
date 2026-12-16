@@ -223,13 +223,10 @@ pub struct CodingAgentConfig {
     /// (`window − min(20K, window / 4)`; the usage side is the provider's
     /// reported prompt tokens). At/above this, the task-boundary trigger runs
     /// [`StubCompaction`] and — past the high-water mark — escalates to a drain+summary.
-    /// Default `0.9`. Set `>= 1.0` to disable unless [`Self::compact_max_tokens`] is set.
+    /// Default `0.88`. Set `>= 1.0` to disable.
     ///
     /// [`StubCompaction`]: jeikcode_capabilities::compaction::StubCompaction
     pub compact_threshold: f32,
-    /// Optional fixed token ceiling for auto-compaction (legacy compatibility only;
-    /// runtime watermarks follow `compaction_config` / `shared_compaction_config`).
-    pub compact_max_tokens: Option<u32>,
     /// 前端「上下文与压缩」6 项配置值快照（唯一基准）。
     pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
     /// 可选进程级热更新共享配置句柄（Daemon 注入后，前端点保存实时生效于全部存活会话）。
@@ -330,7 +327,6 @@ pub struct CodingRuntimeConfig {
     pub loop_max_rounds: u32,
     pub turn_max_rounds: u32,
     pub compact_threshold: f32,
-    pub compact_max_tokens: Option<u32>,
     /// 前端「上下文与压缩」6 项配置快照（唯一基准）。
     pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
     /// 可选热更新共享配置句柄（Daemon 全局共享，确保保存后热生效）。
@@ -451,8 +447,6 @@ impl CodingRuntimeConfig {
                 );
                 cc.compact_threshold
             },
-            // 运行期统一以前端 6 项配置为唯一基准，旧 TOML 里的 `compact_max_tokens` 不再偷偷覆盖前端水位。
-            compact_max_tokens: None,
             compaction_config: runtime_compaction_config_from_settings(
                 config.coding.context_compaction_settings(),
             ),
@@ -473,8 +467,7 @@ impl CodingRuntimeConfig {
             supports_vision: r.map(|r| r.accepts_images()).unwrap_or(false),
             extra_system_append: None,
             session_display_name: None,
-            // 旧版 `[tools.tool_output].max_bytes` 与 `terminal_max_bytes` 已由新版按模型窗口自适应
-            // 动态压缩机制取代，运行时不再从 `config.toml` 读取；仅保留环境变量供测试/调试显式覆盖。
+            // 工具输出压缩阈值默认按模型窗口自适应缩放；保留环境变量供调试覆盖。
             tool_output_max_bytes: std::env::var("JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok()),
@@ -527,7 +520,6 @@ impl CodingRuntimeConfig {
         config.loop_max_rounds = self.loop_max_rounds;
         config.max_rounds = self.turn_max_rounds;
         config.compact_threshold = self.compact_threshold;
-        config.compact_max_tokens = self.compact_max_tokens;
         config.compaction_config = self.compaction_config;
         config.shared_compaction_config = self.shared_compaction_config.clone();
         config.timeouts = self.timeouts;
@@ -873,38 +865,19 @@ pub fn settings_from_runtime_compaction_config(
 }
 
 /// Resolve the effective auto-compaction watermark fraction (`>= 1.0` disables),
-/// taking the stricter (lower) of `compact_threshold` and `compact_max_tokens`.
-pub fn effective_compact_threshold_for(
-    context_window: u32,
-    compact_threshold: f32,
-    compact_max_tokens: Option<u32>,
-) -> f32 {
-    let pct = if compact_threshold.is_finite() && compact_threshold > 0.0 {
+/// falling back to the default threshold when unset/non-positive.
+pub fn effective_compact_threshold_for(compact_threshold: f32) -> f32 {
+    if compact_threshold.is_finite() && compact_threshold > 0.0 {
         compact_threshold
     } else {
         jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD as f32
-    };
-    let Some(cap) =
-        compact_max_tokens.and_then(jeikcode_config::config::sanitize_compact_max_tokens)
-    else {
-        return pct;
-    };
-    let budget = watermark_input_budget(context_window);
-    if budget == 0 {
-        return pct;
     }
-    let cap_frac = (cap as f32 / budget as f32).min(1.0);
-    pct.min(cap_frac)
 }
 
 impl CodingAgentConfig {
     /// Effective auto-compaction threshold fraction against this config's `context_window`.
     pub fn effective_compact_threshold(&self) -> f32 {
-        effective_compact_threshold_for(
-            self.context_window,
-            self.compact_threshold,
-            self.compact_max_tokens,
-        )
+        effective_compact_threshold_for(self.compact_threshold)
     }
 
     /// `Some(fraction)` only when auto-compaction is enabled. An effective
@@ -972,7 +945,6 @@ impl CodingAgentConfig {
             thinking_type: None,
             thinking_keep: None,
             compact_threshold: jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD as f32,
-            compact_max_tokens: None,
             compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig::default(),
             shared_compaction_config: None,
             web_search_provider: None,
@@ -1014,25 +986,16 @@ mod tests {
     }
 
     #[test]
-    fn effective_compact_threshold_honors_stricter_token_cap_or_percentage() {
+    fn effective_compact_threshold_honors_percentage_and_defaults_invalid() {
         let mut cfg = CodingAgentConfig::new("k", "https://x/v1", "m", "/tmp");
         cfg.context_window = 1_000_000;
         assert!((cfg.effective_compact_threshold() - 0.88).abs() < 1e-6);
 
-        // 350K on 1M model (watermark 980K) → 350_000 / 980_000 ≈ 0.3571
-        cfg.compact_max_tokens = Some(350_000);
-        let eff_1m = cfg.effective_compact_threshold();
-        assert!((eff_1m - (350_000.0 / 980_000.0)).abs() < 1e-5);
-
-        // Switching to a 128K model (watermark 108K): 88% (~95.0K) is stricter than 350K
-        cfg.context_window = 128_000;
-        assert!((cfg.effective_compact_threshold() - 0.88).abs() < 1e-6);
-
-        // Explicit 50% beats 700K cap on 1M model
-        cfg.context_window = 1_000_000;
         cfg.compact_threshold = 0.5;
-        cfg.compact_max_tokens = Some(700_000);
         assert!((cfg.effective_compact_threshold() - 0.5).abs() < 1e-6);
+
+        cfg.compact_threshold = 0.0;
+        assert!((cfg.effective_compact_threshold() - 0.88).abs() < 1e-6);
     }
 
     #[test]
@@ -1385,23 +1348,7 @@ mod tests {
         let mut cfg = CodingAgentConfig::new("k", "https://x/v1", "m", "/tmp");
         cfg.context_window = 1_000_000;
         cfg.compact_threshold = 1.0;
-        cfg.compact_max_tokens = None;
         assert_eq!(cfg.compact_threshold_option(), None);
-
-        // An explicit cap still re-enables compaction even with the ratio off.
-        cfg.compact_max_tokens = Some(350_000);
-        assert!(cfg.compact_threshold_option().is_some());
-    }
-
-    #[test]
-    fn effective_compact_threshold_honors_minimum_token_cap_on_large_windows() {
-        let frac = effective_compact_threshold_for(1_048_576, 0.9, Some(8_000));
-        let budget = watermark_input_budget(1_048_576) as f32;
-        assert!(
-            frac < 0.10,
-            "8K cap on 1M window must not clamp up to 0.10 (got {frac})"
-        );
-        assert!((frac - (8_000.0 / budget)).abs() < 1e-6);
     }
 
     #[test]
@@ -1431,7 +1378,7 @@ mod tests {
 
         let mut cfg = CodingAgentConfig::new("k", "https://api.example.com/v1", "m", "/tmp");
         cfg.context_window = 1_048_576;
-        cfg.compact_max_tokens = Some(350_000);
+        cfg.compact_threshold = 0.35;
         let strategy = cfg.build_compaction_strategy(Arc::new(StubProvider));
         let eff = cfg.effective_compact_threshold();
         let big_body = "x".repeat(400_000); // ~100K tokens per message
@@ -1448,7 +1395,7 @@ mod tests {
             messages: &messages,
             trigger: CompactTrigger::Auto { utilization: eff },
             ctx_window: watermark_input_budget(cfg.context_window),
-            used_tokens: 350_000,
+            used_tokens: 370_000,
             utilization: eff,
             sacred_floor: 2,
             at_turn_boundary: true,

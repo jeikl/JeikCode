@@ -36,11 +36,10 @@ idle_ttl_secs = 600         # Idle reclamation timeout for scope="session" MCP p
 
 ## 3. Tool Output Allowlist (`[tools.tool_output]`)
 
-Configures the tool allowlist whose outputs bypass folding and remain raw; legacy `max_bytes` / `terminal_max_bytes` have been superseded by dynamic governance and are no longer read from `config.toml`:
+Configures the tool allowlist whose outputs bypass folding and remain raw:
 
 ```toml
 [tools.tool_output]
-# max_bytes / terminal_max_bytes are deprecated and no longer read from config.toml
 no_fold_tools = [               # Allowlist: returned raw and never folded
     "code_explore",
     "web_search"
@@ -73,7 +72,6 @@ transition_secs = 360           # Transition timeout from thinking completion to
 streaming_sliding_secs = 360    # Sliding window between consecutive content tokens
 first_token_timeout_retries = 6 # Automatic retry attempts upon first token timeout
 compact_threshold = 0.88        # Auto high-water compaction fraction (default 0.88; >= 1.0 disables fraction trigger)
-# compact_max_tokens = 350000   # Optional hard token cap for auto-compaction (stricter limit wins)
 ```
 
 Environment variable overrides: `JEIKCODE_CONNECT_TIMEOUT_SECS`, `JEIKCODE_OPEN_TIMEOUT_SECS`, `JEIKCODE_TTFT_SECS` (or `JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS`), `JEIKCODE_TRANSITION_SECS`, `JEIKCODE_STREAMING_SECS` (or `JEIKCODE_STREAM_TIMEOUT_SECS`). Setting a timeout to `0` disables that stage.
@@ -104,7 +102,6 @@ mode = "follow_system"          # Proxy mode: "follow_system" (default) | "defau
 ## 8. Interruption Preservation & UI Configuration
 
 ```toml
-# Top-level scalar configurations (MUST precede all [table] sections)
 keep_interrupted_context = true # Preserve generated context upon Ctrl+C interruption for seamless continuation (always on for WebUI/HTTP turns)
 
 [ui]

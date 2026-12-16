@@ -83,10 +83,6 @@ pub struct CodingConfig {
     /// Default `0.88`; values `>= 1.0` disable percentage-triggered auto-compaction.
     #[serde(default = "default_compact_threshold")]
     pub compact_threshold: f64,
-    /// Optional fixed token ceiling for auto-compaction (legacy TOML compatibility only;
-    /// runtime watermarks follow the 6 frontend Context & Compact fields as single source of truth).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compact_max_tokens: Option<u32>,
     /// 上下文压缩策略：`precompute`（预压缩，默认）或 `legacy`（传统同步压缩）。
     #[serde(default)]
     pub compaction_strategy: CompactionStrategyMode,
@@ -280,7 +276,7 @@ impl CodingConfig {
         .normalized()
     }
 
-    /// 将前端保存的设置写回 `[coding]`，并清理历史遗留的 `compact_max_tokens`。
+    /// 将前端保存的设置写回 `[coding]`。
     pub fn apply_context_compaction_settings(
         &mut self,
         settings: ContextCompactionSettings,
@@ -297,7 +293,6 @@ impl CodingConfig {
         self.max_history_images = norm.max_history_images;
         self.max_history_image_mb = norm.max_history_image_mb;
         self.image_compression_mode = norm.image_compression_mode;
-        self.compact_max_tokens = None;
         norm
     }
 }
@@ -493,26 +488,9 @@ impl ToolTimeoutsConfig {
 /// preview plus an artifact handle (the full text stays on disk and
 /// is recoverable via read(path="artifact://<id>")). Tools listed in `no_fold_tools` (or
 /// declaring `never_truncate_result()`) bypass this entirely.
-///
-/// 旧版静态字节阈值 `max_bytes` / `terminal_max_bytes` 已由新版按模型窗口自适应的动态压缩机制取代，
-/// 运行时不再从 `config.toml` 读取（字段仅保留用于历史配置无报错反序列化兼容）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolOutputConfig {
-    /// Deprecated / superseded: 旧版配置已由新版按模型上下文窗口动态压缩机制取代，不再从 config.toml 读取。
-    /// Kept only so legacy `config.toml` files deserialize without errors (`None` by default).
-    #[serde(
-        default = "default_tool_output_max_bytes",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub max_bytes: Option<usize>,
-    /// Deprecated / superseded: 旧版配置已由新版按模型上下文窗口动态压缩机制取代，不再从 config.toml 读取。
-    /// Kept only so legacy `config.toml` files deserialize without errors (`None` by default).
-    #[serde(
-        default = "default_tool_output_terminal_max_bytes",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub terminal_max_bytes: Option<usize>,
     /// Tool names whose output must reach the model verbatim (never folded),
     /// regardless of size. Batch whitelist: list any built-in tool name
     /// (see `.jeikcode/builtin-tools.txt` for the full catalog) and its
@@ -523,14 +501,6 @@ pub struct ToolOutputConfig {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub no_fold_tools: Vec<String>,
-}
-
-fn default_tool_output_max_bytes() -> Option<usize> {
-    None
-}
-
-fn default_tool_output_terminal_max_bytes() -> Option<usize> {
-    None
 }
 
 fn default_no_fold_tools() -> Vec<String> {
@@ -548,7 +518,6 @@ pub const DEFAULT_COMPACT_THRESHOLD: f64 = 0.88;
 pub const MIN_COMPACT_THRESHOLD: f64 = 0.1;
 pub const MIN_UI_COMPACT_THRESHOLD: f64 = 0.50;
 pub const MAX_UI_COMPACT_THRESHOLD: f64 = 0.95;
-pub const MIN_COMPACT_MAX_TOKENS: u32 = 8_000;
 pub const DEFAULT_PRECOMPACT_LEAD_TOKENS: u32 = 0;
 pub const MIN_PRECOMPACT_LEAD_TOKENS: u32 = 5_000;
 pub const MAX_PRECOMPACT_LEAD_TOKENS: u32 = 200_000;
@@ -617,16 +586,9 @@ pub fn sanitize_compact_threshold(value: f64) -> Option<f64> {
     }
 }
 
-/// Validate a fixed auto-compaction token ceiling.
-pub fn sanitize_compact_max_tokens(tokens: u32) -> Option<u32> {
-    (tokens >= MIN_COMPACT_MAX_TOKENS).then_some(tokens)
-}
-
 impl Default for ToolOutputConfig {
     fn default() -> Self {
         Self {
-            max_bytes: None,
-            terminal_max_bytes: None,
             no_fold_tools: default_no_fold_tools(),
         }
     }
@@ -642,7 +604,6 @@ impl Default for CodingConfig {
             streaming_sliding_secs: 360,
             first_token_timeout_retries: 6,
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
-            compact_max_tokens: None,
             compaction_strategy: CompactionStrategyMode::Precompute,
             precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,
             precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
@@ -673,30 +634,13 @@ impl Default for LoopConfig {
 }
 
 /// `[subagent]` execution policy for the `task` subagent tool.
-///
-/// `max_concurrent` and `max_rounds` are the LIVE knobs: `coding::parts` reads them via
-/// `subagent_runtime_knobs` and wires them into `TaskTool`.
-/// The tool's master ON/OFF is the env gate `JEIKCODE_SUBAGENT`
-/// (default OFF while experimental; opt in with `JEIKCODE_SUBAGENT=1`) — NOT `enabled`
-/// here; `enabled`, `initial_turns`, and `max_turns` are vestigial from the retired
-/// `parallel_edit` dispatch path and are not currently consulted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubAgentConfig {
-    /// Vestigial: the live master switch is the env gate `JEIKCODE_SUBAGENT` (default OFF),
-    /// not this field. Kept for config back-compat.
-    pub enabled: bool,
-    /// Vestigial (retired resilience path); not currently read.
-    pub initial_turns: usize,
-    /// Vestigial (retired resilience path); not currently read.
-    pub max_turns: usize,
     /// Max parallel subagents the `task` tool runs at once. Default `0` =
     /// unbounded (every dispatched subtask starts immediately); set `N > 0`
     /// to cap the batch at N concurrent children.
     pub max_concurrent: usize,
-    /// Deprecated compatibility field. Subtasks no longer have a total wall-clock limit;
-    /// provider idle timeouts, `max_rounds`, and explicit cancellation own liveness.
-    pub timeout_secs: u64,
     /// Per-subtask model-round high-water mark. Default 300; `0` means unbounded.
     /// Overridden by `JEIKCODE_SUBAGENT_MAX_ROUNDS` when set.
     pub max_rounds: u32,
@@ -705,12 +649,7 @@ pub struct SubAgentConfig {
 impl Default for SubAgentConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            initial_turns: 4,
-            max_turns: 12,
             max_concurrent: 0,
-            // Retained only so existing config files continue to deserialize unchanged.
-            timeout_secs: 900,
             max_rounds: 300,
         }
     }
@@ -721,7 +660,7 @@ pub struct Config {
     /// Legacy default selection (a `[providers.*]` key). `#[serde(default)]` so a
     /// pure new-schema config selecting via `default_model` needs neither legacy
     /// field. Superseded by `default_model` (design §14.1).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_provider: String,
     /// Optional provider key for /goal evaluator (fast model like Haiku).
     /// Falls back to `default_provider` when not set.
@@ -731,7 +670,7 @@ pub struct Config {
     pub default_workdir: Option<String>,
     /// Legacy flattened providers. `#[serde(default)]` so a pure new-schema
     /// config (accounts + models only, no `[providers]`) loads (design §4).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub providers: HashMap<String, ProviderConfig>,
     /// Provider accounts (connection + credential), keyed by account id. New
     /// schema (design §3.2); empty when only legacy `[providers.*]` are used.
@@ -812,10 +751,6 @@ pub struct Config {
     /// impl that matches the no-section-present semantics.
     #[serde(default, skip_serializing)]
     pub telemetry: TelemetryConfig,
-    /// Automatically commit edited files after each agent turn completes.
-    /// Only applies when working inside a git repository.
-    #[serde(default)]
-    pub auto_commit: bool,
     /// `task` subagent tool policy. Missing from older configs uses the defaults in
     /// [`SubAgentConfig`], including a configurable 300-round high-water mark.
     #[serde(default)]
@@ -929,10 +864,6 @@ impl Default for WebSearchConfig {
     }
 }
 
-fn default_auto_copy_on_select() -> bool {
-    false
-}
-
 fn default_auto_copy_code_blocks() -> bool {
     // OFF by default. Auto-copying every rendered code block silently overwrote
     // the user's clipboard on each reply (issue #699 feedback), so it is opt-in.
@@ -964,11 +895,6 @@ pub struct UiConfig {
     /// configs see no behaviour change.
     #[serde(default)]
     pub theme: UiTheme,
-    /// Drag-select in the conversation auto-copies to the clipboard and
-    /// shows a notice. Opt-in via `/config`. Default off (avoids hijacking
-    /// the clipboard, including Windows conhost QuickEdit).
-    #[serde(default = "default_auto_copy_on_select")]
-    pub auto_copy_on_select: bool,
     /// Auto-copy a rendered code block's raw source to the clipboard when the
     /// AI finishes emitting it. OFF by default — it silently overwrote the
     /// user's clipboard on every code-block reply (issue #699 feedback). Env
@@ -1002,7 +928,6 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: UiTheme::default(),
-            auto_copy_on_select: default_auto_copy_on_select(),
             auto_copy_code_blocks: default_auto_copy_code_blocks(),
             ai_session_naming: default_ai_session_naming(),
             terminal_status_glyph: default_terminal_status_glyph(),
@@ -1124,7 +1049,6 @@ impl Default for Config {
             update_mirror: None,
             update_custom_mirrors: Vec::new(),
             telemetry: Default::default(),
-            auto_commit: false,
             subagent: Default::default(),
             loop_config: Default::default(),
             coding: CodingConfig::default(),
@@ -2665,11 +2589,12 @@ model = "missing-type"
     }
 
     #[test]
-    fn auto_copy_on_select_defaults_off() {
-        let ui = UiConfig::default();
-        assert!(!ui.auto_copy_on_select);
-        let ui: UiConfig = toml::from_str("theme = \"dark\"").unwrap();
-        assert!(!ui.auto_copy_on_select, "missing key → default off");
+    fn legacy_ui_and_root_unknown_fields_are_ignored() {
+        let cfg: Config = toml::from_str(
+            "auto_commit = true\n[ui]\ntheme = \"dark\"\nauto_copy_on_select = true\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.ui.theme, UiTheme::Dark);
     }
 
     #[test]
@@ -2931,7 +2856,6 @@ model = "missing-type"
             update_mirror: None,
             update_custom_mirrors: Vec::new(),
             telemetry: Default::default(),
-            auto_commit: false,
             subagent: Default::default(),
             loop_config: Default::default(),
             coding: CodingConfig::default(),
@@ -3259,30 +3183,22 @@ model = "missing-type"
         assert_eq!(cfg.coding.streaming_sliding_secs, 360);
         assert_eq!(cfg.coding.connect_timeout_secs, 10);
         assert_eq!(cfg.coding.compact_threshold, DEFAULT_COMPACT_THRESHOLD);
-        assert_eq!(cfg.coding.compact_max_tokens, None);
     }
 
     #[test]
     fn coding_config_compact_threshold_round_trips_cleanly_in_toml() {
         let mut cfg = Config::default();
         cfg.coding.compact_threshold = sanitize_compact_threshold(0.35).unwrap();
-        cfg.coding.compact_max_tokens = sanitize_compact_max_tokens(350_000);
 
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         assert!(
             serialized.contains("compact_threshold = 0.35"),
             "expected clean 0.35 decimal in TOML:\n{serialized}"
         );
-        assert!(
-            serialized.contains("compact_max_tokens = 350000"),
-            "expected compact_max_tokens = 350000 in TOML:\n{serialized}"
-        );
 
         let parsed: Config = toml::from_str(&serialized).unwrap();
         assert!((parsed.coding.compact_threshold - 0.35).abs() < 1e-9);
-        assert_eq!(parsed.coding.compact_max_tokens, Some(350_000));
         assert_eq!(sanitize_compact_threshold(0.05), None);
-        assert_eq!(sanitize_compact_max_tokens(4_000), None);
     }
 
     #[test]
@@ -4101,26 +4017,36 @@ context_window = 131072
     }
 
     #[test]
-    fn tool_output_config_defaults_and_parses() {
-        // Absent section → window-adaptive defaults (`None`) + default no-fold whitelist.
+    fn tool_output_config_defaults_and_ignores_legacy_bytes() {
         let defaulted: Config = toml::from_str("").unwrap();
-        assert_eq!(defaulted.tools.tool_output.max_bytes, None);
-        assert_eq!(defaulted.tools.tool_output.terminal_max_bytes, None);
         assert_eq!(
             defaulted.tools.tool_output.no_fold_tools,
             default_no_fold_tools()
         );
 
-        // Explicit values round-trip (both thresholds are configurable).
-        let configured: Config =
-            toml::from_str("[tools.tool_output]\nmax_bytes = 131072\nterminal_max_bytes = 32768\n")
-                .unwrap();
-        assert_eq!(configured.tools.tool_output.max_bytes, Some(131072));
-        assert_eq!(configured.tools.tool_output.terminal_max_bytes, Some(32768));
+        // 旧版静态字节字段反序列化时自动忽略，不再影响配置解析，也不回写。
+        let legacy: Config = toml::from_str(
+            "[tools.tool_output]\nmax_bytes = 131072\nterminal_max_bytes = 32768\nno_fold_tools = [\"read\"]\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.tools.tool_output.no_fold_tools, vec!["read"]);
+        let serialized = toml::to_string_pretty(&legacy).unwrap();
+        assert!(!serialized.contains("max_bytes"));
+        assert!(!serialized.contains("terminal_max_bytes"));
+    }
 
-        // 0 explicitly disables compression (distinct from absent).
-        let zero: Config = toml::from_str("[tools.tool_output]\nmax_bytes = 0\n").unwrap();
-        assert_eq!(zero.tools.tool_output.max_bytes, Some(0));
+    #[test]
+    fn subagent_config_defaults_and_ignores_legacy_fields() {
+        let defaulted = SubAgentConfig::default();
+        assert_eq!(defaulted.max_concurrent, 0);
+        assert_eq!(defaulted.max_rounds, 300);
+
+        let legacy: Config = toml::from_str(
+            "[subagent]\nenabled = false\ninitial_turns = 4\nmax_turns = 12\ntimeout_secs = 900\nmax_concurrent = 3\nmax_rounds = 150\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.subagent.max_concurrent, 3);
+        assert_eq!(legacy.subagent.max_rounds, 150);
     }
 
     #[test]
@@ -4287,10 +4213,9 @@ context_window = 131072
         let parsed: Config = toml::from_str(&serialized).expect("deserialize");
         assert_eq!(parsed.coding.context_compaction_settings(), clamped);
 
-        // 历史遗留 compact_max_tokens 兼容解析但不覆盖新 6 项契约。
+        // 历史遗留 compact_max_tokens 反序列化兼容且不覆盖新配置。
         let legacy: Config =
             toml::from_str("[coding]\ncompact_max_tokens = 12345\n").expect("parse legacy");
-        assert_eq!(legacy.coding.compact_max_tokens, Some(12345));
         assert_eq!(
             legacy.coding.context_compaction_settings(),
             ContextCompactionSettings::default()

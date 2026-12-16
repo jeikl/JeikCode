@@ -8,14 +8,11 @@
 # --host startup prompts. Absent field = English.
 language = "en"
 auto_update = false
-auto_commit = false
 keep_interrupted_context = true
 offline_mode = "off"
 
 [subagent]
-# Live knobs: max_concurrent / max_rounds. enabled / initial_turns / max_turns /
-# timeout_secs are kept only so old config files still parse.
-# max_concurrent: 0 = unbounded (no queueing) — the shipped default.
+# max_concurrent: 0 = unbounded (no queueing); max_rounds: per-subtask round cap.
 max_concurrent = 0
 max_rounds = 300
 
@@ -36,22 +33,10 @@ enabled = true
 eager = "auto"
 
 [tools.bash]
-# Shared hard lifetime for every tool that waits on a spawned command
-# (bash, git clone, web_fetch curl fallback, parallel_edit build probe).
-# Agent bash has no timeout argument. default_timeout is !cmd only.
-# silent_kill_secs: short-command recheck interval (default 60).
-# Pager/REPL/TUI fingerprints and foreground resident servers are killed;
-# CPU-busy work is auto-promoted; a silent CPU-idle wait keeps running until
-# exit or max_timeout_secs. 0 disables rechecks.
-# second_levell_secs: idle after auto-promote. 0 = no post-promote idle window.
-# Compile/test/install families skip rechecks and wait on max_timeout_secs.
+# Shared hard lifetime for spawned commands (bash, git clone, web_fetch curl fallback).
+# Agent bash has no timeout argument; default_timeout_secs applies to !cmd.
 default_timeout_secs = 120
 max_timeout_secs = 3600
-silent_kill_secs = 60
-second_levell_secs = 120
-# Persisted extra long-job tokens (whole-word). Overrides builtin short.
-# long_bash_keyword_actions defaults to session-only; global=true writes here.
-long_bash_command_keyword = []
 
 [tools.timeouts]
 # Short budgets — not the spawned-command hard lifetime above.
@@ -73,10 +58,6 @@ fs_gate_secs = 36         # hung NFS canonicalize; Grok 30s +20%
 idle_ttl_secs = 600       # unused session MCP process reaped after 10 minutes
 
 [tools.tool_output]
-# 旧版静态字节阈值配置已由按模型上下文窗口连续缩放的动态预算取代，不再从 config.toml 读取：
-# Legacy static thresholds below have been superseded by continuous window-adaptive dynamic budgets and are no longer read:
-# max_bytes = 65536
-# terminal_max_bytes = 24576
 no_fold_tools = [
     "code_explore",
     "web_search",
@@ -84,7 +65,6 @@ no_fold_tools = [
 
 [ui]
 theme = "auto"
-auto_copy_on_select = false
 auto_copy_code_blocks = false
 ai_session_naming = true
 terminal_status_glyph = true

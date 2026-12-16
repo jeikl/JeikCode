@@ -30,23 +30,24 @@ Recursos clave dentro de `~/.jeikcode`:
 default_model = "deepseek/flash"                 # Modelo predeterminado cargado al iniciar
 language = "zh-CN"                             # Idioma de la interfaz e interacción
 auto_update = false                            # Actualización automática (deshabilitada por defecto)
-auto_commit = false                            # Confirmar cambios automáticamente tras cada turno
 keep_interrupted_context = true                # Conservar el contexto parcial del turno al usar Ctrl-C / interrupción
 ```
 
 ---
 
-## 3. Tiempos de espera y lista blanca de comandos de larga duración (`[timeouts]`)
+## 3. Tiempos de espera de comandos y herramientas (`[tools.bash]` & `[tools.timeouts]`)
 
-Para evitar que subshells bloqueados o solicitudes interactivas no deseadas detengan los turnos:
+Para acotar la duración máxima de los procesos secundarios y de las herramientas internas:
 
 ```toml
-[timeouts]
-# Tiempo máximo de inactividad para comandos cortos antes de preguntar o pasar a segundo plano (segundos)
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # Tiempo de espera predeterminado para invocaciones interactivas !cmd (segundos)
+max_timeout_secs = 3600                        # Límite máximo de vida para procesos secundarios (segundos)
 
-# Lista blanca de comandos lentos de compilación/pruebas para evitar tiempos de espera prematuros
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # Tiempo de espera de búsqueda grep / glob (segundos)
+web_request_secs = 72                          # Tiempo de espera de solicitudes HTTP web_fetch / web_search (segundos)
+mcp_secs = 180                                 # Tiempo de espera por llamada a herramientas MCP (segundos)
 ```
 
 ---

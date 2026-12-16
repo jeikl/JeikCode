@@ -30,23 +30,24 @@ JeikCode의 설정 파일과 영구 자산은 사용자 홈 디렉터리에 위�
 default_model = "deepseek/flash"                 # 시작 시 로드할 기본 모델
 language = "zh-CN"                             # 인터페이스 및 상호작용 언어
 auto_update = false                            # 자동 업데이트 (기본 비활성화)
-auto_commit = false                            # 각 턴 종료 후 변경 사항 자동 커밋
 keep_interrupted_context = true                # Ctrl-C / 중단 시 부분 턴 컨텍스트 유지
 ```
 
 ---
 
-## 3. 타임아웃 및 장기 실행 명령 화이트리스트 (`[timeouts]`)
+## 3. 명령 및 도구 타임아웃 (`[tools.bash]` & `[tools.timeouts]`)
 
-멈춘 서브셸이나 의도치 않은 대화형 프롬프트가 턴을 차단하지 않도록 설정합니다:
+하위 프로세스의 수명과 내부 도구의 타임아웃 예산을 제어합니다:
 
 ```toml
-[timeouts]
-# 프롬프트 표시 또는 백그라운드 전환 전 짧은 명령의 최대 유휴 시간(초)
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # !cmd 실행 시 기본 타임아웃(초)
+max_timeout_secs = 3600                        # 파생된 하위 프로세스의 최대 수명 상한(초)
 
-# 조기 타임아웃을 방지하기 위한 느린 빌드/테스트 명령 화이트리스트
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # grep / glob 검색 타임아웃(초)
+web_request_secs = 72                          # web_fetch / web_search HTTP 요청 타임아웃(초)
+mcp_secs = 180                                 # 단일 MCP 도구 호출 타임아웃(초)
 ```
 
 ---

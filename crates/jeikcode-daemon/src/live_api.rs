@@ -1018,7 +1018,6 @@ pub(crate) fn chat_runtime_config(
                 .compact_threshold;
             val
         },
-        compact_max_tokens: None,
         compaction_config: {
             let shared = crate::api_config::shared_context_compaction_config();
             let val = *shared.read().unwrap_or_else(|e| e.into_inner());
@@ -1047,8 +1046,7 @@ pub(crate) fn chat_runtime_config(
         supports_vision: p.map(|provider| provider.accepts_images()).unwrap_or(false),
         extra_system_append: None,
         session_display_name: None,
-        // 旧版 `[tools.tool_output].max_bytes` 与 `terminal_max_bytes` 已由新版按模型窗口自适应
-        // 动态压缩机制取代，运行时不再从 `config.toml` 读取；仅保留环境变量供测试/调试显式覆盖。
+        // 工具输出阈值按模型窗口自适应缩放；仅保留环境变量供测试/调试显式覆盖。
         tool_output_max_bytes: std::env::var("JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok()),

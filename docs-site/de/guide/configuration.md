@@ -30,23 +30,24 @@ Wichtige Dateien und Ordner in `~/.jeikcode`:
 default_model = "deepseek/flash"                 # Beim Start geladenes Standardmodell
 language = "zh-CN"                             # Sprache der Benutzeroberfläche & Interaktion
 auto_update = false                            # Auto-Update (standardmäßig deaktiviert)
-auto_commit = false                            # Änderungen nach jedem Turn automatisch committen
 keep_interrupted_context = true                # Teilweisen Turn-Kontext bei Ctrl-C / Unterbrechung behalten
 ```
 
 ---
 
-## 3. Timeouts & Whitelist für langlaufende Befehle (`[timeouts]`)
+## 3. Befehls- & Tool-Timeouts (`[tools.bash]` & `[tools.timeouts]`)
 
-Um zu verhindern, dass hängende Subshells oder unbeabsichtigte interaktive Eingabeaufforderungen Turns blockieren:
+Begrenzt die Laufzeit gestarteter Kindprozesse sowie die Zeitbudgets interner Tool-Aufrufe:
 
 ```toml
-[timeouts]
-# Maximale Leerlaufzeit für kurze Befehle vor Nachfrage oder Hintergrundausführung (Sekunden)
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # Standard-Timeout für interaktive !cmd-Aufrufe (Sekunden)
+max_timeout_secs = 3600                        # Harte Obergrenze für gestartete Kindprozesse (Sekunden)
 
-# Whitelist langsamer Build-/Test-Befehle gegen vorzeitige Timeouts
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # Timeout für grep-/glob-Suchen (Sekunden)
+web_request_secs = 72                          # Timeout für web_fetch-/web_search-Anfragen (Sekunden)
+mcp_secs = 180                                 # Timeout für einzelne MCP-Tool-Aufrufe (Sekunden)
 ```
 
 ---

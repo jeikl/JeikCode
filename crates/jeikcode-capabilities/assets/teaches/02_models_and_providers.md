@@ -4,24 +4,19 @@
 
 ---
 
-## 1. 语法规范与顶层标量位置
+## 1. 全局语言与增量编辑
 
-UI 语言在 CLI/TUI、daemon 与 WebUI 之间统一支持 11 种 locale（详见下方 `language` 可选值）。未配置语言时自动检测操作系统/终端语言并匹配（未识别回退 `en`）；显式选择与常见别名（如 `vi`、`zh`/`zh-CN`、`zh-TW`）在持久化时自动规范化。
-
-1. **顶层标量必须置于文件最顶部**：
-   `default_model`、`default_provider`、`language`、`auto_update` 等必须位于文件最开头，处于任何 `[table]` 表段之前。
-2. **增量更新**：修改配置时请增量添加或编辑，保留用户现有的其他模型和 API Key。
-3. **编码格式**：UTF-8（无 BOM）。
+UI 语言在 CLI/TUI、daemon 与 WebUI 之间统一支持 11 种 locale（详见下方 `language` 可选值）。未配置语言时自动检测操作系统/终端语言并匹配（未识别回退 `en`）；显式选择与常见别名（如 `vi`、`zh`/`zh-CN`、`zh-TW`）在持久化时自动规范化。修改配置时请增量更新，保留用户现有的其他模型和 API Key。
 
 ---
 
-## 2. 推荐解耦配置架构（账号与模型分离）
+## 2. 解耦配置架构（账号与模型分离）
 
 通过 `provider_accounts` 定义凭据与 Base URL，在 `models` 中复用并声明具体模型参数：
 
 ```toml
 # =============================================================================
-# 顶层全局默认项（必须位于所有 [table] 之前）
+# 全局默认项
 # =============================================================================
 default_model = "deepseek/v4-pro"
 language = "en"                             # 全局语言："en" | "vi-VN" | "zh_CN" | "zh_TW" | "ja" | "ko" | "ru" | "fr" | "es" | "de" | "ar"（未配置自动检测，回退 en）
@@ -70,26 +65,11 @@ image_input = true                          # 开启图片直接输入（多模�
 
 ---
 
-## 3. 单表直连配置（可选简易模式）
-
-```toml
-[providers.glm5]
-type = "zhipu"
-api_key = "xxxxxxxxxxxxxxxx.xxxxxxxx"
-model = "glm-5.2"
-context_window = 1000000
-max_tokens = 131072
-reasoning_model = true
-reasoning_history = "exclude"
-```
-
----
-
-## 4. 核心参数与行为差异说明
+## 3. 核心参数与行为差异说明
 
 | 参数名 | 类型 / 取值 | 详细行为与差异说明 |
 | :--- | :--- | :--- |
-| `context_window` | 整数 | 上下文总窗口 Token 预算（如 64000, 128000）。自动压缩阈值可在 `[coding]` 中通过 `compact_threshold` / `compact_max_tokens` 或 `/compact threshold` 调整；`max_tokens` 不参与上下文窗口统计。 |
+| `context_window` | 整数 | 上下文总窗口 Token 预算（如 64000, 128000）。自动压缩阈值可在 `[coding]` 中通过 `compact_threshold` 或 `/compact threshold` 调整；`max_tokens` 不参与上下文窗口统计。 |
 | `max_tokens` | 整数 | **模型输出上限声明**（未配置时默认 64K），作为各协议的最大输出预算下发给上游模型，**不参与上下文统计**。 |
 | `reasoning_model` | 布尔值 | 声明是否为深度推理模型（如 DeepSeek R1、o1、GLM-Zero 等）。 |
 | **`reasoning_history`** | `"exclude"` \| `"include"` | **思考历史多轮回传控制**：<br>• `"exclude"`（WebUI / TUI 新增模型默认）：多轮对话中不把前序轮次的思考内容发回后端，节省 Token 并避免旧模型报错。<br>• `"include"`：在同协议同模型范围内保留并回传前序思考项；跨模型/协议不兼容时自动回退过滤。 |
@@ -102,9 +82,9 @@ reasoning_history = "exclude"
 
 ---
 
-## 5. 通用第三方网关兼容旋钮
+## 4. 通用第三方网关兼容旋钮
 
-对接自建代理、聚合网关或本地推理引擎时，可在 `[provider_accounts.*]`、`[models.*]` 或 `[providers.*]` 下直接平铺配置以下可选字段（模型级非空字段覆盖账号级，`extra_headers` / `extra_body` 按键合并）：
+对接自建代理、聚合网关或本地推理引擎时，可在 `[provider_accounts.*]` 或 `[models.*]` 下直接平铺配置以下可选字段（模型级非空字段覆盖账号级，`extra_headers` / `extra_body` 按键合并）：
 
 | 参数名 | 类型 / 取值 | 适用协议与行为说明 |
 | :--- | :--- | :--- |
@@ -115,8 +95,8 @@ reasoning_history = "exclude"
 | `max_tokens_field` | `"max_tokens"` \| `"max_completion_tokens"` | **输出上限字段名覆盖**（`chat-completions`）：未设置时对 `o1`/`o3`/`o4`/`gpt-5*` 系列自动用 `max_completion_tokens`（遇 400 会话内自动互换重试），其它模型用 `max_tokens`。 |
 | `auth_mode` | `"x-api-key"` \| `"bearer"` \| `"both"` \| `"none"` | **Anthropic 协议鉴权头格式**：默认为 `x-api-key`（OpenRouter / 部分第三方 Anthropic 网关需 `bearer` 或 `both`；本地免密代理可设 `none` 或留空 `api_key`）。 |
 | `tool_schema_sanitizer` | `"default"` \| `"gemini"` \| `"moonshot"` \| `"none"` | **工具参数 Schema 投影方言**：未设置时按协议/模型族自动选择；代理转发跨模型后端时可手动指定或设为 `"none"`（仅归一化顶层 `object`）。 |
-| `extra_headers` | TOML 内联表或子表 | 附加到每条出站 HTTP 请求的自定义 Header（如 `{ "HTTP-Referer" = "https://example.com", "X-Title" = "JeikCode" }`）。 |
-| `extra_body` | TOML 内联表或子表 | 合并到请求体顶层的自定义 JSON 对象（如 `{ provider = { order = ["anthropic"] } }`）。**注意**：若在同一配置段内同时使用表格式 `[...extra_headers]` / `[...extra_body]`，请把同段其余标量字段写在子表之前，或使用 `{ ... }` 内联表语法。 |
+| `extra_headers` | 字符串映射 | 附加到每条出站 HTTP 请求的自定义 Header（如 `{ "HTTP-Referer" = "https://example.com", "X-Title" = "JeikCode" }`）。 |
+| `extra_body` | 键值映射 | 合并到请求体顶层的自定义 JSON 对象（如 `{ provider = { order = ["anthropic"] } }`）。 |
 
 ---
 

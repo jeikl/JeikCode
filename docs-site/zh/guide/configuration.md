@@ -30,23 +30,24 @@ JeikCode 的核心配置文件与持久化数据统一保存在用户主目录�
 default_model = "deepseek/flash"                 # 默认启动时加载的模型
 language = "zh-CN"                             # 界面与交互语言
 auto_update = false                            # 自动更新，默认为关闭
-auto_commit = false                            # 每轮对话结束后自动执行 Git 提交
 keep_interrupted_context = true                # 中断/取消回合时是否保留已产生的部分上下文
 ```
 
 ---
 
-## 3. 命令超时与慢构建白名单 (`[timeouts]`)
+## 3. 命令与工具超时配置（`[tools.bash]` & `[tools.timeouts]`）
 
-为防止自动化 Shell 执行意外挂死或交互等待造成会话死锁，JeikCode 提供了精准的超时保护机制：
+用于控制子进程生命周期与内置工具的精细超时预算：
 
 ```toml
-[timeouts]
-# 短命令最大空闲时间（秒），超时后自动进入后台任务或向用户确认
-command_idle_secs = 30
+[tools.bash]
+default_timeout_secs = 120                     # 终端 !cmd 省略超时参数时的默认超时（秒）
+max_timeout_secs = 3600                        # 所有派生子进程的硬寿命上限（秒）
 
-# 慢构建命令白名单（避免 cargo, npm 等长时间编译被误杀）
-long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "make"]
+[tools.timeouts]
+search_secs = 20                               # grep / glob 检索遍历超时（秒）
+web_request_secs = 72                          # web_fetch / web_search 网络请求超时（秒）
+mcp_secs = 180                                 # MCP 工具单次调用超时（秒）
 ```
 
 ---
