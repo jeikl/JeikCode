@@ -4997,11 +4997,10 @@ body {
   flex-direction: column;
   gap: 2px;
   margin: 6px 0;
-  padding: 2px 0 2px 10px;
+  padding: 2px 0;
   width: 100%;
   background: transparent;
   border: none;
-  border-left: 1.5px solid var(--app-fold-rail);
   border-radius: 0;
   font-family: var(--app-fold-font-family);
 }
@@ -5577,9 +5576,8 @@ body {
   width: 100%;
   max-width: 100%;
   margin: 5px 0;
-  padding: 1px 0 1px 6px;
+  padding: 1px 0;
   border: none;
-  border-left: 1.5px solid var(--app-fold-rail);
   border-radius: 0;
   background: transparent;
   font-family: var(--app-fold-font-family);
@@ -10667,10 +10665,86 @@ html[data-keyboard-open] .chat-landing {
 }
 .tool-cli-row + .tool-cli-row { margin-top: 8px; }
 .tool-cli-label {
+  display: inline-flex;
+  align-items: center;
   color: var(--app-secondary-foreground);
-  font-size: 11px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
   margin-bottom: 4px;
-  opacity: 0.75;
+  opacity: 0.65;
+}
+
+/* 展开工具参数区：默认收拢为一行紧凑条，输出/diff 直接呈现。 */
+.tool-params { margin: 0 0 8px; }
+.tool-params-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--app-input-border) 55%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--app-secondary-background) 65%, transparent);
+  color: var(--app-secondary-foreground);
+  font-family: var(--app-fold-font-family);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.tool-params-toggle:hover {
+  background: var(--app-fold-bg-hover);
+  border-color: color-mix(in srgb, var(--app-input-border) 85%, transparent);
+  color: var(--app-primary-foreground);
+}
+.tool-params-chevron {
+  flex-shrink: 0;
+  width: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.7;
+  transition: transform 150ms ease;
+}
+.tool-params-chevron.expanded { transform: rotate(90deg); }
+.tool-params-label {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--app-fold-fg-strong);
+}
+.tool-params-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--app-monospace-font-family);
+  font-size: 11px;
+  opacity: 0.72;
+}
+.tool-params-body { margin-top: 6px; }
+.tool-params-body .tool-code-block pre {
+  max-height: min(32vh, 240px);
+  padding: 8px 10px;
+}
+.tool-params-body .tool-code-block {
+  margin: 0;
+  border: 1px solid color-mix(in srgb, var(--app-input-border) 45%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--app-secondary-background) 45%, transparent);
+}
+.tool-cli .tool-code-block:not(.tool-diff-block) {
+  margin: 0;
+  border: 1px solid color-mix(in srgb, var(--app-input-border) 45%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--app-secondary-background) 45%, transparent);
+}
+.tool-cli .tool-code-block:not(.tool-diff-block) pre {
+  max-height: min(36vh, 280px);
+  padding: 8px 10px;
 }
 .tool-edit-error {
   margin: 0 0 8px;
@@ -11512,6 +11586,17 @@ html[data-keyboard-open] .chat-landing {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+.bash-wakeup-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.bash-wakeup-arrow {
+  color: var(--app-secondary-foreground, #9ca3af);
+  font-size: 12px;
+  opacity: 0.65;
+  user-select: none;
 }
 .ds-save-error {
   font-size: 12px;
@@ -20705,6 +20790,61 @@ select option {
   border-left: 3px solid #2563eb;
 }
 
+/* 超大文件只读轻量预览：固定行高、不软换行、仅渲染可视行附近，避免逐行锚点 DOM 占用内存。 */
+.editor-large-preview {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  outline: none;
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: var(--app-editor-font-size, 13px);
+  line-height: var(--app-editor-line-height, 20px);
+  color: #d4d4d4;
+  background: transparent;
+}
+.editor-large-canvas {
+  position: relative;
+  display: flex;
+  min-width: 100%;
+}
+.editor-large-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  flex: 0 0 56px;
+  width: 56px;
+  background: #1e1e1e;
+  border-right: 1px solid rgba(255, 255, 255, 0.05);
+  user-select: none;
+}
+.editor-large-lineno {
+  padding-right: 8px;
+  box-sizing: border-box;
+  text-align: right;
+  color: #858585;
+  font-size: 12px;
+  white-space: pre;
+}
+.editor-large-code {
+  flex: 1 0 auto;
+  min-width: 0;
+  padding: 0 12px;
+  box-sizing: border-box;
+}
+.editor-large-line {
+  white-space: pre;
+  overflow: visible;
+}
+.editor-large-virtual { will-change: transform; }
+:root[data-theme='light'] .editor-large-preview { color: #1e293b; }
+:root[data-theme='light'] .editor-large-gutter {
+  background: #f8fafc;
+  border-right-color: #e2e8f0;
+}
+:root[data-theme='light'] .editor-large-lineno { color: #94a3b8; }
+
 .editor-code-wrapper {
   position: relative;
   flex: 1;
@@ -25460,6 +25600,11 @@ select option {
   color: var(--app-fold-fg-muted);
   opacity: 0.62;
 }
+/* Bash 名称与中文摘要之间略微加宽，避免不同字体的空格视觉过窄。 */
+.tool-body.kind-terminal .tool-name .tool-tone-name + .tool-tone-punct,
+.process-live-tool-desc .tool-tone-name + .tool-tone-punct {
+  margin-inline-start: 3px;
+}
 .tool-tone-danger { color: var(--app-error-foreground); }
 
 /* Bash terminal rows: the human-readable summary gets priority, but must stop
@@ -25481,15 +25626,28 @@ select option {
 }
 
 @media (max-width: 768px) {
-  .tool-header { align-items: center !important; row-gap: 0 !important; }
+  .tool-header {
+    align-items: center !important;
+    row-gap: 0 !important;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+  }
   .tool-header .tool-name {
-    /* 窄屏同桌面规则：短名不收缩 > 参数先填满剩余空间（min-width 6ch 地板）> 长名 shrink 0.4。 */
-    flex-shrink: 0.4 !important;
+    /* 窄屏延续「工具名优先」：shrink 0.4 让位更慢，超长参数仍可收缩消化。 */
+    flex: 0 0.4 auto !important;
+    min-width: 0 !important;
     max-width: none !important;
     font-size: 12px !important;
   }
-  .tool-header .tool-name.is-short { flex-shrink: 0 !important; }
-  .tool-header .tool-key-param { font-size: 11.5px !important; }
+  .tool-header .tool-name.is-short { flex: 0 0 auto !important; }
+  .tool-header .tool-key-param {
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    font-size: 11.5px !important;
+  }
+  .tool-body.kind-terminal .tool-name { max-width: none !important; }
 }
 
 /* Version readouts: quiet mono annotations, not chips. */

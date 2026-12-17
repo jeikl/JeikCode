@@ -1740,6 +1740,8 @@ export const es: Record<keyof typeof en, string> = {
   'settings.procBashMaxTimeoutTitle': 'Tiempo límite máximo del proceso Bash',
   'settings.procBashMaxTimeoutHint': 'Tope absoluto para comandos como bash o git clone; sincronizado dinámicamente con la lista de procesos.',
   'settings.procBashMaxTimeoutDesc': 'Tiempo máximo compartido para los procesos de comandos iniciados',
+  'settings.procBashWakeupLadderTitle': 'Escalera de activación del proceso Bash',
+  'settings.procBashWakeupLadderDesc': 'Paso a segundo plano → primera comprobación de actividad → límite de comprobaciones posteriores, en segundos; debe cumplir 1 ≤ nivel1 ≤ nivel2 ≤ nivel3 ≤ 270.',
   'settings.procMcpIdleTtlTitle': 'Liberación de MCP de sesión inactivos',
   'settings.procMcpIdleTtlHint': 'Libera procesos MCP de sesión inactivos como Playwright tras un periodo sin uso; usa 0 para desactivar.',
   'settings.procMcpIdleTtlDesc': 'Los servidores MCP en modo Session se liberan automáticamente tras superar este tiempo',

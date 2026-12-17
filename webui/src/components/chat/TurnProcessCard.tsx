@@ -27,6 +27,7 @@ import type { Lang, MsgKey } from '../../i18n';
 import {
   classifyToolProcessCategory,
   latestActiveProcessItem,
+  latestReasoningSingleLine,
   shouldAutoOpenProcessGroup,
   type AssistantTurnSegment,
   type ProcessCategory,
@@ -40,9 +41,7 @@ import {
   compactToolDisplay,
   computeToolDiffStats,
   isShortToolDescription,
-  isViewOnlyShellDiff,
   isWritingTool,
-  toolRendersAsDiff,
 } from '../../lib/toolDisplay';
 import type { ToolRow } from '../../lib/toolRows';
 import { useSettings, useT } from '../../settings';
@@ -475,13 +474,10 @@ function renderProcessItems(
 }
 
 function computeLiveToolDiffStats(tool: ToolRow) {
-  const cat = classifyToolProcessCategory(tool.name);
-  const shouldCompute =
-    cat !== 'commands'
-      ? toolRendersAsDiff(tool.name) || cat === 'write' || cat === 'edit'
-      : isWritingTool(tool.name, tool.args) ||
-        isViewOnlyShellDiff(tool.name, tool.output, tool.args);
-  return shouldCompute ? computeToolDiffStats(tool.name, tool.output, tool.args) : null;
+  // 折叠行右侧只给写入类工具显示 +N -M；只读 shell diff 不进入折叠行。
+  return isWritingTool(tool.name, tool.args)
+    ? computeToolDiffStats(tool.name, tool.output, tool.args)
+    : null;
 }
 
 const PROCESS_BODY_BOTTOM_SLACK = 48;
@@ -639,14 +635,22 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       </>
     );
   } else if (liveReasoning) {
+    const singleLine = latestReasoningSingleLine(liveReasoning.text);
     const reasoningOnly = summary.toolCount === 0;
     const label = reasoningOnly
       ? t(summary.isRunning ? 'process.reasoningOnlyRunning' : 'process.reasoningOnlyClosed')
       : t('chat.thinking');
     headerMain = (
-      <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
-        {label}
-      </span>
+      <>
+        <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
+          {label}
+        </span>
+        {!open && singleLine && (
+          <span class="process-live-reasoning-preview" title={liveReasoning.text}>
+            {singleLine}
+          </span>
+        )}
+      </>
     );
   } else {
     const titleText = summary.isRunning

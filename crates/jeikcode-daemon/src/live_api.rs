@@ -1063,6 +1063,7 @@ pub(crate) fn chat_runtime_config(
         web_search_api_key: config.web_search.api_key.clone(),
         shared_mcp_registry: None,
         http_policy: Default::default(),
+        bash_wakeup_ladder_secs: config.tools.bash.normalized_wakeup_ladder(),
     }
 }
 

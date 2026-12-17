@@ -17,10 +17,28 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-/// 梯度保活脉冲初始间隔（首检 2 分钟）。
+/// 默认梯度保活脉冲初始间隔（首检 2 分钟）。
 pub const INITIAL_PULSE_STEP_SECS: u64 = 120;
-/// 梯度保活脉冲封顶间隔（4 分钟，低于主流 Provider 5 分钟 Prompt Cache TTL）。
+/// 默认梯度保活脉冲封顶间隔（4 分钟，低于主流 Provider 5 分钟 Prompt Cache TTL）。
 pub const MAX_PULSE_STEP_SECS: u64 = 240;
+/// 唤醒阶梯最大允许秒数（低于 300s Prompt Cache TTL）。
+pub const MAX_WAKEUP_LADDER_SECS: u64 = 270;
+/// 默认 Bash 唤醒阶梯：`[20s 转后台, 120s 首检, 240s 封顶]`。
+pub const DEFAULT_WAKEUP_LADDER_SECS: [u64; 3] = [20, 120, 240];
+
+/// 归一化唤醒阶梯：钳位 1..=270 并强制 `s1 <= s2 <= s3`。
+pub fn normalize_wakeup_ladder_secs(mut ladder: [u64; 3]) -> [u64; 3] {
+    for step in &mut ladder {
+        *step = (*step).clamp(1, MAX_WAKEUP_LADDER_SECS);
+    }
+    if ladder[1] < ladder[0] {
+        ladder[1] = ladder[0];
+    }
+    if ladder[2] < ladder[1] {
+        ladder[2] = ladder[1];
+    }
+    ladder
+}
 
 /// 强类型可见系统事件分类（全端统一渲染与事件路由基准，严禁文本猜想）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -155,6 +173,7 @@ struct CoordState {
     held_epoch: u64,
     wakeup_tx: Option<mpsc::UnboundedSender<()>>,
     pulse_step_secs: u64,
+    pulse_ladder_secs: [u64; 3],
     last_api_activity_at: Instant,
 }
 
@@ -196,7 +215,8 @@ impl TaskCoordinator {
                 turn_active: false,
                 held_epoch: 0,
                 wakeup_tx: None,
-                pulse_step_secs: INITIAL_PULSE_STEP_SECS,
+                pulse_step_secs: DEFAULT_WAKEUP_LADDER_SECS[1],
+                pulse_ladder_secs: DEFAULT_WAKEUP_LADDER_SECS,
                 last_api_activity_at: Instant::now(),
             }),
             promoting_active: AtomicUsize::new(0),
@@ -258,7 +278,19 @@ impl TaskCoordinator {
         PromotionGateGuard { coord: self }
     }
 
-    /// 注册后台任务（20s 升级或 `background: true` 常驻）；当新增首个前台后台任务时复位 `120s` 脉冲步长。
+    /// 更新 Bash 进程唤醒阶梯（来自配置）；自动归一化后立即影响后续脉冲步长。
+    pub fn set_pulse_ladder_secs(&self, ladder: [u64; 3]) {
+        let normalized = normalize_wakeup_ladder_secs(ladder);
+        {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let at_max = g.pulse_step_secs >= g.pulse_ladder_secs[2];
+            g.pulse_ladder_secs = normalized;
+            g.pulse_step_secs = if at_max { normalized[2] } else { normalized[1] };
+        }
+        self.scheduler_notify.notify_one();
+    }
+
+    /// 注册后台任务（升级阈值或 `background: true` 常驻）；当新增首个升级后台任务时复位首检脉冲步长。
     pub fn register_task(&self, entry: TrackedTaskEntry) {
         {
             let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -269,7 +301,7 @@ impl TaskCoordinator {
             let is_promoted = entry.kind == TaskKind::PromotedForeground;
             g.tasks.insert(entry.task_id.clone(), entry);
             if is_promoted && !had_promoted {
-                g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
+                g.pulse_step_secs = g.pulse_ladder_secs[1];
                 g.last_api_activity_at = Instant::now();
             }
         }
@@ -380,7 +412,7 @@ impl TaskCoordinator {
                     }
                     if advance_pulse_on_commit && pushed_pulses > 0 {
                         g.last_api_activity_at = Instant::now();
-                        g.pulse_step_secs = MAX_PULSE_STEP_SECS;
+                        g.pulse_step_secs = g.pulse_ladder_secs[2];
                     }
                     if pushed > 0
                         && !g
@@ -425,7 +457,7 @@ impl TaskCoordinator {
                 .values()
                 .any(|t| t.kind == TaskKind::PromotedForeground)
             {
-                g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
+                g.pulse_step_secs = g.pulse_ladder_secs[1];
             }
         }
         self.scheduler_notify.notify_one();
@@ -644,19 +676,19 @@ impl TaskCoordinator {
                 return Vec::new();
             }
             g.last_api_activity_at = now;
-            g.pulse_step_secs = MAX_PULSE_STEP_SECS;
+            g.pulse_step_secs = g.pulse_ladder_secs[2];
             running_promoted
         };
         self.scheduler_notify.notify_one();
         tasks
     }
 
-    /// 推送完一次阶段巡检后推进心跳时钟：`120s -> 240s`（封顶 `240s`）并刷新活动时间戳。
+    /// 推送完一次阶段巡检后推进心跳时钟到配置阶梯封顶步长并刷新活动时间戳。
     pub fn advance_pulse_after_emit(&self) {
         {
             let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
             g.last_api_activity_at = Instant::now();
-            g.pulse_step_secs = MAX_PULSE_STEP_SECS;
+            g.pulse_step_secs = g.pulse_ladder_secs[2];
         }
         self.scheduler_notify.notify_one();
     }
@@ -1084,6 +1116,28 @@ mod tests {
             INITIAL_PULSE_STEP_SECS
         );
         assert!(coord.next_pulse_deadline().is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_wakeup_ladder_normalizes_and_drives_pulse_steps() {
+        let coord = TaskCoordinator::new();
+        coord.set_pulse_ladder_secs([15, 60, 200]);
+        coord.register_task(sample_entry("job_cfg", TaskKind::PromotedForeground));
+        let first_step = {
+            let g = coord.state_mutex.lock().unwrap();
+            (g.pulse_step_secs, g.pulse_ladder_secs)
+        };
+        assert_eq!(first_step, (60, [15, 60, 200]));
+        coord.advance_pulse_after_emit();
+        assert_eq!(
+            coord.state_mutex.lock().unwrap().pulse_step_secs,
+            200,
+            "second step must use configured ladder[2]"
+        );
+        coord.set_pulse_ladder_secs([300, 10, 20]);
+        let g = coord.state_mutex.lock().unwrap();
+        assert_eq!(g.pulse_ladder_secs, [270, 270, 270]);
+        assert_eq!(g.pulse_step_secs, 270);
     }
 
     #[tokio::test]

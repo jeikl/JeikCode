@@ -14,9 +14,7 @@ import {
   compactToolDisplay,
   computeToolDiffStats,
   formatToolDetail,
-  isViewOnlyShellDiff,
   isWritingTool,
-  toolRendersAsDiff,
 } from './toolDisplay.ts';
 import type { MsgPart, ToolRow } from './toolRows.ts';
 
@@ -252,11 +250,8 @@ function extractToolLiveDetail(tool: ToolRow): string {
 }
 
 function shouldComputeDiffForTool(tool: ToolRow): boolean {
-  const cat = classifyToolProcessCategory(tool.name);
-  if (cat !== 'commands') {
-    return toolRendersAsDiff(tool.name) || cat === 'write' || cat === 'edit';
-  }
-  return isWritingTool(tool.name, tool.args) || isViewOnlyShellDiff(tool.name, tool.output, tool.args);
+  // 仅写入类工具计入折叠条汇总的 +N -M；只读 shell diff 不计入。
+  return isWritingTool(tool.name, tool.args);
 }
 
 function systemEventMatchesSearch(

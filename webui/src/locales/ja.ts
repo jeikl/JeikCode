@@ -1740,6 +1740,8 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.procBashMaxTimeoutTitle': 'Bash プロセス最大タイムアウト',
   'settings.procBashMaxTimeoutHint': 'bash や git clone などの最大実行秒数を制限し、下部プロセス一覧の上限表示に反映されます。',
   'settings.procBashMaxTimeoutDesc': '起動されたコマンドプロセス全体に適用される最大実行時間',
+  'settings.procBashWakeupLadderTitle': 'Bash プロセス起床ラダー',
+  'settings.procBashWakeupLadderDesc': 'フォアグラウンドからバックグラウンドへの移行 → 初回保活確認 → 以降の確認上限（秒）；1 ≤ ステップ1 ≤ ステップ2 ≤ ステップ3 ≤ 270 を満たす必要があります。',
   'settings.procMcpIdleTtlTitle': 'セッション MCP アイドル回収',
   'settings.procMcpIdleTtlHint': 'Playwright などセッション型 MCP の無通信回収時間（0 で無効化）',
   'settings.procMcpIdleTtlDesc': 'Session モードの MCP は設定時間を超えると自動的に回収されます',

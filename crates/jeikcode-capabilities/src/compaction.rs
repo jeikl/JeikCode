@@ -56,8 +56,67 @@ pub const DEFAULT_KEEP_RECENT_TURNS: usize = 3;
 /// 冷缓存免费清门槛：距上一条助手消息闲置 >= 5 分钟（300_000 ms），上游 KV 缓存已自然失效。
 pub const COLD_CACHE_IDLE_MS: u64 = 5 * 60 * 1000;
 
-/// 冷缓存免费清最低净收益门槛（tokens）。
-pub const COLD_CACHE_MIN_SAVINGS_TOKENS: usize = 4_000;
+/// 冷缓存免费清最低净收益硬下限（tokens）：任何窗口、任何水位下低于该值都不折。
+pub const COLD_CACHE_MIN_SAVINGS_TOKENS: usize = 8_000;
+
+/// 冷预折叠动态起折线：窗口规模下限比例（有效输入窗口的 3.5%）。
+const COLD_FOLD_WINDOW_FLOOR_RATIO: f64 = 0.035;
+/// 冷预折叠动态起折线：低占用峰值下限 `max(24K, 1.5 × F_win)`。
+const COLD_FOLD_PEAK_MIN_TOKENS: usize = 24_000;
+const COLD_FOLD_PEAK_FLOOR_MULTIPLIER: f64 = 1.5;
+/// 压力起始点与相对下限比例。
+const COLD_FOLD_PRESSURE_START: f64 = 0.30;
+const COLD_FOLD_REL_FLOOR_RATIO: f64 = 0.02;
+/// 基点后增速：小窗口 5%，大窗口 30%（按窗口有效输入对数插值）。
+const COLD_FOLD_GROWTH_MIN: f64 = 0.05;
+const COLD_FOLD_GROWTH_RANGE: f64 = 0.25;
+const COLD_FOLD_GROWTH_EXPONENT: f64 = 1.5;
+const COLD_FOLD_REF_MIN_WINDOW: f64 = 44_000.0;
+const COLD_FOLD_REF_MAX_WINDOW: f64 = 980_000.0;
+
+/// 冷缓存预折叠动态起折线（tokens）。
+/// 曲线形状：低占用保持高门槛 -> 随占用接近标准压缩水位下降 -> 过基点后随上下文规模缓慢回升；
+/// 全程叠加窗口规模下限（窗口越大下限越高）、相对下限 `2% × U` 与 8K 硬下限。
+fn cold_fold_threshold_tokens(
+    view: &CompactionView<'_>,
+    rt_cfg: &ContextCompactionRuntimeConfig,
+) -> usize {
+    if view.ctx_window == 0 {
+        return COLD_CACHE_MIN_SAVINGS_TOKENS;
+    }
+    let w = view.ctx_window as f64;
+    let u = view.used_tokens as f64;
+    let r = (u / w).clamp(0.0, 2.0);
+    let h_std = (rt_cfg.compact_threshold.clamp(0.50, 0.95) as f64).max(0.50);
+    let h_max = (rt_cfg
+        .precompact_max_threshold
+        .max(rt_cfg.compact_threshold)
+        .clamp(0.50, 0.99)) as f64;
+    let floor = ((w * COLD_FOLD_WINDOW_FLOOR_RATIO) as usize).max(COLD_CACHE_MIN_SAVINGS_TOKENS);
+    let peak = (((floor as f64) * COLD_FOLD_PEAK_FLOOR_MULTIPLIER) as usize)
+        .max(COLD_FOLD_PEAK_MIN_TOKENS);
+    let r_base = (0.5 * (COLD_FOLD_PRESSURE_START + h_std)).clamp(0.45, 0.70);
+    let window_p = ((w.ln() - COLD_FOLD_REF_MIN_WINDOW.ln())
+        / (COLD_FOLD_REF_MAX_WINDOW.ln() - COLD_FOLD_REF_MIN_WINDOW.ln()))
+    .clamp(0.0, 1.0);
+    let growth = COLD_FOLD_GROWTH_MIN + COLD_FOLD_GROWTH_RANGE * window_p;
+    let t = if r <= COLD_FOLD_PRESSURE_START {
+        peak as f64
+    } else if r <= r_base {
+        let s =
+            ((r - COLD_FOLD_PRESSURE_START) / (r_base - COLD_FOLD_PRESSURE_START)).clamp(0.0, 1.0);
+        let smooth = s * s * (3.0 - 2.0 * s);
+        peak as f64 + (floor as f64 - peak as f64) * smooth
+    } else {
+        let span = (h_max - r_base).max(1e-6);
+        let s = ((r - r_base) / span).clamp(0.0, 1.0);
+        floor as f64 * (1.0 + growth * s.powf(COLD_FOLD_GROWTH_EXPONENT))
+    };
+    let rel_floor = (u * COLD_FOLD_REL_FLOOR_RATIO) as usize;
+    (t as usize)
+        .max(rel_floor)
+        .max(COLD_CACHE_MIN_SAVINGS_TOKENS)
+}
 
 /// 热脉冲锁 1：默认水位系数 `0.45 * W` 与绝对封顶 `250K` tokens。
 const HOT_PULSE_UTILIZATION_FRACTION: f32 = 0.45;
@@ -879,6 +938,9 @@ impl OverflowCompaction {
         if !view.at_turn_boundary || view.ctx_window == 0 {
             return false;
         }
+        let rt_cfg = self.effective_runtime_config(Some(view));
+        let used_tokens = view.used_tokens as usize;
+        let max_mark = rt_cfg.max_mark(view.ctx_window) as usize;
         let msgs = view.messages;
         let starts = complete_turn_starts(msgs);
         let keep = self.inner.keep_recent_turns;
@@ -904,7 +966,8 @@ impl OverflowCompaction {
             return false;
         }
 
-        // 触发路径 A：冷缓存（距上一条助手响应 >= 5 分钟）且 3 轮外净可省 >= 4K tokens。
+        // 触发路径 A：冷缓存（距上一条助手响应 >= 5 分钟）先过动态起折线；
+        // 到达最高压缩水位（读取系统设置）时直接豁免评分放行。
         if view.now_ms > 0 {
             let last_ts = msgs
                 .iter()
@@ -912,11 +975,13 @@ impl OverflowCompaction {
                 .find(|m| m.role == Role::Assistant && !m.is_display_only() && m.created_at_ms > 0)
                 .map(|m| m.created_at_ms)
                 .unwrap_or(0);
-            if last_ts > 0
-                && view.now_ms.saturating_sub(last_ts) >= COLD_CACHE_IDLE_MS
-                && sim.estimated_saved_tokens >= COLD_CACHE_MIN_SAVINGS_TOKENS
-            {
-                return true;
+            if last_ts > 0 && view.now_ms.saturating_sub(last_ts) >= COLD_CACHE_IDLE_MS {
+                if used_tokens >= max_mark {
+                    return true;
+                }
+                if sim.estimated_saved_tokens >= cold_fold_threshold_tokens(view, &rt_cfg) {
+                    return true;
+                }
             }
         }
 
@@ -2739,7 +2804,24 @@ impl CompactionStrategy for OverflowCompaction {
                             .await;
                     }
                     if self.should_trigger_tier1(view) {
-                        return self.inner.plan(view).await;
+                        let decision = {
+                            let g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
+                            compaction_precompute::simulate_precompute_lookahead(
+                                &self.inner,
+                                view,
+                                &rt_cfg,
+                                &g.suppression,
+                            )
+                        };
+                        match decision {
+                            compaction_precompute::LookaheadDecision::SkipFoldAndStartPrecompute => {
+                                self.maybe_start_precompute(view);
+                                return CompactionPlan::noop();
+                            }
+                            compaction_precompute::LookaheadDecision::AllowFold => {
+                                return self.inner.plan(view).await;
+                            }
+                        }
                     }
                     return CompactionPlan::noop();
                 }
@@ -4296,7 +4378,7 @@ Dependencies verified.
             Some(Arc::new(CannedSummaryProvider)),
         );
 
-        // 1. 冷缓存（>= 5min）+ 3 轮外可省 >= 4K → 即使使用量低于 45% 也触发 Tier-1！
+        // 1. 冷缓存（>= 5min）+ 3 轮外可省超过动态起折线（200K 窗口低占用峰值 24K）→ 触发 Tier-1！
         let cold_view = CompactionView {
             messages: &conv.messages,
             trigger: CompactTrigger::Auto { utilization: 0.25 },
@@ -4386,6 +4468,38 @@ Dependencies verified.
             strat.classify_stage(&after_1_turn),
             CompactionStage::None,
             "cooldown lock 3 must prevent thrashing on the very next turn"
+        );
+    }
+
+    #[test]
+    fn cold_fold_threshold_scales_with_window_and_pressure_curve() {
+        let cfg = ContextCompactionRuntimeConfig::default();
+        let mk = |w: u32, u: u32| CompactionView {
+            ctx_window: w,
+            used_tokens: u,
+            compact_threshold: Some(0.88),
+            ..CompactionView::default()
+        };
+        // 低占用段（<=30%）：取窗口峰值 max(24K, 1.5 × floor)，窗口越大起折线越高。
+        assert_eq!(cold_fold_threshold_tokens(&mk(44_000, 8_800), &cfg), 24_000);
+        assert_eq!(
+            cold_fold_threshold_tokens(&mk(492_000, 98_400), &cfg),
+            25_830
+        );
+        assert_eq!(
+            cold_fold_threshold_tokens(&mk(980_000, 196_000), &cfg),
+            51_450
+        );
+        // 基点前随占用下降，基点后缓慢回升，且不高于低占用峰值。
+        let t20 = cold_fold_threshold_tokens(&mk(980_000, 196_000), &cfg);
+        let t50 = cold_fold_threshold_tokens(&mk(980_000, 490_000), &cfg);
+        let t65 = cold_fold_threshold_tokens(&mk(980_000, 637_000), &cfg);
+        let t90 = cold_fold_threshold_tokens(&mk(980_000, 882_000), &cfg);
+        assert!(t50 < t20 && t65 < t50 && t90 > t65 && t90 < t20);
+        // 同占用比例下，大窗口起折线严格高于小窗口。
+        assert!(
+            cold_fold_threshold_tokens(&mk(980_000, 882_000), &cfg)
+                > cold_fold_threshold_tokens(&mk(492_000, 442_800), &cfg)
         );
     }
 

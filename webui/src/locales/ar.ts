@@ -1740,6 +1740,8 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.procBashMaxTimeoutTitle': 'الحد الأقصى لمهلة عملية Bash',
   'settings.procBashMaxTimeoutHint': 'السقف الزمني الصارم لأوامر مثل bash و git clone؛ يتزامن ديناميكياً مع شريط قائمة العمليات.',
   'settings.procBashMaxTimeoutDesc': 'الحد الأقصى المشترك لزمن تشغيل عمليات الأوامر المنفّذة',
+  'settings.procBashWakeupLadderTitle': 'سلّم تنبيه عملية Bash',
+  'settings.procBashWakeupLadderDesc': 'الانتقال للخلفية → أول فحص للبقاء → حد الفحوص اللاحقة، بالثواني؛ يجب أن يتحقق 1 ≤ الدرجة1 ≤ الدرجة2 ≤ الدرجة3 ≤ 270.',
   'settings.procMcpIdleTtlTitle': 'استعادة عمليات MCP الخاملة للجلسة',
   'settings.procMcpIdleTtlHint': 'يوقف عمليات MCP الخاملة المرتبطة بالجلسة مثل Playwright بعد فترة خمول؛ اضبطه على 0 للتعطيل.',
   'settings.procMcpIdleTtlDesc': 'تتم استعادة خوادم MCP في وضع Session تلقائياً عند تجاوز هذه المدة',

@@ -1969,6 +1969,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 15200,
       finished_at: mockShowcaseNow - 15080,
       duration_ms: 120,
+      output: '20480: .tool-header {\n20481:   display: flex;\n20482:   align-items: center;\n20483:   gap: 4px 6px;\n20484:   padding: 3px 6px;\n20485: }\n20486: .tool-header:hover {\n20487:   background: var(--app-fold-bg-hover);\n20488: }\n... (120 lines, 3.1 KB)',
     },
     {
       id: 'mock_edit',
@@ -1987,6 +1988,29 @@ export function mockApiPlugin(): Plugin {
       finished_at: mockShowcaseNow - 14300,
       duration_ms: 500,
       switch_ms: 180,
+      output: [
+        'Edited webui/src/lib/toolDisplay.ts (1 replacement).',
+        'diff --git a/webui/src/lib/toolDisplay.ts b/webui/src/lib/toolDisplay.ts',
+        '--- a/webui/src/lib/toolDisplay.ts',
+        '+++ b/webui/src/lib/toolDisplay.ts',
+        '@@ -1055,10 +1055,18 @@ export function compactToolDisplay(',
+        ' export function compactToolDisplay(name: string) {',
+        '-  return name;',
+        '+  const alias = frontendToolAlias(name);',
+        '+  const description = [{ text: alias, tone: \'name\' }];',
+        '+  const params = parseKeyParams(args);',
+        '+  return { description, params };',
+        ' }',
+        ' ',
+        '-const alias = name;',
+        '-return alias;',
+        '+const alias = name;',
+        '+const description = [];',
+        '+const params = [];',
+        '+const first = params[0];',
+        '+const rest = params.slice(1);',
+        '+return { alias, description, params, first, rest };',
+      ].join('\n'),
     },
     {
       id: 'mock_write',
@@ -1999,6 +2023,31 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 14100,
       finished_at: mockShowcaseNow - 13900,
       duration_ms: 200,
+      output: [
+        'Wrote 16 lines to webui/src/styles/tool-row-tokens.css.',
+        'diff --git a/webui/src/styles/tool-row-tokens.css b/webui/src/styles/tool-row-tokens.css',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/webui/src/styles/tool-row-tokens.css',
+        '@@ -0,0 +1,16 @@',
+        '+:root {',
+        '+  --tool-row-height: 28px;',
+        '+  --tool-row-line: 20px;',
+        '+}',
+        '+.tool-row {',
+        '+  height: var(--tool-row-height);',
+        '+  line-height: var(--tool-row-line);',
+        '+}',
+        '+.tool-row__name {',
+        '+  font-size: 12px;',
+        '+}',
+        '+.tool-row__param {',
+        '+  font-size: 12px;',
+        '+}',
+        '+.tool-row__status {',
+        '+  margin-left: auto;',
+        '+}',
+      ].join('\n'),
     },
     {
       id: 'mock_bash',
@@ -2015,6 +2064,7 @@ export function mockApiPlugin(): Plugin {
       finished_at: mockShowcaseNow - 4900,
       duration_ms: 8800,
       switch_ms: 240,
+      output: ' M webui/src/components/chat/ToolViews.tsx\n M webui/src/lib/toolDisplay.ts\n M webui/src/styles/app.css\n\n> tsc --noEmit\n✔ passed\n\n> node --test --test-name-pattern=toolDisplay\n✔ 31 tests passed (0 failed)',
     },
     {
       id: 'mock_grep',
@@ -2031,6 +2081,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 4700,
       finished_at: mockShowcaseNow - 4640,
       duration_ms: 60,
+      output: 'webui/src/components/Chat.tsx:4218:  onOptimisticSession,\nwebui/src/components/Chat.tsx:10542:  sessionId={sessionId}\nwebui/src/components/chat/ChatSessionList.tsx:318:  onSessionId,\nwebui/src/components/chat/ChatSessionList.tsx:402:  onSessionId2,\nwebui/src/components/chat/ChatSessionList.tsx:511:  onSessionId3,\nwebui/src/components/chat/ChatSessionList.tsx:689:  onSessionId4\n\n(6 matches)',
     },
     {
       id: 'mock_glob',
@@ -2040,6 +2091,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 4600,
       finished_at: mockShowcaseNow - 4550,
       duration_ms: 50,
+      output: 'webui/src/app.tsx\nwebui/src/api.ts\nwebui/src/i18n.ts\nwebui/src/main.tsx\nwebui/src/settings.tsx\nwebui/src/components/Chat.tsx\nwebui/src/components/chat/ToolViews.tsx\nwebui/src/components/chat/TurnProcessCard.tsx\nwebui/src/lib/toolDisplay.ts\nwebui/src/styles/app.css\n... (128 files)',
     },
     {
       id: 'mock_explore',
@@ -2053,6 +2105,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 4500,
       finished_at: mockShowcaseNow - 4050,
       duration_ms: 450,
+      output: '1. ToolRowView → compactToolDisplay(description + key params)\n2. TurnProcessCard → live tool header uses same compact display\n3. toolDisplay.ts → isWritingTool gates collapsed diff badges',
     },
     {
       id: 'mock_todo',
@@ -2069,6 +2122,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 4000,
       finished_at: mockShowcaseNow - 3990,
       duration_ms: 10,
+      output: 'Todo list updated (2/4 completed, 1 in progress, 1 pending).',
     },
     {
       id: 'mock_config',
@@ -2078,6 +2132,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 3900,
       finished_at: mockShowcaseNow - 3800,
       duration_ms: 100,
+      output: '{\n  "topic": "models",\n  "editable": ["providers", "models", "default_model"],\n  "reload": "hot"\n}',
     },
     {
       id: 'mock_ask',
@@ -2106,6 +2161,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 3600,
       finished_at: mockShowcaseNow - 1200,
       duration_ms: 2400,
+      output: 'Subtasks completed: 2/2\n- 审查工具行: 完成，发现 2 处参数截断问题\n- 补测试: 新增 3 个 compactToolDisplay 用例',
     },
     {
       id: 'mock_skill',
@@ -2115,6 +2171,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 1100,
       finished_at: mockShowcaseNow - 1080,
       duration_ms: 20,
+      output: 'Loaded skill: unslop (guidelines applied).',
     },
     {
       id: 'mock_fetch',
@@ -2124,6 +2181,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 1000,
       finished_at: mockShowcaseNow - 880,
       duration_ms: 120,
+      output: '# Typography & tooling\n\nMonospace rows should align on a shared 20px baseline...',
     },
     {
       id: 'mock_search',
@@ -2133,6 +2191,7 @@ export function mockApiPlugin(): Plugin {
       started_at: mockShowcaseNow - 800,
       finished_at: mockShowcaseNow - 560,
       duration_ms: 240,
+      output: '1. CSS text baseline alignment monospace sans — MDN\n2. Vertical rhythm for code editors\n3. Using tabular-nums for metrics',
     },
     {
       id: 'mock_finding',
@@ -3635,9 +3694,21 @@ export function mockApiPlugin(): Plugin {
           if (req.method === 'POST') {
             void readJsonBody(req).then((body) => {
               const cur = mockSettingsStore.runtimeSettings;
-              if (body?.bash && typeof body.bash.max_timeout_secs === 'number' && Number.isFinite(body.bash.max_timeout_secs)) {
+              if (body?.bash && typeof body.bash === 'object') {
+                const nextMax =
+                  typeof body.bash.max_timeout_secs === 'number' && Number.isFinite(body.bash.max_timeout_secs)
+                    ? Math.max(10, Math.round(body.bash.max_timeout_secs))
+                    : cur.bash.max_timeout_secs;
+                const rawLadder = Array.isArray(body.bash.wakeup_ladder_secs)
+                  ? body.bash.wakeup_ladder_secs
+                  : cur.bash.wakeup_ladder_secs;
+                const clamp = (v: unknown) => Math.min(270, Math.max(1, Math.round(Number(v) || 1)));
+                const ladder: [number, number, number] = [clamp(rawLadder[0]), clamp(rawLadder[1]), clamp(rawLadder[2])];
+                if (ladder[1] < ladder[0]) ladder[1] = ladder[0];
+                if (ladder[2] < ladder[1]) ladder[2] = ladder[1];
                 cur.bash = {
-                  max_timeout_secs: Math.max(10, Math.round(body.bash.max_timeout_secs)),
+                  max_timeout_secs: nextMax,
+                  wakeup_ladder_secs: ladder,
                 };
               }
               if (body?.tool_timeouts && typeof body.tool_timeouts === 'object') {

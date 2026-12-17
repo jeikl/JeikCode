@@ -345,12 +345,44 @@ pub struct BashToolConfig {
     /// on a spawned command (`bash`, `git clone`, `web_fetch` curl fallback,
     /// `parallel_edit` build probe). Agent `bash` has no per-call timeout arg.
     pub max_timeout_secs: u64,
+    /// Bash 进程唤醒阶梯（秒）：`[前台转后台阈值, 首次保活巡检间隔, 后续巡检封顶间隔]`。
+    /// 必须满足 `1 <= 阶梯1 <= 阶梯2 <= 阶梯3 <= 270`，封顶低于主流 Provider 300s Prompt Cache TTL。
+    pub wakeup_ladder_secs: [u64; 3],
+}
+
+/// Bash 进程唤醒阶梯最大允许秒数（低于 300s Prompt Cache TTL，留 30s 余量）。
+pub const BASH_WAKEUP_LADDER_MAX_SECS: u64 = 270;
+/// 默认唤醒阶梯：20s 转后台 → 120s 首检 → 240s 封顶。
+pub const DEFAULT_BASH_WAKEUP_LADDER_SECS: [u64; 3] = [20, 120, 240];
+
+/// 归一化 Bash 唤醒阶梯：钳位到 1..=270 并强制非递减 `s1 <= s2 <= s3`。
+pub fn normalize_bash_wakeup_ladder_secs(ladder: [u64; 3]) -> [u64; 3] {
+    let mut s = [
+        ladder[0].clamp(1, BASH_WAKEUP_LADDER_MAX_SECS),
+        ladder[1].clamp(1, BASH_WAKEUP_LADDER_MAX_SECS),
+        ladder[2].clamp(1, BASH_WAKEUP_LADDER_MAX_SECS),
+    ];
+    if s[1] < s[0] {
+        s[1] = s[0];
+    }
+    if s[2] < s[1] {
+        s[2] = s[1];
+    }
+    s
+}
+
+impl BashToolConfig {
+    /// 返回校验并归一化后的唤醒阶梯。
+    pub fn normalized_wakeup_ladder(&self) -> [u64; 3] {
+        normalize_bash_wakeup_ladder_secs(self.wakeup_ladder_secs)
+    }
 }
 
 impl Default for BashToolConfig {
     fn default() -> Self {
         Self {
             max_timeout_secs: 3600,
+            wakeup_ladder_secs: DEFAULT_BASH_WAKEUP_LADDER_SECS,
         }
     }
 }
@@ -3628,13 +3660,23 @@ context_window = 131072
     fn bash_tool_config_defaults_and_ignores_legacy_fields() {
         let defaulted: Config = toml::from_str("").unwrap();
         assert_eq!(defaulted.tools.bash.max_timeout_secs, 3600);
+        assert_eq!(defaulted.tools.bash.wakeup_ladder_secs, [20, 120, 240]);
+        assert_eq!(
+            normalize_bash_wakeup_ladder_secs([300, 10, 0]),
+            [270, 270, 270]
+        );
+        assert_eq!(
+            normalize_bash_wakeup_ladder_secs([60, 30, 90]),
+            [60, 60, 90]
+        );
 
         // 旧版配置中的已下线字段仍可被容错忽略，不会破坏既有 config.toml 反序列化。
         let configured: Config = toml::from_str(
-            "[tools.bash]\ndefault_timeout_secs = 300\nmax_timeout_secs = 7200\nsilent_kill_secs = 600\nsecond_levell_secs = 90\nlong_bash_command_keyword = [\"ninja\"]\n",
+            "[tools.bash]\ndefault_timeout_secs = 300\nmax_timeout_secs = 7200\nsilent_kill_secs = 600\nsecond_levell_secs = 90\nlong_bash_command_keyword = [\"ninja\"]\nwakeup_ladder_secs = [15, 90, 200]\n",
         )
         .unwrap();
         assert_eq!(configured.tools.bash.max_timeout_secs, 7200);
+        assert_eq!(configured.tools.bash.wakeup_ladder_secs, [15, 90, 200]);
     }
 
     #[test]

@@ -99,6 +99,208 @@ function lineAtContentTop(pre: HTMLElement, top: number): number {
   return Number(anchors[best]!.dataset.line) || 1;
 }
 
+const LARGE_PREVIEW_CHAR_LIMIT = 500_000;
+const LARGE_PREVIEW_LINE_LIMIT = 8_000;
+
+/** 超大文件只读轻量预览：只渲染可视行附近，避免逐行 DOM 锚点撑爆 WebView2 内存。 */
+function lineStartsOf(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function lineIndexFromStarts(starts: number[], offset: number): number {
+  let lo = 0;
+  let hi = starts.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if ((starts[mid] ?? 0) <= offset) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function lowerBoundNumber(arr: number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((arr[mid] ?? 0) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function readEditorLineHeight(): number {
+  if (typeof window === 'undefined') return 20;
+  const raw = getComputedStyle(document.documentElement).getPropertyValue('--app-editor-line-height');
+  const value = parseFloat(raw);
+  return Number.isFinite(value) && value > 0 ? value : 20;
+}
+
+interface LargeTextPreviewProps {
+  content: string;
+  lineStarts: number[];
+  search?: string;
+  activeMatchIndex: number;
+  matchIndices: number[];
+  scrollRef: { current: HTMLDivElement | null };
+  onScroll: () => void;
+  fontEpoch: number;
+}
+
+function LargeTextPreview({
+  content,
+  lineStarts,
+  search,
+  activeMatchIndex,
+  matchIndices,
+  scrollRef,
+  onScroll,
+  fontEpoch,
+}: LargeTextPreviewProps) {
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
+  const rafRef = useRef<number | null>(null);
+  const lineHeight = useMemo(() => readEditorLineHeight(), [fontEpoch]);
+  const totalLines = lineStarts.length;
+
+  const maxCols = useMemo(() => {
+    let max = 0;
+    for (let i = 0; i < totalLines; i++) {
+      const s = lineStarts[i]!;
+      const e = i + 1 < totalLines ? lineStarts[i + 1]! - 1 : content.length;
+      let cols = 0;
+      for (let j = s; j < e; j++) {
+        const code = content.charCodeAt(j);
+        cols += code === 9 ? 4 : code > 0x2e80 ? 2 : 1;
+      }
+      if (cols > max) max = cols;
+    }
+    return max;
+  }, [content, lineStarts, totalLines]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => setViewportHeight(el.clientHeight || 600);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const handleScroll = () => {
+    onScroll();
+    if (rafRef.current != null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const el = scrollRef.current;
+      if (el) setScrollTop(el.scrollTop);
+    });
+  };
+
+  const overscan = 8;
+  const firstLine = Math.max(0, Math.floor(scrollTop / lineHeight) - overscan);
+  const visibleCount = Math.max(1, Math.ceil(viewportHeight / lineHeight)) + overscan * 2;
+  const lastLine = Math.min(totalLines - 1, firstLine + visibleCount - 1);
+  const query = search ?? '';
+  const hasSearch = query.length > 0 && matchIndices.length > 0;
+
+  const gutterNodes: any[] = [];
+  const lineNodes: any[] = [];
+  for (let i = firstLine; i <= lastLine; i++) {
+    gutterNodes.push(
+      <div
+        key={i}
+        class="editor-large-lineno"
+        style={{ height: `${lineHeight}px`, lineHeight: `${lineHeight}px` }}
+      >
+        {i + 1}
+      </div>,
+    );
+    const lineStart = lineStarts[i]!;
+    const lineEnd = i + 1 < totalLines ? lineStarts[i + 1]! - 1 : content.length;
+    const text = content.slice(lineStart, lineEnd);
+    let body: any = text;
+    if (hasSearch) {
+      const parts: any[] = [];
+      let cursor = 0;
+      let idx = lowerBoundNumber(matchIndices, lineStart);
+      while (idx < matchIndices.length && matchIndices[idx]! < lineEnd) {
+        const relStart = matchIndices[idx]! - lineStart;
+        const relEnd = Math.max(relStart, Math.min(lineEnd, matchIndices[idx]! + query.length) - lineStart);
+        if (relStart > cursor) parts.push(text.slice(cursor, relStart));
+        parts.push(
+          <mark
+            key={idx}
+            class={'msg-search-highlight' + (idx === activeMatchIndex ? ' is-current-match' : '')}
+          >
+            {text.slice(relStart, relEnd)}
+          </mark>,
+        );
+        cursor = Math.max(cursor, relEnd);
+        idx++;
+      }
+      if (cursor < text.length) parts.push(text.slice(cursor));
+      body = parts;
+    }
+    lineNodes.push(
+      <div
+        key={i}
+        class="editor-large-line"
+        style={{ height: `${lineHeight}px`, lineHeight: `${lineHeight}px` }}
+      >
+        {body}
+      </div>,
+    );
+  }
+
+  return (
+    <div
+      class="editor-large-preview"
+      ref={scrollRef}
+      tabIndex={0}
+      onScroll={handleScroll}
+    >
+      <div
+        class="editor-large-canvas"
+        style={{
+          height: `${totalLines * lineHeight}px`,
+          width: `max(100%, calc(56px + ${maxCols + 4}ch))`,
+        }}
+      >
+        <div class="editor-large-gutter" aria-hidden="true">
+          <div
+            class="editor-large-virtual"
+            style={{ transform: `translateY(${firstLine * lineHeight}px)` }}
+          >
+            {gutterNodes}
+          </div>
+        </div>
+        <div class="editor-large-code">
+          <div
+            class="editor-large-virtual"
+            style={{ transform: `translateY(${firstLine * lineHeight}px)` }}
+          >
+            {lineNodes}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export interface CodeEditorTabProps {
   filePath: string;
   onClose?: () => void;
@@ -305,6 +507,20 @@ export function CodeEditorTab({
     if (restoredMode === 'edit' || restoredMode === 'preview') return restoredMode;
     return defaultViewMode || (isMarkdown ? 'preview' : 'edit');
   });
+  const isLargeFile = useMemo(() => {
+    if (content.length > LARGE_PREVIEW_CHAR_LIMIT) return true;
+    if (content.length <= 100_000) return false;
+    let lines = 1;
+    for (let i = 0; i < content.length; i++) {
+      if (content.charCodeAt(i) === 10 && ++lines > LARGE_PREVIEW_LINE_LIMIT) return true;
+    }
+    return false;
+  }, [content]);
+  const isLargePreview = viewMode === 'preview' && !isMarkdown && isLargeFile;
+  const largeLineStarts = useMemo(
+    () => (isLargePreview ? lineStartsOf(content) : null),
+    [content, isLargePreview],
+  );
   const viewModeRef = useRef(viewMode);
   useEffect(() => {
     viewModeRef.current = viewMode;
@@ -338,6 +554,13 @@ export function CodeEditorTab({
         viewport.scrollLeft = ta.scrollLeft;
         const max = ta.scrollHeight - ta.clientHeight;
         ratio = max > 0 ? Math.min(1, Math.max(0, ta.scrollTop / max)) : 0;
+      } else if (largePreviewRef.current) {
+        const viewport = editorViewportRef.current;
+        const large = largePreviewRef.current;
+        viewport.scrollTop = large.scrollTop;
+        viewport.scrollLeft = large.scrollLeft;
+        const max = large.scrollHeight - large.clientHeight;
+        ratio = max > 0 ? Math.min(1, Math.max(0, large.scrollTop / max)) : 0;
       } else if (preview) {
         const viewport = editorViewportRef.current;
         viewport.previewScrollTop = preview.scrollTop;
@@ -421,6 +644,7 @@ export function CodeEditorTab({
   const [previewMatchCount, setPreviewMatchCount] = useState<number>(0);
   const findInputRef = useRef<HTMLInputElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
+  const largePreviewRef = useRef<HTMLDivElement>(null);
 
   // 计算所有匹配项的起始索引
   const matchIndices = useMemo(() => {
@@ -439,12 +663,13 @@ export function CodeEditorTab({
   // 跳转到指定序号的匹配项并在 textarea 或预览 Markdown 中选中与滚动定位
   const jumpToMatch = useCallback(
     (idx: number) => {
-      const total = viewMode === 'preview' ? previewMatchCount : matchIndices.length;
+      const markdownPreviewActive = viewMode === 'preview' && isMarkdown;
+      const total = markdownPreviewActive ? previewMatchCount : matchIndices.length;
       if (total === 0) return;
       const safeIdx = (idx + total) % total;
       setCurrentMatchIdx(safeIdx);
 
-      if (viewMode === 'preview') {
+      if (markdownPreviewActive) {
         const container = previewContainerRef.current;
         if (container) {
           const marks = container.querySelectorAll<HTMLElement>('.msg-search-highlight');
@@ -457,6 +682,21 @@ export function CodeEditorTab({
             }
           });
         }
+        return;
+      }
+
+      const largeEl = largePreviewRef.current;
+      if (largeEl) {
+        const targetPos = matchIndices[safeIdx];
+        if (targetPos === undefined) return;
+        findInputRef.current?.focus();
+        const starts = largeLineStarts ?? lineStartsOf(content);
+        const lineIdx = lineIndexFromStarts(starts, targetPos);
+        const lh = readEditorLineHeight();
+        const max = Math.max(0, largeEl.scrollHeight - largeEl.clientHeight);
+        const targetScroll = Math.min(max, Math.max(0, lineIdx * lh - largeEl.clientHeight / 2 + lh / 2));
+        largeEl.scrollTop = targetScroll;
+        editorViewportRef.current.scrollTop = targetScroll;
         return;
       }
 
@@ -479,7 +719,7 @@ export function CodeEditorTab({
       ta.scrollTop = targetScroll;
       if (pre) pre.scrollTop = targetScroll;
     },
-    [matchIndices, findText, content, viewMode, previewMatchCount]
+    [matchIndices, findText, content, viewMode, previewMatchCount, isMarkdown, largeLineStarts]
   );
 
   const handleFindNext = useCallback(() => {
@@ -569,6 +809,11 @@ export function CodeEditorTab({
       viewport.scrollTop = ta.scrollTop;
       viewport.scrollLeft = ta.scrollLeft;
     }
+    const large = largePreviewRef.current;
+    if (large) {
+      viewport.scrollTop = large.scrollTop;
+      viewport.scrollLeft = large.scrollLeft;
+    }
     const preview = previewContainerRef.current;
     if (preview) viewport.previewScrollTop = preview.scrollTop;
   }, []);
@@ -592,8 +837,19 @@ export function CodeEditorTab({
       return;
     }
     const renderedPreview = viewMode === 'preview' && isMarkdown;
+    const renderedLargePreview = viewMode === 'preview' && !isMarkdown && isLargeFile;
     const frame = requestAnimationFrame(() => {
       const viewport = editorViewportRef.current;
+      if (renderedLargePreview) {
+        const container = largePreviewRef.current;
+        if (!container) return;
+        const max = Math.max(0, container.scrollHeight - container.clientHeight);
+        container.scrollTop = Math.round(pending.ratio * max);
+        viewport.scrollTop = container.scrollTop;
+        viewport.scrollLeft = container.scrollLeft;
+        modeRestorePendingRef.current = null;
+        return;
+      }
       if (renderedPreview) {
         const container = previewContainerRef.current;
         if (!container) return;
@@ -642,7 +898,7 @@ export function CodeEditorTab({
       modeRestorePendingRef.current = null;
     });
     return () => cancelAnimationFrame(frame);
-  }, [viewMode, loading, isMarkdown]);
+  }, [viewMode, loading, isMarkdown, isLargeFile]);
 
   // 字号行高是全局共享的：任一编辑器缩放后，其他已挂载编辑器也要重算目标行定位。
   useEffect(() => {
@@ -676,6 +932,10 @@ export function CodeEditorTab({
         preRef.current.scrollLeft = viewport.scrollLeft;
       }
       if (previewContainerRef.current) previewContainerRef.current.scrollTop = viewport.previewScrollTop;
+      if (largePreviewRef.current) {
+        largePreviewRef.current.scrollTop = viewport.scrollTop;
+        largePreviewRef.current.scrollLeft = viewport.scrollLeft;
+      }
     });
     return () => cancelAnimationFrame(frame);
   }, [active, loading, restoreFocusOnActivate]);
@@ -1290,6 +1550,15 @@ export function CodeEditorTab({
       const startIdx = Math.min(lines.length, Math.max(1, targetStart));
       const endIdx = targetEnd && targetEnd >= startIdx ? Math.min(lines.length, targetEnd) : startIdx;
 
+      const largeEl = largePreviewRef.current;
+      if (largeEl) {
+        const targetScrollTop = Math.max(0, (startIdx - 4) * readEditorLineHeight());
+        largeEl.scrollTop = targetScrollTop;
+        editorViewportRef.current.scrollTop = targetScrollTop;
+        if (select) rememberEditorViewport();
+        return;
+      }
+
       let charStart = 0;
       for (let i = 0; i < startIdx - 1; i++) {
         charStart += lines[i].length + 1;
@@ -1704,8 +1973,8 @@ export function CodeEditorTab({
               />
               {findText && (
                 <span class="find-count-badge">
-                  {(viewMode === 'preview' ? previewMatchCount : matchIndices.length) > 0
-                    ? `${currentMatchIdx + 1}/${viewMode === 'preview' ? previewMatchCount : matchIndices.length}`
+                  {(viewMode === 'preview' && isMarkdown ? previewMatchCount : matchIndices.length) > 0
+                    ? `${currentMatchIdx + 1}/${viewMode === 'preview' && isMarkdown ? previewMatchCount : matchIndices.length}`
                     : '0/0'}
                 </span>
               )}
@@ -1714,7 +1983,7 @@ export function CodeEditorTab({
               type="button"
               class="find-nav-btn"
               onClick={handleFindPrev}
-              disabled={(viewMode === 'preview' ? previewMatchCount : matchIndices.length) === 0}
+              disabled={(viewMode === 'preview' && isMarkdown ? previewMatchCount : matchIndices.length) === 0}
               title={t('editor.findPrevTitle')}
             >
               ↑
@@ -1723,7 +1992,7 @@ export function CodeEditorTab({
               type="button"
               class="find-nav-btn"
               onClick={handleFindNext}
-              disabled={(viewMode === 'preview' ? previewMatchCount : matchIndices.length) === 0}
+              disabled={(viewMode === 'preview' && isMarkdown ? previewMatchCount : matchIndices.length) === 0}
               title={t('editor.findNextTitle')}
             >
               ↓
@@ -1906,6 +2175,17 @@ export function CodeEditorTab({
               </div>
             </div>
           </div>
+        ) : isLargePreview ? (
+          <LargeTextPreview
+            content={content}
+            lineStarts={largeLineStarts ?? [0]}
+            search={findOpen ? findText : undefined}
+            activeMatchIndex={findOpen ? currentMatchIdx : -1}
+            matchIndices={matchIndices}
+            scrollRef={largePreviewRef}
+            onScroll={rememberEditorViewport}
+            fontEpoch={fontEpoch}
+          />
         ) : viewMode === 'preview' && isMarkdown ? (
           <div
             class="editor-markdown-preview"

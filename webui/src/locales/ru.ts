@@ -1740,6 +1740,8 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.procBashMaxTimeoutTitle': 'Макс. таймаут процесса Bash',
   'settings.procBashMaxTimeoutHint': 'Жёсткий потолок времени выполнения команд вроде bash и git clone; динамически синхронизируется со списком процессов.',
   'settings.procBashMaxTimeoutDesc': 'Максимальный предел времени работы для запускаемых командных процессов',
+  'settings.procBashWakeupLadderTitle': 'Лестница пробуждения процесса Bash',
+  'settings.procBashWakeupLadderDesc': 'Перевод из фона → первая проверка активности → верхний интервал проверок, в секундах; должно выполняться 1 ≤ ступень1 ≤ ступень2 ≤ ступень3 ≤ 270.',
   'settings.procMcpIdleTtlTitle': 'Освобождение неактивных сессионных MCP',
   'settings.procMcpIdleTtlHint': 'Останавливает простаивающие сессионные процессы MCP вроде Playwright после простоя; 0 отключает.',
   'settings.procMcpIdleTtlDesc': 'MCP в режиме Session автоматически освобождаются при превышении заданного времени',

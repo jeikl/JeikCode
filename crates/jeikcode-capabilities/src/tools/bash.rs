@@ -52,6 +52,11 @@ pub fn command_max_timeout_secs() -> u64 {
     resolve_bash_timeout_config().max_timeout_secs.max(1)
 }
 
+/// 当前生效的 Bash 进程唤醒阶梯（秒）：`[转后台阈值, 首次巡检, 封顶巡检]`。
+pub fn command_wakeup_ladder_secs() -> [u64; 3] {
+    resolve_bash_timeout_config().normalized_wakeup_ladder()
+}
+
 #[derive(Clone, Default)]
 pub struct BashTool {
     runtime: Option<Arc<BashRuntimeState>>,
@@ -68,6 +73,7 @@ pub const BashTool: BashTool = BashTool {
 
 /// 单个流在内存中的最大捕获字节上限（32MB）。超过时截断丢弃后续输出，防止 OOM 换页风暴（Swap Storm）导致系统磁盘与网络假死
 const MAX_STREAM_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+/// 默认前台转后台阈值（秒）；实际生效值来自 `[tools.bash] wakeup_ladder_secs[0]`。
 const FOREGROUND_PROMOTE_SECS: u64 = 20;
 
 #[inline]
@@ -1801,9 +1807,10 @@ pub(crate) fn build_promoted_tool_output(
     } else {
         ""
     };
+    let promote_secs = effective_promote_secs();
     let tail = format!(
         "\n--------------------------------------------------------------------------------\n\
-         [Process promoted to background after 20s foreground gate]\n\
+         [Process promoted to background after {promote_secs}s foreground gate]\n\
          Task ID: {task_id}\n\
          Command: `{command}`\n\
          {pid_info}\n\
@@ -5865,7 +5872,7 @@ fn effective_promote_secs() -> u64 {
     if let Some(over) = TEST_PROMOTE_SECS.with(|c| c.get()) {
         return over;
     }
-    FOREGROUND_PROMOTE_SECS
+    command_wakeup_ladder_secs()[0].max(1)
 }
 
 #[cfg(test)]

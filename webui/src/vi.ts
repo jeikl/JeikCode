@@ -1754,6 +1754,8 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'settings.procBashMaxTimeoutTitle': 'Thời gian chờ tối đa tiến trình Bash',
   'settings.procBashMaxTimeoutHint': 'Trần thời gian chạy tối đa cho lệnh con như bash, git clone và đồng bộ trực tiếp với Danh sách tiến trình.',
   'settings.procBashMaxTimeoutDesc': 'Giới hạn tối đa dùng chung cho mọi tiến trình lệnh được khởi chạy',
+  'settings.procBashWakeupLadderTitle': 'Thang đánh thức tiến trình Bash',
+  'settings.procBashWakeupLadderDesc': 'Chuyển nền → kiểm tra giữ kết nối đầu tiên → giới hạn kiểm tra tiếp theo, tính bằng giây; phải thỏa 1 ≤ bậc1 ≤ bậc2 ≤ bậc3 ≤ 270.',
   'settings.procMcpIdleTtlTitle': 'Thu hồi MCP theo phiên khi rảnh',
   'settings.procMcpIdleTtlHint': 'Thu hồi tiến trình MCP cấp phiên như Playwright sau khi không hoạt động; đặt 0 để tắt.',
   'settings.procMcpIdleTtlDesc': 'Các MCP chế độ Session sẽ tự động được thu hồi khi nhàn rỗi quá giá trị đã đặt',

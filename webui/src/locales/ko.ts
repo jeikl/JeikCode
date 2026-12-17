@@ -1740,6 +1740,8 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.procBashMaxTimeoutTitle': 'Bash 프로세스 최대 시간 제한',
   'settings.procBashMaxTimeoutHint': 'bash, git clone 등 파생 프로세스의 최대 실행 초를 제한하며 하단 프로세스 목록 한도에 동기화됩니다.',
   'settings.procBashMaxTimeoutDesc': '모든 실행 명령 프로세스에 공통 적용되는 최대 실행 상한',
+  'settings.procBashWakeupLadderTitle': 'Bash 프로세스 깨우기 단계',
+  'settings.procBashWakeupLadderDesc': '포그라운드→백그라운드 전환 → 첫 연결 유지 점검 → 이후 점검 상한, 초 단위; 1 ≤ 단계1 ≤ 단계2 ≤ 단계3 ≤ 270을 충족해야 합니다.',
   'settings.procMcpIdleTtlTitle': '세션형 MCP 유휴 회수',
   'settings.procMcpIdleTtlHint': 'Playwright 같은 세션형 MCP 프로세스가 비활성 상태일 때 회수합니다(0으로 비활성).',
   'settings.procMcpIdleTtlDesc': 'Session 모드의 MCP는 설정 시간을 초과하면 자동으로 회수됩니다',

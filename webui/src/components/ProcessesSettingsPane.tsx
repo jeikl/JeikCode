@@ -15,9 +15,20 @@ export interface ProcessesSettingsPaneProps {
   onRegisterDirtyCheck?: (fn: () => boolean) => void;
 }
 
+function normalizeWakeupLadder(ladder: [number, number, number]): [number, number, number] {
+  const clamp = (v: number) => Math.min(270, Math.max(1, Math.round(Number.isFinite(v) ? v : 1)));
+  const next: [number, number, number] = [clamp(ladder[0]), clamp(ladder[1]), clamp(ladder[2])];
+  if (next[1] < next[0]) next[1] = next[0];
+  if (next[2] < next[1]) next[2] = next[1];
+  return next;
+}
+
 function cloneRuntime(src: RuntimeSettingsConfig): RuntimeSettingsConfig {
   return {
-    bash: { ...src.bash },
+    bash: {
+      ...src.bash,
+      wakeup_ladder_secs: [...(src.bash.wakeup_ladder_secs ?? DEFAULT_RUNTIME_SETTINGS.bash.wakeup_ladder_secs)] as [number, number, number],
+    },
     tool_timeouts: { ...src.tool_timeouts },
     mcp_session_idle_ttl_secs: src.mcp_session_idle_ttl_secs,
     coding: { ...src.coding },
@@ -30,6 +41,8 @@ function cloneRuntime(src: RuntimeSettingsConfig): RuntimeSettingsConfig {
 function runtimeEqual(a: RuntimeSettingsConfig, b: RuntimeSettingsConfig): boolean {
   if (
     a.bash.max_timeout_secs !== b.bash.max_timeout_secs ||
+    a.bash.wakeup_ladder_secs.length !== b.bash.wakeup_ladder_secs.length ||
+    a.bash.wakeup_ladder_secs.some((v, i) => v !== b.bash.wakeup_ladder_secs[i]) ||
     a.tool_timeouts.web_request_secs !== b.tool_timeouts.web_request_secs ||
     a.tool_timeouts.mcp_secs !== b.tool_timeouts.mcp_secs ||
     a.mcp_session_idle_ttl_secs !== b.mcp_session_idle_ttl_secs ||
@@ -726,6 +739,42 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
               setDraft((prev) => ({ ...prev, bash: { ...prev.bash, max_timeout_secs: v } }))
             }
           />
+        </div>
+
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procBashWakeupLadderTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.procBashWakeupLadderDesc')}</span>
+          </div>
+          <div class="ds-setting-control bash-wakeup-ladder">
+            {([0, 1, 2] as const).map((i) => (
+              <span key={i} class="bash-wakeup-step">
+                {i > 0 && (
+                  <span class="bash-wakeup-arrow" aria-hidden="true">
+                    →
+                  </span>
+                )}
+                <SettingsNumberInput
+                  value={draft.bash.wakeup_ladder_secs[i]}
+                  min={1}
+                  max={270}
+                  unit="s"
+                  widthClass="cfg-num-w-md"
+                  ariaLabel={`${t('settings.procBashWakeupLadderTitle')} ${i + 1}`}
+                  onCommit={(v) =>
+                    setDraft((prev) => {
+                      const next = [...prev.bash.wakeup_ladder_secs] as [number, number, number];
+                      next[i] = v;
+                      return {
+                        ...prev,
+                        bash: { ...prev.bash, wakeup_ladder_secs: normalizeWakeupLadder(next) },
+                      };
+                    })
+                  }
+                />
+              </span>
+            ))}
+          </div>
         </div>
 
         <div class="ds-setting-row">

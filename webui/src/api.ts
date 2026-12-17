@@ -2975,6 +2975,7 @@ export type ProxyMode = 'follow_system' | 'default_proxy' | 'no_proxy';
 export interface RuntimeSettingsConfig {
   bash: {
     max_timeout_secs: number;
+    wakeup_ladder_secs: [number, number, number];
   };
   tool_timeouts: {
     search_secs: number;
@@ -3014,6 +3015,7 @@ export interface RuntimeSettingsUpdatePayload extends Omit<RuntimeSettingsConfig
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsConfig = {
   bash: {
     max_timeout_secs: 3600,
+    wakeup_ladder_secs: [20, 120, 240],
   },
   tool_timeouts: {
     search_secs: 30,

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ScrollText } from 'lucide-react';
 import { useT } from '../../settings';
-import { toolMatchesSearch } from '../../lib/canvasSearch';
+import { textMatchesSearch, toolMatchesSearch } from '../../lib/canvasSearch';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import {
   compactToolDisplay,
@@ -16,7 +16,6 @@ import {
   resolveToolDiffPreview,
   toolCategory,
   toolGlyph,
-  toolRendersAsDiff,
   type DiffPreviewLine,
 } from '../../lib/toolDisplay';
 import { subtaskCounts, type SubtaskItem } from '../../lib/subtasks';
@@ -259,16 +258,9 @@ export function ToolRowView({
   const hasSubtasks = !!(tool.subtasks && tool.subtasks.length > 0);
   const category = toolCategory(tool.name);
   const glyph = toolGlyph(tool.name);
-  // 关键过滤：仅当工具实际写入文件（isWritingTool）、属于纯展示的合法 shell diff（如 git diff），
-  // 或作为专用差异渲染工具（如 edit/write）时才计算变更指标；常规只读终端命令绝不显示 +N -M 徽章。
-  const shouldComputeDiff =
-    category !== 'terminal'
-      ? toolRendersAsDiff(tool.name) ||
-        tool.name === 'write' ||
-        tool.name === 'write_file' ||
-        tool.name === 'create_file'
-      : isWritingTool(tool.name, tool.args) ||
-        isViewOnlyShellDiff(tool.name, tool.output, tool.args);
+  // 折叠行右侧只给真正写入文件的工具（edit/write 及写类 bash 命令）显示 +N -M；
+  // 只读 shell diff（如 git diff/log）仅在展开后的差异面板里展示，不占折叠行。
+  const shouldComputeDiff = isWritingTool(tool.name, tool.args);
   const diffStats = shouldComputeDiff
     ? computeToolDiffStats(tool.name, tool.output, tool.args)
     : null;
@@ -683,6 +675,11 @@ export function ToolExpandedBody({
   const t = useT();
   const live = tool.status === 'pending';
   const category = toolCategory(tool.name);
+  // 参数区默认收拢为一行，输出/diff 直接展示；搜索命中参数时自动展开。
+  const [paramsOpen, setParamsOpen] = useState(false);
+  useEffect(() => {
+    if (search && tool.args && textMatchesSearch(tool.args, search)) setParamsOpen(true);
+  }, [search, tool.args]);
 
   // 1. Bash / terminal tool: render a unified terminal console ($ command + output).
   //    A read-only `git diff` reuses the edit red/green panel for display only.
@@ -722,12 +719,39 @@ export function ToolExpandedBody({
     ? t('tool.diffPlanned')
     : t('tool.diffApplied');
 
+  const argsPreview = compactToolDisplay(tool.name, tool.args || '')
+    .params.map((p) => p.text)
+    .join('')
+    .trim();
+
   return (
     <div class={'tool-cli' + (live ? ' is-live' : '')}>
       {argsPretty && argsPretty.text && (
-        <div class="tool-cli-row">
-          <div class="tool-cli-label">{t('tool.args')}</div>
-          <CopyableCodeBlock text={argsPretty.text} lang={argsPretty.lang} search={search} />
+        <div class="tool-params">
+          <button
+            type="button"
+            class="tool-params-toggle"
+            aria-expanded={paramsOpen}
+            onClick={() => setParamsOpen((v) => !v)}
+          >
+            <span
+              class={'tool-params-chevron' + (paramsOpen ? ' expanded' : '')}
+              aria-hidden="true"
+            >
+              ▸
+            </span>
+            <span class="tool-params-label">{t('tool.args')}</span>
+            {!paramsOpen && argsPreview && (
+              <span class="tool-params-preview" title={argsPreview}>
+                {argsPreview}
+              </span>
+            )}
+          </button>
+          {paramsOpen && (
+            <div class="tool-params-body">
+              <CopyableCodeBlock text={argsPretty.text} lang={argsPretty.lang} search={search} />
+            </div>
+          )}
         </div>
       )}
       {tool.output && (

@@ -272,6 +272,8 @@ pub struct CodingAgentConfig {
     pub tool_output_no_fold_tools: Vec<String>,
     /// Outbound HTTP policy override for provider adapters (used by probe DNS pinning & redirect control).
     pub http_policy: jeikcode_capabilities::http_pool::ProviderHttpPolicy,
+    /// Bash 进程唤醒阶梯（秒），来自 `[tools.bash] wakeup_ladder_secs`。
+    pub bash_wakeup_ladder_secs: [u64; 3],
 }
 
 impl CodingAgentConfig {
@@ -285,6 +287,7 @@ impl CodingAgentConfig {
             .unwrap_or(cfg.coding.first_token_timeout_retries);
         self.subagent_config = Some(Arc::new(cfg.clone()));
         self.tool_output_no_fold_tools = cfg.tools.tool_output.no_fold_tools.clone();
+        self.bash_wakeup_ladder_secs = cfg.tools.bash.normalized_wakeup_ladder();
         self.web_search_provider = Some(cfg.web_search.provider.clone());
         self.web_search_api_key = cfg.web_search.api_key.clone();
     }
@@ -365,6 +368,8 @@ pub struct CodingRuntimeConfig {
     pub shared_mcp_registry: Option<Arc<jeikcode_capabilities::mcp::McpRegistry>>,
     /// Outbound HTTP policy override for provider adapters (used by probe DNS pinning & redirect control).
     pub http_policy: jeikcode_capabilities::http_pool::ProviderHttpPolicy,
+    /// Bash 进程唤醒阶梯（秒），来自 `[tools.bash] wakeup_ladder_secs`。
+    pub bash_wakeup_ladder_secs: [u64; 3],
 }
 
 impl CodingRuntimeConfig {
@@ -464,6 +469,7 @@ impl CodingRuntimeConfig {
             web_search_api_key: config.web_search.api_key.clone(),
             shared_mcp_registry: None,
             http_policy: Default::default(),
+            bash_wakeup_ladder_secs: config.tools.bash.normalized_wakeup_ladder(),
         }
     }
 
@@ -518,6 +524,7 @@ impl CodingRuntimeConfig {
         config.web_search_provider = self.web_search_provider.clone();
         config.web_search_api_key = self.web_search_api_key.clone();
         config.http_policy = self.http_policy.clone();
+        config.bash_wakeup_ladder_secs = self.bash_wakeup_ladder_secs;
         config
     }
 }
@@ -913,6 +920,7 @@ impl CodingAgentConfig {
             tool_output_terminal_max_bytes: None,
             tool_output_no_fold_tools: Vec::new(),
             http_policy: Default::default(),
+            bash_wakeup_ladder_secs: jeikcode_config::config::DEFAULT_BASH_WAKEUP_LADDER_SECS,
         }
     }
 }
