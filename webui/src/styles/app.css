@@ -12948,7 +12948,13 @@ html[data-keyboard-open] .chat-landing {
   background: color-mix(in srgb, var(--app-brand) 12%, transparent);
   border-color: color-mix(in srgb, var(--app-brand) 28%, transparent);
   color: var(--app-brand);
+  font-family: var(--app-monospace-font-family);
   font-weight: 600;
+  letter-spacing: -0.005em;
+  font-variant-numeric: tabular-nums;
+}
+.model-config-stat-chip.default-provider strong {
+  font-weight: inherit;
 }
 
 .model-config-stat-chip.config-path {
