@@ -49,6 +49,10 @@ pub(crate) struct NetworkPolicyPatch {
     pub allow_whitelist: Option<bool>,
     #[serde(default)]
     pub whitelist: Option<Vec<String>>,
+    #[serde(default)]
+    pub require_intranet_https: Option<bool>,
+    #[serde(default)]
+    pub require_public_https: Option<bool>,
 }
 
 fn apply_policy_patch(
@@ -76,6 +80,12 @@ fn apply_policy_patch(
     }
     if let Some(ref entries) = patch.whitelist {
         next.whitelist = jeikcode_config::security::normalize_whitelist(entries);
+    }
+    if let Some(v) = patch.require_intranet_https {
+        next.require_intranet_https = v;
+    }
+    if let Some(v) = patch.require_public_https {
+        next.require_public_https = v;
     }
     next.normalized()
 }
@@ -144,6 +154,8 @@ mod tests {
                 allow_cgnat: Some(true),
                 allow_whitelist: Some(true),
                 whitelist: Some(vec!["192.168.1.10".into(), "10.0.0.0/8".into()]),
+                require_intranet_https: Some(true),
+                require_public_https: Some(true),
             }),
             upstream_models: Some(NetworkPolicyPatch {
                 mode: Some(NetworkSecurityMode::Strict),
@@ -164,9 +176,36 @@ mod tests {
             updated_json["web_fetch"]["whitelist"],
             serde_json::json!(["192.168.1.10/32", "10.0.0.0/8"])
         );
+        assert_eq!(updated_json["web_fetch"]["require_intranet_https"], true);
+        assert_eq!(updated_json["web_fetch"]["require_public_https"], true);
         assert_eq!(updated_json["upstream_models"]["mode"], "strict");
         assert_eq!(updated_json["upstream_models"]["allow_loopback"], false);
         assert_eq!(updated_json["upstream_models"]["allow_whitelist"], false);
+
+        // Verify IntranetHttps round-trip via API.
+        let intranet_https_res = post_network_security(Json(NetworkSecurityPatch {
+            web_fetch: Some(NetworkPolicyPatch {
+                mode: Some(NetworkSecurityMode::IntranetHttps),
+                ..Default::default()
+            }),
+            upstream_models: Some(NetworkPolicyPatch {
+                mode: Some(NetworkSecurityMode::IntranetHttps),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .into_response();
+        assert_eq!(intranet_https_res.status(), StatusCode::OK);
+        let intranet_https_json = json_body(intranet_https_res).await;
+        assert_eq!(intranet_https_json["web_fetch"]["mode"], "intranet_https");
+        assert_eq!(intranet_https_json["web_fetch"]["allow_loopback"], true);
+        assert_eq!(intranet_https_json["web_fetch"]["allow_private"], true);
+        assert_eq!(intranet_https_json["web_fetch"]["allow_cgnat"], true);
+        assert_eq!(intranet_https_json["web_fetch"]["allow_link_local"], false);
+        assert_eq!(
+            intranet_https_json["upstream_models"]["mode"],
+            "intranet_https"
+        );
 
         // Restore defaults cleanly so isolated JEIKCODE_HOME stays pristine.
         let restored = post_network_security(Json(NetworkSecurityPatch {

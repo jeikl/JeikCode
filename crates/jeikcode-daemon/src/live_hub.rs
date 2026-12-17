@@ -1082,12 +1082,20 @@ impl LiveViewHub {
 
     pub async fn reload_capabilities(&self) -> Result<jeikcode_coding::SessionChanged, HubError> {
         let (binding, handle) = self.bound_handle()?;
-        let changed = handle
-            .reload_capabilities_with_plugin_skills(Some(crate::gather_plugin_skill_dirs_for(
-                &binding.working_dir,
-            )))
-            .await
-            .map_err(map_session_transition_error)?;
+        let plugin_dirs = Some(crate::gather_plugin_skill_dirs_for(&binding.working_dir));
+        let changed = match crate::api_config::load_config() {
+            Ok(latest_cfg) => {
+                handle
+                    .reload_capabilities_with_config(plugin_dirs, latest_cfg)
+                    .await
+            }
+            Err(_) => {
+                handle
+                    .reload_capabilities_with_plugin_skills(plugin_dirs)
+                    .await
+            }
+        }
+        .map_err(map_session_transition_error)?;
         self.commit_changed_snapshot(&binding, &handle, &changed)
             .await?;
         Ok(changed)
@@ -1520,11 +1528,24 @@ impl LiveViewHub {
                 // The turn just finished; the actor may still be snapshotting.
                 // Retry Busy so the agent-requested remount lands for the next user turn.
                 let plugin_dirs = crate::gather_plugin_skill_dirs_for(&working_dir);
+                let latest_cfg = crate::api_config::load_config().ok();
                 for _ in 0..20 {
-                    match handle
-                        .reload_capabilities_with_plugin_skills(Some(plugin_dirs.clone()))
-                        .await
-                    {
+                    let res = match latest_cfg.as_ref() {
+                        Some(cfg) => {
+                            handle
+                                .reload_capabilities_with_config(
+                                    Some(plugin_dirs.clone()),
+                                    cfg.clone(),
+                                )
+                                .await
+                        }
+                        None => {
+                            handle
+                                .reload_capabilities_with_plugin_skills(Some(plugin_dirs.clone()))
+                                .await
+                        }
+                    };
+                    match res {
                         Ok(_) => break,
                         Err(jeikcode_coding::RuntimeError::Busy) => {
                             tokio::time::sleep(std::time::Duration::from_millis(150)).await;

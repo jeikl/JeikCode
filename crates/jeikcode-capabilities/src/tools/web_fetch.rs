@@ -21,7 +21,7 @@ const MAX_REDIRECTS: u8 = 5;
 const MAX_CHARS_CAP: usize = 50_000;
 
 fn web_connect_secs() -> u64 {
-    super::tool_timeouts().web_connect_secs
+    jeikcode_config::config::CodingConfig::effective_connect_timeout_secs()
 }
 fn web_request_secs() -> u64 {
     super::tool_timeouts().web_request_secs
@@ -115,12 +115,12 @@ impl Tool for WebFetchTool {
         let response = loop {
             // Validate the host AND capture its safe IPs, then dial a client PINNED to
             // exactly those IPs so reqwest does no second (rebindable) DNS lookup.
-            let pinned = match crate::security::network::validate_and_pin_host(&url, &policy).await
-            {
-                Ok(p) => p,
-                Err(e) => return err(format!("web_fetch blocked: {e}")),
-            };
-            let client = match build_client(pinned.clone()) {
+            let target =
+                match crate::security::network::validate_and_pin_target(&url, &policy).await {
+                    Ok(t) => t,
+                    Err(e) => return err(format!("web_fetch blocked: {e}")),
+                };
+            let client = match build_client(target.dns_pin.clone(), target.allow_self_signed_tls) {
                 Ok(c) => c,
                 Err(e) => return err(e),
             };
@@ -132,11 +132,13 @@ impl Tool for WebFetchTool {
                     // Retry the SAME url with a curl subprocess, PINNED to the already-validated
                     // IP(s) (single hop, no redirect follow) so SSRF protection still holds;
                     // curl's mainstream TLS fingerprint often passes where rustls is reset.
-                    let pinned_addrs = pinned
+                    let pinned_addrs = target
+                        .dns_pin
                         .as_ref()
                         .map(|(_, addrs)| addrs.as_slice())
                         .unwrap_or(&[]);
-                    if let Some((code, ct, body, hit_cap)) = curl_fallback(&url, pinned_addrs).await
+                    if let Some((code, ct, body, hit_cap)) =
+                        curl_fallback(&url, pinned_addrs, target.allow_self_signed_tls).await
                     {
                         return render_body(&url.to_string(), code, ct, body, hit_cap, fmt, max);
                     }
@@ -361,6 +363,7 @@ fn parse_curl_meta(stdout: &[u8]) -> Option<(u16, Option<String>, Vec<u8>)> {
 async fn curl_fallback(
     url: &Url,
     pinned: &[SocketAddr],
+    allow_self_signed_tls: bool,
 ) -> Option<(u16, Option<String>, Vec<u8>, bool)> {
     let host = url.host_str()?;
     let port = url
@@ -386,6 +389,9 @@ async fn curl_fallback(
         .arg(format!(
             "{CURL_META_MARKER}%{{http_code}}\t%{{content_type}}"
         ));
+    if allow_self_signed_tls {
+        cmd.arg("-k");
+    }
     for addr in pinned {
         cmd.arg("--resolve")
             .arg(resolve_entry(host, port, addr.ip()));
@@ -436,14 +442,17 @@ fn apply_char_cap(text: String, max: Option<usize>) -> String {
 
 /// Build the per-request HTTP client via `http_pool::build_http_client_uncached` so
 /// proxy/TLS/trust-root policies apply alongside `Policy::none()` and DNS pinning.
-fn build_client(dns_pin: Option<(String, Vec<SocketAddr>)>) -> Result<reqwest::Client, String> {
+fn build_client(
+    dns_pin: Option<(String, Vec<SocketAddr>)>,
+    skip_tls_verify: bool,
+) -> Result<reqwest::Client, String> {
     let spec = crate::http_pool::HttpClientSpec {
         connect_timeout: Duration::from_secs(web_connect_secs()),
         request_timeout: Some(Duration::from_secs(
             crate::tools::bash::command_max_timeout_secs(),
         )),
         pool_idle_timeout: None,
-        skip_tls_verify: false,
+        skip_tls_verify,
         force_tls12: false,
         user_agent: Some(BROWSER_UA.to_string()),
         follow_redirects: false,

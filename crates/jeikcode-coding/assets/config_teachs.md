@@ -159,13 +159,14 @@ context_window = 128000
 # =============================================================================
 language = "en"                 # 界面语言。未选择时默认 en；选中文写 "zh-CN"
 auto_update = false             # 自动无感后台更新（true=开启, false=关闭）
-auto_update_mins = 30           # 自动更新轮询间隔（单位：分钟，默认 30 分钟）
+auto_update_interval_mins = 30  # 自动更新轮询间隔（单位：分钟，默认 30，范围 5..=1440）
 keep_interrupted_context = true # 中断时保留模型已输出的部分上下文（WebUI / HTTP 回合始终开启）
 
 # =============================================================================
-# 视觉预处理代答 (主模型为纯文本时，转发图片给 VL 模型解析)
+# 辅助模型角色 (视觉预处理代答与 /goal 评估模型)
 # =============================================================================
 # vision_preprocessor_provider = "anthropic/claude-sonnet"
+# evaluator_provider = "openai/gpt-4o-mini"
 
 # =============================================================================
 # 工具链控制 [tools.*]
@@ -174,13 +175,12 @@ keep_interrupted_context = true # 中断时保留模型已输出的部分上下�
 max_timeout_secs = 3600         # 所有 spawn 命令的工具共用硬寿命（秒，默认 3600 = 60 分钟）
 
 [tools.timeouts]
-search_secs = 20                # grep / glob（工作区默认 20s；工作区外自动收口为 10s）
-web_connect_secs = 12           # HTTP connect（Grok 10s +20%）
-web_request_secs = 72           # web_fetch 空闲 / API 整请求（Grok 60s +20%）
+search_secs = 30                # grep / glob（默认 30s）
+web_request_secs = 72           # web_fetch / web_search 最大请求超时（秒）
 mcp_secs = 180                  # MCP 单次调用空闲；有 progress 则等到 max_timeout_secs
 skill_cmd_secs = 40             # skill 模板 !`cmd`
 hook_secs = 30                  # CC hook 默认+封顶
-fs_gate_secs = 36               # 权限门 canonicalize（Grok 30s +20%）
+fs_gate_secs = 36               # 文件路径解析与权限门超时（秒）
 
 # scope=session MCP 进程闲置回收（浏览器类）。切走后距上次 call_tool 的滑动窗口；
 # 探测/tools/list/连接不刷新。仍挂着的 runtime 与正在跑的调用不杀。0 关闭。
@@ -189,6 +189,10 @@ idle_ttl_secs = 600             # 默认 10 分钟
 
 [tools.tool_output]
 no_fold_tools = ["code_explore", "web_search"]
+
+[web_search]
+provider = "exa"                # 联网搜索引擎："exa"（默认，免费/无需 key）或 "duckduckgo"
+# api_key = ""                  # 可选 Exa API Key（环境变量 EXA_API_KEY 优先级更高）
 
 # =============================================================================
 # 网络代理 [network.proxy]

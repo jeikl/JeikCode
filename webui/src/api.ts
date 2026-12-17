@@ -2916,7 +2916,7 @@ export async function postConfigReload(): Promise<void> {
   if (!resp.ok) throw new Error(`config reload failed: ${resp.status}`);
 }
 
-export type NetworkSecurityMode = 'strict' | 'local' | 'custom';
+export type NetworkSecurityMode = 'local' | 'intranet_https' | 'strict' | 'custom';
 
 export interface NetworkPolicyConfig {
   mode: NetworkSecurityMode;
@@ -2926,6 +2926,8 @@ export interface NetworkPolicyConfig {
   allow_cgnat: boolean;
   allow_whitelist: boolean;
   whitelist: string[];
+  require_intranet_https: boolean;
+  require_public_https: boolean;
 }
 
 export interface NetworkSecurityConfig {
@@ -2968,7 +2970,6 @@ export interface RuntimeSettingsConfig {
   };
   tool_timeouts: {
     search_secs: number;
-    web_connect_secs: number;
     web_request_secs: number;
     mcp_secs: number;
     skill_cmd_secs: number;
@@ -3007,8 +3008,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsConfig = {
     max_timeout_secs: 3600,
   },
   tool_timeouts: {
-    search_secs: 20,
-    web_connect_secs: 12,
+    search_secs: 30,
     web_request_secs: 72,
     mcp_secs: 180,
     skill_cmd_secs: 40,

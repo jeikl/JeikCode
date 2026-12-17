@@ -11518,7 +11518,7 @@ html[data-keyboard-open] .chat-landing {
 .ds-netsec-scenario-row {
   align-items: flex-start;
 }
-.cfg-stacked-row {
+.ds-setting-row.cfg-stacked-row {
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
@@ -11589,13 +11589,6 @@ html[data-keyboard-open] .chat-landing {
 .ds-netsec-whitelist-error {
   font-size: 11px;
   color: var(--app-danger, #ef4444);
-}
-@media (max-width: 680px) {
-  .cfg-row-head {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 12px;
-  }
 }
 .ds-switch {
   position: relative;
@@ -11919,9 +11912,85 @@ html[data-keyboard-open] .chat-landing {
   width: 220px;
   max-width: 100%;
 }
-.cfg-role-select {
-  min-width: 220px;
-  max-width: 280px;
+.cfg-role-dropdown {
+  width: 240px;
+  max-width: 100%;
+}
+.cfg-role-dropdown .custom-select-trigger {
+  height: 32px;
+  padding: 0 10px 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.cfg-role-dropdown .custom-select-value {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cfg-role-dropdown .custom-select-dropdown {
+  left: auto;
+  right: 0;
+  width: 280px;
+  max-width: min(300px, calc(100vw - 48px));
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+}
+.cfg-role-dropdown .custom-select-option {
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+.cfg-role-option-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cfg-role-option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cfg-role-option-account {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 400;
+  color: var(--app-secondary-foreground, #9ca3af);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-theme='light'] .cfg-role-dropdown .custom-select-trigger {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+:root[data-theme='light'] .cfg-role-dropdown .custom-select-trigger:hover {
+  border-color: #94a3b8;
+  background: #f8fafc;
+}
+:root[data-theme='light'] .cfg-role-dropdown .custom-select-trigger.open {
+  border-color: #2563eb;
+}
+:root[data-theme='light'] .cfg-role-dropdown .custom-select-dropdown {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+}
+:root[data-theme='light'] .cfg-role-dropdown .custom-select-option:hover {
+  background: #f1f5f9;
+}
+:root[data-theme='light'] .cfg-role-dropdown .custom-select-option.selected {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+:root[data-theme='light'] .cfg-role-option-account {
+  color: #64748b;
 }
 .cfg-clear-btn {
   height: 30px;
@@ -13430,6 +13499,10 @@ html[data-keyboard-open] .chat-landing {
   border-radius: var(--corner-radius-medium);
   box-shadow: 0 4px 12px rgba(0,0,0,0.3);
   overflow: hidden;
+}
+.custom-select-dropdown.is-up {
+  top: auto;
+  bottom: calc(100% + 4px);
 }
 .custom-select-option {
   display: flex;
@@ -16437,8 +16510,14 @@ html[data-keyboard-open] .chat-landing {
     gap: 8px 10px;
     padding: 10px 2px;
   }
+  .ds-setting-row.cfg-stacked-row {
+    flex-direction: column;
+    align-items: stretch;
+    flex-wrap: nowrap;
+    gap: 10px;
+  }
   .ds-setting-info {
-    flex: 1 1 100px;
+    flex: 1 1 140px;
     min-width: 0;
   }
   .ds-setting-control {
@@ -16448,6 +16527,56 @@ html[data-keyboard-open] .chat-landing {
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: 6px;
+  }
+  .ds-seg-group {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .cfg-row-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .cfg-row-head > .ds-setting-info {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+  .cfg-row-head > .ds-setting-control {
+    width: 100%;
+    margin-inline-start: 0;
+    justify-content: flex-start;
+  }
+  .cfg-row-head .cfg-tool-picker,
+  .cfg-row-head .cfg-chip-input-row {
+    width: 100%;
+  }
+  .cfg-row-head .cfg-tool-combobox {
+    flex: 1 1 0%;
+    min-width: 0;
+  }
+  .cfg-row-head .cfg-tool-picker-input {
+    width: 100%;
+    min-width: 0;
+  }
+  .cfg-row-head .cfg-tool-picker-menu {
+    width: 100%;
+    min-width: 200px;
+  }
+  .model-roles-card .ds-setting-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .model-roles-card .ds-setting-info {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+  .model-roles-card .ds-setting-control,
+  .model-roles-card .cfg-role-dropdown,
+  .model-roles-card .cfg-role-dropdown .custom-select-dropdown {
+    width: 100%;
+    max-width: 100%;
+    margin-inline-start: 0;
   }
   .ds-seg-item {
     padding: 4px 8px;
@@ -16848,6 +16977,19 @@ html[data-keyboard-open] .chat-landing {
     background: var(--app-primary-background);
     z-index: 25;
     padding-top: 8px;
+  }
+}
+
+@media (max-width: 520px) {
+  .ds-setting-control.cfg-control-pair {
+    width: 100%;
+    margin-inline-start: 0;
+    justify-content: flex-start;
+  }
+  .ds-setting-control.cfg-control-pair .cfg-input-md {
+    flex: 1 1 0%;
+    width: auto;
+    min-width: 0;
   }
 }
 

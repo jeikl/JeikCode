@@ -1004,3 +1004,196 @@ async fn streamed_long_tool_round_emits_perceived_tps() {
         "steady streamed long tool call must emit Usage.output_tps"
     );
 }
+
+/// 正文或工具流中切入“超大工具调用准备期”（长静默超过 `streaming` 但小于 `transition`）时，
+/// 必须自动跃迁到 `Transition` 使用 `transition` 预算兜底，不得被更短的流式空闲窗口 B 误杀。
+#[tokio::test(start_paused = true)]
+async fn text_then_long_tool_prepare_uses_transition_budget() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use futures::StreamExt;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+    use jeikcode_kernel::stream::ProviderError;
+    use jeikcode_kernel::timeouts::TimeoutPolicy;
+    use jeikcode_kernel::tool::ToolCall;
+
+    struct TextPauseToolProvider(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl LlmProvider for TextPauseToolProvider {
+        fn model_name(&self) -> &str {
+            "text-pause-tool"
+        }
+        fn context_window(&self) -> u32 {
+            0
+        }
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[jeikcode_kernel::tool::ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // 先输出正文，再静默 90ms（> streaming 40ms，但 < transition 160ms）准备工具调用
+                let delayed_tool = futures::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "call_big_1".into(),
+                        name: "noop_tool".into(),
+                        arguments: "{}".into(),
+                    })
+                });
+                let tail = futures::stream::once(async { StreamEvent::Done { truncated: false } });
+                Ok(Box::pin(
+                    futures::stream::once(async { StreamEvent::TextDelta("preparing ".into()) })
+                        .chain(delayed_tool)
+                        .chain(tail),
+                ))
+            } else {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("done".into()),
+                    StreamEvent::Done { truncated: false },
+                ])))
+            }
+        }
+    }
+
+    let mut policy = TimeoutPolicy::unbounded();
+    policy.ttft = Some(Duration::from_millis(40));
+    policy.streaming = Some(Duration::from_millis(40));
+    policy.transition = Some(Duration::from_millis(160));
+
+    let provider = Arc::new(TextPauseToolProvider(std::sync::atomic::AtomicUsize::new(
+        0,
+    )));
+    let mut handle = Agent::builder()
+        .provider(provider.clone())
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .timeouts(policy)
+        .build()
+        .spawn();
+
+    handle.commands.send(send("go")).unwrap();
+    let mut saw_retry = false;
+    let mut text = String::new();
+    let mut completed = false;
+    while let Some(ev) = handle.events.recv().await {
+        match ev {
+            AgentEvent::TextDelta(t) => text.push_str(&t),
+            AgentEvent::SystemNotice { .. } => saw_retry = true,
+            AgentEvent::TurnComplete { .. } => {
+                completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(completed);
+    assert!(!saw_retry, "长准备期不应误触发 B 超时重连");
+    assert_eq!(
+        provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "首轮工具完成后进入第二轮收尾，不应因 90ms 停顿重发首轮"
+    );
+    assert_eq!(text, "preparing done");
+}
+
+/// 当 `streaming < transition` 且正文输出后永久卡死时，`Transition` 不得重置起算点叠加成 `B + A`，
+/// 总耗时应落在 `A`（120ms）附近；且若 `transition = None`（配置为 0），则直接按 `B`（50ms）超时，不得回落到 `ttft`。
+#[tokio::test(start_paused = true)]
+async fn streaming_transition_respects_exact_cap_and_zero_disable() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use futures::StreamExt;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+    use jeikcode_kernel::stream::ProviderError;
+    use jeikcode_kernel::timeouts::TimeoutPolicy;
+
+    struct TextThenStallProvider(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl LlmProvider for TextThenStallProvider {
+        fn model_name(&self) -> &str {
+            "text-stall"
+        }
+        fn context_window(&self) -> u32 {
+            0
+        }
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[jeikcode_kernel::tool::ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(Box::pin(
+                    futures::stream::once(async { StreamEvent::TextDelta("start".into()) })
+                        .chain(futures::stream::pending()),
+                ))
+            } else {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("recovered".into()),
+                    StreamEvent::Done { truncated: false },
+                ])))
+            }
+        }
+    }
+
+    // (1) B=40ms, A=120ms：首次超时应在 ~120ms 附近（非 40+120=160ms）
+    let mut policy = TimeoutPolicy::unbounded();
+    policy.ttft = Some(Duration::from_millis(40));
+    policy.streaming = Some(Duration::from_millis(40));
+    policy.transition = Some(Duration::from_millis(120));
+
+    let provider = Arc::new(TextThenStallProvider(std::sync::atomic::AtomicUsize::new(
+        0,
+    )));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .timeouts(policy)
+        .build()
+        .spawn();
+    let started = tokio::time::Instant::now();
+    handle.commands.send(send("go")).unwrap();
+    while let Some(ev) = handle.events.recv().await {
+        if matches!(ev, AgentEvent::TurnComplete { .. }) {
+            break;
+        }
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(115) && elapsed < Duration::from_millis(150),
+        "streaming->transition should cap at exact transition 120ms without stacking: {elapsed:?}"
+    );
+
+    // (2) transition=None (0 关闭), ttft=200ms, streaming=50ms：不得借用 ttft 延长到 200ms
+    let mut no_trans = TimeoutPolicy::unbounded();
+    no_trans.ttft = Some(Duration::from_millis(200));
+    no_trans.streaming = Some(Duration::from_millis(50));
+    no_trans.transition = None;
+
+    let provider2 = Arc::new(TextThenStallProvider(std::sync::atomic::AtomicUsize::new(
+        0,
+    )));
+    let mut handle2 = Agent::builder()
+        .provider(provider2)
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .timeouts(no_trans)
+        .build()
+        .spawn();
+    let started2 = tokio::time::Instant::now();
+    handle2.commands.send(send("go")).unwrap();
+    while let Some(ev) = handle2.events.recv().await {
+        if matches!(ev, AgentEvent::TurnComplete { .. }) {
+            break;
+        }
+    }
+    let elapsed2 = started2.elapsed();
+    assert!(
+        elapsed2 < Duration::from_millis(100),
+        "disabled transition must use streaming 50ms, not fallback to ttft 200ms: {elapsed2:?}"
+    );
+}

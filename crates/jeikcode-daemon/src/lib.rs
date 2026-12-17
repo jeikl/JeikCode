@@ -26,6 +26,7 @@ fn _isolate_jeikcode_home() {
 }
 
 mod api_config;
+mod api_config_modules;
 mod api_git;
 pub mod api_git_webhook;
 mod api_provider;
@@ -26818,7 +26819,7 @@ async fn reload_mcp_and_live_runtime_status(
     reload_capabilities_and_live_runtime_status(state, true, all_projects, target).await
 }
 
-async fn reload_capabilities_and_live_runtime_status(
+pub(crate) async fn reload_capabilities_and_live_runtime_status(
     state: &AppState,
     reload_mcp: bool,
     all_projects: bool,
@@ -29196,6 +29197,11 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             None
         }
     };
+    let startup_proxy = startup_config
+        .as_ref()
+        .map(|c| c.network.proxy.clone())
+        .unwrap_or_default();
+    jeikcode_config::proxy::apply_process_proxy_config(&startup_proxy);
     // Tool text and upgrade copy in this process follow config.language.
     // A missing choice stays English, matching a fresh install.
     let ui_locale = startup_config
@@ -29576,6 +29582,21 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/api/config/security/network",
             get(api_security::get_network_security).post(api_security::post_network_security),
+        )
+        .route(
+            "/api/config/runtime",
+            get(api_config_modules::get_runtime_settings)
+                .post(api_config_modules::post_runtime_settings),
+        )
+        .route(
+            "/api/config/network",
+            get(api_config_modules::get_network_settings)
+                .post(api_config_modules::post_network_settings),
+        )
+        .route(
+            "/api/config/general",
+            get(api_config_modules::get_general_settings)
+                .post(api_config_modules::post_general_settings),
         )
         .route(
             "/api/system/context-settings",

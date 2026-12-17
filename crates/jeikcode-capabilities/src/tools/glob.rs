@@ -1639,7 +1639,7 @@ mod tests {
         assert_eq!(glob_fixed_max_depth("*.json"), None);
         assert_eq!(
             effective_search_timeout_secs(&d.path().join("../ext"), d.path()),
-            20
+            30
         );
 
         let r = GlobTool

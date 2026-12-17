@@ -56,6 +56,7 @@ pub fn validate_parsed_url(url: &Url, policy: &EffectiveNetworkPolicy) -> Result
     }
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         check_ip_allowed(ip, policy)?;
+        check_scheme_for_ip(url, ip, policy)?;
     }
     Ok(())
 }
@@ -251,6 +252,116 @@ fn is_unconditional_metadata_v4(o: [u8; 4]) -> bool {
     )
 }
 
+/// Return true if `ip` belongs to a non-public / intranet / special-purpose address range
+/// (loopback, RFC1918/ULA private, link-local, CGNAT, metadata, unspecified, reserved, broadcast, multicast).
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            is_unconditional_metadata_v4(o)
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || o[0] >= 240
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+            {
+                return true;
+            }
+            if let Some(embedded) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_non_public_ip(IpAddr::V4(embedded));
+            }
+            false
+        }
+    }
+}
+
+fn check_scheme_for_ip(
+    url: &Url,
+    ip: IpAddr,
+    policy: &EffectiveNetworkPolicy,
+) -> Result<(), String> {
+    let non_public = is_non_public_ip(ip);
+    if policy.require_intranet_https && non_public && url.scheme() != "https" {
+        return Err(format!(
+            "refusing plain `{}` request to intranet target {ip} — policy requires https://",
+            url.scheme()
+        ));
+    }
+    if policy.require_public_https && !non_public && url.scheme() != "https" {
+        return Err(format!(
+            "refusing plain `{}` request to public target {ip} — policy requires https://",
+            url.scheme()
+        ));
+    }
+    Ok(())
+}
+
+/// Validated outbound connection target including optional DNS pinning and intranet TLS policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinningOutcome {
+    pub dns_pin: Option<(String, Vec<SocketAddr>)>,
+    /// True only when all validated target IPs are intranet addresses, the URL scheme is
+    /// `https`, and `policy.allow_intranet_self_signed` permits self-signed/IP certificates.
+    pub allow_self_signed_tls: bool,
+    /// True when the validated target is a non-public intranet IP (literal or resolved).
+    pub is_intranet: bool,
+}
+
+/// Validate the URL's host, enforce scheme rules (e.g. intranet HTTPS), and compute DNS pinning
+/// and per-target intranet TLS verification overrides.
+pub async fn validate_and_pin_target(
+    url: &Url,
+    policy: &EffectiveNetworkPolicy,
+) -> Result<PinningOutcome, String> {
+    validate_parsed_url(url, policy)?;
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| format!("URL has no host: {url}"))?;
+    let clean_host = normalize_host(raw_host);
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        check_ip_allowed(ip, policy)?;
+        check_scheme_for_ip(url, ip, policy)?;
+        let is_intranet = is_non_public_ip(ip);
+        let allow_self_signed_tls =
+            policy.allow_intranet_self_signed && is_intranet && url.scheme() == "https";
+        return Ok(PinningOutcome {
+            dns_pin: None,
+            allow_self_signed_tls,
+            is_intranet,
+        });
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for `{clean_host}`: {e}"))?
+        .collect();
+    let pinned = validate_resolved_addrs(clean_host, addrs, policy)?;
+    for addr in &pinned {
+        check_scheme_for_ip(url, addr.ip(), policy)?;
+    }
+    let all_intranet = !pinned.is_empty() && pinned.iter().all(|addr| is_non_public_ip(addr.ip()));
+    let allow_self_signed_tls =
+        policy.allow_intranet_self_signed && all_intranet && url.scheme() == "https";
+    Ok(PinningOutcome {
+        dns_pin: Some((clean_host.to_string(), pinned)),
+        allow_self_signed_tls,
+        is_intranet: all_intranet,
+    })
+}
+
 /// Validate the URL's host and return DNS pinning info `Some((clean_host, addrs))` for
 /// hostnames, or `None` for literal IP hosts (which need no DNS pinning).
 ///
@@ -260,22 +371,9 @@ pub async fn validate_and_pin_host(
     url: &Url,
     policy: &EffectiveNetworkPolicy,
 ) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
-    validate_parsed_url(url, policy)?;
-    let raw_host = url
-        .host_str()
-        .ok_or_else(|| format!("URL has no host: {url}"))?;
-    let clean_host = normalize_host(raw_host);
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        check_ip_allowed(ip, policy)?;
-        return Ok(None);
-    }
-    let port = url.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+    validate_and_pin_target(url, policy)
         .await
-        .map_err(|e| format!("DNS resolution failed for `{clean_host}`: {e}"))?
-        .collect();
-    validate_resolved_addrs(clean_host, addrs, policy)
-        .map(|pinned| Some((clean_host.to_string(), pinned)))
+        .map(|outcome| outcome.dns_pin)
 }
 
 /// Pure helper to validate resolved socket addresses (rejects empty and mixed-safe sets).
@@ -319,6 +417,10 @@ mod tests {
 
     fn local() -> EffectiveNetworkPolicy {
         NetworkPolicyConfig::local_default().effective()
+    }
+
+    fn intranet_https() -> EffectiveNetworkPolicy {
+        NetworkPolicyConfig::intranet_https_default().effective()
     }
 
     #[test]
@@ -396,6 +498,8 @@ mod tests {
             allow_cgnat: true,
             allow_whitelist: false,
             whitelist: Vec::new(),
+            require_intranet_https: false,
+            require_public_https: false,
         }
         .effective();
         assert!(check_ip_allowed("169.254.1.2".parse().unwrap(), &p).is_ok());
@@ -423,6 +527,8 @@ mod tests {
                 "169.254.0.0/16".into(),
                 "::1".into(),
             ],
+            require_intranet_https: false,
+            require_public_https: false,
         }
         .effective();
         assert!(check_ip_allowed("192.168.1.5".parse().unwrap(), &p).is_ok());
@@ -461,5 +567,134 @@ mod tests {
             "100.100.100.200:443".parse().unwrap(),
         ];
         assert!(validate_resolved_addrs("example.com", mixed, &local()).is_err());
+    }
+
+    #[tokio::test]
+    async fn intranet_https_blocks_plain_http_intranet_allows_https_with_self_signed_flag() {
+        let policy = intranet_https();
+        // Public endpoints allow both HTTP and HTTPS without bypassing TLS CA verification.
+        assert!(validate_url("http://example.com", &policy).is_ok());
+        assert!(validate_url("https://example.com", &policy).is_ok());
+        let public_ip_url = Url::parse("https://1.1.1.1/").unwrap();
+        let public_outcome = validate_and_pin_target(&public_ip_url, &policy)
+            .await
+            .unwrap();
+        assert!(!public_outcome.is_intranet);
+        assert!(!public_outcome.allow_self_signed_tls);
+
+        // Plain HTTP to intranet targets is rejected.
+        for plain in [
+            "http://127.0.0.1:11434/v1",
+            "http://192.168.1.50/v1",
+            "http://10.0.0.5/api",
+            "http://100.64.0.5:8080/",
+            "http://[::1]:11434/v1",
+        ] {
+            assert!(
+                validate_url(plain, &policy).is_err(),
+                "intranet_https must reject plain HTTP intranet target {plain}"
+            );
+        }
+
+        // Plain HTTP to a hostname resolving to loopback is also rejected at DNS pin time.
+        let localhost_http = Url::parse("http://localhost:11434/v1").unwrap();
+        assert!(validate_and_pin_target(&localhost_http, &policy)
+            .await
+            .is_err());
+
+        // HTTPS to intranet targets succeeds with allow_self_signed_tls enabled.
+        for https_target in [
+            "https://127.0.0.1:11434/v1",
+            "https://192.168.1.50/v1",
+            "https://10.0.0.5/api",
+            "https://100.64.0.5:8080/",
+            "https://[::1]:11434/v1",
+        ] {
+            let u = Url::parse(https_target).unwrap();
+            let outcome = validate_and_pin_target(&u, &policy)
+                .await
+                .unwrap_or_else(|e| panic!("expected {https_target} to be allowed: {e}"));
+            assert!(outcome.is_intranet);
+            assert!(outcome.allow_self_signed_tls);
+        }
+
+        // Link-local & cloud metadata remain blocked even over HTTPS.
+        assert!(validate_url("https://169.254.169.254/latest", &policy).is_err());
+        assert!(validate_url("https://169.254.1.1/", &policy).is_err());
+        assert!(validate_url("https://[fe80::1]/", &policy).is_err());
+        assert!(validate_url("https://metadata.google.internal/", &policy).is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_require_public_https_and_intranet_https_enforce_independently() {
+        // Custom with public HTTPS enforced, intranet HTTP still allowed.
+        let pub_https = NetworkPolicyConfig {
+            mode: NetworkSecurityMode::Custom,
+            allow_loopback: true,
+            allow_private: true,
+            allow_link_local: false,
+            allow_cgnat: false,
+            allow_whitelist: false,
+            whitelist: Vec::new(),
+            require_intranet_https: false,
+            require_public_https: true,
+        }
+        .effective();
+
+        assert!(validate_url("http://1.1.1.1/api", &pub_https).is_err());
+        assert!(validate_url("http://[::ffff:1.1.1.1]/api", &pub_https).is_err());
+        let pub_outcome =
+            validate_and_pin_target(&Url::parse("https://1.1.1.1/").unwrap(), &pub_https)
+                .await
+                .unwrap();
+        assert!(!pub_outcome.is_intranet);
+        assert!(!pub_outcome.allow_self_signed_tls);
+
+        let local_outcome = validate_and_pin_target(
+            &Url::parse("http://127.0.0.1:11434/v1").unwrap(),
+            &pub_https,
+        )
+        .await
+        .unwrap();
+        assert!(local_outcome.is_intranet);
+        assert!(!local_outcome.allow_self_signed_tls);
+
+        // Custom with both intranet HTTPS & public HTTPS enforced.
+        let both_https = NetworkPolicyConfig {
+            mode: NetworkSecurityMode::Custom,
+            allow_loopback: true,
+            allow_private: true,
+            allow_link_local: false,
+            allow_cgnat: false,
+            allow_whitelist: false,
+            whitelist: Vec::new(),
+            require_intranet_https: true,
+            require_public_https: true,
+        }
+        .effective();
+
+        assert!(validate_url("http://127.0.0.1:11434/v1", &both_https).is_err());
+        assert!(validate_url("http://1.1.1.1/api", &both_https).is_err());
+        let local_https = validate_and_pin_target(
+            &Url::parse("https://127.0.0.1:11434/v1").unwrap(),
+            &both_https,
+        )
+        .await
+        .unwrap();
+        assert!(local_https.is_intranet);
+        assert!(local_https.allow_self_signed_tls);
+        let pub_https_out =
+            validate_and_pin_target(&Url::parse("https://1.1.1.1/").unwrap(), &both_https)
+                .await
+                .unwrap();
+        assert!(!pub_https_out.is_intranet);
+        assert!(!pub_https_out.allow_self_signed_tls);
+
+        // Custom mixed DNS result stays CA-strict on HTTPS and rejects HTTP when either rule applies.
+        let mixed = vec![
+            "1.1.1.1:80".parse().unwrap(),
+            "192.168.1.5:80".parse().unwrap(),
+        ];
+        assert!(validate_resolved_addrs("dual.example", mixed, &both_https).is_ok());
     }
 }

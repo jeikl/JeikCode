@@ -3,7 +3,7 @@ export function canSyncNetworkSecurity(dirty: boolean, saving: boolean): boolean
   return !dirty && !saving;
 }
 
-export type SecurityMode = 'strict' | 'local' | 'custom';
+export type SecurityMode = 'local' | 'intranet_https' | 'strict' | 'custom';
 
 export interface PolicyShape {
   mode: SecurityMode;
@@ -13,6 +13,8 @@ export interface PolicyShape {
   allow_cgnat: boolean;
   allow_whitelist: boolean;
   whitelist: string[];
+  require_intranet_https: boolean;
+  require_public_https: boolean;
 }
 
 export function isValidIpv4(raw: string): boolean {
@@ -119,9 +121,11 @@ export function applySecurityPresetMode(current: PolicyShape, mode: SecurityMode
       allow_cgnat: false,
       allow_whitelist: false,
       whitelist,
+      require_intranet_https: false,
+      require_public_https: false,
     };
   }
-  if (mode === 'local') {
+  if (mode === 'local' || mode === 'intranet_https') {
     return {
       mode,
       allow_loopback: true,
@@ -130,6 +134,8 @@ export function applySecurityPresetMode(current: PolicyShape, mode: SecurityMode
       allow_cgnat: true,
       allow_whitelist: false,
       whitelist,
+      require_intranet_https: mode === 'intranet_https',
+      require_public_https: false,
     };
   }
   return {
@@ -141,7 +147,10 @@ export function applySecurityPresetMode(current: PolicyShape, mode: SecurityMode
 
 export function clonePolicyShape(raw: Partial<PolicyShape> | undefined, fallback: PolicyShape): PolicyShape {
   const mode: SecurityMode =
-    raw?.mode === 'strict' || raw?.mode === 'local' || raw?.mode === 'custom'
+    raw?.mode === 'local' ||
+    raw?.mode === 'intranet_https' ||
+    raw?.mode === 'strict' ||
+    raw?.mode === 'custom'
       ? raw.mode
       : fallback.mode;
   const whitelist = sanitizeWhitelist(raw?.whitelist ?? fallback.whitelist);
@@ -153,6 +162,8 @@ export function clonePolicyShape(raw: Partial<PolicyShape> | undefined, fallback
     allow_cgnat: raw?.allow_cgnat ?? fallback.allow_cgnat,
     allow_whitelist: raw?.allow_whitelist ?? fallback.allow_whitelist,
     whitelist,
+    require_intranet_https: raw?.require_intranet_https ?? fallback.require_intranet_https,
+    require_public_https: raw?.require_public_https ?? fallback.require_public_https,
   };
   return mode === 'custom' ? base : applySecurityPresetMode(base, mode);
 }

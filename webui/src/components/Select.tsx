@@ -5,6 +5,7 @@ export interface SelectOption<T extends string> {
   value: T;
   label: ComponentChildren;
   selectedLabel?: ComponentChildren;
+  title?: string;
 }
 
 export function Select<T extends string>({
@@ -13,18 +14,21 @@ export function Select<T extends string>({
   onChange,
   class: className,
   disabled,
+  ariaLabel,
 }: {
   value: T;
   options: SelectOption<T>[];
   onChange: (v: T) => void;
   class?: string;
   disabled?: boolean;
+  ariaLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const [dropUp, setDropUp] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const selected = options.find((o) => o.value === value);
 
-  // Click outside to close
+  // Click outside or Escape to close without dismissing outer settings modal.
   useEffect(() => {
     if (!open) return;
     const handler = (e: MouseEvent) => {
@@ -32,17 +36,45 @@ export function Select<T extends string>({
         setOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handler);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
   }, [open]);
+
+  const toggleOpen = () => {
+    if (disabled) return;
+    if (!open && ref.current) {
+      const rect = ref.current.getBoundingClientRect();
+      const scrollParent = ref.current.closest('.system-settings-content, .modal-body, .modal-content');
+      const bounds = scrollParent ? scrollParent.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+      const spaceBelow = bounds.bottom - rect.bottom;
+      const spaceAbove = rect.top - bounds.top;
+      setDropUp(spaceBelow < 220 && spaceAbove > spaceBelow);
+    }
+    setOpen((prev) => !prev);
+  };
 
   return (
     <div ref={ref} class={'custom-select' + (className ? ' ' + className : '')}>
       <button
         type="button"
         class={'custom-select-trigger' + (open ? ' open' : '')}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={selected?.title}
         disabled={disabled}
-        onClick={() => !disabled && setOpen(!open)}
+        onClick={toggleOpen}
       >
         <span class="custom-select-value">{selected?.selectedLabel ?? selected?.label ?? value}</span>
         <svg class="custom-select-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none"
@@ -51,10 +83,13 @@ export function Select<T extends string>({
         </svg>
       </button>
       {open && (
-        <div class="custom-select-dropdown">
+        <div class={'custom-select-dropdown' + (dropUp ? ' is-up' : '')} role="listbox" aria-label={ariaLabel}>
           {options.map((o) => (
             <div
               key={o.value}
+              role="option"
+              aria-selected={o.value === value}
+              title={o.title}
               class={'custom-select-option' + (o.value === value ? ' selected' : '')}
               onClick={() => {
                 onChange(o.value);

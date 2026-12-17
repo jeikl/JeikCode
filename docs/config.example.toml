@@ -9,14 +9,16 @@
 language = "en"
 default_provider = "deepseek"
 
-# ---- 自动更新 / 自动提交（顶层键，必须在任何 [表] 之前）----
-# auto_update: 默认 false。为 true 时每小时轮询新版本并预暂存，下次启动时应用。
-# /upgrade 仍可手动。源码/自建二进制不建议开启（会覆盖本地构建）。
-# auto_commit: 每轮 agent 结束后自动提交改动的文件（仅在 git 仓库内生效）
+# ---- 自动更新 / 中断与全局默认 ----
+# auto_update: 默认 false。为 true 时按 auto_update_interval_mins 轮询新版本并预暂存。
+# /upgrade 仍可手动触发。源码/自建二进制不建议开启。
 auto_update = false
-auto_commit = false
+auto_update_interval_mins = 30
 # Ctrl-C / 取消回合时保留已产生的部分上下文（true=保留，false=回滚该回合）
 keep_interrupted_context = true
+# 辅助模型角色（可选）：
+# vision_preprocessor_provider = "claude-3-7-sonnet"
+# evaluator_provider = "o3-mini"
 
 # =============================================================================
 # Provider 示例
@@ -173,28 +175,22 @@ mode = "follow_system"
 # 短句也算。再叠加「同一工具+同一参数+同一成败+同一可见结果」。第 2、第 3 轮提醒
 # 「你死循环了，请你重新思考你的动作。」，第 4 轮停止。两边思考和正文都空的纯工具轮
 # 不走回声（避免误杀轮询），仍走上面的 3/4 精确守卫和 6 轮粗粒度签名熔断。
-# goal 另有独立轮次/墙钟上限（默认 200 轮、7200 秒；0 均表示不设上限）：
-#   JEIKCODE_GOAL_MAX_ROUNDS=200
-#   JEIKCODE_GOAL_MAX_DURATION_SECS=7200
-# 内嵌 code_review 在父回合等待期间有自己的默认保险（200 轮/900 秒），均可覆盖，0 为关闭：
-#   JEIKCODE_REVIEW_MAX_ROUNDS=200
-#   JEIKCODE_REVIEW_MAX_DURATION_SECS=900
+# goal 默认不设硬上限，也可通过环境变量按需限制（0 均表示不设上限）：
+#   JEIKCODE_GOAL_MAX_ROUNDS=0
+#   JEIKCODE_GOAL_MAX_DURATION_SECS=0
 
 # =============================================================================
 # Coding 运行时、请求超时与自动压缩阈值
 # =============================================================================
 [coding]
-connect_timeout_secs = 10
+connect_timeout_secs = 10 # 模型通信、web_fetch 与 web_search 共用的 TCP/TLS 建连超时
 open_timeout_secs = 180
 ttft_secs = 180
 transition_secs = 360
 streaming_sliding_secs = 360
 first_token_timeout_retries = 6
-# 当输入达到模型上下文预算的该比例时触发自动压缩（默认 0.88；>= 1.0 表示关闭比例自动压缩）。
-# 可在 TUI 中通过 `/compact threshold <值>` 热更新并持久化。
+# 当输入达到模型上下文预算的该比例时触发自动压缩（默认 0.88；可在 WebUI 设置或 /compact threshold 调整）。
 compact_threshold = 0.88
-# 可选：固定 token 上限（如 350000，相当于 350k）。设置后与 compact_threshold 取更严格（更早触发）的一方。
-# compact_max_tokens = 350000
 
 # 工具输出由模型上下文窗口自适应动态预算控制，超出阈值时自动折叠并存成 artifact，
 # 模型可用 read(path="artifact://<id>") 工具按行/关键词取回全文（全量不丢失）。
@@ -203,23 +199,16 @@ compact_threshold = 0.88
 #   read_file 本地单页：< 256K 按 (W / 236K)^0.28 连续缩放在 500～850 行 / 28～46 KiB，>= 256K 封顶 900 行 / 50 KiB（artifact:// 回读固定 250 行 / 24 KiB）并跳过折叠
 #   终端 bash 与 grep 目录直通线：保持保守双档（<= 64K 为 16 KiB，其余 20 KiB）
 # 环境变量 JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES 可在需要时显式覆盖折叠字节阈值。
-# 命令类工具共用硬寿命：bash / git clone / web_fetch curl 回退 / parallel_edit 构建探测。
-# max_timeout_secs = 从启动算子进程最长活多久，到点才杀（bash 保留已有输出）。
-# silent_kill_secs 是短命令复查间隔（默认 60）：
-# 到点只体检，pager/REPL/TUI 与前台常驻服务才杀；安静等待一直跑到退出或 max_timeout_secs。
-# 编译/测试族跳过复查，等到 max_timeout_secs；0 关闭复查。
+# 命令类工具共用硬寿命（bash / git clone / web_fetch curl 回退）：
+# max_timeout_secs = 从启动算子进程最长活多久，到点才杀（默认 3600 = 60 分钟）。
 [tools.bash]
 max_timeout_secs = 3600
-silent_kill_secs = 60
-second_levell_secs = 120        # 自动升档后的空闲窗口
-long_bash_command_keyword = []  # 额外长任务关键字；覆盖内置短分类；actions 默认会话 sidecar，global=true 才写盘
 
 # 短超时：进程内搜索 / HTTP / skill !cmd / hooks / 权限门文件系统。
 # 不是上面的命令硬寿命。缺省即下列推荐值。
 [tools.timeouts]
-search_secs = 20          # grep / glob 遍历（工作区内默认 20s，工作区外 10s）
-web_connect_secs = 12     # HTTP 建连（web_fetch）
-web_request_secs = 72     # web_fetch 空闲 / web_search 整请求；慢但在传的下载不杀
+search_secs = 30          # grep / glob 遍历（默认 30s）
+web_request_secs = 72     # web_fetch / web_search 最大请求超时（秒）
 mcp_secs = 180            # MCP 缺省；mcp.json timeout_ms 优先，封顶仍是 max_timeout_secs
 skill_cmd_secs = 40
 hook_secs = 30
@@ -261,10 +250,10 @@ auto_update_marketplaces = true
 # =============================================================================
 [web_search]
 provider = "exa"
+# api_key = ""                  # 可选 Exa API 密钥（环境变量 EXA_API_KEY 优先级更高）
 
 [ui]
 theme = "auto"
-auto_copy_on_select = false
 auto_copy_code_blocks = false
 ai_session_naming = true
 terminal_status_glyph = true

@@ -2656,42 +2656,57 @@ export function mockApiPlugin(): Plugin {
             desktop_settings: mockSettingsStore.desktopSettings,
             models: [
               {
-                id: 'gemini-2.5-pro',
-                name: 'gemini-2.5-pro',
                 provider: 'gemini-2.5-pro',
-                type: 'gemini',
+                model: 'gemini-2.5-pro',
+                provider_type: 'gemini',
+                account: 'google-default',
                 supports_vision: true,
                 context_window: 1000000,
-                max_output_tokens: 65536,
+                max_tokens: 65536,
                 effort_applicable: true,
                 reasoning_effort: 'high',
                 reasoning_levels: ['off', 'low', 'medium', 'high'],
                 is_default: true,
               },
               {
-                id: 'claude-3-7-sonnet',
-                name: 'claude-3-7-sonnet',
                 provider: 'claude-3-7-sonnet',
-                type: 'anthropic',
+                model: 'claude-3-7-sonnet-20250219',
+                provider_type: 'anthropic',
+                account: 'anthropic-primary',
                 supports_vision: true,
                 context_window: 200000,
-                max_output_tokens: 64000,
+                max_tokens: 64000,
                 effort_applicable: true,
                 reasoning_effort: 'medium',
                 reasoning_levels: ['low', 'medium', 'high'],
+                is_default: false,
               },
               {
-                id: 'openkodo/deepseek-v4.1-flash-0820-preview',
-                name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                provider: 'o3-mini',
+                model: 'o3-mini',
+                provider_type: 'openai',
+                account: 'openai-default',
+                supports_vision: false,
+                context_window: 200000,
+                max_tokens: 100000,
+                effort_applicable: true,
+                reasoning_effort: 'high',
+                reasoning_levels: ['low', 'medium', 'high'],
+                is_default: false,
+              },
+              {
                 provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
                 display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
-                type: 'openai',
+                model: 'deepseek-v4.1-flash-0820-preview',
+                provider_type: 'openai',
+                account: 'openai-default',
                 supports_vision: true,
                 context_window: 1000000,
-                max_output_tokens: 65536,
+                max_tokens: 65536,
                 effort_applicable: true,
                 reasoning_effort: 'max',
                 reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+                is_default: false,
               },
             ],
             health: {
@@ -2712,48 +2727,64 @@ export function mockApiPlugin(): Plugin {
             providers: [
               {
                 name: 'gemini-2.5-pro',
-                model_id: 'gemini-2.5-pro',
+                model: 'gemini-2.5-pro',
                 type: 'gemini',
                 base_url: 'https://generativelanguage.googleapis.com',
+                has_api_key: true,
+                requires_login: false,
                 context_window: 1000000,
-                max_output_tokens: 65536,
+                max_tokens: 65536,
                 supports_vision: true,
                 reasoning_effort: 'high',
                 reasoning_history: 'include',
                 account: 'google-default',
+                skip_tls_verify: false,
                 is_default: true,
               },
               {
                 name: 'claude-3-7-sonnet',
-                model_id: 'claude-3-7-sonnet-20250219',
+                model: 'claude-3-7-sonnet-20250219',
                 type: 'anthropic',
                 base_url: 'https://api.anthropic.com',
+                has_api_key: true,
+                requires_login: false,
                 context_window: 200000,
-                max_output_tokens: 64000,
+                max_tokens: 64000,
                 supports_vision: true,
                 reasoning_effort: 'medium',
                 account: 'anthropic-primary',
+                skip_tls_verify: false,
+                is_default: false,
               },
               {
                 name: 'o3-mini',
-                model_id: 'o3-mini',
+                model: 'o3-mini',
                 type: 'openai',
+                has_api_key: true,
+                requires_login: false,
                 context_window: 200000,
-                max_output_tokens: 100000,
+                max_tokens: 100000,
+                supports_vision: false,
                 reasoning_effort: 'high',
                 account: 'openai-default',
+                skip_tls_verify: false,
+                is_default: false,
               },
               {
                 name: 'openkodo/deepseek-v4.1-flash-0820-preview',
                 display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
-                model_id: 'deepseek-v4.1-flash-0820-preview',
+                model: 'deepseek-v4.1-flash-0820-preview',
                 type: 'openai',
                 base_url: 'https://api.openai.com/v1',
+                has_api_key: true,
+                requires_login: false,
                 context_window: 1000000,
-                max_output_tokens: 65536,
+                max_tokens: 65536,
                 supports_vision: true,
                 reasoning_effort: 'max',
                 account: 'openai-default',
+                skip_tls_verify: false,
+                is_default: false,
               },
             ],
             accounts: [
@@ -2776,7 +2807,7 @@ export function mockApiPlugin(): Plugin {
                 has_api_key: true,
               },
             ],
-            language: 'zh',
+            language: 'zh-CN',
             github_logo: mockSettingsStore.generalConfigSettings.github_logo,
             auto_git_sync: true,
           });
@@ -2786,55 +2817,57 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/models') {
           return sendJson([
             {
-              id: 'gemini-2.5-pro',
-              name: 'gemini-2.5-pro',
               provider: 'gemini-2.5-pro',
-              type: 'gemini',
+              model: 'gemini-2.5-pro',
+              provider_type: 'gemini',
+              account: 'google-default',
               supports_vision: true,
               context_window: 1000000,
-              max_output_tokens: 65536,
+              max_tokens: 65536,
               effort_applicable: true,
               reasoning_effort: 'high',
               reasoning_levels: ['off', 'low', 'medium', 'high'],
               is_default: true,
             },
             {
-              id: 'claude-3-7-sonnet',
-              name: 'claude-3-7-sonnet',
               provider: 'claude-3-7-sonnet',
-              type: 'anthropic',
+              model: 'claude-3-7-sonnet-20250219',
+              provider_type: 'anthropic',
+              account: 'anthropic-primary',
               supports_vision: true,
               context_window: 200000,
-              max_output_tokens: 64000,
+              max_tokens: 64000,
               effort_applicable: true,
               reasoning_effort: 'medium',
               reasoning_levels: ['low', 'medium', 'high'],
+              is_default: false,
             },
             {
-              id: 'o3-mini',
-              name: 'o3-mini',
               provider: 'o3-mini',
-              type: 'openai',
+              model: 'o3-mini',
+              provider_type: 'openai',
+              account: 'openai-default',
               supports_vision: false,
               context_window: 200000,
-              max_output_tokens: 100000,
+              max_tokens: 100000,
               effort_applicable: true,
               reasoning_effort: 'high',
               reasoning_levels: ['low', 'medium', 'high'],
+              is_default: false,
             },
             {
-              id: 'openkodo/deepseek-v4.1-flash-0820-preview',
-              name: 'openkodo/deepseek-v4.1-flash-0820-preview',
               provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
               display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              model: 'deepseek-v4.1-flash-0820-preview',
+              provider_type: 'openai',
               account: 'openai-default',
-              type: 'openai',
               supports_vision: true,
               context_window: 1000000,
-              max_output_tokens: 65536,
+              max_tokens: 65536,
               effort_applicable: true,
               reasoning_effort: 'max',
               reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+              is_default: false,
             },
           ]);
         }
@@ -3217,15 +3250,32 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/system/desktop-settings') {
           if (req.method === 'POST') {
             void readJsonBody(req).then((body) => {
-              mockSettingsStore.desktopSettings = {
-                ...mockSettingsStore.desktopSettings,
-                ...body,
-              };
+              const cur = { ...mockSettingsStore.desktopSettings, ...body };
+              cur.close_action = cur.close_action === 'tray' || cur.close_action === 'quit' ? cur.close_action : 'ask';
+              cur.agent_mode_policy = cur.agent_mode_policy === 'global' ? 'global' : 'memory';
+              cur.agent_global_mode =
+                cur.agent_global_mode === 'plan' ||
+                cur.agent_global_mode === 'accept_edits' ||
+                cur.agent_global_mode === 'bypass'
+                  ? cur.agent_global_mode
+                  : 'build';
+              cur.process_display_mode = cur.process_display_mode === 'full' ? 'full' : 'key_details';
+              cur.theme = cur.theme === 'light' || cur.theme === 'dark' ? cur.theme : 'system';
+              cur.chat_modified_file_action = cur.chat_modified_file_action === 'diff' ? 'diff' : 'preview';
+              cur.esc_undo_enabled = typeof cur.esc_undo_enabled === 'boolean' ? cur.esc_undo_enabled : true;
+              cur.header_fold_enabled = Boolean(cur.header_fold_enabled);
+              cur.github_coauthor = typeof cur.github_coauthor === 'boolean' ? cur.github_coauthor : true;
+              cur.runtime_model_switch = Boolean(cur.runtime_model_switch);
+              cur.autostart = Boolean(cur.autostart);
+              cur.hide_taskbar_icon = Boolean(cur.hide_taskbar_icon);
+              cur.hide_taskbar_icon_supported = true;
+              cur.toggle_shortcut = typeof cur.toggle_shortcut === 'string' ? cur.toggle_shortcut.trim() : 'Ctrl+Alt+J';
+              mockSettingsStore.desktopSettings = cur;
               broadcastMockGlobalEvent({
                 type: 'desktop_settings',
                 settings: mockSettingsStore.desktopSettings,
               });
-              sendJson({ ok: true, settings: mockSettingsStore.desktopSettings });
+              sendJson({ success: true, settings: mockSettingsStore.desktopSettings });
             });
             return;
           }
@@ -3303,7 +3353,7 @@ export function mockApiPlugin(): Plugin {
                 type: 'context_settings',
                 settings: mockSettingsStore.contextSettings,
               });
-              sendJson({ ok: true, settings: mockSettingsStore.contextSettings });
+              sendJson({ success: true, settings: mockSettingsStore.contextSettings });
             });
             return;
           }
@@ -3337,34 +3387,72 @@ export function mockApiPlugin(): Plugin {
           if (req.method === 'POST') {
             void readJsonBody(req).then((body) => {
               const cur = mockSettingsStore.runtimeSettings;
-              if (body?.bash && typeof body.bash.max_timeout_secs === 'number') {
+              if (body?.bash && typeof body.bash.max_timeout_secs === 'number' && Number.isFinite(body.bash.max_timeout_secs)) {
                 cur.bash = {
-                  max_timeout_secs: Math.max(10, Number(body.bash.max_timeout_secs) || cur.bash.max_timeout_secs),
+                  max_timeout_secs: Math.max(10, Math.round(body.bash.max_timeout_secs)),
                 };
               }
-              if (body?.tool_timeouts) {
-                cur.tool_timeouts = { ...cur.tool_timeouts, ...body.tool_timeouts };
+              if (body?.tool_timeouts && typeof body.tool_timeouts === 'object') {
+                const keys = [
+                  'search_secs',
+                  'web_request_secs',
+                  'mcp_secs',
+                  'skill_cmd_secs',
+                  'hook_secs',
+                  'fs_gate_secs',
+                ] as const;
+                for (const key of keys) {
+                  const val = body.tool_timeouts[key];
+                  if (typeof val === 'number' && Number.isFinite(val)) {
+                    cur.tool_timeouts[key] = Math.max(1, Math.round(val));
+                  }
+                }
               }
-              if (typeof body?.mcp_session_idle_ttl_secs === 'number') {
+              if (typeof body?.mcp_session_idle_ttl_secs === 'number' && Number.isFinite(body.mcp_session_idle_ttl_secs)) {
                 cur.mcp_session_idle_ttl_secs = Math.max(0, Math.round(body.mcp_session_idle_ttl_secs));
               }
-              if (body?.coding) {
-                const { max_rounds: _drop, ...restCoding } = body.coding;
-                cur.coding = { ...cur.coding, ...restCoding };
+              if (body?.coding && typeof body.coding === 'object') {
+                const secsKeys = [
+                  'connect_timeout_secs',
+                  'open_timeout_secs',
+                  'ttft_secs',
+                  'transition_secs',
+                  'streaming_sliding_secs',
+                ] as const;
+                for (const key of secsKeys) {
+                  const val = body.coding[key];
+                  if (typeof val === 'number' && Number.isFinite(val)) {
+                    cur.coding[key] = Math.max(1, Math.round(val));
+                  }
+                }
+                if (
+                  typeof body.coding.first_token_timeout_retries === 'number' &&
+                  Number.isFinite(body.coding.first_token_timeout_retries)
+                ) {
+                  cur.coding.first_token_timeout_retries = Math.min(
+                    100,
+                    Math.max(0, Math.round(body.coding.first_token_timeout_retries)),
+                  );
+                }
               }
-              if (body?.subagent && typeof body.subagent.max_rounds === 'number') {
+              if (body?.subagent && typeof body.subagent.max_rounds === 'number' && Number.isFinite(body.subagent.max_rounds)) {
                 cur.subagent = {
                   max_rounds: Math.max(0, Math.round(body.subagent.max_rounds)),
                 };
               }
               if (Array.isArray(body?.tool_output_no_fold_tools)) {
-                cur.tool_output_no_fold_tools = body.tool_output_no_fold_tools
-                  .map((s: unknown) => String(s).trim())
-                  .filter(Boolean);
+                cur.tool_output_no_fold_tools = Array.from(
+                  new Set(
+                    body.tool_output_no_fold_tools
+                      .map((s: unknown) => String(s).trim())
+                      .filter(Boolean),
+                  ),
+                );
               }
               if (body?.web_search) {
-                if (body.web_search.provider === 'exa' || body.web_search.provider === 'duckduckgo') {
-                  cur.web_search.provider = body.web_search.provider;
+                if (typeof body.web_search.provider === 'string') {
+                  const lower = body.web_search.provider.trim().toLowerCase();
+                  cur.web_search.provider = lower === 'duckduckgo' || lower === 'ddg' ? 'duckduckgo' : 'exa';
                 }
                 mockSettingsStore.updateWebSearchKey(body.web_search.api_key, body.web_search.clear_api_key);
               }
@@ -3380,7 +3468,17 @@ export function mockApiPlugin(): Plugin {
           if (req.method === 'POST') {
             void readJsonBody(req).then((body) => {
               const cur = mockSettingsStore.networkSettings;
-              if (body?.proxy) cur.proxy = { ...cur.proxy, ...body.proxy };
+              if (body?.proxy && typeof body.proxy === 'object') {
+                const mode = body.proxy.mode;
+                if (mode === 'follow_system' || mode === 'default_proxy' || mode === 'no_proxy') {
+                  cur.proxy.mode = mode;
+                }
+                for (const key of ['http', 'https', 'all', 'no_proxy'] as const) {
+                  if (typeof body.proxy[key] === 'string') {
+                    cur.proxy[key] = body.proxy[key].trim();
+                  }
+                }
+              }
               broadcastMockGlobalEvent({ type: 'config_reloaded' });
               sendJson(cur);
             });
@@ -3396,14 +3494,20 @@ export function mockApiPlugin(): Plugin {
               if (typeof body?.ai_session_naming === 'boolean') cur.ai_session_naming = body.ai_session_naming;
               if (typeof body?.github_logo === 'boolean') cur.github_logo = body.github_logo;
               if (typeof body?.auto_update === 'boolean') cur.auto_update = body.auto_update;
-              if (typeof body?.auto_update_interval_mins === 'number') {
+              if (typeof body?.auto_update_interval_mins === 'number' && Number.isFinite(body.auto_update_interval_mins)) {
                 cur.auto_update_interval_mins = Math.max(5, Math.min(1440, Math.round(body.auto_update_interval_mins)));
               }
               if ('vision_preprocessor_provider' in (body || {})) {
-                cur.vision_preprocessor_provider = body.vision_preprocessor_provider || null;
+                const v = typeof body.vision_preprocessor_provider === 'string'
+                  ? body.vision_preprocessor_provider.trim()
+                  : '';
+                cur.vision_preprocessor_provider = v || null;
               }
               if ('evaluator_provider' in (body || {})) {
-                cur.evaluator_provider = body.evaluator_provider || null;
+                const v = typeof body.evaluator_provider === 'string'
+                  ? body.evaluator_provider.trim()
+                  : '';
+                cur.evaluator_provider = v || null;
               }
               broadcastMockGlobalEvent({ type: 'config_reloaded' });
               sendJson(cur);

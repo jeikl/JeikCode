@@ -13,7 +13,7 @@ pub enum StreamPhase {
     Ttft,
     /// Reasoning tokens are flowing.
     Thinking,
-    /// Reasoning has gone quiet; waiting for the first text or tool token.
+    /// Phase transition or long preparation silence (after thinking, text, or tool output before the next content/tool block).
     Transition,
     /// Text or tool tokens are flowing; sliding window between business tokens.
     Streaming,
@@ -32,7 +32,7 @@ pub struct TimeoutPolicy {
     pub open: Duration,
     /// First business token (thinking, text, or tool). `None` = no TTFT arm.
     pub ttft: Option<Duration>,
-    /// After thinking, wait for the first text/tool token. `None` falls back.
+    /// Phase transition / long-prepare budget (giant tool calls or switching output phase). `None` disables transition grace.
     pub transition: Option<Duration>,
     /// Sliding window between adjacent business tokens. `None` falls back.
     pub streaming: Option<Duration>,

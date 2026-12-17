@@ -1041,6 +1041,8 @@ pub(crate) fn chat_runtime_config(
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok()),
         tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
+        web_search_provider: Some(config.web_search.provider.clone()),
+        web_search_api_key: config.web_search.api_key.clone(),
         shared_mcp_registry: None,
         http_policy: Default::default(),
     }

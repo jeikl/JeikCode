@@ -28,16 +28,13 @@ first_token_timeout_retries = 6
 max_timeout_secs = 3600
 
 [tools.timeouts]
-# Short budgets — not the spawned-command hard lifetime above.
-# Values are Grok-like categories, ~20% more lenient than Grok (keep longer
-# ones that already exceed that, e.g. MCP 180 > Grok 60s).
-search_secs = 20          # grep / glob walk (default 20s in workspace; 10s outside)
-web_connect_secs = 12     # HTTP connect (web_fetch); Grok 10s +20%
-web_request_secs = 72     # web_fetch idle / web_search request; Grok 60s +20%
+# Short wall-clock budgets for non-shell tools.
+search_secs = 30          # grep / glob walk (default 30s)
+web_request_secs = 72     # web_fetch / web_search request timeout
 mcp_secs = 180            # MCP tool-call default when mcp.json omits timeout_ms
 skill_cmd_secs = 40       # skill template !`cmd`
-hook_secs = 30            # CC hook default + ceiling (Grok observe default 5s)
-fs_gate_secs = 36         # hung NFS canonicalize; Grok 30s +20%
+hook_secs = 30            # lifecycle hook timeout
+fs_gate_secs = 36         # filesystem path resolution and permission gate timeout
 
 # Session-scoped MCP process lifetime (chrome-devtools / playwright / js-reverse).
 # Distinct from mcp_secs (per-call idle). Sliding window from last call_tool

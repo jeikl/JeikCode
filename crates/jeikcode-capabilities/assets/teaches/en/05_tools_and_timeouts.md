@@ -19,8 +19,7 @@ Controls granular timeouts for internal searches, HTTP requests, Skill templates
 
 ```toml
 [tools.timeouts]
-search_secs = 20            # grep / glob traversal timeout (seconds, default 20 both inside and outside workspace unless explicitly overridden)
-web_connect_secs = 12       # HTTP connection timeout (seconds)
+search_secs = 30            # grep / glob traversal timeout (seconds, default 30 both inside and outside workspace unless explicitly overridden)
 web_request_secs = 72       # web_fetch / web_search request timeout (seconds)
 mcp_secs = 180              # Single MCP tool call timeout (seconds)
 skill_cmd_secs = 40         # Skill template command timeout (seconds)
@@ -43,6 +42,10 @@ no_fold_tools = [               # Allowlist: returned raw and never folded
     "code_explore",
     "web_search"
 ]
+
+[web_search]
+provider = "exa"                # Web search backend: "exa" (default) or "duckduckgo"
+# api_key = ""                  # Optional Exa API key (EXA_API_KEY env var takes precedence)
 ```
 
 - For debugging overrides only, env vars remain supported: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` and `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`.
@@ -53,10 +56,10 @@ no_fold_tools = [               # Allowlist: returned raw and never folded
 
 ```toml
 [coding]
-connect_timeout_secs = 10       # TCP/TLS connection timeout
+connect_timeout_secs = 10       # Shared TCP/TLS connection timeout for model transport, web_fetch, and web_search
 open_timeout_secs = 180         # HTTP response header (TTFB) timeout; does not truncate streaming body
 ttft_secs = 180                 # Time to first thinking/content/tool token (alias first_token_timeout_secs)
-transition_secs = 360           # Transition timeout from thinking completion to first content/tool token
+transition_secs = 360           # Max timeout for phase transitions and long preparations (giant tool calls or next output)
 streaming_sliding_secs = 360    # Sliding window between consecutive content tokens
 first_token_timeout_retries = 6 # Automatic retry attempts upon first token timeout
 compact_threshold = 0.88        # Auto high-water compaction fraction (default 0.88; >= 1.0 disables fraction trigger)

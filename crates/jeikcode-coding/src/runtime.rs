@@ -1657,8 +1657,27 @@ impl CodingRuntimeHandle {
         plugin_skill_dirs: Option<Vec<(std::path::PathBuf, String)>>,
     ) -> Result<SessionChanged, RuntimeError> {
         self.withdraw_mcp_tools().await?;
-        self.reprepare_target(ReprepareTarget::Reload { plugin_skill_dirs })
-            .await
+        self.reprepare_target(ReprepareTarget::Reload {
+            plugin_skill_dirs,
+            refresh_config: None,
+        })
+        .await
+    }
+
+    /// Reload the capability graph while also refreshing hot-reloadable runtime
+    /// settings (timeouts, `[subagent]`, `[tools.tool_output]`, `[web_search]`)
+    /// from the latest persisted configuration without disturbing the active model.
+    pub async fn reload_capabilities_with_config(
+        &self,
+        plugin_skill_dirs: Option<Vec<(std::path::PathBuf, String)>>,
+        latest_config: jeikcode_config::config::Config,
+    ) -> Result<SessionChanged, RuntimeError> {
+        self.withdraw_mcp_tools().await?;
+        self.reprepare_target(ReprepareTarget::Reload {
+            plugin_skill_dirs,
+            refresh_config: Some(Box::new(latest_config)),
+        })
+        .await
     }
 
     pub async fn resume_session(
@@ -2451,6 +2470,7 @@ pub enum ReprepareTarget {
     Exact(ReprepareInput),
     Reload {
         plugin_skill_dirs: Option<Vec<(std::path::PathBuf, String)>>,
+        refresh_config: Option<Box<jeikcode_config::config::Config>>,
     },
     Fresh,
     Resume(String),
@@ -7271,7 +7291,10 @@ fn resolve_reprepare_input(
 ) -> Result<Option<(ReprepareInput, Option<SessionLease>)>, RuntimeError> {
     match target {
         ReprepareTarget::Exact(input) => Ok(Some((input, None))),
-        ReprepareTarget::Reload { plugin_skill_dirs } => {
+        ReprepareTarget::Reload {
+            plugin_skill_dirs,
+            refresh_config,
+        } => {
             let mut prepare = runtime.prepare.clone();
             if let Some(plugin_skill_dirs) = plugin_skill_dirs {
                 prepare.plugin_skill_dirs = plugin_skill_dirs;
@@ -7280,9 +7303,13 @@ fn resolve_reprepare_input(
                 Some(binding) => crate::SessionMode::Resume(binding.id.clone()),
                 None => crate::SessionMode::Disabled,
             };
+            let mut next_config = runtime.config.clone();
+            if let Some(latest) = refresh_config {
+                next_config.apply_runtime_settings_from_config(&latest);
+            }
             Ok(Some((
                 ReprepareInput {
-                    config: runtime.config.clone(),
+                    config: next_config,
                     prepare,
                     operation: ReconfigureKind::Reprepare,
                 },

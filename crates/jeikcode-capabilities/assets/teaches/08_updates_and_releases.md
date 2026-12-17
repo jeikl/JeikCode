@@ -56,8 +56,8 @@ update_download_base = "https://github.com/jeikl/JeikCode/releases/download"
 # 是否在后台自动检测并下载更新（默认 false）
 auto_update = false
 
-# 自动检测间隔（分钟，默认 30）
-auto_update_mins = 30
+# 自动检测间隔（分钟，默认 30，范围 5..=1440）
+auto_update_interval_mins = 30
 ```
 
 - **参数差异**：`auto_update = false` 时启动仅静默比对版本并在终端/界面提示，绝不自动下载覆盖；设为 `true` 时后台按间隔自动下载新版本并暂存。

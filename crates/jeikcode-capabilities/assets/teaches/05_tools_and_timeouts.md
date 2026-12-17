@@ -19,8 +19,7 @@ max_timeout_secs = 3600         # 子进程硬上限（秒，默认 3600 = 60 �
 
 ```toml
 [tools.timeouts]
-search_secs = 20            # grep / glob 遍历超时（秒，默认 20；工作区内外统一默认 20，显式配置优先）
-web_connect_secs = 12       # HTTP 连接超时（秒）
+search_secs = 30            # grep / glob 遍历超时（秒，默认 30；工作区内外统一默认 30，显式配置优先）
 web_request_secs = 72       # web_fetch / web_search 请求单次超时（秒）
 mcp_secs = 180              # MCP 单次工具调用超时（秒）
 skill_cmd_secs = 40         # Skill 模板命令超时（秒）
@@ -43,6 +42,10 @@ no_fold_tools = [               # 白名单工具列表：输出原样保留，�
     "code_explore",
     "web_search"
 ]
+
+[web_search]
+provider = "exa"                # 联网搜索后端："exa"（默认）或 "duckduckgo"
+# api_key = ""                  # 可选 Exa API 密钥（环境变量 EXA_API_KEY 优先级更高）
 ```
 
 - 仅用于临时调试覆盖时，仍支持环境变量：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES`、`JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。
@@ -53,10 +56,10 @@ no_fold_tools = [               # 白名单工具列表：输出原样保留，�
 
 ```toml
 [coding]
-connect_timeout_secs = 10       # TCP/TLS 建连
+connect_timeout_secs = 10       # 模型通信与网页请求（web_fetch / web_search）共用的 TCP/TLS 建连超时
 open_timeout_secs = 180         # 等 HTTP 响应头（TTFB），不截断流式 body
 ttft_secs = 180                 # 首个思考/正文/工具 token（别名 first_token_timeout_secs）
-transition_secs = 360           # 思考结束到正文/工具首字
+transition_secs = 360           # 阶段切换与长准备最大超时（思考后/流式切换准备超大工具调用等）
 streaming_sliding_secs = 360    # 相邻业务 token 滑动窗口
 first_token_timeout_retries = 6 # 首 Token 超时后自动重试次数
 compact_threshold = 0.88        # 自动大压缩水位比例（默认 0.88；>= 1.0 关闭按比例触发）

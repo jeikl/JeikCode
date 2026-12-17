@@ -554,14 +554,19 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
             }
         }
 
-        // `[tools.timeouts]`：仅当 `search_secs` 仍严格等于旧官方默认值 `72` 时迁回新版 `20`；用户自定义值保留。
+        // `[tools.timeouts]`：清理已合并至 `[coding].connect_timeout_secs` 的 `web_connect_secs`；
+        // 仅当 `search_secs` 仍严格等于旧官方默认值（`72` 或 `20`）时迁至新版 `30`，用户自定义值保留。
         if let Some(timeouts) = exist_tab
             .get_mut("tools")
             .and_then(|t| t.as_table_mut())
             .and_then(|tools| tools.get_mut("timeouts"))
             .and_then(|v| v.as_table_mut())
         {
-            if timeouts.get("search_secs").and_then(|v| v.as_integer()) == Some(72) {
+            timeouts.remove("web_connect_secs");
+            if matches!(
+                timeouts.get("search_secs").and_then(|v| v.as_integer()),
+                Some(72) | Some(20)
+            ) {
                 if let Some(new_val) = new_tab
                     .get("tools")
                     .and_then(|t| t.get("timeouts"))
@@ -1830,6 +1835,7 @@ long_bash_command_keyword = ["make"]
 
 [tools.timeouts]
 search_secs = 72
+web_connect_secs = 15
 
 [tools.tool_output]
 max_bytes = 65536
@@ -1864,9 +1870,10 @@ no_fold_tools = ["code_explore", "web_fetch", "web_search"]
             val["tools"]["bash"]["max_timeout_secs"].as_integer(),
             Some(3600)
         );
+        assert!(val["tools"]["timeouts"].get("web_connect_secs").is_none());
         assert_eq!(
             val["tools"]["timeouts"]["search_secs"].as_integer(),
-            Some(20)
+            Some(30)
         );
         assert_eq!(
             val["coding"]["compact_threshold"].as_float(),

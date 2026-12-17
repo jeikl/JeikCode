@@ -1712,15 +1712,16 @@ pub(crate) async fn list_upstream_models(
             Ok(url) => url,
             Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
         };
-    let dns_pin = match jeikcode_capabilities::security::network::validate_and_pin_host(
+    let target = match jeikcode_capabilities::security::network::validate_and_pin_target(
         &parsed_base,
         &policy,
     )
     .await
     {
-        Ok(pin) => pin,
+        Ok(target) => target,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
     };
+    let effective_skip_tls = resolved.skip_tls_verify || target.allow_self_signed_tls;
     // 探活分支：走与真实对话相同的 provider 链路，只发一条「Hi」（无工具/无系统提示词），
     // 无论成败都返回 200，由前端渲染 OK(绿)/Failed(红)。
     if req.probe {
@@ -1729,11 +1730,13 @@ pub(crate) async fn list_upstream_models(
             return json_error(StatusCode::BAD_REQUEST, "model is required for probe")
                 .into_response();
         }
+        let mut probe_resolved = resolved;
+        probe_resolved.skip_tls_verify = effective_skip_tls;
         let http_policy = jeikcode_capabilities::http_pool::ProviderHttpPolicy {
             follow_redirects: false,
-            dns_pin,
+            dns_pin: target.dns_pin,
         };
-        return match probe_via_provider(&config, &req, &resolved, model, http_policy).await {
+        return match probe_via_provider(&config, &req, &probe_resolved, model, http_policy).await {
             ProbeOutcome {
                 ok: true,
                 latency_ms,
@@ -1759,10 +1762,10 @@ pub(crate) async fn list_upstream_models(
         &resolved.protocol,
         &resolved.base_url,
         &resolved.api_key,
-        resolved.skip_tls_verify,
+        effective_skip_tls,
         policy,
         &parsed_base,
-        dns_pin,
+        target.dns_pin,
     )
     .await
     {
@@ -2055,17 +2058,17 @@ pub async fn fetch_upstream_models(
     let policy =
         jeikcode_capabilities::security::network::effective_upstream_models_policy(&config);
     let parsed_base = jeikcode_capabilities::security::network::validate_url(base_url, &policy)?;
-    let dns_pin =
-        jeikcode_capabilities::security::network::validate_and_pin_host(&parsed_base, &policy)
+    let target =
+        jeikcode_capabilities::security::network::validate_and_pin_target(&parsed_base, &policy)
             .await?;
     fetch_upstream_models_with_policy(
         protocol,
         base_url,
         api_key,
-        skip_tls_verify,
+        skip_tls_verify || target.allow_self_signed_tls,
         policy,
         &parsed_base,
-        dns_pin,
+        target.dns_pin,
     )
     .await
 }

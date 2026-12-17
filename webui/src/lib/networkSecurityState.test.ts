@@ -46,12 +46,28 @@ test('applySecurityPresetMode preserves whitelist while resetting preset flags',
     allow_cgnat: false,
     allow_whitelist: true,
     whitelist: ['192.168.50.0/24'],
+    require_intranet_https: true,
+    require_public_https: true,
   };
   const strict = applySecurityPresetMode(custom, 'strict');
   assert.equal(strict.allow_whitelist, false);
   assert.equal(strict.allow_loopback, false);
+  assert.equal(strict.require_intranet_https, false);
+  assert.equal(strict.require_public_https, false);
   assert.deepEqual(strict.whitelist, ['192.168.50.0/24']);
-  const backToCustom = applySecurityPresetMode(strict, 'custom');
+  const intranetHttps = applySecurityPresetMode(strict, 'intranet_https');
+  assert.equal(intranetHttps.mode, 'intranet_https');
+  assert.equal(intranetHttps.allow_loopback, true);
+  assert.equal(intranetHttps.allow_private, true);
+  assert.equal(intranetHttps.allow_cgnat, true);
+  assert.equal(intranetHttps.allow_link_local, false);
+  assert.equal(intranetHttps.allow_whitelist, false);
+  assert.equal(intranetHttps.require_intranet_https, true);
+  assert.equal(intranetHttps.require_public_https, false);
+  assert.deepEqual(intranetHttps.whitelist, ['192.168.50.0/24']);
+  const backToCustom = applySecurityPresetMode(intranetHttps, 'custom');
   assert.equal(backToCustom.mode, 'custom');
+  assert.equal(backToCustom.require_intranet_https, true);
+  assert.equal(backToCustom.require_public_https, false);
   assert.deepEqual(backToCustom.whitelist, ['192.168.50.0/24']);
 });

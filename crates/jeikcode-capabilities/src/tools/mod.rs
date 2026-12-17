@@ -527,17 +527,15 @@ pub(crate) struct WalkReport {
     pub skipped_sensitive_source: Option<PathBuf>,
 }
 
-/// 分层搜索超时（C6）：工作区内默认 20s，工作区外默认 20s；
+/// 分层搜索超时（C6）：工作区内外统一默认 30s；
 /// 若用户在 `[tools.timeouts] search_secs` 显式覆盖为非默认值，则优先尊重用户配置。
 pub(crate) fn effective_search_timeout_secs(root: &Path, working_dir: &Path) -> u64 {
     let configured = tool_timeouts().search_secs;
     let default_secs = jeikcode_config::config::ToolTimeoutsConfig::default().search_secs;
-    if root.starts_with(working_dir) {
+    if root.starts_with(working_dir) || configured != default_secs {
         configured
-    } else if configured == default_secs {
-        20
     } else {
-        configured
+        default_secs
     }
 }
 

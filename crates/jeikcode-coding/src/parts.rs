@@ -401,16 +401,15 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     if opts.web {
         registry.register(Arc::new(WebFetchTool));
         // web_search backend: explicit config wins; else the `JEIKCODE_WEB_SEARCH_PROVIDER`
-        // env knob; else Exa. `with_provider` maps unknown values to Exa, the safe default.
+        // env knob; else Exa. `live_from_config` also picks up saved `[web_search]` changes live.
         let provider = cfg
             .web_search_provider
             .clone()
+            .filter(|p| !p.trim().is_empty())
             .or_else(|| std::env::var("JEIKCODE_WEB_SEARCH_PROVIDER").ok())
             .filter(|p| !p.trim().is_empty());
-        let web_search = match provider {
-            Some(p) => WebSearchTool::with_provider(&p),
-            None => WebSearchTool::new(),
-        };
+        let web_search =
+            WebSearchTool::live_from_config(provider.as_deref(), cfg.web_search_api_key.clone());
         registry.register(Arc::new(web_search));
         names.push("web_fetch".into());
         names.push("web_search".into());

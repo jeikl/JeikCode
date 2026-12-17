@@ -80,6 +80,8 @@ image_input = true                          # Enable direct image input (multimo
 | **`image_input`** | Boolean | Alias `supports_vision`. When `true`, passes images directly to the model; for text-only models, set top-level `vision_preprocessor_provider = "xxx"` to invoke a vision OCR model for text extraction. |
 | `skip_tls_verify` | Boolean | When `true`, skips TLS certificate validation for self-hosted proxies or internal private gateways with self-signed certs. |
 
+> **Auxiliary Model Roles (optional top-level keys)**: `vision_preprocessor_provider` selects a vision OCR preprocessor model when the primary model is text-only; `evaluator_provider` selects a lightweight model for `/goal` completion checks (falls back to the default model when unset).
+
 ---
 
 ## 4. Generic Gateway Compatibility Knobs

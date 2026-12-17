@@ -55,7 +55,8 @@ pub fn platform_rules() -> &'static str {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CodingConfig {
-    /// TCP/TLS connect budget. Env `JEIKCODE_CONNECT_TIMEOUT_SECS`. Default 10.
+    /// TCP/TLS connect budget shared across model API calls, `web_fetch`, and `web_search`
+    /// (seconds). Env `JEIKCODE_CONNECT_TIMEOUT_SECS`. Default 10.
     pub connect_timeout_secs: u64,
     /// Wait for HTTP response headers (TTFB). Env `JEIKCODE_OPEN_TIMEOUT_SECS`.
     /// Default 180. Does not cap a streaming body.
@@ -65,7 +66,7 @@ pub struct CodingConfig {
     /// TOML alias `first_token_timeout_secs`. Default 180.
     #[serde(alias = "first_token_timeout_secs")]
     pub ttft_secs: u64,
-    /// After thinking, wait for the first text/tool token.
+    /// Phase transition / long-prepare timeout (giant tool calls or output switches).
     /// Env `JEIKCODE_TRANSITION_SECS`. Default 360.
     pub transition_secs: u64,
     /// Sliding window between adjacent business tokens.
@@ -272,6 +273,33 @@ impl CodingConfig {
         .normalized()
     }
 
+    /// 解析 `[coding].connect_timeout_secs`（环境变量 `JEIKCODE_CONNECT_TIMEOUT_SECS` 优先，`0` 回落默认 `10`）。
+    /// 同时作用于模型通信、`web_fetch` 与 `web_search` 的 TCP/TLS 建连阶段。
+    pub fn resolve_connect_timeout_secs(configured: u64) -> u64 {
+        let env_val = std::env::var("JEIKCODE_CONNECT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let secs = env_val.unwrap_or(configured);
+        if secs == 0 {
+            Self::default().connect_timeout_secs
+        } else {
+            secs
+        }
+    }
+
+    /// 从当前有效配置读取并解析共享 TCP/TLS 建连超时（秒）。
+    pub fn effective_connect_timeout_secs() -> u64 {
+        let path = Config::default_path();
+        let configured = if path.is_file() {
+            Config::load(&path)
+                .map(|cfg| cfg.coding.connect_timeout_secs)
+                .unwrap_or_else(|_| Self::default().connect_timeout_secs)
+        } else {
+            Self::default().connect_timeout_secs
+        };
+        Self::resolve_connect_timeout_secs(configured)
+    }
+
     /// 将前端保存的设置写回 `[coding]`。
     pub fn apply_context_compaction_settings(
         &mut self,
@@ -332,11 +360,8 @@ impl Default for BashToolConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolTimeoutsConfig {
-    /// In-process `grep` / `glob` walk (seconds).
-    /// Grok: 20s native / 60s WSL; default is WSL +20%.
+    /// In-process `grep` / `glob` walk (seconds). Default 30.
     pub search_secs: u64,
-    /// HTTP connect budget for `web_fetch` (seconds).
-    pub web_connect_secs: u64,
     /// HTTP body idle / API request budget (seconds). `web_fetch` treats this as
     /// "no new bytes for this long"; `web_search` treats it as the whole-request
     /// budget. Slow-but-progressing downloads are not killed by this.
@@ -408,8 +433,7 @@ impl McpSessionConfig {
 impl Default for ToolTimeoutsConfig {
     fn default() -> Self {
         Self {
-            search_secs: 20,
-            web_connect_secs: 12,
+            search_secs: 30,
             web_request_secs: 72,
             mcp_secs: 180,
             skill_cmd_secs: 40,
@@ -424,7 +448,6 @@ impl ToolTimeoutsConfig {
     pub fn sanitized(&self) -> Self {
         Self {
             search_secs: self.search_secs.max(1),
-            web_connect_secs: self.web_connect_secs.max(1),
             web_request_secs: self.web_request_secs.max(1),
             mcp_secs: self.mcp_secs.max(1),
             skill_cmd_secs: self.skill_cmd_secs.max(1),
@@ -457,10 +480,7 @@ pub struct ToolOutputConfig {
     /// (see `.jeikcode/builtin-tools.txt` for the full catalog) and its
     /// results skip the fold preview entirely — like the intrinsic
     /// `never_truncate_result()` contract (code_explore).
-    #[serde(
-        default = "default_no_fold_tools",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default = "default_no_fold_tools")]
     pub no_fold_tools: Vec<String>,
 }
 
@@ -1660,6 +1680,14 @@ fn render_network_policy_block(
     out.push_str(&format!("allow_link_local = {}\n", policy.allow_link_local));
     out.push_str(&format!("allow_cgnat = {}\n", policy.allow_cgnat));
     out.push_str(&format!("allow_whitelist = {}\n", policy.allow_whitelist));
+    out.push_str(&format!(
+        "require_intranet_https = {}\n",
+        policy.require_intranet_https
+    ));
+    out.push_str(&format!(
+        "require_public_https = {}\n",
+        policy.require_public_https
+    ));
     if !policy.whitelist.is_empty() {
         let items: Vec<String> = policy
             .whitelist
@@ -1674,7 +1702,7 @@ fn render_security_section(cfg: &SecurityConfig) -> String {
     let net = cfg.network.normalized();
     let mut out = String::new();
     out.push_str("\n# Outbound network & SSRF security policies (cloud metadata endpoints are always blocked).\n");
-    out.push_str("# Modes: strict | local | custom\n");
+    out.push_str("# Modes: local | intranet_https | strict | custom\n");
     render_network_policy_block(&mut out, "[security.network.web_fetch]\n", &net.web_fetch);
     render_network_policy_block(
         &mut out,
@@ -2581,6 +2609,8 @@ model = "missing-type"
             allow_cgnat: true,
             allow_whitelist: true,
             whitelist: vec!["192.168.10.5".into(), "10.20.0.0/16".into()],
+            require_intranet_https: true,
+            require_public_https: true,
         };
         let tmp = std::env::temp_dir().join(format!(
             "jeikcode_security_roundtrip_{}.toml",
@@ -3573,6 +3603,13 @@ context_window = 131072
         let serialized = toml::to_string_pretty(&legacy).unwrap();
         assert!(!serialized.contains("max_bytes"));
         assert!(!serialized.contains("terminal_max_bytes"));
+
+        // Clearing `no_fold_tools` to `[]` must persist instead of snapping back to defaults.
+        let mut empty_cfg = legacy.clone();
+        empty_cfg.tools.tool_output.no_fold_tools.clear();
+        let empty_toml = empty_cfg.serialize_for_disk(None).unwrap();
+        let reloaded_empty: Config = toml::from_str(&empty_toml).unwrap();
+        assert!(reloaded_empty.tools.tool_output.no_fold_tools.is_empty());
     }
 
     #[test]
@@ -3603,8 +3640,7 @@ context_window = 131072
     #[test]
     fn tool_timeouts_config_defaults_and_parses() {
         let defaulted: Config = toml::from_str("").unwrap();
-        assert_eq!(defaulted.tools.timeouts.search_secs, 20);
-        assert_eq!(defaulted.tools.timeouts.web_connect_secs, 12);
+        assert_eq!(defaulted.tools.timeouts.search_secs, 30);
         assert_eq!(defaulted.tools.timeouts.web_request_secs, 72);
         assert_eq!(defaulted.tools.timeouts.mcp_secs, 180);
         assert_eq!(defaulted.tools.timeouts.skill_cmd_secs, 40);
@@ -3618,6 +3654,8 @@ context_window = 131072
         assert_eq!(configured.tools.timeouts.search_secs, 60);
         assert_eq!(configured.tools.timeouts.web_request_secs, 45);
         assert_eq!(configured.tools.timeouts.skill_cmd_secs, 40);
+        assert_eq!(CodingConfig::resolve_connect_timeout_secs(0), 10);
+        assert_eq!(CodingConfig::resolve_connect_timeout_secs(18), 18);
     }
 
     #[test]

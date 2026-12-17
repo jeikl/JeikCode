@@ -17,10 +17,6 @@ pub fn resolve_timeout_policy(coding: &jeikcode_config::config::CodingConfig) ->
                 .and_then(|s| s.trim().parse::<u64>().ok())
         })
     }
-    fn transport_secs(keys: &[&str], configured: u64, default: u64) -> Duration {
-        let secs = env_secs(keys).unwrap_or(configured);
-        Duration::from_secs(if secs == 0 { default } else { secs })
-    }
     fn content_secs(keys: &[&str], configured: u64) -> Option<Duration> {
         let secs = env_secs(keys).unwrap_or(configured);
         if secs == 0 {
@@ -29,17 +25,18 @@ pub fn resolve_timeout_policy(coding: &jeikcode_config::config::CodingConfig) ->
             Some(Duration::from_secs(secs))
         }
     }
+    let open_secs = env_secs(&["JEIKCODE_OPEN_TIMEOUT_SECS"]).unwrap_or(coding.open_timeout_secs);
     TimeoutPolicy {
-        connect: transport_secs(
-            &["JEIKCODE_CONNECT_TIMEOUT_SECS"],
-            coding.connect_timeout_secs,
-            TimeoutPolicy::DEFAULT_CONNECT_SECS,
+        connect: Duration::from_secs(
+            jeikcode_config::config::CodingConfig::resolve_connect_timeout_secs(
+                coding.connect_timeout_secs,
+            ),
         ),
-        open: transport_secs(
-            &["JEIKCODE_OPEN_TIMEOUT_SECS"],
-            coding.open_timeout_secs,
-            TimeoutPolicy::DEFAULT_OPEN_SECS,
-        ),
+        open: Duration::from_secs(if open_secs == 0 {
+            TimeoutPolicy::DEFAULT_OPEN_SECS
+        } else {
+            open_secs
+        }),
         ttft: content_secs(
             &["JEIKCODE_TTFT_SECS", "JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS"],
             coding.ttft_secs,
@@ -215,9 +212,10 @@ pub struct CodingAgentConfig {
     pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     /// `web_search` backend: `"exa"` (default, globally reachable, keyless) or
     /// `"duckduckgo"`/`"ddg"` (legacy HTML scraping, blocked in some regions). `None`/empty
-    /// /unknown ⇒ Exa. Mirrors v1's `[web_search] provider` config knob — without this the
-    /// tool was hardwired to Exa with no way to opt into DDG.
+    /// /unknown ⇒ Exa.
     pub web_search_provider: Option<String>,
+    /// Optional Exa API key from `[web_search] api_key` (overridden by `EXA_API_KEY` env var).
+    pub web_search_api_key: Option<String>,
     /// On Ctrl-C / cancel: `false` (default) ⇒ CANCEL = UNDO (roll back the interrupted
     /// turn). `true` ⇒ PRESERVE the partial turn + backfill dangling tool_calls + inject
     /// an interruption marker, forwarded to the kernel `Agent` builder
@@ -274,6 +272,22 @@ pub struct CodingAgentConfig {
     pub tool_output_no_fold_tools: Vec<String>,
     /// Outbound HTTP policy override for provider adapters (used by probe DNS pinning & redirect control).
     pub http_policy: jeikcode_capabilities::http_pool::ProviderHttpPolicy,
+}
+
+impl CodingAgentConfig {
+    /// Refreshes hot-reloadable runtime policies/timeouts/tools from `cfg` while keeping
+    /// the current session's active model/provider/thinking parameters intact.
+    pub fn apply_runtime_settings_from_config(&mut self, cfg: &jeikcode_config::config::Config) {
+        self.timeouts = resolve_timeout_policy(&cfg.coding);
+        self.first_token_timeout_retries = std::env::var("JEIKCODE_FIRST_TOKEN_RETRIES")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(cfg.coding.first_token_timeout_retries);
+        self.subagent_config = Some(Arc::new(cfg.clone()));
+        self.tool_output_no_fold_tools = cfg.tools.tool_output.no_fold_tools.clone();
+        self.web_search_provider = Some(cfg.web_search.provider.clone());
+        self.web_search_api_key = cfg.web_search.api_key.clone();
+    }
 }
 
 /// Host-resolved inputs shared by CLI and daemon runtime construction.
@@ -341,6 +355,10 @@ pub struct CodingRuntimeConfig {
     pub tool_output_terminal_max_bytes: Option<usize>,
     /// Tool names exempt from output compression (`[tools.tool_output] no_fold_tools`).
     pub tool_output_no_fold_tools: Vec<String>,
+    /// Optional `web_search` provider (`"exa"` / `"duckduckgo"`).
+    pub web_search_provider: Option<String>,
+    /// Optional Exa API key from `[web_search] api_key`.
+    pub web_search_api_key: Option<String>,
     /// Optional shared, pre-warmed MCP registry (e.g. from daemon AppState cache).
     /// When provided and `mcp == true`, the runtime reuses this pre-connected
     /// registry directly rather than spawning fresh MCP client child processes.
@@ -442,6 +460,8 @@ impl CodingRuntimeConfig {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok()),
             tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
+            web_search_provider: Some(config.web_search.provider.clone()),
+            web_search_api_key: config.web_search.api_key.clone(),
             shared_mcp_registry: None,
             http_policy: Default::default(),
         }
@@ -495,6 +515,8 @@ impl CodingRuntimeConfig {
         config.tool_output_max_bytes = self.tool_output_max_bytes;
         config.tool_output_terminal_max_bytes = self.tool_output_terminal_max_bytes;
         config.tool_output_no_fold_tools = self.tool_output_no_fold_tools.clone();
+        config.web_search_provider = self.web_search_provider.clone();
+        config.web_search_api_key = self.web_search_api_key.clone();
         config.http_policy = self.http_policy.clone();
         config
     }
@@ -873,6 +895,7 @@ impl CodingAgentConfig {
             compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig::default(),
             shared_compaction_config: None,
             web_search_provider: None,
+            web_search_api_key: None,
             keep_interrupted_context: false,
             user_agent: None,
             skip_tls_verify: false,

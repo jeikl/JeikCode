@@ -5337,12 +5337,15 @@ impl RunningAgent {
                         return;
                     }
                     _ = async { tokio::time::sleep_until(phase_deadline.unwrap()).await }, if phase_deadline.is_some() => {
-                        if phase == crate::timeouts::StreamPhase::Thinking && !saw_text_or_tool {
-                            // 思考静默进入过渡期时不得重置 `last_content`：否则当
-                            // thinking=360s 与 transition=360s 相等时会被串成 720s。
-                            if let Some(transition_limit) =
-                                self.timeouts.phase_limit(crate::timeouts::StreamPhase::Transition)
-                            {
+                        if matches!(
+                            phase,
+                            crate::timeouts::StreamPhase::Thinking
+                                | crate::timeouts::StreamPhase::Streaming
+                        ) {
+                            // 思考或流式输出后的长准备/阶段切换统一过渡（思考转正文/工具、正文转超大工具调用、
+                            // 工具间长准备等）：只要已配置 `transition`，在达到流式窗口后继续补足到 `transition` 上限；
+                            // 不得重置 `last_content`，避免当 streaming 与 transition 相等（如同为 360s）时被串成两倍。
+                            if let Some(transition_limit) = self.timeouts.transition {
                                 if last_content.elapsed() < transition_limit {
                                     phase = crate::timeouts::StreamPhase::Transition;
                                     continue;

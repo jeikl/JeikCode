@@ -56,8 +56,8 @@ update_download_base = "https://github.com/jeikl/JeikCode/releases/download"
 # Automatically check and download updates in background (default false)
 auto_update = false
 
-# Auto-check interval in minutes (default 30)
-auto_update_mins = 30
+# Auto-check interval in minutes (default 30, range 5..=1440)
+auto_update_interval_mins = 30
 ```
 
 - **Behavioral Distinction**: When `auto_update = false`, startup checks only compare versions and display notices in terminal/UI without downloading; when set to `true`, background intervals automatically download and stage new releases.

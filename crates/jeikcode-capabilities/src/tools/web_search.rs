@@ -41,12 +41,25 @@ impl SearchProvider {
     }
 }
 
-/// `web_search` tool. Backend + optional Exa key are resolved once at construction.
-#[derive(Debug, Clone)]
+/// `web_search` tool. Static constructors keep fixed settings for deterministic tests, while
+/// `live_from_config` re-reads `[web_search]` from `config.toml` per call so WebUI edits land
+/// immediately on active/idle sessions.
+#[derive(Clone)]
 pub struct WebSearchTool {
     provider: SearchProvider,
     /// Exa API key — `None` uses Exa's keyless tier. `Default`/`new` read `EXA_API_KEY`.
     exa_api_key: Option<String>,
+    live_config: bool,
+}
+
+impl std::fmt::Debug for WebSearchTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebSearchTool")
+            .field("provider", &self.provider)
+            .field("has_exa_api_key", &self.exa_api_key.is_some())
+            .field("live_config", &self.live_config)
+            .finish()
+    }
 }
 
 impl Default for WebSearchTool {
@@ -54,6 +67,7 @@ impl Default for WebSearchTool {
         Self {
             provider: SearchProvider::Exa,
             exa_api_key: env_exa_key(),
+            live_config: false,
         }
     }
 }
@@ -67,7 +81,10 @@ impl WebSearchTool {
     pub fn exa(api_key: Option<String>) -> Self {
         Self {
             provider: SearchProvider::Exa,
-            exa_api_key: api_key.or_else(env_exa_key),
+            exa_api_key: api_key
+                .filter(|s| !s.trim().is_empty())
+                .or_else(env_exa_key),
+            live_config: false,
         }
     }
     /// Legacy DuckDuckGo backend (no key).
@@ -75,6 +92,7 @@ impl WebSearchTool {
         Self {
             provider: SearchProvider::DuckDuckGo,
             exa_api_key: None,
+            live_config: false,
         }
     }
     /// Build from a provider string (e.g. from config); Exa for unknown values.
@@ -82,7 +100,51 @@ impl WebSearchTool {
         Self {
             provider: SearchProvider::from_str(provider),
             exa_api_key: env_exa_key(),
+            live_config: false,
         }
+    }
+    /// Build with an explicit provider and optional Exa key (`EXA_API_KEY` env still takes precedence).
+    pub fn with_provider_and_key(provider: &str, api_key: Option<String>) -> Self {
+        Self {
+            provider: SearchProvider::from_str(provider),
+            exa_api_key: env_exa_key().or_else(|| api_key.filter(|s| !s.trim().is_empty())),
+            live_config: false,
+        }
+    }
+    /// Runtime-mounted tool that reflects `[web_search]` edits persisted to `config.toml` immediately.
+    pub fn live_from_config(provider: Option<&str>, api_key: Option<String>) -> Self {
+        let resolved_provider = provider
+            .filter(|s| !s.trim().is_empty())
+            .map(SearchProvider::from_str)
+            .unwrap_or(SearchProvider::Exa);
+        Self {
+            provider: resolved_provider,
+            exa_api_key: env_exa_key().or_else(|| api_key.filter(|s| !s.trim().is_empty())),
+            live_config: true,
+        }
+    }
+
+    fn resolve_effective(&self) -> (SearchProvider, Option<String>) {
+        if !self.live_config {
+            return (self.provider, self.exa_api_key.clone().or_else(env_exa_key));
+        }
+        let path = jeikcode_config::config::Config::default_path();
+        if path.is_file() {
+            if let Ok(cfg) = jeikcode_config::config::Config::load(&path) {
+                let provider = if cfg.web_search.provider.trim().is_empty() {
+                    self.provider
+                } else {
+                    SearchProvider::from_str(&cfg.web_search.provider)
+                };
+                let key = env_exa_key()
+                    .or_else(|| cfg.web_search.api_key.filter(|s| !s.trim().is_empty()));
+                return (provider, key);
+            }
+        }
+        (
+            self.provider,
+            env_exa_key().or_else(|| self.exa_api_key.clone()),
+        )
     }
 }
 
@@ -143,8 +205,9 @@ impl Tool for WebSearchTool {
             }
         };
         let max = a.max_results.clamp(1, 20);
-        match self.provider {
-            SearchProvider::Exa => self.search_exa(&a.query, max).await,
+        let (provider, exa_api_key) = self.resolve_effective();
+        match provider {
+            SearchProvider::Exa => self.search_exa(&a.query, max, exa_api_key.as_deref()).await,
             SearchProvider::DuckDuckGo => self.search_ddg(&a.query, max).await,
         }
     }
@@ -153,8 +216,12 @@ impl Tool for WebSearchTool {
 impl WebSearchTool {
     fn client() -> Result<reqwest::Client, String> {
         let timeout = Duration::from_secs(web_request_secs());
+        let connect_timeout = Duration::from_secs(
+            jeikcode_config::config::CodingConfig::effective_connect_timeout_secs(),
+        )
+        .min(timeout);
         let spec = crate::http_pool::HttpClientSpec {
-            connect_timeout: timeout.min(Duration::from_secs(30)),
+            connect_timeout,
             request_timeout: Some(timeout),
             pool_idle_timeout: Some(Duration::from_secs(15)),
             skip_tls_verify: false,
@@ -170,12 +237,12 @@ impl WebSearchTool {
 
     /// Exa MCP backend: POST a JSON-RPC `tools/call` (`web_search_exa`) and read the
     /// LLM-ready text out of the SSE response.
-    async fn search_exa(&self, query: &str, max: usize) -> ToolResult {
+    async fn search_exa(&self, query: &str, max: usize, exa_api_key: Option<&str>) -> ToolResult {
         let client = match Self::client() {
             Ok(c) => c,
             Err(e) => return fail(format!("web_search: {e}")),
         };
-        let url = match &self.exa_api_key {
+        let url = match exa_api_key {
             Some(k) => format!("https://mcp.exa.ai/mcp?exaApiKey={k}"),
             None => "https://mcp.exa.ai/mcp".to_string(),
         };
@@ -547,5 +614,32 @@ mod tests {
     #[test]
     fn strip_html_tags_decodes_entities() {
         assert_eq!(strip_html_tags("<b>a</b> &amp; <i>b</i>"), "a & b");
+    }
+
+    #[test]
+    fn live_from_config_reads_updated_provider_and_redacts_debug() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(tmp.path());
+        std::fs::write(
+            jeikcode_config::config::Config::default_path(),
+            "[web_search]\nprovider = \"duckduckgo\"\napi_key = \"secret-test-key\"\n",
+        )
+        .unwrap();
+
+        let tool = WebSearchTool::live_from_config(Some("exa"), None);
+        let debug = format!("{tool:?}");
+        assert!(!debug.contains("secret-test-key"), "key must be redacted");
+        let (provider, key) = tool.resolve_effective();
+        assert_eq!(provider, SearchProvider::DuckDuckGo);
+        assert_eq!(key.as_deref(), Some("secret-test-key"));
+
+        std::fs::write(
+            jeikcode_config::config::Config::default_path(),
+            "[web_search]\nprovider = \"exa\"\n",
+        )
+        .unwrap();
+        let (provider2, key2) = tool.resolve_effective();
+        assert_eq!(provider2, SearchProvider::Exa);
+        assert!(key2.is_none());
     }
 }

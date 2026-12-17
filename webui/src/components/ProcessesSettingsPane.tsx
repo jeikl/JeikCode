@@ -15,8 +15,6 @@ export interface ProcessesSettingsPaneProps {
   onRegisterDirtyCheck?: (fn: () => boolean) => void;
 }
 
-type ProcessesSubTab = 'execution' | 'timeouts';
-
 function cloneRuntime(src: RuntimeSettingsConfig): RuntimeSettingsConfig {
   return {
     bash: { ...src.bash },
@@ -32,13 +30,8 @@ function cloneRuntime(src: RuntimeSettingsConfig): RuntimeSettingsConfig {
 function runtimeEqual(a: RuntimeSettingsConfig, b: RuntimeSettingsConfig): boolean {
   if (
     a.bash.max_timeout_secs !== b.bash.max_timeout_secs ||
-    a.tool_timeouts.search_secs !== b.tool_timeouts.search_secs ||
-    a.tool_timeouts.web_connect_secs !== b.tool_timeouts.web_connect_secs ||
     a.tool_timeouts.web_request_secs !== b.tool_timeouts.web_request_secs ||
     a.tool_timeouts.mcp_secs !== b.tool_timeouts.mcp_secs ||
-    a.tool_timeouts.skill_cmd_secs !== b.tool_timeouts.skill_cmd_secs ||
-    a.tool_timeouts.hook_secs !== b.tool_timeouts.hook_secs ||
-    a.tool_timeouts.fs_gate_secs !== b.tool_timeouts.fs_gate_secs ||
     a.mcp_session_idle_ttl_secs !== b.mcp_session_idle_ttl_secs ||
     a.coding.connect_timeout_secs !== b.coding.connect_timeout_secs ||
     a.coding.open_timeout_secs !== b.coding.open_timeout_secs ||
@@ -390,7 +383,6 @@ function NoFoldToolPicker({
 
 export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSettingsPaneProps) {
   const { t } = useSettings();
-  const [subTab, setSubTab] = useState<ProcessesSubTab>('execution');
   const [draft, setDraft] = useState<RuntimeSettingsConfig>(() =>
     cloneRuntime(DEFAULT_RUNTIME_SETTINGS),
   );
@@ -514,12 +506,6 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
     <div class="system-settings-pane ds-settings-pane cc-settings-pane">
       <SettingsPaneHeader
         title={t('settings.tabProcesses')}
-        subTabs={[
-          { key: 'execution', label: t('settings.processesSubTabExecution') },
-          { key: 'timeouts', label: t('settings.processesSubTabTimeouts') },
-        ]}
-        activeSubTab={subTab}
-        onSubTabChange={setSubTab}
         loading={loading}
         saving={saving}
         savedSuccess={savedSuccess}
@@ -530,278 +516,286 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
         onSave={handleSave}
       />
 
-      {subTab === 'execution' ? (
-        <>
-          <div class="cc-section-head">
-            <span class="cc-section-title">{t('settings.procSectionLifecycle')}</span>
+      <div class="ds-settings-list">
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procStreamConnectTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.procStreamConnectDesc')}</span>
           </div>
-          <div class="ds-settings-list">
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.procBashMaxTimeoutTitle')}</span>
-              </div>
-              <MinutesPresetControl
-                name="bash_max_timeout"
-                ariaLabel={t('settings.procBashMaxTimeoutTitle')}
-                valueSecs={draft.bash.max_timeout_secs}
-                minCustomMins={1}
-                maxCustomMins={1440}
-                defaultCustomMins={90}
-                presets={BASH_MAX_PRESETS}
-                customLabel={t('settings.contextThresholdCustom')}
-                customAriaLabel={t('settings.procBashMaxTimeoutTitle')}
-                resetToken={resetToken}
-                onChangeSecs={(v) =>
-                  setDraft((prev) => ({ ...prev, bash: { ...prev.bash, max_timeout_secs: v } }))
+          <div class="ds-setting-control">
+            <SettingsNumberInput
+              value={draft.coding.connect_timeout_secs}
+              min={1}
+              max={300}
+              unit="s"
+              ariaLabel={t('settings.procStreamConnectTitle')}
+              onCommit={(v) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  coding: { ...prev.coding, connect_timeout_secs: v },
+                }))
+              }
+            />
+          </div>
+        </div>
+
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procWebSearchProviderTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.procWebSearchProviderDesc')}</span>
+          </div>
+          <div class="ds-setting-control">
+            <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.procWebSearchProviderTitle')}>
+              {(['exa', 'duckduckgo'] as const).map((provider: WebSearchProviderMode) => {
+                const active = draft.web_search.provider === provider;
+                return (
+                  <label key={provider} class={'ds-seg-item' + (active ? ' active' : '')}>
+                    <input
+                      type="radio"
+                      class="ds-sr-only"
+                      name="web_search_provider"
+                      value={provider}
+                      checked={active}
+                      onChange={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          web_search: { ...prev.web_search, provider },
+                        }))
+                      }
+                    />
+                    <span>{provider === 'exa' ? 'Exa' : 'DuckDuckGo'}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {draft.web_search.provider === 'exa' && (
+          <div class="ds-setting-row">
+            <div class="ds-setting-info">
+              <span class="ds-setting-title">{t('settings.procWebSearchApiKeyTitle')}</span>
+              <span class="ds-setting-desc">{t('settings.procWebSearchApiKeyDesc')}</span>
+            </div>
+            <div class="ds-setting-control cfg-control-pair">
+              <input
+                type="password"
+                class="cfg-text-input cfg-input-md"
+                aria-label={t('settings.procWebSearchApiKeyTitle')}
+                placeholder={
+                  draft.web_search.has_api_key && !clearExaKey
+                    ? t('settings.cfgSecretConfiguredMask')
+                    : t('settings.procWebSearchApiKeyPlaceholder')
                 }
+                value={exaKeyInput}
+                onInput={(e) => {
+                  setExaKeyInput((e.target as HTMLInputElement).value);
+                  setClearExaKey(false);
+                }}
               />
-            </div>
-
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.procMcpIdleTtlTitle')}</span>
-                <span class="ds-setting-desc">{t('settings.procMcpIdleTtlDesc')}</span>
-              </div>
-              <MinutesPresetControl
-                name="mcp_idle_ttl"
-                ariaLabel={t('settings.procMcpIdleTtlTitle')}
-                valueSecs={draft.mcp_session_idle_ttl_secs}
-                minCustomMins={0}
-                maxCustomMins={1440}
-                defaultCustomMins={15}
-                presets={[
-                  { secs: 0, label: t('settings.cfgUnlimitedOrOff') },
-                  { secs: 300, label: '5m' },
-                  { secs: 600, label: '10m' },
-                ]}
-                customLabel={t('settings.contextThresholdCustom')}
-                customAriaLabel={t('settings.procMcpIdleTtlTitle')}
-                resetToken={resetToken}
-                onChangeSecs={(v) =>
-                  setDraft((prev) => ({ ...prev, mcp_session_idle_ttl_secs: v }))
-                }
-              />
-            </div>
-          </div>
-
-          <div class="cc-section-head">
-            <span class="cc-section-title">{t('settings.procSectionBudgets')}</span>
-          </div>
-          <div class="ds-settings-list">
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.procSubagentRoundsTitle')}</span>
-                <span class="ds-setting-desc">{t('settings.procSubagentRoundsDesc')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <SettingsNumberInput
-                  value={draft.subagent.max_rounds}
-                  min={0}
-                  max={10000}
-                  ariaLabel={t('settings.procSubagentRoundsTitle')}
-                  onCommit={(v) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      subagent: { ...prev.subagent, max_rounds: v },
-                    }))
-                  }
-                />
-              </div>
-            </div>
-          </div>
-
-          <div class="cc-section-head">
-            <span class="cc-section-title">{t('settings.procSectionTools')}</span>
-          </div>
-          <div class="ds-settings-list">
-            <div class="ds-setting-row cfg-stacked-row">
-              <div class="cfg-row-head">
-                <div class="ds-setting-info">
-                  <span class="ds-setting-title">{t('settings.procNoFoldToolsTitle')}</span>
-                  <span class="ds-setting-desc">{t('settings.procNoFoldToolsDesc')}</span>
-                </div>
-                <div class="ds-setting-control">
-                  <NoFoldToolPicker
-                    selectedTools={draft.tool_output_no_fold_tools}
-                    placeholder={t('settings.procNoFoldPlaceholder')}
-                    addLabel={t('settings.cfgAdd')}
-                    onAddTool={addNoFoldTool}
-                  />
-                </div>
-              </div>
-              {draft.tool_output_no_fold_tools.length > 0 && (
-                <div class="cfg-chips-wrap cfg-chips-bar">
-                  {draft.tool_output_no_fold_tools.map((name) => (
-                    <span key={name} class="cfg-chip">
-                      <span>{name}</span>
-                      <button
-                        type="button"
-                        class="cfg-chip-remove"
-                        aria-label={name}
-                        onClick={() => removeNoFoldTool(name)}
-                      >
-                        <X size={11} strokeWidth={2.1} aria-hidden="true" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
+              {draft.web_search.has_api_key && !clearExaKey && (
+                <button
+                  type="button"
+                  class="btn btn-ghost cfg-clear-btn"
+                  onClick={() => {
+                    setClearExaKey(true);
+                    setExaKeyInput('');
+                  }}
+                >
+                  {t('settings.cfgClear')}
+                </button>
               )}
             </div>
           </div>
-        </>
-      ) : (
-        <>
-          <div class="cc-section-head">
-            <span class="cc-section-title">{t('settings.procSectionToolTimeouts')}</span>
-          </div>
-          <div class="ds-settings-list">
-            {(
-              [
-                ['search_secs', 'settings.procTimeoutSearchTitle', 1, 600],
-                ['web_connect_secs', 'settings.procTimeoutWebConnectTitle', 1, 120],
-                ['web_request_secs', 'settings.procTimeoutWebRequestTitle', 1, 600],
-                ['mcp_secs', 'settings.procTimeoutMcpTitle', 1, 1800],
-                ['skill_cmd_secs', 'settings.procTimeoutSkillCmdTitle', 1, 600],
-                ['hook_secs', 'settings.procTimeoutHookTitle', 1, 300],
-                ['fs_gate_secs', 'settings.procTimeoutFsGateTitle', 1, 300],
-              ] as const
-            ).map(([field, labelKey, min, max]) => (
-              <div key={field} class="ds-setting-row">
-                <div class="ds-setting-info">
-                  <span class="ds-setting-title">{t(labelKey)}</span>
-                </div>
-                <div class="ds-setting-control">
-                  <SettingsNumberInput
-                    value={draft.tool_timeouts[field]}
-                    min={min}
-                    max={max}
-                    unit="s"
-                    ariaLabel={t(labelKey)}
-                    onCommit={(v) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        tool_timeouts: { ...prev.tool_timeouts, [field]: v },
-                      }))
-                    }
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+        )}
 
-          <div class="cc-section-head">
-            <span class="cc-section-title">{t('settings.procSectionStreaming')}</span>
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procTimeoutWebRequestTitle')}</span>
           </div>
-          <div class="ds-settings-list">
-            {(
-              [
-                ['connect_timeout_secs', 'settings.procStreamConnectTitle', 1, 300],
-                ['open_timeout_secs', 'settings.procStreamOpenTitle', 0, 1800],
-                ['ttft_secs', 'settings.procStreamTtftTitle', 0, 1800],
-                ['transition_secs', 'settings.procStreamTransitionTitle', 0, 1800],
-                ['streaming_sliding_secs', 'settings.procStreamSlidingTitle', 0, 1800],
-                ['first_token_timeout_retries', 'settings.procStreamRetriesTitle', 0, 20],
-              ] as const
-            ).map(([field, labelKey, min, max]) => (
-              <div key={field} class="ds-setting-row">
-                <div class="ds-setting-info">
-                  <span class="ds-setting-title">{t(labelKey)}</span>
-                </div>
-                <div class="ds-setting-control">
-                  <SettingsNumberInput
-                    value={draft.coding[field]}
-                    min={min}
-                    max={max}
-                    unit={field === 'first_token_timeout_retries' ? undefined : 's'}
-                    ariaLabel={t(labelKey)}
-                    onCommit={(v) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        coding: { ...prev.coding, [field]: v },
-                      }))
-                    }
-                  />
-                </div>
-              </div>
-            ))}
+          <div class="ds-setting-control">
+            <SettingsNumberInput
+              value={draft.tool_timeouts.web_request_secs}
+              min={1}
+              max={600}
+              unit="s"
+              ariaLabel={t('settings.procTimeoutWebRequestTitle')}
+              onCommit={(v) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  tool_timeouts: { ...prev.tool_timeouts, web_request_secs: v },
+                }))
+              }
+            />
           </div>
-
-          <div class="cc-section-head">
-            <span class="cc-section-title">{t('settings.procSectionWebSearch')}</span>
-          </div>
-          <div class="ds-settings-list">
-            <div class="ds-setting-row">
-              <div class="ds-setting-info">
-                <span class="ds-setting-title">{t('settings.procWebSearchProviderTitle')}</span>
-                <span class="ds-setting-desc">{t('settings.procWebSearchProviderDesc')}</span>
-              </div>
-              <div class="ds-setting-control">
-                <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.procWebSearchProviderTitle')}>
-                  {(['exa', 'duckduckgo'] as const).map((provider: WebSearchProviderMode) => {
-                    const active = draft.web_search.provider === provider;
-                    return (
-                      <label key={provider} class={'ds-seg-item' + (active ? ' active' : '')}>
-                        <input
-                          type="radio"
-                          class="ds-sr-only"
-                          name="web_search_provider"
-                          value={provider}
-                          checked={active}
-                          onChange={() =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              web_search: { ...prev.web_search, provider },
-                            }))
-                          }
-                        />
-                        <span>{provider === 'exa' ? 'Exa' : 'DuckDuckGo'}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
+        </div>
+        <div class="ds-setting-row cfg-stacked-row">
+          <div class="cfg-row-head">
+            <div class="ds-setting-info">
+              <span class="ds-setting-title">{t('settings.procNoFoldToolsTitle')}</span>
+              <span class="ds-setting-desc">{t('settings.procNoFoldToolsDesc')}</span>
             </div>
-
-            {draft.web_search.provider === 'exa' && (
-              <div class="ds-setting-row">
-                <div class="ds-setting-info">
-                  <span class="ds-setting-title">{t('settings.procWebSearchApiKeyTitle')}</span>
-                  <span class="ds-setting-desc">{t('settings.procWebSearchApiKeyDesc')}</span>
-                </div>
-                <div class="ds-setting-control cfg-control-pair">
-                  <input
-                    type="password"
-                    class="cfg-text-input cfg-input-md"
-                    aria-label={t('settings.procWebSearchApiKeyTitle')}
-                    placeholder={
-                      draft.web_search.has_api_key && !clearExaKey
-                        ? t('settings.cfgSecretConfiguredMask')
-                        : t('settings.procWebSearchApiKeyPlaceholder')
-                    }
-                    value={exaKeyInput}
-                    onInput={(e) => {
-                      setExaKeyInput((e.target as HTMLInputElement).value);
-                      setClearExaKey(false);
-                    }}
-                  />
-                  {draft.web_search.has_api_key && !clearExaKey && (
-                    <button
-                      type="button"
-                      class="btn btn-ghost cfg-clear-btn"
-                      onClick={() => {
-                        setClearExaKey(true);
-                        setExaKeyInput('');
-                      }}
-                    >
-                      {t('settings.cfgClear')}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+            <div class="ds-setting-control">
+              <NoFoldToolPicker
+                selectedTools={draft.tool_output_no_fold_tools}
+                placeholder={t('settings.procNoFoldPlaceholder')}
+                addLabel={t('settings.cfgAdd')}
+                onAddTool={addNoFoldTool}
+              />
+            </div>
           </div>
-        </>
-      )}
+          {draft.tool_output_no_fold_tools.length > 0 && (
+            <div class="cfg-chips-wrap cfg-chips-bar">
+              {draft.tool_output_no_fold_tools.map((name) => (
+                <span key={name} class="cfg-chip">
+                  <span>{name}</span>
+                  <button
+                    type="button"
+                    class="cfg-chip-remove"
+                    aria-label={name}
+                    onClick={() => removeNoFoldTool(name)}
+                  >
+                    <X size={11} strokeWidth={2.1} aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 3. 模型通信超时 */}
+      <div class="cc-section-head">
+        <span class="cc-section-title">{t('settings.procSectionStreaming')}</span>
+      </div>
+      <div class="ds-settings-list">
+        {(
+          [
+            ['open_timeout_secs', 'settings.procStreamOpenTitle', 0, 1800, undefined],
+            ['ttft_secs', 'settings.procStreamTtftTitle', 0, 1800, undefined],
+            [
+              'transition_secs',
+              'settings.procStreamTransitionTitle',
+              0,
+              1800,
+              'settings.procStreamTransitionDesc',
+            ],
+            ['streaming_sliding_secs', 'settings.procStreamSlidingTitle', 0, 1800, undefined],
+            ['first_token_timeout_retries', 'settings.procStreamRetriesTitle', 0, 20, undefined],
+          ] as const
+        ).map(([field, labelKey, min, max, descKey]) => (
+          <div key={field} class="ds-setting-row">
+            <div class="ds-setting-info">
+              <span class="ds-setting-title">{t(labelKey)}</span>
+              {descKey && <span class="ds-setting-desc">{t(descKey)}</span>}
+            </div>
+            <div class="ds-setting-control">
+              <SettingsNumberInput
+                value={draft.coding[field]}
+                min={min}
+                max={max}
+                unit={field === 'first_token_timeout_retries' ? undefined : 's'}
+                ariaLabel={t(labelKey)}
+                onCommit={(v) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    coding: { ...prev.coding, [field]: v },
+                  }))
+                }
+              />
+            </div>
+          </div>
+        ))}
+        {/* 工具与轮次控制（紧接模型通信超时，无小节标题，保持统一行距） */}
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procBashMaxTimeoutTitle')}</span>
+          </div>
+          <MinutesPresetControl
+            name="bash_max_timeout"
+            ariaLabel={t('settings.procBashMaxTimeoutTitle')}
+            valueSecs={draft.bash.max_timeout_secs}
+            minCustomMins={1}
+            maxCustomMins={1440}
+            defaultCustomMins={90}
+            presets={BASH_MAX_PRESETS}
+            customLabel={t('settings.contextThresholdCustom')}
+            customAriaLabel={t('settings.procBashMaxTimeoutTitle')}
+            resetToken={resetToken}
+            onChangeSecs={(v) =>
+              setDraft((prev) => ({ ...prev, bash: { ...prev.bash, max_timeout_secs: v } }))
+            }
+          />
+        </div>
+
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procTimeoutMcpTitle')}</span>
+          </div>
+          <div class="ds-setting-control">
+            <SettingsNumberInput
+              value={draft.tool_timeouts.mcp_secs}
+              min={1}
+              max={1800}
+              unit="s"
+              ariaLabel={t('settings.procTimeoutMcpTitle')}
+              onCommit={(v) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  tool_timeouts: { ...prev.tool_timeouts, mcp_secs: v },
+                }))
+              }
+            />
+          </div>
+        </div>
+
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procMcpIdleTtlTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.procMcpIdleTtlDesc')}</span>
+          </div>
+          <MinutesPresetControl
+            name="mcp_idle_ttl"
+            ariaLabel={t('settings.procMcpIdleTtlTitle')}
+            valueSecs={draft.mcp_session_idle_ttl_secs}
+            minCustomMins={0}
+            maxCustomMins={1440}
+            defaultCustomMins={15}
+            presets={[
+              { secs: 0, label: t('settings.cfgUnlimitedOrOff') },
+              { secs: 300, label: '5m' },
+              { secs: 600, label: '10m' },
+            ]}
+            customLabel={t('settings.contextThresholdCustom')}
+            customAriaLabel={t('settings.procMcpIdleTtlTitle')}
+            resetToken={resetToken}
+            onChangeSecs={(v) =>
+              setDraft((prev) => ({ ...prev, mcp_session_idle_ttl_secs: v }))
+            }
+          />
+        </div>
+
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procSubagentRoundsTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.procSubagentRoundsDesc')}</span>
+          </div>
+          <div class="ds-setting-control">
+            <SettingsNumberInput
+              value={draft.subagent.max_rounds}
+              min={0}
+              max={10000}
+              ariaLabel={t('settings.procSubagentRoundsTitle')}
+              onCommit={(v) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  subagent: { ...prev.subagent, max_rounds: v },
+                }))
+              }
+            />
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

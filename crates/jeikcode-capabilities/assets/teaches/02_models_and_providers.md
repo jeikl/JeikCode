@@ -80,6 +80,8 @@ image_input = true                          # 开启图片直接输入（多模�
 | **`image_input`** | 布尔值 | 别名 `supports_vision`。设为 `true` 允许模型直接输入图片；纯文本模型可配合顶层 `vision_preprocessor_provider = "xxx"` 自动调用视觉模型 OCR 提取文本后代答。 |
 | `skip_tls_verify` | 布尔值 | 设为 `true` 在内网自建代理或自签证书网关下跳过 TLS 证书合法性检查。 |
 
+> **辅助模型角色（顶层可选键）**：`vision_preprocessor_provider` 指定纯文本主模型的视觉 OCR 预处理模型；`evaluator_provider` 指定 `/goal` 目标判定使用的轻量评估模型（未设置时复用当前默认模型）。
+
 ---
 
 ## 4. 通用第三方网关兼容旋钮

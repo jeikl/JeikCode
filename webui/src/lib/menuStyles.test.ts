@@ -51,8 +51,8 @@ test('ModeSelector places settings gear before global switch and SystemSettingsD
   assert.match(dialog, /name="agent_mode_policy"/);
   assert.match(dialog, /value="memory"/);
   assert.match(dialog, /value="global"/);
-  assert.match(dialog, /value="build"/);
-  assert.match(dialog, /value="plan"/);
-  assert.match(dialog, /value="accept_edits"/);
-  assert.match(dialog, /value="bypass"/);
+  assert.match(dialog, /val:\s*'build'/);
+  assert.match(dialog, /val:\s*'plan'/);
+  assert.match(dialog, /val:\s*'accept_edits'/);
+  assert.match(dialog, /val:\s*'bypass'/);
 });

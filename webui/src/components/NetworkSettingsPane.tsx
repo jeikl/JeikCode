@@ -35,6 +35,8 @@ const DEFAULT_SECURITY: NetworkSecurityConfig = {
     allow_cgnat: false,
     allow_whitelist: false,
     whitelist: [],
+    require_intranet_https: false,
+    require_public_https: false,
   },
   upstream_models: {
     mode: 'local',
@@ -44,6 +46,8 @@ const DEFAULT_SECURITY: NetworkSecurityConfig = {
     allow_cgnat: true,
     allow_whitelist: false,
     whitelist: [],
+    require_intranet_https: false,
+    require_public_https: false,
   },
 };
 
@@ -79,6 +83,8 @@ function securityEqual(a: NetworkSecurityConfig, b: NetworkSecurityConfig): bool
       a[k].allow_link_local === b[k].allow_link_local &&
       a[k].allow_cgnat === b[k].allow_cgnat &&
       a[k].allow_whitelist === b[k].allow_whitelist &&
+      a[k].require_intranet_https === b[k].require_intranet_https &&
+      a[k].require_public_https === b[k].require_public_https &&
       a[k].whitelist.length === b[k].whitelist.length &&
       a[k].whitelist.every((entry, idx) => entry === b[k].whitelist[idx]),
   );
@@ -209,7 +215,14 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
 
   const toggleSecurityFlag = (
     scenario: SecurityScenario,
-    key: 'allow_loopback' | 'allow_private' | 'allow_cgnat' | 'allow_link_local' | 'allow_whitelist',
+    key:
+      | 'allow_loopback'
+      | 'allow_private'
+      | 'allow_cgnat'
+      | 'allow_link_local'
+      | 'allow_whitelist'
+      | 'require_intranet_https'
+      | 'require_public_https',
     checked: boolean,
   ) => {
     if (key === 'allow_whitelist') {
@@ -378,7 +391,7 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
                 </div>
                 <div class="ds-setting-control">
                   <div class="ds-seg-group" role="radiogroup" aria-label={t(titleKey)}>
-                    {(['strict', 'local', 'custom'] as const).map((mode) => (
+                    {(['local', 'intranet_https', 'strict', 'custom'] as const).map((mode) => (
                       <label key={mode} class={'ds-seg-item' + (policy.mode === mode ? ' active' : '')}>
                         <input
                           type="radio"
@@ -391,11 +404,13 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
                         />
                         <span>
                           {t(
-                            mode === 'strict'
-                              ? 'settings.netSecModeStrict'
-                              : mode === 'local'
-                                ? 'settings.netSecModeLocal'
-                                : 'settings.netSecModeCustom',
+                            mode === 'local'
+                              ? 'settings.netSecModeLocal'
+                              : mode === 'intranet_https'
+                                ? 'settings.netSecModeIntranetHttps'
+                                : mode === 'strict'
+                                  ? 'settings.netSecModeStrict'
+                                  : 'settings.netSecModeCustom',
                           )}
                         </span>
                       </label>
@@ -414,6 +429,8 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
                         ['allow_cgnat', 'settings.netSecAllowCgnat'],
                         ['allow_link_local', 'settings.netSecAllowLinkLocal'],
                         ['allow_whitelist', 'settings.netSecAllowWhitelist'],
+                        ['require_intranet_https', 'settings.netSecRequireIntranetHttps'],
+                        ['require_public_https', 'settings.netSecRequirePublicHttps'],
                       ] as const
                     ).map(([flag, flagLabelKey]) => (
                       <label key={flag} class="ds-netsec-check">

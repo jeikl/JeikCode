@@ -320,8 +320,12 @@ export class MockSettingsStore {
     agent_mode_policy: 'memory' as 'memory' | 'global',
     agent_global_mode: 'build' as 'build' | 'plan' | 'accept_edits' | 'bypass',
     process_display_mode: 'key_details' as 'key_details' | 'full',
+    theme: 'system' as 'system' | 'light' | 'dark',
+    esc_undo_enabled: true,
+    chat_modified_file_action: 'preview' as 'preview' | 'diff',
+    header_fold_enabled: false,
     github_coauthor: true,
-    runtime_model_switch: true,
+    runtime_model_switch: false,
     autostart: false,
     hide_taskbar_icon: false,
     hide_taskbar_icon_supported: true,
@@ -349,8 +353,7 @@ export class MockSettingsStore {
       max_timeout_secs: 3600,
     },
     tool_timeouts: {
-      search_secs: 20,
-      web_connect_secs: 12,
+      search_secs: 30,
       web_request_secs: 72,
       mcp_secs: 180,
       skill_cmd_secs: 40,
@@ -391,22 +394,26 @@ export class MockSettingsStore {
   /** SSRF 与出站网络安全边界 Mock 状态。 */
   networkSecurity = {
     web_fetch: {
-      mode: 'strict' as 'strict' | 'local' | 'custom',
+      mode: 'strict' as 'local' | 'intranet_https' | 'strict' | 'custom',
       allow_loopback: false,
       allow_private: false,
       allow_link_local: false,
       allow_cgnat: false,
       allow_whitelist: false,
       whitelist: [] as string[],
+      require_intranet_https: false,
+      require_public_https: false,
     },
     upstream_models: {
-      mode: 'local' as 'strict' | 'local' | 'custom',
+      mode: 'local' as 'local' | 'intranet_https' | 'strict' | 'custom',
       allow_loopback: true,
       allow_private: true,
       allow_link_local: false,
       allow_cgnat: true,
       allow_whitelist: false,
       whitelist: [] as string[],
+      require_intranet_https: false,
+      require_public_https: false,
     },
   };
 
@@ -421,17 +428,23 @@ export class MockSettingsStore {
   };
 
   updateWebSearchKey(apiKey?: string | null, clearApiKey?: boolean) {
-    if (clearApiKey) {
+    if (clearApiKey || apiKey === null) {
       this.webSearchApiKey = '';
       this.runtimeSettings.web_search.has_api_key = false;
       return;
     }
-    if (typeof apiKey === 'string' && apiKey.trim()) {
-      this.webSearchApiKey = apiKey.trim();
-      this.runtimeSettings.web_search.has_api_key = true;
-    } else {
-      this.runtimeSettings.web_search.has_api_key = Boolean(this.webSearchApiKey);
+    if (typeof apiKey === 'string') {
+      const trimmed = apiKey.trim();
+      if (!trimmed) {
+        this.webSearchApiKey = '';
+        this.runtimeSettings.web_search.has_api_key = false;
+      } else {
+        this.webSearchApiKey = trimmed;
+        this.runtimeSettings.web_search.has_api_key = true;
+      }
+      return;
     }
+    this.runtimeSettings.web_search.has_api_key = Boolean(this.webSearchApiKey);
   }
 
   private globalMcp: MockMcpScopeDoc;

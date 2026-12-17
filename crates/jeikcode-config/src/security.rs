@@ -15,9 +15,13 @@ pub enum NetworkSecurityMode {
     /// Block loopback, RFC1918/ULA private ranges, link-local, and CGNAT.
     #[default]
     Strict,
-    /// Allow local/intranet targets (loopback, private, non-metadata CGNAT) while
-    /// keeping link-local and cloud metadata blocked.
+    /// Allow public plus non-link-local intranet targets (loopback, private, non-metadata CGNAT)
+    /// over HTTP/HTTPS while keeping link-local and cloud metadata blocked.
     Local,
+    /// Allow public targets over HTTP/HTTPS (strict CA) and non-link-local intranet targets
+    /// over HTTPS only (auto-allowing self-signed/IP certificates for validated intranet hosts).
+    #[serde(rename = "intranet_https")]
+    IntranetHttps,
     /// Apply explicit per-range allowances (`allow_loopback`, `allow_private`,
     /// `allow_link_local`, `allow_cgnat`, `allow_whitelist` / `whitelist`). Metadata endpoints remain blocked.
     Custom,
@@ -28,6 +32,7 @@ impl NetworkSecurityMode {
         match self {
             Self::Strict => "strict",
             Self::Local => "local",
+            Self::IntranetHttps => "intranet_https",
             Self::Custom => "custom",
         }
     }
@@ -87,6 +92,12 @@ pub struct EffectiveNetworkPolicy {
     pub allow_cgnat: bool,
     pub allow_whitelist: bool,
     pub whitelist: Vec<String>,
+    /// Require `https://` whenever target resolves to a non-public intranet IP.
+    pub require_intranet_https: bool,
+    /// Allow self-signed / IP TLS certificates only when all validated target IPs are intranet.
+    pub allow_intranet_self_signed: bool,
+    /// Require `https://` whenever target resolves to a public IP (with strict CA verification).
+    pub require_public_https: bool,
 }
 
 /// Policy configuration for one outbound network scenario (`web_fetch` or `upstream_models`).
@@ -101,6 +112,8 @@ pub struct NetworkPolicyConfig {
     pub allow_whitelist: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub whitelist: Vec<String>,
+    pub require_intranet_https: bool,
+    pub require_public_https: bool,
 }
 
 impl Default for NetworkPolicyConfig {
@@ -120,11 +133,13 @@ impl NetworkPolicyConfig {
             allow_cgnat: false,
             allow_whitelist: false,
             whitelist: Vec::new(),
+            require_intranet_https: false,
+            require_public_https: false,
         }
     }
 
-    /// Local preset: permits loopback, private RFC1918/ULA, and non-metadata CGNAT
-    /// for local/intranet LLM gateways while still blocking link-local and cloud metadata.
+    /// Local / unrestricted preset: permits public plus loopback, private RFC1918/ULA,
+    /// and non-metadata CGNAT over HTTP/HTTPS while still blocking link-local and cloud metadata.
     pub fn local_default() -> Self {
         Self {
             mode: NetworkSecurityMode::Local,
@@ -134,6 +149,25 @@ impl NetworkPolicyConfig {
             allow_cgnat: true,
             allow_whitelist: false,
             whitelist: Vec::new(),
+            require_intranet_https: false,
+            require_public_https: false,
+        }
+    }
+
+    /// Encrypted intranet preset: permits public targets over HTTP/HTTPS (strict CA) and
+    /// loopback, private RFC1918/ULA, and non-metadata CGNAT targets over HTTPS only
+    /// (with self-signed/IP TLS certificates allowed for validated intranet hosts).
+    pub fn intranet_https_default() -> Self {
+        Self {
+            mode: NetworkSecurityMode::IntranetHttps,
+            allow_loopback: true,
+            allow_private: true,
+            allow_link_local: false,
+            allow_cgnat: true,
+            allow_whitelist: false,
+            whitelist: Vec::new(),
+            require_intranet_https: true,
+            require_public_https: false,
         }
     }
 
@@ -147,6 +181,9 @@ impl NetworkPolicyConfig {
                 allow_cgnat: false,
                 allow_whitelist: false,
                 whitelist: Vec::new(),
+                require_intranet_https: false,
+                allow_intranet_self_signed: false,
+                require_public_https: false,
             },
             NetworkSecurityMode::Local => EffectiveNetworkPolicy {
                 allow_loopback: true,
@@ -155,6 +192,20 @@ impl NetworkPolicyConfig {
                 allow_cgnat: true,
                 allow_whitelist: false,
                 whitelist: Vec::new(),
+                require_intranet_https: false,
+                allow_intranet_self_signed: false,
+                require_public_https: false,
+            },
+            NetworkSecurityMode::IntranetHttps => EffectiveNetworkPolicy {
+                allow_loopback: true,
+                allow_private: true,
+                allow_link_local: false,
+                allow_cgnat: true,
+                allow_whitelist: false,
+                whitelist: Vec::new(),
+                require_intranet_https: true,
+                allow_intranet_self_signed: true,
+                require_public_https: false,
             },
             NetworkSecurityMode::Custom => EffectiveNetworkPolicy {
                 allow_loopback: self.allow_loopback,
@@ -167,11 +218,14 @@ impl NetworkPolicyConfig {
                 } else {
                     Vec::new()
                 },
+                require_intranet_https: self.require_intranet_https,
+                allow_intranet_self_signed: self.require_intranet_https,
+                require_public_https: self.require_public_https,
             },
         }
     }
 
-    /// Canonicalize stored flags to match preset modes (`Strict` / `Local`) and normalize CIDR entries.
+    /// Canonicalize stored flags to match preset modes and normalize CIDR entries.
     pub fn normalized(&self) -> Self {
         let eff = self.effective();
         Self {
@@ -182,6 +236,8 @@ impl NetworkPolicyConfig {
             allow_cgnat: eff.allow_cgnat,
             allow_whitelist: eff.allow_whitelist,
             whitelist: normalize_whitelist(&self.whitelist),
+            require_intranet_https: eff.require_intranet_https,
+            require_public_https: eff.require_public_https,
         }
     }
 }
@@ -237,6 +293,9 @@ mod tests {
                 allow_cgnat: false,
                 allow_whitelist: false,
                 whitelist: Vec::new(),
+                require_intranet_https: false,
+                allow_intranet_self_signed: false,
+                require_public_https: false,
             }
         );
         assert_eq!(cfg.network.upstream_models.mode, NetworkSecurityMode::Local);
@@ -249,6 +308,9 @@ mod tests {
                 allow_cgnat: true,
                 allow_whitelist: false,
                 whitelist: Vec::new(),
+                require_intranet_https: false,
+                allow_intranet_self_signed: false,
+                require_public_https: false,
             }
         );
     }
@@ -273,6 +335,9 @@ mode = "local"
                 allow_cgnat: true,
                 allow_whitelist: false,
                 whitelist: Vec::new(),
+                require_intranet_https: false,
+                allow_intranet_self_signed: false,
+                require_public_https: false,
             }
         );
         assert_eq!(
@@ -331,15 +396,59 @@ mode = "local"
             allow_cgnat: false,
             allow_whitelist: true,
             whitelist: vec!["192.168.1.10".into(), "10.0.0.0/8".into()],
+            require_intranet_https: true,
+            require_public_https: true,
         };
         assert_eq!(
             policy.effective().whitelist,
             vec!["192.168.1.10/32", "10.0.0.0/8"]
         );
+        assert!(policy.effective().require_intranet_https);
+        assert!(policy.effective().allow_intranet_self_signed);
+        assert!(policy.effective().require_public_https);
         policy.mode = NetworkSecurityMode::Strict;
         let norm = policy.normalized();
         assert!(!norm.effective().allow_whitelist);
+        assert!(!norm.effective().require_intranet_https);
+        assert!(!norm.effective().require_public_https);
         assert!(norm.effective().whitelist.is_empty());
         assert_eq!(norm.whitelist, vec!["192.168.1.10/32", "10.0.0.0/8"]);
+    }
+
+    #[test]
+    fn intranet_https_mode_serializes_as_snake_case_and_enforces_https_flags() {
+        let raw = r#"
+[security.network.web_fetch]
+mode = "intranet_https"
+"#;
+        #[derive(Deserialize)]
+        struct Wrapper {
+            security: SecurityConfig,
+        }
+        let parsed: Wrapper = toml::from_str(raw).expect("parse intranet_https security toml");
+        assert_eq!(
+            parsed.security.network.web_fetch.mode,
+            NetworkSecurityMode::IntranetHttps
+        );
+        assert_eq!(
+            parsed.security.network.web_fetch.mode.label(),
+            "intranet_https"
+        );
+        assert_eq!(
+            parsed.security.network.web_fetch.effective(),
+            EffectiveNetworkPolicy {
+                allow_loopback: true,
+                allow_private: true,
+                allow_link_local: false,
+                allow_cgnat: true,
+                allow_whitelist: false,
+                whitelist: Vec::new(),
+                require_intranet_https: true,
+                allow_intranet_self_signed: true,
+                require_public_https: false,
+            }
+        );
+        let serialized = toml::to_string(&parsed.security.network.web_fetch).expect("serialize");
+        assert!(serialized.contains("mode = \"intranet_https\""));
     }
 }

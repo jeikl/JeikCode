@@ -29,7 +29,7 @@ import {
 import { useSettings, Theme } from '../settings';
 import { languageOptions, Lang } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
-import { Select } from './Select';
+import { Select, type SelectOption } from './Select';
 import { ContextWindowControl, fmtContextWindow } from './ContextWindowControl';
 import { ReasoningHistoryControl } from './ReasoningHistoryControl';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
@@ -445,6 +445,27 @@ function notifyConfigChange() {
     window.dispatchEvent(new CustomEvent('jeikcode:config-reloaded'));
     window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
   }
+}
+
+function buildRoleModelOptions(providers: ProviderInfo[], emptyLabel: string): SelectOption<string>[] {
+  return [
+    { value: '', label: emptyLabel, selectedLabel: emptyLabel, title: emptyLabel },
+    ...providers.map((p) => {
+      const displayName = providerDisplayName(p);
+      const fullTitle = p.account ? `${p.account} / ${displayName}` : displayName;
+      return {
+        value: p.name,
+        selectedLabel: displayName,
+        title: fullTitle,
+        label: (
+          <span class="cfg-role-option-main">
+            <span class="cfg-role-option-name">{displayName}</span>
+            {p.account && <span class="cfg-role-option-account">{p.account}</span>}
+          </span>
+        ),
+      };
+    }),
+  ];
 }
 
 export function ModelConfigView({ onDone }: { onDone?: () => void }) {
@@ -977,25 +998,19 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                     <span class="ds-setting-desc">{t('settings.modelRoleVisionDesc')}</span>
                   </div>
                   <div class="ds-setting-control">
-                    <select
-                      class="system-settings-mode-select cfg-role-select"
-                      aria-label={t('settings.modelRoleVisionTitle')}
+                    <Select
+                      class="cfg-role-dropdown"
+                      ariaLabel={t('settings.modelRoleVisionTitle')}
                       disabled={roleSaving}
                       value={visionRole}
-                      onChange={(e) => {
-                        const val = (e.target as HTMLSelectElement).value;
+                      options={buildRoleModelOptions(
+                        (config.providers || []).filter((p) => p.supports_vision),
+                        t('settings.modelRoleUnset'),
+                      )}
+                      onChange={(val) => {
                         void updateAuxiliaryRoles(val, evaluatorRole);
                       }}
-                    >
-                      <option value="">{t('settings.modelRoleUnset')}</option>
-                      {(config.providers || [])
-                        .filter((p) => p.supports_vision)
-                        .map((p) => (
-                          <option key={p.name} value={p.name}>
-                            {p.account && p.display_name ? `${p.account} / ${providerDisplayName(p)}` : providerDisplayName(p)}
-                          </option>
-                        ))}
-                    </select>
+                    />
                   </div>
                 </div>
                 <div class="ds-setting-row">
@@ -1004,23 +1019,19 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                     <span class="ds-setting-desc">{t('settings.modelRoleEvaluatorDesc')}</span>
                   </div>
                   <div class="ds-setting-control">
-                    <select
-                      class="system-settings-mode-select cfg-role-select"
-                      aria-label={t('settings.modelRoleEvaluatorTitle')}
+                    <Select
+                      class="cfg-role-dropdown"
+                      ariaLabel={t('settings.modelRoleEvaluatorTitle')}
                       disabled={roleSaving}
                       value={evaluatorRole}
-                      onChange={(e) => {
-                        const val = (e.target as HTMLSelectElement).value;
+                      options={buildRoleModelOptions(
+                        config.providers || [],
+                        t('settings.modelRoleFollowDefault'),
+                      )}
+                      onChange={(val) => {
                         void updateAuxiliaryRoles(visionRole, val);
                       }}
-                    >
-                      <option value="">{t('settings.modelRoleFollowDefault')}</option>
-                      {(config.providers || []).map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.account && p.display_name ? `${p.account} / ${providerDisplayName(p)}` : providerDisplayName(p)}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
                 </div>
               </div>
