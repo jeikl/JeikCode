@@ -1789,6 +1789,37 @@ struct PromptDispatch {
     turn_root_message_id: Option<String>,
 }
 
+fn prepend_interrupts_before_prompt(
+    events: &[crate::task_coordinator::InterruptEvent],
+    synthetic_context: &mut Option<String>,
+    context_system_event: &mut Option<crate::task_coordinator::SystemEventMeta>,
+    extra_context_system_events: &mut Vec<crate::event::VisibleSystemEventInput>,
+) {
+    let mut formatted = crate::task_coordinator::TaskCoordinator::format_interrupt_messages(events);
+    if formatted.is_empty() {
+        return;
+    }
+    let has_existing_primary = context_system_event.is_some()
+        || synthetic_context
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !has_existing_primary {
+        let (first_text, first_meta) = formatted.remove(0);
+        *synthetic_context = Some(first_text);
+        *context_system_event = Some(first_meta);
+    }
+    if !formatted.is_empty() {
+        let mut head: Vec<crate::event::VisibleSystemEventInput> = formatted
+            .into_iter()
+            .map(
+                |(text, system_event)| crate::event::VisibleSystemEventInput { text, system_event },
+            )
+            .collect();
+        head.append(extra_context_system_events);
+        *extra_context_system_events = head;
+    }
+}
+
 fn cancel_pending_steers(
     pending: &mut std::collections::VecDeque<AgentCommand>,
     text: Option<&str>,
@@ -3026,13 +3057,18 @@ impl RunningAgent {
                     text,
                     images,
                     message_id,
-                    context,
-                    context_system_event,
-                    extra_context_system_events,
+                    mut context,
+                    mut context_system_event,
+                    mut extra_context_system_events,
                     display_text,
                     is_steer,
                     turn_root_message_id,
                 } => {
+                    self.drain_interrupts_into_prompt(
+                        &mut context,
+                        &mut context_system_event,
+                        &mut extra_context_system_events,
+                    );
                     let shutdown = self
                         .process_send_message(
                             &mut convo,
@@ -3072,6 +3108,14 @@ impl RunningAgent {
                     display_text,
                     turn_root_message_id,
                 } => {
+                    let mut synthetic_context = None;
+                    let mut context_system_event = None;
+                    let mut extra_context_system_events = Vec::new();
+                    self.drain_interrupts_into_prompt(
+                        &mut synthetic_context,
+                        &mut context_system_event,
+                        &mut extra_context_system_events,
+                    );
                     let shutdown = self
                         .process_send_message(
                             &mut convo,
@@ -3083,9 +3127,9 @@ impl RunningAgent {
                                 text,
                                 images,
                                 message_id,
-                                synthetic_context: None,
-                                context_system_event: None,
-                                extra_context_system_events: Vec::new(),
+                                synthetic_context,
+                                context_system_event,
+                                extra_context_system_events,
                                 leading_system_events: Vec::new(),
                                 explicit_display_text: display_text,
                                 system_event: None,
@@ -3189,6 +3233,25 @@ impl RunningAgent {
         }
         self.compaction.cancel_inflight_precompute();
         self.hooks.session_end(&convo).await;
+    }
+
+    fn drain_interrupts_into_prompt(
+        &self,
+        synthetic_context: &mut Option<String>,
+        context_system_event: &mut Option<crate::task_coordinator::SystemEventMeta>,
+        extra_context_system_events: &mut Vec<crate::event::VisibleSystemEventInput>,
+    ) {
+        if let Some(ref coord) = self.task_coordinator {
+            let interrupts = coord.drain_pending_interrupts();
+            if !interrupts.is_empty() {
+                prepend_interrupts_before_prompt(
+                    &interrupts,
+                    synthetic_context,
+                    context_system_event,
+                    extra_context_system_events,
+                );
+            }
+        }
     }
 
     fn push_visible_system_event(
@@ -3407,6 +3470,7 @@ impl RunningAgent {
             boundary_summary_latched,
         ));
         let mut shutdown = false;
+        let mut queued_continuations = 0usize;
         loop {
             tokio::select! {
                 _ = &mut turn => break,
@@ -3551,6 +3615,12 @@ impl RunningAgent {
                         preempt.trigger();
                     }
                     Some(c @ AgentCommand::SendUserPrompt { .. }) => {
+                        if matches!(
+                            &c,
+                            AgentCommand::SendUserPrompt { is_steer: true, .. }
+                        ) {
+                            queued_continuations += 1;
+                        }
                         pending.push_back(c);
                     }
                     // A Compact mid-turn is QUEUED, not executed: compacting inside a
@@ -3573,6 +3643,7 @@ impl RunningAgent {
         // run_turn (e.g. Task 2 not yet implemented, or a very late arrival) falls
         // back to the pending deque so the user's prompt is NOT silently lost.
         for s in steer.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            queued_continuations += 1;
             pending.push_back(match (s.display_text, s.message_id) {
                 (Some(display_text), message_id) => AgentCommand::SendUserPrompt {
                     text: s.text,
@@ -3594,6 +3665,11 @@ impl RunningAgent {
                     text: s.text,
                     images: s.images,
                 },
+            });
+        }
+        if !shutdown && queued_continuations > 0 {
+            self.rt.emit(AgentEvent::SteerContinuationQueued {
+                count: queued_continuations,
             });
         }
         if shutdown {
@@ -3722,13 +3798,18 @@ impl RunningAgent {
                     text,
                     images,
                     message_id,
-                    context,
-                    context_system_event,
-                    extra_context_system_events,
+                    mut context,
+                    mut context_system_event,
+                    mut extra_context_system_events,
                     display_text,
                     is_steer,
                     turn_root_message_id,
                 } => {
+                    self.drain_interrupts_into_prompt(
+                        &mut context,
+                        &mut context_system_event,
+                        &mut extra_context_system_events,
+                    );
                     if self
                         .process_send_message(
                             convo,
@@ -3762,6 +3843,14 @@ impl RunningAgent {
                     display_text,
                     turn_root_message_id,
                 } => {
+                    let mut synthetic_context = None;
+                    let mut context_system_event = None;
+                    let mut extra_context_system_events = Vec::new();
+                    self.drain_interrupts_into_prompt(
+                        &mut synthetic_context,
+                        &mut context_system_event,
+                        &mut extra_context_system_events,
+                    );
                     if self
                         .process_send_message(
                             convo,
@@ -3773,9 +3862,9 @@ impl RunningAgent {
                                 text,
                                 images,
                                 message_id,
-                                synthetic_context: None,
-                                context_system_event: None,
-                                extra_context_system_events: Vec::new(),
+                                synthetic_context,
+                                context_system_event,
+                                extra_context_system_events,
                                 leading_system_events: Vec::new(),
                                 explicit_display_text: display_text,
                                 system_event: None,
@@ -4982,9 +5071,7 @@ impl RunningAgent {
                 .await;
             // TTFT 使用独立单调时钟，避免可注入的毫秒时钟截断或回拨影响首 Token 延迟。
             let open_started_at = tokio::time::Instant::now();
-            if let Some(ref coord) = self.task_coordinator {
-                coord.record_api_activity();
-            }
+            // 不再因普通模型请求重置脉冲沙漏计时，避免用户发言/steer 或短回复把沙漏重新归零。
             self.rt.emit(AgentEvent::ModelRequestStarted { request_id });
             // A failed OPEN cleanly fails the turn — no bogus assistant message,
             // no empty-success illusion. The session-level `chat_options` (the
@@ -6874,9 +6961,7 @@ impl RunningAgent {
             reasoning_compat_retried_this_round = false;
             strip_foreign_reasoning_override = false;
             self.hooks.on_model_response(&mut assistant_msg).await;
-            if let Some(ref coord) = self.task_coordinator {
-                coord.record_api_activity();
-            }
+            // 不在此重置 `record_api_activity()`：沙漏周期应保持单调推进，不被用户干预回合打断。
             self.rt.emit(AgentEvent::Usage(
                 assistant_msg.meta.clone().unwrap_or_default(),
             ));
@@ -11889,7 +11974,7 @@ mod synthetic_send_tests {
                 _messages: &[Message],
                 _tools: &[ToolDef],
                 _options: &ChatOptions,
-            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     Ok(
@@ -12044,7 +12129,7 @@ mod reasoning_compat_tests {
                 messages: &[Message],
                 _tools: &[ToolDef],
                 _options: &ChatOptions,
-            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
                 self.seen_messages.lock().unwrap().push(messages.to_vec());
                 let has_foreign = messages
                     .iter()
@@ -12278,7 +12363,7 @@ mod reasoning_compat_tests {
                 _messages: &[Message],
                 _tools: &[ToolDef],
                 _options: &ChatOptions,
-            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Err(ProviderError {
                     retryable: false,
@@ -12371,7 +12456,7 @@ mod reasoning_compat_tests {
                 _messages: &[Message],
                 _tools: &[ToolDef],
                 _options: &ChatOptions,
-            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Err(self.err.clone())
             }
@@ -12468,7 +12553,7 @@ mod reasoning_compat_tests {
                 messages: &[Message],
                 _tools: &[ToolDef],
                 _options: &ChatOptions,
-            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let has_any_reasoning = messages
                     .iter()
@@ -12576,7 +12661,7 @@ mod reasoning_compat_tests {
                 _messages: &[Message],
                 _tools: &[ToolDef],
                 _options: &ChatOptions,
-            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if self.tool_signature_bypass_mode()
                     == crate::provider::ToolSignatureBypassMode::None
@@ -13071,7 +13156,7 @@ mod phase2_scheduler_kernel_tests {
     #[tokio::test]
     async fn batched_send_system_events_delivers_all_events_before_single_provider_call() {
         use crate::provider::{ChatOptions, LlmProvider};
-        use crate::stream::{ProviderError, StreamEvent};
+        use crate::stream::StreamEvent;
         use crate::task_coordinator::{SystemEventKind, SystemEventMeta, SystemEventTaskRef};
         use crate::tool::TaskKind;
 
@@ -13094,7 +13179,7 @@ mod phase2_scheduler_kernel_tests {
                 messages: &[Message],
                 _tools: &[ToolDef],
                 _options: &ChatOptions,
-            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
                 self.recorded_requests
                     .lock()
                     .unwrap()
@@ -13235,6 +13320,279 @@ mod phase2_scheduler_kernel_tests {
         assert_eq!(
             RunningAgent::last_visible_anchor(&convo).as_deref(),
             Some("m-ev")
+        );
+    }
+
+    #[tokio::test]
+    async fn user_turn_and_model_response_do_not_reset_pulse_hourglass() {
+        let coord = Arc::new(crate::task_coordinator::TaskCoordinator::new());
+        coord.register_task(crate::task_coordinator::TrackedTaskEntry {
+            task_id: "job_no_reset".into(),
+            kind: crate::tool::TaskKind::PromotedForeground,
+            state: crate::task_coordinator::LiveState::Running,
+            command: "sleep 300".into(),
+            pid: 999,
+            log_path: None,
+            hard_limit_secs: 3600,
+            started_at_ms: 1_700_000_000_000,
+            started_at: std::time::Instant::now(),
+            warning_sent: false,
+            kill: tokio_util::sync::CancellationToken::new(),
+        });
+        coord.backdate_pulse_activity_for_test(std::time::Duration::from_secs(90));
+
+        let mut handle = Agent::builder()
+            .provider(Arc::new(ScriptedRoundsProvider::new(
+                vec![vec![
+                    StreamEvent::TextDelta("still watching".into()),
+                    StreamEvent::Done { truncated: false },
+                ]],
+                0,
+            )))
+            .tools(ToolRegistry::new().mount(&[]))
+            .task_coordinator(Arc::clone(&coord))
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "user steer should not reset hourglass".into(),
+                images: vec![],
+            })
+            .unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        let (remaining, step_secs) = coord.next_pulse_countdown().unwrap();
+        assert_eq!(step_secs, crate::task_coordinator::INITIAL_PULSE_STEP_SECS);
+        assert!(
+            remaining <= std::time::Duration::from_secs(32),
+            "model turn must not reset the 120s pulse countdown back to ~120s; remaining={remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn top_level_send_user_prompt_drains_late_interrupt_before_prompt() {
+        use crate::task_coordinator::{InterruptEvent, SystemEventKind};
+        use crate::tool::TaskKind;
+
+        struct RecordingProvider {
+            recorded_requests: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for RecordingProvider {
+            fn model_name(&self) -> &str {
+                "recording"
+            }
+
+            fn context_window(&self) -> u32 {
+                10_000
+            }
+
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
+                self.recorded_requests
+                    .lock()
+                    .unwrap()
+                    .push(messages.to_vec());
+                Ok(stream::iter(vec![
+                    StreamEvent::TextDelta("ack ordered".into()),
+                    StreamEvent::Done { truncated: false },
+                ])
+                .boxed())
+            }
+        }
+
+        let coord = Arc::new(crate::task_coordinator::TaskCoordinator::new());
+        coord
+            .push_interrupt_blocking_gate(InterruptEvent {
+                task_id: "job_late".into(),
+                kind: TaskKind::DetachedService,
+                event_kind: SystemEventKind::TaskCompleted,
+                command: "echo done".into(),
+                exit_code: Some(0),
+                duration_secs: 4,
+                log_path: None,
+                summary_text: "- Task [job_late] finished cleanly.".into(),
+                error_snippet: None,
+                progress_summary: None,
+                is_terminal: true,
+            })
+            .await;
+
+        let provider = Arc::new(RecordingProvider {
+            recorded_requests: Mutex::new(Vec::new()),
+        });
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .task_coordinator(Arc::clone(&coord))
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendUserPrompt {
+                text: "follow up steer".into(),
+                images: vec![],
+                message_id: Some("u-steer".into()),
+                context: None,
+                context_system_event: None,
+                extra_context_system_events: vec![],
+                display_text: Some("follow up steer".into()),
+                is_steer: true,
+                turn_root_message_id: Some("root-1".into()),
+            })
+            .unwrap();
+
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        let reqs = provider.recorded_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].len() >= 2,
+            "late interrupt must be injected as Block 1 before user steer"
+        );
+        assert!(reqs[0][0].system_event.is_some());
+        assert!(reqs[0][0].text.contains("job_late"));
+        assert_eq!(reqs[0][1].text, "follow up steer");
+        assert!(reqs[0][1].is_steer);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_pending_steer_emits_continuation_queued_before_snapshot() {
+        struct GatedProvider {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            round: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmProvider for GatedProvider {
+            fn model_name(&self) -> &str {
+                "gated"
+            }
+
+            fn context_window(&self) -> u32 {
+                10_000
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
+                let idx = self.round.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    Ok(stream::iter(vec![
+                        StreamEvent::TextDelta("round 1".into()),
+                        StreamEvent::Done { truncated: false },
+                    ])
+                    .boxed())
+                } else {
+                    Ok(stream::iter(vec![
+                        StreamEvent::TextDelta("round 2".into()),
+                        StreamEvent::Done { truncated: false },
+                    ])
+                    .boxed())
+                }
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut handle = Agent::builder()
+            .provider(Arc::new(GatedProvider {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                round: std::sync::atomic::AtomicUsize::new(0),
+            }))
+            .tools(ToolRegistry::new().mount(&[]))
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "turn 1".into(),
+                images: vec![],
+            })
+            .unwrap();
+        entered.notified().await;
+
+        handle
+            .commands
+            .send(AgentCommand::SendUserPrompt {
+                text: "queued steer continuation".into(),
+                images: vec![],
+                message_id: Some("u-cont".into()),
+                context: None,
+                context_system_event: None,
+                extra_context_system_events: vec![crate::event::VisibleSystemEventInput {
+                    text: "<system-event>note</system-event>".into(),
+                    system_event: sample_meta(),
+                }],
+                display_text: Some("queued steer continuation".into()),
+                is_steer: true,
+                turn_root_message_id: None,
+            })
+            .unwrap();
+        // 让调度器轮询 `process_send_message` 的 `cmd_rx.recv()` 并将其压入 `pending`，再放行首轮结束。
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        release.notify_one();
+
+        let mut trace = Vec::new();
+        let mut completions = 0usize;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::SteerContinuationQueued { count } => {
+                    trace.push(format!("queued:{count}"));
+                }
+                AgentEvent::TurnStarted => trace.push("start".into()),
+                AgentEvent::TurnComplete { .. } => {
+                    completions += 1;
+                    trace.push("complete".into());
+                    if completions == 2 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        let q_pos = trace
+            .iter()
+            .position(|item| item == "queued:1")
+            .expect("must emit SteerContinuationQueued");
+        let second_start_pos = trace
+            .iter()
+            .rposition(|item| item == "start")
+            .expect("must run continuation turn");
+        assert!(
+            q_pos < second_start_pos,
+            "SteerContinuationQueued must be emitted before continuation turn starts; trace={trace:?}"
         );
     }
 }

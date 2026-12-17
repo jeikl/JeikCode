@@ -101,3 +101,24 @@ test('index 为 -1 的追加不会把空占位行留在尾部', () => {
   assert.equal(at, -1);
   assert.equal(rows.length, 2);
 });
+
+test('锚点后紧跟进度脉冲系统事件卡时，转向气泡必须落在脉冲卡之后（新消息块起点）', () => {
+  const pulseRow = {
+    id: 'pulse-1',
+    role: 'user',
+    parts: [],
+    systemEvent: { kind: 'progress_pulse', tasks: [] },
+  };
+  const rows = [user('q'), assistant('a1'), pulseRow];
+  assert.equal(
+    steerInsertPosition(rows, { messageId: 'a1', authoritative: true }, false),
+    3,
+    'live steer must follow the due progress_pulse card instead of landing before it',
+  );
+  const replayRows = [user('q'), assistant('a1'), pulseRow, assistant('a2')];
+  assert.equal(
+    steerInsertPosition(replayRows, { messageId: 'a1', authoritative: true }, true),
+    3,
+    'replay steer must sit after progress_pulse and before a2',
+  );
+});

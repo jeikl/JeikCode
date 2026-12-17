@@ -29,13 +29,17 @@ export function anchorForSteer(event: SSEEvent): TurnUserAnchor | undefined {
  * 因果序（见 `canvas/project.ts`），捏造排序键正是历史上一段内容被搬到开头的根源。
  */
 export function steerInsertPosition(
-  rows: ReadonlyArray<{ role: string }>,
+  rows: ReadonlyArray<{ role: string; systemEvent?: unknown }>,
   anchor: TurnUserAnchor | undefined,
   replay: boolean,
 ): number {
   if (!replay && !anchor?.authoritative) return -1;
-  const at = steerInsertAfterAnchor(rows as Parameters<typeof steerInsertAfterAnchor>[0], anchor);
+  let at = steerInsertAfterAnchor(rows as Parameters<typeof steerInsertAfterAnchor>[0], anchor);
   if (at < 0) return -1;
+  // 若锚点助手与转向之间紧跟着前置结构化系统事件卡（如刚好到点的进度脉冲），转向气泡必须落在系统事件卡之后。
+  while (at < rows.length && Boolean(rows[at]?.systemEvent)) {
+    at += 1;
+  }
   if (anchor?.authoritative) return at;
   for (let i = at; i < rows.length; i += 1) {
     if (rows[i]?.role === 'assistant' || rows[i]?.role === 'user') return -1;

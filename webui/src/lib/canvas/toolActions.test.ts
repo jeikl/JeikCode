@@ -167,3 +167,22 @@ test('visible_system_event inserts and idempotently updates by messageId', () =>
   });
   assert.equal(rows.length, 2);
 });
+
+test('visible_system_event inserts before pending optimistic user row so user prompt starts next block', () => {
+  let rows: Row[] = [
+    { role: 'assistant', id: 'asst-1', parts: [], seq: 1 },
+    { role: 'user', id: 'req-opt-1', clientInputId: 'req-opt-1', parts: [{ kind: 'text', text: 'user prompt' }] },
+  ];
+  rows = reduceCanvasEvent(rows, {
+    type: 'visible_system_event',
+    messageId: 'pulse-msg-1',
+    text: '<system-event type="progress_pulse">...</system-event>',
+    systemEvent: { kind: 'progress_pulse', tasks: [] },
+    turnRootMessageId: 'root-u-1',
+    beforeMessageIds: ['req-opt-1'],
+  });
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    ['asst-1', 'pulse-msg-1', 'req-opt-1'],
+  );
+});

@@ -306,6 +306,35 @@ impl TaskCoordinator {
         events: Vec<InterruptEvent>,
         expected_held_epoch: Option<u64>,
     ) {
+        self.push_interrupt_batch_inner(events, expected_held_epoch, false, false)
+            .await;
+    }
+
+    /// 推送定时巡检产出的 `ProgressPulse`：仅当仍处于预期的 `held_epoch` 休眠代际且至少提交一条脉冲时，
+    /// 才原子推进 `last_api_activity_at` 与 `pulse_step_secs`，避免并发 `Submit` 抢先唤醒时丢失到期脉冲。
+    pub async fn push_sleep_pulse_batch_for_held_epoch(
+        &self,
+        events: Vec<InterruptEvent>,
+        expected_held_epoch: u64,
+    ) {
+        self.push_interrupt_batch_inner(events, Some(expected_held_epoch), true, false)
+            .await;
+    }
+
+    /// 用户在活跃回合内主动发起转向（`Steer` / `UrgentSteer`）且恰好沙漏到期时，将已生成的 `ProgressPulse`
+    /// 直接压入邮箱顶部（豁免 `waiting_in_held_turn` 限制），确保模型在下轮优先看到脉冲再看到转向消息。
+    pub async fn push_interrupts_for_active_turn(&self, events: Vec<InterruptEvent>) {
+        self.push_interrupt_batch_inner(events, None, false, true)
+            .await;
+    }
+
+    async fn push_interrupt_batch_inner(
+        &self,
+        events: Vec<InterruptEvent>,
+        expected_held_epoch: Option<u64>,
+        advance_pulse_on_commit: bool,
+        allow_active_turn_pulse: bool,
+    ) {
         if events.is_empty() {
             return;
         }
@@ -317,10 +346,15 @@ impl TaskCoordinator {
                 let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 if self.promoting_active.load(Ordering::Acquire) == 0 {
                     let mut pushed = 0usize;
+                    let mut pushed_pulses = 0usize;
                     for event in events {
                         if event.event_kind == SystemEventKind::ProgressPulse {
-                            let epoch_valid = g.waiting_in_held_turn
-                                && expected_held_epoch.map_or(true, |ep| ep == g.held_epoch);
+                            let epoch_valid = if allow_active_turn_pulse {
+                                g.turn_active || g.waiting_in_held_turn
+                            } else {
+                                g.waiting_in_held_turn
+                                    && expected_held_epoch.map_or(true, |ep| ep == g.held_epoch)
+                            };
                             let task_running = matches!(
                                 g.tasks.get(&event.task_id),
                                 Some(entry) if matches!(entry.state, LiveState::Running)
@@ -328,6 +362,7 @@ impl TaskCoordinator {
                             if !epoch_valid || !task_running {
                                 continue;
                             }
+                            pushed_pulses += 1;
                         } else if event.event_kind == SystemEventKind::HardTimeoutWarning {
                             if let Some(ep) = expected_held_epoch {
                                 if !g.waiting_in_held_turn || ep != g.held_epoch {
@@ -342,6 +377,10 @@ impl TaskCoordinator {
                         }
                         g.events.push(event);
                         pushed += 1;
+                    }
+                    if advance_pulse_on_commit && pushed_pulses > 0 {
+                        g.last_api_activity_at = Instant::now();
+                        g.pulse_step_secs = MAX_PULSE_STEP_SECS;
                     }
                     if pushed > 0
                         && !g
@@ -550,6 +589,68 @@ impl TaskCoordinator {
         ))
     }
 
+    /// 检查当前邮箱里是否已有一条等待消费的 `ProgressPulse`。
+    pub fn has_pending_progress_pulse(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.events
+            .iter()
+            .any(|ev| ev.event_kind == SystemEventKind::ProgressPulse)
+    }
+
+    /// 当定时休眠巡检到达阈值时快照待采样的活跃前台任务列表（不提前拨快时钟，待提交时原子推进）。
+    pub fn due_pulse_tasks_for_sleep(&self, expected_held_epoch: u64) -> Vec<TrackedTaskEntry> {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.waiting_in_held_turn || g.held_epoch != expected_held_epoch {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let running_promoted: Vec<TrackedTaskEntry> = g
+            .tasks
+            .values()
+            .filter(|t| {
+                t.kind == TaskKind::PromotedForeground
+                    && matches!(t.state, LiveState::Running)
+                    && !t.kill.is_cancelled()
+            })
+            .cloned()
+            .collect();
+        if running_promoted.is_empty()
+            || now < g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs)
+        {
+            return Vec::new();
+        }
+        running_promoted
+    }
+
+    /// 在用户消息/转向边界检查沙漏是否已到期：若到期则原子推进梯度时钟并认领待采样任务列表，
+    /// 让调用方把本次到期的 `ProgressPulse` 插入到用户消息之前。
+    pub fn claim_due_pulse_tasks(&self) -> Vec<TrackedTaskEntry> {
+        let tasks = {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let running_promoted: Vec<TrackedTaskEntry> = g
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.kind == TaskKind::PromotedForeground
+                        && matches!(t.state, LiveState::Running)
+                        && !t.kill.is_cancelled()
+                })
+                .cloned()
+                .collect();
+            if running_promoted.is_empty()
+                || now < g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs)
+            {
+                return Vec::new();
+            }
+            g.last_api_activity_at = now;
+            g.pulse_step_secs = MAX_PULSE_STEP_SECS;
+            running_promoted
+        };
+        self.scheduler_notify.notify_one();
+        tasks
+    }
+
     /// 推送完一次阶段巡检后推进心跳时钟：`120s -> 240s`（封顶 `240s`）并刷新活动时间戳。
     pub fn advance_pulse_after_emit(&self) {
         {
@@ -558,6 +659,14 @@ impl TaskCoordinator {
             g.pulse_step_secs = MAX_PULSE_STEP_SECS;
         }
         self.scheduler_notify.notify_one();
+    }
+
+    #[doc(hidden)]
+    pub fn backdate_pulse_activity_for_test(&self, ago: Duration) {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(past) = Instant::now().checked_sub(ago) {
+            g.last_api_activity_at = past;
+        }
     }
 
     /// 原子认领任务一次性 120s 临界预警发送资格；仅首个调用方返回 `true`。
@@ -1052,5 +1161,63 @@ mod tests {
         assert_eq!(mixed[0].1.kind, SystemEventKind::TaskFailed);
         assert_eq!(mixed[1].1.kind, SystemEventKind::TaskCompleted);
         assert_eq!(mixed[2].1.kind, SystemEventKind::ProgressPulse);
+    }
+
+    #[tokio::test]
+    async fn due_pulse_claim_and_stale_sleep_commit_behave_atomically() {
+        let coord = TaskCoordinator::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        coord.bind_wakeup_channel(tx);
+        coord.register_task(sample_entry("job_due", TaskKind::PromotedForeground));
+
+        // 新注册任务尚余约 120s，不能提前认领，且新增第二个任务不能把已消耗时间重置。
+        coord.backdate_pulse_activity_for_test(Duration::from_secs(60));
+        coord.register_task(sample_entry("job_due_2", TaskKind::PromotedForeground));
+        let (remaining_mid, step_mid) = coord.next_pulse_countdown().unwrap();
+        assert_eq!(step_mid, INITIAL_PULSE_STEP_SECS);
+        assert!(
+            remaining_mid <= Duration::from_secs(61),
+            "second task registration must not reset the existing hourglass: {remaining_mid:?}"
+        );
+        assert!(coord.claim_due_pulse_tasks().is_empty());
+
+        // 若休眠巡检在采样期间 held_epoch 已过期，提交必须丢弃并保持 120s 步长不虚高。
+        coord.try_enter_held_turn().unwrap();
+        let old_epoch = coord.current_held_epoch().unwrap();
+        coord.backdate_pulse_activity_for_test(Duration::from_secs(125));
+        assert_eq!(coord.due_pulse_tasks_for_sleep(old_epoch).len(), 2);
+        let _ = coord.clear_held_turn_and_drain();
+        coord
+            .push_sleep_pulse_batch_for_held_epoch(
+                vec![InterruptEvent {
+                    task_id: "job_due".into(),
+                    kind: TaskKind::PromotedForeground,
+                    event_kind: SystemEventKind::ProgressPulse,
+                    command: "sleep 300".into(),
+                    exit_code: None,
+                    duration_secs: 125,
+                    log_path: None,
+                    summary_text: "pulse".into(),
+                    error_snippet: None,
+                    progress_summary: Some("pulse".into()),
+                    is_terminal: false,
+                }],
+                old_epoch,
+            )
+            .await;
+        assert_eq!(
+            coord.state_mutex.lock().unwrap().pulse_step_secs,
+            INITIAL_PULSE_STEP_SECS,
+            "dropped stale sleep pulse must not advance pulse cadence"
+        );
+
+        // 显式认领到期脉冲应返回所有运行中的提升任务，并把梯度时钟推进到 240s。
+        let claimed = coord.claim_due_pulse_tasks();
+        assert_eq!(claimed.len(), 2);
+        assert_eq!(
+            coord.state_mutex.lock().unwrap().pulse_step_secs,
+            MAX_PULSE_STEP_SECS
+        );
+        assert!(coord.claim_due_pulse_tasks().is_empty());
     }
 }

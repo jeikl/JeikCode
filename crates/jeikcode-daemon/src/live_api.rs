@@ -484,6 +484,24 @@ impl ChatTurnEventSource {
             },
         }
     }
+
+    fn try_recv(&mut self) -> Option<CodingRuntimeEvent> {
+        match self {
+            Self::Owned(rx) => rx.try_recv().ok().map(|envelope| envelope.event),
+            Self::Observed(rx) => loop {
+                match rx.try_recv() {
+                    Ok(sequenced) => {
+                        if let Some(event) = sequenced.runtime {
+                            return Some(event);
+                        }
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Empty)
+                    | Err(broadcast::error::TryRecvError::Closed) => return None,
+                }
+            },
+        }
+    }
 }
 
 struct PreparedChatTurn {
@@ -1475,13 +1493,10 @@ pub(crate) async fn run_chat_turn_v2(
     permission_responders: Option<crate::permission_bridge::PermissionResponders>,
     user_input_responders: Option<crate::permission_bridge::UserInputResponders>,
     approval_mode: ApprovalMode,
-    mut steer_rx: mpsc::UnboundedReceiver<ChatSteerSignal>,
+    steer_rx: mpsc::UnboundedReceiver<ChatSteerSignal>,
     client_input_id: Option<String>,
     runtime_handle_tx: Option<tokio::sync::oneshot::Sender<jeikcode_coding::CodingRuntimeHandle>>,
 ) {
-    use jeikcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
-    use jeikcode_coding::TurnCompletion;
-
     // Shown cards wait without a deadline. Cancellation still unblocks the turn.
     configure_chat_runtime_interactivity(
         &mut runtime_cfg,
@@ -1569,8 +1584,7 @@ pub(crate) async fn run_chat_turn_v2(
         }
         return;
     }
-    let mut expected_turn_id = match submit_as_new_turn(&handle, &mut events, input, &cancel).await
-    {
+    let expected_turn_id = match submit_as_new_turn(&handle, &mut events, input, &cancel).await {
         Ok(turn_id) => turn_id,
         Err(error) => {
             send_chat_start_failure(&runtime_event_tx, error);
@@ -1582,65 +1596,147 @@ pub(crate) async fn run_chat_turn_v2(
         }
     };
 
+    drive_prepared_chat_turn(
+        session_id,
+        conv,
+        turn_base,
+        handle,
+        events,
+        expected_turn_id,
+        coding_cfg.working_dir,
+        runtime_working_dir,
+        shared_mcp_registry,
+        runtime_event_tx,
+        cancel,
+        stop_gate,
+        permission_responders,
+        user_input_responders,
+        approval_mode,
+        steer_rx,
+        naming_project_bucket,
+        naming_session_id,
+        owned_task,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_prepared_chat_turn(
+    session_id: String,
+    conv: Arc<Mutex<Vec<KernelMessage>>>,
+    turn_base: Vec<KernelMessage>,
+    handle: jeikcode_coding::CodingRuntimeHandle,
+    mut events: ChatTurnEventSource,
+    mut expected_turn_id: u64,
+    coding_working_dir: std::path::PathBuf,
+    runtime_working_dir: std::path::PathBuf,
+    shared_mcp_registry: Option<Arc<jeikcode_capabilities::mcp::McpRegistry>>,
+    runtime_event_tx: mpsc::UnboundedSender<CodingRuntimeEvent>,
+    cancel: CancellationToken,
+    stop_gate: Arc<tokio::sync::Mutex<bool>>,
+    permission_responders: Option<crate::permission_bridge::PermissionResponders>,
+    user_input_responders: Option<crate::permission_bridge::UserInputResponders>,
+    approval_mode: ApprovalMode,
+    mut steer_rx: mpsc::UnboundedReceiver<ChatSteerSignal>,
+    naming_project_bucket: String,
+    naming_session_id: String,
+    owned_task: Option<tokio::task::JoinHandle<jeikcode_coding::RuntimeExit>>,
+) {
+    use jeikcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
+    use jeikcode_coding::TurnCompletion;
+
     let mut cancelled = false;
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+    let mut force_cancel_exit = false;
     let mut steer_open = true;
-    let unfolded_steers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut continuation_expected_for_turn: Option<u64> = None;
     let mut persist_after_start: HashMap<String, String> = HashMap::new();
     let final_messages = loop {
-        let ev = tokio::select! {
-            _ = cancel.cancelled(), if !cancelled => {
-                cancelled = true;
-                let _ = handle.cancel().await;
-                continue;
+        let ev = if force_cancel_exit {
+            if let Some(buffered) = events.try_recv() {
+                Some(buffered)
+            } else {
+                let snapshot = match tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    handle.snapshot(),
+                )
+                .await
+                {
+                    Ok(Ok(snap)) => snap.as_ref().clone(),
+                    _ => SessionSnapshot::new(conv.lock().await.clone()),
+                };
+                let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
+                    TurnCompletion::Completed {
+                        turn_id: expected_turn_id,
+                        reason: jeikcode_kernel::event::StopReason::Cancelled,
+                        snapshot: Arc::new(snapshot.clone()),
+                        stats: jeikcode_coding::RuntimeTurnStats::default(),
+                    },
+                ));
+                break Some(AuthoritativeTerminal { snapshot });
             }
-            // Fold a follow-up at the next kernel round boundary. Receiving it
-            // here does not cancel the stream or the tool batch already running.
-            steer = steer_rx.recv(), if steer_open && !cancelled => {
-                match steer {
-                    Some(ChatSteerSignal::Submit(req)) => {
-                        let handle = handle.clone();
-                        let counter = unfolded_steers.clone();
-                        tokio::spawn(async move {
-                            let outcome = steer_into_running_turn(
-                                &handle,
-                                req.text,
-                                req.images,
-                                req.client_input_id,
-                                req.display_text,
-                                req.urgent,
-                            )
-                            .await;
-                            if outcome.is_ok() {
-                                counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            }
-                            let _ = req.done.send(outcome);
-                        });
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    continuation_expected_for_turn = None;
+                    match handle.cancel_expecting_terminal().await {
+                        Ok(true) => {
+                            cancel_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(6),
+                            );
+                        }
+                        Ok(false) | Err(_) => {
+                            force_cancel_exit = true;
+                        }
                     }
-                    Some(ChatSteerSignal::Cancel { text, message_id, done }) => {
-                        let handle = handle.clone();
-                        let counter = unfolded_steers.clone();
-                        tokio::spawn(async move {
-                            let outcome = handle
-                                .cancel_steer(text, message_id)
-                                .await
-                                .map_err(|e| e.to_string());
-                            if outcome.is_ok() {
-                                let _ = counter.fetch_update(
-                                    std::sync::atomic::Ordering::AcqRel,
-                                    std::sync::atomic::Ordering::Acquire,
-                                    |cur| Some(cur.saturating_sub(1)),
-                                );
-                            }
-                            let _ = done.send(outcome);
-                        });
-                    }
-                    None => {
-                        steer_open = false;
-                    }
+                    continue;
                 }
-                continue;
+                _ = async {
+                    tokio::time::sleep_until(cancel_deadline.unwrap()).await;
+                }, if cancelled && cancel_deadline.is_some() => {
+                    cancel_deadline = None;
+                    force_cancel_exit = true;
+                    continue;
+                }
+                // Fold a follow-up at the next kernel round boundary. Receiving it
+                // here does not cancel the stream or the tool batch already running.
+                steer = steer_rx.recv(), if steer_open && !cancelled => {
+                    match steer {
+                        Some(ChatSteerSignal::Submit(req)) => {
+                            let handle = handle.clone();
+                            tokio::spawn(async move {
+                                let outcome = steer_into_running_turn(
+                                    &handle,
+                                    req.text,
+                                    req.images,
+                                    req.client_input_id,
+                                    req.display_text,
+                                    req.urgent,
+                                )
+                                .await;
+                                let _ = req.done.send(outcome);
+                            });
+                        }
+                        Some(ChatSteerSignal::Cancel { text, message_id, done }) => {
+                            let handle = handle.clone();
+                            tokio::spawn(async move {
+                                let outcome = handle
+                                    .cancel_steer(text, message_id)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = done.send(outcome);
+                            });
+                        }
+                        None => {
+                            steer_open = false;
+                        }
+                    }
+                    continue;
+                }
+                ev = events.recv() => ev,
             }
-            ev = events.recv() => ev,
         };
         let Some(ev) = ev else {
             send_chat_runtime_error(
@@ -1651,17 +1747,6 @@ pub(crate) async fn run_chat_turn_v2(
         };
         match ev {
             event @ CodingRuntimeEvent::Agent(_) => {
-                if let CodingRuntimeEvent::Agent(
-                    jeikcode_kernel::event::AgentEvent::Steered { count, .. },
-                ) = &event
-                {
-                    let n = *count;
-                    let _ = unfolded_steers.fetch_update(
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                        |cur| Some(cur.saturating_sub(n)),
-                    );
-                }
                 if let CodingRuntimeEvent::Agent(
                     jeikcode_kernel::event::AgentEvent::ToolStarted { call },
                 ) = &event
@@ -1689,7 +1774,7 @@ pub(crate) async fn run_chat_turn_v2(
                     continue;
                 }
                 let manager = jeikcode_capabilities::session::SessionManager::for_project(
-                    &coding_cfg.working_dir,
+                    &coding_working_dir,
                 );
                 let pending = manager
                     .load_pending_permission(&session_id)
@@ -1914,6 +1999,11 @@ pub(crate) async fn run_chat_turn_v2(
                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Request(request.clone()));
                 let _ = handle.respond(request.id, serde_json::Value::Null).await;
             }
+            CodingRuntimeEvent::TurnContinuationPending { turn_id } => {
+                if turn_id == expected_turn_id && !cancelled {
+                    continuation_expected_for_turn = Some(turn_id);
+                }
+            }
             CodingRuntimeEvent::TurnFinished(completion @ TurnCompletion::Completed { .. }) => {
                 if turn_completion_id(&completion) != expected_turn_id {
                     continue;
@@ -1924,16 +2014,9 @@ pub(crate) async fn run_chat_turn_v2(
                 };
                 if !cancelled
                     && reason == jeikcode_kernel::event::StopReason::Stopped
-                    && unfolded_steers.load(std::sync::atomic::Ordering::Acquire) > 0
+                    && continuation_expected_for_turn.take() == Some(expected_turn_id)
                 {
-                    // A steer arrived right as the turn was finishing and fell into
-                    // the kernel's `drain_pending` as an immediate continuation turn.
-                    // Keep the operation and event pump alive for that follow-up turn.
-                    let _ = unfolded_steers.fetch_update(
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                        |cur| Some(cur.saturating_sub(1)),
-                    );
+                    // 内核已明确公告 `drain_pending` 将立即开启一段新回合：继续等待下一段终态。
                     expected_turn_id = expected_turn_id.wrapping_add(1);
                     continue;
                 }
@@ -2020,9 +2103,16 @@ pub(crate) async fn run_chat_turn_v2(
     }
     // Observed unique runtimes stay alive for TUI / other tabs. Only the
     // short-lived `/chat` owner spawned for this turn may shut down.
-    if let Some(task) = owned_task {
-        let _ = handle.shutdown().await;
-        let _ = task.await;
+    if let Some(mut task) = owned_task {
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let _ = handle.shutdown().await;
+            let _ = (&mut task).await;
+        })
+        .await;
+        if finished.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
     }
     // Dropping runtime_event_tx here closes the consumer loop, which then shapes
     // the final HTTP events and sends Done.
@@ -8285,5 +8375,202 @@ context_window = 128000
         );
         assert!(body["request_params"].get("zero_ctx").is_none());
         assert!(body["request_params"].get("dangling").is_none());
+    }
+
+    #[tokio::test]
+    async fn drive_prepared_chat_turn_cancel_on_idle_runtime_exits_immediately() {
+        use jeikcode_coding::runtime::{
+            coding_runtime_control_channel, CodingRuntimeControl, RuntimeSnapshotReceipt,
+        };
+        use jeikcode_coding::{CodingRuntimeEvent, SequencedRuntimeEvent};
+        use jeikcode_kernel::message::{Message as KernelMsg, SessionSnapshot};
+
+        let (handle, mut controls) = coding_runtime_control_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel::<SequencedRuntimeEvent>();
+        let (_steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel::<ChatSteerSignal>();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<CodingRuntimeEvent>();
+
+        // 模拟 CodingRuntime 已处于空闲（active_turn == None），CancelWithTerminalCheck 返回 Ok(false)
+        let ctrl_task = tokio::spawn(async move {
+            let mut seq = 0u64;
+            while let Some(ctrl) = controls.recv().await {
+                match ctrl {
+                    CodingRuntimeControl::CancelWithTerminalCheck { done, .. } => {
+                        let _ = done.send(Ok(false));
+                    }
+                    CodingRuntimeControl::Snapshot { done, .. } => {
+                        let _ = done.send(Ok(RuntimeSnapshotReceipt::new(
+                            Arc::new(SessionSnapshot::new(vec![KernelMsg::assistant(
+                                "final after sleep",
+                                vec![],
+                            )])),
+                            Arc::new(SessionSnapshot::new(vec![])),
+                            1,
+                        )));
+                    }
+                    CodingRuntimeControl::Shutdown { .. } => {
+                        let _ = raw_tx.send(SequencedRuntimeEvent {
+                            generation: 0,
+                            sequence: seq,
+                            event: CodingRuntimeEvent::RuntimeStopped(
+                                jeikcode_coding::RuntimeExit {
+                                    reason: jeikcode_coding::RuntimeExitReason::ShutdownRequested,
+                                    forced: false,
+                                },
+                            ),
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+                seq += 1;
+            }
+        });
+
+        let conv = Arc::new(Mutex::new(vec![KernelMsg::user("hello")]));
+        let cancel = CancellationToken::new();
+        let driver_cancel = cancel.clone();
+        let driver = tokio::spawn(drive_prepared_chat_turn(
+            "sid-idle-cancel".into(),
+            conv.clone(),
+            vec![],
+            handle,
+            ChatTurnEventSource::Owned(raw_rx),
+            1,
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("."),
+            None,
+            out_tx,
+            driver_cancel,
+            Arc::new(tokio::sync::Mutex::new(false)),
+            None,
+            None,
+            ApprovalMode::Build,
+            steer_rx,
+            "proj".into(),
+            "sid-idle-cancel".into(),
+            None,
+        ));
+
+        // 模拟前端点击停止（cancel.cancel()），即使 CodingRuntime 不会发 TurnFinished，驱动也必须秒退而非挂死 20s+/永久假忙
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), driver)
+            .await
+            .expect("cancel on already-idle runtime must terminate immediately instead of hanging active_chats")
+            .unwrap();
+
+        let mut saw_cancelled_terminal = false;
+        while let Ok(ev) = out_rx.try_recv() {
+            if let CodingRuntimeEvent::TurnFinished(jeikcode_coding::TurnCompletion::Completed {
+                reason: jeikcode_kernel::event::StopReason::Cancelled,
+                ..
+            }) = ev
+            {
+                saw_cancelled_terminal = true;
+            }
+        }
+        assert!(
+            saw_cancelled_terminal,
+            "idle runtime cancel must emit clean Cancelled TurnFinished so projector closes without error"
+        );
+        let guard = conv.lock().await;
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].text, "final after sleep");
+        drop(guard);
+
+        drop(out_rx);
+        ctrl_task.abort();
+    }
+
+    #[tokio::test]
+    async fn drive_prepared_chat_turn_skips_turn_finished_only_on_turn_continuation_pending() {
+        use jeikcode_coding::runtime::coding_runtime_control_channel;
+        use jeikcode_coding::{
+            CodingRuntimeEvent, RuntimeTurnStats, SequencedRuntimeEvent, TurnCompletion,
+        };
+        use jeikcode_kernel::event::StopReason;
+        use jeikcode_kernel::message::{Message as KernelMsg, SessionSnapshot};
+
+        let (handle, _controls) = coding_runtime_control_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel::<SequencedRuntimeEvent>();
+        let (_steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel::<ChatSteerSignal>();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<CodingRuntimeEvent>();
+
+        // 仅当收到 TurnContinuationPending { turn_id: 1 } 时，Turn 1 的 TurnFinished(Stopped) 才跳过并等待 Turn 2；
+        // Turn 2 不带 TurnContinuationPending 直接结束，绝不无限挂起。
+        raw_tx
+            .send(SequencedRuntimeEvent {
+                generation: 0,
+                sequence: 1,
+                event: CodingRuntimeEvent::TurnContinuationPending { turn_id: 1 },
+            })
+            .unwrap();
+        raw_tx
+            .send(SequencedRuntimeEvent {
+                generation: 0,
+                sequence: 2,
+                event: CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                    turn_id: 1,
+                    reason: StopReason::Stopped,
+                    snapshot: Arc::new(SessionSnapshot::new(vec![KernelMsg::assistant(
+                        "p1",
+                        vec![],
+                    )])),
+                    stats: RuntimeTurnStats::default(),
+                }),
+            })
+            .unwrap();
+        raw_tx
+            .send(SequencedRuntimeEvent {
+                generation: 0,
+                sequence: 3,
+                event: CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                    turn_id: 2,
+                    reason: StopReason::Stopped,
+                    snapshot: Arc::new(SessionSnapshot::new(vec![KernelMsg::assistant(
+                        "p2",
+                        vec![],
+                    )])),
+                    stats: RuntimeTurnStats::default(),
+                }),
+            })
+            .unwrap();
+
+        let conv = Arc::new(Mutex::new(vec![]));
+        let driver = drive_prepared_chat_turn(
+            "sid-cont".into(),
+            conv.clone(),
+            vec![],
+            handle,
+            ChatTurnEventSource::Owned(raw_rx),
+            1,
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("."),
+            None,
+            out_tx,
+            CancellationToken::new(),
+            Arc::new(tokio::sync::Mutex::new(false)),
+            None,
+            None,
+            ApprovalMode::Build,
+            steer_rx,
+            "proj".into(),
+            "sid-cont".into(),
+            None,
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), driver)
+            .await
+            .expect("Turn 2 terminal must settle immediately without TurnContinuationPending");
+
+        let mut finished_ids = Vec::new();
+        while let Ok(ev) = out_rx.try_recv() {
+            if let CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { turn_id, .. }) = ev
+            {
+                finished_ids.push(turn_id);
+            }
+        }
+        assert_eq!(finished_ids, vec![2]);
+        assert_eq!(conv.lock().await[0].text, "p2");
     }
 }

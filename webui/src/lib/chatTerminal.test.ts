@@ -18,6 +18,7 @@ import {
   estimateCacheFromHistoryPrompt,
   createTokenCacheState,
   resetTokenCacheState,
+  resolveActiveTurnTokenRestore,
   clampCachedToPrompt,
   isStackedTurnBillingUsage,
   userMessageAlreadyOnCanvas,
@@ -1648,6 +1649,77 @@ test('reconcileUnpersistedLocalTail never duplicates un-IDd disk user rows (mock
   assert.equal(kept.length, 2);
   assert.equal(kept[1].id, 'req-local-1');
   assert.equal(kept[1].parts[0].text, '新提问');
+});
+
+test('resolveActiveTurnTokenRestore prevents context gauge 0/1.0M on sleeping/active session re-entry', () => {
+  const mem = {
+    tokens: {
+      prompt: 15_413,
+      completion: 217,
+      total: 15_630,
+      cached: 10_624,
+      cached_estimated: false,
+      reasoning: 0,
+    },
+    cacheState: { lastPrompt: 15_413, providerReportsCache: true },
+    authoritative: true,
+  };
+  const serverUsage = {
+    prompt: 15_413,
+    completion: 217,
+    total: 15_630,
+    cached: 10_624,
+    cached_estimated: false,
+    ctx_window: 1_048_576,
+  };
+
+  // Switch back to sleeping/running session after switch cleared React `tokens` to null -> must restore mem.
+  assert.deepEqual(
+    resolveActiveTurnTokenRestore({
+      isActiveView: true,
+      hasLiveTokensOnScreen: false,
+      mem,
+      serverUsage: undefined,
+      hasMessages: true,
+    }),
+    { kind: 'use_mem' },
+  );
+
+  // Page reload where activeTokenTurns got armed before getSessionDetail returned -> must restore serverUsage.
+  assert.deepEqual(
+    resolveActiveTurnTokenRestore({
+      isActiveView: true,
+      hasLiveTokensOnScreen: false,
+      mem: undefined,
+      serverUsage,
+      hasMessages: true,
+    }),
+    { kind: 'use_server' },
+  );
+
+  // When live tokens are already rendered on screen in the foreground, keep them intact.
+  assert.deepEqual(
+    resolveActiveTurnTokenRestore({
+      isActiveView: true,
+      hasLiveTokensOnScreen: true,
+      mem,
+      serverUsage,
+      hasMessages: true,
+    }),
+    { kind: 'keep_live' },
+  );
+
+  // Background warmup must never paint the foreground composer gauge.
+  assert.deepEqual(
+    resolveActiveTurnTokenRestore({
+      isActiveView: false,
+      hasLiveTokensOnScreen: false,
+      mem,
+      serverUsage,
+      hasMessages: true,
+    }),
+    { kind: 'keep_live' },
+  );
 });
 
 

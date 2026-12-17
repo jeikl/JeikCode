@@ -1354,6 +1354,74 @@ export function isStackedTurnBillingUsage(
   return cached >= prompt * 0.9;
 }
 
+export interface ActiveTurnTokenSnapshotLike {
+  tokens: {
+    prompt: number;
+    completion: number;
+    total: number;
+    cached?: number;
+    cached_estimated?: boolean;
+    reasoning?: number;
+  };
+  cacheState: TokenCacheState;
+  authoritative: boolean;
+  compacted?: boolean;
+}
+
+export interface ActiveTurnServerUsageLike {
+  prompt: number;
+  completion: number;
+  total: number;
+  cached: number;
+  cached_estimated?: boolean;
+  ctx_window?: number | null;
+}
+
+export type ActiveTurnTokenRestoreAction =
+  | { kind: 'keep_live' }
+  | { kind: 'use_mem' }
+  | { kind: 'use_server' }
+  | { kind: 'estimate_messages' }
+  | { kind: 'none' };
+
+/**
+ * 在途回合恢复当前视图上下文指示器：
+ * - 前台已经有实时 `tokens` 时绝不用磁盘旧快照覆盖；
+ * - 刚切回休眠/运行中的会话或刷新页面后 `tokens` 为空时，优先恢复内存快照或服务端真实用量，
+ *   避免误落回 `0/1.0M`。
+ */
+export function resolveActiveTurnTokenRestore(input: {
+  isActiveView: boolean;
+  hasLiveTokensOnScreen: boolean;
+  mem: ActiveTurnTokenSnapshotLike | null | undefined;
+  serverUsage: ActiveTurnServerUsageLike | null | undefined;
+  hasMessages: boolean;
+}): ActiveTurnTokenRestoreAction {
+  const { isActiveView, hasLiveTokensOnScreen, mem, serverUsage, hasMessages } = input;
+  const hasServerUsage =
+    serverUsage != null &&
+    (serverUsage.prompt > 0 || serverUsage.total > 0) &&
+    !isStackedTurnBillingUsage(serverUsage, serverUsage.ctx_window ?? null);
+  if (!isActiveView || hasLiveTokensOnScreen) {
+    return { kind: 'keep_live' };
+  }
+  if (mem && (mem.tokens.total > 0 || mem.authoritative || mem.compacted)) {
+    if (mem.compacted && hasServerUsage && serverUsage!.total > (mem.tokens.total ?? 0)) {
+      return { kind: 'use_mem' };
+    }
+    if (
+      hasServerUsage &&
+      (!mem.authoritative || serverUsage!.total > (mem.tokens.total ?? 0))
+    ) {
+      return { kind: 'use_server' };
+    }
+    return { kind: 'use_mem' };
+  }
+  if (hasServerUsage) return { kind: 'use_server' };
+  if (hasMessages) return { kind: 'estimate_messages' };
+  return { kind: 'none' };
+}
+
 export interface TerminalNoticePartLike {
   kind: string;
   id?: string;

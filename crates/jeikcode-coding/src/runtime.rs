@@ -83,6 +83,11 @@ pub enum CodingRuntimeEvent {
     Request(RuntimeRequest),
     /// Exactly one terminal for an accepted foreground turn.
     TurnFinished(TurnCompletion),
+    /// Emitted immediately before [`TurnFinished`] when the kernel is guaranteed
+    /// to continue immediately with a queued `drain_pending` steer turn (`StopReason::Stopped`).
+    TurnContinuationPending {
+        turn_id: u64,
+    },
     ModeChanged {
         mode: RuntimeMode,
     },
@@ -1178,6 +1183,22 @@ pub struct RuntimeSnapshotReceipt {
     revision: u64,
 }
 
+impl RuntimeSnapshotReceipt {
+    /// 供跨 crate 集成测试构造 `CodingRuntimeControl::Snapshot` 回执。
+    #[doc(hidden)]
+    pub fn new(
+        snapshot: Arc<SessionSnapshot>,
+        undo_snapshot: Arc<SessionSnapshot>,
+        revision: u64,
+    ) -> Self {
+        Self {
+            snapshot,
+            undo_snapshot,
+            revision,
+        }
+    }
+}
+
 type RuntimeSnapshotWaiter = oneshot::Sender<Result<RuntimeSnapshotReceipt, RuntimeError>>;
 
 /// Readiness of a runtime whose asynchronous preparation is owned by a driver adapter.
@@ -1372,35 +1393,47 @@ impl CodingRuntimeHandle {
         self.tx.send(control).map_err(|_| RuntimeUnavailable)
     }
 
-    pub async fn submit(&self, input: UserInput) -> Result<SubmitReceipt, RuntimeError> {
+    async fn submit_inner(
+        &self,
+        input: UserInput,
+        urgent: bool,
+    ) -> Result<(SubmitReceipt, bool), RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Submit {
                 generation: runtime_state_generation(state),
                 input,
-                urgent: false,
+                urgent,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
         result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
+    pub async fn submit(&self, input: UserInput) -> Result<SubmitReceipt, RuntimeError> {
+        self.submit_inner(input, false)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
     /// 强行逐字保护打断续发（WebUI「立即发送」/ API 急发）：
     /// 若当前回合在途（含休眠、卡上游或运行 `<20s` 命令），在内核回合内原地打断当前阻塞、
     /// 提前将 `<20s` 前台命令升入看板并逐字保留已有内容，无缝注入新输入续跑。
     pub async fn urgent_submit(&self, input: UserInput) -> Result<SubmitReceipt, RuntimeError> {
-        let state = self.state.load(Ordering::Acquire);
-        let (done, result) = oneshot::channel();
-        self.tx
-            .send(CodingRuntimeControl::Submit {
-                generation: runtime_state_generation(state),
-                input,
-                urgent: true,
-                done,
-            })
-            .map_err(|_| RuntimeError::Unavailable)?;
-        result.await.map_err(|_| RuntimeError::Unavailable)?
+        self.submit_inner(input, true)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// 投递转向并额外返回本次是否唤醒了处于休眠态的 `held_turn`（`woke_held_turn`）。
+    /// `daemon` 用它区分「在途 Steer（需等 `AgentEvent::Steered` 折叠）」与「唤醒休眠回合（无 `Steered` 事件，随总终态统一收尾）」。
+    pub async fn submit_steer_with_held_state(
+        &self,
+        input: UserInput,
+        urgent: bool,
+    ) -> Result<(SubmitReceipt, bool), RuntimeError> {
+        self.submit_inner(input, urgent).await
     }
 
     pub async fn respond(
@@ -1455,6 +1488,18 @@ impl CodingRuntimeHandle {
         result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
+    async fn cancel_inner(&self) -> Result<bool, RuntimeError> {
+        let state = self.state.load(Ordering::Acquire);
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::CancelWithTerminalCheck {
+                generation: runtime_state_generation(state),
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
     pub async fn cancel(&self) -> Result<(), RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         let (done, result) = oneshot::channel();
@@ -1465,6 +1510,11 @@ impl CodingRuntimeHandle {
             })
             .map_err(|_| RuntimeError::Unavailable)?;
         result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// 取消当前回合，并返回内核是否仍会向上游发射 `TurnFinished`（`Ok(false)` 表示运行时已处于空闲无在途回合）。
+    pub async fn cancel_expecting_terminal(&self) -> Result<bool, RuntimeError> {
+        self.cancel_inner().await
     }
 
     /// 取消当前运行中回合已排队但尚未并入模型的转向消息（steer）。
@@ -2335,7 +2385,7 @@ pub enum CodingRuntimeControl {
         generation: u64,
         input: UserInput,
         urgent: bool,
-        done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
+        done: oneshot::Sender<Result<(SubmitReceipt, bool), RuntimeError>>,
     },
     Respond {
         generation: u64,
@@ -2350,6 +2400,10 @@ pub enum CodingRuntimeControl {
     Cancel {
         generation: u64,
         done: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    CancelWithTerminalCheck {
+        generation: u64,
+        done: oneshot::Sender<Result<bool, RuntimeError>>,
     },
     CancelSteer {
         generation: u64,
@@ -2871,6 +2925,7 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut snapshot_waiters: Vec<RuntimeSnapshotWaiter> = Vec::new();
         let mut snapshot_in_flight = false;
         let mut terminal_reason = None;
+        let mut queued_continuation_turns: usize = 0;
         // A cancel is not complete when the command is merely delivered. Keep the
         // runtime closed to new submits until the cancelled conversation snapshot
         // arrives, otherwise a prompt can be accepted as a steer and then cleared by
@@ -2929,6 +2984,7 @@ fn spawn_runtime_owner_with_optional_agent(
                 }, if cancel_pending && cancel_deadline.is_some() => {
                     cancel_deadline = None;
                     cancel_pending = false;
+                    queued_continuation_turns = 0;
                     if native_protocol {
                         fail_close_pending_requests(
                             &agent,
@@ -3701,16 +3757,63 @@ fn spawn_runtime_owner_with_optional_agent(
                             Vec::new();
                         if was_held_turn {
                             terminal_reason = None;
-                            let drained = resources
+                            let mut drained = resources
                                 .as_ref()
                                 .map(|r| r.parts.task_coordinator.clear_held_turn_and_drain())
                                 .unwrap_or_default();
+                            if !drained
+                                .iter()
+                                .any(|ev| ev.event_kind == SystemEventKind::ProgressPulse)
+                            {
+                                if let Some(runtime) = resources.as_ref() {
+                                    let due_tasks = runtime
+                                        .parts
+                                        .task_coordinator
+                                        .claim_due_pulse_tasks();
+                                    if !due_tasks.is_empty() {
+                                        let pulses = sample_progress_pulse_events(
+                                            &runtime.parts.task_coordinator,
+                                            &runtime.parts.bash_runtime,
+                                            due_tasks,
+                                        )
+                                        .await;
+                                        drained.extend(pulses);
+                                    }
+                                }
+                            }
                             merge_interrupts_into_user_context(
                                 &drained,
                                 &mut merged_context,
                                 &mut context_system_event,
                                 &mut extra_context_system_events,
                             );
+                        } else if active_turn.is_none() {
+                            if let Some(runtime) = resources.as_ref() {
+                                if !runtime
+                                    .parts
+                                    .task_coordinator
+                                    .has_pending_progress_pulse()
+                                {
+                                    let due_tasks = runtime
+                                        .parts
+                                        .task_coordinator
+                                        .claim_due_pulse_tasks();
+                                    if !due_tasks.is_empty() {
+                                        let pulses = sample_progress_pulse_events(
+                                            &runtime.parts.task_coordinator,
+                                            &runtime.parts.bash_runtime,
+                                            due_tasks,
+                                        )
+                                        .await;
+                                        merge_interrupts_into_user_context(
+                                            &pulses,
+                                            &mut merged_context,
+                                            &mut context_system_event,
+                                            &mut extra_context_system_events,
+                                        );
+                                    }
+                                }
+                            }
                         }
                         if starting_new_turn && !was_held_turn {
                             if let Some(runtime) = resources.as_ref() {
@@ -3839,11 +3942,39 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                             }
                         }
-                        let command = if urgent && is_steer && !was_held_turn {
+                        if is_steer && !was_held_turn {
                             if let Some(runtime) = resources.as_ref() {
-                                runtime.parts.bash_runtime.early_promote_foreground();
-                                runtime.parts.task_coordinator.discard_progress_pulses();
+                                if urgent {
+                                    runtime.parts.bash_runtime.early_promote_foreground();
+                                }
+                                if !runtime
+                                    .parts
+                                    .task_coordinator
+                                    .has_pending_progress_pulse()
+                                {
+                                    let due_tasks = runtime
+                                        .parts
+                                        .task_coordinator
+                                        .claim_due_pulse_tasks();
+                                    if !due_tasks.is_empty() {
+                                        let pulses = sample_progress_pulse_events(
+                                            &runtime.parts.task_coordinator,
+                                            &runtime.parts.bash_runtime,
+                                            due_tasks,
+                                        )
+                                        .await;
+                                        if !pulses.is_empty() {
+                                            runtime
+                                                .parts
+                                                .task_coordinator
+                                                .push_interrupts_for_active_turn(pulses)
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        let command = if urgent && is_steer && !was_held_turn {
                             AgentCommand::UrgentSteer {
                                 text: input.text,
                                 images: input.images,
@@ -3889,7 +4020,14 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         };
                         if send_agent_command(&agent, command) {
-                            let _ = done.send(Ok(receipt));
+                            if is_steer
+                                && !was_held_turn
+                                && (terminal_reason.is_some() || snapshot_in_flight)
+                            {
+                                queued_continuation_turns =
+                                    queued_continuation_turns.saturating_add(1);
+                            }
+                            let _ = done.send(Ok((receipt, was_held_turn)));
                         } else {
                             agent_available = false;
                             active_turn = None;
@@ -4230,132 +4368,51 @@ fn spawn_runtime_owner_with_optional_agent(
                         generation: request_generation,
                         done,
                     }) => {
-                        if let Some(runtime) = resources.as_ref() {
-                            runtime
-                                .parts
-                                .bash_runtime
-                                .cancel_tasks(CancelScope::TurnForegroundOnly);
-                            if let Some(sid) = runtime.parts.bash_runtime.session_id() {
-                                jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
-                                    &sid,
-                                    CancelScope::TurnForegroundOnly,
-                                );
-                            }
-                        }
-                        if !native_protocol || request_generation != generation || !agent_available {
-                            let _ = done.send(Err(RuntimeError::Unavailable));
-                        } else if let Some((turn_id, _, snapshot, stats)) =
-                            held_turn.take(&runtime_event_tx)
-                        {
-                            if let Some(runtime) = resources.as_ref() {
-                                let drained = runtime
-                                    .parts
-                                    .task_coordinator
-                                    .clear_held_turn_and_discard_pulses();
-                                if !drained.is_empty() {
-                                    if let Some((ledger_path, _)) =
-                                        runtime.parts.bash_runtime.task_ledger_binding()
-                                    {
-                                        let closed_at_ms = u64::try_from(
-                                            jeikcode_capabilities::session::now_ms().max(0),
-                                        )
-                                        .unwrap_or(0);
-                                        for ev in drained.into_iter().filter(|e| e.is_terminal) {
-                                            let close_reason = match ev.event_kind {
-                                                SystemEventKind::UserTerminated => {
-                                                    jeikcode_capabilities::session::CloseReason::UserStopTurn
-                                                }
-                                                _ => jeikcode_capabilities::session::CloseReason::Killed,
-                                            };
-                                            let _ = jeikcode_capabilities::session::record_closed_task_at(
-                                                &ledger_path,
-                                                jeikcode_capabilities::session::ClosedTaskRecord {
-                                                    task_id: ev.task_id,
-                                                    kind: ev.kind,
-                                                    command: ev.command,
-                                                    close_reason,
-                                                    duration_secs: ev.duration_secs,
-                                                    log_path: ev.log_path.unwrap_or_default(),
-                                                    incremental_tail: ev
-                                                        .error_snippet
-                                                        .unwrap_or(ev.summary_text),
-                                                    closed_at_ms,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                                runtime.parts.task_coordinator.set_turn_active(false);
-                            }
-                            if let Some(mut state) = goal.take() {
-                                state.cancel.cancel();
-                                state.finish(GoalTerminal::Cancelled, "cancelled by user");
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                            }
-                            active_turn = None;
-                            active_turn_root_message_id = None;
-                            cancel_pending = false;
-                            cancel_deadline = None;
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
-                                TurnCompletion::Completed {
-                                    turn_id,
-                                    reason: StopReason::Cancelled,
-                                    snapshot,
-                                    stats,
-                                },
-                            ));
-                            controls.state.store(
-                                runtime_phase_state(generation, RuntimePhase::Ready),
-                                Ordering::Release,
-                            );
-                            let _ = done.send(Ok(()));
-                        } else if active_turn.is_none() {
-                            if let Some(mut state) = goal.take() {
-                                state.cancel.cancel();
-                                state.finish(GoalTerminal::Cancelled, "cancelled by user");
-                                let _ = runtime_event_tx
-                                    .send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                            }
-                            cancel_pending = false;
-                            let _ = done.send(Ok(()));
-                        } else {
-                            if let Some(mut state) = goal.take() {
-                                state.cancel.cancel();
-                                state.finish(GoalTerminal::Cancelled, "cancelled by user");
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                            }
-                            for id in pending_requests.keys().copied() {
-                                let _ = send_agent_command(&agent, AgentCommand::Respond {
-                                    id,
-                                    value: serde_json::Value::Null,
-                                });
-                            }
-                            pending_requests.clear();
-                            // Queue Snapshot immediately after Cancel. Mid-turn the kernel
-                            // drains it after the cancelled turn; if Cancel races with an
-                            // already-idle kernel, Snapshot still supplies the terminal
-                            // acknowledgement that the runtime needs to leave InTurn.
-                            if request_cancel_snapshot(&agent) {
-                                cancel_pending = true;
-                                cancel_deadline = Some(
-                                    tokio::time::Instant::now()
-                                        + std::time::Duration::from_secs(4),
-                                );
-                                snapshot_in_flight = true;
-                                controls.state.store(
-                                    runtime_phase_state(generation, RuntimePhase::InTurn),
-                                    Ordering::Release,
-                                );
-                                let _ = done.send(Ok(()));
-                            } else {
-                                agent_available = false;
-                                controls.state.store(
-                                    runtime_phase_state(generation, RuntimePhase::Failed),
-                                    Ordering::Release,
-                                );
-                                let _ = done.send(Err(RuntimeError::DeliveryFailed));
-                            }
-                        }
+                        let outcome = execute_runtime_cancel(
+                            &resources,
+                            native_protocol,
+                            request_generation,
+                            generation,
+                            &mut agent_available,
+                            &mut held_turn,
+                            &mut active_turn,
+                            &mut active_turn_root_message_id,
+                            &mut cancel_pending,
+                            &mut cancel_deadline,
+                            &mut snapshot_in_flight,
+                            &mut queued_continuation_turns,
+                            &mut goal,
+                            &mut pending_requests,
+                            &agent,
+                            controls.state.as_ref(),
+                            &runtime_event_tx,
+                        );
+                        let _ = done.send(outcome.map(|_| ()));
+                    }
+                    Some(CodingRuntimeControl::CancelWithTerminalCheck {
+                        generation: request_generation,
+                        done,
+                    }) => {
+                        let outcome = execute_runtime_cancel(
+                            &resources,
+                            native_protocol,
+                            request_generation,
+                            generation,
+                            &mut agent_available,
+                            &mut held_turn,
+                            &mut active_turn,
+                            &mut active_turn_root_message_id,
+                            &mut cancel_pending,
+                            &mut cancel_deadline,
+                            &mut snapshot_in_flight,
+                            &mut queued_continuation_turns,
+                            &mut goal,
+                            &mut pending_requests,
+                            &agent,
+                            controls.state.as_ref(),
+                            &runtime_event_tx,
+                        );
+                        let _ = done.send(outcome);
                     }
                     Some(CodingRuntimeControl::PauseGoal {
                         generation: request_generation,
@@ -6718,6 +6775,18 @@ fn spawn_runtime_owner_with_optional_agent(
                                             }));
                                         }
                                     }
+                                    if completion_reason == StopReason::Stopped
+                                        && queued_continuation_turns > 0
+                                    {
+                                        queued_continuation_turns -= 1;
+                                        let _ = runtime_event_tx.send(
+                                            CodingRuntimeEvent::TurnContinuationPending {
+                                                turn_id,
+                                            },
+                                        );
+                                    } else {
+                                        queued_continuation_turns = 0;
+                                    }
                                     let _ = runtime_event_tx.send(
                                         CodingRuntimeEvent::TurnFinished(
                                             TurnCompletion::Completed {
@@ -6734,6 +6803,10 @@ fn spawn_runtime_owner_with_optional_agent(
                                     );
                                 }
                             }
+                            AgentEvent::SteerContinuationQueued { count } => {
+                                queued_continuation_turns =
+                                    queued_continuation_turns.saturating_add(count);
+                            }
                             AgentEvent::TurnStarted => {
                                 turn_started_at = Some(std::time::Instant::now());
                                 if active_turn.is_none() {
@@ -6742,6 +6815,9 @@ fn spawn_runtime_owner_with_optional_agent(
                                     turn_stats = RuntimeTurnStats::default();
                                     turn_paused_since = None;
                                     turn_paused_total = std::time::Duration::ZERO;
+                                } else {
+                                    queued_continuation_turns =
+                                        queued_continuation_turns.saturating_sub(1);
                                 }
                                 controls.state.store(
                                     runtime_phase_state(generation, RuntimePhase::InTurn),
@@ -6927,6 +7003,9 @@ fn reject_runtime_control(
         // Fire-and-forget self-send with no waiter: nothing to fail-close.
         CodingRuntimeControl::AdjustGoalRounds { .. } => {}
         CodingRuntimeControl::Submit { done, .. } => {
+            let _ = done.send(Err(RuntimeError::Unavailable));
+        }
+        CodingRuntimeControl::CancelWithTerminalCheck { done, .. } => {
             let _ = done.send(Err(RuntimeError::Unavailable));
         }
         CodingRuntimeControl::Respond { done, .. }
@@ -7227,81 +7306,85 @@ fn spawn_pulse_scheduler(
                 }
             }
 
-            // 3. 120s -> 240s 梯度保活进度巡检（严格门控于当前休眠 epoch，绝不冲进非休眠或已停止会话）
-            if active_held_epoch.is_some()
-                && coord
-                    .next_sleep_pulse_deadline()
-                    .is_some_and(|d| std::time::Instant::now() >= d)
-            {
-                let active_promoted: Vec<_> = coord
-                    .running_promoted_snapshot()
-                    .into_iter()
-                    .filter(|t| !t.kill.is_cancelled())
-                    .collect();
-                if !active_promoted.is_empty() {
-                    coord.advance_pulse_after_emit();
-                    let mut probes = tokio::task::JoinSet::new();
-                    for (idx, t) in active_promoted.into_iter().enumerate() {
-                        let bash_rt = Arc::clone(&bash_runtime);
-                        probes.spawn(async move {
-                            let elapsed = t.started_at.elapsed().as_secs();
-                            let live = bash_rt.find_live_bash_by_task_id(&t.task_id);
-                            let log_path = live
-                                .as_ref()
-                                .and_then(|l| l.log_path())
-                                .or_else(|| t.log_path.clone());
-                            let (prev_line, total_lines, tail) = live
-                                .as_ref()
-                                .map(|l| l.delta_tail_since_last_report(8))
-                                .unwrap_or((0, 0, Vec::new()));
-                            let vitals = bash_rt.sample_pulse_vitals(&t.task_id).await;
-                            let (progress_summary, summary_text) = format_pulse_progress_summary(
-                                &t.task_id,
-                                &t.command,
-                                elapsed,
-                                t.pid,
-                                log_path.as_deref(),
-                                prev_line,
-                                total_lines,
-                                &tail,
-                                vitals.as_ref(),
-                            );
-                            let ev = InterruptEvent {
-                                task_id: t.task_id.clone(),
-                                kind: t.kind,
-                                event_kind: SystemEventKind::ProgressPulse,
-                                command: t.command.clone(),
-                                exit_code: None,
-                                duration_secs: elapsed,
-                                log_path,
-                                summary_text,
-                                error_snippet: None,
-                                progress_summary: Some(progress_summary),
-                                is_terminal: false,
-                            };
-                            (idx, t, ev)
-                        });
-                    }
-                    let mut sampled: Vec<(usize, InterruptEvent)> = Vec::new();
-                    while let Some(joined) = probes.join_next().await {
-                        if let Ok((idx, t, ev)) = joined {
-                            if !t.kill.is_cancelled() && coord.is_task_running(&t.task_id) {
-                                sampled.push((idx, ev));
-                            }
-                        }
-                    }
-                    sampled.sort_by_key(|(idx, _)| *idx);
-                    pending_batch.extend(sampled.into_iter().map(|(_, ev)| ev));
+            // 3. 120s -> 240s 梯度保活进度巡检（严格门控于当前休眠 epoch，提交时才原子推进时钟，避免并发唤醒丢脉冲）
+            if let Some(ep) = active_held_epoch {
+                let due_tasks = coord.due_pulse_tasks_for_sleep(ep);
+                if !due_tasks.is_empty() {
+                    let pulses =
+                        sample_progress_pulse_events(&coord, &bash_runtime, due_tasks).await;
+                    pending_batch.extend(pulses);
                 }
-            }
-
-            if !pending_batch.is_empty() {
-                coord
-                    .push_interrupt_batch_for_held_epoch(pending_batch, active_held_epoch)
-                    .await;
+                if !pending_batch.is_empty() {
+                    coord
+                        .push_sleep_pulse_batch_for_held_epoch(pending_batch, ep)
+                        .await;
+                }
             }
         }
     })
+}
+
+/// 并行采集各活跃 `PromotedForeground` 任务的日志增量与瞬时活性指标并生成 `ProgressPulse` 事件。
+async fn sample_progress_pulse_events(
+    coord: &TaskCoordinator,
+    bash_runtime: &Arc<BashRuntimeState>,
+    active_promoted: Vec<jeikcode_kernel::task_coordinator::TrackedTaskEntry>,
+) -> Vec<InterruptEvent> {
+    if active_promoted.is_empty() {
+        return Vec::new();
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for (idx, t) in active_promoted.into_iter().enumerate() {
+        let bash_rt = Arc::clone(bash_runtime);
+        probes.spawn(async move {
+            let elapsed = t.started_at.elapsed().as_secs();
+            let live = bash_rt.find_live_bash_by_task_id(&t.task_id);
+            let log_path = live
+                .as_ref()
+                .and_then(|l| l.log_path())
+                .or_else(|| t.log_path.clone());
+            let (prev_line, total_lines, tail) = live
+                .as_ref()
+                .map(|l| l.delta_tail_since_last_report(8))
+                .unwrap_or((0, 0, Vec::new()));
+            let vitals = bash_rt.sample_pulse_vitals(&t.task_id).await;
+            let (progress_summary, summary_text) = format_pulse_progress_summary(
+                &t.task_id,
+                &t.command,
+                elapsed,
+                t.pid,
+                log_path.as_deref(),
+                prev_line,
+                total_lines,
+                &tail,
+                vitals.as_ref(),
+            );
+            let ev = InterruptEvent {
+                task_id: t.task_id.clone(),
+                kind: t.kind,
+                event_kind: SystemEventKind::ProgressPulse,
+                command: t.command.clone(),
+                exit_code: None,
+                duration_secs: elapsed,
+                log_path,
+                summary_text,
+                error_snippet: None,
+                progress_summary: Some(progress_summary),
+                is_terminal: false,
+            };
+            (idx, t, ev)
+        });
+    }
+    let mut sampled: Vec<(usize, InterruptEvent)> = Vec::new();
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((idx, t, ev)) = joined {
+            if !t.kill.is_cancelled() && coord.is_task_running(&t.task_id) {
+                sampled.push((idx, ev));
+            }
+        }
+    }
+    sampled.sort_by_key(|(idx, _)| *idx);
+    sampled.into_iter().map(|(_, ev)| ev).collect()
 }
 
 fn build_system_events_command(
@@ -8368,6 +8451,149 @@ impl HeldTurnSlot {
     fn clear(&mut self, tx: &RuntimeEventEmitter) {
         self.set_sleeping(false, tx);
         self.inner = None;
+    }
+}
+
+/// 执行单次取消操作并返回是否仍有尚未发射的 `TurnFinished` 将异步到达（`Ok(false)` 表示空闲无需等待终态）。
+#[allow(clippy::too_many_arguments)]
+fn execute_runtime_cancel(
+    resources: &Option<RuntimeResources>,
+    native_protocol: bool,
+    request_generation: u64,
+    generation: u64,
+    agent_available: &mut bool,
+    held_turn: &mut HeldTurnSlot,
+    active_turn: &mut Option<u64>,
+    active_turn_root_message_id: &mut Option<String>,
+    cancel_pending: &mut bool,
+    cancel_deadline: &mut Option<tokio::time::Instant>,
+    snapshot_in_flight: &mut bool,
+    queued_continuation_turns: &mut usize,
+    goal: &mut Option<GoalState>,
+    pending_requests: &mut BTreeMap<RequestId, String>,
+    agent: &Option<AgentHandle>,
+    controls_state: &AtomicU64,
+    runtime_event_tx: &RuntimeEventEmitter,
+) -> Result<bool, RuntimeError> {
+    if let Some(runtime) = resources.as_ref() {
+        runtime
+            .parts
+            .bash_runtime
+            .cancel_tasks(CancelScope::TurnForegroundOnly);
+        if let Some(sid) = runtime.parts.bash_runtime.session_id() {
+            jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
+                &sid,
+                CancelScope::TurnForegroundOnly,
+            );
+        }
+    }
+    if !native_protocol || request_generation != generation || !*agent_available {
+        return Err(RuntimeError::Unavailable);
+    }
+    *queued_continuation_turns = 0;
+    if let Some((turn_id, _, snapshot, stats)) = held_turn.take(runtime_event_tx) {
+        if let Some(runtime) = resources.as_ref() {
+            let drained = runtime
+                .parts
+                .task_coordinator
+                .clear_held_turn_and_discard_pulses();
+            if !drained.is_empty() {
+                if let Some((ledger_path, _)) = runtime.parts.bash_runtime.task_ledger_binding() {
+                    let closed_at_ms =
+                        u64::try_from(jeikcode_capabilities::session::now_ms().max(0)).unwrap_or(0);
+                    for ev in drained.into_iter().filter(|e| e.is_terminal) {
+                        let close_reason = match ev.event_kind {
+                            SystemEventKind::UserTerminated => {
+                                jeikcode_capabilities::session::CloseReason::UserStopTurn
+                            }
+                            _ => jeikcode_capabilities::session::CloseReason::Killed,
+                        };
+                        let _ = jeikcode_capabilities::session::record_closed_task_at(
+                            &ledger_path,
+                            jeikcode_capabilities::session::ClosedTaskRecord {
+                                task_id: ev.task_id,
+                                kind: ev.kind,
+                                command: ev.command,
+                                close_reason,
+                                duration_secs: ev.duration_secs,
+                                log_path: ev.log_path.unwrap_or_default(),
+                                incremental_tail: ev.error_snippet.unwrap_or(ev.summary_text),
+                                closed_at_ms,
+                            },
+                        );
+                    }
+                }
+            }
+            runtime.parts.task_coordinator.set_turn_active(false);
+        }
+        if let Some(mut state) = goal.take() {
+            state.cancel.cancel();
+            state.finish(GoalTerminal::Cancelled, "cancelled by user");
+            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
+        }
+        *active_turn = None;
+        *active_turn_root_message_id = None;
+        *cancel_pending = false;
+        *cancel_deadline = None;
+        let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
+            TurnCompletion::Completed {
+                turn_id,
+                reason: StopReason::Cancelled,
+                snapshot,
+                stats,
+            },
+        ));
+        controls_state.store(
+            runtime_phase_state(generation, RuntimePhase::Ready),
+            Ordering::Release,
+        );
+        return Ok(true);
+    }
+    if active_turn.is_none() {
+        if let Some(mut state) = goal.take() {
+            state.cancel.cancel();
+            state.finish(GoalTerminal::Cancelled, "cancelled by user");
+            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
+        }
+        *cancel_pending = false;
+        *cancel_deadline = None;
+        return Ok(false);
+    }
+    if let Some(mut state) = goal.take() {
+        state.cancel.cancel();
+        state.finish(GoalTerminal::Cancelled, "cancelled by user");
+        let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
+    }
+    for id in pending_requests.keys().copied() {
+        let _ = send_agent_command(
+            agent,
+            AgentCommand::Respond {
+                id,
+                value: serde_json::Value::Null,
+            },
+        );
+    }
+    pending_requests.clear();
+    // Queue Snapshot immediately after Cancel. Mid-turn the kernel
+    // drains it after the cancelled turn; if Cancel races with an
+    // already-idle kernel, Snapshot still supplies the terminal
+    // acknowledgement that the runtime needs to leave InTurn.
+    if request_cancel_snapshot(agent) {
+        *cancel_pending = true;
+        *cancel_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(4));
+        *snapshot_in_flight = true;
+        controls_state.store(
+            runtime_phase_state(generation, RuntimePhase::InTurn),
+            Ordering::Release,
+        );
+        Ok(true)
+    } else {
+        *agent_available = false;
+        controls_state.store(
+            runtime_phase_state(generation, RuntimePhase::Failed),
+            Ordering::Release,
+        );
+        Err(RuntimeError::DeliveryFailed)
     }
 }
 
@@ -15661,5 +15887,294 @@ anchored summary
         );
 
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn held_turn_steer_at_pulse_deadline_prepends_pulse_before_user_prompt() {
+        let (handle, mut kernel_commands, kernel_events, _runtime_events, coord, _adapter) =
+            sentry_test_runtime().await;
+        coord.register_task(tracked_entry(
+            "job_held_pulse",
+            jeikcode_kernel::tool::TaskKind::PromotedForeground,
+        ));
+
+        handle
+            .submit(UserInput {
+                id: Some("root-pulse-held".into()),
+                text: "start long task".into(),
+                images: vec![],
+                display_text: None,
+            })
+            .await
+            .unwrap();
+        let _ = kernel_commands.recv().await;
+
+        kernel_events
+            .send(AgentEvent::TurnComplete {
+                reason: StopReason::Stopped,
+            })
+            .unwrap();
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::Snapshot)
+        ));
+        kernel_events
+            .send(AgentEvent::Snapshot {
+                snapshot: SessionSnapshot::new(vec![Message::assistant("sleeping", vec![])]),
+            })
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // 沙漏恰好到达 120s 阈值，随后用户发来 steer：必须把到点脉冲塞在用户消息之前，并返回 woke_held_turn = true。
+        coord.backdate_pulse_activity_for_test(std::time::Duration::from_secs(125));
+        let (receipt, woke_held_turn) = handle
+            .submit_steer_with_held_state(UserInput::from("steer right at deadline"), true)
+            .await
+            .unwrap();
+        assert!(matches!(receipt, SubmitReceipt::Steered { .. }));
+        assert!(woke_held_turn, "must report woke_held_turn=true");
+
+        match tokio::time::timeout(std::time::Duration::from_secs(2), kernel_commands.recv())
+            .await
+            .expect("SendUserPrompt must arrive")
+        {
+            Some(AgentCommand::SendUserPrompt {
+                text,
+                context,
+                context_system_event,
+                display_text,
+                is_steer,
+                ..
+            }) => {
+                assert!(is_steer);
+                assert_eq!(display_text.as_deref(), Some("steer right at deadline"));
+                assert!(text.contains("steer right at deadline"));
+                let ev_meta =
+                    context_system_event.expect("due pulse must prepend context_system_event");
+                assert_eq!(ev_meta.kind, SystemEventKind::ProgressPulse);
+                assert!(context
+                    .unwrap_or_default()
+                    .contains("background_task_progress"));
+            }
+            other => panic!("expected SendUserPrompt with due pulse, got {other:?}"),
+        }
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_turn_urgent_steer_keeps_and_flushes_due_pulse_before_steer() {
+        let (handle, mut kernel_commands, _kernel_events, _runtime_events, coord, _adapter) =
+            sentry_test_runtime().await;
+        coord.register_task(tracked_entry(
+            "job_active_pulse",
+            jeikcode_kernel::tool::TaskKind::PromotedForeground,
+        ));
+
+        handle
+            .submit(UserInput::from("initial work"))
+            .await
+            .unwrap();
+        let _ = kernel_commands.recv().await;
+
+        // 活跃回合内沙漏到达阈值，随后点立即发送（urgent）：绝不能丢弃脉冲，而是推入邮箱先于 steer 消费。
+        coord.backdate_pulse_activity_for_test(std::time::Duration::from_secs(125));
+        let (receipt, woke_held_turn) = handle
+            .submit_steer_with_held_state(UserInput::from("urgent steer"), true)
+            .await
+            .unwrap();
+        assert!(matches!(receipt, SubmitReceipt::Steered { .. }));
+        assert!(!woke_held_turn, "active turn is not held_turn");
+
+        let pending = coord.drain_pending_interrupts();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_kind, SystemEventKind::ProgressPulse);
+        assert_eq!(pending[0].task_id, "job_active_pulse");
+
+        match tokio::time::timeout(std::time::Duration::from_secs(2), kernel_commands.recv())
+            .await
+            .expect("UrgentSteer must reach kernel")
+        {
+            Some(AgentCommand::UrgentSteer { display_text, .. }) => {
+                assert_eq!(display_text.as_deref(), Some("urgent steer"));
+            }
+            other => panic!("expected UrgentSteer, got {other:?}"),
+        }
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_expecting_terminal_distinguishes_idle_from_active_turn() {
+        let (handle, mut kernel_commands, _kernel_events, _runtime_events, _coord, _adapter) =
+            sentry_test_runtime().await;
+
+        // 空闲状态（active_turn == None）调用 cancel_expecting_terminal 必须立即返回 Ok(false)，
+        // 让 daemon 知道不会再有 TurnFinished 到达，绝不能无限挂起。
+        let expects_terminal_idle = handle.cancel_expecting_terminal().await.unwrap();
+        assert!(!expects_terminal_idle, "idle runtime emits no TurnFinished");
+
+        // 在途回合期间调用 cancel_expecting_terminal 必须返回 Ok(true)。
+        handle
+            .submit(UserInput::from("running work"))
+            .await
+            .unwrap();
+        let _ = kernel_commands.recv().await;
+        let expects_terminal_busy = handle.cancel_expecting_terminal().await.unwrap();
+        assert!(
+            expects_terminal_busy,
+            "busy turn emits TurnFinished(Cancelled)"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steer_continuation_queued_emits_pending_only_when_split_without_held_turn() {
+        // Case A: SteerContinuationQueued arrives before Snapshot WITHOUT held_turn ->
+        // TurnContinuationPending is emitted right before TurnFinished(turn_id=1).
+        {
+            let (handle, mut kernel_commands, kernel_events, mut runtime_events, _coord, _adapter) =
+                sentry_test_runtime().await;
+            handle.submit(UserInput::from("turn 1")).await.unwrap();
+            let _ = kernel_commands.recv().await;
+
+            kernel_events.send(AgentEvent::TurnStarted).unwrap();
+            kernel_events
+                .send(AgentEvent::TurnComplete {
+                    reason: StopReason::Stopped,
+                })
+                .unwrap();
+            assert!(matches!(
+                kernel_commands.recv().await,
+                Some(AgentCommand::Snapshot)
+            ));
+            kernel_events
+                .send(AgentEvent::SteerContinuationQueued { count: 1 })
+                .unwrap();
+            kernel_events
+                .send(AgentEvent::Snapshot {
+                    snapshot: SessionSnapshot::new(vec![Message::assistant("t1", vec![])]),
+                })
+                .unwrap();
+
+            let mut trace = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while let Some(ev) = runtime_events.recv().await {
+                    match ev {
+                        CodingRuntimeEvent::TurnContinuationPending { turn_id } => {
+                            trace.push(format!("cont:{turn_id}"));
+                        }
+                        CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                            turn_id,
+                            ..
+                        }) => {
+                            trace.push(format!("fin:{turn_id}"));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("must emit TurnContinuationPending before TurnFinished");
+            assert_eq!(trace, vec!["cont:1", "fin:1"]);
+            handle.shutdown().await.unwrap();
+        }
+
+        // Case B: PromotedForeground active + SteerContinuationQueued -> held_turn swallows TurnComplete,
+        // subsequent TurnStarted coalesces inside active turn 1 -> NEVER emits TurnContinuationPending.
+        {
+            let (handle, mut kernel_commands, kernel_events, mut runtime_events, coord, _adapter) =
+                sentry_test_runtime().await;
+            coord.register_task(tracked_entry(
+                "job_held_coal",
+                jeikcode_kernel::tool::TaskKind::PromotedForeground,
+            ));
+            handle.submit(UserInput::from("turn 1")).await.unwrap();
+            let _ = kernel_commands.recv().await;
+
+            kernel_events.send(AgentEvent::TurnStarted).unwrap();
+            kernel_events
+                .send(AgentEvent::TurnComplete {
+                    reason: StopReason::Stopped,
+                })
+                .unwrap();
+            assert!(matches!(
+                kernel_commands.recv().await,
+                Some(AgentCommand::Snapshot)
+            ));
+            kernel_events
+                .send(AgentEvent::SteerContinuationQueued { count: 1 })
+                .unwrap();
+            kernel_events
+                .send(AgentEvent::Snapshot {
+                    snapshot: SessionSnapshot::new(vec![Message::assistant("t1", vec![])]),
+                })
+                .unwrap();
+            // drain_pending starts continuation inside same active_turn -> consumes queued_continuation_turns.
+            kernel_events.send(AgentEvent::TurnStarted).unwrap();
+
+            // 任务完成并最终停轮：TurnContinuationPending 绝不能出现。
+            assert!(coord.claim_task_exit("job_held_coal"));
+            coord
+                .push_interrupt_blocking_gate(InterruptEvent {
+                    task_id: "job_held_coal".into(),
+                    kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                    event_kind: SystemEventKind::TaskCompleted,
+                    command: "sleep 300".into(),
+                    exit_code: Some(0),
+                    duration_secs: 60,
+                    log_path: None,
+                    summary_text: "done".into(),
+                    error_snippet: None,
+                    progress_summary: None,
+                    is_terminal: true,
+                })
+                .await;
+            let _ = kernel_commands.recv().await;
+            kernel_events
+                .send(AgentEvent::TurnComplete {
+                    reason: StopReason::Stopped,
+                })
+                .unwrap();
+            assert!(matches!(
+                kernel_commands.recv().await,
+                Some(AgentCommand::Snapshot)
+            ));
+            kernel_events
+                .send(AgentEvent::Snapshot {
+                    snapshot: SessionSnapshot::new(vec![Message::assistant("t2", vec![])]),
+                })
+                .unwrap();
+
+            let mut saw_continuation_pending = false;
+            let mut finished_turn = None;
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while let Some(ev) = runtime_events.recv().await {
+                    match ev {
+                        CodingRuntimeEvent::TurnContinuationPending { .. } => {
+                            saw_continuation_pending = true;
+                        }
+                        CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                            turn_id,
+                            ..
+                        }) => {
+                            finished_turn = Some(turn_id);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("final TurnFinished must arrive");
+            assert!(
+                !saw_continuation_pending,
+                "coalesced held_turn continuation must never emit TurnContinuationPending"
+            );
+            assert_eq!(finished_turn, Some(1));
+            handle.shutdown().await.unwrap();
+        }
     }
 }

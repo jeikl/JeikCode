@@ -178,6 +178,8 @@ export type CanvasEventAction =
       turnRootMessageId?: string;
       ts?: number;
       seq?: number;
+      /** 尚未拿到落盘身份的乐观用户气泡 id 列表；若其中某个正悬在尾部，系统事件卡需插在其之前。 */
+      beforeMessageIds?: string[];
     }
   | { type: 'older'; rows: ProjectionMessage[] }
   | { type: 'assistant_placeholder'; messageId?: string }
@@ -907,16 +909,24 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
           ts: action.ts ?? Date.now(),
           ...(typeof action.seq === 'number' ? { seq: action.seq } : {}),
         } as unknown as T;
-        if (typeof action.seq === 'number') {
-          const insertAt = rows.findIndex(
-            (row) => typeof row.seq === 'number' && row.seq > action.seq!,
+        const pendingSet = action.beforeMessageIds?.length
+          ? new Set(action.beforeMessageIds)
+          : null;
+        let insertAt = typeof action.seq === 'number'
+          ? rows.findIndex((row) => typeof row.seq === 'number' && row.seq > action.seq!)
+          : -1;
+        if (insertAt < 0 && pendingSet) {
+          insertAt = rows.findIndex(
+            (row) =>
+              row.role === 'user' &&
+              !row.systemEvent &&
+              ((row.id != null && pendingSet.has(row.id)) ||
+                (row.clientInputId != null && pendingSet.has(row.clientInputId))),
           );
-          next = insertAt >= 0
-            ? [...rows.slice(0, insertAt), eventRow, ...rows.slice(insertAt)]
-            : [...rows, eventRow];
-        } else {
-          next = [...rows, eventRow];
         }
+        next = insertAt >= 0
+          ? [...rows.slice(0, insertAt), eventRow, ...rows.slice(insertAt)]
+          : [...rows, eventRow];
       }
       break;
     }

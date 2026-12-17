@@ -357,6 +357,7 @@ import {
   buildComposerContextMeter,
   createTokenCacheState,
   resetTokenCacheState,
+  resolveActiveTurnTokenRestore,
   estimateLocalCached,
   estimateCacheFromHistoryPrompt,
   type TokenCacheState,
@@ -1054,6 +1055,7 @@ export function Chat({
       if (runtime?.turn_id && !isCancelledOperation(sid, runtime.turn_id)) {
         noteTurnOperation(sid, runtime.turn_id);
         if (turnChanged) {
+          cancelledTokenSessionsRef.current.delete(sid);
           modelPerfStore.unlockCancelled(sid);
         }
       }
@@ -1921,11 +1923,16 @@ export function Chat({
       cancelledTokenOperationRef.current.set(sid, operation);
       recordCancelledOperation(sid, operation);
     }
-    const baseline = tokenBaselineCacheRef.current.get(sid);
-    if (baseline) {
-      tokenUsageCacheRef.current.set(sid, baseline);
+    const fallback =
+      tokenBaselineCacheRef.current.get(sid) ??
+      (() => {
+        const mem = tokenUsageCacheRef.current.get(sid);
+        return mem && mem.authoritative && (mem.tokens.total ?? 0) > 0 ? mem : undefined;
+      })();
+    if (fallback) {
+      tokenUsageCacheRef.current.set(sid, fallback);
       if (activeIdRef.current === sid) {
-        applyTokenUsage(baseline.tokens, baseline.cacheState, baseline.authoritative);
+        applyTokenUsage(fallback.tokens, fallback.cacheState, fallback.authoritative);
       }
     } else {
       tokenUsageCacheRef.current.delete(sid);
@@ -2066,7 +2073,34 @@ export function Chat({
       return;
     }
     if (activeTokenTurnsRef.current.has(sid)) {
-      // 在途请求以本地实时值为准，磁盘中间态不能覆盖；后台会话绝不写前台画布。
+      // 在途请求若前台已有实时值，绝不被磁盘旧快照覆盖；
+      // 但若用户从别的会话切回正在休眠/运行的会话，或刷新重连时 `tokens` 仍为空，必须用内存/服务端用量立即恢复，避免显示 `0/1.0M`。
+      const action = resolveActiveTurnTokenRestore({
+        isActiveView: activeIdRef.current === sid,
+        hasLiveTokensOnScreen: tokensRef.current !== null,
+        mem,
+        serverUsage,
+        hasMessages: messages.length > 0,
+      });
+      if (action.kind === 'use_mem' && mem) {
+        applyTokenUsage(mem.tokens, mem.cacheState, mem.authoritative);
+      } else if (action.kind === 'use_server' && serverUsage) {
+        applyServerTokenUsage(serverUsage);
+        saveTokenSnapshot(sid, true);
+        if (!tokenBaselineCacheRef.current.has(sid)) {
+          const snap = tokenUsageCacheRef.current.get(sid);
+          if (snap) {
+            tokenBaselineCacheRef.current.set(sid, {
+              tokens: { ...snap.tokens },
+              cacheState: { ...snap.cacheState },
+              authoritative: snap.authoritative,
+            });
+          }
+        }
+      } else if (action.kind === 'estimate_messages') {
+        const est = estimateSessionTokens(messages);
+        applyTokenUsage(est.tokens, est.cacheState, false);
+      }
       return;
     }
     // A just-committed compaction is NEWER than the persisted turn stat, which
@@ -12203,6 +12237,7 @@ export function Chat({
       }
 
       case 'visible_system_event': {
+        const beforeMessageIds = pendingSelfEchoRef.current.map((item) => item.id).filter(Boolean);
         setMessages({
           type: 'visible_system_event',
           messageId: event.message_id,
@@ -12210,6 +12245,7 @@ export function Chat({
           systemEvent: event.system_event,
           turnRootMessageId: event.turn_root_message_id,
           ts: event.created_at_ms,
+          ...(beforeMessageIds.length > 0 ? { beforeMessageIds } : {}),
         });
         const evSid = activeIdRef.current ?? sessionId;
         if (evSid) {

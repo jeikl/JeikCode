@@ -392,6 +392,12 @@ pub enum AgentEvent {
     TurnComplete {
         reason: StopReason,
     },
+    /// 轮末退出 `run_turn` 时将尚未并入的在途 `steer` 转入 `Agent::pending` 准备立即续跑，
+    /// 供外层调度器准确感知“未触发 `AgentEvent::Steered` 但即将由 `drain_pending` 开启下一段回合”，
+    /// 避免外层靠计数器猜测而误吞终态。
+    SteerContinuationQueued {
+        count: usize,
+    },
     /// A failure (failed open / mid-stream / timeout / max-rounds / prompt-rejected /
     /// tool error). `message` is the human-readable cause; `http_status` + `code` are
     /// the STRUCTURED error code for provider failures (`None` for kernel-internal ones).
