@@ -14,6 +14,8 @@ import { useT } from '../../settings';
 export function RunningTasksPanel({
   tasks,
   configuredMaxTimeoutSecs,
+  nextPulseAtMs,
+  pulseIntervalSecs,
   killingIds,
   highlightedTaskId,
   locateVersion,
@@ -22,6 +24,8 @@ export function RunningTasksPanel({
 }: {
   tasks: TaskView[];
   configuredMaxTimeoutSecs: number;
+  nextPulseAtMs?: number | null;
+  pulseIntervalSecs?: number | null;
   killingIds: ReadonlySet<string>;
   highlightedTaskId?: string | null;
   locateVersion?: number;
@@ -59,9 +63,20 @@ export function RunningTasksPanel({
   const promotedTasks = tasks.filter((task) => task.kind === 'promoted_foreground');
   const detachedTasks = tasks.filter((task) => task.kind === 'detached_service');
   const fallbackLimitSecs = configuredMaxTimeoutSecs > 0 ? configuredMaxTimeoutSecs : 3600;
+  const nextPulseRemainingMs =
+    nextPulseAtMs != null ? Math.max(0, nextPulseAtMs - nowMs) : null;
+  const nextPulseRatio =
+    nextPulseRemainingMs != null && pulseIntervalSecs && pulseIntervalSecs > 0
+      ? Math.max(0, Math.min(1, nextPulseRemainingMs / (pulseIntervalSecs * 1000)))
+      : 0;
+  const nextPulseLabel =
+    nextPulseRemainingMs != null
+      ? t('tasks.nextPulse', { time: formatTurnElapsed(nextPulseRemainingMs) })
+      : '';
 
   const renderTaskRow = (task: TaskView) => {
     const isDetached = task.kind === 'detached_service';
+    const showPulseHourglass = !isDetached && nextPulseAtMs != null;
     const elapsedMs =
       task.started_at_ms > 0
         ? Math.max(task.uptime_secs * 1000, nowMs - task.started_at_ms)
@@ -103,13 +118,24 @@ export function RunningTasksPanel({
         <code class="running-task-cmd notranslate" translate={false} dir="auto">
           {task.command}
         </code>
-        <span class="running-task-clock notranslate" translate={false}>
-          {isDetached
-            ? elapsedLabel
-            : t('tasks.elapsedLimit', {
-                elapsed: elapsedLabel,
-                mins: String(limitMins),
-              })}
+        <span class="running-task-timing">
+          {showPulseHourglass && (
+            <span
+              class="running-task-hourglass"
+              title={nextPulseLabel}
+              aria-label={nextPulseLabel}
+            >
+              <PulseHourglass ratio={nextPulseRatio} />
+            </span>
+          )}
+          <span class="running-task-clock notranslate" translate={false}>
+            {isDetached
+              ? elapsedLabel
+              : t('tasks.elapsedLimit', {
+                  elapsed: elapsedLabel,
+                  mins: String(limitMins),
+                })}
+          </span>
         </span>
         <button
           type="button"
@@ -183,5 +209,40 @@ export function RunningTasksPanel({
         </div>
       )}
     </div>
+  );
+}
+
+/** 梯度脉冲沙漏：按“剩余时间 / 当前脉冲步长”排空上半、灌注下半。 */
+function PulseHourglass({ ratio }: { ratio: number }) {
+  const r = Math.max(0, Math.min(1, ratio));
+  const topSurface = 2 + 4 * (1 - r);
+  const topHalf = 3 * r;
+  const bottomSurface = 6 + 4 * r;
+  const bottomHalf = 3 * r;
+  return (
+    <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+      <path
+        d="M3 2H9M3 10H9M3 2L6 6L3 10M9 2L6 6L9 10"
+        stroke="currentColor"
+        stroke-width="1"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        opacity="0.72"
+      />
+      {r > 0.01 && (
+        <path
+          d={`M${6 - topHalf} ${topSurface} L${6 + topHalf} ${topSurface} L6 6 Z`}
+          fill="currentColor"
+          opacity="0.9"
+        />
+      )}
+      {r < 0.99 && (
+        <path
+          d={`M${6 - bottomHalf} ${bottomSurface} L${6 + bottomHalf} ${bottomSurface} L9 10 L3 10 Z`}
+          fill="currentColor"
+          opacity="0.9"
+        />
+      )}
+    </svg>
   );
 }

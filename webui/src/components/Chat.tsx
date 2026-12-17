@@ -2223,6 +2223,8 @@ export function Chat({
   // 底部运行中任务看板、日志抽屉与高亮脉冲定位状态。
   const [sessionTasks, setSessionTasks] = useState<TaskView[]>([]);
   const [configuredMaxTimeoutSecs, setConfiguredMaxTimeoutSecs] = useState<number>(3600);
+  const [nextPulseAtMs, setNextPulseAtMs] = useState<number | null>(null);
+  const [pulseIntervalSecs, setPulseIntervalSecs] = useState<number | null>(null);
   const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [dockLocateVersion, setDockLocateVersion] = useState(0);
@@ -2232,12 +2234,16 @@ export function Chat({
     const sid = targetSid ?? activeIdRef.current ?? sessionId;
     if (!sid) {
       setSessionTasks([]);
+      setNextPulseAtMs(null);
+      setPulseIntervalSecs(null);
       return;
     }
     try {
       const res = await getSessionTasks(sid);
       if ((activeIdRef.current ?? sessionId) !== sid) return;
       setSessionTasks(res.tasks);
+      setNextPulseAtMs(typeof res.next_pulse_at_ms === 'number' ? res.next_pulse_at_ms : null);
+      setPulseIntervalSecs(typeof res.pulse_interval_secs === 'number' ? res.pulse_interval_secs : null);
       if (res.configured_max_timeout_secs > 0) {
         setConfiguredMaxTimeoutSecs(res.configured_max_timeout_secs);
       }
@@ -16582,6 +16588,8 @@ export function Chat({
           <RunningTasksPanel
             tasks={sessionTasks}
             configuredMaxTimeoutSecs={configuredMaxTimeoutSecs}
+            nextPulseAtMs={nextPulseAtMs}
+            pulseIntervalSecs={pulseIntervalSecs}
             killingIds={killingTaskIds}
             highlightedTaskId={highlightedTaskId}
             locateVersion={dockLocateVersion}

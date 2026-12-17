@@ -122,7 +122,7 @@ export const ko: Record<keyof typeof en, string> = {
   'chat.steering': '전환 중…',
   'chat.stop': '중지',
   'chat.thinking': '추론 과정',
-  'chat.modelSwitch': '전환 대상',
+  'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',
   'chat.turnClockLive': 'Current：{current}',
   'chat.turnElapsedDone': 'Took {time}',
@@ -1805,6 +1805,8 @@ export const ko: Record<keyof typeof en, string> = {
   'tasks.kill': '중지',
   'tasks.killing': '중지 중...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': '다음 펄스까지 {time}',
   'tasks.drawerTitle': '작업 로그',
   'tasks.drawerLoading': '로그를 불러오는 중...',
   'tasks.drawerEmpty': '출력이 아직 없습니다',

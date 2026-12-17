@@ -312,6 +312,20 @@ export function summarizeProcessItems(
   let latestReasoningText = '';
   let latestPulseDetail = '';
 
+  // 已明确失败/超时的后台任务不再算作“成功进入后台”，避免折叠条同时出现
+  // 绿色/蓝色后台圆点与红色失败徽标。
+  const failedTaskIds = new Set<string>();
+  for (const item of items) {
+    if (
+      item.kind === 'system_event' &&
+      (item.systemEvent.kind === 'task_failed' || item.systemEvent.kind === 'hard_timeout')
+    ) {
+      for (const task of item.systemEvent.tasks) {
+        if (task.task_id) failedTaskIds.add(task.task_id);
+      }
+    }
+  }
+
   for (const item of items) {
     if (item.kind === 'reasoning') {
       reasoningCount += 1;
@@ -365,9 +379,9 @@ export function summarizeProcessItems(
       waitingApprovalCount += 1;
       activeRunningTool = tool;
     } else if (tool.status === 'promoted') {
-      promotedCount += 1;
+      if (!(tool.task_id && failedTaskIds.has(tool.task_id))) promotedCount += 1;
     } else if (tool.status === 'detached') {
-      detachedCount += 1;
+      if (!(tool.task_id && failedTaskIds.has(tool.task_id))) detachedCount += 1;
     } else if (tool.status === 'error') {
       errorCount += 1;
     } else if (tool.status === 'done') {

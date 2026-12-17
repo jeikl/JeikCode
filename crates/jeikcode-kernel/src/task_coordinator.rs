@@ -416,6 +416,22 @@ impl TaskCoordinator {
         }
     }
 
+    /// 返回下次保底脉冲的剩余时间与当前梯度步长（秒），供任务面板沙漏展示。
+    pub fn next_pulse_countdown(&self) -> Option<(Duration, u64)> {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let has_running_promoted = g.tasks.values().any(|t| {
+            t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
+        });
+        if !has_running_promoted {
+            return None;
+        }
+        let deadline = g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs);
+        Some((
+            deadline.saturating_duration_since(Instant::now()),
+            g.pulse_step_secs,
+        ))
+    }
+
     /// 推送完一次阶段巡检后推进心跳时钟：`120s -> 240s`（封顶 `240s`）并刷新活动时间戳。
     pub fn advance_pulse_after_emit(&self) {
         {

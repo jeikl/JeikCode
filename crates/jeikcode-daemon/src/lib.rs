@@ -9690,6 +9690,10 @@ struct SessionTasksResponse {
     tasks: Vec<TaskView>,
     configured_max_timeout_secs: u64,
     server_now_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_pulse_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pulse_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -9971,7 +9975,10 @@ async fn get_session_tasks(
     })
     .await;
 
-    let tasks: Vec<TaskView> = find_bash_runtime_for_session(&state, &session_id)
+    let server_now_ms = u64::try_from(now_unix_ms().max(0)).unwrap_or(0);
+    let task_runtime = find_bash_runtime_for_session(&state, &session_id);
+    let tasks: Vec<TaskView> = task_runtime
+        .as_ref()
         .map(|rt| {
             rt.active_background_tasks()
                 .into_iter()
@@ -9988,11 +9995,19 @@ async fn get_session_tasks(
                 .collect()
         })
         .unwrap_or_default();
+    let pulse_schedule = task_runtime.as_ref().and_then(|rt| {
+        let coord = rt.coordinator()?;
+        let (remaining, step_secs) = coord.next_pulse_countdown()?;
+        let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        Some((server_now_ms.saturating_add(remaining_ms), step_secs))
+    });
 
     Json(SessionTasksResponse {
         tasks,
         configured_max_timeout_secs: jeikcode_capabilities::tools::bash::command_max_timeout_secs(),
-        server_now_ms: u64::try_from(now_unix_ms().max(0)).unwrap_or(0),
+        server_now_ms,
+        next_pulse_at_ms: pulse_schedule.map(|(at, _)| at),
+        pulse_interval_secs: pulse_schedule.map(|(_, step)| step),
     })
     .into_response()
 }

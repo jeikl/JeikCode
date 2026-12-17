@@ -782,6 +782,10 @@ export interface SessionTasksResponse {
   tasks: TaskView[];
   configured_max_timeout_secs: number;
   server_now_ms: number;
+  /** 前台转后台任务的下一次梯度脉冲时间（服务端 epoch ms）。 */
+  next_pulse_at_ms?: number;
+  /** 当前梯度脉冲步长（秒），用于沙漏进度。 */
+  pulse_interval_secs?: number;
 }
 
 export interface TaskLogResponse {

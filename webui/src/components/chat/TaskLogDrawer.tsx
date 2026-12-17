@@ -8,6 +8,15 @@ import { showToast } from '../Toast';
 import { JumpToBottomButton } from './JumpToBottomButton';
 import type { OpenTaskLogPayload } from './taskActionsContext';
 
+/** 去掉子进程日志里的 ANSI 转义序列（颜色/光标控制），避免在纯文本日志视图中露出 `[2m` 等残片。 */
+function cleanTaskLogLine(raw: string): string {
+  return raw
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-_]/g, '')
+    .replace(/\r/g, '');
+}
+
 /**
  * 零模型 Token 消耗的任务日志视图（内嵌右侧预览区标签页 / 可选独立抽屉复用）：
  * 通过 `GET /tasks/:id/log?after_line=...` 增量分页轮询，默认贴底自动追尾；上滑自动暂停，回到底部或点按钮恢复。
@@ -128,11 +137,12 @@ export function TaskLogPanelView({
         setRunning((prev) => (prev !== res.running ? res.running : prev));
         runningRef.current = res.running;
         if (res.lines.length > 0) {
+          const cleanedLines = res.lines.map(cleanTaskLogLine);
           // 用户在选中复制日志期间暂停自动贴底，避免流式新行拉扯视口与选区。
           if (pointerSelectingRef.current || hasSelectionInsideScroller()) {
             followRef.current?.pause();
           }
-          setLines((prev) => (isInitial ? res.lines : [...prev, ...res.lines]));
+          setLines((prev) => (isInitial ? cleanedLines : [...prev, ...cleanedLines]));
         }
         nextLineRef.current = Math.max(nextLineRef.current, res.next_after_line);
         const hasBacklog = res.lines.length > 0 && res.next_after_line < res.total_lines;
@@ -199,7 +209,7 @@ export function TaskLogPanelView({
           });
           expectedTotal = Math.max(expectedTotal, page.total_lines);
           if (page.lines.length === 0 || page.next_after_line <= cursor) break;
-          collected.push(...page.lines);
+          collected.push(...page.lines.map(cleanTaskLogLine));
           cursor = page.next_after_line;
           if (cursor >= expectedTotal) break;
         }

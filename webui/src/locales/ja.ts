@@ -122,7 +122,7 @@ export const ja: Record<keyof typeof en, string> = {
   'chat.steering': '方向修正中…',
   'chat.stop': '停止',
   'chat.thinking': '思考プロセス',
-  'chat.modelSwitch': '切り替え先',
+  'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',
   'chat.turnClockLive': 'Current：{current}',
   'chat.turnElapsedDone': 'Took {time}',
@@ -1805,6 +1805,8 @@ export const ja: Record<keyof typeof en, string> = {
   'tasks.kill': '停止',
   'tasks.killing': '停止中...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': '次のパルスまで {time}',
   'tasks.drawerTitle': 'タスクログ',
   'tasks.drawerLoading': 'ログを読み込み中...',
   'tasks.drawerEmpty': '出力はまだありません',

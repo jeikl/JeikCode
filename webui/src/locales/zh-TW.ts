@@ -122,7 +122,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'chat.steering': '正在轉向…',
   'chat.stop': '停止',
   'chat.thinking': '思考过程',
-  'chat.modelSwitch': '切換至',
+  'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',
   'chat.turnClockLive': 'Current：{current}',
   'chat.turnElapsedDone': '用時 {time}',
@@ -1805,6 +1805,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'tasks.kill': '終止',
   'tasks.killing': '終止中...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': '下次脈衝 {time}',
   'tasks.drawerTitle': '任務日誌',
   'tasks.drawerLoading': '正在讀取日誌...',
   'tasks.drawerEmpty': '暫無輸出',

@@ -27,7 +27,6 @@ import type { Lang, MsgKey } from '../../i18n';
 import {
   classifyToolProcessCategory,
   latestActiveProcessItem,
-  latestReasoningSingleLine,
   shouldAutoOpenProcessGroup,
   type AssistantTurnSegment,
   type ProcessCategory,
@@ -161,7 +160,7 @@ function ProcessSummaryBadges({
         ? summary.systemEventCount
         : summary.progressPulseCount > 0
           ? 0
-          : summary.reasoningCount;
+          : 0;
   const hasStats =
     stepTotal > 0 ||
     summary.additions > 0 ||
@@ -640,22 +639,14 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       </>
     );
   } else if (liveReasoning) {
-    const singleLine = latestReasoningSingleLine(liveReasoning.text);
     const reasoningOnly = summary.toolCount === 0;
     const label = reasoningOnly
       ? t(summary.isRunning ? 'process.reasoningOnlyRunning' : 'process.reasoningOnlyClosed')
       : t('chat.thinking');
     headerMain = (
-      <>
-        <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
-          {label}
-        </span>
-        {singleLine && (
-          <span class="process-live-reasoning-preview" title={liveReasoning.text}>
-            {singleLine}
-          </span>
-        )}
-      </>
+      <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
+        {label}
+      </span>
     );
   } else {
     const titleText = summary.isRunning

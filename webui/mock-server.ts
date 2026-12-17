@@ -98,6 +98,174 @@ const MOCK_LAN_IPS = ['192.168.5.100', '10.126.126.8', '172.19.64.1', '192.168.5
 const MOCK_REMOTE_STATE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-remote-access.json');
 const MOCK_UPDATE_SOURCE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-update-source.json');
 const mockGlobalEventSubscribers = new Set<{ write: (chunk: string) => void }>();
+const mockMuxSockets = new Set<any>();
+
+type MockChatSubscriber = {
+  onEvent: (event: any) => void;
+  onEnd: () => void;
+};
+
+type MockChatStream = {
+  seq: number;
+  events: any[];
+  subs: Set<MockChatSubscriber>;
+  running: boolean;
+  ended: boolean;
+  operationId: string;
+  messageId: string;
+  userEvent: any | null;
+  reasoningText: string;
+  reasoningRev: number;
+  reasoningPartId: string;
+  textText: string;
+  textRev: number;
+  textPartId: string;
+  timers: Array<ReturnType<typeof setTimeout>>;
+  startedAt: number | null;
+};
+
+const mockChatStreams = new Map<string, MockChatStream>();
+
+function getMockChatStream(sessionId: string): MockChatStream {
+  let stream = mockChatStreams.get(sessionId);
+  if (!stream) {
+    stream = {
+      seq: 0,
+      events: [],
+      subs: new Set(),
+      running: false,
+      ended: false,
+      operationId: '',
+      messageId: '',
+      userEvent: null,
+      reasoningText: '',
+      reasoningRev: 0,
+      reasoningPartId: '',
+      textText: '',
+      textRev: 0,
+      textPartId: '',
+      timers: [],
+      startedAt: null,
+    };
+    mockChatStreams.set(sessionId, stream);
+  }
+  return stream;
+}
+
+function resetMockChatTurn(sessionId: string, operationId: string, messageId: string): MockChatStream {
+  const stream = getMockChatStream(sessionId);
+  for (const timer of stream.timers) clearTimeout(timer);
+  stream.timers = [];
+  stream.events = [];
+  stream.running = true;
+  stream.ended = false;
+  stream.operationId = operationId;
+  stream.messageId = messageId;
+  stream.userEvent = null;
+  stream.reasoningText = '';
+  stream.reasoningRev = 0;
+  stream.reasoningPartId = `${messageId}:1:reasoning`;
+  stream.textText = '';
+  stream.textRev = 0;
+  stream.textPartId = `${messageId}:2:text`;
+  stream.startedAt = Date.now();
+  return stream;
+}
+
+function publishMockChatEvent(sessionId: string, raw: Record<string, any>) {
+  const stream = getMockChatStream(sessionId);
+  stream.seq += 1;
+  const frame: Record<string, any> = { ...raw, seq: stream.seq };
+  if (frame.replay === undefined && (frame.type === 'user' || frame.type === 'reasoning' || frame.type === 'text')) {
+    frame.replay = false;
+  }
+  if (frame.replay === false) {
+    if (frame.type === 'reasoning') stream.reasoningText += String(frame.content ?? '');
+    if (frame.type === 'text') stream.textText += String(frame.content ?? '');
+    if (frame.type === 'user') stream.userEvent = frame;
+  }
+  stream.events.push(frame);
+  if (stream.events.length > 800) stream.events.splice(0, stream.events.length - 800);
+  for (const sub of [...stream.subs]) {
+    try {
+      sub.onEvent(frame);
+    } catch {}
+  }
+  return frame;
+}
+
+function finishMockChatTurn(sessionId: string, doneFrame: Record<string, any>) {
+  const stream = getMockChatStream(sessionId);
+  if (!stream.running) return;
+  stream.running = false;
+  stream.ended = true;
+  publishMockChatEvent(sessionId, doneFrame);
+  for (const sub of [...stream.subs]) {
+    try {
+      sub.onEnd();
+    } catch {}
+  }
+  stream.subs.clear();
+}
+
+function subscribeMockChatStream(
+  sessionId: string,
+  afterSeq: number | undefined,
+  sub: MockChatSubscriber,
+  opts?: { standby?: boolean },
+): () => void {
+  const stream = getMockChatStream(sessionId);
+  if (stream.running) {
+    if (typeof afterSeq === 'number' && Number.isFinite(afterSeq) && afterSeq >= 0) {
+      for (const ev of stream.events) {
+        if (typeof ev.seq === 'number' && ev.seq > afterSeq) {
+          sub.onEvent(ev);
+        }
+      }
+    } else {
+      if (stream.userEvent) {
+        sub.onEvent({ ...stream.userEvent, replay: true, seq: stream.seq });
+      }
+      if (stream.reasoningText) {
+        sub.onEvent({
+          type: 'reasoning',
+          content: stream.reasoningText,
+          message_id: stream.messageId,
+          part_id: stream.reasoningPartId,
+          part_seq: 1,
+          part_rev: stream.reasoningRev,
+          replay: true,
+          seq: stream.seq,
+        });
+      }
+      if (stream.textText) {
+        sub.onEvent({
+          type: 'text',
+          content: stream.textText,
+          message_id: stream.messageId,
+          part_id: stream.textPartId,
+          part_seq: 2,
+          part_rev: stream.textRev,
+          replay: true,
+          seq: stream.seq,
+        });
+      }
+    }
+    stream.subs.add(sub);
+    return () => {
+      stream.subs.delete(sub);
+    };
+  }
+  if (opts?.standby) {
+    stream.subs.add(sub);
+    return () => {
+      stream.subs.delete(sub);
+    };
+  }
+  sub.onEvent({ type: 'done', tokens: 0, tool_calls: 0, session_id: sessionId, stop_reason: 'not_active' });
+  sub.onEnd();
+  return () => {};
+}
 
 type MockUpdateSourceState = {
   region: 'global' | 'china';
@@ -310,6 +478,14 @@ function broadcastMockGlobalEvent(event: Record<string, any>) {
       sub.write(payload);
     } catch {
       mockGlobalEventSubscribers.delete(sub);
+    }
+  }
+  const wsPayload = JSON.stringify({ channel: 'global', event });
+  for (const ws of [...mockMuxSockets]) {
+    try {
+      if (ws.readyState === 1) ws.send(wsPayload);
+    } catch {
+      mockMuxSockets.delete(ws);
     }
   }
 }
@@ -2454,13 +2630,86 @@ export function mockApiPlugin(): Plugin {
       // 接入工业级 WebSocket PTY 终端双向串流服务
       import('ws').then(({ WebSocketServer }) => {
         const wss = new WebSocketServer({ noServer: true });
+        const muxWss = new WebSocketServer({ noServer: true });
         server.httpServer?.on('upgrade', (req, socket, head) => {
           const url = new URL(req.url || '', 'http://localhost');
           if (url.pathname === '/terminal/ws') {
             wss.handleUpgrade(req, socket, head, (ws: any) => {
               wss.emit('connection', ws, req);
             });
+          } else if (url.pathname === '/stream/ws') {
+            muxWss.handleUpgrade(req, socket, head, (ws: any) => {
+              muxWss.emit('connection', ws, req);
+            });
           }
+        });
+
+        // streamMux WebSocket：全局事件与 /chat/watch 的单连接多路复用
+        muxWss.on('connection', (ws: any) => {
+          mockMuxSockets.add(ws);
+          const watched = new Map<string, () => void>();
+          const send = (payload: any) => {
+            try {
+              if (ws.readyState === 1) ws.send(JSON.stringify(payload));
+            } catch {}
+          };
+          const watch = (sessionId: string, afterSeq: number | undefined, standby: boolean) => {
+            watched.get(sessionId)?.();
+            const stream = getMockChatStream(sessionId);
+            send({
+              channel: 'chat',
+              session_id: sessionId,
+              event: {
+                type: 'session_start',
+                session_id: sessionId,
+                cursor: stream.seq,
+                caps: ['explicit_replay', 'terminal_operation_id'],
+              },
+            });
+            const unsub = subscribeMockChatStream(
+              sessionId,
+              afterSeq,
+              {
+                onEvent: (ev) => send({ channel: 'chat', session_id: sessionId, event: ev }),
+                onEnd: () => {
+                  watched.delete(sessionId);
+                  send({ channel: 'chat', session_id: sessionId, ended: true });
+                },
+              },
+              { standby },
+            );
+            watched.set(sessionId, unsub);
+          };
+          ws.on('message', (msg: any) => {
+            let parsed: any;
+            try {
+              parsed = JSON.parse(msg.toString());
+            } catch {
+              return;
+            }
+            if (parsed.op === 'ping') {
+              send({ channel: 'pong' });
+              return;
+            }
+            if (parsed.op === 'watch' && typeof parsed.session_id === 'string') {
+              const after = typeof parsed.after_seq === 'number' ? parsed.after_seq : undefined;
+              watch(parsed.session_id, after, parsed.standby === true);
+              return;
+            }
+            if (parsed.op === 'unwatch' && typeof parsed.session_id === 'string') {
+              watched.get(parsed.session_id)?.();
+              watched.delete(parsed.session_id);
+            }
+          });
+          ws.on('close', () => {
+            for (const unsub of watched.values()) {
+              try {
+                unsub();
+              } catch {}
+            }
+            watched.clear();
+            mockMuxSockets.delete(ws);
+          });
         });
 
         wss.on('connection', async (ws: any, req: any) => {
@@ -4221,6 +4470,9 @@ export function mockApiPlugin(): Plugin {
               tasks: liveTasks,
               configured_max_timeout_secs: configuredTimeoutSecs,
               server_now_ms: nowMs,
+              ...(liveTasks.some((t) => t.kind === 'promoted_foreground')
+                ? { next_pulse_at_ms: nowMs + 50_000, pulse_interval_secs: 120 }
+                : {}),
             });
           }
         }
@@ -4448,6 +4700,31 @@ export function mockApiPlugin(): Plugin {
         // Chat Steer
         if (pathname === '/chat/steer') {
           return sendJson({ success: true });
+        }
+
+        // Chat Stop：结束当前模拟流式回合
+        if (pathname === '/chat/stop') {
+          void readJsonBody(req).then((body) => {
+            const target = typeof body.session_id === 'string' ? body.session_id : '';
+            let stoppedSid = '';
+            for (const [sid, stream] of mockChatStreams) {
+              if (!stream.running) continue;
+              if (sid === target || stream.operationId === target) {
+                stoppedSid = sid;
+                for (const timer of stream.timers) clearTimeout(timer);
+                stream.timers = [];
+                runningChats.delete(sid);
+                finishMockChatTurn(sid, {
+                  type: 'stopped',
+                  session_id: sid,
+                  operation_id: stream.operationId,
+                });
+                break;
+              }
+            }
+            sendJson({ success: true, released: true, message: stoppedSid ? '' : 'was not running' });
+          });
+          return;
         }
 
         // Git Repos
@@ -4793,123 +5070,189 @@ export function mockApiPlugin(): Plugin {
           }
         }
 
+        // Chat Watch SSE：回放当前回合 + 持续推送实时帧（含多路复用降级路径）
         if (pathname === '/chat/watch') {
+          const sid = parsedUrl.searchParams.get('session_id') || '';
+          const standby = parsedUrl.searchParams.get('standby') === 'true';
+          const afterRaw = parsedUrl.searchParams.get('after_seq');
+          const afterSeq = afterRaw != null && afterRaw !== '' ? Number(afterRaw) : undefined;
           res.statusCode = 200;
           res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
           res.setHeader('Cache-Control', 'no-cache');
-          res.write(`data: ${JSON.stringify({ type: 'done', session_id: parsedUrl.searchParams.get('session_id') || '', tokens: null, tool_calls: null })}\n\n`);
-          res.end();
+          res.setHeader('Connection', 'keep-alive');
+          const writeFrame = (ev: any) => {
+            if (!res.writableEnded) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          };
+          const stream = getMockChatStream(sid);
+          writeFrame({
+            type: 'session_start',
+            session_id: sid,
+            cursor: stream.seq,
+            caps: ['explicit_replay', 'terminal_operation_id'],
+          });
+          let heartbeat: ReturnType<typeof setInterval> | null = null;
+          let unsubscribe: () => void = () => {};
+          let closed = false;
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            if (heartbeat) clearInterval(heartbeat);
+            unsubscribe();
+          };
+          unsubscribe = subscribeMockChatStream(
+            sid,
+            afterSeq,
+            {
+              onEvent: writeFrame,
+              onEnd: () => {
+                cleanup();
+                if (!res.writableEnded) res.end();
+              },
+            },
+            { standby },
+          );
+          heartbeat = setInterval(() => {
+            try {
+              if (!res.writableEnded) res.write(':ping\n\n');
+            } catch {
+              cleanup();
+            }
+          }, 15000);
+          req.on('close', cleanup);
           return;
         }
 
-        // Chat Stream SSE Mock (supports multi-step live process streaming + error demo)
+        // Chat Prompt Mock：POST /chat 返回 202 ack，事件经 /chat/watch 或 /stream/ws 广播
         if (pathname === '/chat') {
           void readJsonBody(req).then((body) => {
             const userText = typeof body.message === 'string' ? body.message : '';
+            const requestId =
+              typeof body.request_id === 'string' && body.request_id.trim()
+                ? body.request_id.trim()
+                : newMockId('req');
             let sess = typeof body.session_id === 'string' ? findSession(body.session_id) : undefined;
             if (!sess) {
               const title = (userText.split('\n')[0] || '').trim().slice(0, 20);
               sess = createSessionRecord(body.working_dir, title || undefined);
             }
+            const existingStream = getMockChatStream(sess.id);
+            if (existingStream.running) {
+              sendJson({ error: 'session_busy', code: 'session_busy' }, 409);
+              return;
+            }
+            const sid = sess.id;
             const now = mockNow();
-            sess.messages.push({ role: 'user', content: userText, created_at: now });
+            const userMsgId = requestId;
+            sess.messages.push({ id: userMsgId, role: 'user', content: userText, created_at: now });
             sess.updated_at = now;
             if (sess.name.startsWith('session-') && userText.trim()) {
               sess.name = userText.trim().slice(0, 20);
             }
-            runningChats.add(sess.id);
+            const messageId = newMockId('mockmsg');
+            const stream = resetMockChatTurn(sid, requestId, messageId);
+            runningChats.add(sid);
+            publishMockChatEvent(sid, {
+              type: 'user',
+              content: userText,
+              display_text: userText,
+              session_id: sid,
+              created_at: now,
+              message_id: userMsgId,
+              client_input_id: requestId,
+            });
 
-            res.statusCode = 200;
-            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache');
-            res.setHeader('Connection', 'keep-alive');
+            sendJson({ status: 'admitted', operation_id: requestId, session_id: sid }, 202);
 
-            const sendEvent = (payload: unknown) => {
-              if (!res.writableEnded) {
-                res.write(`data: ${JSON.stringify(payload)}\n\n`);
-              }
+            const reasoningText =
+              '用户希望把运行中的过程展示做得像 Codex 一样简洁，同时保留整行点击展开的能力。我先梳理当前过程条的结构与样式，再以流式思考与正文增量验证最终效果。';
+            const firstLine = (userText.split('\n')[0] || '').trim().slice(0, 40);
+            const finalReply = `已收到你的消息：**${firstLine || '（空消息）'}**\n\n这是 mock 服务器的一次流式演示：\n\n- 思考阶段会实时刷新顶部的一行过程条\n- 过程条已精简为无底色、无图标的一行文字 + 展开箭头，整行可点击\n- 正文结束后会写入会话历史，刷新后仍可查看\n\n> 再发送一条消息即可重复观看完整过程。`;
+            const rChunks = reasoningText.match(/[\s\S]{1,6}/g) ?? [reasoningText];
+            const tChunks = finalReply.match(/[\s\S]{1,6}/g) ?? [finalReply];
+            const timers = stream.timers;
+            const later = (delay: number, fn: () => void) => {
+              const timer = setTimeout(() => {
+                if (!stream.running) return;
+                fn();
+              }, delay);
+              timers.push(timer);
             };
-            const timers: Array<ReturnType<typeof setTimeout>> = [];
-            req.on('close', () => {
-              for (const timer of timers) clearTimeout(timer);
+            later(120, () => {
+              publishMockChatEvent(sid, { type: 'model_request_started', request_id: 1 });
             });
-
-            const requestId = 1;
-            const finalReply = `已完成模拟回答。
-
-这段文字会以随机速度逐块渲染，用于预览 TTFT 与 TPS 的实时变化。
-
-- TTFT 等待期间动态增长
-- TPS 随输出速度实时波动
-- 结束后冻结最终值`;
-            const chunks = finalReply.match(/[\s\S]{1,4}/g) ?? [finalReply];
-            const ttftMs = 350 + Math.floor(Math.random() * 900);
-            let cursor = 0;
-            let perfElapsed = 0;
-            let tps = 80 + Math.random() * 40;
-            const sendPerf = () => sendEvent({
-              type: 'model_perf_update',
-              request_id: requestId,
-              message_id: liveMsgId,
-              ttft_ms: ttftMs,
-              tps: Math.round(tps),
-            });
-
-            sendEvent({ type: 'model_request_started', request_id: requestId });
-
-            const streamFinalAnswer = () => {
-              if (res.writableEnded) return;
-              if (cursor === 0) {
-                sendEvent({
-                  type: 'model_first_token',
-                  request_id: requestId,
-                  message_id: liveMsgId,
-                  ttft_ms: ttftMs,
-                });
-              }
-              if (cursor < chunks.length) {
-                const chunk = chunks[cursor++]!;
-                sendEvent({ type: 'text', content: chunk, message_id: liveMsgId });
-                const delay = 45 + Math.floor(Math.random() * 150);
-                perfElapsed += delay;
-                tps = Math.max(35, Math.min(160, tps + (Math.random() - 0.5) * 28));
-                if (perfElapsed >= 250 || cursor === chunks.length) {
-                  perfElapsed = 0;
-                  sendPerf();
-                }
-                timers.push(setTimeout(streamFinalAnswer, delay));
+            let rIdx = 0;
+            const emitReasoning = () => {
+              if (rIdx >= rChunks.length) {
+                let tIdx = 0;
+                let firstToken = true;
+                const emitText = () => {
+                  if (tIdx >= tChunks.length) {
+                    const endNow = mockNow();
+                    sess!.messages.push({
+                      id: messageId,
+                      role: 'assistant',
+                      content: finalReply,
+                      reasoning: reasoningText,
+                      created_at: endNow,
+                      elapsed_ms: Date.now() - (stream.startedAt ?? Date.now()),
+                    });
+                    sess!.updated_at = endNow;
+                    runningChats.delete(sid);
+                    finishMockChatTurn(sid, {
+                      type: 'done',
+                      session_id: sid,
+                      tokens: {
+                        prompt: 2400,
+                        completion: Math.ceil(finalReply.length / 3.5),
+                        total: 2400 + Math.ceil(finalReply.length / 3.5),
+                        cached: 1200,
+                        request_id: 1,
+                        message_id: messageId,
+                      },
+                      tool_calls: null,
+                      operation_id: requestId,
+                      message_id: messageId,
+                      elapsed_ms: Date.now() - (stream.startedAt ?? Date.now()),
+                    });
+                    return;
+                  }
+                  if (firstToken) {
+                    firstToken = false;
+                    publishMockChatEvent(sid, {
+                      type: 'model_first_token',
+                      request_id: 1,
+                      message_id: messageId,
+                      ttft_ms: 1800,
+                    });
+                  }
+                  const chunk = tChunks[tIdx++]!;
+                  stream.textRev += 1;
+                  publishMockChatEvent(sid, {
+                    type: 'text',
+                    content: chunk,
+                    message_id: messageId,
+                    part_id: stream.textPartId,
+                    part_seq: 2,
+                    part_rev: stream.textRev,
+                  });
+                  later(35 + Math.floor(Math.random() * 45), emitText);
+                };
+                emitText();
                 return;
               }
-
-              const endNow = mockNow();
-              sess!.messages.push({
-                id: liveMsgId,
-                role: 'assistant',
-                content: finalReply,
-                created_at: endNow,
-                elapsed_ms: ttftMs + chunks.length * 90,
+              const chunk = rChunks[rIdx++]!;
+              stream.reasoningRev += 1;
+              publishMockChatEvent(sid, {
+                type: 'reasoning',
+                content: chunk,
+                message_id: messageId,
+                part_id: stream.reasoningPartId,
+                part_seq: 1,
+                part_rev: stream.reasoningRev,
               });
-              sess!.updated_at = endNow;
-              runningChats.delete(sess!.id);
-              sendEvent({
-                type: 'done',
-                session_id: sess!.id,
-                tokens: {
-                  prompt: 2400,
-                  completion: Math.ceil(finalReply.length / 3.5),
-                  total: 2400 + Math.ceil(finalReply.length / 3.5),
-                  cached: 1200,
-                  request_id: requestId,
-                  message_id: liveMsgId,
-                  ttft_ms: ttftMs,
-                  output_tps: Math.round(tps),
-                },
-                tool_calls: null,
-              });
-              if (!res.writableEnded) res.end();
+              later(180 + Math.floor(Math.random() * 120), emitReasoning);
             };
-
-            timers.push(setTimeout(streamFinalAnswer, ttftMs));
+            later(400, emitReasoning);
           });
           return;
         }

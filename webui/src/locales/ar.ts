@@ -122,7 +122,7 @@ export const ar: Record<keyof typeof en, string> = {
   'chat.steering': 'جارٍ التوجيه…',
   'chat.stop': 'إيقاف',
   'chat.thinking': 'التفكير',
-  'chat.modelSwitch': 'التبديل إلى',
+  'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',
   'chat.turnClockLive': 'Current：{current}',
   'chat.turnElapsedDone': 'Took {time}',
@@ -1805,6 +1805,8 @@ export const ar: Record<keyof typeof en, string> = {
   'tasks.kill': 'إيقاف',
   'tasks.killing': 'جارٍ الإيقاف...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': 'النبضة التالية بعد {time}',
   'tasks.drawerTitle': 'سجل المهمة',
   'tasks.drawerLoading': 'جارٍ تحميل السجل...',
   'tasks.drawerEmpty': 'لا توجد مخرجات بعد',

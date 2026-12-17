@@ -168,7 +168,7 @@ test('bash summary is the description; command is the key parameter', () => {
   );
   assert.deepEqual(display.description, [
     { text: 'Bash', tone: 'name' },
-    { text: ' · ', tone: 'punct' },
+    { text: ' ', tone: 'punct' },
     { text: '运行测试', tone: 'summary' },
   ]);
   assert.deepEqual(display.params, [{ text: 'npm test', tone: 'command' }]);

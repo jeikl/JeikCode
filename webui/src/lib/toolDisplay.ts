@@ -1123,7 +1123,7 @@ export function compactToolDisplay(
   if (norm === 'bash' || norm === 'runcommand') {
     const summary = typeof args.summary === 'string' ? args.summary.trim() : '';
     if (summary) {
-      description.push(separator());
+      description.push({ text: ' ', tone: 'punct' });
       description.push({ text: summary, tone: 'summary' });
     }
     const command = args.command ?? args.cmd ?? args.script;

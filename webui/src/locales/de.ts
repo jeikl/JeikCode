@@ -122,7 +122,7 @@ export const de: Record<keyof typeof en, string> = {
   'chat.steering': 'Wird umgelenkt…',
   'chat.stop': 'Anhalten',
   'chat.thinking': 'Nachdenken',
-  'chat.modelSwitch': 'Wechsel zu',
+  'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',
   'chat.turnClockLive': 'Current：{current}',
   'chat.turnElapsedDone': 'Took {time}',
@@ -1805,6 +1805,8 @@ export const de: Record<keyof typeof en, string> = {
   'tasks.kill': 'Beenden',
   'tasks.killing': 'Wird beendet...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': 'Nächster Puls in {time}',
   'tasks.drawerTitle': 'Aufgabenprotokoll',
   'tasks.drawerLoading': 'Protokoll wird geladen...',
   'tasks.drawerEmpty': 'Noch keine Ausgabe',

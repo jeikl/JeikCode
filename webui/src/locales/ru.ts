@@ -122,7 +122,7 @@ export const ru: Record<keyof typeof en, string> = {
   'chat.steering': 'Смена курса…',
   'chat.stop': 'Остановить',
   'chat.thinking': 'Рассуждения',
-  'chat.modelSwitch': 'Переключить на',
+  'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',
   'chat.turnClockLive': 'Current：{current}',
   'chat.turnElapsedDone': 'Took {time}',
@@ -1805,6 +1805,8 @@ export const ru: Record<keyof typeof en, string> = {
   'tasks.kill': 'Остановить',
   'tasks.killing': 'Остановка...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': 'Следующий импульс через {time}',
   'tasks.drawerTitle': 'Журнал задачи',
   'tasks.drawerLoading': 'Загрузка журнала...',
   'tasks.drawerEmpty': 'Вывод пока отсутствует',

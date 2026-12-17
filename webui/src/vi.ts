@@ -548,7 +548,7 @@ export const vi: Record<keyof typeof en, string> = {
   'tool.cost': 'thời gian',
   'tool.metricsTip': 'chuyển: độ trễ từ hoạt động trước đến khi công cụ này bắt đầu ({switch}); thời gian: thời gian thực thi công cụ ({cost})',
   'chat.thinking': 'Đang suy nghĩ',
-  'chat.modelSwitch': 'Chuyển sang',
+  'chat.modelSwitch': 'To',
   'subtask.summary': 'Tác vụ con · {done}/{total} hoàn tất · {running} đang chạy · {pending} đang chờ · {failed} thất bại',
   'settings.title': 'Cài đặt',
   'settings.theme': 'Giao diện',
@@ -1819,6 +1819,8 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'tasks.kill': 'Dừng',
   'tasks.killing': 'Đang dừng...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': 'Xung tiếp theo sau {time}',
   'tasks.drawerTitle': 'Nhật ký tác vụ',
   'tasks.drawerLoading': 'Đang tải nhật ký...',
   'tasks.drawerEmpty': 'Chưa có đầu ra',

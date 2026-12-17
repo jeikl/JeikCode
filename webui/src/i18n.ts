@@ -596,7 +596,7 @@ const zh = {
   'tool.cost': '耗时',
   'tool.metricsTip': '切换：上一段活动结束到本工具启动的延迟（{switch}）；耗时：本工具执行时间（{cost}）',
   'chat.thinking': '思考过程',
-  'chat.modelSwitch': '切换至',
+  'chat.modelSwitch': 'To',
   'subtask.summary': '子代理 · {done}/{total} 完成 · {running} 运行中 · {pending} 等待 · {failed} 失败',
 
   // Settings panel
@@ -1893,6 +1893,8 @@ const zh = {
   'tasks.kill': '终止',
   'tasks.killing': '终止中...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': '下次脉冲 {time}',
   'tasks.drawerTitle': '任务日志',
   'tasks.drawerLoading': '正在读取日志...',
   'tasks.drawerEmpty': '暂无输出',
@@ -2494,7 +2496,7 @@ export const en: Record<MsgKey, string> = {
   'tool.cost': 'cost',
   'tool.metricsTip': 'switch: delay from the previous activity to this tool start ({switch}); cost: tool execution time ({cost})',
   'chat.thinking': 'Thinking',
-  'chat.modelSwitch': 'Switch to',
+  'chat.modelSwitch': 'To',
   'subtask.summary': 'Subtasks · {done}/{total} done · {running} running · {pending} pending · {failed} failed',
 
   'settings.title': 'Settings',
@@ -3786,6 +3788,8 @@ Please prioritize the user's comment intent and identity. If review is not requi
   'tasks.kill': 'Kill',
   'tasks.killing': 'Killing...',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
+
+  'tasks.nextPulse': 'Next pulse in {time}',
   'tasks.drawerTitle': 'Task Log',
   'tasks.drawerLoading': 'Loading log...',
   'tasks.drawerEmpty': 'No output yet',

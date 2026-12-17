@@ -5193,12 +5193,10 @@ body {
   margin-bottom: 2px;
 }
 
-.process-group-card.is-running > .process-group-toggle {
-  background: color-mix(in srgb, var(--app-brand) 6.5%, var(--app-fold-bg));
-}
-
+/* Codex 风格：过程条保持无底色、无图标的一行文字，仅 hover 时轻微提亮。 */
+.process-group-card.is-running > .process-group-toggle,
 .process-group-card.has-attention > .process-group-toggle {
-  background: color-mix(in srgb, var(--app-warning-accent) 6.5%, var(--app-fold-bg));
+  background: transparent;
 }
 
 .turn-reply-segment,
@@ -5237,14 +5235,14 @@ body {
 .process-group-toggle {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   width: 100%;
   min-width: 0;
   min-height: 25px;
-  padding: 2px 8px 2px 6px;
+  padding: 2px 4px 2px 2px;
   border: 0;
-  border-radius: 6px;
-  background: var(--app-fold-bg);
+  border-radius: 4px;
+  background: transparent;
   color: var(--app-fold-fg);
   font-family: var(--app-fold-font-family);
   font-size: 12px;
@@ -5260,6 +5258,10 @@ body {
 .process-group-toggle:focus-visible {
   background: var(--app-fold-bg-hover);
   color: var(--app-fold-fg-strong);
+}
+
+.process-group-icon {
+  display: none;
 }
 
 .process-group-icon {
@@ -5942,8 +5944,8 @@ body {
   font-weight: 500;
 }
 .model-switch-sep {
-  color: var(--app-fold-fg-muted);
-  opacity: 0.7;
+  color: var(--app-msg-time-color, #c8cbcf);
+  opacity: 1;
 }
 .model-switch-effort {
   color: var(--app-primary-foreground);
@@ -25315,35 +25317,35 @@ select option {
 
 /* === Tool row v2: one line, calm mono-first metadata hierarchy (ZCode-aligned) === */
 :root {
-  --app-tool-param-path: rgba(226, 232, 240, 0.72);
-  --app-tool-param-range: rgba(148, 163, 184, 0.62);
-  --app-tool-param-command: #93c5d4;
-  --app-tool-param-url: #8ecae0;
-  --app-tool-param-pattern: #b8a8e8;
-  --app-tool-param-priority: #dca398;
-  --app-tool-param-count: rgba(148, 163, 184, 0.72);
-  --app-mcp-color: #7cc4d4;
+  --app-tool-param-path: #6fd6ca;
+  --app-tool-param-range: #a9cdc8;
+  --app-tool-param-command: #7fd0d6;
+  --app-tool-param-url: #7fd4e2;
+  --app-tool-param-pattern: #cba6f7;
+  --app-tool-param-priority: #f28b7d;
+  --app-tool-param-count: #a6e3a1;
+  --app-mcp-color: #67e8f9;
 }
 :root[data-theme='light'] {
-  --app-tool-param-path: #435061;
-  --app-tool-param-range: #64748b;
-  --app-tool-param-command: #3d5b69;
-  --app-tool-param-url: #3b5f75;
-  --app-tool-param-pattern: #5c4f96;
-  --app-tool-param-priority: #8f4e45;
-  --app-tool-param-count: #4f5e70;
-  --app-mcp-color: #2f6f7e;
+  --app-tool-param-path: #1f7a74;
+  --app-tool-param-range: #6b8c88;
+  --app-tool-param-command: #2a6f78;
+  --app-tool-param-url: #1f7a8c;
+  --app-tool-param-pattern: #6d28d9;
+  --app-tool-param-priority: #9e4438;
+  --app-tool-param-count: #3f6b52;
+  --app-mcp-color: #0e7490;
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']):not([data-theme='light']) {
-    --app-tool-param-path: #435061;
-    --app-tool-param-range: #64748b;
-    --app-tool-param-command: #3d5b69;
-    --app-tool-param-url: #3b5f75;
-    --app-tool-param-pattern: #5c4f96;
-    --app-tool-param-priority: #8f4e45;
-    --app-tool-param-count: #4f5e70;
-    --app-mcp-color: #2f6f7e;
+    --app-tool-param-path: #1f7a74;
+    --app-tool-param-range: #6b8c88;
+    --app-tool-param-command: #2a6f78;
+    --app-tool-param-url: #1f7a8c;
+    --app-tool-param-pattern: #6d28d9;
+    --app-tool-param-priority: #9e4438;
+    --app-tool-param-count: #3f6b52;
+    --app-mcp-color: #0e7490;
   }
 }
 
@@ -25449,7 +25451,7 @@ select option {
 .tool-tone-url { color: var(--app-tool-param-url); font-weight: 500; }
 .tool-tone-count { color: var(--app-tool-param-count); font-weight: 500; }
 .tool-tone-priority { color: var(--app-tool-param-priority); font-weight: 500; }
-.tool-tone-title { color: var(--app-fold-fg); }
+.tool-tone-title { color: var(--app-fold-fg-strong); }
 .tool-tone-meta { color: var(--app-fold-fg-muted); }
 .tool-tone-mcp { color: var(--app-mcp-color); font-weight: 500; }
 .tool-body.kind-mcp .tool-glyph { color: var(--app-mcp-color) !important; }
@@ -25457,8 +25459,6 @@ select option {
   font-family: var(--app-sans-font-family);
   color: var(--app-fold-fg-muted);
   opacity: 0.62;
-  letter-spacing: -0.06em;
-  margin-inline: -1px;
 }
 .tool-tone-danger { color: var(--app-error-foreground); }
 
@@ -27959,6 +27959,23 @@ button.prompt-tag-chip.is-copyable.is-copied {
   color: var(--app-fold-fg-strong);
   text-align: start;
 }
+.running-task-timing {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.running-task-hourglass {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #3b82f6;
+  opacity: 0.95;
+}
+:root[data-theme='dark'] .running-task-hourglass {
+  color: #60a5fa;
+}
 .running-task-clock {
   flex-shrink: 0;
   white-space: nowrap;
@@ -27967,7 +27984,8 @@ button.prompt-tag-chip.is-copyable.is-copied {
   line-height: 1;
   font-variant-numeric: tabular-nums;
   font-feature-settings: 'tnum' 1;
-  color: var(--app-fold-fg-muted);
+  font-weight: 500;
+  color: var(--app-fold-fg-strong);
 }
 .running-task-btn {
   display: inline-flex;
