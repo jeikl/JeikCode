@@ -79,7 +79,7 @@ jobs:
       - name: Native library regression (one Cargo invocation)
         run: |
           set -o pipefail
-          cargo test --locked --lib -p jeikcode-capabilities -p jeikcode-coding -p jeikcode-telemetry 2>&1 | tee "$RUNNER_TEMP/native-test.log"
+          cargo test --locked --lib -p jeikcode-capabilities -p jeikcode-coding 2>&1 | tee "$RUNNER_TEMP/native-test.log"
       - name: TUI library contracts
         run: |
           set -o pipefail

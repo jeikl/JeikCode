@@ -489,7 +489,7 @@ jobs:
             local label="$1"; shift
             local port="$1"; shift
             timeout 60 "$@" --version
-            "$@" --host 127.0.0.1 --port "$port" --dir "$PWD" --no-token --no-telemetry &
+            "$@" --host 127.0.0.1 --port "$port" --dir "$PWD" --no-token &
             local pid=$!
             for _ in $(seq 1 30); do
               if curl -fsS -o /dev/null "http://127.0.0.1:${port}/health"; then

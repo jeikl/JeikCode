@@ -219,7 +219,7 @@ jobs:
           shared-key: "ci-rust-libs"
           save-if: ${{ github.event_name == 'push' }}
       - name: Test full lib suites
-        run: cargo test --locked -p jeikcode-coding -p jeikcode-kernel -p jeikcode -p jeikcode-review -p jeikcode-telemetry --lib
+        run: cargo test --locked -p jeikcode-coding -p jeikcode-kernel -p jeikcode -p jeikcode-review --lib
 
   # 真实 arm64 安装器测试。PR 上跳过以保持反馈速度；
   # push/dispatch 在原生 arm64 上验证 linux-arm64 产物下载与校验。
