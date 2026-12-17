@@ -769,3 +769,121 @@ async fn preserve_mode_does_not_inject_interruption_marker() {
         "preserve mode must not invent a user-role interruption instruction: {history:?}"
     );
 }
+
+#[tokio::test]
+async fn urgent_steer_preempts_hung_stream_and_preserves_context_verbatim() {
+    struct PartialThenHangThenReplyProvider {
+        calls: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+    }
+
+    #[async_trait]
+    impl jeikcode_kernel::provider::LlmProvider for PartialThenHangThenReplyProvider {
+        fn model_name(&self) -> &str {
+            "urgent-steer-test"
+        }
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _: &[jeikcode_kernel::tool::ToolDef],
+            _: &jeikcode_kernel::provider::ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, StreamEvent>,
+            jeikcode_kernel::stream::ProviderError,
+        > {
+            let mut guard = self.calls.lock().unwrap();
+            let idx = guard.len();
+            guard.push(messages.to_vec());
+            drop(guard);
+
+            if idx == 0 {
+                let first =
+                    futures::stream::iter(vec![StreamEvent::TextDelta("partial draft ".into())]);
+                let hang = futures::stream::pending::<StreamEvent>();
+                Ok(Box::pin(futures::stream::StreamExt::chain(first, hang)))
+            } else {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("urgent reply".into()),
+                    StreamEvent::Done { truncated: false },
+                ])))
+            }
+        }
+    }
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(PartialThenHangThenReplyProvider {
+        calls: Arc::clone(&calls),
+    });
+    let mut handle = jeikcode_kernel::agent::Agent::builder()
+        .provider(provider)
+        .tools(ToolRegistry::new().mount(&[]))
+        .build()
+        .spawn();
+
+    handle
+        .commands
+        .send(AgentCommand::SendMessage {
+            text: "start".into(),
+            images: vec![],
+        })
+        .unwrap();
+
+    let drive = async {
+        let mut sent_urgent = false;
+        let mut reason = None;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::TextDelta(ref delta)
+                    if !sent_urgent && delta.contains("partial draft") =>
+                {
+                    sent_urgent = true;
+                    handle
+                        .commands
+                        .send(AgentCommand::UrgentSteer {
+                            text: "urgent follow-up".into(),
+                            images: vec![],
+                            message_id: Some("msg-urgent-1".into()),
+                            display_text: None,
+                            turn_root_message_id: None,
+                        })
+                        .unwrap();
+                }
+                AgentEvent::TurnComplete { reason: r } => {
+                    reason = Some(r);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        reason
+    };
+
+    let reason = tokio::time::timeout(std::time::Duration::from_secs(5), drive)
+        .await
+        .expect("UrgentSteer must preempt a hung stream immediately without timing out");
+    assert_eq!(reason, Some(StopReason::Stopped));
+
+    handle.commands.send(AgentCommand::Shutdown).unwrap();
+    let _ = handle.task.await;
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2, "must re-enter round 2 in the same turn");
+    let round2_history = &recorded[1];
+    assert!(
+        round2_history
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.text.contains("partial draft ")),
+        "partial assistant output must be preserved verbatim: {round2_history:?}"
+    );
+    assert!(
+        round2_history
+            .iter()
+            .any(|m| m.role == Role::User && m.text.contains("urgent follow-up")),
+        "urgent user steer must be injected into round 2: {round2_history:?}"
+    );
+    assert!(
+        round2_history
+            .iter()
+            .all(|m| !m.text.contains("interrupted by the user")),
+        "UrgentSteer must never fabricate an interruption notice: {round2_history:?}"
+    );
+}

@@ -546,11 +546,11 @@ impl Tool for BashTool {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: max_timeout,
             started_at_ms,
-            model_confirmed: AtomicBool::new(false),
             user_stopped: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             started_at: started,
             kill: tokio_util::sync::CancellationToken::new(),
+            early_promote: tokio_util::sync::CancellationToken::new(),
             progress: progress.clone(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
         });
@@ -855,7 +855,12 @@ impl Tool for BashTool {
 
         let promote_secs = effective_promote_secs();
         let promote_deadline = started + Duration::from_secs(promote_secs);
-        let promote_enabled = !runtime.is_child_isolated() && max_timeout > promote_secs;
+        let early_promote_allowed = !runtime.is_child_isolated();
+        let promote_enabled = early_promote_allowed && max_timeout > promote_secs;
+        let mut coord_promote_rx = early_promote_allowed
+            .then(|| runtime.coordinator())
+            .flatten()
+            .map(|c| c.subscribe_early_promote());
 
         let hard_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(hard_deadline));
         tokio::pin!(hard_sleep);
@@ -1012,6 +1017,19 @@ impl Tool for BashTool {
                     });
                 }
                 _ = &mut promote_sleep, if promote_enabled => {
+                    break Drive::PromoteToBackground;
+                }
+                _ = live.early_promote.cancelled(), if early_promote_allowed => {
+                    break Drive::PromoteToBackground;
+                }
+                _ = async {
+                    match coord_promote_rx.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if early_promote_allowed => {
                     break Drive::PromoteToBackground;
                 }
                 n = stdout.read(&mut out_buf), if !stdout_done => {
@@ -1551,9 +1569,9 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
 
         let live_wakeup = coord_opt
             .as_ref()
-            .is_some_and(|c| c.has_live_wakeup_channel());
+            .is_some_and(|c| c.can_deliver_live_interrupt());
         #[cfg(feature = "session")]
-        if !live_wakeup && task_kind == TaskKind::DetachedService {
+        if !live_wakeup {
             if let Some((ref ledger_path, _)) = ledger_binding {
                 let exit_code = match &reason {
                     TaskExitReason::NormalExit { code } => Some(*code),
@@ -1562,6 +1580,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                 };
                 let close_reason = match &reason {
                     TaskExitReason::InternalUserStop => crate::session::CloseReason::Killed,
+                    TaskExitReason::HardTimeout => crate::session::CloseReason::HardTimeout,
                     _ => crate::session::CloseReason::DetachedExited { exit_code },
                 };
                 let closed_at_ms = u64::try_from(crate::session::now_ms().max(0)).unwrap_or(0);
@@ -1579,9 +1598,14 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                     },
                 );
             }
+            if claimed_coord {
+                if let Some(ref coord) = coord_opt {
+                    coord.finish_task_without_interrupt(&bg_live.task_id);
+                }
+            }
         }
 
-        if claimed_coord && (live_wakeup || task_kind != TaskKind::DetachedService) {
+        if claimed_coord && live_wakeup {
             if let Some(ref coord) = coord_opt {
                 let event = build_terminal_interrupt_event(
                     &bg_live.task_id,
@@ -1779,7 +1803,7 @@ pub(crate) fn build_promoted_tool_output(
     };
     let tail = format!(
         "\n--------------------------------------------------------------------------------\n\
-         [Process promoted to background after 20s foreground gate - triage required]\n\
+         [Process promoted to background after 20s foreground gate]\n\
          Task ID: {task_id}\n\
          Command: `{command}`\n\
          {pid_info}\n\
@@ -1787,12 +1811,12 @@ pub(crate) fn build_promoted_tool_output(
          Hard Limit: {limit_mins} minutes ({hard_limit_secs}s)\n\n\
          Scheduling:\n\
          - Promoted foreground task is now monitored in background; the kernel will wake you automatically when it finishes or exits.\n\
-         - Continue other independent work if any, or stop calling tools (or call `task_ctl(action=\"confirm_promote\", task_id=\"{task_id}\")`) to suspend cleanly.{resident_line}\n\n\
+         - Continue other independent work if any, or reply briefly without calling `task_ctl(action=\"list\")` or `sleep`—the system will suspend automatically and notify you.{resident_line}\n\n\
          Quick inspection via `read`:\n\
          - Tail latest lines: `read(path=\"{norm_log}\", offset=-30, limit=30)`\n\
          - Search errors: `read(path=\"{norm_log}\", keyword=\"error\", upward=10, downward=20)`\n\n\
-         Triage:\n\
-         - Large builds, full test suites, dependency downloads, and deliberate waits may stay running; if it looks stuck or in an infinite loop, call `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
+         Actions:\n\
+         - If the task looks stuck or in an infinite loop, call `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
          --------------------------------------------------------------------------------"
     );
 

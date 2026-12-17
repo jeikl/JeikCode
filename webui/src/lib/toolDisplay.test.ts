@@ -731,13 +731,6 @@ test('colorizeInlineJson distinguishes keys, strings, and numbers', () => {
 });
 
 test('compactToolDisplay formats task_ctl action, task_id, and optional reason', () => {
-  assert.equal(
-    compactToolDetail(
-      'task_ctl',
-      JSON.stringify({ action: 'confirm_promote', task_id: 'job_6aac74ad' }),
-    ),
-    'confirm_promote · job_6aac74ad',
-  );
   assert.deepEqual(
     compactToolDisplay(
       'task_ctl',

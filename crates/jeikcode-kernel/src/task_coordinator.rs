@@ -151,6 +151,8 @@ struct CoordState {
     events: Vec<InterruptEvent>,
     tasks: HashMap<String, TrackedTaskEntry>,
     waiting_in_held_turn: bool,
+    turn_active: bool,
+    held_epoch: u64,
     wakeup_tx: Option<mpsc::UnboundedSender<()>>,
     pulse_step_secs: u64,
     last_api_activity_at: Instant,
@@ -174,6 +176,7 @@ pub struct TaskCoordinator {
     promoting_active: AtomicUsize,
     barrier_notify: Notify,
     scheduler_notify: Notify,
+    early_promote_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for TaskCoordinator {
@@ -184,11 +187,14 @@ impl Default for TaskCoordinator {
 
 impl TaskCoordinator {
     pub fn new() -> Self {
+        let (early_promote_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             state_mutex: Mutex::new(CoordState {
                 events: Vec::new(),
                 tasks: HashMap::new(),
                 waiting_in_held_turn: false,
+                turn_active: false,
+                held_epoch: 0,
                 wakeup_tx: None,
                 pulse_step_secs: INITIAL_PULSE_STEP_SECS,
                 last_api_activity_at: Instant::now(),
@@ -196,6 +202,7 @@ impl TaskCoordinator {
             promoting_active: AtomicUsize::new(0),
             barrier_notify: Notify::new(),
             scheduler_notify: Notify::new(),
+            early_promote_tx,
         }
     }
 
@@ -211,7 +218,41 @@ impl TaskCoordinator {
         g.wakeup_tx.as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
-    /// 进入 20s 提升 / `confirm_promote` / `held_turn` 优先门闸（微秒级同步临界区）。
+    /// 记录外层运行时是否正在执行活跃回合（未进 `held_turn` 休眠前也算可即时送达中断）。
+    pub fn set_turn_active(&self, active: bool) {
+        {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            g.turn_active = active;
+        }
+        self.scheduler_notify.notify_one();
+    }
+
+    /// 后台任务退出时是否可即时唤醒或并入当前对话（仅当监听器存活且处于活跃回合或 `held_turn` 休眠时为真）。
+    pub fn can_deliver_live_interrupt(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.wakeup_tx.as_ref().is_some_and(|tx| !tx.is_closed())
+            && (g.turn_active || g.waiting_in_held_turn)
+    }
+
+    /// 查询当前是否处于 `held_turn` 休眠，若是则返回当前代际版本号以防跨代误投脉冲。
+    pub fn current_held_epoch(&self) -> Option<u64> {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.waiting_in_held_turn.then_some(g.held_epoch)
+    }
+
+    /// 订阅 `<20s` 前台命令提前转后台信号（供 `bash` 在「立即发送」或 API 抢占时立即升级进看板）。
+    pub fn subscribe_early_promote(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.early_promote_tx.subscribe()
+    }
+
+    /// 通知当前正在运行 `<20s` 前台命令的工具立刻提前升级进后台看板，而不是被硬杀。
+    pub fn request_early_promote(&self) {
+        self.early_promote_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        self.scheduler_notify.notify_one();
+    }
+
+    /// 进入 20s 提升 / `held_turn` 优先门闸（微秒级同步临界区）。
     pub fn enter_promotion_gate(&self) -> PromotionGateGuard<'_> {
         self.promoting_active.fetch_add(1, Ordering::Release);
         PromotionGateGuard { coord: self }
@@ -255,6 +296,16 @@ impl TaskCoordinator {
     /// 原子推送一批中断事件到邮箱：若 `promoting_active > 0` 则异步礼让至提升门闸退出后执行；
     /// 终结事件同步从活跃账本摘除，过滤已退出任务的陈旧脉冲，并在处于 `held_turn` 时仅按响一次唤醒门铃。
     pub async fn push_interrupt_batch_blocking_gate(&self, events: Vec<InterruptEvent>) {
+        self.push_interrupt_batch_for_held_epoch(events, None).await;
+    }
+
+    /// 带 `held_epoch` 代际校验的批量中断推送：仅当仍处于预期的休眠代际时才允许 `ProgressPulse` / 预警落箱，
+    /// 防止采样期间回合被取消或退出休眠后陈旧脉冲误冲进非休眠会话。
+    pub async fn push_interrupt_batch_for_held_epoch(
+        &self,
+        events: Vec<InterruptEvent>,
+        expected_held_epoch: Option<u64>,
+    ) {
         if events.is_empty() {
             return;
         }
@@ -267,13 +318,24 @@ impl TaskCoordinator {
                 if self.promoting_active.load(Ordering::Acquire) == 0 {
                     let mut pushed = 0usize;
                     for event in events {
-                        if event.event_kind == SystemEventKind::ProgressPulse
-                            && !matches!(
+                        if event.event_kind == SystemEventKind::ProgressPulse {
+                            let epoch_valid = g.waiting_in_held_turn
+                                && expected_held_epoch.map_or(true, |ep| ep == g.held_epoch);
+                            let task_running = matches!(
                                 g.tasks.get(&event.task_id),
                                 Some(entry) if matches!(entry.state, LiveState::Running)
-                            )
-                        {
-                            continue;
+                            );
+                            if !epoch_valid || !task_running {
+                                continue;
+                            }
+                        } else if event.event_kind == SystemEventKind::HardTimeoutWarning {
+                            if let Some(ep) = expected_held_epoch {
+                                if !g.waiting_in_held_turn || ep != g.held_epoch {
+                                    continue;
+                                }
+                            } else if !g.waiting_in_held_turn && !g.turn_active {
+                                continue;
+                            }
                         }
                         if event.is_terminal {
                             g.tasks.remove(&event.task_id);
@@ -291,6 +353,9 @@ impl TaskCoordinator {
                     }
                     let (wake, tx) = if pushed > 0 {
                         let wake = std::mem::replace(&mut g.waiting_in_held_turn, false);
+                        if wake {
+                            g.held_epoch = g.held_epoch.wrapping_add(1);
+                        }
                         let tx = if wake { g.wakeup_tx.clone() } else { None };
                         (wake, tx)
                     } else {
@@ -311,6 +376,22 @@ impl TaskCoordinator {
         }
     }
 
+    /// 离线（非活跃/非休眠）任务退出并已直写持久化 `PendingClosure` 后，从活跃台账摘除条目且不投递实时中断。
+    pub fn finish_task_without_interrupt(&self, task_id: &str) {
+        {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            g.tasks.remove(task_id);
+            if !g
+                .tasks
+                .values()
+                .any(|t| t.kind == TaskKind::PromotedForeground)
+            {
+                g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
+            }
+        }
+        self.scheduler_notify.notify_one();
+    }
+
     /// 在 `StopReason::Stopped` 检查点持优先门闸尝试切入 `held_turn` 挂起态。
     /// 若邮箱已有待交付事件或已无运行中的 `PromotedForeground`，立即撤销挂起并返回待交付事件切片。
     pub fn try_enter_held_turn(&self) -> Result<(), Vec<InterruptEvent>> {
@@ -321,9 +402,11 @@ impl TaskCoordinator {
         });
         if !g.events.is_empty() || !has_running_promoted {
             g.waiting_in_held_turn = false;
+            g.held_epoch = g.held_epoch.wrapping_add(1);
             Err(std::mem::take(&mut g.events))
         } else {
             g.waiting_in_held_turn = true;
+            g.held_epoch = g.held_epoch.wrapping_add(1);
             drop(g);
             self.scheduler_notify.notify_one();
             Ok(())
@@ -334,7 +417,25 @@ impl TaskCoordinator {
     pub fn clear_held_turn_and_drain(&self) -> Vec<InterruptEvent> {
         let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
         g.waiting_in_held_turn = false;
+        g.held_epoch = g.held_epoch.wrapping_add(1);
         std::mem::take(&mut g.events)
+    }
+
+    /// 回合取消/手动停止时解除 `held_turn`，丢弃无消费价值的 `ProgressPulse`，并推进休眠代际阻止在途脉冲回灌。
+    pub fn clear_held_turn_and_discard_pulses(&self) -> Vec<InterruptEvent> {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.waiting_in_held_turn = false;
+        g.held_epoch = g.held_epoch.wrapping_add(1);
+        let mut drained = std::mem::take(&mut g.events);
+        drained.retain(|ev| ev.event_kind != SystemEventKind::ProgressPulse);
+        drained
+    }
+
+    /// 清理邮箱中残余的 `ProgressPulse`（如非休眠或取消窗口中滞留的巡检脉冲）。
+    pub fn discard_progress_pulses(&self) {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.events
+            .retain(|ev| ev.event_kind != SystemEventKind::ProgressPulse);
     }
 
     /// 无阻塞检查邮箱中是否存在未消费的中断事件。
@@ -416,6 +517,23 @@ impl TaskCoordinator {
         }
     }
 
+    /// 仅当当前真实处于 `held_turn` 休眠态且有活跃 `PromotedForeground` 时返回下次脉冲触发时刻，
+    /// 避免非休眠或已停止会话上的调度循环空转或误投脉冲。
+    pub fn next_sleep_pulse_deadline(&self) -> Option<Instant> {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.waiting_in_held_turn {
+            return None;
+        }
+        let has_running_promoted = g.tasks.values().any(|t| {
+            t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
+        });
+        if has_running_promoted {
+            Some(g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs))
+        } else {
+            None
+        }
+    }
+
     /// 返回下次保底脉冲的剩余时间与当前梯度步长（秒），供任务面板沙漏展示。
     pub fn next_pulse_countdown(&self) -> Option<(Duration, u64)> {
         let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -466,7 +584,8 @@ impl TaskCoordinator {
             g.tasks
                 .values()
                 .filter(|entry| match &scope {
-                    CancelScope::TurnForegroundOnly => entry.kind == TaskKind::PromotedForeground,
+                    // 手动停轮仅清理未升级的 `<20s` 前台命令；已转入看板的 `PromotedForeground` 与 `DetachedService` 均保留存活。
+                    CancelScope::TurnForegroundOnly => false,
                     CancelScope::AllSessionTasks => true,
                     CancelScope::SingleTask(target_id) => entry.task_id == *target_id,
                 })
@@ -774,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_tasks_turn_foreground_exempts_detached_while_all_cancels_both() {
+    fn cancel_tasks_turn_foreground_exempts_promoted_and_detached_while_all_cancels_both() {
         let coord = TaskCoordinator::new();
         let fg = sample_entry("job_fg", TaskKind::PromotedForeground);
         let bg = sample_entry("job_bg", TaskKind::DetachedService);
@@ -784,14 +903,49 @@ mod tests {
         coord.register_task(bg);
 
         let cancelled_fg = coord.cancel_tasks(CancelScope::TurnForegroundOnly);
-        assert_eq!(cancelled_fg.len(), 1);
-        assert_eq!(cancelled_fg[0].task_id, "job_fg");
-        assert!(fg_tok.is_cancelled());
+        assert!(cancelled_fg.is_empty());
+        assert!(!fg_tok.is_cancelled());
         assert!(!bg_tok.is_cancelled());
 
         let cancelled_all = coord.cancel_tasks(CancelScope::AllSessionTasks);
         assert_eq!(cancelled_all.len(), 2);
+        assert!(fg_tok.is_cancelled());
         assert!(bg_tok.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stale_held_epoch_drops_progress_pulse_when_not_sleeping() {
+        let coord = TaskCoordinator::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        coord.bind_wakeup_channel(tx);
+        coord.register_task(sample_entry("job_epoch", TaskKind::PromotedForeground));
+
+        coord.try_enter_held_turn().unwrap();
+        let old_epoch = coord.current_held_epoch().expect("must have held epoch");
+
+        // 退出休眠（例如用户手动停止或新发言抢占），旧代际脉冲必须被丢弃
+        let _ = coord.clear_held_turn_and_discard_pulses();
+        coord
+            .push_interrupt_batch_for_held_epoch(
+                vec![InterruptEvent {
+                    task_id: "job_epoch".into(),
+                    kind: TaskKind::PromotedForeground,
+                    event_kind: SystemEventKind::ProgressPulse,
+                    command: "cargo test".into(),
+                    exit_code: None,
+                    duration_secs: 120,
+                    log_path: None,
+                    summary_text: "still running".into(),
+                    error_snippet: None,
+                    progress_summary: Some("pulse".into()),
+                    is_terminal: false,
+                }],
+                Some(old_epoch),
+            )
+            .await;
+
+        assert!(!coord.has_pending_interrupts());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -529,7 +529,7 @@ export function resolveAutoTimeoutMs(input: RequestInfo | URL): number {
   ) {
     return 0;
   }
-  if (path.startsWith('/api/update/')) {
+  if (path === '/chat/stop' || path.startsWith('/api/update/')) {
     return 30_000;
   }
   return DEFAULT_API_TIMEOUT_MS;
@@ -1185,7 +1185,7 @@ export async function admitChatSteer(
   );
 }
 
-/** Fold a queued follow-up into the running `/chat` turn at the next step. */
+/** Fold a queued follow-up into the running `/chat` turn at the next step (or preempt immediately when `urgent`). */
 export async function postChatSteer(
   sessionId: string,
   message: string,
@@ -1195,6 +1195,7 @@ export async function postChatSteer(
   approvalMode?: ApprovalMode,
   contextReferences?: ContextReference[],
   referenceLabels?: (ContextReference & { label: string })[],
+  urgent?: boolean,
 ): Promise<void> {
   await postChatSteerEndpoint(
     '/chat/steer',
@@ -1206,6 +1207,7 @@ export async function postChatSteer(
     approvalMode,
     contextReferences,
     referenceLabels,
+    urgent,
   );
 }
 
@@ -1219,6 +1221,7 @@ async function postChatSteerEndpoint(
   approvalMode?: ApprovalMode,
   contextReferences?: ContextReference[],
   referenceLabels?: (ContextReference & { label: string })[],
+  urgent?: boolean,
 ): Promise<void> {
   const resp = await apiFetch(path, {
     method: 'POST',
@@ -1236,6 +1239,7 @@ async function postChatSteerEndpoint(
       ...(clientInputId ? { client_input_id: clientInputId } : {}),
       ...(createdAt ? { created_at: createdAt } : {}),
       ...(approvalMode ? { approval_mode: approvalMode } : {}),
+      ...(urgent ? { urgent: true } : {}),
     }),
   });
   let body: { accepted?: boolean; error?: string } = {};

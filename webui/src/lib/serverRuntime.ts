@@ -77,6 +77,8 @@ export function resolveRuntimeBusyAction(input: {
 /** 服务端 `/chat/runtime` 快照（字段缺失时按空闲处理）。 */
 export interface ServerChatRuntime {
   running?: boolean;
+  /** 操作已进入终态或停止，但正在等待收尾清理完成并释放会话租约。 */
+  releasing?: boolean;
   server_ts?: number;
   source?: string | null;
   status?: string | null;

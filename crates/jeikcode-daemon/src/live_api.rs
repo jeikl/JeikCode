@@ -1397,6 +1397,8 @@ pub(crate) struct PendingChatSteer {
     pub images: Vec<ImageContent>,
     /// 客户端关联键 = 落盘消息 id（新契约下两者同值）。
     pub client_input_id: Option<String>,
+    /// 是否立即打断当前输出/未提升前台命令并强制注入。
+    pub urgent: bool,
     pub done: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 
@@ -1419,19 +1421,23 @@ pub(crate) async fn steer_into_running_turn(
     images: Vec<ImageContent>,
     client_input_id: Option<String>,
     display_text: Option<String>,
+    urgent: bool,
 ) -> Result<(), String> {
     if !phase_blocks_new_turn(handle.status().phase) {
         return Err("turn is not running".into());
     }
-    match handle
-        .submit(jeikcode_coding::UserInput {
-            text,
-            images,
-            id: client_input_id,
-            display_text,
-        })
-        .await
-    {
+    let input = jeikcode_coding::UserInput {
+        text,
+        images,
+        id: client_input_id,
+        display_text,
+    };
+    let receipt = if urgent {
+        handle.urgent_submit(input).await
+    } else {
+        handle.submit(input).await
+    };
+    match receipt {
         Ok(jeikcode_coding::SubmitReceipt::Steered { .. }) => Ok(()),
         Ok(jeikcode_coding::SubmitReceipt::Started { .. }) => {
             let _ = handle.cancel().await;
@@ -1595,9 +1601,15 @@ pub(crate) async fn run_chat_turn_v2(
                         let handle = handle.clone();
                         let counter = unfolded_steers.clone();
                         tokio::spawn(async move {
-                            let outcome =
-                                steer_into_running_turn(&handle, req.text, req.images, req.client_input_id, req.display_text)
-                                    .await;
+                            let outcome = steer_into_running_turn(
+                                &handle,
+                                req.text,
+                                req.images,
+                                req.client_input_id,
+                                req.display_text,
+                                req.urgent,
+                            )
+                            .await;
                             if outcome.is_ok() {
                                 counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             }

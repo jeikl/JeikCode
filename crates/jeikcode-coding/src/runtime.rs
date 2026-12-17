@@ -1270,6 +1270,7 @@ impl CodingRuntimeHandle {
                 CodingRuntimeControl::Submit {
                     generation,
                     input,
+                    urgent: false,
                     done,
                 }
             }
@@ -1378,6 +1379,24 @@ impl CodingRuntimeHandle {
             .send(CodingRuntimeControl::Submit {
                 generation: runtime_state_generation(state),
                 input,
+                urgent: false,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// 强行逐字保护打断续发（WebUI「立即发送」/ API 急发）：
+    /// 若当前回合在途（含休眠、卡上游或运行 `<20s` 命令），在内核回合内原地打断当前阻塞、
+    /// 提前将 `<20s` 前台命令升入看板并逐字保留已有内容，无缝注入新输入续跑。
+    pub async fn urgent_submit(&self, input: UserInput) -> Result<SubmitReceipt, RuntimeError> {
+        let state = self.state.load(Ordering::Acquire);
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Submit {
+                generation: runtime_state_generation(state),
+                input,
+                urgent: true,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -2315,6 +2334,7 @@ pub enum CodingRuntimeControl {
     Submit {
         generation: u64,
         input: UserInput,
+        urgent: bool,
         done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
     },
     Respond {
@@ -2856,6 +2876,9 @@ fn spawn_runtime_owner_with_optional_agent(
         // arrives, otherwise a prompt can be accepted as a steer and then cleared by
         // the kernel's cancel path.
         let mut cancel_pending = false;
+        // 取消超时看门狗：避免 Cancel 路径因前置卡顿/钩子异常无限挂起，超时升级为有界强停并保留快照。
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
+        let mut last_coord_turn_live: Option<bool> = None;
         let mut turn_stats = RuntimeTurnStats::default();
         let mut turn_started_at: Option<std::time::Instant> = None;
         let mut turn_paused_since: Option<std::time::Instant> = None;
@@ -2889,8 +2912,66 @@ fn spawn_runtime_owner_with_optional_agent(
             });
         }
         loop {
+            let coord_turn_live = active_turn.is_some() || held_turn.is_some();
+            if last_coord_turn_live != Some(coord_turn_live) {
+                last_coord_turn_live = Some(coord_turn_live);
+                if let Some(runtime) = resources.as_ref() {
+                    runtime
+                        .parts
+                        .task_coordinator
+                        .set_turn_active(coord_turn_live);
+                }
+            }
             tokio::select! {
                 biased;
+                _ = async {
+                    tokio::time::sleep_until(cancel_deadline.unwrap()).await;
+                }, if cancel_pending && cancel_deadline.is_some() => {
+                    cancel_deadline = None;
+                    cancel_pending = false;
+                    if native_protocol {
+                        fail_close_pending_requests(
+                            &agent,
+                            &mut pending_requests,
+                            active_turn.is_some(),
+                        );
+                    }
+                    let stop_report = stop_current_agent(
+                        &mut agent,
+                        &mut compactions,
+                        &mut observed_tokens,
+                        &runtime_event_tx,
+                        CompactionInterruption::RuntimeUnavailable,
+                        resources
+                            .as_ref()
+                            .and_then(|runtime| runtime.parts.snapshot_persistence_status()),
+                    )
+                    .await;
+                    agent_available = false;
+                    pending_requests.clear();
+                    finish_stopped_native_turn(
+                        &stop_report,
+                        resources.as_ref(),
+                        &mut active_turn,
+                        &mut terminal_reason,
+                        &mut turn_stats,
+                        &mut conversation_revision,
+                        &mut snapshot_waiters,
+                        &runtime_event_tx,
+                    );
+                    if let Some(runtime) = resources.as_ref() {
+                        runtime.parts.task_coordinator.set_turn_active(false);
+                        let _ = runtime
+                            .parts
+                            .task_coordinator
+                            .clear_held_turn_and_discard_pulses();
+                    }
+                    last_coord_turn_live = Some(false);
+                    controls.state.store(
+                        runtime_phase_state(generation, RuntimePhase::Failed),
+                        Ordering::Release,
+                    );
+                }
                 management = owner_rx.recv() => match management {
                     Some(OwnerControl::SuspendCompaction { done }) => {
                         if !compaction_suspended {
@@ -3409,6 +3490,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::Submit {
                         generation: request_generation,
                         mut input,
+                        urgent,
                         done,
                     }) => {
                         if !native_protocol || request_generation != generation {
@@ -3757,7 +3839,19 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                             }
                         }
-                        let command = if was_held_turn
+                        let command = if urgent && is_steer && !was_held_turn {
+                            if let Some(runtime) = resources.as_ref() {
+                                runtime.parts.bash_runtime.early_promote_foreground();
+                                runtime.parts.task_coordinator.discard_progress_pulses();
+                            }
+                            AgentCommand::UrgentSteer {
+                                text: input.text,
+                                images: input.images,
+                                message_id: input.id,
+                                display_text: Some(raw_display_text),
+                                turn_root_message_id: active_turn_root_message_id.clone(),
+                            }
+                        } else if was_held_turn
                             || is_steer
                             || context_system_event.is_some()
                             || !extra_context_system_events.is_empty()
@@ -4154,8 +4248,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             held_turn.take(&runtime_event_tx)
                         {
                             if let Some(runtime) = resources.as_ref() {
-                                let drained =
-                                    runtime.parts.task_coordinator.clear_held_turn_and_drain();
+                                let drained = runtime
+                                    .parts
+                                    .task_coordinator
+                                    .clear_held_turn_and_discard_pulses();
                                 if !drained.is_empty() {
                                     if let Some((ledger_path, _)) =
                                         runtime.parts.bash_runtime.task_ledger_binding()
@@ -4189,6 +4285,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         }
                                     }
                                 }
+                                runtime.parts.task_coordinator.set_turn_active(false);
                             }
                             if let Some(mut state) = goal.take() {
                                 state.cancel.cancel();
@@ -4198,6 +4295,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             active_turn = None;
                             active_turn_root_message_id = None;
                             cancel_pending = false;
+                            cancel_deadline = None;
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
                                 TurnCompletion::Completed {
                                     turn_id,
@@ -4239,6 +4337,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             // acknowledgement that the runtime needs to leave InTurn.
                             if request_cancel_snapshot(&agent) {
                                 cancel_pending = true;
+                                cancel_deadline = Some(
+                                    tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(4),
+                                );
                                 snapshot_in_flight = true;
                                 controls.state.store(
                                     runtime_phase_state(generation, RuntimePhase::InTurn),
@@ -4275,11 +4377,16 @@ fn spawn_runtime_owner_with_optional_agent(
                             held_turn.take(&runtime_event_tx)
                         {
                             if let Some(runtime) = resources.as_ref() {
-                                runtime.parts.task_coordinator.clear_held_turn_and_drain();
+                                runtime
+                                    .parts
+                                    .task_coordinator
+                                    .clear_held_turn_and_discard_pulses();
+                                runtime.parts.task_coordinator.set_turn_active(false);
                             }
                             active_turn = None;
                             active_turn_root_message_id = None;
                             cancel_pending = false;
+                            cancel_deadline = None;
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
                                 TurnCompletion::Completed {
                                     turn_id,
@@ -4306,6 +4413,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             pending_requests.clear();
                             if request_cancel_snapshot(&agent) {
                                 cancel_pending = true;
+                                cancel_deadline = Some(
+                                    tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(4),
+                                );
                                 snapshot_in_flight = true;
                                 controls.state.store(
                                     runtime_phase_state(generation, RuntimePhase::InTurn),
@@ -5820,11 +5931,16 @@ fn spawn_runtime_owner_with_optional_agent(
                             held_turn.take(&runtime_event_tx)
                         {
                             if let Some(runtime) = resources.as_ref() {
-                                runtime.parts.task_coordinator.clear_held_turn_and_drain();
+                                runtime
+                                    .parts
+                                    .task_coordinator
+                                    .clear_held_turn_and_discard_pulses();
+                                runtime.parts.task_coordinator.set_turn_active(false);
                             }
                             active_turn = None;
                             active_turn_root_message_id = None;
                             cancel_pending = false;
+                            cancel_deadline = None;
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
                                 turn_id, reason: StopReason::Cancelled, snapshot, stats,
                             }));
@@ -5832,6 +5948,10 @@ fn spawn_runtime_owner_with_optional_agent(
                         } else if active_turn.is_some() {
                             if request_cancel_snapshot(&agent) {
                                 cancel_pending = true;
+                                cancel_deadline = Some(
+                                    tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(4),
+                                );
                                 snapshot_in_flight = true;
                             } else {
                                 agent_available = false;
@@ -5847,6 +5967,11 @@ fn spawn_runtime_owner_with_optional_agent(
                             task.abort();
                         }
                         if let Some(runtime) = resources.as_ref() {
+                            runtime.parts.task_coordinator.set_turn_active(false);
+                            runtime
+                                .parts
+                                .task_coordinator
+                                .clear_held_turn_and_discard_pulses();
                             runtime
                                 .parts
                                 .bash_runtime
@@ -6280,6 +6405,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     .or_else(|| cancel_pending.then_some(StopReason::Cancelled))
                                 {
                                     cancel_pending = false;
+                                    cancel_deadline = None;
                                     pending_requests.clear();
                                     let stats = std::mem::take(&mut turn_stats);
                                     let turn_id = active_turn.unwrap_or_default();
@@ -6981,21 +7107,26 @@ fn spawn_pulse_scheduler(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let pulse_deadline = coord.next_pulse_deadline();
+            let pulse_deadline = coord.next_sleep_pulse_deadline();
+            let held_now = coord.current_held_epoch().is_some();
             let running: Vec<_> = coord
                 .running_promoted_snapshot()
                 .into_iter()
                 .filter(|t| !t.kill.is_cancelled())
                 .collect();
 
-            let warn_deadline = running
-                .iter()
-                .filter(|t| !t.warning_sent && t.hard_limit_secs > 180)
-                .map(|t| {
-                    t.started_at
-                        + std::time::Duration::from_secs(t.hard_limit_secs.saturating_sub(120))
-                })
-                .min();
+            let warn_deadline = if held_now {
+                running
+                    .iter()
+                    .filter(|t| !t.warning_sent && t.hard_limit_secs > 180)
+                    .map(|t| {
+                        t.started_at
+                            + std::time::Duration::from_secs(t.hard_limit_secs.saturating_sub(120))
+                    })
+                    .min()
+            } else {
+                None
+            };
 
             let kill_deadline = running
                 .iter()
@@ -7037,66 +7168,70 @@ fn spawn_pulse_scheduler(
             }
 
             let mut pending_batch: Vec<InterruptEvent> = Vec::new();
+            let active_held_epoch = coord.current_held_epoch();
 
-            // 2. 硬超时前 120s 一次性临界预警
-            for t in &snapshot_now {
-                if t.kill.is_cancelled() || t.warning_sent || t.hard_limit_secs <= 180 {
-                    continue;
-                }
-                let elapsed = t.started_at.elapsed().as_secs();
-                if elapsed >= t.hard_limit_secs.saturating_sub(120)
-                    && elapsed < t.hard_limit_secs
-                    && coord.mark_warning_sent(&t.task_id)
-                {
-                    let live = bash_runtime.find_live_bash_by_task_id(&t.task_id);
-                    let log_path = live
-                        .as_ref()
-                        .and_then(|l| l.log_path())
-                        .or_else(|| t.log_path.clone());
-                    let tail = live.as_ref().map(|l| l.tail_logs(8)).unwrap_or_default();
-                    let remaining = t.hard_limit_secs.saturating_sub(elapsed);
-                    let mut summary = format!(
-                        "- Task [{}] `{}` | PID {} | Elapsed {} | Remaining before hard timeout ({}): {}\n  - Log: `{}`",
-                        t.task_id,
-                        t.command,
-                        t.pid,
-                        format_duration_compact(elapsed),
-                        format_duration_compact(t.hard_limit_secs),
-                        format_duration_compact(remaining),
-                        log_path.as_deref().unwrap_or("(in-memory log only)")
-                    );
-                    if !tail.is_empty() {
-                        summary.push_str("\n  - Recent Tail:\n");
-                        for line in &tail {
-                            summary.push_str("    ");
-                            summary.push_str(line);
-                            summary.push('\n');
-                        }
+            // 2. 仅在 `held_turn` 休眠态发射硬超时前 120s 一次性临界预警，绝不向已停/空闲会话误投中断
+            if active_held_epoch.is_some() {
+                for t in &snapshot_now {
+                    if t.kill.is_cancelled() || t.warning_sent || t.hard_limit_secs <= 180 {
+                        continue;
                     }
-                    pending_batch.push(InterruptEvent {
-                        task_id: t.task_id.clone(),
-                        kind: t.kind,
-                        event_kind: SystemEventKind::HardTimeoutWarning,
-                        command: t.command.clone(),
-                        exit_code: None,
-                        duration_secs: elapsed,
-                        log_path,
-                        summary_text: summary.trim_end().to_string(),
-                        error_snippet: None,
-                        progress_summary: Some(format!(
-                            "Task [{}] has {} remaining before hard timeout.",
+                    let elapsed = t.started_at.elapsed().as_secs();
+                    if elapsed >= t.hard_limit_secs.saturating_sub(120)
+                        && elapsed < t.hard_limit_secs
+                        && coord.mark_warning_sent(&t.task_id)
+                    {
+                        let live = bash_runtime.find_live_bash_by_task_id(&t.task_id);
+                        let log_path = live
+                            .as_ref()
+                            .and_then(|l| l.log_path())
+                            .or_else(|| t.log_path.clone());
+                        let tail = live.as_ref().map(|l| l.tail_logs(8)).unwrap_or_default();
+                        let remaining = t.hard_limit_secs.saturating_sub(elapsed);
+                        let mut summary = format!(
+                            "- Task [{}] `{}` | PID {} | Elapsed {} | Remaining before hard timeout ({}): {}\n  - Log: `{}`",
                             t.task_id,
-                            format_duration_compact(remaining)
-                        )),
-                        is_terminal: false,
-                    });
+                            t.command,
+                            t.pid,
+                            format_duration_compact(elapsed),
+                            format_duration_compact(t.hard_limit_secs),
+                            format_duration_compact(remaining),
+                            log_path.as_deref().unwrap_or("(in-memory log only)")
+                        );
+                        if !tail.is_empty() {
+                            summary.push_str("\n  - Recent Tail:\n");
+                            for line in &tail {
+                                summary.push_str("    ");
+                                summary.push_str(line);
+                                summary.push('\n');
+                            }
+                        }
+                        pending_batch.push(InterruptEvent {
+                            task_id: t.task_id.clone(),
+                            kind: t.kind,
+                            event_kind: SystemEventKind::HardTimeoutWarning,
+                            command: t.command.clone(),
+                            exit_code: None,
+                            duration_secs: elapsed,
+                            log_path,
+                            summary_text: summary.trim_end().to_string(),
+                            error_snippet: None,
+                            progress_summary: Some(format!(
+                                "Task [{}] has {} remaining before hard timeout.",
+                                t.task_id,
+                                format_duration_compact(remaining)
+                            )),
+                            is_terminal: false,
+                        });
+                    }
                 }
             }
 
-            // 3. 120s -> 240s 梯度保活进度巡检（整批并行采样后原子投递，绝不拆成多次单任务唤醒）
-            if coord
-                .next_pulse_deadline()
-                .is_some_and(|d| std::time::Instant::now() >= d)
+            // 3. 120s -> 240s 梯度保活进度巡检（严格门控于当前休眠 epoch，绝不冲进非休眠或已停止会话）
+            if active_held_epoch.is_some()
+                && coord
+                    .next_sleep_pulse_deadline()
+                    .is_some_and(|d| std::time::Instant::now() >= d)
             {
                 let active_promoted: Vec<_> = coord
                     .running_promoted_snapshot()
@@ -7162,7 +7297,7 @@ fn spawn_pulse_scheduler(
 
             if !pending_batch.is_empty() {
                 coord
-                    .push_interrupt_batch_blocking_gate(pending_batch)
+                    .push_interrupt_batch_for_held_epoch(pending_batch, active_held_epoch)
                     .await;
             }
         }
@@ -15350,8 +15485,8 @@ anchored summary
 
         handle.cancel().await.unwrap();
         assert!(
-            prom_kill.is_cancelled(),
-            "State E Cancel 必须取消 PromotedForeground"
+            !prom_kill.is_cancelled(),
+            "State E Cancel 必须保留已升级进看板的 PromotedForeground"
         );
         assert!(
             !det_kill.is_cancelled(),

@@ -12729,20 +12729,12 @@ export function Chat({
         setMessages({ type: 'stamp_user_identity', requestId, match: (row) => row === lastUser });
       }
     }
+    // 仅更新内存态缓存，不在 POST /chat 尚未受理之前提前写入 IndexedDB；
+    // 真正持久化推迟到服务端 202 受理后再落盘，防止失败/409 后刷新产生幽灵用户气泡。
     const next = messagesRef.current;
     const targetSid = sessionId ?? activeIdRef.current;
     if (targetSid) {
       messageCacheRef.current.set(targetSid, next);
-      const targetPh = activeSession?.project_hash || projectHashBySessionRef.current.get(targetSid) || '';
-      if (targetPh) {
-        const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(targetSid) ?? []);
-        commitCanvasCache(targetPh, targetSid, {
-          messages: next,
-          todos: activeTodosRef.current,
-          turns: currentOutline,
-          tokenUsage: cachedTokenUsageFor(targetSid),
-        });
-      }
     }
 
     const controller = new AbortController();
@@ -12862,6 +12854,20 @@ export function Chat({
           // 越快、回放帧越集中，这个现象越明显（新会话窗口首条消息最常见）。
           canvasReadySessionIdRef.current = effectiveSid;
           requestAccepted = true;
+          const acceptedPh =
+            activeSession?.project_hash ||
+            projectHashBySessionRef.current.get(effectiveSid) ||
+            viewedProjectHashRef.current ||
+            '';
+          if (acceptedPh) {
+            const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(effectiveSid) ?? []);
+            commitCanvasCache(acceptedPh, effectiveSid, {
+              messages: messagesRef.current,
+              todos: activeTodosRef.current,
+              turns: currentOutline,
+              tokenUsage: cachedTokenUsageFor(effectiveSid),
+            });
+          }
           flushPreMountStreamBuffer(effectiveSid);
           bumpConfirmIdleEpoch(effectiveSid);
           // 新会话首发时 turnOwnerSid 还是 null，这里补上“已投递未吐帧”的窗口标记；
@@ -13448,7 +13454,7 @@ export function Chat({
 
   async function handleSteerQueuedMessage(
     q: QueuedMessage,
-    opts?: { silentFailure?: boolean },
+    opts?: { silentFailure?: boolean; urgent?: boolean },
   ): Promise<boolean> {
     if (q.kind !== 'queue') return false;
     // 与 `setQueued` 保持一致优先读 `activeIdRef.current`，避免切换会话瞬态把转向发往旧 sessionId。
@@ -13533,6 +13539,7 @@ export function Chat({
           q.approvalMode,
           q.contextReferences,
           q.referenceLabels,
+          opts?.urgent,
         );
       });
       // 成功投递后，卡片保留并更新为 'steer' 状态（展示「转向已排队 · 等待当前步骤完成」与取消按钮）！
@@ -13746,17 +13753,8 @@ export function Chat({
     const normalizedNext = messagesRef.current;
     const sid = activeIdRef.current ?? sessionId;
     if (sid) {
+      // 仅更新内存画布缓存：未获服务端受理前绝不落盘 IndexedDB，防止失败后刷新残余气泡。
       messageCacheRef.current.set(sid, normalizedNext);
-      const ph = activeSession?.project_hash || projectHashBySessionRef.current.get(sid) || viewedProjectHashRef.current || '';
-      if (ph) {
-        const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(sid) ?? []);
-        commitCanvasCache(ph, sid, {
-          messages: normalizedNext,
-          todos: activeTodosRef.current,
-          turns: currentOutline,
-          tokenUsage: cachedTokenUsageFor(sid),
-        });
-      }
     }
     timelineFollow.jump();
   }
@@ -13894,26 +13892,35 @@ export function Chat({
         retireQueuedCard(q, currentSid);
         return;
       }
-      if (action === 'steer') {
-        const steered = await handleSteerQueuedMessage(
-          { ...q, kind: 'queue' },
-          { silentFailure: true },
-        );
-        if (steered) return;
-      } else {
-        const sid = sessionId ?? activeIdRef.current ?? requestIdRef.current;
-        if (sid) {
-          await cancelChatSteer(
-            sid,
-            q.clientInputId ? undefined : q.text,
-            q.clientInputId,
-          ).catch(() => undefined);
-        }
-        // 撤销与内核 fold 可能赛跑：若这条转向在这期间已经并入正文，只回收卡片。
-        if (steerCardAlreadyFolded(q, currentSid)) {
-          retireQueuedCard(q, currentSid);
-          return;
-        }
+    }
+
+    // 优先尝试运行中「紧急转向」（UrgentSteer）：不调用 /chat/stop 杀回合，也不掐断 Compat API 连接；
+    // 内核就地取消当前生成、无感提升未满 20s 的前台命令并逐字保留上下文直接注入。
+    if (currentSid && wasRunning) {
+      const urgentSteered = await handleSteerQueuedMessage(
+        { ...q, kind: 'queue' },
+        { silentFailure: true, urgent: true },
+      );
+      if (urgentSteered) return;
+      if (isSteerCard && steerCardAlreadyFolded(q, currentSid)) {
+        retireQueuedCard(q, currentSid);
+        return;
+      }
+    }
+
+    if (isSteerCard) {
+      const sid = sessionId ?? activeIdRef.current ?? requestIdRef.current;
+      if (sid) {
+        await cancelChatSteer(
+          sid,
+          q.clientInputId ? undefined : q.text,
+          q.clientInputId,
+        ).catch(() => undefined);
+      }
+      // 撤销与内核 fold 可能赛跑：若这条转向在这期间已经并入正文，只回收卡片。
+      if (steerCardAlreadyFolded(q, currentSid)) {
+        retireQueuedCard(q, currentSid);
+        return;
       }
     }
 
@@ -14021,8 +14028,8 @@ export function Chat({
 
     let deliveredNewTurn = false;
     try {
-      // 5. 停掉旧回合，并确保旧回合的挂起工具/代码块在当前画布上干净收尾
-      await stopRunningTurn(currentSid, requestIdRef.current);
+      // 5. 停掉旧回合（回退路径），并确保旧回合的挂起工具/代码块在当前画布上干净收尾
+      const firstReleased = await stopRunningTurn(currentSid, requestIdRef.current);
       if (!isSendNowEpochAlive(currentSid, sendNowEpoch)) return;
       closeOpenArtifactFence();
       finalizePendingToolsOnCanvas();
@@ -14031,16 +14038,18 @@ export function Chat({
       setUserInputReq(null);
       onPermissionResolved?.(null);
 
-      // 6. 投递新回合
+      // 6. 投递新回合（仅在 stopRunningTurn 明确释放后才发送 POST /chat）
       for (let attempt = 0; attempt < 5; attempt++) {
         if (!isSendNowEpochAlive(currentSid, sendNowEpoch)) return;
-        if (attempt > 0) {
-          const released = await stopRunningTurn(currentSid, requestIdRef.current);
-          if (!isSendNowEpochAlive(currentSid, sendNowEpoch)) return;
-          if (!released) {
-            await new Promise((resolve) => window.setTimeout(resolve, 200));
-            continue;
+        const released = attempt === 0
+          ? firstReleased
+          : await stopRunningTurn(currentSid, requestIdRef.current);
+        if (!isSendNowEpochAlive(currentSid, sendNowEpoch)) return;
+        if (!released) {
+          if (attempt < 4) {
+            await new Promise((resolve) => window.setTimeout(resolve, 250));
           }
+          continue;
         }
         const outcome = await deliver(text, images, mode, undefined, undefined, {
           alreadyOnCanvas: true,
@@ -14060,6 +14069,15 @@ export function Chat({
         await new Promise((resolve) => window.setTimeout(resolve, 200));
       }
       if (!isSendNowEpochAlive(currentSid, sendNowEpoch)) return;
+      // 多次重试仍未获得槽位时，撤回尚未被服务端受理的乐观用户气泡，避免页面残留幽灵气泡。
+      setMessages({
+        type: 'removeWhere',
+        predicate: (row) =>
+          row.role === 'user' && (row.id === requestId || row.clientInputId === requestId),
+      });
+      if (currentSid) {
+        messageCacheRef.current.set(currentSid, messagesRef.current);
+      }
       const card: QueuedMessage = { ...q, kind: 'queue', forceSend: true, clientInputId: requestId };
       if (currentSid) {
         await releaseChatQueue(

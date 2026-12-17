@@ -32,6 +32,7 @@ pub enum CloseReason {
     UserStopTurn,
     ClientDisconnected,
     DetachedExited { exit_code: Option<i32> },
+    HardTimeout,
     Killed,
     DaemonRestarted,
 }
@@ -412,6 +413,11 @@ pub fn format_closed_records_as_interrupt_events(
                 SystemEventKind::UserTerminated,
                 None,
                 "Stopped after client disconnected",
+            ),
+            CloseReason::HardTimeout => (
+                SystemEventKind::TaskFailed,
+                None,
+                "Reached hard timeout while turn was idle",
             ),
             CloseReason::DetachedExited { exit_code } => match exit_code {
                 Some(0) => (

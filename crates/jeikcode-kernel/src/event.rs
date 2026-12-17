@@ -137,6 +137,20 @@ pub enum AgentCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_root_message_id: Option<String>,
     },
+    /// Urgent mid-turn steer ("Send Now"): aborts current upstream wait/stream or
+    /// fast-promotes unpromoted `<20s` foreground commands while preserving all
+    /// conversation context verbatim, then immediately runs the follow-up round.
+    UrgentSteer {
+        text: String,
+        #[serde(default)]
+        images: Vec<ImageContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_root_message_id: Option<String>,
+    },
     /// Host-injected synthetic prompt (e.g. an automated goal-mode continuation
     /// or visible background system event wakeup).
     SendSyntheticMessage {

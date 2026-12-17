@@ -1441,6 +1441,13 @@ impl CompatProjector {
                 self.terminal_emitted = true;
                 if let Some(err_msg) = self.error_tracker.take_recorded_error() {
                     self.emit_terminal_with_error(&mut out, "", Some("stopped"), &err_msg);
+                } else if self.final_answer().trim().is_empty() {
+                    self.emit_terminal_with_error(
+                        &mut out,
+                        "",
+                        Some("stopped"),
+                        "Turn was interrupted before producing output.",
+                    );
                 } else {
                     self.ensure_openai_started(&mut out);
                     out.push(self.openai_chunk(json!({}), Some("stop")));
@@ -1661,11 +1668,21 @@ impl CompatProjector {
                 self.emit_terminal_with_error(&mut out, "", Some("error"), &err_msg);
             }
             ChatEvent::Stopped => {
+                if self.terminal_emitted {
+                    return out;
+                }
                 self.terminal_emitted = true;
+                let final_text = self.final_answer();
                 if let Some(err_msg) = self.error_tracker.take_recorded_error() {
                     self.emit_terminal_with_error(&mut out, "", Some("stopped"), &err_msg);
+                } else if final_text.trim().is_empty() {
+                    self.emit_terminal_with_error(
+                        &mut out,
+                        "",
+                        Some("stopped"),
+                        "Turn was interrupted before producing output.",
+                    );
                 } else {
-                    let final_text = self.final_answer();
                     out.push(self.responses_event(
                         "response.completed",
                         json!({
@@ -1970,9 +1987,20 @@ impl CompatProjector {
                 self.emit_terminal_with_error(&mut out, "", Some("error"), &err_msg);
             }
             ChatEvent::Stopped => {
+                if self.terminal_emitted {
+                    return out;
+                }
                 self.terminal_emitted = true;
+                let final_text = self.final_answer();
                 if let Some(err_msg) = self.error_tracker.take_recorded_error() {
                     self.emit_terminal_with_error(&mut out, "", Some("stopped"), &err_msg);
+                } else if final_text.trim().is_empty() {
+                    self.emit_terminal_with_error(
+                        &mut out,
+                        "",
+                        Some("stopped"),
+                        "Turn was interrupted before producing output.",
+                    );
                 } else {
                     self.close_open_anthropic_blocks(&mut out);
                     self.close_open_anthropic_tool_blocks(&mut out);
@@ -1986,7 +2014,7 @@ impl CompatProjector {
                                 "session_id": "",
                                 "user": self.session_key,
                                 "stop_reason": "cancelled",
-                                "final_content": self.final_answer(),
+                                "final_content": final_text,
                             }
                         })
                         .to_string(),
@@ -2728,5 +2756,23 @@ mod tests {
         c_all.extend(cancel_p.project(sample_done(Some("cancelled"), None)));
         c_all.extend(cancel_p.project(ChatEvent::Stopped));
         assert_eq!(c_all.iter().filter(|c| c.data == "[DONE]").count(), 1);
+
+        // 无任何输出即被 Stopped 中断时，三端均应返回明确中断提示，避免静默空回复
+        let mut empty_openai = CompatProjector::openai_chat("c-stop".into(), "m".into(), 1, None);
+        let stop_openai = empty_openai.project(ChatEvent::Stopped);
+        assert!(openai_content_deltas(&stop_openai).contains("interrupted before producing output"));
+
+        let mut partial_anthropic = CompatProjector::anthropic("c-part".into(), "m".into(), None);
+        let _ = partial_anthropic.project(ChatEvent::TextDelta {
+            content: "half answer".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let stop_partial = partial_anthropic.project(ChatEvent::Stopped);
+        let joined: String = stop_partial.iter().map(|c| c.data.as_str()).collect();
+        assert!(joined.contains("half answer"));
+        assert!(!joined.contains("interrupted before producing output"));
     }
 }

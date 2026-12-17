@@ -4362,8 +4362,12 @@ impl ActiveChatRegistry {
         replay_terminal: bool,
     ) -> WatchOutcome {
         let alias_shard = active_chat_shard_idx(session_id);
-        let mut alias_map = self.shards.aliases[alias_shard].write().await;
-        if let Some(operation_id) = alias_map.get(session_id).cloned() {
+        let operation_id = self.shards.aliases[alias_shard]
+            .read()
+            .await
+            .get(session_id)
+            .cloned();
+        if let Some(operation_id) = operation_id {
             let op_shard = active_chat_shard_idx(&operation_id);
             let live_rx = {
                 let ops = self.shards.operations[op_shard].read().await;
@@ -4374,7 +4378,8 @@ impl ActiveChatRegistry {
             if let Some(rx) = live_rx {
                 return WatchOutcome::Live(rx);
             }
-            alias_map.remove(session_id);
+            // 不再在此处提前删掉 `alias_map[session_id]`：`complete()` 是唯一合法的别名清理出口，
+            // 否则在操作进入终态/停止但尚未完成释放的窗口内，`/chat/stop` 与释放等待逻辑会丢失占用句柄。
         }
 
         let sess_shard = active_chat_shard_idx(session_id);
@@ -4679,7 +4684,7 @@ impl ActiveChatRegistry {
         self.stop_operation(&operation_id).await
     }
 
-    async fn stop_operation(&self, operation_id: &str) -> bool {
+    pub(crate) async fn stop_operation(&self, operation_id: &str) -> bool {
         let op_shard = active_chat_shard_idx(operation_id);
         let (cancellation, stop_gate, op_session_id) = {
             let ops = self.shards.operations[op_shard].read().await;
@@ -5111,6 +5116,61 @@ impl ActiveChatRegistry {
             return (false, None, None);
         }
         (true, op.status.clone(), Some(op.started_at))
+    }
+
+    /// 当操作已进入终态或已被停止，但尚未执行 `complete()` 释放别名与租约时返回 `true`。
+    async fn is_session_releasing(&self, session_id: &str) -> bool {
+        let Some(op_id) = self.operation_for_session(session_id).await else {
+            return false;
+        };
+        let op_shard = active_chat_shard_idx(&op_id);
+        let ops = self.shards.operations[op_shard].read().await;
+        ops.get(&op_id)
+            .is_some_and(|op| op.terminal_reached || op.stopped)
+    }
+
+    /// 若占用 `aliases` 的操作均处于 `terminal_reached || stopped`（正在收尾释放），
+    /// 则阻塞等待 `finished` 释放完成（不超过 `timeout`）；若仍有真正在运行的操作则返回 `false`。
+    async fn wait_until_releasing_cleared(&self, aliases: &[&str], timeout: Duration) -> bool {
+        let mut pending_ops: Vec<(usize, String, Arc<Notify>)> = Vec::new();
+        for alias in aliases {
+            let Some(op_id) = self.operation_for_session(alias).await else {
+                continue;
+            };
+            if pending_ops
+                .iter()
+                .any(|(_, existing, _)| existing == &op_id)
+            {
+                continue;
+            }
+            let op_shard = active_chat_shard_idx(&op_id);
+            let ops = self.shards.operations[op_shard].read().await;
+            match ops.get(&op_id) {
+                Some(op) if op.terminal_reached || op.stopped => {
+                    pending_ops.push((op_shard, op_id, op.finished.clone()));
+                }
+                Some(_) => return false,
+                None => {}
+            }
+        }
+        if pending_ops.is_empty() {
+            return true;
+        }
+        let await_release = async {
+            for (op_shard, op_id, finished) in pending_ops {
+                loop {
+                    let notified = finished.notified();
+                    {
+                        let ops = self.shards.operations[op_shard].read().await;
+                        if !ops.contains_key(&op_id) {
+                            break;
+                        }
+                    }
+                    notified.await;
+                }
+            }
+        };
+        tokio::time::timeout(timeout, await_release).await.is_ok()
     }
 
     async fn has_active_operations(&self) -> bool {
@@ -20700,14 +20760,40 @@ pub(crate) async fn admit_chat_turn(
 
     let admission = match mode {
         ChatAdmissionMode::RejectIfBusy => {
-            state
+            let first = state
                 .active_chats
                 .admit_occupied(
                     Some(session_id.clone()),
                     Some(client_input_id.clone()),
                     occupancy.clone(),
                 )
-                .await
+                .await;
+            match first {
+                Err(ActiveChatAdmissionError::SessionBusy) => {
+                    // 若占槽方只是正在收尾释放，平滑合流等待其 complete() 完成，避免前端刚停止/刷新即撞上假性 409。
+                    let mut wait_aliases = vec![session_id.as_str()];
+                    if let Some(occ) = occupancy.as_deref() {
+                        wait_aliases.push(occ);
+                    }
+                    if state
+                        .active_chats
+                        .wait_until_releasing_cleared(&wait_aliases, Duration::from_secs(6))
+                        .await
+                    {
+                        state
+                            .active_chats
+                            .admit_occupied(
+                                Some(session_id.clone()),
+                                Some(client_input_id.clone()),
+                                occupancy.clone(),
+                            )
+                            .await
+                    } else {
+                        Err(ActiveChatAdmissionError::SessionBusy)
+                    }
+                }
+                other => other,
+            }
         }
         ChatAdmissionMode::Preempt { timeout } => {
             state
@@ -21336,15 +21422,18 @@ pub(crate) async fn process_chat_request(
         } else {
             req.message.clone()
         };
-        let mut runtime_text = live_api::preprocess_image_caption(
-            &config,
-            &provider_config.model,
-            &working_dir,
-            Some(&session_id),
-            &base_message,
-            &images,
-        )
-        .await;
+        let mut runtime_text = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => base_message.clone(),
+            text = live_api::preprocess_image_caption(
+                &config,
+                &provider_config.model,
+                &working_dir,
+                Some(&session_id),
+                &base_message,
+                &images,
+            ) => text,
+        };
         if !reference_text.is_empty() {
             runtime_text.push_str(
                 "
@@ -23007,11 +23096,15 @@ async fn stop_chat(
 ) -> impl IntoResponse {
     let state_clone = state.clone();
     let resolved_session_id = state_clone.active_chats.session_id(&req.session_id).await;
-    // 与「停止按钮同源」的停止：无上限等待该会话的 compat 运行中操作真正离场。
-    // 正常路径下与“秒停”同步完成，固定上限反而会把正在收尾的回合误报成占用。
-    let stopped_alias = state_clone
+    let had_active_op = state_clone
         .active_chats
-        .stop_and_wait(req.session_id.clone(), None)
+        .operation_for_session(&req.session_id)
+        .await
+        .is_some();
+    // 与「停止按钮同源」的停止：设定 20s 有界上限等待运行中操作真正离场，避免极少数卡死链路把停止请求无限挂死。
+    let cleared_alias = state_clone
+        .active_chats
+        .stop_and_wait(req.session_id.clone(), Some(Duration::from_secs(20)))
         .await;
     let mut stopped_reg = crate::native_live::cancel_via_registry(&req.session_id).is_ok();
     if let Some(ref sid) = resolved_session_id {
@@ -23028,16 +23121,12 @@ async fn stop_chat(
             jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
         );
     }
-    // 调用方（WebUI「立即发送」）能否安全紧接一个新回合的权威结论。
-    // stop_and_wait 返回时 compat 槽位已经空闲：别名「本来就没在跑」同样是空闲，
-    // 不能再把 released 写成 false，否则前端会整段跳过投递。
-    // 唯一仍要拒绝的是 native runtime 回合还占着会话（取消是异步的）。
     let live_busy = crate::native_live::live_turn_running(&req.session_id)
         || resolved_session_id.as_deref().map_or(false, |sid| {
             sid != req.session_id.as_str() && crate::native_live::live_turn_running(sid)
         });
-    let released = !live_busy;
-    if stopped_alias || stopped_reg {
+    let released = cleared_alias && !live_busy;
+    if (had_active_op && cleared_alias) || stopped_reg {
         (
             axum::http::StatusCode::OK,
             Json(StopChatResponse {
@@ -23078,6 +23167,9 @@ struct ChatSteerRequest {
     created_at: Option<u64>,
     #[serde(default)]
     approval_mode: Option<String>,
+    /// 是否强制立即打断当前生成/未提升命令并作为紧急转向注入。
+    #[serde(default)]
+    urgent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -25740,23 +25832,35 @@ async fn chat_steer(
                 );
             }
             "submitted" => {
-                if let Some(client_id) = req.client_input_id.as_deref() {
-                    update_chat_queue_steer_state_with_chats(
-                        Some(&state.active_chats),
-                        &req.session_id,
-                        client_id,
-                        "steer",
-                        Some(make_queue_item(client_id.to_string(), "steer")),
-                    )
-                    .await;
+                if !req.urgent {
+                    if let Some(client_id) = req.client_input_id.as_deref() {
+                        update_chat_queue_steer_state_with_chats(
+                            Some(&state.active_chats),
+                            &req.session_id,
+                            client_id,
+                            "steer",
+                            Some(make_queue_item(client_id.to_string(), "steer")),
+                        )
+                        .await;
+                    }
+                    return (
+                        StatusCode::OK,
+                        Json(ChatSteerResponse {
+                            accepted: true,
+                            error: None,
+                        }),
+                    );
                 }
-                return (
-                    StatusCode::OK,
-                    Json(ChatSteerResponse {
-                        accepted: true,
-                        error: None,
-                    }),
-                );
+                // 用户将已排队的 steer 升级为「立即发送」：先尝试撤销旧的普通 steer 项，再按 urgent 路径强制抢占注入。
+                if let Some(tx) = state.active_chats.steer_sender(&req.session_id).await {
+                    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                    let _ = tx.send(live_api::ChatSteerSignal::Cancel {
+                        text: None,
+                        message_id: req.client_input_id.clone(),
+                        done: cancel_tx,
+                    });
+                    let _ = tokio::time::timeout(Duration::from_millis(500), cancel_rx).await;
+                }
             }
             "cancelled" => {
                 return (
@@ -25784,7 +25888,7 @@ async fn chat_steer(
     };
     let existing_admitted = existing
         .as_ref()
-        .is_some_and(|row| row.status == "admitted");
+        .is_some_and(|row| matches!(row.status.as_str(), "admitted" | "submitted"));
     let Some(tx) = state.active_chats.steer_sender(&req.session_id).await else {
         return (
             StatusCode::CONFLICT,
@@ -25869,6 +25973,7 @@ async fn chat_steer(
             .map(|image| jeikcode_kernel::message::ImageContent::user(image.media_type, image.data))
             .collect(),
         client_input_id: req.client_input_id.clone(),
+        urgent: req.urgent,
         done: done_tx,
     };
     if tx.send(live_api::ChatSteerSignal::Submit(pending)).is_err() {
@@ -26033,6 +26138,7 @@ async fn chat_runtime(
         .active_chats
         .runtime_status_for_session(&session_id)
         .await;
+    let chat_releasing = !chat_active && state.active_chats.is_session_releasing(&session_id).await;
     let ext = collect_session_external_runtime(&session_id);
     let running = chat_active || ext.is_running();
     let live_running = ext.live_running;
@@ -26086,6 +26192,7 @@ async fn chat_runtime(
     };
     Json(serde_json::json!({
         "running": running,
+        "releasing": chat_releasing,
         "server_ts": u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0),
         "source": source,
         "status": status,
@@ -32431,6 +32538,40 @@ mod tests {
         registry.complete(&admission.operation_id).await;
         let (active_after_complete, _, _) = registry.runtime_status_for_session("session-rt").await;
         assert!(!active_after_complete);
+    }
+
+    #[tokio::test]
+    async fn subscribe_or_standby_preserves_releasing_alias_until_complete_and_waits_cleanly() {
+        let registry = ActiveChatRegistry::default();
+        let admission = registry.admit(Some("session-rel"), None).await.unwrap();
+        registry
+            .mark_terminal(&admission.operation_id, &done_event("session-rel"))
+            .await;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = registry
+            .subscribe_or_standby("session-rel", None, &tx, true)
+            .await;
+        assert!(matches!(outcome, WatchOutcome::Standby));
+        // complete() 调用前，别名与 releasing 状态必须仍在
+        assert!(registry.is_session_releasing("session-rel").await);
+        assert!(registry
+            .operation_for_session("session-rel")
+            .await
+            .is_some());
+
+        let reg_clone = registry.clone();
+        let op_id = admission.operation_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            reg_clone.complete(&op_id).await;
+        });
+        assert!(
+            registry
+                .wait_until_releasing_cleared(&["session-rel"], Duration::from_secs(2))
+                .await
+        );
+        assert!(registry.admit(Some("session-rel"), None).await.is_ok());
     }
 
     #[tokio::test]
@@ -39075,11 +39216,11 @@ mod adaptive_sentry_phase3_tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 1800,
             started_at_ms: 1_762_600_000_000,
-            model_confirmed: AtomicBool::new(false),
             user_stopped: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             kill: tokio_util::sync::CancellationToken::new(),
+            early_promote: tokio_util::sync::CancellationToken::new(),
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
         });
@@ -39105,11 +39246,11 @@ mod adaptive_sentry_phase3_tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 3600,
             started_at_ms: 1_762_600_000_000,
-            model_confirmed: AtomicBool::new(false),
             user_stopped: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             kill: tokio_util::sync::CancellationToken::new(),
+            early_promote: tokio_util::sync::CancellationToken::new(),
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
         });

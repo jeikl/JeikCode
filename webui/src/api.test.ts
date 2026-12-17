@@ -1204,3 +1204,26 @@ test('getSessionTaskLog throws TaskLogCleanedError when server reports log_clean
     globalThis.fetch = originalFetch;
   }
 });
+
+test('resolveAutoTimeoutMs grants 30s budget for /chat/stop and postChatSteer forwards urgent flag', async () => {
+  const { resolveAutoTimeoutMs, postChatSteer } = await import('./api.ts');
+  assert.equal(resolveAutoTimeoutMs('/chat/stop'), 30_000);
+
+  const bodies: any[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ accepted: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await postChatSteer('sess-u', 'now', undefined, 'cid-1', 123, undefined, undefined, undefined, true);
+    assert.equal(bodies[0].urgent, true);
+    assert.equal(bodies[0].client_input_id, 'cid-1');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

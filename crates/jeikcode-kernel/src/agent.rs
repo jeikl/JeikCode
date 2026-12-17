@@ -1800,6 +1800,7 @@ fn cancel_pending_steers(
                 cmd,
                 AgentCommand::SendMessageWithId { message_id: cmd_id, .. }
                 | AgentCommand::SendUserPrompt { message_id: Some(cmd_id), .. }
+                | AgentCommand::UrgentSteer { message_id: Some(cmd_id), .. }
                     if cmd_id == id
             )
         });
@@ -1812,6 +1813,7 @@ fn cancel_pending_steers(
                     AgentCommand::SendMessage { .. }
                         | AgentCommand::SendMessageWithId { .. }
                         | AgentCommand::SendUserPrompt { .. }
+                        | AgentCommand::UrgentSteer { .. }
                 )
             });
         } else {
@@ -1822,6 +1824,11 @@ fn cancel_pending_steers(
                     !cmd_trimmed.contains(trimmed) && !trimmed.contains(cmd_trimmed)
                 }
                 AgentCommand::SendUserPrompt {
+                    text: cmd_text,
+                    display_text,
+                    ..
+                }
+                | AgentCommand::UrgentSteer {
                     text: cmd_text,
                     display_text,
                     ..
@@ -1852,6 +1859,41 @@ fn cancel_pending_steers(
 /// drains. `Arc<Mutex>` (not a channel) so `run_turn` can both DRAIN it and
 /// PEEK `is_empty()` at the terminal boundary without consuming.
 pub(crate) type SteerBuf = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<SteerInput>>>;
+
+/// 回合内“强行逐字保护打断续发”抢占信号：推进单调代际号并唤醒当前阻塞等待，
+/// 使 `run_turn` 在保留上下文逐字不变的前提下跳到下一逻辑轮消费 `UrgentSteer`。
+#[derive(Clone, Default)]
+pub(crate) struct UrgentPreemptSignal {
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl UrgentPreemptSignal {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn has_advanced(&self, from: u64) -> bool {
+        self.epoch.load(Ordering::Acquire) != from
+    }
+
+    fn trigger(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_from(&self, from: u64) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_advanced(from) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 /// Bidirectional session handle: send AgentCommand, receive AgentEvent.
 pub struct AgentHandle {
@@ -3023,6 +3065,45 @@ impl RunningAgent {
                         break;
                     }
                 }
+                AgentCommand::UrgentSteer {
+                    text,
+                    images,
+                    message_id,
+                    display_text,
+                    turn_root_message_id,
+                } => {
+                    let shutdown = self
+                        .process_send_message(
+                            &mut convo,
+                            &mut cmd_rx,
+                            &mut pending,
+                            &mut tool_loop_state,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id,
+                                synthetic_context: None,
+                                context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
+                                explicit_display_text: display_text,
+                                system_event: None,
+                                is_steer: true,
+                                turn_root_message_id,
+                            },
+                        )
+                        .await;
+                    if shutdown {
+                        break;
+                    }
+                    if self
+                        .drain_pending(&mut convo, &mut cmd_rx, &mut pending, &mut tool_loop_state)
+                        .await
+                    {
+                        break;
+                    }
+                }
                 // Host-injected synthetic prompt (goal-mode continuation or system-event wakeup).
                 AgentCommand::SendSyntheticMessage {
                     text,
@@ -3315,11 +3396,13 @@ impl RunningAgent {
         // so a middleware blocked on approval can be answered out-of-band.
         let steer: SteerBuf =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let preempt = UrgentPreemptSignal::default();
         let mut turn = Box::pin(self.run_turn(
             convo,
             turn_token.clone(),
             rollback_len,
             steer.clone(),
+            preempt.clone(),
             tool_loop_state.as_mut(),
             boundary_summary_latched,
         ));
@@ -3444,6 +3527,28 @@ impl RunningAgent {
                             display_text,
                             turn_root_message_id,
                         });
+                    }
+                    Some(AgentCommand::UrgentSteer {
+                        text,
+                        images,
+                        message_id,
+                        display_text,
+                        turn_root_message_id,
+                    }) => {
+                        steer.lock().unwrap_or_else(|e| e.into_inner()).push_back(SteerInput {
+                            text,
+                            images,
+                            message_id,
+                            display_text,
+                            turn_root_message_id,
+                        });
+                        // 解锁可能正阻塞的审批/提问弹窗，并提前推动未满 20s 前台命令进后台看板，
+                        // 再唤醒当前轮阻塞（上游卡顿 / 退避 / 工具批次）进入逐字保留的续发轮次。
+                        self.rt.cancel_pending();
+                        if let Some(ref coord) = self.task_coordinator {
+                            coord.request_early_promote();
+                        }
+                        preempt.trigger();
                     }
                     Some(c @ AgentCommand::SendUserPrompt { .. }) => {
                         pending.push_back(c);
@@ -3642,6 +3747,39 @@ impl RunningAgent {
                                 explicit_display_text: display_text,
                                 system_event: None,
                                 is_steer,
+                                turn_root_message_id,
+                            },
+                        )
+                        .await
+                    {
+                        return true;
+                    }
+                }
+                AgentCommand::UrgentSteer {
+                    text,
+                    images,
+                    message_id,
+                    display_text,
+                    turn_root_message_id,
+                } => {
+                    if self
+                        .process_send_message(
+                            convo,
+                            cmd_rx,
+                            pending,
+                            tool_loop_state,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id,
+                                synthetic_context: None,
+                                context_system_event: None,
+                                extra_context_system_events: Vec::new(),
+                                leading_system_events: Vec::new(),
+                                explicit_display_text: display_text,
+                                system_event: None,
+                                is_steer: true,
                                 turn_root_message_id,
                             },
                         )
@@ -4119,6 +4257,7 @@ impl RunningAgent {
         cancel: tokio_util::sync::CancellationToken,
         rollback_len: usize,
         steer: SteerBuf,
+        preempt: UrgentPreemptSignal,
         mut tool_loop_state: Option<&mut ToolLoopState>,
         boundary_summary_latched: bool,
     ) {
@@ -4295,6 +4434,9 @@ impl RunningAgent {
                             // mid-turn cancel arm — not MaxRounds.
                             self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                             return;
+                        } else if !steer.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                            initial_prompt_round = false;
+                            continue;
                         }
                     }
                     if enter_soft_landing {
@@ -4323,6 +4465,7 @@ impl RunningAgent {
                 }
             }
             let start = self.clock.now_millis();
+            let round_preempt_epoch = preempt.epoch();
             // STEER: fold prompts the user submitted mid-turn into THIS turn before
             // building the next request. The initial prompt round is exempt: a steer
             // arriving while its first request is opening belongs to the NEXT round.
@@ -4862,6 +5005,10 @@ impl RunningAgent {
                     self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                     return;
                 }
+                _ = preempt.wait_from(round_preempt_epoch) => {
+                    initial_prompt_round = false;
+                    continue;
+                }
                 opened = self.provider.chat_stream(&messages, &defs, &request_options) => opened,
             };
             let mut stream = match opened {
@@ -5061,6 +5208,10 @@ impl RunningAgent {
                                     self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                                     return;
                                 }
+                                _ = preempt.wait_from(round_preempt_epoch) => {
+                                    initial_prompt_round = false;
+                                    continue;
+                                }
                                 _ = tokio::time::sleep(wait) => {}
                             }
                             // 限流等待不消耗统一阶梯预算。
@@ -5194,6 +5345,10 @@ impl RunningAgent {
                                     self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                                     return;
                                 }
+                                _ = preempt.wait_from(round_preempt_epoch) => {
+                                    initial_prompt_round = false;
+                                    continue;
+                                }
                                 _ = tokio::time::sleep(step.wait) => {}
                             }
                             round -= 1; // a RETRY of the same logical round, not a new one
@@ -5294,6 +5449,7 @@ impl RunningAgent {
             // Set to true by the mid-stream 429 WaitAndRetry arm so we can break
             // out of the inner stream loop and retry the round from the outer loop.
             let mut retry_this_round = false;
+            let mut preempted_this_round = false;
             let mut phase = crate::timeouts::StreamPhase::Ttft;
             let mut last_content = tokio::time::Instant::now();
             loop {
@@ -5335,6 +5491,10 @@ impl RunningAgent {
                         }
                         self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                         return;
+                    }
+                    _ = preempt.wait_from(round_preempt_epoch) => {
+                        preempted_this_round = true;
+                        break;
                     }
                     _ = async { tokio::time::sleep_until(phase_deadline.unwrap()).await }, if phase_deadline.is_some() => {
                         if matches!(
@@ -5419,6 +5579,10 @@ impl RunningAgent {
                                             self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                                             return;
                                         }
+                                        _ = preempt.wait_from(round_preempt_epoch) => {
+                                            preempted_this_round = true;
+                                            break;
+                                        }
                                         _ = tokio::time::sleep(step.wait) => {}
                                     }
                                     retry_this_round = true;
@@ -5481,6 +5645,10 @@ impl RunningAgent {
                                     _ = cancel.cancelled() => {
                                         self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                                         return;
+                                    }
+                                    _ = preempt.wait_from(round_preempt_epoch) => {
+                                        preempted_this_round = true;
+                                        break;
                                     }
                                     _ = tokio::time::sleep(step.wait) => {}
                                 }
@@ -5579,6 +5747,10 @@ impl RunningAgent {
                                 _ = cancel.cancelled() => {
                                     self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                                     return;
+                                }
+                                _ = preempt.wait_from(round_preempt_epoch) => {
+                                    preempted_this_round = true;
+                                    break;
                                 }
                                 _ = tokio::time::sleep(step.wait) => {}
                             }
@@ -6065,6 +6237,10 @@ impl RunningAgent {
                                         self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                                         return;
                                     }
+                                    _ = preempt.wait_from(round_preempt_epoch) => {
+                                        preempted_this_round = true;
+                                        break;
+                                    }
                                     _ = tokio::time::sleep(wait) => {}
                                 }
                                 // 限流等待不消耗统一阶梯预算。
@@ -6305,6 +6481,10 @@ impl RunningAgent {
                                         self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                                         return;
                                     }
+                                    _ = preempt.wait_from(round_preempt_epoch) => {
+                                        preempted_this_round = true;
+                                        break;
+                                    }
                                     _ = tokio::time::sleep(step.wait) => {}
                                 }
                                 retry_this_round = true;
@@ -6381,6 +6561,33 @@ impl RunningAgent {
             }
             if let Some(start) = reasoning_started_at.take() {
                 reasoning_elapsed_ms = self.clock.now_millis().saturating_sub(start);
+            }
+            if preempted_this_round {
+                if saw_stream_content {
+                    // 紧急转向属于同轮重定向，无论 keep_interrupted_context 配置为何，均逐字保留已输出内容。
+                    Self::persist_partial_assistant(
+                        convo,
+                        &assistant_text,
+                        &reasoning,
+                        &reasoning_blocks,
+                        &pending_calls,
+                        suppress_internal_stream,
+                        Some(&assistant_message_id),
+                        Some(self.partial_message_meta(
+                            start,
+                            usage,
+                            ttft_ms,
+                            reasoning_elapsed_ms,
+                            &turn_ctx,
+                            request_id,
+                            &model_perf,
+                        )),
+                    );
+                    self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
+                }
+                convo.backfill_cancelled_tool_results();
+                initial_prompt_round = false;
+                continue;
             }
             // MID-STREAM 429 WaitAndRetry: the stream loop set retry_this_round and
             // broke out. Re-issue the same logical round (round was already
@@ -6501,6 +6708,10 @@ impl RunningAgent {
                         _ = cancel.cancelled() => {
                             self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
                             return;
+                        }
+                        _ = preempt.wait_from(round_preempt_epoch) => {
+                            initial_prompt_round = false;
+                            continue;
                         }
                         _ = tokio::time::sleep(step.wait) => {}
                     }
@@ -7304,8 +7515,9 @@ impl RunningAgent {
             // 仅当后续波次真有调用因前序波次失败而被 skipped 时，才记录触发源索引及短尾巴，
             // 避免平时或未发生连坐跳过时往工具输出追加额外字符污染上下文。
             let mut triggered_skip_source: Option<(usize, String)> = None;
+            let batch_preempt_cancel = tokio_util::sync::CancellationToken::new();
             for (std::cmp::Reverse(wave_priority), wave_indices) in waves {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || preempt.has_advanced(round_preempt_epoch) {
                     break;
                 }
                 if first_failed_call.is_none() {
@@ -7395,6 +7607,7 @@ impl RunningAgent {
                     let gate = gate.clone();
                     let sem = sem.clone();
                     let cancel = cancel.clone();
+                    let batch_preempt = batch_preempt_cancel.clone();
                     // SEAM 1/1b: a per-agent working dir (when set) PINS the tool
                     // context's dir instead of the process-global `current_dir()`.
                     let cwd = self.cwd.clone();
@@ -7422,7 +7635,7 @@ impl RunningAgent {
                         // tool_call dangling (rolled back under cancel=undo, backfilled
                         // with `(cancelled)` under keep_interrupted_context) — exactly the
                         // serial loop's skip-the-rest behavior.
-                        if cancel.is_cancelled() {
+                        if cancel.is_cancelled() || batch_preempt.is_cancelled() {
                             return (idx, None);
                         }
                         // SNAPSHOT cwd AFTER acquiring the lock so a prior write-locked
@@ -7473,6 +7686,14 @@ impl RunningAgent {
                                 exit_status: None,
                                 background_meta: None,
                             },
+                            _ = batch_preempt.cancelled() => ToolResult {
+                                call_id: call.id.clone(),
+                                content: "(interrupted by urgent user steer — side effects unknown)".into(),
+                                is_error: true,
+                                images: vec![],
+                                exit_status: None,
+                                background_meta: None,
+                            },
                         };
                         r.call_id = call.id.clone();
                         // SETTLE FIRST, RESULT LATER: Phase ③ still applies every result
@@ -7494,7 +7715,35 @@ impl RunningAgent {
                     });
                 }
                 // Drain this priority wave completely before starting lower-priority waves.
-                while let Some((idx, r)) = ordered.next().await {
+                // 若期间到达 UrgentSteer，先给已收到 EarlyPromote 的 `<20s` 前台命令留出短暂收口窗口，
+                // 让其完整返回带 `task_id` 的后台升级回执，超时再收尾其余慢工具。
+                let mut promote_deadline: Option<tokio::time::Instant> = if preempt
+                    .has_advanced(round_preempt_epoch)
+                    && !batch_preempt_cancel.is_cancelled()
+                {
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_millis(1200))
+                } else {
+                    None
+                };
+                loop {
+                    let (idx, r) = tokio::select! {
+                        biased;
+                        next_item = ordered.next() => match next_item {
+                            Some(item) => item,
+                            None => break,
+                        },
+                        _ = preempt.wait_from(round_preempt_epoch), if promote_deadline.is_none() && !batch_preempt_cancel.is_cancelled() => {
+                            promote_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(1200));
+                            continue;
+                        }
+                        _ = async {
+                            tokio::time::sleep_until(promote_deadline.unwrap()).await;
+                        }, if promote_deadline.is_some() && !batch_preempt_cancel.is_cancelled() => {
+                            batch_preempt_cancel.cancel();
+                            promote_deadline = None;
+                            continue;
+                        }
+                    };
                     if let Some(res) = r.as_ref() {
                         if res.result.failed_for_wave_gate() {
                             wave_had_error = true;
@@ -7527,6 +7776,8 @@ impl RunningAgent {
             // between-tools cancel tail closes the batch and finishes the cancelled
             // turn. Cancel-skipped slots are already `None` and apply nothing.
             let cancelled_during_batch = cancel.is_cancelled();
+            let preempted_during_batch =
+                !cancelled_during_batch && preempt.has_advanced(round_preempt_epoch);
 
             // ── Phase ③ APPLY (in order) ──
             // For each produced result (Skip / cancel-skipped contributes nothing):
@@ -7700,13 +7951,31 @@ impl RunningAgent {
             // `backfill_cancelled_tool_results` never appends `(cancelled)` after
             // this user message). `synthetic_user_with_images` marks it synthetic
             // so `sacred_floor` never mistakes it for the real task prompt.
-            let batch_terminating =
-                cancelled_during_batch || cancel.is_cancelled() || policy_denied;
+            let batch_terminating = cancelled_during_batch
+                || cancel.is_cancelled()
+                || preempted_during_batch
+                || policy_denied;
             if !turn_images.is_empty() && !batch_terminating {
                 convo.push(Message::synthetic_user_with_images(
                     "[Images returned by the tool calls above are attached for you to view.]",
                     std::mem::take(&mut turn_images),
                 ));
+            }
+            if preempted_during_batch && !cancel.is_cancelled() {
+                convo.backfill_cancelled_tool_results();
+                self.hooks.on_turn_progress(convo).await;
+                self.compaction.on_main_turn_succeeded();
+                self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
+                if let Some((batch_id, started_at)) = &batch_start {
+                    self.rt.emit(AgentEvent::ToolBatchCompleted {
+                        batch_id: batch_id.clone(),
+                        ok: batch_ok,
+                        total: total_non_dup,
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    });
+                }
+                initial_prompt_round = false;
+                continue;
             }
             self.hooks.on_turn_progress(convo).await;
             self.compaction.on_main_turn_succeeded();

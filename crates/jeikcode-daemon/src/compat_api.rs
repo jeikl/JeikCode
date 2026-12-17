@@ -1024,6 +1024,15 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
     };
 
     let occupancy = format!("compat-user:{session_key_raw}");
+    // 兼容端点抢占同一会话时，先将未满 20s 的运行中前台命令无感升入后台看板，避免误杀进程。
+    if let Some(ref sid) = chat_req.session_id {
+        jeikcode_capabilities::tools::bash_runtime::early_promote_for_session(sid);
+    }
+    if let Some(active_sid) = state.active_chats.session_id(&occupancy).await {
+        if chat_req.session_id.as_deref() != Some(active_sid.as_str()) {
+            jeikcode_capabilities::tools::bash_runtime::early_promote_for_session(&active_sid);
+        }
+    }
     let admitted = match crate::admit_chat_turn(
         &state,
         chat_req,
@@ -1056,11 +1065,6 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         fan_tx,
         terminal_sent,
     } = admitted;
-    let disconnect_ledger =
-        jeikcode_capabilities::session::SessionManager::for_project(&state.bind_working_dir)
-            .tasks_ledger_path(&session_id)
-            .ok()
-            .map(|path| (path, session_id.clone()));
     let session_key = Some(session_key_raw.clone());
     let active_chats = state.active_chats.clone();
     let mcp_pool = state.mcp_pool.clone();
@@ -1098,6 +1102,8 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
 
     let cleanup_chats = active_chats.clone();
     let cleanup_op = operation_id.clone();
+    let guard_chats = active_chats.clone();
+    let guard_op = operation_id.clone();
     let err_tx = fan_tx.clone();
     let interactive_permission = policy.interactive_permission;
     let interactive_user_input = policy.interactive_user_input;
@@ -1131,28 +1137,17 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         cleanup_chats.complete(&cleanup_op).await;
     });
 
+    let disconnect_guard = HttpDisconnectGuard::with_operation(
+        http_cancel.clone(),
+        active_conns,
+        Some((guard_chats, guard_op)),
+    );
     if turn.stream {
-        stream_compat_response(
-            rx,
-            format,
-            model_public,
-            session_key,
-            active_conns,
-            http_cancel,
-            disconnect_ledger,
-        )
-        .await
+        stream_compat_response_with_guard(rx, format, model_public, session_key, disconnect_guard)
+            .await
     } else {
-        collect_compat_response(
-            rx,
-            format,
-            model_public,
-            session_key,
-            active_conns,
-            http_cancel,
-            disconnect_ledger,
-        )
-        .await
+        collect_compat_response_with_guard(rx, format, model_public, session_key, disconnect_guard)
+            .await
     }
 }
 
@@ -1171,56 +1166,36 @@ struct HttpDisconnectGuard {
     cancel: CancellationToken,
     conns: Arc<std::sync::atomic::AtomicUsize>,
     armed: Arc<AtomicBool>,
-    disconnect_ledger: Option<(std::path::PathBuf, String)>,
+    operation: Option<(crate::ActiveChatRegistry, String)>,
 }
 
-fn record_compat_disconnect_closures(disconnect_ledger: Option<&(std::path::PathBuf, String)>) {
-    let Some((ledger_path, session_id)) = disconnect_ledger else {
-        return;
-    };
-    let Some(bash_runtime) = crate::kernel_runtime::peek_shared_bash_runtime(session_id) else {
-        return;
-    };
-    let closed_at_ms = u64::try_from(jeikcode_capabilities::session::now_ms().max(0)).unwrap_or(0);
-    for task in bash_runtime.active_background_tasks() {
-        if task.kind != jeikcode_kernel::tool::TaskKind::PromotedForeground {
-            continue;
-        }
-        let tail = jeikcode_capabilities::session::read_log_tail_bounded(
-            &task.log_path,
-            jeikcode_capabilities::session::task_ledger::MAX_CLOSED_TAIL_BYTES,
-        );
-        let _ = jeikcode_capabilities::session::record_closed_task_at(
-            ledger_path,
-            jeikcode_capabilities::session::ClosedTaskRecord {
-                task_id: task.task_id,
-                kind: task.kind,
-                command: task.command,
-                close_reason: jeikcode_capabilities::session::CloseReason::ClientDisconnected,
-                duration_secs: task.uptime_secs,
-                log_path: task.log_path,
-                incremental_tail: tail,
-                closed_at_ms,
-            },
-        );
-    }
-}
-
+/// 断开策略与新版进程作用域对齐：已提升的 `PromotedForeground` 与 `DetachedService` 在连接断开后继续留在后台运行，
+/// 不再伪造 `ClientDisconnected` 闭合记录；进程实际退出时由 `bash` 后台监听自动登记。
 impl HttpDisconnectGuard {
+    #[cfg(test)]
     fn new(cancel: CancellationToken, conns: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        Self::with_disconnect_ledger(cancel, conns, None)
+        Self::with_operation(cancel, conns, None)
     }
 
+    #[cfg(test)]
     fn with_disconnect_ledger(
         cancel: CancellationToken,
         conns: Arc<std::sync::atomic::AtomicUsize>,
-        disconnect_ledger: Option<(std::path::PathBuf, String)>,
+        _disconnect_ledger: Option<(std::path::PathBuf, String)>,
+    ) -> Self {
+        Self::with_operation(cancel, conns, None)
+    }
+
+    fn with_operation(
+        cancel: CancellationToken,
+        conns: Arc<std::sync::atomic::AtomicUsize>,
+        operation: Option<(crate::ActiveChatRegistry, String)>,
     ) -> Self {
         Self {
             cancel,
             conns,
             armed: Arc::new(AtomicBool::new(true)),
-            disconnect_ledger,
+            operation,
         }
     }
 
@@ -1242,21 +1217,23 @@ impl Drop for HttpDisconnectGuard {
         }
         let cancel = self.cancel.clone();
         let armed = self.armed.clone();
-        let disconnect_ledger = self.disconnect_ledger.take();
+        let operation = self.operation.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
                     tokio::time::sleep(HTTP_DISCONNECT_CANCEL_GRACE).await;
                     if armed.load(Ordering::Acquire) {
-                        record_compat_disconnect_closures(disconnect_ledger.as_ref());
-                        cancel.cancel();
+                        if let Some((active_chats, op_id)) = operation {
+                            let _ = active_chats.stop_operation(&op_id).await;
+                        } else {
+                            cancel.cancel();
+                        }
                     }
                 });
             }
             Err(_) => {
                 // Unit tests (and any Drop outside a runtime) cancel immediately
                 // so the old "armed drop → cancelled" contract still holds.
-                record_compat_disconnect_closures(disconnect_ledger.as_ref());
                 self.cancel.cancel();
             }
         }
@@ -1290,6 +1267,7 @@ enum CompatStreamState {
     Done,
 }
 
+#[cfg(test)]
 async fn stream_compat_response(
     rx: mpsc::UnboundedReceiver<ChatEvent>,
     format: WireFormat,
@@ -1298,6 +1276,18 @@ async fn stream_compat_response(
     active_conns: Arc<std::sync::atomic::AtomicUsize>,
     cancel: CancellationToken,
     disconnect_ledger: Option<(std::path::PathBuf, String)>,
+) -> Response {
+    let guard =
+        HttpDisconnectGuard::with_disconnect_ledger(cancel, active_conns, disconnect_ledger);
+    stream_compat_response_with_guard(rx, format, model, session_key, guard).await
+}
+
+async fn stream_compat_response_with_guard(
+    rx: mpsc::UnboundedReceiver<ChatEvent>,
+    format: WireFormat,
+    model: String,
+    session_key: Option<String>,
+    guard: HttpDisconnectGuard,
 ) -> Response {
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_unix();
@@ -1308,9 +1298,6 @@ async fn stream_compat_response(
         }
         WireFormat::Anthropic => CompatProjector::anthropic(id, model, session_key),
     };
-
-    let guard =
-        HttpDisconnectGuard::with_disconnect_ledger(cancel, active_conns, disconnect_ledger);
     let stream = stream::unfold(
         CompatStreamState::Active {
             rx,
@@ -1368,14 +1355,27 @@ async fn stream_compat_response(
         .into_response()
 }
 
+#[cfg(test)]
 async fn collect_compat_response(
-    mut rx: mpsc::UnboundedReceiver<ChatEvent>,
+    rx: mpsc::UnboundedReceiver<ChatEvent>,
     format: WireFormat,
     model: String,
     session_key: Option<String>,
     active_conns: Arc<std::sync::atomic::AtomicUsize>,
     cancel: CancellationToken,
     disconnect_ledger: Option<(std::path::PathBuf, String)>,
+) -> Response {
+    let http_guard =
+        HttpDisconnectGuard::with_disconnect_ledger(cancel, active_conns, disconnect_ledger);
+    collect_compat_response_with_guard(rx, format, model, session_key, http_guard).await
+}
+
+async fn collect_compat_response_with_guard(
+    mut rx: mpsc::UnboundedReceiver<ChatEvent>,
+    format: WireFormat,
+    model: String,
+    session_key: Option<String>,
+    http_guard: HttpDisconnectGuard,
 ) -> Response {
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_unix();
@@ -1401,12 +1401,11 @@ async fn collect_compat_response(
     let mut session_id = String::new();
     let mut stop_reason: Option<String> = None;
     let mut saw_done = false;
+    let mut saw_stopped = false;
     let mut saw_terminal = false;
     let mut error_tracker = CompatErrorTracker::default();
     let mut tokens = 0usize;
     let mut last_tool_is_todo = false;
-    let http_guard =
-        HttpDisconnectGuard::with_disconnect_ledger(cancel, active_conns, disconnect_ledger);
     let mut artifact_open = std::collections::HashMap::new();
 
     while let Some(event) = rx.recv().await {
@@ -1488,6 +1487,11 @@ async fn collect_compat_response(
             ChatEvent::Error { .. } => {
                 current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
             }
+            ChatEvent::Stopped => {
+                saw_stopped = true;
+                stop_reason = stop_reason.or_else(|| Some("stopped".to_string()));
+                current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
+            }
             _ => {}
         }
     }
@@ -1540,8 +1544,14 @@ async fn collect_compat_response(
         error_tracker.resolve_on_done(stop_reason.as_deref(), !chosen_text.trim().is_empty())
     } else if let Some(err) = error_tracker.take_recorded_error() {
         Some(err)
-    } else if !saw_terminal && chosen_text.trim().is_empty() {
-        Some("Chat stream closed unexpectedly before completing the response.".to_string())
+    } else if chosen_text.trim().is_empty() {
+        Some(if saw_stopped {
+            "Turn was interrupted before producing output.".to_string()
+        } else if !saw_terminal {
+            "Chat stream closed unexpectedly before completing the response.".to_string()
+        } else {
+            "Chat stream closed without producing output.".to_string()
+        })
     } else {
         None
     };
@@ -2437,8 +2447,7 @@ mod tests {
     }
 
     #[test]
-    fn http_disconnect_guard_records_promoted_foreground_and_exempts_detached() {
-        use jeikcode_capabilities::session::{read_task_ledger_at, CloseReason};
+    fn http_disconnect_guard_keeps_promoted_foreground_and_detached_alive_on_disconnect() {
         use jeikcode_capabilities::tools::bash_runtime::{LiveBash, LiveTaskPhase};
         use jeikcode_kernel::tool::{ProgressSink, TaskKind};
         use std::collections::VecDeque;
@@ -2463,21 +2472,23 @@ mod tests {
                 last_reported_line: AtomicU64::new(0),
                 hard_limit_secs: 3600,
                 started_at_ms: 1_700_000_000_000,
-                model_confirmed: AtomicBool::new(false),
                 user_stopped: AtomicBool::new(false),
                 timed_out: AtomicBool::new(false),
                 started_at: std::time::Instant::now(),
                 kill: CancellationToken::new(),
+                early_promote: CancellationToken::new(),
                 progress: ProgressSink::default(),
                 ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             })
         };
-        rt.register_live_bash(mk_live(
+        let job_fg = mk_live(
             "job_fg",
             TaskKind::PromotedForeground,
             Some(log_path.to_string_lossy().into_owned()),
-        ));
-        rt.register_live_bash(mk_live("job_bg", TaskKind::DetachedService, None));
+        );
+        let job_bg = mk_live("job_bg", TaskKind::DetachedService, None);
+        rt.register_live_bash(job_fg.clone());
+        rt.register_live_bash(job_bg.clone());
 
         let token = CancellationToken::new();
         let conns = Arc::new(std::sync::atomic::AtomicUsize::new(1));
@@ -2490,17 +2501,70 @@ mod tests {
         }
         assert!(token.is_cancelled());
         assert_eq!(conns.load(Ordering::Relaxed), 0);
-
-        let ledger = read_task_ledger_at(&ledger_path).unwrap();
-        assert_eq!(ledger.pending_closure.len(), 1);
-        let closed = &ledger.pending_closure[0];
-        assert_eq!(closed.task_id, "job_fg");
-        assert!(matches!(
-            closed.close_reason,
-            CloseReason::ClientDisconnected
-        ));
-        assert!(closed.incremental_tail.contains("step 2"));
+        // PromotedForeground 与 DetachedService 在连接断开时均应保持存活，不写假闭合记录
+        assert!(!job_fg.kill.is_cancelled());
+        assert!(!job_bg.kill.is_cancelled());
+        assert!(!ledger_path.exists());
 
         crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&sid);
+    }
+
+    #[tokio::test]
+    async fn collect_compat_response_handles_stopped_empty_vs_partial() {
+        let (tx_empty, rx_empty) = mpsc::unbounded_channel();
+        let _ = tx_empty.send(ChatEvent::Stopped);
+        drop(tx_empty);
+        let body_empty = read_response_json(
+            collect_compat_response(
+                rx_empty,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let text_empty = body_empty
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            text_empty.contains("interrupted before producing output")
+                && text_empty.contains(compat_stream::COMPAT_ERROR_GUIDANCE),
+            "{body_empty}"
+        );
+
+        let (tx_part, rx_part) = mpsc::unbounded_channel();
+        let _ = tx_part.send(ChatEvent::TextDelta {
+            content: "partial ok".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let _ = tx_part.send(ChatEvent::Stopped);
+        drop(tx_part);
+        let body_part = read_response_json(
+            collect_compat_response(
+                rx_part,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body_part
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str()),
+            Some("partial ok")
+        );
     }
 }

@@ -39,11 +39,12 @@ pub struct LiveBash {
     pub last_reported_line: AtomicU64,
     pub hard_limit_secs: u64,
     pub started_at_ms: u64,
-    pub model_confirmed: AtomicBool,
     pub user_stopped: AtomicBool,
     pub timed_out: AtomicBool,
     pub started_at: Instant,
     pub kill: CancellationToken,
+    /// 「立即发送」或 API 抢占触发时用于提前将 `<20s` 前台命令升入后台看板，而不杀死进程。
+    pub early_promote: CancellationToken,
     pub progress: ProgressSink,
     pub ring_buffer: Arc<Mutex<VecDeque<String>>>,
 }
@@ -436,7 +437,8 @@ impl BashRuntimeState {
     }
 
     /// 按作用域取消当前运行时下的活跃任务并同步联动 `TaskCoordinator`；
-    /// `TurnForegroundOnly` 仅终止前台及 20s 升级的前台托管任务，严格豁免 `DetachedService`。
+    /// `TurnForegroundOnly` 仅终止尚未超过 20s 提升线的 `ForegroundInitial` 命令，
+    /// 保留已进入任务看板的 `PromotedForeground` 与 `DetachedService` 存活。
     pub fn cancel_tasks(&self, scope: CancelScope) -> usize {
         if let Some(coord) = self.coordinator() {
             coord.cancel_tasks(scope.clone());
@@ -455,7 +457,9 @@ impl BashRuntimeState {
             }
             let matches_scope = match &scope {
                 CancelScope::TurnForegroundOnly => {
-                    if matches!(phase, LiveTaskPhase::Background(TaskKind::DetachedService)) {
+                    if !matches!(phase, LiveTaskPhase::ForegroundInitial)
+                        || entry.early_promote.is_cancelled()
+                    {
                         false
                     } else if let Some(ref sid) = current_sid {
                         sid.is_empty() || &entry.session_id == sid
@@ -479,6 +483,33 @@ impl BashRuntimeState {
             }
         }
         cancelled
+    }
+
+    /// 提前将当前运行中尚未超过 20s 的前台命令升入后台看板（不杀死进程）。
+    pub fn early_promote_foreground(&self) -> usize {
+        if let Some(coord) = self.coordinator() {
+            coord.request_early_promote();
+        }
+        let current_sid = self.session_id();
+        let snapshot = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut promoted = 0;
+        for entry in &snapshot {
+            if !matches!(entry.current_phase(), LiveTaskPhase::ForegroundInitial) {
+                continue;
+            }
+            if let Some(ref sid) = current_sid {
+                if !sid.is_empty() && &entry.session_id != sid {
+                    continue;
+                }
+            }
+            entry.early_promote.cancel();
+            promoted += 1;
+        }
+        promoted
     }
 
     /// 定向按作用域取消指定会话的活跃任务。
@@ -505,7 +536,8 @@ impl BashRuntimeState {
             }
             let matches_scope = match &scope {
                 CancelScope::TurnForegroundOnly => {
-                    !matches!(phase, LiveTaskPhase::Background(TaskKind::DetachedService))
+                    matches!(phase, LiveTaskPhase::ForegroundInitial)
+                        && !entry.early_promote.is_cancelled()
                 }
                 CancelScope::AllSessionTasks => true,
                 CancelScope::SingleTask(target_id) => entry.task_id == *target_id,
@@ -522,6 +554,11 @@ impl BashRuntimeState {
     pub fn cancel_all_live_bash(&self) -> usize {
         self.cancel_tasks(CancelScope::AllSessionTasks)
     }
+}
+
+/// 按 `session_id` 提前将尚未满 20s 的前台命令升入后台看板，返回触发数量。
+pub fn early_promote_for_session(session_id: &str) -> usize {
+    with_bound_session_state(session_id, |state| state.early_promote_foreground()).unwrap_or(0)
 }
 
 /// 按 `session_id` 与作用域路由取消关联会话的活跃命令（通过强类型 `CancelScope` 收口全库停机路径）。
@@ -947,11 +984,11 @@ mod tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 3600,
             started_at_ms: 1_700_000_000_000,
-            model_confirmed: AtomicBool::new(false),
             user_stopped: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             started_at: Instant::now(),
             kill: CancellationToken::new(),
+            early_promote: CancellationToken::new(),
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
         })
@@ -1035,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_tasks_turn_foreground_exempts_detached_but_kills_fg_and_promoted() {
+    fn cancel_tasks_turn_foreground_kills_unpromoted_only_and_keeps_promoted_and_detached() {
         let state = BashRuntimeState::new();
         let fg = make_task(2001, "job_fg", "sleep 5", "s1", None);
         let prom = make_task(
@@ -1057,15 +1094,36 @@ mod tests {
         state.register_live_bash(Arc::clone(&prom));
         state.register_live_bash(Arc::clone(&bg));
 
-        assert_eq!(state.cancel_tasks(CancelScope::TurnForegroundOnly), 2);
+        assert_eq!(state.cancel_tasks(CancelScope::TurnForegroundOnly), 1);
         assert!(fg.kill.is_cancelled());
-        assert!(prom.kill.is_cancelled());
+        assert!(!prom.kill.is_cancelled());
         assert!(!bg.kill.is_cancelled());
         assert!(fg.user_stopped.load(Ordering::SeqCst));
-        assert!(prom.user_stopped.load(Ordering::SeqCst));
+        assert!(!prom.user_stopped.load(Ordering::SeqCst));
 
         assert_eq!(state.cancel_all_live_bash(), 3);
+        assert!(prom.kill.is_cancelled());
         assert!(bg.kill.is_cancelled());
+    }
+
+    #[test]
+    fn early_promote_foreground_marks_only_initial_foreground_tasks() {
+        let state = BashRuntimeState::new();
+        let fg = make_task(2101, "job_fg_ep", "cargo build", "s1", None);
+        let prom = make_task(
+            2102,
+            "job_prom_ep",
+            "cargo test",
+            "s1",
+            Some(TaskKind::PromotedForeground),
+        );
+        state.register_live_bash(Arc::clone(&fg));
+        state.register_live_bash(Arc::clone(&prom));
+
+        assert_eq!(state.early_promote_foreground(), 1);
+        assert!(fg.early_promote.is_cancelled());
+        assert!(!fg.kill.is_cancelled());
+        assert!(!prom.early_promote.is_cancelled());
     }
 
     #[test]
