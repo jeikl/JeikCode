@@ -27,7 +27,6 @@ import {
   queueCardAlreadyDelivered,
   queueCardAlreadyOnCanvas,
   queueCardPresentInOutline,
-  steerCardBubbleOnCanvas,
   unpaintedReplaySuffix,
   mergeDiskWithUnpersistedTail,
   mergeAuthoritativeTail,
@@ -457,49 +456,90 @@ test('a repeated prompt text never swallows a newer steer/queue card', () => {
   assert.equal(queueCardAlreadyOnCanvas([oldPrompt], { text: '你好' }), false);
 });
 
-test('steer card text fallback removes a ghost when the client/kernel id mapping was lost', () => {
+test('steer card reconciliation is identity-only: text and timestamps never claim a bubble', () => {
   const steerTs = 1_700_000_000_000;
-  const bubble = {
+  const sameTextSteer = {
     role: 'user',
     id: 'm-kernel-steer',
+    isSteer: true,
     ts: steerTs + 50,
-    parts: [{ kind: 'text', text: '<user-query>\n继续修复\n</user-query>\n[jeikcode-steer]' }],
+    parts: [{ kind: 'text', text: '继续修复' }],
   };
-  // The card carries the client-minted id; the reloaded bubble only has the
-  // kernel id. Exact-id matching misses, but the exact text + near timestamp
-  // proves it is the same already-folded steer.
+  // 仅文本、时间、转向标记一致但身份对不上时，不能把气泡认作卡片的落盘副本。
   assert.equal(
-    steerCardBubbleOnCanvas([bubble], {
+    queueCardAlreadyOnCanvas([sameTextSteer], {
       clientInputId: 'client-steer-1',
       text: '继续修复',
       createdAt: steerTs,
     }),
+    false,
+  );
+  // 服务端持久化的身份映射（id 或 clientInputId）才是唯一回收依据。
+  assert.equal(
+    queueCardAlreadyOnCanvas(
+      [{ ...sameTextSteer, clientInputId: 'client-steer-1' }],
+      { clientInputId: 'client-steer-1', text: '继续修复', createdAt: steerTs },
+    ),
     true,
   );
-  // An old same-text prompt far away in time must not swallow a new card.
   assert.equal(
-    steerCardBubbleOnCanvas([bubble], {
-      clientInputId: 'client-steer-2',
-      text: '继续修复',
-      createdAt: steerTs + 60 * 60_000,
+    queueCardAlreadyOnCanvas(
+      [{ ...sameTextSteer, id: 'client-steer-1' }],
+      { clientInputId: 'client-steer-1', text: '继续修复', createdAt: steerTs },
+    ),
+    true,
+  );
+});
+
+test('a quick identical steer card is not swallowed by the prompt it repeats', () => {
+  const promptTs = 1_700_000_000_000;
+  const prompt = {
+    role: 'user',
+    id: 'u-initial',
+    ts: promptTs,
+    parts: [{ kind: 'text', text: '123' }],
+  };
+  // 1 秒前刚发出的同一句提问不是转向气泡，快速再发同样的文本必须作为新转向生效。
+  assert.equal(
+    queueCardAlreadyOnCanvas([prompt], {
+      clientInputId: 'steer-quick-1',
+      text: '123',
+      createdAt: promptTs + 1_000,
     }),
     false,
   );
+  // 上一条真实转向气泡早于卡片创建，也不能吞掉下一条同文转向。
+  const priorSteer = {
+    role: 'user',
+    id: 'm-steer-prev',
+    isSteer: true,
+    ts: promptTs + 500,
+    parts: [{ kind: 'text', text: '123' }],
+  };
   assert.equal(
-    steerCardBubbleOnCanvas([bubble], {
-      clientInputId: 'client-steer-3',
-      text: '另一条转向',
-      createdAt: steerTs,
+    queueCardAlreadyOnCanvas([prompt, priorSteer], {
+      clientInputId: 'steer-quick-2',
+      text: '123',
+      createdAt: promptTs + 1_000,
     }),
     false,
   );
-  // No timestamps: text alone is not enough to risk swallowing a real prompt.
+  // 只有带同一 client_input_id 的落盘转向气泡才回收卡片。
+  const foldedSteer = {
+    role: 'user',
+    id: 'm-steer-new',
+    clientInputId: 'steer-quick-3',
+    isSteer: true,
+    ts: promptTs + 1_050,
+    parts: [{ kind: 'text', text: '123' }],
+  };
   assert.equal(
-    steerCardBubbleOnCanvas([bubble], {
-      clientInputId: 'client-steer-4',
-      text: '继续修复',
+    queueCardAlreadyOnCanvas([prompt, foldedSteer], {
+      clientInputId: 'steer-quick-3',
+      text: '123',
+      createdAt: promptTs + 1_000,
     }),
-    false,
+    true,
   );
 });
 

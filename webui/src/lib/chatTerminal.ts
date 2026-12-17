@@ -1,7 +1,6 @@
 import {
   legacyUserTextsMatch as userTextsMatch,
   stripInjectedRemindersForDisplay,
-  stripSteerEnvelopeForDisplay,
   visibleUserText,
 } from './wire/legacy.ts';
 
@@ -595,76 +594,6 @@ export function queueCardAlreadyOnCanvas<T extends PaintedUserRow & { ts?: numbe
     }
     if (m.ts != null && card.createdAt != null) return m.ts >= card.createdAt;
     return false;
-  });
-}
-
-/**
- * A steer card's client-minted id and the persisted bubble's kernel message id
- * can diverge after a reconnect (another tab folded it, display.jsonl only
- * knows the kernel id, or a reconnect lost the correlation). Identity first;
- * only when that misses do we fall back to exact display text + images + a
- * close timestamp. This is deliberately steer-only: ordinary queue cards must
- * stay identity-first so repeated identical prompts are not swallowed.
- */
-export function steerCardBubbleOnCanvas(
-  messages: Array<{
-    role?: string;
-    id?: string;
-    clientInputId?: string;
-    parts?: Array<{ kind: string; text?: string }>;
-    images?: Array<{ media_type: string; data: string }>;
-    ts?: number;
-  }>,
-  card: {
-    clientInputId?: string;
-    text: string;
-    images?: Array<{ media_type: string; data: string }>;
-    createdAt?: number;
-  },
-): boolean {
-  const cid = card.clientInputId;
-  if (
-    cid &&
-    messages.some(
-      (message) =>
-        message.role === 'user' &&
-        (message.id === cid || message.clientInputId === cid),
-    )
-  ) {
-    return true;
-  }
-  const clean = stripSteerEnvelopeForDisplay(visibleUserText(card.text)).trim();
-  const cardImages = card.images ?? [];
-  if (!clean && cardImages.length === 0) return false;
-  return messages.some((message) => {
-    if (message.role !== 'user') return false;
-    const text = (message.parts ?? [])
-      .filter((part) => part.kind === 'text')
-      .map((part) => part.text ?? '')
-      .join('');
-    const bubble = stripSteerEnvelopeForDisplay(text).trim();
-    if (clean) {
-      if (!userTextsMatch(bubble, clean)) return false;
-    } else {
-      const images = message.images ?? [];
-      const same =
-        cardImages.length > 0 &&
-        cardImages.length === images.length &&
-        cardImages.every(
-          (image, index) =>
-            image.media_type === images[index]?.media_type &&
-            image.data === images[index]?.data,
-        );
-      if (!same) return false;
-    }
-    // The text fallback is only safe with both timestamps: a steer bubble is
-    // created at/after the card. Missing timestamps stay identity-only rather
-    // than guessing and swallowing a legitimate same-text prompt.
-    if (message.ts == null || card.createdAt == null) return false;
-    // Allow a small clock skew and a bounded delay for the kernel fold.
-    if (message.ts < card.createdAt - 10_000) return false;
-    if (message.ts > card.createdAt + 30 * 60_000) return false;
-    return true;
   });
 }
 

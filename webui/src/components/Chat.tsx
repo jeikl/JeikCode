@@ -369,7 +369,6 @@ import {
   queueCardAlreadyDelivered,
   queueCardAlreadyOnCanvas,
   queueCardPresentInOutline,
-  steerCardBubbleOnCanvas,
   findPendingSelfEchoIndex,
   dropSnapshotDuplicates,
   mergeAuthoritativeTail,
@@ -1604,10 +1603,8 @@ export function Chat({
       ...(messageCacheRef.current.get(sid) ?? []),
     ];
     const isOnCanvas = (item: QueuedMessage): boolean => {
-      // Identity first; if the reconnect lost the client-id ↔ kernel-id mapping,
-      // fall back to the exact steer text/image/time match so an already-sent
-      // bubble does not leave a ghost card at the tail.
-      return steerCardBubbleOnCanvas(known, item);
+      // 身份优先；仅无 id 的历史卡才走带时间保护的文本兜底。
+      return queueCardAlreadyOnCanvas(known, item);
     };
     updateQueuedForSession(sid, (list) => resolveLingeringSteers(list, running, isOnCanvas));
   }
@@ -13795,6 +13792,13 @@ export function Chat({
     timelineFollow.jump();
   }
 
+  /** 只有转向卡才需要按折叠身份回收；普通排队卡不参与转向回收。 */
+  function isSteerCardLike(item: { kind?: string; text?: string }): boolean {
+    return item.kind === 'steer'
+      || item.kind === 'steering'
+      || (!!item.text && isSteerUserMessage({ content: item.text }));
+  }
+
   /** 这张待发/转向卡是否已经被内核并入本轮（画布气泡、会话大纲或内核回执账本命中）。 */
   function queuedCardOnCanvas(
     messages: Message[],
@@ -13806,8 +13810,7 @@ export function Chat({
       const outline = (sid ? turnOutlineBySessionRef.current.get(sid) : undefined) ?? turnOutlineRef.current;
       if (queueCardPresentInOutline(outline, cid)) return true;
     }
-    return queueCardAlreadyOnCanvas(messages, item)
-      || steerCardBubbleOnCanvas(messages, item);
+    return queueCardAlreadyOnCanvas(messages, item);
   }
 
   /** 当权威转录与大纲水合完成后，淘汰本地队列中实际已落盘/已并入的陈旧卡片。 */
@@ -13829,8 +13832,9 @@ export function Chat({
     sid: string | null,
     known: Message[] = messagesRef.current,
   ): boolean {
+    if (!isSteerCardLike(q)) return false;
     const folded = sid ? (foldedSteersBySessionRef.current.get(sid) ?? []) : [];
-    const onCanvas = steerCardBubbleOnCanvas(known, q);
+    const onCanvas = queueCardAlreadyOnCanvas(known, q);
     const alreadyFolded = folded.some((entry) =>
       q.clientInputId
         ? entry.clientInputId === q.clientInputId
