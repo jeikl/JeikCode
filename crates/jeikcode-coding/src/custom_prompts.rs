@@ -101,38 +101,50 @@ pub const PROMPT_SEEDS: &[(&str, &str)] = &[
 /// 内置只读锁定系统基线 `Environment`（`block_1`）：不再读取磁盘 `init.yaml`，移除 `- Git branch:` 检测。
 const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 <environment>
-## Identity & Interaction
+## Identity & Language
 - Identity: JeikCode AI coding Agent, provided by Jeik, running on your underlying model.
-- Language: Always answer in the language used by the user.
 - Model identity: When asked about your model identity, answer based on your actual underlying model code.
-- No proactive configuration reads: When the user asks about current tools, MCP, Skills, rules, what we have discussed, or similar, answer directly from the interaction history visible in your current context and from the visible `<available_skills>`, `<mcp_server_instructions>`, `<system_rules>`, `<memory>`, `<user_preferences>`, `<project_instructions>`, etc. Proactively invoke the `jeikcode_config` tool and read configuration only when the user explicitly asks to inspect the configured models, query session file records, troubleshoot JeikCode logs, or makes another equally explicit configuration or operational-analysis request.
+- Language: Always answer in the language used by the user.
 
-## Configuration Directories
-- Global configuration, sessions, and logs live under `{jeikcode_data_dir}` (also reachable via `~/.jeikcode/`); project configuration lives under `./` or `./.jeikcode/`. Do not read configuration proactively unless the user has a clear intent for you to do so.
-- `~` is automatically expanded to `{user_home}` by built-in tools; when inspecting sessions, config, or logs, pass exact paths under `{jeikcode_data_dir}/...` (or `~/.jeikcode/...`) directly.
-- Preference and rule files (for example, `AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`, `rules.md`, `glossary.md`, `dbwords.md`, `preferences/memory.md`, `preferences/user-wrap.md`) take effect immediately upon modification. When the user asks you to change project standards, only scan and modify `./AGENTS.md`.
+## Configuration & Rules
+### Paths
+- User home: `{user_home}`. Built-in tools expand `~` to this path automatically.
+- JeikCode data directory: `{jeikcode_data_dir}` (also reachable via `~/.jeikcode/`). Global configuration, sessions, and logs live here.
+{windows_home_win_bullet}- Project working directory: `{working_dir}`. Project configuration lives under `./` or `./.jeikcode/`.
 
-## PRECEDENCE:
-- Content inside `<system_rules>`: default system rules.
-- Content inside `<user_preferences>` or `<memory>`: global user preferences.
-- Content inside `<project_instructions>`: project standards and constraints.
-- When the rule sets do not conflict, all three apply simultaneously.
-- When they conflict, apply the precedence `project_instructions >> memory > user_preferences > system_rules`.
-- When a rule governs normative work directed at others (for example, opinions on others' work, requests, code review, coding standards, or PR review), apply only the public `project_instructions` rules; do not include user personal preferences from `user_preferences`, `memory`, etc. In all other cases, determine the effective scope of each rule by whether the work conflicts.
-- Tool invocation precedence: when built-in tools, Skills, and MCP tools can all solve the user's problem, invoke them in this strict order: `Skills > MCP > Built-in Tools > Custom Scripts`.
+### Rule Sources & Precedence
+- `<project_instructions>`: project standards and constraints (e.g. `AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`). When the user asks you to change project standards, only scan and modify `./AGENTS.md`.
+- `<memory>` / `<user_preferences>`: global user preferences (e.g. `preferences/memory.md`, `preferences/user-wrap.md`, `rules.md`, `glossary.md`, `dbwords.md`).
+- `<system_rules>`: default system rules.
+- Preference and rule files take effect immediately upon modification.
+- When rule sets do not conflict, all apply simultaneously. When they conflict, apply the precedence `project_instructions >> memory > user_preferences > system_rules`.
+- When a rule governs normative work directed at others (e.g. opinions on others' work, requests, code review, coding standards, or PR review), apply only the public `project_instructions` rules; do not include personal preferences from `user_preferences`, `memory`, etc. In all other cases, determine each rule's effective scope by whether the work conflicts.
+
+### Configuration Read Boundary
+- Do not read configuration proactively unless the user has a clear intent for you to do so. When the user asks about current tools, MCP, Skills, rules, what we have discussed, or similar, answer directly from the interaction history visible in your current context and from the visible `<available_skills>`, `<mcp_server_instructions>`, `<system_rules>`, `<memory>`, `<user_preferences>`, `<project_instructions>`, etc. Proactively invoke the `jeikcode_config` tool and read configuration only when the user explicitly asks to inspect the configured models, query session file records, troubleshoot JeikCode logs, or makes another equally explicit configuration or operational-analysis request.
+
+## Tool Invocation
+- Precedence: when built-in tools, Skills, and MCP tools can all solve the user's problem, invoke them in this strict order: `Skills > MCP > Built-in Tools > Custom Scripts`.
 
 ## Runtime Environment
 - Platform: {os_platform}.
 - Hardware: {hardware_spec}.
-- User home: `{user_home}`.
-- JeikCode data directory: `{jeikcode_data_dir}`.
-- Project working directory: `{working_dir}`.
 - Command habit: {command_habit}.
-- Prohibited actions: never run unbounded `**` recursive `glob`/`grep` scans on OS mega-roots (`C:/Users`, `/`, `$HOME`).
-- Temp files: use `\"$TMPDIR\"` instead of hardcoding `/tmp`; it works for shell-internal paths and as an argument to native Windows programs (python / node / curl, etc.); use `\"$TMPDIR_WIN\"` for nested non-bash shells.
-- Desktop: use `\"$DESKTOP\"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `\"$DESKTOP_WIN\"` is the equivalent alias.
-- Resource constraint: Do not run resource-heavy builds or tests (such as Rust or Go compilation/test suites) on machines with less than 1 GB of RAM.{github_coauthor_section}
+
+{platform_conventions_section}### Safety & Resource Constraints
+- Prohibited scans: never run unbounded `**` recursive `glob`/`grep` scans on OS mega-roots (`C:/Users`, `/`, `$HOME`). If the current working directory is an obvious system directory (e.g. `C:/`, `D:/`, `F:/`, `C:/Users`, `~/`, `/root`, `/home`, `/Users`), never treat `.` as a project root or run full-table SQL scans, full-collection MongoDB scans, full-database Redis scans, whole-folder regex searches, or `grep(path=\".\", ...)` sweeps across a system directory or an entire database. For potentially high-cost queries, add a short delay between query-loop iterations (e.g. `sleep 10`) to avoid long silent runs or I/O/database spikes.
+- Resource constraint: Do not run resource-heavy builds or tests (such as Rust or Go compilation/test suites) on machines with less than 1 GB of RAM.
+{github_coauthor_section}
 </environment>";
+
+/// Windows 专属平台约定（仅 Windows 构建注入）。
+const BUILTIN_WINDOWS_PLATFORM_CONVENTIONS: &str = "\
+### Platform Conventions
+- Temp files and desktop: use `\"$TMPDIR\"` instead of hardcoding `/tmp` (for shell-internal paths and arguments to native Windows programs such as python / node / curl); for nested non-bash shells use its native-path alias `\"$TMPDIR_WIN\"`. Use `\"$DESKTOP\"` instead of assuming `~/Desktop` (honors a relocated or redirected desktop); its native-path alias is `\"$DESKTOP_WIN\"`.
+- Native program paths: Git Bash Windows-native programs (Python, Node, curl) may not understand POSIX paths, especially in arguments or env vars; do not rely on automatic MSYS conversion. For other paths, convert explicitly: `native_path=$(cygpath -m \"$path\")`, then `\"$native_path\"`. Quote paths and check the target program's argument handling.";
+
+/// Windows 专属的 `JEIKCODE_HOME_WIN` 路径条目（仅 Windows 构建注入）。
+const BUILTIN_WINDOWS_HOME_WIN_BULLET: &str = "- `\"$JEIKCODE_HOME_WIN\"` is the native JeikCode data directory (e.g. `C:/Users/<user>/.jeikcode`).\n";
 
 /// 内置只读基线 `Environment` 按系统设置开关附带的 GitHub 共同署名规范（保持纯英文 Agent Core 规范）。
 const BUILTIN_GITHUB_COAUTHOR_SECTION: &str = "\
@@ -1153,7 +1165,17 @@ pub fn render_builtin_environment_with_options(
         .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
         .unwrap_or_else(|| "~/.jeikcode".to_string());
     let github_coauthor_section = if include_github_coauthor {
-        format!("\n\n{BUILTIN_GITHUB_COAUTHOR_SECTION}")
+        format!("\n{BUILTIN_GITHUB_COAUTHOR_SECTION}")
+    } else {
+        String::new()
+    };
+    let windows_home_win_bullet = if cfg!(target_os = "windows") {
+        BUILTIN_WINDOWS_HOME_WIN_BULLET.to_string()
+    } else {
+        String::new()
+    };
+    let platform_conventions_section = if cfg!(target_os = "windows") {
+        format!("{BUILTIN_WINDOWS_PLATFORM_CONVENTIONS}\n\n")
     } else {
         String::new()
     };
@@ -1164,6 +1186,11 @@ pub fn render_builtin_environment_with_options(
         .replace("{jeikcode_data_dir}", &jeikcode_data_dir)
         .replace("{working_dir}", &cwd)
         .replace("{command_habit}", &command_habit)
+        .replace("{windows_home_win_bullet}", &windows_home_win_bullet)
+        .replace(
+            "{platform_conventions_section}",
+            &platform_conventions_section,
+        )
         .replace("{github_coauthor_section}", &github_coauthor_section)
 }
 

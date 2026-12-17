@@ -78,7 +78,7 @@ async fn session_context_block_reaches_the_provider() {
     // 规则随 rules 配置渲染。这里改断言设计无关的不变量：身份与优先级声明必须在场。
     assert!(
         (sys.contains("Identity: JeikCode") || sys.contains("You are the JeikCode"))
-            && sys.contains("## PRECEDENCE:"),
+            && sys.contains("Rule Sources & Precedence"),
         "persona identity + precedence present:\n{sys}"
     );
 

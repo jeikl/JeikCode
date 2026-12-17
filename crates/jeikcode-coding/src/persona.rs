@@ -493,8 +493,7 @@ mod tests {
         assert!(b3.contains("## Tool Discipline"));
         assert!(b3.contains("## COMMAND EXECUTION:"));
         assert!(b3.contains("Wrong: check GitHub connectivity"));
-        assert!(b3.contains("## TOOL EXECUTION TUNING"));
-        assert!(b3.contains("query-loop iterations"));
+        assert!(b1.contains("query-loop iterations"));
         assert!(b3.contains("Modification closure"));
         assert!(b3.ends_with("</command_execution>"));
         assert!(!b3.contains("<todo_rules>"));
@@ -598,13 +597,16 @@ mod tests {
     #[test]
     fn persona_states_user_instruction_precedence() {
         let p = coding_persona("m", true, false);
-        assert!(p.contains("## PRECEDENCE:"), "has a PRECEDENCE section");
+        assert!(
+            p.contains("### Rule Sources & Precedence"),
+            "has a precedence section"
+        );
         assert!(p.contains("AGENTS.md"), "names the user instruction files");
         assert!(
             p.contains("project_instructions >> memory > user_preferences > system_rules"),
             "states the four-tier override hierarchy"
         );
-        let prec = p.find("## PRECEDENCE:").unwrap();
+        let prec = p.find("### Rule Sources & Precedence").unwrap();
         let rules = p.find("## Task Execution Guidelines").unwrap_or(p.len());
         assert!(prec < rules, "PRECEDENCE precedes the default rules");
         assert!(p.contains("apply only the public `project_instructions` rules"));
@@ -733,10 +735,6 @@ mod tests {
             "persona must preserve built-in tool preference: {p}"
         );
         assert!(
-            p.contains("Always use dedicated tools for files and codebase inspection"),
-            "persona must scope file/codebase inspection to dedicated tools: {p}"
-        );
-        assert!(
             p.contains("never run unbounded `**` recursive `glob`/`grep` scans"),
             "persona must keep anti-blind-scan discipline: {p}"
         );
@@ -758,13 +756,7 @@ mod tests {
     fn directory_inspection_guidance_recommends_read() {
         let p = coding_persona("m", true, false);
         assert!(
-            p.contains("read: Read file contents, view images, or explore directory structures."),
-            "must document read directory inspection: {p}"
-        );
-        assert!(
-            p.contains("Directory Listing Mode")
-                && p.contains("Code Graph First")
-                && p.contains("Search visibility & explicit paths"),
+            p.contains("Code Graph First") && p.contains("Search visibility & explicit paths"),
             "must align directory/search guidance with streamlined prompts: {p}"
         );
     }
