@@ -1825,6 +1825,8 @@ export const ko: Record<keyof typeof en, string> = {
   'process.promotedSummary': '{count}건 백그라운드 전환',
   'process.detachedSummary': '{count}건 상주 서비스',
   'process.pulseCount': '진행 점검 {count}회',
+  'systemEvent.header.notification': '작업 알림',
+  'systemEvent.header.notificationCount': '작업 알림: {count}',
   'systemEvent.header.taskCompleted': '완료됨',
   'systemEvent.header.taskFailed': '실패',
   'systemEvent.header.userTerminated': '중단됨',

@@ -309,6 +309,7 @@ export function SystemEventCard({
 
   const tone = resolveCardTone(meta);
   const titleText = t(headerKeyForKind(meta.kind));
+  const cardLabel = t('systemEvent.header.notification');
   const rawBodyText = stripSystemEventWrapper(
     msg.parts
       .map((part) => (part.kind === 'text' ? part.text : ''))
@@ -354,9 +355,11 @@ export function SystemEventCard({
           <CardIcon kind={meta.kind} />
         </span>
         {meta.tasks.length > 0 ? (
-          <span class="system-event-count">{meta.tasks.length}</span>
+          <span class="system-event-title">
+            {t('systemEvent.header.notificationCount', { count: String(meta.tasks.length) })}
+          </span>
         ) : (
-          <span class="system-event-title">{rawBodyText ? highlightText(rawBodyText, search) : titleText}</span>
+          <span class="system-event-title">{rawBodyText ? highlightText(rawBodyText, search) : cardLabel}</span>
         )}
         {isPulse && meta.tasks.length > 0 && (
           <button

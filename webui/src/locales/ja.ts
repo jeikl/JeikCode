@@ -1825,6 +1825,8 @@ export const ja: Record<keyof typeof en, string> = {
   'process.promotedSummary': '{count} 件バックグラウンド移行',
   'process.detachedSummary': '{count} 件常駐サービス',
   'process.pulseCount': '進捗巡回 {count} 回',
+  'systemEvent.header.notification': 'タスク通知',
+  'systemEvent.header.notificationCount': 'タスク通知：{count}',
   'systemEvent.header.taskCompleted': '完了',
   'systemEvent.header.taskFailed': '失敗',
   'systemEvent.header.userTerminated': '停止済み',

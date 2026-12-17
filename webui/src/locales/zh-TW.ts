@@ -1825,6 +1825,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'process.promotedSummary': '{count} 項轉背景',
   'process.detachedSummary': '{count} 項常駐服務',
   'process.pulseCount': '{count} 次進度巡檢',
+  'systemEvent.header.notification': '任務通知',
+  'systemEvent.header.notificationCount': '任務通知：{count}',
   'systemEvent.header.taskCompleted': '已完成',
   'systemEvent.header.taskFailed': '失敗',
   'systemEvent.header.userTerminated': '被終止',

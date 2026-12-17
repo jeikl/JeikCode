@@ -1825,6 +1825,8 @@ export const ru: Record<keyof typeof en, string> = {
   'process.promotedSummary': 'Переведено в фон: {count}',
   'process.detachedSummary': 'Служб: {count}',
   'process.pulseCount': 'Проверок прогресса: {count}',
+  'systemEvent.header.notification': 'Уведомление о задаче',
+  'systemEvent.header.notificationCount': 'Уведомления о задачах: {count}',
   'systemEvent.header.taskCompleted': 'Завершено',
   'systemEvent.header.taskFailed': 'Ошибка',
   'systemEvent.header.userTerminated': 'Остановлено',

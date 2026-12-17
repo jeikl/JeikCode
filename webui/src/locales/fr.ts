@@ -1825,6 +1825,8 @@ export const fr: Record<keyof typeof en, string> = {
   'process.promotedSummary': '{count} basculées',
   'process.detachedSummary': '{count} services',
   'process.pulseCount': '{count} suivis d’avancement',
+  'systemEvent.header.notification': 'Notification de tâche',
+  'systemEvent.header.notificationCount': 'Notifications de tâches : {count}',
   'systemEvent.header.taskCompleted': 'Terminé',
   'systemEvent.header.taskFailed': 'Échec',
   'systemEvent.header.userTerminated': 'Interrompu',

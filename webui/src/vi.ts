@@ -1839,6 +1839,8 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'process.promotedSummary': '{count} chuyển nền',
   'process.detachedSummary': '{count} dịch vụ',
   'process.pulseCount': '{count} lần kiểm tra tiến độ',
+  'systemEvent.header.notification': 'Thông báo tác vụ',
+  'systemEvent.header.notificationCount': 'Thông báo tác vụ: {count}',
   'systemEvent.header.taskCompleted': 'Đã hoàn tất',
   'systemEvent.header.taskFailed': 'Thất bại',
   'systemEvent.header.userTerminated': 'Đã dừng',

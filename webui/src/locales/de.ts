@@ -1825,6 +1825,8 @@ export const de: Record<keyof typeof en, string> = {
   'process.promotedSummary': '{count} ausgelagert',
   'process.detachedSummary': '{count} Dienste',
   'process.pulseCount': '{count} Fortschrittsprüfungen',
+  'systemEvent.header.notification': 'Aufgabenbenachrichtigung',
+  'systemEvent.header.notificationCount': 'Aufgabenbenachrichtigungen: {count}',
   'systemEvent.header.taskCompleted': 'Abgeschlossen',
   'systemEvent.header.taskFailed': 'Fehlgeschlagen',
   'systemEvent.header.userTerminated': 'Beendet',

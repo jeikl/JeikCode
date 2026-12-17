@@ -1825,6 +1825,8 @@ export const es: Record<keyof typeof en, string> = {
   'process.promotedSummary': '{count} promovidas',
   'process.detachedSummary': '{count} servicios',
   'process.pulseCount': '{count} comprobaciones de progreso',
+  'systemEvent.header.notification': 'Notificación de tarea',
+  'systemEvent.header.notificationCount': 'Notificaciones de tareas: {count}',
   'systemEvent.header.taskCompleted': 'Completado',
   'systemEvent.header.taskFailed': 'Error',
   'systemEvent.header.userTerminated': 'Detenido',

@@ -1825,6 +1825,8 @@ export const ar: Record<keyof typeof en, string> = {
   'process.promotedSummary': '{count} مهام منقولة للخلفية',
   'process.detachedSummary': '{count} خدمات دائمة',
   'process.pulseCount': '{count} فحوصات تقدم',
+  'systemEvent.header.notification': 'إشعار المهمة',
+  'systemEvent.header.notificationCount': 'إشعارات المهام: {count}',
   'systemEvent.header.taskCompleted': 'مكتمل',
   'systemEvent.header.taskFailed': 'فشل',
   'systemEvent.header.userTerminated': 'مُنهى',
