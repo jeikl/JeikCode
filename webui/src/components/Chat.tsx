@@ -1720,6 +1720,8 @@ export function Chat({
     total: number;
     cached?: number;
     reasoning?: number;
+    tool?: number;
+    body?: number;
   }) => {
     const resolved = resolveTokenCache(
       { prompt: usage.prompt, cached: usage.cached },
@@ -1732,12 +1734,21 @@ export function Chat({
       cached: resolved.cached,
       cached_estimated: resolved.cached_estimated,
       reasoning: usage.reasoning ?? 0,
+      tool: usage.tool ?? 0,
+      body: usage.body ?? Math.max(0, usage.completion - (usage.reasoning ?? 0) - (usage.tool ?? 0)),
     }, resolved.nextState, true);
   };
 
   const mergeLocalTokens = (
     prev: TokenUsage | null,
-    next: { prompt: number; completion: number; total: number; reasoning?: number },
+    next: {
+      prompt: number;
+      completion: number;
+      total: number;
+      reasoning?: number;
+      tool?: number;
+      body?: number;
+    },
   ): TokenUsage => ({
     prompt: next.prompt,
     completion: next.completion,
@@ -1745,6 +1756,8 @@ export function Chat({
     cached: prev?.cached ?? 0,
     cached_estimated: prev?.cached_estimated ?? false,
     reasoning: next.reasoning ?? prev?.reasoning ?? 0,
+    tool: next.tool ?? prev?.tool ?? 0,
+    body: next.body ?? prev?.body ?? 0,
   });
 
   const applyLocalTokenDelta = (next: {
@@ -1752,6 +1765,8 @@ export function Chat({
     completion: number;
     total: number;
     reasoning?: number;
+    tool?: number;
+    body?: number;
   }) => {
     const prev = tokensRef.current;
     const merged = mergeLocalTokens(prev, next);
@@ -11162,6 +11177,8 @@ export function Chat({
             completion: prev?.completion ?? 0,
             total: (prev?.total ?? 0) + userDelta,
             reasoning: 0,
+            tool: 0,
+            body: 0,
           });
         }
         const turnIndex = nextTurnNavIndex();
@@ -11293,6 +11310,7 @@ export function Chat({
               prompt: prev?.prompt ?? 0,
               completion: (prev?.completion ?? 0) + textDelta,
               total: (prev?.total ?? 0) + textDelta,
+              body: (prev?.body ?? 0) + textDelta,
             });
           }
         }
@@ -11328,6 +11346,18 @@ export function Chat({
 
       case 'tool_start': {
         const argsStr = formatArgs(event.arguments);
+        if (!cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
+          const toolDelta = estimateTextTokens(argsStr);
+          if (toolDelta > 0) {
+            const prev = tokensRef.current;
+            applyLocalTokenDelta({
+              prompt: prev?.prompt ?? 0,
+              completion: (prev?.completion ?? 0) + toolDelta,
+              total: (prev?.total ?? 0) + toolDelta,
+              tool: (prev?.tool ?? 0) + toolDelta,
+            });
+          }
+        }
         const subtasks =
           event.name === 'task' ? subtasksFromTaskArgs(argsStr) ?? undefined : undefined;
         addToolToLastAssistant({
@@ -11445,6 +11475,25 @@ export function Chat({
         break;
       }
 
+      case 'model_request_started': {
+        // 新一轮模型请求开始：输出统计重新按「工具 / 正文 / 思考」三桶从 0 累计，
+        // 避免上一轮 reasoning 与当前轮 authoritative completion 错位。回放帧不重置，防刷新丢桶。
+        if (!isModelPerfReplayFrame(event as any)) {
+          const prev = tokensRef.current;
+          if (prev && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
+            applyLocalTokenDelta({
+              prompt: prev.prompt,
+              completion: 0,
+              total: prev.prompt,
+              reasoning: 0,
+              tool: 0,
+              body: 0,
+            });
+          }
+        }
+        break;
+      }
+
       case 'model_switch': {
         setMessages({
           type: 'model_switch',
@@ -11555,13 +11604,31 @@ export function Chat({
           { prompt: event.prompt, cached: event.cached },
           tokenCacheRef.current,
         );
+        const prev = tokensRef.current;
+        const prevReasoning = prev?.reasoning ?? 0;
+        const prevTool = prev?.tool ?? 0;
+        const prevBody = prev?.body ?? Math.max(0, (prev?.completion ?? 0) - prevReasoning - prevTool);
+        const bucketSum = prevReasoning + prevTool + prevBody;
+        let nextReasoning = prevReasoning;
+        let nextTool = prevTool;
+        let nextBody = prevBody;
+        if (bucketSum > 0 && event.completion > 0 && bucketSum !== event.completion) {
+          const scale = event.completion / bucketSum;
+          nextReasoning = Math.round(prevReasoning * scale);
+          nextTool = Math.round(prevTool * scale);
+          nextBody = Math.max(0, event.completion - nextReasoning - nextTool);
+        } else if (bucketSum === 0 && event.completion > 0) {
+          nextBody = event.completion;
+        }
         const nextTokens: TokenUsage = {
           prompt: event.prompt,
           completion: event.completion,
           total: event.total,
           cached: resolved.cached,
           cached_estimated: resolved.cached_estimated,
-          reasoning: tokensRef.current?.reasoning ?? 0,
+          reasoning: nextReasoning,
+          tool: nextTool,
+          body: nextBody,
         };
         commitTokenUsage(nextTokens, resolved.nextState, true);
         if (targetSid) {
@@ -12700,6 +12767,8 @@ export function Chat({
         completion: prev?.completion ?? 0,
         total: (prev?.total ?? 0) + userDelta,
         reasoning: 0,
+        tool: 0,
+        body: 0,
       });
     }
     const prevOperationId = turnOwnerSid
@@ -16204,6 +16273,8 @@ export function Chat({
                   cached,
                   isEstimated,
                   reasoning,
+                  tool,
+                  body,
                   total,
                   limit: effectiveLimit,
                   pctOfLimit,
@@ -16221,6 +16292,8 @@ export function Chat({
                 const completionStr = completion.toLocaleString();
                 const cachedStr = cached.toLocaleString();
                 const reasoningStr = reasoning.toLocaleString();
+                const toolStr = tool.toLocaleString();
+                const bodyStr = body.toLocaleString();
                 const totalStr = total.toLocaleString();
                 const limitStr = effectiveLimit ? effectiveLimit.toLocaleString() : null;
                 const billableStr = billable.toLocaleString();
@@ -16408,9 +16481,9 @@ export function Chat({
                             </div>
                             <div class="token-popover-row-val-group">
                               <span class="token-popover-row-val">{completionStr}</span>
-                              {reasoning > 0 && (
+                              {completion > 0 && (
                                 <span class="token-popover-row-sub">
-                                  {t('tokens.contentReasoning', { content: Math.max(0, completion - reasoning).toLocaleString(), reasoning: reasoningStr })}
+                                  {t('tokens.toolBodyReasoning', { tool: toolStr, body: bodyStr, reasoning: reasoningStr })}
                                 </span>
                               )}
                             </div>

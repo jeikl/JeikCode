@@ -1249,6 +1249,7 @@ export const es: Record<keyof typeof en, string> = {
   'tokens.cacheFrameTooltip': 'Latest frame hit: {cached} / {prompt} ({pct})\nTurn savings: {loopCached} / {loopPrompt} ({loopPct})',
   'tokens.close': 'Close',
   'tokens.contentReasoning': 'Content {content} · Reasoning {reasoning}',
+  'tokens.toolBodyReasoning': 'Herramientas {tool} · Texto {body} · Razonamiento {reasoning}',
   'tokens.estBadge': 'est.',
   'tokens.estimatedCache': 'Estimated Cache',
   'tokens.hitBadge': 'hit',

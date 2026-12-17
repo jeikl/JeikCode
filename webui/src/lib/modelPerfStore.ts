@@ -25,6 +25,10 @@ interface ModelPerfState {
   fallback: ModelPerfSnapshot | null;
   /** 上一个正常完成用户回合的指标；新回合取消时恢复它。 */
   completed: ModelPerfSnapshot | null;
+  /** 当前活跃模型请求 id（用于刷新回放时识别同一请求，避免 TTFT 被归零）。 */
+  requestId: number | null;
+  /** 等待首字开始的 wall-clock 毫秒时间戳，供刷新后继续计时。 */
+  waitingStartedAtEpoch: number | null;
   /** 当前用户回合是否已开始；工具轮不能把半成品提升为 completed。 */
   turnActive: boolean;
   /** 本地已取消：忽略终态前迟到的半成品性能帧，直到新回合。 */
@@ -59,7 +63,8 @@ export class ModelPerfStore {
 
   getSnapshot(sessionId: string | null | undefined): ModelPerfSnapshot {
     if (!sessionId) return EMPTY_MODEL_PERF;
-    return this.states.get(sessionId)?.snapshot ?? EMPTY_MODEL_PERF;
+    const state = this.states.get(sessionId) ?? this.ensureState(sessionId);
+    return state.snapshot;
   }
 
   subscribe(sessionId: string | null | undefined, listener: Listener): () => void {
@@ -100,21 +105,24 @@ export class ModelPerfStore {
         }
         return;
       case 'model_request_started':
-        // 回放中也允许推进当前仍在等待首字的请求，避免断线重连后先卡在 “—” 再直接跳变；
-        // 若请求已出字或结束，同批后续回放帧会在同一事件循环内立即收敛成最终态。
+        // 回放/刷新重连可能重复投递同一个 request_id：已进入等待或已出字时保留原 TTFT/计时，
+        // 不把用户已经看到的等待时长或已测得 TTFT 归零。
         if (state.cancelled) return;
+        if (state.requestId === event.request_id && state.snapshot.phase !== 'idle') {
+          return;
+        }
         state.inputRevision += 1;
-        this.reset(sessionId, 'waiting', true);
+        this.reset(sessionId, 'waiting', true, event.request_id);
         return;
       case 'model_first_token':
         if (state.cancelled) return;
         state.inputRevision += 1;
-        this.firstToken(sessionId, event.ttft_ms);
+        this.firstToken(sessionId, event.request_id, event.ttft_ms);
         return;
       case 'model_perf_update':
         if (state.cancelled) return;
         state.inputRevision += 1;
-        this.updateTps(sessionId, event.ttft_ms, event.tps);
+        this.updateTps(sessionId, event.request_id, event.ttft_ms, event.tps);
         return;
       case 'tokens':
         if (state.cancelled) return;
@@ -174,12 +182,14 @@ export class ModelPerfStore {
     state.snapshot.phase = 'done';
     state.fallback = null;
     state.turnActive = false;
+    state.waitingStartedAtEpoch = null;
     const measured = measuredPerf(state.snapshot);
     if (measured) state.completed = measured;
     state.startedAt = null;
     state.waitingMs = null;
     this.maybeStopTicker();
     this.notify(sessionId, state);
+    this.persist(sessionId, state);
   }
 
   /** 新用户回合开始：清掉取消保护并重新等待首字，保留上一个完成基线。
@@ -228,10 +238,13 @@ export class ModelPerfStore {
     state.waitingMs = null;
     state.fallback = null;
     state.completed = null;
+    state.requestId = null;
+    state.waitingStartedAtEpoch = null;
     state.turnActive = false;
     state.cancelled = false;
     this.maybeStopTicker();
     this.notify(sessionId, state);
+    this.removePersisted(sessionId);
   }
 
   /** 终态丢失或观察流关闭：绝不让 waiting ticker 永久运行；已测得的流式指标原样冻结。 */
@@ -248,8 +261,10 @@ export class ModelPerfStore {
     state.cancelled = true;
     state.startedAt = null;
     state.waitingMs = null;
+    state.waitingStartedAtEpoch = null;
     this.maybeStopTicker();
     this.notify(sessionId, state);
+    this.persist(sessionId, state);
   }
 
   dispose(): void {
@@ -268,19 +283,51 @@ export class ModelPerfStore {
         waitingMs: null,
         fallback: null,
         completed: null,
+        requestId: null,
+        waitingStartedAtEpoch: null,
         turnActive: false,
         cancelled: false,
         inputRevision: 0,
       };
+      // 仿照总耗时 turn clock：刷新后从本地持久化快照恢复 TTFT/TPS/等待起点，
+      // 不让页面重载把已经测出的 TTFT 或正在计时的等待时长归零。
+      const restored = this.readPersisted(sessionId);
+      if (restored) {
+        state.requestId = restored.requestId;
+        state.snapshot = {
+          ttftMs: restored.ttftMs,
+          tps: restored.tps,
+          phase: restored.phase,
+        };
+        if (restored.phase === 'waiting' && restored.waitingStartedAtEpoch != null) {
+          const elapsed = Math.max(0, Date.now() - restored.waitingStartedAtEpoch);
+          state.waitingStartedAtEpoch = restored.waitingStartedAtEpoch;
+          state.waitingMs = elapsed;
+          state.startedAt = this.now() - elapsed;
+          state.snapshot.ttftMs = elapsed;
+        }
+        if (restored.phase === 'streaming' || restored.phase === 'done') {
+          const measured = measuredPerf(state.snapshot);
+          if (measured) state.completed = measured;
+        }
+      }
       this.states.set(sessionId, state);
+      if (state.snapshot.phase === 'waiting') this.ensureTicker();
     }
     return state;
   }
 
-  private reset(sessionId: string, phase: ModelPerfPhase, preserveTps = false): void {
+  private reset(
+    sessionId: string,
+    phase: ModelPerfPhase,
+    preserveTps = false,
+    requestId: number | null = null,
+  ): void {
     const now = this.now();
     const state = this.ensureState(sessionId);
     const preserveRoundContext = phase === 'waiting' && preserveTps;
+    state.requestId = requestId;
+    state.waitingStartedAtEpoch = phase === 'waiting' ? Date.now() : null;
     state.fallback = preserveRoundContext
       ? (state.snapshot.phase === 'waiting' ? state.fallback : measuredPerf(state.snapshot))
       : null;
@@ -305,31 +352,38 @@ export class ModelPerfStore {
     state.startedAt = phase === 'waiting' ? now : null;
     state.waitingMs = phase === 'waiting' ? 0 : null;
     this.notify(sessionId, state);
+    this.persist(sessionId, state);
     if (phase === 'waiting') this.ensureTicker();
     else this.maybeStopTicker();
   }
 
-  private firstToken(sessionId: string, ttftMs: number): void {
+  private firstToken(sessionId: string, requestId: number, ttftMs: number): void {
     const state = this.ensureState(sessionId);
     if (state.cancelled) return;
+    state.requestId = requestId;
     state.snapshot.ttftMs = Number.isFinite(ttftMs) ? Math.max(0, ttftMs) : null;
     state.snapshot.phase = 'streaming';
     state.startedAt = null;
     state.waitingMs = null;
+    state.waitingStartedAtEpoch = null;
     this.maybeStopTicker();
     this.notify(sessionId, state);
+    this.persist(sessionId, state);
   }
 
-  private updateTps(sessionId: string, ttftMs: number, tps: number): void {
+  private updateTps(sessionId: string, requestId: number, ttftMs: number, tps: number): void {
     const state = this.ensureState(sessionId);
     if (state.cancelled) return;
+    state.requestId = requestId;
     state.snapshot.ttftMs = Number.isFinite(ttftMs) ? Math.max(0, ttftMs) : state.snapshot.ttftMs;
     if (Number.isFinite(tps)) state.snapshot.tps = Math.max(0, tps);
     state.snapshot.phase = 'streaming';
     state.startedAt = null;
     state.waitingMs = null;
+    state.waitingStartedAtEpoch = null;
     this.maybeStopTicker();
     this.notify(sessionId, state);
+    this.persist(sessionId, state);
   }
 
   private finishWithUsage(
@@ -348,6 +402,7 @@ export class ModelPerfStore {
     }
     state.snapshot.phase = 'done';
     state.fallback = null;
+    state.waitingStartedAtEpoch = null;
     // 只有不在用户回合中的兼容/重attach路径才能在这里建立基线；
     // 正常回合必须等权威 done，取消回合绝不能借此污染 completed。
     if (!state.turnActive) {
@@ -358,6 +413,7 @@ export class ModelPerfStore {
     state.waitingMs = null;
     this.maybeStopTicker();
     this.notify(sessionId, state);
+    this.persist(sessionId, state);
   }
 
   private finish(sessionId: string, cancelled: boolean): void {
@@ -376,8 +432,64 @@ export class ModelPerfStore {
     state.fallback = null;
     state.startedAt = null;
     state.waitingMs = null;
+    state.waitingStartedAtEpoch = null;
     this.maybeStopTicker();
     this.notify(sessionId, state);
+    this.persist(sessionId, state);
+  }
+
+  private persist(sessionId: string, state: ModelPerfState): void {
+    try {
+      const storage = globalThis.localStorage;
+      if (!storage) return;
+      storage.setItem(
+        `jeikcode:model_perf:${sessionId}`,
+        JSON.stringify({
+          requestId: state.requestId,
+          phase: state.snapshot.phase,
+          ttftMs: state.snapshot.ttftMs,
+          tps: state.snapshot.tps,
+          waitingStartedAtEpoch: state.waitingStartedAtEpoch,
+        }),
+      );
+    } catch {
+      // Storage may be unavailable (private mode / SSR tests); metrics still work in memory.
+    }
+  }
+
+  private readPersisted(sessionId: string): {
+    requestId: number | null;
+    phase: ModelPerfPhase;
+    ttftMs: number | null;
+    tps: number | null;
+    waitingStartedAtEpoch: number | null;
+  } | null {
+    try {
+      const raw = globalThis.localStorage?.getItem(`jeikcode:model_perf:${sessionId}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const phase = parsed.phase;
+      if (phase !== 'idle' && phase !== 'waiting' && phase !== 'streaming' && phase !== 'done') return null;
+      const num = (v: unknown): number | null =>
+        typeof v === 'number' && Number.isFinite(v) ? v : null;
+      return {
+        requestId: num(parsed.requestId),
+        phase,
+        ttftMs: num(parsed.ttftMs),
+        tps: num(parsed.tps),
+        waitingStartedAtEpoch: num(parsed.waitingStartedAtEpoch),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private removePersisted(sessionId: string): void {
+    try {
+      globalThis.localStorage?.removeItem(`jeikcode:model_perf:${sessionId}`);
+    } catch {
+      // ignore
+    }
   }
 
   private tick = (): void => {

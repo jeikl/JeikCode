@@ -1191,6 +1191,8 @@ export interface ComposerContextTokenLike {
   cached?: number;
   cached_estimated?: boolean;
   reasoning?: number;
+  tool?: number;
+  body?: number;
   total?: number;
 }
 
@@ -1202,6 +1204,8 @@ export interface ComposerContextMeter {
   cached: number;
   isEstimated: boolean;
   reasoning: number;
+  tool: number;
+  body: number;
   total: number;
   limit: number | null;
   pctOfLimit: number | null;
@@ -1226,6 +1230,8 @@ export function buildComposerContextMeter(
   const cached = tokens?.cached ?? 0;
   const isEstimated = Boolean(tokens?.cached_estimated);
   const reasoning = tokens?.reasoning ?? 0;
+  const tool = tokens?.tool ?? 0;
+  const body = tokens?.body ?? Math.max(0, completion - reasoning - tool);
   const total = tokens?.total ?? (prompt + completion);
   const limit = contextLimit != null && Number.isFinite(contextLimit) && contextLimit > 0
     ? contextLimit
@@ -1257,6 +1263,8 @@ export function buildComposerContextMeter(
     cached,
     isEstimated,
     reasoning,
+    tool,
+    body,
     total,
     limit,
     pctOfLimit,

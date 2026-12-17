@@ -7,6 +7,28 @@ import {
   modelPerfStore,
 } from './modelPerfStore.ts';
 
+test('replayed model_request_started for the same request preserves streamed TTFT/TPS', () => {
+  const store = new ModelPerfStore();
+  const sessionId = 'model-perf-replay-same-request';
+  store.handleEvent(sessionId, { type: 'model_request_started', request_id: 7 });
+  store.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 7,
+    message_id: 'm-7',
+    ttft_ms: 27_800,
+  });
+  store.handleEvent(sessionId, {
+    type: 'model_perf_update',
+    request_id: 7,
+    message_id: 'm-7',
+    ttft_ms: 27_800,
+    tps: 98,
+  });
+  store.handleEvent(sessionId, { type: 'model_request_started', request_id: 7 }, { replay: true });
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: 27_800, tps: 98, phase: 'streaming' });
+  store.dispose();
+});
+
 test('model perf uses backend TTFT/TPS broadcasts and freezes the final value', () => {
   const sessionId = 'model-perf-store-test';
   modelPerfStore.handleEvent(sessionId, { type: 'model_request_started', request_id: 1 });

@@ -1249,6 +1249,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'tokens.cacheFrameTooltip': '最新單帧命中: {cached} / {prompt} ({pct})\n本轮综合节省: {loopCached} / {loopPrompt} ({loopPct})',
   'tokens.close': '關闭',
   'tokens.contentReasoning': '正文 {content} · 思考 {reasoning}',
+  'tokens.toolBodyReasoning': '工具 {tool} · 正文 {body} · 思考 {reasoning}',
   'tokens.estBadge': '预估',
   'tokens.estimatedCache': '预估缓存',
   'tokens.hitBadge': '命中',

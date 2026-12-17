@@ -8,6 +8,10 @@ export interface TokenUsage {
   cached?: number;
   cached_estimated?: boolean;
   reasoning?: number;
+  /** 流式生成期间工具调用参数所占输出 tokens。 */
+  tool?: number;
+  /** 流式生成期间正文文本所占输出 tokens。 */
+  body?: number;
 }
 
 export function estimateTextTokens(text: string | null | undefined): number {

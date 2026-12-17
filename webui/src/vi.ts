@@ -1082,6 +1082,7 @@ export const vi: Record<keyof typeof en, string> = {
   'tokens.estBadge': 'ước tính',
   'tokens.outputLabel': 'Đầu ra',
   'tokens.contentReasoning': 'Nội dung {content} · Suy luận {reasoning}',
+  'tokens.toolBodyReasoning': 'Công cụ {tool} · Nội dung {body} · Suy luận {reasoning}',
   'tokens.totalContext': 'Tổng ngữ cảnh',
   'tokens.billableTokens': 'Token tính phí',
   'tokens.close': 'Đóng',
