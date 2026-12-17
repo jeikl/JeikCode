@@ -38949,6 +38949,9 @@ mod adaptive_sentry_phase3_tests {
                     background_meta: Some(ToolBackgroundMeta {
                         task_id: "job_p1".into(),
                         kind: TaskKind::PromotedForeground,
+                        pid: None,
+                        log_path: None,
+                        command: None,
                     }),
                 },
             },

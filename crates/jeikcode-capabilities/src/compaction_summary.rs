@@ -408,6 +408,7 @@ pub(super) fn plan_step_split_in_span(
             false,
             None,
             true,
+            &HashSet::new(),
         );
         let slimmed = base_tokens.saturating_sub(sim.estimated_saved_tokens);
         if !sim.rewrites.is_empty() && (slimmed <= tail_ceiling || force_keep_last_step_on_oversize)
@@ -423,6 +424,7 @@ pub(super) fn plan_step_split_in_span(
                     false,
                     archive,
                     true,
+                    &HashSet::new(),
                 );
                 intra_turn_rewrites.extend(committed.rewrites);
             } else {
@@ -462,6 +464,7 @@ pub(super) fn plan_step_split_in_span(
                 false,
                 None,
                 true,
+                &HashSet::new(),
             );
             let slimmed_tokens = step_tokens.saturating_sub(sim.estimated_saved_tokens);
             if !sim.rewrites.is_empty() && acc_tokens + slimmed_tokens <= effective_keep {
@@ -476,6 +479,7 @@ pub(super) fn plan_step_split_in_span(
                         false,
                         archive,
                         true,
+                        &HashSet::new(),
                     );
                     intra_turn_rewrites.extend(committed.rewrites);
                 } else {

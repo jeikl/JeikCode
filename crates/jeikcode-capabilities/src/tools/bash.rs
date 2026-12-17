@@ -831,6 +831,9 @@ impl Tool for BashTool {
             result.background_meta = Some(ToolBackgroundMeta {
                 kind: TaskKind::DetachedService,
                 task_id,
+                pid: Some(pid_num),
+                log_path: Some(bg_log_path_display.clone()),
+                command: Some(effective_command.clone()),
             });
             return annotate(result);
         }
@@ -1209,6 +1212,9 @@ impl Tool for BashTool {
                 result.background_meta = Some(ToolBackgroundMeta {
                     kind: TaskKind::PromotedForeground,
                     task_id,
+                    pid: child_pid,
+                    log_path: Some(bg_log_path_display.clone()),
+                    command: Some(effective_command.clone()),
                 });
                 annotate(result)
             }

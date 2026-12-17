@@ -91,11 +91,23 @@ impl TaskKind {
     }
 }
 
-/// 工具结果旁路元数据（仅写入事件与 toolmetrics，绝不序列化进上游 LLM 请求体）。
+/// 工具结果旁路元数据（写入事件、toolmetrics 与消息后台回执；绝不序列化进上游 LLM 请求体）。
+///
+/// 消息侧（[`crate::message::Message::background`]）持久化一份结构化副本，供压缩折叠层
+/// 识别仍存活的后台任务并保留任务句柄，避免依赖对工具输出文本做字符串解析。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolBackgroundMeta {
     pub kind: TaskKind,
     pub task_id: String,
+    /// 后台任务存活进程号（仅后台启动/升后台瞬间已知）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// 后台任务日志路径（折叠后回查日志的关键句柄）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    /// 后台任务命令（折叠后识别任务用途的短句柄）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// 后台任务退出四象限归因（杜绝外部强杀误判为代码报错自动重跑）。

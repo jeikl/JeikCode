@@ -198,6 +198,9 @@ mod tests {
             background_meta: Some(ToolBackgroundMeta {
                 task_id: "job_42".into(),
                 kind: TaskKind::PromotedForeground,
+                pid: None,
+                log_path: None,
+                command: None,
             }),
         };
         let u = event_to_update(&AgentEvent::ToolResult { result }).unwrap();

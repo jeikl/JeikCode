@@ -7656,11 +7656,11 @@ impl RunningAgent {
                 echo_status.push(if result.is_error { '1' } else { '0' });
                 echo_status.push('\u{5}');
                 echo_status.push_str(&result.content);
-                convo.push(Message::tool_result(
-                    &result.call_id,
-                    &result.content,
-                    result.is_error,
-                ));
+                let mut tool_msg =
+                    Message::tool_result(&result.call_id, &result.content, result.is_error);
+                // 把后台启动回执固化到消息旁路元数据，折叠层据此豁免仍活跃任务并保留句柄。
+                tool_msg.background = result.background_meta.clone();
+                convo.push(tool_msg);
                 if matches!(
                     plan,
                     CallPlan::Result {

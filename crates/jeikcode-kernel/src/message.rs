@@ -442,6 +442,10 @@ pub struct Message {
     /// 只读回合根提问分组外键（指向本场任务的真实用户主提问 `message.id`，独立于 `id`/`turn_id`/`part_id`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_root_message_id: Option<String>,
+    /// 后台任务启动回执元数据（仅 `run_command` 显式后台启动 / 20s 自动升后台的 Tool 消息携带）。
+    /// Sidecar — 绝不渲染进 LLM 前缀；供压缩折叠层识别仍活跃的任务并保留任务句柄。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<crate::tool::ToolBackgroundMeta>,
 }
 
 impl Message {
@@ -468,6 +472,7 @@ impl Message {
             display_text: None,
             system_event: None,
             turn_root_message_id: None,
+            background: None,
         }
     }
     pub fn user(text: impl Into<String>) -> Self {
@@ -493,6 +498,7 @@ impl Message {
             display_text: None,
             system_event: None,
             turn_root_message_id: None,
+            background: None,
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -518,6 +524,7 @@ impl Message {
             display_text: None,
             system_event: None,
             turn_root_message_id: None,
+            background: None,
         }
     }
     /// A tool RESULT. `is_error` is now STORED (a real adapter must echo it to the
@@ -549,6 +556,7 @@ impl Message {
             display_text: None,
             system_event: None,
             turn_root_message_id: None,
+            background: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message (compaction cold summary or
@@ -581,6 +589,7 @@ impl Message {
             display_text: None,
             system_event: None,
             turn_root_message_id: None,
+            background: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message that opens a new autonomous
@@ -628,6 +637,7 @@ impl Message {
             display_text: None,
             system_event: None,
             turn_root_message_id: None,
+            background: None,
         }
     }
     /// A KERNEL-INJECTED `Role::User` message carrying `images` — used by the agent
@@ -658,6 +668,7 @@ impl Message {
             display_text: None,
             system_event: None,
             turn_root_message_id: None,
+            background: None,
         }
     }
 

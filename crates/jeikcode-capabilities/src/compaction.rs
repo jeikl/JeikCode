@@ -102,6 +102,10 @@ pub struct StubCompaction {
     exempt_read_file: bool,
     /// 绑定当前会话的 `ArtifactStore`（接入 `ArtifactWatchdog` 清洁工体系；单条存根不打 `.pin`）。
     archive: Option<Arc<ArtifactStore>>,
+    /// 实时后台任务运行时句柄（供 Tier-1 折叠豁免仍在运行的后台任务启动回执）。
+    bash_runtime: Option<Arc<crate::tools::bash_runtime::BashRuntimeState>>,
+    /// 所属会话 ID（无直接 runtime 句柄时按会话回退查询活跃后台任务）。
+    session_id: Option<String>,
 }
 
 impl Default for StubCompaction {
@@ -111,6 +115,8 @@ impl Default for StubCompaction {
             keep_recent_turns: DEFAULT_KEEP_RECENT_TURNS,
             exempt_read_file: true,
             archive: None,
+            bash_runtime: None,
+            session_id: None,
         }
     }
 }
@@ -121,6 +127,8 @@ impl StubCompaction {
             keep_recent_turns,
             exempt_read_file,
             archive: None,
+            bash_runtime: None,
+            session_id: None,
         }
     }
 
@@ -128,6 +136,33 @@ impl StubCompaction {
     pub fn with_archive(mut self, store: Arc<ArtifactStore>) -> Self {
         self.archive = Some(store);
         self
+    }
+
+    /// 绑定所属会话 ID（供无直接 runtime 句柄时按会话查询活跃后台任务）。
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// 绑定实时 `BashRuntimeState`（供 Tier-1 折叠豁免仍在运行的后台任务启动回执）。
+    pub fn with_bash_runtime(
+        mut self,
+        bash_runtime: Arc<crate::tools::bash_runtime::BashRuntimeState>,
+    ) -> Self {
+        self.bash_runtime = Some(bash_runtime);
+        self
+    }
+
+    /// 当前仍在运行的后台任务 ID 集合：活跃任务的启动回执不折叠。
+    fn active_background_task_ids(&self) -> HashSet<String> {
+        let tasks = match &self.bash_runtime {
+            Some(rt) => rt.active_background_tasks(),
+            None => match self.session_id.as_deref() {
+                Some(sid) => crate::tools::bash_runtime::active_background_tasks_for_session(sid),
+                None => Vec::new(),
+            },
+        };
+        tasks.into_iter().map(|t| t.task_id).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -142,6 +177,7 @@ impl StubCompaction {
         clear_all_old_images: bool,
         persist_artifacts: bool,
     ) -> TierRewriteResult {
+        let active_bg = self.active_background_task_ids();
         build_tier_rewrites(
             msgs,
             floor,
@@ -156,6 +192,7 @@ impl StubCompaction {
                 None
             },
             self.archive.is_some(),
+            &active_bg,
         )
     }
 }
@@ -392,7 +429,8 @@ struct TierRewriteResult {
 /// - `artifact://` 回读（永不豁免，直接复用原 `artifact_id` 不套娃）；
 /// - 本地 `read` 结果（仅豁免活跃编辑文件的最新一次 `read`，其余冷 `read` 双句柄懒落盘）；
 /// - 历史工具产图（`clear_images`，若 `clear_all_old_images` 则连普通历史旧图一并清空）；
-/// - 历史过时独立 `<system-reminder>` 搭车剥离（0 额外 KV 缓存失效）。
+/// - 历史过时独立 `<system-reminder>` 搭车剥离（0 额外 KV 缓存失效）；
+/// - 后台任务启动回执：仍在运行的任务原样豁免；任务结束后折叠为带任务句柄的存根。
 #[allow(clippy::too_many_arguments)]
 fn build_tier_rewrites(
     msgs: &[Message],
@@ -404,6 +442,7 @@ fn build_tier_rewrites(
     clear_all_old_images: bool,
     store: Option<&ArtifactStore>,
     has_store_for_estimate: bool,
+    active_background_task_ids: &HashSet<String>,
 ) -> TierRewriteResult {
     let meta_map = collect_tool_call_meta(msgs);
     let exempt_read_indices = if exempt_active_reads {
@@ -465,6 +504,12 @@ fn build_tier_rewrites(
         if m.role != Role::Tool || m.text.len() <= min_bytes || is_compact_stub(&m.text) {
             continue;
         }
+        // 仍在运行的后台任务启动回执豁免折叠（任务台账独立于对话消息，折叠只影响可见句柄）。
+        if let Some(bg) = m.background.as_ref() {
+            if active_background_task_ids.contains(&bg.task_id) {
+                continue;
+            }
+        }
         let meta = m.tool_call_id.as_deref().and_then(|id| meta_map.get(id));
         let tool = meta.map(|mt| mt.name.as_str()).unwrap_or("tool");
         let is_read = is_file_read_tool(tool);
@@ -512,7 +557,13 @@ fn build_tier_rewrites(
                     }
                 }
             };
-            build_compact_stub_with_artifact(tool, &m.text, !m.is_error, resolved_id.as_deref())
+            build_compact_stub_with_artifact(
+                tool,
+                &m.text,
+                !m.is_error,
+                resolved_id.as_deref(),
+                m.background.as_ref(),
+            )
         };
 
         if stub.len() < m.text.len() {
@@ -679,7 +730,9 @@ impl OverflowCompaction {
 
     /// 绑定所属会话 ID（用于实时子代理清单与主动失效通知）。
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session_id = Some(session_id.into());
+        let session_id = session_id.into();
+        self.inner.session_id = Some(session_id.clone());
+        self.session_id = Some(session_id);
         self
     }
 
@@ -694,6 +747,7 @@ impl OverflowCompaction {
         mut self,
         bash_runtime: Arc<crate::tools::bash_runtime::BashRuntimeState>,
     ) -> Self {
+        self.inner.bash_runtime = Some(Arc::clone(&bash_runtime));
         self.bash_runtime = Some(bash_runtime);
         self
     }
@@ -2983,7 +3037,7 @@ fn recent_keep_boundary(msgs: &[Message], keep_budget_tokens: usize, floor: usiz
 /// When the original already carried an artifact marker, its id is preserved.
 /// For a bash result whose first line is `[elapsed: …]`, head/tail skip that banner.
 pub fn build_compact_stub(tool_name: &str, output: &str, success: bool) -> String {
-    build_compact_stub_with_artifact(tool_name, output, success, None)
+    build_compact_stub_with_artifact(tool_name, output, success, None, None)
 }
 
 fn build_compact_stub_with_artifact(
@@ -2991,6 +3045,7 @@ fn build_compact_stub_with_artifact(
     output: &str,
     success: bool,
     fallback_artifact_id: Option<&str>,
+    background: Option<&jeikcode_kernel::tool::ToolBackgroundMeta>,
 ) -> String {
     if is_compact_stub(output) {
         return output.trim().to_string();
@@ -3058,6 +3113,20 @@ fn build_compact_stub_with_artifact(
     parts.push(format!("head: {head}"));
     if !tail.is_empty() && tail != head {
         parts.push(format!("tail: {tail}"));
+    }
+    if let Some(bg) = background {
+        let mut receipt = format!("task={} kind={}", bg.task_id, bg.kind.as_str());
+        if let Some(pid) = bg.pid {
+            receipt.push_str(&format!(" pid={pid}"));
+        }
+        if let Some(log) = bg.log_path.as_deref() {
+            receipt.push_str(&format!(" log={log}"));
+        }
+        if let Some(cmd) = bg.command.as_deref() {
+            let cmd: String = cmd.chars().take(120).collect();
+            receipt.push_str(&format!(" command=`{cmd}`"));
+        }
+        parts.push(receipt);
     }
     if let Some(id) = artifact_id {
         parts.push(format!("artifact={id}"));
@@ -6993,6 +7062,7 @@ Dependencies verified.
             false,
             None,
             false,
+            &HashSet::new(),
         );
         assert!(
             res.rewrites
@@ -7006,6 +7076,125 @@ Dependencies verified.
             "TaskFailed terminal card must NEVER be folded: {:?}",
             res.rewrites
         );
+    }
+
+    #[test]
+    fn tier1_exempts_active_background_startup_and_keeps_handles_after_exit() {
+        use jeikcode_kernel::tool::{TaskKind, ToolBackgroundMeta};
+
+        let bg_meta =
+            |kind: TaskKind, task_id: &str, pid: Option<u32>, log_path: &str, command: &str| {
+                ToolBackgroundMeta {
+                    kind,
+                    task_id: task_id.into(),
+                    pid,
+                    log_path: Some(log_path.into()),
+                    command: Some(command.into()),
+                }
+            };
+
+        // 三种回执形态：仍在运行的 detached_service、已结束的 detached_service、
+        // 已结束的 20s 升后台 promoted_foreground。
+        let mut live = Message::tool_result(
+            "c_live",
+            big("Background process started.\nTask ID: job_live"),
+            false,
+        );
+        live.background = Some(bg_meta(
+            TaskKind::DetachedService,
+            "job_live",
+            Some(101),
+            "/tmp/live.log",
+            "npm run dev",
+        ));
+        let mut done = Message::tool_result(
+            "c_done",
+            big("Background process started.\nTask ID: job_done"),
+            false,
+        );
+        done.background = Some(bg_meta(
+            TaskKind::DetachedService,
+            "job_done",
+            Some(202),
+            "/tmp/done.log",
+            "npm run build",
+        ));
+        let mut promo = Message::tool_result(
+            "c_promo",
+            big("[Process promoted to background after 20s foreground gate - triage required]"),
+            false,
+        );
+        promo.background = Some(bg_meta(
+            TaskKind::PromotedForeground,
+            "job_promo",
+            Some(303),
+            "/tmp/promo.log",
+            "cargo test",
+        ));
+
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("turn 1"),
+            asst_call("c_live", "run_command"),
+            live,
+            asst_call("c_done", "run_command"),
+            done,
+            asst_call("c_promo", "run_command"),
+            promo,
+            Message::assistant("a", vec![]),
+            Message::user("hot 1"),
+            Message::assistant("a2", vec![]),
+            Message::user("hot 2"),
+            Message::assistant("a3", vec![]),
+            Message::user("hot 3"),
+        ];
+        let starts = complete_turn_starts(&msgs);
+        let to = starts[starts.len() - 3];
+        let mut active = HashSet::new();
+        active.insert("job_live".to_string());
+
+        let res = build_tier_rewrites(
+            &msgs,
+            2,
+            to,
+            MIN_COLLAPSE_SIZE,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &active,
+        );
+
+        assert!(
+            !res.rewrites.iter().any(|(idx, _)| *idx == 3),
+            "running background task startup must be exempt from folding: {:?}",
+            res.rewrites
+        );
+        let done_stub = res
+            .rewrites
+            .iter()
+            .find(|(idx, _)| *idx == 5)
+            .map(|(_, text)| text.as_str())
+            .expect("finished detached task must fold");
+        assert!(done_stub.contains("task=job_done"), "{done_stub}");
+        assert!(done_stub.contains("kind=detached_service"), "{done_stub}");
+        assert!(done_stub.contains("pid=202"), "{done_stub}");
+        assert!(done_stub.contains("log=/tmp/done.log"), "{done_stub}");
+        assert!(done_stub.contains("command=`npm run build`"), "{done_stub}");
+        let promo_stub = res
+            .rewrites
+            .iter()
+            .find(|(idx, _)| *idx == 7)
+            .map(|(_, text)| text.as_str())
+            .expect("finished promoted_foreground task must fold");
+        assert!(promo_stub.contains("task=job_promo"), "{promo_stub}");
+        assert!(
+            promo_stub.contains("kind=promoted_foreground"),
+            "{promo_stub}"
+        );
+        assert!(promo_stub.contains("pid=303"), "{promo_stub}");
+        assert!(promo_stub.contains("log=/tmp/promo.log"), "{promo_stub}");
     }
 }
 
