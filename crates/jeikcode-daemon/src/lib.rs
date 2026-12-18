@@ -31825,11 +31825,13 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         // Canonical session control plane (replaces legacy /live/* handlers).
         .route("/chat/provider", post(live_api::live_provider))
-        .route("/chat/reasoning_effort", post(live_api::live_reasoning_effort))
+        .route(
+            "/chat/reasoning_effort",
+            post(live_api::live_reasoning_effort),
+        )
         .route(
             "/chat/session_request_params",
-            get(live_api::get_session_request_params)
-                .patch(live_api::patch_session_request_params),
+            get(live_api::get_session_request_params).patch(live_api::patch_session_request_params),
         )
         .route("/chat/mcp/trust", post(live_api::live_mcp_trust))
         .route("/chat/mode", post(live_api::live_mode))
