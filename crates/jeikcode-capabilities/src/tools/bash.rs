@@ -11,7 +11,7 @@
 use super::bash_log::BackgroundLogWriter;
 use super::bash_runtime::{
     classify_task_exit, new_terminal_channel, now_unix_ms, sample_process_vitals_ref,
-    BashRuntimeState, LiveBash, LiveTaskPhase, StopOrigin,
+    BashRuntimeState, LiveBash, LiveTaskPhase, LogStream, StopOrigin,
 };
 use super::{err, ok};
 use async_trait::async_trait;
@@ -560,6 +560,8 @@ impl Tool for BashTool {
             progress: progress.clone(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            stdout_log_pending: std::sync::Mutex::new(String::new()),
+            stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
         runtime.register_live_bash(live.clone());
         #[cfg(windows)]
@@ -684,9 +686,7 @@ impl Tool for BashTool {
                                 );
                                 if let Some(chunk) = decode_stream_chunk(&mut stdout_decode, &out_buf[..n], false) {
                                     emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                                    for line in chunk.lines() {
-                                        live.push_log_line(line);
-                                    }
+                                    live.push_log_chunk(LogStream::Stdout, &chunk);
                                 }
                             }
                             Err(_) => stdout_done = true,
@@ -704,9 +704,7 @@ impl Tool for BashTool {
                                 );
                                 if let Some(chunk) = decode_stream_chunk(&mut stderr_decode, &err_buf[..n], false) {
                                     emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                                    for line in chunk.lines() {
-                                        live.push_log_line(line);
-                                    }
+                                    live.push_log_chunk(LogStream::Stderr, &chunk);
                                 }
                             }
                             Err(_) => stderr_done = true,
@@ -720,6 +718,10 @@ impl Tool for BashTool {
 
             let (init_out, init_err) = snapshot();
             let initial_output = format_streams(&init_out, &init_err, None, false);
+            // The startup observation output is already returned to the model in
+            // this tool response; seed the incremental cursor so the terminal
+            // tail only reports lines emitted after detaching.
+            live.seed_reported_cursor();
 
             let pid_num = child_pid.unwrap_or(0);
             let bg_writer = if startup_observation_cancelled {
@@ -816,16 +818,14 @@ impl Tool for BashTool {
 
             let unverified_note = if initial_output.trim().is_empty() && detected_ports.is_empty() {
                 "\n[Note: no output and no listening port detected yet — the process is alive \
-                 but its readiness is UNVERIFIED; check the log path before relying on it.]"
+                 but its readiness is UNVERIFIED; if you rely on this service, you may read the \
+                 log path once to confirm readiness, but do not repeatedly poll the log.]"
             } else {
                 ""
             };
             let log_info = format!("\nLog path: {bg_log_path_display}");
             let guidance_note = format!(
-                "\n\n[Note: The process is detached and actively running in the background (`DetachedService`). Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed, or inspect progress via `read`:\n\
-                 - Tail latest logs: `read(path=\"{norm}\", offset=-50, limit=50)`\n\
-                 - Search logs: `read(path=\"{norm}\", keyword=\"<keyword>\", upward=10, downward=20)`]",
-                norm = bg_log_path_display.replace('\\', "/")
+                "\n\n[Note: The process is detached and actively running in the background (`DetachedService`). Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed.]"
             );
             let cancelled_note = if startup_observation_cancelled {
                 "\n\n[Note: the turn was cancelled while observing startup. The process was already \
@@ -1053,9 +1053,7 @@ impl Tool for BashTool {
                             );
                             if let Some(chunk) = decode_stream_chunk(&mut stdout_decode, &out_buf[..n], false) {
                                 emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                                for line in chunk.lines() {
-                                    live.push_log_line(line);
-                                }
+                                live.push_log_chunk(LogStream::Stdout, &chunk);
                             }
                             tokio::task::yield_now().await;
                         }
@@ -1075,9 +1073,7 @@ impl Tool for BashTool {
                             );
                             if let Some(chunk) = decode_stream_chunk(&mut stderr_decode, &err_buf[..n], false) {
                                 emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                                for line in chunk.lines() {
-                                    live.push_log_line(line);
-                                }
+                                live.push_log_chunk(LogStream::Stderr, &chunk);
                             }
                             tokio::task::yield_now().await;
                         }
@@ -1204,7 +1200,6 @@ impl Tool for BashTool {
                     Some(pid) => render_background_pid_block(pid, &workloads),
                     None => "PID: unknown".to_string(),
                 };
-                let resident_hint = looks_like_resident_service(&effective_command);
                 let ctx_window = self.current_context_window();
                 let body = build_promoted_tool_output(
                     &effective_command,
@@ -1213,9 +1208,12 @@ impl Tool for BashTool {
                     &bg_log_path_display,
                     max_timeout,
                     &captured,
-                    resident_hint,
                     ctx_window,
                 );
+                // The 20s promotion snapshot is the first report to the model:
+                // advance the cursor so the first ProgressPulse only includes
+                // lines emitted after the foreground gate.
+                live.seed_reported_cursor();
 
                 spawn_background_monitor(BackgroundMonitorArgs {
                     live: Arc::clone(&live),
@@ -1287,9 +1285,7 @@ async fn drain_pipes(ctx: &mut PipeDrainCtx<'_>) {
                         if let Some(ref mut writer) = bg_writer {
                             let _ = writer.append(&chunk).await;
                         }
-                        for line in chunk.lines() {
-                            ctx.live.push_log_line(line);
-                        }
+                        ctx.live.push_log_chunk(LogStream::Stdout, &chunk);
                         if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
                             emit_live_chunk(p, sent, &chunk);
                         }
@@ -1301,9 +1297,7 @@ async fn drain_pipes(ctx: &mut PipeDrainCtx<'_>) {
             if let Some(ref mut writer) = bg_writer {
                 let _ = writer.append(&chunk).await;
             }
-            for line in chunk.lines() {
-                ctx.live.push_log_line(line);
-            }
+            ctx.live.push_log_chunk(LogStream::Stdout, &chunk);
             if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
                 emit_live_chunk(p, sent, &chunk);
             }
@@ -1326,9 +1320,7 @@ async fn drain_pipes(ctx: &mut PipeDrainCtx<'_>) {
                         if let Some(ref mut writer) = bg_writer {
                             let _ = writer.append(&chunk).await;
                         }
-                        for line in chunk.lines() {
-                            ctx.live.push_log_line(line);
-                        }
+                        ctx.live.push_log_chunk(LogStream::Stderr, &chunk);
                         if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
                             emit_live_chunk(p, sent, &chunk);
                         }
@@ -1340,16 +1332,16 @@ async fn drain_pipes(ctx: &mut PipeDrainCtx<'_>) {
             if let Some(ref mut writer) = bg_writer {
                 let _ = writer.append(&chunk).await;
             }
-            for line in chunk.lines() {
-                ctx.live.push_log_line(line);
-            }
+            ctx.live.push_log_chunk(LogStream::Stderr, &chunk);
             if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
                 emit_live_chunk(p, sent, &chunk);
             }
         }
+        ctx.live.flush_log_chunks();
     };
 
     let _ = tokio::time::timeout(Duration::from_secs(2), drain_fut).await;
+    ctx.live.flush_log_chunks();
     if let Some(writer) = bg_writer {
         let _ = writer.flush().await;
     }
@@ -1506,9 +1498,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                                 if let Some(ref mut writer) = bg_writer {
                                     let _ = writer.append(&chunk).await;
                                 }
-                                for line in chunk.lines() {
-                                    bg_live.push_log_line(line);
-                                }
+                                bg_live.push_log_chunk(LogStream::Stdout, &chunk);
                             }
                         }
                         Err(_) => out_done = true,
@@ -1522,9 +1512,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                                 if let Some(ref mut writer) = bg_writer {
                                     let _ = writer.append(&chunk).await;
                                 }
-                                for line in chunk.lines() {
-                                    bg_live.push_log_line(line);
-                                }
+                                bg_live.push_log_chunk(LogStream::Stderr, &chunk);
                             }
                         }
                         Err(_) => err_done = true,
@@ -1569,7 +1557,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
             let _ = writer.stamp_termination(&stamp).await;
         }
         let log_path = bg_live.log_path();
-        let (_, _, tail_lines) = bg_live.delta_tail_since_last_report(8);
+        let (_, _, tail_lines) = bg_live.delta_tail_since_last_report(5);
         bg_runtime.unregister_live_bash(bg_pid);
 
         #[cfg(feature = "session")]
@@ -1703,14 +1691,21 @@ fn build_terminal_interrupt_event(
     let dur_display = format_duration_compact(duration_secs);
     let (event_kind, exit_code, error_snippet, summary_text) = match reason {
         TaskExitReason::AgentStop => return None,
-        TaskExitReason::NormalExit { code } => (
-            SystemEventKind::TaskCompleted,
-            Some(*code),
-            None,
-            format!(
-                "- Task [{task_id}] `{command}`: Completed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}"
-            ),
-        ),
+        TaskExitReason::NormalExit { code } => {
+            let tail_block = if tail_joined.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n  - Recent Output:\n{tail_joined}")
+            };
+            (
+                SystemEventKind::TaskCompleted,
+                Some(*code),
+                None,
+                format!(
+                    "- Task [{task_id}] `{command}`: Completed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}{tail_block}"
+                ),
+            )
+        }
         TaskExitReason::CommandErrorExit { code } => {
             let empty_note = if *code == 1 && tail_joined.trim().is_empty() {
                 "\n  - (Note: Exit Code 1 with empty output tail; verify whether terminated externally if unexpected.)"
@@ -1853,17 +1848,11 @@ pub(crate) fn build_promoted_tool_output(
     log_path: &str,
     hard_limit_secs: u64,
     captured_output: &str,
-    resident_hint: bool,
     context_window: u32,
 ) -> String {
     let budgets = crate::tools::output_artifact::adaptive_tool_output_budgets(context_window);
     let limit_mins = (hard_limit_secs / 60).max(1);
     let norm_log = log_path.replace('\\', "/");
-    let resident_line = if resident_hint {
-        "\n- Note: This command resembles a resident service; prefer starting it with `background: true` next time."
-    } else {
-        ""
-    };
     let promote_secs = effective_promote_secs();
     let tail = format!(
         "\n--------------------------------------------------------------------------------\n\
@@ -1874,11 +1863,8 @@ pub(crate) fn build_promoted_tool_output(
          Log Path: {norm_log}\n\
          Hard Limit: {limit_mins} minutes ({hard_limit_secs}s)\n\n\
          Scheduling:\n\
-         - Promoted foreground task is now monitored in background; the kernel will wake you automatically when it finishes or exits.\n\
-         - Continue other independent work if any, or reply briefly without calling `task_ctl(action=\"list\")` or `sleep`—the system will suspend automatically and notify you.{resident_line}\n\n\
-         Quick inspection via `read`:\n\
-         - Tail latest lines: `read(path=\"{norm_log}\", offset=-30, limit=30)`\n\
-         - Search errors: `read(path=\"{norm_log}\", keyword=\"error\", upward=10, downward=20)`\n\n\
+         - Promoted foreground task is now monitored in the background; when it completes or exits — whether successfully or with failure — the kernel will wake you automatically with the result status and the last 5 log lines.\n\
+         - If there is other independent work, continue doing it. If all other independent work is finished and you want to check the current background process's progress, call `wait` to enter sleep; do not use `sleep` to wait and do not repeatedly use `read` to check logs, and do not call `task_ctl(action=\"list\")` to check status. If you genuinely need to judge whether the program is running normally, read the log at most once between two system notifications, briefly assess it, and if the program is normal, call `wait` to enter sleep promptly.\n\n\
          Actions:\n\
          - If the task looks stuck or in an infinite loop, call `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
          --------------------------------------------------------------------------------"
@@ -1953,13 +1939,7 @@ fn shell_tool_description(
              This shell has no keyboard. Do NOT run pagers, REPLs, or follow/watch commands \
              (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`) or anything waiting for \
              a keypress — they block interactively. Use one-shot flags (`--no-pager`, `-n`, `-c`, \
-             `--batch`). Never chain a blocking server with later steps in one call. \
-             Foreground commands automatically promote to managed background monitoring after 20s \
-             (returning a task_id and log_path) up to `max_timeout_secs`; inspect logs with `read` \
-             or stop stuck tasks with `task_ctl`. Resident services (`uvicorn`, `nginx`, `npm run dev`) \
-             should be started with `background=true`. \
-             If stdout/stderr are redirected to a file (`> log 2>&1`), nothing streams live: \
-             prefer letting output stream or inspecting the redirected file with `read`."
+             `--batch`). Never chain a blocking server with later steps in one call."
         };
     }
     macro_rules! cmd_suffix {
@@ -2817,6 +2797,27 @@ fn build_powershell_command_skips_bash_env() {
 /// Detect an available POSIX shell on Unix. Probes for `bash` first (on PATH or standard locations),
 /// falling back to `sh` if bash is missing (e.g. Alpine Linux / minimal containers).
 #[cfg_attr(windows, allow(dead_code))]
+/// True when the resolved POSIX shell executable is bash (supports `-o pipefail`).
+fn is_bash_executable(shell: &str) -> bool {
+    std::path::Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe")
+        })
+}
+
+/// Configure a POSIX shell invocation. Bash enables `pipefail` so pipeline
+/// failures propagate upstream exit codes (e.g. `cargo test | tail` → 101)
+/// instead of being masked by the last command's 0. `sh`/mksh fall back.
+fn configure_posix_shell_command(cmd: &mut tokio::process::Command, shell: &str, command: &str) {
+    if is_bash_executable(shell) {
+        cmd.arg("-o").arg("pipefail").arg("-c").arg(command);
+    } else {
+        cmd.arg("-c").arg(command);
+    }
+}
+
 fn detect_unix_shell() -> &'static str {
     use std::sync::OnceLock;
     static SHELL: OnceLock<&'static str> = OnceLock::new();
@@ -2858,7 +2859,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
     for (k, v) in inline_envs {
         cmd.env(k, v);
     }
-    cmd.arg("-c").arg(&command);
+    configure_posix_shell_command(&mut cmd, shell, &command);
     apply_shell_env(&mut cmd);
     Ok(cmd)
 }
@@ -3808,7 +3809,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
         let layered_path = build_layered_windows_path(&raw_path, Some(&bash));
         cmd.env("PATH", layered_path);
 
-        cmd.arg("-c").arg(command.as_str());
+        configure_posix_shell_command(&mut cmd, &bash.to_string_lossy(), command.as_str());
         return Ok(cmd);
     }
     // No bash — cmd.exe fallback. Guard against constructs cmd.exe will silently corrupt
@@ -6381,13 +6382,12 @@ pub async fn run_shell(
     #[cfg(not(target_os = "windows"))]
     let mut child = {
         #[cfg(not(target_env = "ohos"))]
-        let mut cmd = Command::new(detect_unix_shell());
+        let shell = detect_unix_shell();
         #[cfg(target_env = "ohos")]
-        let mut cmd = Command::new("sh");
-
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(wd)
+        let shell = "sh";
+        let mut cmd = Command::new(shell);
+        configure_posix_shell_command(&mut cmd, shell, command);
+        cmd.current_dir(wd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -7080,6 +7080,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bash_pipeline_propagates_upstream_exit_code() {
+        #[cfg(windows)]
+        let has_bash = detect_windows_bash().is_some();
+        #[cfg(not(windows))]
+        let has_bash = is_bash_executable(detect_unix_shell());
+        if !has_bash {
+            return;
+        }
+        let mut cmd = build_command("false | true", ShellMode::Default).expect("build bash");
+        let status = cmd.status().await.expect("run pipeline");
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "pipefail must surface the upstream failure instead of `true`'s 0"
+        );
+    }
+
+    #[test]
+    fn normal_exit_interrupt_includes_recent_output_tail() {
+        let ev = build_terminal_interrupt_event(
+            "job_ok",
+            TaskKind::PromotedForeground,
+            "cargo test",
+            &TaskExitReason::NormalExit { code: 0 },
+            12,
+            Some("/tmp/job_ok.log".to_string()),
+            &["line a".to_string(), "line b".to_string()],
+        )
+        .expect("normal exit interrupt");
+        assert_eq!(
+            ev.event_kind,
+            jeikcode_kernel::task_coordinator::SystemEventKind::TaskCompleted
+        );
+        assert!(
+            ev.summary_text.contains("Completed (Exit Code 0"),
+            "{}",
+            ev.summary_text
+        );
+        assert!(
+            ev.summary_text.contains("Recent Output"),
+            "{}",
+            ev.summary_text
+        );
+        assert!(ev.summary_text.contains("line b"), "{}", ev.summary_text);
+    }
+
     #[test]
     fn build_promoted_output_stays_under_dynamic_fold_threshold() {
         let noisy = (0..3000)
@@ -7099,7 +7146,6 @@ mod tests {
                 "C:\\temp\\jeikcode-back-s-4242.log",
                 3600,
                 &noisy,
-                false,
                 window,
             );
             assert!(
@@ -7211,13 +7257,15 @@ mod tests {
             res.content
         );
         assert!(
-            res.content.contains("offset=-50"),
-            "must include tail read guidance: {:?}",
+            res.content.contains("DetachedService")
+                && res.content.contains("task_ctl(action=\"kill\""),
+            "detached note must keep the kill action and drop read polling guidance: {:?}",
             res.content
         );
         assert!(
-            res.content.contains("keyword"),
-            "must include keyword search guidance: {:?}",
+            !res.content.contains("offset=-50")
+                && !res.content.contains("inspect progress via `read`"),
+            "background=true result must not advertise read-log polling: {:?}",
             res.content
         );
 
@@ -7397,14 +7445,16 @@ mod tests {
             );
         }
         assert!(
-            desc.contains("max_timeout_secs") && !desc.contains("bash_timeout_add"),
-            "tool description must point at config max_timeout_secs only: {desc}"
+            !desc.contains("bash_timeout_add") && !desc.contains("max_timeout_secs"),
+            "tool description must not advertise timeout args or the removed promotion tail: {desc}"
         );
         assert!(
-            desc.contains("task_ctl")
-                && desc.contains("--no-pager")
-                && desc.contains("no keyboard"),
-            "tool description must warn against pagers/follow and name task_ctl: {desc}"
+            !desc.contains("inspect logs with `read`"),
+            "tool description must not advertise read-log polling: {desc}"
+        );
+        assert!(
+            desc.contains("--no-pager") && desc.contains("no keyboard"),
+            "tool description must warn against pagers/follow: {desc}"
         );
     }
 

@@ -341,6 +341,9 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TaskKindPromoted => "フォアグラウンド".into(),
         Msg::TaskKindDetached => "バックグラウンド".into(),
         Msg::CacheEstimateMarker => "推定".into(),
+        Msg::CmdDescTokens => "トークンとコンテキスト使用量の詳細を表示".into(),
+        Msg::TokensModalTitle => "トークンとコンテキスト使用量".into(),
+        Msg::TokensModalHint => "↑/↓ スクロール · PgUp/PgDn ページ · Esc 閉じる".into(),
         _ => super::en::en(msg),
     }
 }

@@ -1455,5 +1455,8 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::TaskKindPromoted => "nền trước".into(),
         Msg::TaskKindDetached => "nền sau".into(),
         Msg::CacheEstimateMarker => "ước tính".into(),
+        Msg::CmdDescTokens => "Xem chi tiết mức dùng token và ngữ cảnh".into(),
+        Msg::TokensModalTitle => "Mức dùng token & ngữ cảnh".into(),
+        Msg::TokensModalHint => "↑/↓ cuộn · PgUp/PgDn trang · Esc đóng".into(),
     }
 }

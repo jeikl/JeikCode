@@ -47,7 +47,7 @@ impl Tool for TaskCtlTool {
     }
 
     fn description(&self) -> &str {
-        "Manage running background bash tasks: 'list' active tasks (only to look up unknown task_ids or check for leftover processes—do not call 'list' when you already have a task_id from promotion or already received an interrupt notification; inspect logs with `read`, continue other independent work, or reply briefly), or 'kill' a running task by task_id (waits briefly for confirmed stop and returns a minimal result)."
+        "Manage running background bash tasks: 'list' active tasks (only to look up unknown task_ids or check for leftover processes), or 'kill' a running task by task_id."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -57,7 +57,7 @@ impl Tool for TaskCtlTool {
                 "action": {
                     "type": "string",
                     "enum": ["list", "kill"],
-                    "description": "Control action: 'list' active background tasks (only to look up unknown task_ids or check for leftover processes; never call when you already have a task_id or after receiving an interrupt notification), or 'kill' a running task by task_id."
+                    "description": "Control action: 'list' active background tasks (only to look up unknown task_ids or check for leftover processes), or 'kill' a running task by task_id."
                 },
                 "task_id": {
                     "type": "string",
@@ -262,6 +262,8 @@ mod tests {
             progress: ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            stdout_log_pending: std::sync::Mutex::new(String::new()),
+            stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
         task.push_log_line("Compiling demo v0.1.0");
         rt.register_live_bash(Arc::clone(&task));

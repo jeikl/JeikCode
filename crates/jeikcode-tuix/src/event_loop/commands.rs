@@ -2257,6 +2257,27 @@ fn execute_slash_command_impl(
                 renderer.flush();
             }
         }
+        "tokens" => {
+            let context = render_context_report(state, ctx, false);
+            let cost = build_session_cost_text(ctx, state);
+            let mut lines: Vec<String> = context
+                .lines()
+                .map(|line| line.trim_start().to_string())
+                .collect();
+            lines.push(String::new());
+            lines.extend(cost.lines().map(|line| line.trim_start().to_string()));
+            if ctx.is_plain_renderer || !matches!(state.phase, crate::state::UiPhase::Idle) {
+                let text = lines.join("\n");
+                if matches!(state.phase, crate::state::UiPhase::Streaming) {
+                    state.footer_command_output = Some(text);
+                } else {
+                    renderer.render(UiLine::CommandOutput(text));
+                    renderer.flush();
+                }
+            } else {
+                *active_modal = Some(Box::new(crate::modals::TokensModal::open(lines)));
+            }
+        }
         "compact" => handle_compact_command(ctx, renderer, state, arg),
         "remember" => {
             let text = arg.trim();

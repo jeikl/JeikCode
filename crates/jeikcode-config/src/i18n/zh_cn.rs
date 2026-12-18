@@ -1500,5 +1500,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::TaskKindPromoted => "前台".into(),
         Msg::TaskKindDetached => "后台".into(),
         Msg::CacheEstimateMarker => "预估".into(),
+        Msg::CmdDescTokens => "查看 Token 与上下文用量明细".into(),
+        Msg::TokensModalTitle => "Token 与上下文用量".into(),
+        Msg::TokensModalHint => "↑/↓ 滚动 · PgUp/PgDn 翻页 · Esc 关闭".into(),
     }
 }

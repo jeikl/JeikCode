@@ -340,6 +340,9 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TaskKindPromoted => "Vordergrund".into(),
         Msg::TaskKindDetached => "Hintergrund".into(),
         Msg::CacheEstimateMarker => "gesch.".into(),
+        Msg::CmdDescTokens => "Detaillierte Token- und Kontextnutzung anzeigen".into(),
+        Msg::TokensModalTitle => "Token- und Kontextnutzung".into(),
+        Msg::TokensModalHint => "↑/↓ scrollen · PgUp/PgDn blättern · Esc schließen".into(),
         _ => super::en::en(msg),
     }
 }

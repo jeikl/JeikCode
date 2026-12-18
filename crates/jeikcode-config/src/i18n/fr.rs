@@ -340,6 +340,9 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TaskKindPromoted => "premier plan".into(),
         Msg::TaskKindDetached => "arrière-plan".into(),
         Msg::CacheEstimateMarker => "est.".into(),
+        Msg::CmdDescTokens => "Afficher l'utilisation détaillée des tokens et du contexte".into(),
+        Msg::TokensModalTitle => "Utilisation des tokens et du contexte".into(),
+        Msg::TokensModalHint => "↑/↓ défiler · PgUp/PgDn page · Esc fermer".into(),
         _ => super::en::en(msg),
     }
 }

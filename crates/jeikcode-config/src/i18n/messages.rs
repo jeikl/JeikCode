@@ -2026,4 +2026,7 @@ pub enum Msg<'a> {
     TaskKindPromoted,
     TaskKindDetached,
     CacheEstimateMarker,
+    CmdDescTokens,
+    TokensModalTitle,
+    TokensModalHint,
 }

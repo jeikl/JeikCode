@@ -57,6 +57,7 @@ pub mod request_user_input;
 pub mod sensitive_path;
 pub mod task;
 pub mod todo;
+pub mod wait;
 /// Network tools (`web_fetch` / `web_search`). Opt-in `web` feature (HTTP stack).
 #[cfg(feature = "web")]
 pub mod web_fetch;
@@ -104,6 +105,7 @@ pub use todo::{
     session_sticky_todos, todo_action_kind, todo_session_is_closed, unbind_todo_session, TodoBoard,
     TodoItem, TodoLive, TodoStatus, TodoTool, TODO_TOOL_ALIASES, TODO_TOOL_NAME,
 };
+pub use wait::WaitTool;
 #[cfg(feature = "web")]
 pub use web_fetch::WebFetchTool;
 #[cfg(feature = "web")]
@@ -124,6 +126,7 @@ pub fn coding_tool_names() -> &'static [&'static str] {
         "edit",
         "run_command",
         "task_ctl",
+        "wait",
         "grep",
         "glob",
         "todo_write",
@@ -179,6 +182,9 @@ pub fn register_coding_tools_with_vision_bash_and_window(
         context_window,
     )));
     reg.register(Arc::new(TaskCtlTool::with_runtime_state(Arc::clone(
+        &bash_runtime,
+    ))));
+    reg.register(Arc::new(WaitTool::with_runtime_state(Arc::clone(
         &bash_runtime,
     ))));
     reg.register(Arc::new(GrepTool::new()));
@@ -1849,6 +1855,7 @@ mod tests {
         "edit",
         "run_command",
         "task_ctl",
+        "wait",
         "grep",
         "glob",
         "todo_write",

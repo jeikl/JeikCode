@@ -7916,6 +7916,7 @@ impl RunningAgent {
             let mut loop_calls = Vec::with_capacity(plans.len());
             let mut echo_status = String::new();
             let mut policy_denied = false;
+            let mut suspend_requested = false;
             let mut current_round_outcomes: std::collections::HashMap<
                 (String, String),
                 ToolCallOutcome,
@@ -7937,6 +7938,10 @@ impl RunningAgent {
                     }
                     _ => None,
                 };
+                let tool_suspends_turn = matches!(
+                    plan,
+                    CallPlan::Execute { tool, .. } if tool.suspends_turn_on_success()
+                );
                 for mw in &self.middlewares {
                     if let AfterOutcome::Block { reason } = mw
                         .after_timed(&mut result, executed_tool.as_deref(), timing)
@@ -7950,6 +7955,9 @@ impl RunningAgent {
                     .is_some_and(|t| t.never_truncate_result());
                 if !tool_opted_out {
                     cap_tool_result(&mut result, self.max_tool_result_bytes);
+                }
+                if tool_suspends_turn && !result.is_error && post_block.is_none() {
+                    suspend_requested = true;
                 }
 
                 // Build the fingerprint from what ACTUALLY executed and what the
@@ -8153,6 +8161,15 @@ impl RunningAgent {
                 echo_rounds = 0;
                 echo_nudged = false;
                 continue;
+            }
+
+            // A successful `wait` call ends this turn immediately with Stopped:
+            // the runtime's existing held_turn gate then suspends the session
+            // until the next background task status interrupt wakes it.
+            if suspend_requested {
+                self.finish_turn(convo, StopReason::Stopped, &turn_ctx)
+                    .await;
+                return;
             }
 
             if only_task_ctl {
@@ -12887,6 +12904,40 @@ mod phase2_scheduler_kernel_tests {
         }
     }
 
+    struct DummyWaitTool;
+
+    #[async_trait]
+    impl Tool for DummyWaitTool {
+        fn name(&self) -> &str {
+            "wait"
+        }
+        fn description(&self) -> &str {
+            "mock wait"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn risk(&self, _args: &str) -> RiskLevel {
+            RiskLevel::Safe
+        }
+        fn is_terminal_wave(&self, _args: &str) -> bool {
+            true
+        }
+        fn suspends_turn_on_success(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _args: &str, _ctx: &ToolContext) -> ToolResult {
+            ToolResult {
+                call_id: String::new(),
+                content: "waiting".into(),
+                is_error: false,
+                images: vec![],
+                exit_status: None,
+                background_meta: None,
+            }
+        }
+    }
+
     fn sample_meta() -> SystemEventMeta {
         SystemEventMeta {
             kind: SystemEventKind::TaskCompleted,
@@ -13270,6 +13321,66 @@ mod phase2_scheduler_kernel_tests {
         assert_eq!(reqs[0].len(), 2);
         assert!(reqs[0][0].text.contains("job_err"));
         assert!(reqs[0][1].text.contains("job_ok"));
+    }
+
+    #[tokio::test]
+    async fn wait_tool_success_ends_turn_stopped_without_another_model_round() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(DummyWaitTool));
+        let provider = Arc::new(ScriptedRoundsProvider::new(
+            vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "tc_wait".into(),
+                        name: "wait".into(),
+                        arguments: "{}".into(),
+                    }),
+                    StreamEvent::Done { truncated: false },
+                ],
+                vec![
+                    StreamEvent::TextDelta("must not be requested".into()),
+                    StreamEvent::Done { truncated: false },
+                ],
+            ],
+            0,
+        ));
+
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(reg.mount(&["wait"]))
+            .build()
+            .spawn();
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "run tests".into(),
+                images: vec![],
+            })
+            .unwrap();
+
+        let mut terminal = None;
+        let mut tool_results = 0usize;
+        let mut text_out = String::new();
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolResult { .. } => tool_results += 1,
+                AgentEvent::TextDelta(t) => text_out.push_str(&t),
+                AgentEvent::TurnComplete { reason } => {
+                    terminal = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(terminal, Some(StopReason::Stopped));
+        assert_eq!(tool_results, 1, "wait tool result must still be recorded");
+        assert!(
+            text_out.is_empty(),
+            "kernel must stop immediately after a successful wait call; got {text_out:?}"
+        );
     }
 
     #[tokio::test]

@@ -33,6 +33,7 @@ pub mod proxy_picker;
 pub mod rewind;
 pub mod session_picker;
 pub mod tasks;
+pub mod tokens;
 mod upstream_models;
 pub use diff_viewer::DiffViewer;
 pub use dir_picker::DirPicker;
@@ -47,6 +48,7 @@ pub use proxy_picker::ProxyPicker;
 pub use rewind::RewindModal;
 pub use session_picker::SessionPicker;
 pub use tasks::TasksModal;
+pub use tokens::TokensModal;
 
 /// Render one tab-bar chip with palette-independent styling, shared by every
 /// tabbed modal (`/usage`, `/plugin`, …) so the active/inactive contrast is
@@ -179,6 +181,13 @@ pub trait Modal: Send {
     /// Poll modal-owned background work after the shared wake channel fires.
     /// Returns true when visible state changed and the modal should be redrawn.
     fn poll_background(&mut self) -> bool {
+        false
+    }
+
+    /// 1s heartbeat refresh for modals that follow live data (e.g. the task
+    /// log viewer tailing a running task). Returns true when the modal should
+    /// repaint itself. Default: no-op.
+    fn tick(&mut self, _state: &UiState, _ctx: &LoopCtx) -> bool {
         false
     }
 

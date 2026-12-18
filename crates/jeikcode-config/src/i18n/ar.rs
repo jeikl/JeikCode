@@ -340,6 +340,9 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TaskKindPromoted => "أمامي".into(),
         Msg::TaskKindDetached => "خلفي".into(),
         Msg::CacheEstimateMarker => "تقدير".into(),
+        Msg::CmdDescTokens => "عرض استخدام الرموز والسياق بالتفصيل".into(),
+        Msg::TokensModalTitle => "استخدام الرموز والسياق".into(),
+        Msg::TokensModalHint => "↑/↓ تمرير · PgUp/PgDn صفحة · Esc إغلاق".into(),
         _ => super::en::en(msg),
     }
 }

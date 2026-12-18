@@ -567,6 +567,8 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            stdout_log_pending: std::sync::Mutex::new(String::new()),
+            stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
         live_a.promote_to_background(
             jeikcode_kernel::tool::TaskKind::PromotedForeground,
@@ -617,6 +619,8 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            stdout_log_pending: std::sync::Mutex::new(String::new()),
+            stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
         rt.register_live_bash(live);
         let hook = StatusReminderHook::with_runtime_state(rt);

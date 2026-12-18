@@ -63,6 +63,16 @@ pub fn new_terminal_channel() -> watch::Sender<Option<TaskTerminalOutcome>> {
     watch::channel(None::<TaskTerminalOutcome>).0
 }
 
+/// Which child stream a decoded log chunk came from. Used to keep partial
+/// lines separate so `total_lines_emitted` counts complete lines only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+}
+
+const LOG_LINE_PENDING_MAX_BYTES: usize = 64 * 1024;
+
 pub struct LiveBash {
     pub task_id: String,
     pub pid: u32,
@@ -85,6 +95,10 @@ pub struct LiveBash {
     pub ring_buffer: Arc<Mutex<VecDeque<String>>>,
     /// 任务真实收口时写入终态；`task_ctl` 订阅该通道同步确认停止。
     pub terminal_tx: watch::Sender<Option<TaskTerminalOutcome>>,
+    /// 半行缓冲：Chunk 解码可能把一行拆成多个片段，只有凑到 `\n` 才落一条
+    /// 完整逻辑行，避免增量行数与区间虚高。
+    pub stdout_log_pending: Mutex<String>,
+    pub stderr_log_pending: Mutex<String>,
 }
 
 impl LiveBash {
@@ -161,6 +175,73 @@ impl LiveBash {
             g.pop_front();
         }
         g.push_back(line.to_string());
+    }
+
+    /// Feed a decoded output chunk into the logical-line splitter. Only complete
+    /// newline-terminated lines increment `total_lines_emitted`; a trailing
+    /// partial line waits in the stream-specific pending buffer for the next
+    /// chunk (bounded to avoid unbounded growth on carriage-return progress).
+    pub fn push_log_chunk(&self, stream: LogStream, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let pending_mutex = match stream {
+            LogStream::Stdout => &self.stdout_log_pending,
+            LogStream::Stderr => &self.stderr_log_pending,
+        };
+        let mut pending = pending_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push_str(chunk);
+        let mut ready = Vec::new();
+        while let Some(pos) = pending.find('\n') {
+            let mut line: String = pending.drain(..=pos).collect();
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            ready.push(line);
+        }
+        let overflow = if pending.len() > LOG_LINE_PENDING_MAX_BYTES {
+            let mut line = std::mem::take(&mut *pending);
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            Some(line)
+        } else {
+            None
+        };
+        drop(pending);
+        for line in ready {
+            self.push_log_line(&line);
+        }
+        if let Some(line) = overflow {
+            self.push_log_line(&line);
+        }
+    }
+
+    /// Flush any unterminated trailing lines at stream end (EOF / process exit).
+    pub fn flush_log_chunks(&self) {
+        let mut ready = Vec::new();
+        for pending_mutex in [&self.stdout_log_pending, &self.stderr_log_pending] {
+            let mut pending = pending_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.is_empty() {
+                let mut line = std::mem::take(&mut *pending);
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+                ready.push(line);
+            }
+        }
+        for line in ready {
+            self.push_log_line(&line);
+        }
+    }
+
+    /// Mark all lines emitted so far as already reported to the model (e.g. the
+    /// 20s promotion snapshot / explicit background initial output). Later
+    /// incremental pulses and terminal tails include only newer lines.
+    pub fn seed_reported_cursor(&self) {
+        let total = self.total_lines_emitted.load(Ordering::SeqCst);
+        self.last_reported_line.store(total, Ordering::SeqCst);
     }
 
     pub fn tail_logs(&self, n: usize) -> Vec<String> {
@@ -1130,6 +1211,8 @@ mod tests {
             ),
             total_lines_emitted: AtomicU64::new(0),
             last_reported_line: AtomicU64::new(0),
+            stdout_log_pending: Mutex::new(String::new()),
+            stderr_log_pending: Mutex::new(String::new()),
             hard_limit_secs: 3600,
             started_at_ms: 1_700_000_000_000,
             stop_origin: AtomicU8::new(0),
@@ -1436,6 +1519,35 @@ mod tests {
         assert_eq!(prev2, 8);
         assert_eq!(total2, 9);
         assert_eq!(slice2, vec!["step 9"]);
+    }
+
+    #[test]
+    fn log_chunks_count_complete_lines_and_cursor_seed_skips_initial_snapshot() {
+        let task = make_task(
+            8002,
+            "job_chunks",
+            "cargo build",
+            "s-chunks",
+            Some(TaskKind::PromotedForeground),
+        );
+        task.push_log_chunk(LogStream::Stdout, "line1\nline2\npart");
+        assert_eq!(task.total_lines_emitted.load(Ordering::SeqCst), 2);
+
+        // The 20s promotion snapshot already reported lines 1..2: seeding must
+        // make the next pulse only include lines after this point.
+        task.seed_reported_cursor();
+        task.push_log_chunk(LogStream::Stderr, "err1\n");
+        task.push_log_chunk(LogStream::Stdout, "ial\nline3\n");
+        let (prev, total, slice) = task.delta_tail_since_last_report(5);
+        assert_eq!(prev, 2);
+        assert_eq!(total, 5);
+        assert_eq!(slice, vec!["err1", "partial", "line3"]);
+
+        task.push_log_chunk(LogStream::Stdout, "trailing-without-newline");
+        assert_eq!(task.total_lines_emitted.load(Ordering::SeqCst), 5);
+        task.flush_log_chunks();
+        assert_eq!(task.total_lines_emitted.load(Ordering::SeqCst), 6);
+        assert_eq!(task.tail_logs(1), vec!["trailing-without-newline"]);
     }
 
     #[test]

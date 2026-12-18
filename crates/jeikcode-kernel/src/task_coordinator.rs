@@ -810,7 +810,7 @@ impl TaskCoordinator {
                     }
                 }
                 body.push_str(
-                    "[Scheduling Discipline]: Continue any independent tasks if present, or stop calling tools with a brief update to stay suspended until the next checkpoint or completion.",
+                    "[Scheduling Discipline]: Continue any independent tasks if present; if all other independent tasks are finished and you want to wait for the current background task's progress, call `wait` to enter sleep until the next checkpoint or completion notification; do not use `sleep` or `read` to repeatedly poll progress, and do not call `task_ctl(action=\"list\")` to check status. Only read the log when the incremental log output in system notifications is insufficient to judge correctness, you need specific output content, or you need to diagnose an error.",
                 );
             }
             SystemEventKind::HardTimeoutWarning => {
@@ -820,7 +820,7 @@ impl TaskCoordinator {
                     body.push_str("\n\n");
                 }
                 body.push_str(
-                    "[Action Required]: If the process is nearly finished and still producing output, you may wait briefly; otherwise call `task_ctl(action=\"kill\", task_id=...)` to collect final logs and unblock.",
+                    "[Action Required]: If the process is nearly finished and still producing output, call `wait` to enter sleep and wait for the next notification; otherwise call `task_ctl(action=\"kill\", task_id=...)`.",
                 );
             }
             SystemEventKind::UserTerminated => {
@@ -891,7 +891,7 @@ impl TaskCoordinator {
                     }
                 }
                 body.push_str(
-                    "[Instruction]: Use these completed background task results directly in your next decision.",
+                    "[Instruction]: The results and last 5 log lines of the completed or failed background task(s) above can be used directly in your next decision. Only read the full log when this summary is insufficient to judge correctness, you need specific output content to continue the task, or you need to diagnose a failure.",
                 );
             }
         }

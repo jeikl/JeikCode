@@ -2482,6 +2482,8 @@ mod tests {
                 progress: ProgressSink::default(),
                 ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
                 terminal_tx: new_terminal_channel(),
+                stdout_log_pending: std::sync::Mutex::new(String::new()),
+                stderr_log_pending: std::sync::Mutex::new(String::new()),
             })
         };
         let job_fg = mk_live(

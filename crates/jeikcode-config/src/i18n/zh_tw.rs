@@ -358,6 +358,9 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "任務事件".into(),
         Msg::TaskKindPromoted => "前景".into(),
         Msg::TaskKindDetached => "背景".into(),        Msg::CacheEstimateMarker => "預估".into(),
+        Msg::CmdDescTokens => "查看 Token 與上下文用量明細".into(),
+        Msg::TokensModalTitle => "Token 與上下文用量".into(),
+        Msg::TokensModalHint => "↑/↓ 捲動 · PgUp/PgDn 翻頁 · Esc 關閉".into(),
         _ => super::zh_cn::zh_cn(msg),
 
     }

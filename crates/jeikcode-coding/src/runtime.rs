@@ -7178,6 +7178,37 @@ fn format_vitals_line(v: &jeikcode_capabilities::tools::PulseVitalsReport) -> St
     parts.join(" | ")
 }
 
+const PULSE_TAIL_LINES: usize = 5;
+const PULSE_OVERFLOW_LINE_THRESHOLD: u64 = 2000;
+const PULSE_SUMMARY_MAX_BYTES: usize = 4096;
+const PULSE_TAIL_LINE_MAX_CHARS: usize = 500;
+
+fn truncate_chars(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        line.to_string()
+    } else {
+        let mut out: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn cap_pulse_summary_bytes(mut summary: String, max_bytes: usize) -> String {
+    if summary.len() <= max_bytes {
+        return summary;
+    }
+    const MARKER: &str =
+        "\n  - [snapshot truncated to fit context budget; read log for full output]";
+    let budget = max_bytes.saturating_sub(MARKER.len());
+    let mut cut = budget;
+    while cut > 0 && !summary.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    summary.truncate(cut);
+    summary.push_str(MARKER);
+    summary
+}
+
 fn format_pulse_progress_summary(
     task_id: &str,
     command: &str,
@@ -7195,11 +7226,17 @@ fn format_pulse_progress_summary(
     let vitals_suffix = vitals
         .map(|v| format!(" | {}", format_vitals_line(v)))
         .unwrap_or_default();
-    let progress_summary = format!(
-        "Task [{task_id}] `{command}` running {elapsed_str} (PID {pid}), {delta_count} new log lines (lines {}..{}){vitals_suffix}.",
-        prev_line.saturating_add(1).min(total_lines),
-        total_lines
-    );
+    let progress_summary = if delta_count == 0 {
+        format!(
+            "Task [{task_id}] `{command}` running {elapsed_str} (PID {pid}), 0 new log lines (total lines {total_lines}){vitals_suffix}."
+        )
+    } else {
+        format!(
+            "Task [{task_id}] `{command}` running {elapsed_str} (PID {pid}), {delta_count} new log lines (lines {}..{}){vitals_suffix}.",
+            prev_line.saturating_add(1).min(total_lines),
+            total_lines
+        )
+    };
     let mut summary = format!(
         "- Task [{task_id}] `{command}` | PID {pid} | Elapsed {elapsed_str} | Log: `{log_display}`\n"
     );
@@ -7215,13 +7252,68 @@ fn format_pulse_progress_summary(
             "  - Incremental Output: {delta_count} new lines (showing last {}):\n",
             tail.len()
         ));
+        if delta_count > PULSE_OVERFLOW_LINE_THRESHOLD {
+            summary.push_str(&format!(
+                "  - Overflow: {delta_count} new lines this cycle (> {PULSE_OVERFLOW_LINE_THRESHOLD}); only the latest {} are shown; read the log for the rest.\n",
+                tail.len()
+            ));
+        }
         for line in tail {
             summary.push_str("    ");
-            summary.push_str(line);
+            summary.push_str(&truncate_chars(line, PULSE_TAIL_LINE_MAX_CHARS));
             summary.push('\n');
         }
     }
-    (progress_summary, summary.trim_end().to_string())
+    (
+        progress_summary,
+        cap_pulse_summary_bytes(summary.trim_end().to_string(), PULSE_SUMMARY_MAX_BYTES),
+    )
+}
+
+#[cfg(test)]
+mod pulse_summary_tests {
+    use super::*;
+
+    #[test]
+    fn pulse_snapshot_marks_overflow_and_stays_within_budget() {
+        let tail: Vec<String> = (0..PULSE_TAIL_LINES)
+            .map(|i| format!("line-{i}-{}", "x".repeat(600)))
+            .collect();
+        let (_, summary) = format_pulse_progress_summary(
+            "job_a",
+            "cargo test",
+            120,
+            42,
+            Some("/tmp/job_a.log"),
+            100,
+            4320,
+            &tail,
+            None,
+        );
+        assert!(summary.contains("Overflow: 4220"), "{summary}");
+        assert!(summary.contains("showing last 5"), "{summary}");
+        assert!(summary.len() <= PULSE_SUMMARY_MAX_BYTES);
+        assert!(summary.len() <= 4096);
+    }
+
+    #[test]
+    fn pulse_snapshot_reports_only_incremental_count() {
+        let tail = vec!["new line".to_string()];
+        let (progress, summary) = format_pulse_progress_summary(
+            "job_a",
+            "cargo test",
+            120,
+            42,
+            None,
+            100,
+            105,
+            &tail,
+            None,
+        );
+        assert!(progress.contains("5 new log lines"), "{progress}");
+        assert!(summary.contains("5 new lines"), "{summary}");
+        assert!(summary.contains("new line"), "{summary}");
+    }
 }
 
 fn spawn_pulse_scheduler(
@@ -7394,7 +7486,7 @@ async fn sample_progress_pulse_events(
                 .or_else(|| t.log_path.clone());
             let (prev_line, total_lines, tail) = live
                 .as_ref()
-                .map(|l| l.delta_tail_since_last_report(8))
+                .map(|l| l.delta_tail_since_last_report(PULSE_TAIL_LINES))
                 .unwrap_or((0, 0, Vec::new()));
             let vitals = bash_rt.sample_pulse_vitals(&t.task_id).await;
             let (progress_summary, summary_text) = format_pulse_progress_summary(

@@ -17,9 +17,13 @@ enum View {
     Log {
         task_id: String,
         command: String,
+        log_path: String,
         lines: Vec<String>,
         scroll: usize,
         missing: bool,
+        /// Auto-follow appended log lines while the viewer stays pinned at the
+        /// bottom; scrolling up pauses follow, End / PageDown-to-bottom resumes.
+        follow: bool,
     },
 }
 
@@ -28,6 +32,7 @@ pub struct TasksModal {
     selected: usize,
     pending_kill: Option<String>,
     status: Option<String>,
+    last_list_ids: Vec<String>,
 }
 
 impl TasksModal {
@@ -37,6 +42,7 @@ impl TasksModal {
             selected: 0,
             pending_kill: None,
             status: None,
+            last_list_ids: Vec::new(),
         }
     }
 
@@ -190,9 +196,11 @@ impl TasksModal {
             View::Log {
                 task_id,
                 command,
+                log_path: _,
                 lines,
                 scroll,
                 missing,
+                follow,
             } => {
                 let title = DiffPanelRow::new(vec![
                     DiffPanelSpan::new(
@@ -221,7 +229,11 @@ impl TasksModal {
                 } else {
                     let window = content_cap.saturating_sub(1).max(1);
                     let max_scroll = lines.len().saturating_sub(window);
-                    *scroll = (*scroll).min(max_scroll);
+                    if *follow {
+                        *scroll = max_scroll;
+                    } else {
+                        *scroll = (*scroll).min(max_scroll);
+                    }
                     if *scroll > 0 {
                         rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
                             format!("↑ {scroll}"),
@@ -305,9 +317,11 @@ impl Modal for TasksModal {
                             self.view = View::Log {
                                 task_id: task.task_id.clone(),
                                 command: task.command.clone(),
+                                log_path: task.log_path.clone(),
                                 lines,
                                 scroll: 0,
                                 missing,
+                                follow: true,
                             };
                             self.pending_kill = None;
                             self.status = None;
@@ -348,9 +362,11 @@ impl Modal for TasksModal {
             View::Log {
                 task_id,
                 command,
+                log_path,
                 lines,
                 mut scroll,
                 missing,
+                mut follow,
             } => {
                 let content_cap = (Self::window_size().1 as usize).saturating_sub(4).max(1);
                 let page = content_cap.saturating_sub(1).max(1);
@@ -359,14 +375,28 @@ impl Modal for TasksModal {
                 match code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         scroll = scroll.saturating_sub(1);
+                        follow = false;
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         scroll = scroll.saturating_add(1).min(max_scroll);
+                        follow = scroll >= max_scroll;
                     }
-                    KeyCode::PageUp => scroll = scroll.saturating_sub(page),
-                    KeyCode::PageDown => scroll = scroll.saturating_add(page).min(max_scroll),
-                    KeyCode::Home | KeyCode::Char('g') => scroll = 0,
-                    KeyCode::End | KeyCode::Char('G') => scroll = max_scroll,
+                    KeyCode::PageUp => {
+                        scroll = scroll.saturating_sub(page);
+                        follow = false;
+                    }
+                    KeyCode::PageDown => {
+                        scroll = scroll.saturating_add(page).min(max_scroll);
+                        follow = scroll >= max_scroll;
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        scroll = 0;
+                        follow = false;
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        scroll = max_scroll;
+                        follow = true;
+                    }
                     KeyCode::Esc | KeyCode::Left => {
                         back = true;
                     }
@@ -378,9 +408,11 @@ impl Modal for TasksModal {
                     self.view = View::Log {
                         task_id,
                         command,
+                        log_path,
                         lines,
                         scroll,
                         missing,
+                        follow,
                     };
                 }
             }
@@ -396,22 +428,69 @@ impl Modal for TasksModal {
                 View::Log {
                     task_id,
                     command,
+                    log_path,
                     lines,
                     scroll,
                     missing,
+                    follow,
                 } => View::Log {
                     task_id: task_id.clone(),
                     command: command.clone(),
+                    log_path: log_path.clone(),
                     lines: lines.clone(),
                     scroll: *scroll,
                     missing: *missing,
+                    follow: *follow,
                 },
             },
             selected: self.selected,
             pending_kill: self.pending_kill.clone(),
             status: self.status.clone(),
+            last_list_ids: self.last_list_ids.clone(),
         };
         copy.redraw(state, renderer);
+    }
+
+    fn tick(&mut self, state: &UiState, _ctx: &LoopCtx) -> bool {
+        match &mut self.view {
+            View::List => {
+                let ids: Vec<String> = state
+                    .task_board
+                    .iter()
+                    .map(|task| task.task_id.clone())
+                    .collect();
+                if ids == self.last_list_ids {
+                    return false;
+                }
+                self.last_list_ids = ids;
+                if self.selected >= state.task_board.len() {
+                    self.selected = state.task_board.len().saturating_sub(1);
+                }
+                true
+            }
+            View::Log {
+                log_path,
+                lines,
+                scroll,
+                missing,
+                follow,
+                ..
+            } => {
+                if !*follow {
+                    return false;
+                }
+                let (new_lines, new_missing) = Self::read_log_tail(log_path);
+                if new_lines == *lines && new_missing == *missing {
+                    return false;
+                }
+                *lines = new_lines;
+                *missing = new_missing;
+                let content_cap = (Self::window_size().1 as usize).saturating_sub(4).max(1);
+                let page = content_cap.saturating_sub(1).max(1);
+                *scroll = lines.len().saturating_sub(page);
+                true
+            }
+        }
     }
 
     fn handle_paste(

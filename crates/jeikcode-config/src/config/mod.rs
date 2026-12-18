@@ -508,8 +508,7 @@ impl ToolTimeoutsConfig {
 #[serde(default)]
 pub struct ToolOutputConfig {
     /// Tool names whose output must reach the model verbatim (never folded),
-    /// regardless of size. Batch whitelist: list any built-in tool name
-    /// (see `.jeikcode/builtin-tools.txt` for the full catalog) and its
+    /// regardless of size. Batch whitelist: list any built-in tool name and its
     /// results skip the fold preview entirely — like the intrinsic
     /// `never_truncate_result()` contract (code_explore).
     #[serde(default = "default_no_fold_tools")]

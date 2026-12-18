@@ -139,11 +139,6 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
         description: "Agent 友好配置文件教程与配置指南 (config_teachs.md)",
     },
     BundledFileEntry {
-        relative_path: "builtin-tools.txt",
-        content: include_str!("../../jeikcode-capabilities/assets/builtin-tools.txt"),
-        description: "内置工具清单 (builtin-tools.txt)",
-    },
-    BundledFileEntry {
         relative_path: "mcp.json",
         content: include_str!("../../jeikcode-capabilities/assets/mcp.json"),
         description: "默认 MCP 服务器 (mcp.json)",
@@ -403,7 +398,6 @@ pub fn localized_asset_description(relative_path: &str, zh_fallback: &str) -> St
         "prompts/order.json" => "Prompt block order manifest (prompts/order.json)",
         "config.toml" => "Shared settings (config.toml — your models and accounts stay)",
         "config_teachs.md" => "Config guide for agents (config_teachs.md)",
-        "builtin-tools.txt" => "Built-in tool list (builtin-tools.txt)",
         "mcp.json" => "Default MCP servers (mcp.json)",
         "preferences/user-wrap.md" => {
             "User prompt wrap template (preferences/user-wrap.md, {{input}})"

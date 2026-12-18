@@ -381,6 +381,12 @@ pub trait Tool: Send + Sync {
     fn never_truncate_result(&self) -> bool {
         false
     }
+    /// Whether a successful call to this tool should end the current turn with
+    /// `StopReason::Stopped` immediately after its result is recorded, allowing
+    /// the runtime to bridge into `held_turn` sleep (used by `wait`).
+    fn suspends_turn_on_success(&self) -> bool {
+        false
+    }
     /// If two calls in the same assistant batch return the same non-empty key,
     /// the kernel may merge them via [`Self::merge_coalesced_args`] and execute
     /// once. Default: never merge. Coding tools use this to reassemble N

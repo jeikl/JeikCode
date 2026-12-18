@@ -39627,6 +39627,8 @@ mod adaptive_sentry_phase3_tests {
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            stdout_log_pending: std::sync::Mutex::new(String::new()),
+            stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
         rt.register_live_bash(live_fg.clone());
         state
@@ -39658,6 +39660,8 @@ mod adaptive_sentry_phase3_tests {
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            stdout_log_pending: std::sync::Mutex::new(String::new()),
+            stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
         rt.register_live_bash(live_bg);
         assert!(has_running_detached_service_in(

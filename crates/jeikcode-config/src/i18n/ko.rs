@@ -341,6 +341,9 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TaskKindPromoted => "포그라운드".into(),
         Msg::TaskKindDetached => "백그라운드".into(),
         Msg::CacheEstimateMarker => "추정".into(),
+        Msg::CmdDescTokens => "토큰 및 컨텍스트 사용량 상세 보기".into(),
+        Msg::TokensModalTitle => "토큰 및 컨텍스트 사용량".into(),
+        Msg::TokensModalHint => "↑/↓ 스크롤 · PgUp/PgDn 페이지 · Esc 닫기".into(),
         _ => super::en::en(msg),
     }
 }

@@ -8412,6 +8412,15 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     .iter()
                     .map(|task| task.task_id.clone())
                     .collect();
+                let mut modal_redraw = false;
+                if let Some(modal) = app.active_modal.as_mut() {
+                    modal_redraw = modal.tick(&app.state, &ctx);
+                }
+                if modal_redraw {
+                    if let Some(modal) = app.active_modal.as_ref() {
+                        modal.draw(&app.buf, &app.state, &ctx, renderer);
+                    }
+                }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
                 if old_ids != new_ids || (idle && !new_ids.is_empty()) {
                     if idle {
@@ -8768,6 +8777,15 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     .iter()
                     .map(|task| task.task_id.clone())
                     .collect();
+                let mut modal_redraw = false;
+                if let Some(modal) = app.active_modal.as_mut() {
+                    modal_redraw = modal.tick(&app.state, &ctx);
+                }
+                if modal_redraw {
+                    if let Some(modal) = app.active_modal.as_ref() {
+                        modal.draw(&app.buf, &app.state, &ctx, renderer);
+                    }
+                }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
                 if old_ids != new_ids || (idle && !new_ids.is_empty()) {
                     if idle {
@@ -24559,6 +24577,7 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
             }
         }
         "use_skill" => get_str("name").unwrap_or_default(),
+        "wait" => String::new(),
         "task_ctl" | "taskctl" => {
             let action = get_str("action").unwrap_or_default().to_ascii_lowercase();
             let task_id = get_str("task_id").unwrap_or_default();

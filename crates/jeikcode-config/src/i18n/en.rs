@@ -1528,5 +1528,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::TaskKindPromoted => "foreground".into(),
         Msg::TaskKindDetached => "background".into(),
         Msg::CacheEstimateMarker => "est".into(),
+        Msg::CmdDescTokens => "Show detailed token and context usage".into(),
+        Msg::TokensModalTitle => "Token & context usage".into(),
+        Msg::TokensModalHint => "↑/↓ scroll · PgUp/PgDn page · Esc close".into(),
     }
 }

@@ -340,6 +340,9 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TaskKindPromoted => "передний план".into(),
         Msg::TaskKindDetached => "фон".into(),
         Msg::CacheEstimateMarker => "оценка".into(),
+        Msg::CmdDescTokens => "Показать подробное использование токенов и контекста".into(),
+        Msg::TokensModalTitle => "Использование токенов и контекста".into(),
+        Msg::TokensModalHint => "↑/↓ прокрутка · PgUp/PgDn страница · Esc закрыть".into(),
         _ => super::en::en(msg),
     }
 }

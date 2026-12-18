@@ -193,7 +193,7 @@ impl CodeExploreTool {
         // directory signature changes.
         let dt = DynamicThesaurus::new();
         // Fork channel bootstrap: on first run, seed the user config dir with
-        // this fork's bundled thesaurus + builtin-tools list. Idempotent —
+        // this fork's bundled thesaurus assets. Idempotent —
         // existing files are not overwritten here. Bundled-file updates,
         // including `.codegraphignore`, are offered by config sync as checked diffs.
         seed_fork_defaults();
@@ -245,9 +245,8 @@ fn thesaurus_dir_signature(dirs: &[PathBuf]) -> u64 {
     h.finish()
 }
 
-/// Seed this fork's bundled defaults (thesaurus dictionaries + builtin-tools
-/// list + mcp.json + .codegraphignore) into the user config dir, once per
-/// file. An existing file is left untouched. Later edits to those assets,
+/// Seed this fork's bundled defaults (thesaurus dictionaries + mcp.json +
+/// .codegraphignore) into the user config dir, once per file. An existing file is left untouched. Later edits to those assets,
 /// including `.codegraphignore`, show up in config sync as checked file diffs.
 fn seed_fork_defaults() {
     let dir = crate::paths::config_dir();
@@ -273,11 +272,6 @@ fn seed_fork_defaults() {
         if let Some(embedded) = THESAURUS_ASSETS.get(name) {
             let _ = std::fs::write(&dest, embedded);
         }
-    }
-    // builtin-tools catalog (which tool names may enter no_fold_tools).
-    let tools_dest = dir.join("builtin-tools.txt");
-    if !tools_dest.exists() {
-        let _ = std::fs::write(&tools_dest, BUILTIN_TOOLS_ASSET);
     }
     // mcp.json — empty default MCP server map; users add servers themselves.
     // Only seeded when the user has no mcp.json.
@@ -365,10 +359,6 @@ static THESAURUS_ASSETS: std::sync::LazyLock<
     );
     m
 });
-
-/// Bundled builtin-tools catalog (what tool names may be whitelisted in
-/// `[tools.tool_output] no_fold_tools`), embedded for first-run seeding.
-static BUILTIN_TOOLS_ASSET: &str = include_str!("../../assets/builtin-tools.txt");
 
 /// Bundled empty default MCP server map (`{"mcpServers":{}}`),
 /// seeded as `~/.jeikcode/mcp.json` on first run (never overwrites existing).
