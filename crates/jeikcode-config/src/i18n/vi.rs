@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
@@ -1050,8 +1050,28 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             let plural = if messages == 1 { "" } else { "" };
             format!("Đã thu gọn · đã tóm tắt {} tin nhắn{} · ~{}→~{} tok", messages, plural, before, after).into()
         }
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("Đã gấp đầu ra công cụ · tiết kiệm ~{} tok", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("Đã gấp đầu ra công cụ ({}) · tiết kiệm ~{} tok", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "bộ đệm lạnh nhàn rỗi, gấp miễn phí",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "tiền nén thất bại, kích hoạt gấp kỹ thuật",
+            CompactFoldReason::MaxWatermark => "đạt mức nước tối đa, gấp kỹ thuật khẩn cấp",
+            CompactFoldReason::ColdWatermark => "bộ đệm lạnh đạt mức nước, gấp kỹ thuật",
+            CompactFoldReason::Threshold => "đạt ngưỡng nén, gấp kỹ thuật",
+            CompactFoldReason::Suppressed => "tóm tắt bị tạm khóa, dùng gấp kỹ thuật",
+            CompactFoldReason::SummaryFailed =>
+                "tóm tắt thất bại, quay về gấp đầu ra công cụ",
+            CompactFoldReason::SummaryTimedOut =>
+                "tóm tắt quá thời gian, quay về gấp đầu ra công cụ",
+            CompactFoldReason::ManualFallback =>
+                "nén thủ công không có gì để tóm tắt, quay về gấp đầu ra công cụ",
+            CompactFoldReason::OverflowFold => "tràn ngữ cảnh, gấp đầu ra công cụ khẩn cấp",
+            CompactFoldReason::OverflowTruncate => "tràn ngữ cảnh, cắt bớt tin nhắn quá dài",
+        }
+        .into(),
         Msg::CompactThresholdStatus { summary, effective, path } =>
             format!(
                 "  Ngưỡng tự động thu gọn: {summary}\n  \

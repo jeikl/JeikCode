@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
@@ -1070,8 +1070,23 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CompactingSlow => "正在压缩…（较慢）".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("已压缩 · 摘要 {} 条 · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("已折叠工具输出 · 节省 ~{} tok", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("已折叠工具输出（{}） · 节省 ~{} tok", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "冷缓存闲置，免费预折叠",
+            CompactFoldReason::PrecomputeUnavailable => "预压缩失败，触发工程折叠",
+            CompactFoldReason::MaxWatermark => "达到最大水位，触发紧急工程折叠",
+            CompactFoldReason::ColdWatermark => "冷缓存达到水位，触发工程折叠",
+            CompactFoldReason::Threshold => "达到压缩线，触发工程折叠",
+            CompactFoldReason::Suppressed => "摘要接口被抑制，改用工程折叠",
+            CompactFoldReason::SummaryFailed => "摘要失败，回退工具输出折叠",
+            CompactFoldReason::SummaryTimedOut => "摘要超时，回退工具输出折叠",
+            CompactFoldReason::ManualFallback => "手动压缩无可摘要轮次，回退工具输出折叠",
+            CompactFoldReason::OverflowFold => "上下文溢出，紧急折叠工具输出",
+            CompactFoldReason::OverflowTruncate => "上下文溢出，截断超长消息",
+        }.into(),
         Msg::CompactThresholdStatus { summary, effective, path } =>
             format!(
                 "  自动压缩阈值：{summary}\n  \

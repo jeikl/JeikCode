@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,29 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "جارٍ الضغط… (بطيء)".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("تم الضغط · تم تلخيص {} رسالة · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("تم طيّ مخرجات الأداة · توفير ~{} tok", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("تم طيّ مخرجات الأداة ({}) · توفير ~{} tok", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "ذاكرة مؤقتة باردة خاملة، طي مجاني",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "فشل الضغط المسبق، تم تفعيل الطي الهندسي",
+            CompactFoldReason::MaxWatermark => "بلغ الحد الأقصى للماء، طي هندسي طارئ",
+            CompactFoldReason::ColdWatermark => "بلغت الذاكرة الباردة الحد، طي هندسي",
+            CompactFoldReason::Threshold => "بلغ حد الضغط، طي هندسي",
+            CompactFoldReason::Suppressed => "تم كبت الملخص، استخدام الطي الهندسي",
+            CompactFoldReason::SummaryFailed =>
+                "فشل الملخص، الرجوع إلى طي مخرجات الأدوات",
+            CompactFoldReason::SummaryTimedOut =>
+                "انتهت مهلة الملخص، الرجوع إلى طي مخرجات الأدوات",
+            CompactFoldReason::ManualFallback =>
+                "لا يوجد ما يمكن تلخيصه في الضغط اليدوي، الرجوع إلى طي مخرجات الأدوات",
+            CompactFoldReason::OverflowFold =>
+                "تجاوز السياق، طي مخرجات الأدوات بشكل طارئ",
+            CompactFoldReason::OverflowTruncate => "تجاوز السياق، اقتطاع الرسائل الطويلة",
+        }
+        .into(),
         Msg::AgentRetryEmpty { attempt, max, wait } => if wait > 0 {
             format!("أعاد النموذج استجابة فارغة، ستتم إعادة المحاولة خلال {wait} ثانية ({attempt}/{max})…")
         } else {

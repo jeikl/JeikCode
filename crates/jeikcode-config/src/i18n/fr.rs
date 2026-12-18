@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,31 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "Compactage… (lent)".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("Compacté · {} message(s) résumé(s) · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("Sortie d'outil repliée · ~{} tok économisés", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("Sortie d'outil repliée ({}) · ~{} tok économisés", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "cache froide inactive, repliement gratuit",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "pré-compression échouée, repliement technique déclenché",
+            CompactFoldReason::MaxWatermark =>
+                "seuil maximal atteint, repliement technique d'urgence",
+            CompactFoldReason::ColdWatermark => "cache froide au seuil, repliement technique",
+            CompactFoldReason::Threshold => "seuil de compression atteint, repliement technique",
+            CompactFoldReason::Suppressed => "résumé bloqué, repliement technique utilisé",
+            CompactFoldReason::SummaryFailed =>
+                "échec du résumé, retour au repliement des sorties d'outil",
+            CompactFoldReason::SummaryTimedOut =>
+                "délai du résumé dépassé, retour au repliement des sorties d'outil",
+            CompactFoldReason::ManualFallback =>
+                "compression manuelle sans contenu à résumer, repliement des sorties d'outil",
+            CompactFoldReason::OverflowFold =>
+                "dépassement du contexte, repliement d'urgence des sorties d'outil",
+            CompactFoldReason::OverflowTruncate =>
+                "dépassement du contexte, messages trop longs tronqués",
+        }
+        .into(),
         Msg::AgentRetryEmpty { attempt, max, wait } => if wait > 0 {
             format!("Le modèle a renvoyé une réponse vide, nouvelle tentative dans {wait}s ({attempt}/{max})…")
         } else {

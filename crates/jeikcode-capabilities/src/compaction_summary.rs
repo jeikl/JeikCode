@@ -82,6 +82,22 @@ pub(super) enum SummarizeFailure {
     NoProvider,
 }
 
+impl SummarizeFailure {
+    /// 观测日志用：稳定类别标签 + 可读细节。
+    pub(super) fn log_kind(&self) -> (&'static str, String) {
+        match self {
+            Self::Cancelled => ("cancelled", String::new()),
+            Self::TimedOut => ("timed_out", String::new()),
+            Self::Degenerate => ("degenerate", String::new()),
+            Self::ProviderSuppressed { tier, message } => {
+                ("provider_suppressed", format!("{tier:?}: {message}"))
+            }
+            Self::ProviderTransient { message } => ("provider_transient", message.clone()),
+            Self::NoProvider => ("no_provider", String::new()),
+        }
+    }
+}
+
 /// 摘要执行成功产物与度量快照。
 #[derive(Debug, Clone)]
 pub(super) struct SummarizeSuccess {

@@ -1,3 +1,33 @@
+use serde::{Deserialize, Serialize};
+
+/// 仅原地折叠/截断（未摘除消息）时，紫线通知展示的原因标签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactFoldReason {
+    /// 冷缓存闲置 ≥5 分钟的免费预折叠。
+    ColdCache,
+    /// 标准水位处预压缩失败/未就绪，退到 Tier-1.5 工程折叠。
+    PrecomputeUnavailable,
+    /// 达到最大水位（95%）时的紧急工程折叠。
+    MaxWatermark,
+    /// 冷缓存达到水位时的工程折叠。
+    ColdWatermark,
+    /// 传统策略达到压缩线时的工程折叠。
+    Threshold,
+    /// 摘要接口被抑制后的工程折叠。
+    Suppressed,
+    /// 同步摘要失败后回退工具输出折叠。
+    SummaryFailed,
+    /// 同步摘要超时后回退工具输出折叠。
+    SummaryTimedOut,
+    /// 手动压缩无可摘要轮次，回退工具输出折叠。
+    ManualFallback,
+    /// 上下文溢出时的紧急工具输出折叠。
+    OverflowFold,
+    /// 上下文溢出时的超长消息截断。
+    OverflowTruncate,
+}
+
 /// Display-only classification of a default configuration change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSyncChange {
@@ -1356,7 +1386,11 @@ pub enum Msg<'a> {
     /// the `~` marker is added by the i18n format string, not by the caller.
     CompactMarkStub {
         saved: &'a str,
+        /// 本地化后的折叠原因；空串表示未分类（保留旧文案）。
+        reason: &'a str,
     },
+    /// 仅原地折叠/截断场景的原因文案。
+    CompactFoldReason(CompactFoldReason),
     /// Current auto-compaction threshold settings and config path (`/compact threshold`).
     CompactThresholdStatus {
         summary: &'a str,

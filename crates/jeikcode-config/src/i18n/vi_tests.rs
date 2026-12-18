@@ -780,7 +780,11 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
             before: "THAM_SO",
             after: "THAM_SO",
         },
-        Msg::CompactMarkStub { saved: "THAM_SO" },
+        Msg::CompactMarkStub {
+            saved: "THAM_SO",
+            reason: "THAM_SO",
+        },
+        Msg::CompactFoldReason(CompactFoldReason::PrecomputeUnavailable),
         Msg::CompactThresholdStatus {
             summary: "THAM_SO",
             effective: "THAM_SO",

@@ -2,6 +2,7 @@ use crate::provider::ChatOptions;
 use crate::stream::TokenUsage;
 use crate::tool::{ToolCall, ToolDef};
 use async_trait::async_trait;
+pub use jeikcode_config::i18n::CompactFoldReason;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 
@@ -2144,6 +2145,9 @@ pub struct CompactionMetrics {
     pub lookahead_skipped_fold: bool,
     pub max_watermark_takeover: bool,
     pub intra_turn_step_split: bool,
+    /// 仅原地折叠/截断（未摘除消息）时，紫线通知展示的原因标签。
+    #[serde(default)]
+    pub fold_reason: Option<CompactFoldReason>,
 }
 
 /// READ-ONLY view handed to a [`CompactionStrategy`]: a borrow of the current

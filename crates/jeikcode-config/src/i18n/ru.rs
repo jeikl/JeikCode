@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,34 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "Сжатие… (медленно)".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("Сжато · {} сообщ. суммировано · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("Вывод инструментов свёрнут · сэкономлено ~{} tok", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("Вывод инструментов свёрнут ({}) · сэкономлено ~{} tok", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "холодный кэш простаивает — бесплатное сворачивание",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "предсжатие не удалось, запущено техническое сворачивание",
+            CompactFoldReason::MaxWatermark =>
+                "достигнут максимальный уровень — аварийное техническое сворачивание",
+            CompactFoldReason::ColdWatermark =>
+                "холодный кэш достиг уровня — техническое сворачивание",
+            CompactFoldReason::Threshold =>
+                "достигнут порог сжатия — техническое сворачивание",
+            CompactFoldReason::Suppressed =>
+                "суммирование подавлено — используется техническое сворачивание",
+            CompactFoldReason::SummaryFailed =>
+                "суммирование не удалось — откат к сворачиванию вывода инструментов",
+            CompactFoldReason::SummaryTimedOut =>
+                "тайм-аут суммирования — откат к сворачиванию вывода инструментов",
+            CompactFoldReason::ManualFallback =>
+                "при ручном сжатии нечего суммировать — откат к сворачиванию вывода инструментов",
+            CompactFoldReason::OverflowFold =>
+                "переполнение контекста — аварийное сворачивание вывода инструментов",
+            CompactFoldReason::OverflowTruncate =>
+                "переполнение контекста — обрезка слишком длинных сообщений",
+        }
+        .into(),
         Msg::AgentRetryEmpty { attempt, max, wait } => if wait > 0 {
             format!("Модель вернула пустой ответ, повтор через {wait}с ({attempt}/{max})…")
         } else {

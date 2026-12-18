@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
@@ -1091,8 +1091,30 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             let plural = if messages == 1 { "" } else { "s" };
             format!("Compacted · {} message{} summarized · ~{}→~{} tok", messages, plural, before, after).into()
         }
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("Tool output folded · saved ~{} tok", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("Tool output folded ({}) · saved ~{} tok", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "cold-cache idle free fold",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "precompute failed; engineering fold triggered",
+            CompactFoldReason::MaxWatermark =>
+                "max watermark reached; emergency engineering fold",
+            CompactFoldReason::ColdWatermark => "cold-cache watermark reached; engineering fold",
+            CompactFoldReason::Threshold => "compaction threshold reached; engineering fold",
+            CompactFoldReason::Suppressed => "summary suppressed; using engineering fold",
+            CompactFoldReason::SummaryFailed =>
+                "summary failed; falling back to tool-output fold",
+            CompactFoldReason::SummaryTimedOut =>
+                "summary timed out; falling back to tool-output fold",
+            CompactFoldReason::ManualFallback =>
+                "manual compact had nothing to summarize; fell back to tool-output fold",
+            CompactFoldReason::OverflowFold => "context overflow; emergency tool-output fold",
+            CompactFoldReason::OverflowTruncate =>
+                "context overflow; oversized messages truncated",
+        }
+        .into(),
         Msg::CompactThresholdStatus { summary, effective, path } =>
             format!(
                 "  Auto-compaction threshold: {summary}\n  \

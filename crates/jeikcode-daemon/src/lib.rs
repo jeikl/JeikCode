@@ -18054,6 +18054,7 @@ mod chat_event_type_tests {
                     committed: false,
                     estimated_tokens_before: 30,
                     estimated_tokens_after: 30,
+                    fold_reason: None,
                     committed_snapshot: None,
                 }),
             },

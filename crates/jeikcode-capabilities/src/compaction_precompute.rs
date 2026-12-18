@@ -107,6 +107,21 @@ pub fn invalidate_precompute_sidecar_if_stale_at(
     if still_valid {
         return false;
     }
+    tracing::warn!(
+        session_id = precompact_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".precompact.json"))
+            .unwrap_or("-"),
+        ts_ms = super::compaction_now_ms(),
+        lifecycle = "precompute_invalidated",
+        status = "invalidated",
+        precompact_path = %precompact_path.display(),
+        messages = msgs.len(),
+        summarized_end = sidecar.summarized_end,
+        drain_to = sidecar.drain_to,
+        "compaction precompute sidecar on disk invalidated (bounds or fingerprint mismatch)"
+    );
     let _ = std::fs::remove_file(precompact_path);
     if let (Some(dir), Some(aid)) = (archive_dir, sidecar.artifact_id.as_deref()) {
         let store = ArtifactStore::new(dir.to_path_buf());
@@ -562,6 +577,19 @@ impl PrecomputeRuntimeState {
         runtime_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     ) -> Arc<Self> {
         let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
+        if let Some(sc) = initial_saved.as_ref() {
+            tracing::info!(
+                session_id = session_id.as_deref().unwrap_or("-"),
+                ts_ms = super::compaction_now_ms(),
+                lifecycle = "precompute_restored",
+                status = "ready",
+                takeoff_at_ms = sc.created_ms,
+                drain_to = sc.drain_to,
+                summarized_end = sc.summarized_end,
+                summary_mode = %sc.summary_mode,
+                "compaction precompute sidecar restored from disk"
+            );
+        }
         let rt = Arc::new(Self {
             instance_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             precompute_path,
@@ -609,6 +637,15 @@ impl PrecomputeRuntimeState {
             let h = g.inflight.take().and_then(|f| f.join_handle);
             (saved, h)
         };
+        tracing::info!(
+            session_id = self.session_id.as_deref().unwrap_or("-"),
+            ts_ms = super::compaction_now_ms(),
+            lifecycle = "precompute_cancelled",
+            status = "cancelled",
+            had_saved = stale_saved.is_some(),
+            had_inflight = inflight_handle.is_some(),
+            "compaction precompute cancelled and purged"
+        );
         drop(inflight_handle);
         purge_sidecar_and_unpin(
             self.precompute_path.as_deref(),
@@ -620,10 +657,24 @@ impl PrecomputeRuntimeState {
     /// 取消当前在飞任务（保留合法已落盘侧文件，例如 User Stop 或 `Drop`）。
     pub(super) fn cancel_inflight_only(&self) {
         self.cancel_gate.cancel_all();
-        let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        g.generation = g.generation.saturating_add(1);
-        g.max_watermark_lock_broken = false;
-        g.inflight = None;
+        let (had_inflight, generation) = {
+            let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let had_inflight = g.inflight.is_some();
+            g.generation = g.generation.saturating_add(1);
+            g.max_watermark_lock_broken = false;
+            g.inflight = None;
+            (had_inflight, g.generation)
+        };
+        if had_inflight {
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = super::compaction_now_ms(),
+                lifecycle = "precompute_cancelled",
+                status = "cancelled",
+                generation,
+                "compaction precompute inflight cancelled"
+            );
+        }
     }
 
     /// 仅核验语义指纹；若因用户 edit/delete/rewind 失配，立即取消在飞、删除侧文件并 `unpin`。
@@ -641,6 +692,17 @@ impl PrecomputeRuntimeState {
                         == sc.semantic_fingerprint;
                 if !valid {
                     dirty = true;
+                    tracing::warn!(
+                        session_id = self.session_id.as_deref().unwrap_or("-"),
+                        ts_ms = super::compaction_now_ms(),
+                        lifecycle = "precompute_invalidated",
+                        status = "invalidated",
+                        kind = "saved_sidecar",
+                        summarized_end = sc.summarized_end,
+                        drain_to = sc.drain_to,
+                        messages = msgs.len(),
+                        "compaction precompute result invalidated (edited or rewound)"
+                    );
                     artifact_to_unpin = sc.artifact_id.clone();
                     g.saved = None;
                     g.held_discard_reason = Some("edited_or_rewound".to_string());
@@ -654,6 +716,17 @@ impl PrecomputeRuntimeState {
                         == inf.semantic_fingerprint;
                 if !valid {
                     dirty = true;
+                    tracing::warn!(
+                        session_id = self.session_id.as_deref().unwrap_or("-"),
+                        ts_ms = super::compaction_now_ms(),
+                        lifecycle = "precompute_invalidated",
+                        status = "invalidated",
+                        kind = "inflight_task",
+                        summarized_end = inf.summarized_end,
+                        drain_to = inf.drain_to,
+                        messages = msgs.len(),
+                        "compaction precompute inflight invalidated (edited or rewound)"
+                    );
                     cancel_tok = Some(inf.cancel.clone());
                     g.generation = g.generation.saturating_add(1);
                     g.max_watermark_lock_broken = false;

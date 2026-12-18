@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,26 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "압축 중…（느림）".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("압축됨 · {}개 요약 · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("도구 출력 접힘 · ~{} tok 절약", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("도구 출력 접힘 ({}) · ~{} tok 절약", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "콜드 캐시 유휴 무료 접기",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "사전 압축 실패, 엔지니어링 접기 실행",
+            CompactFoldReason::MaxWatermark => "최대 수위 도달, 긴급 엔지니어링 접기",
+            CompactFoldReason::ColdWatermark => "콜드 캐시 수위 도달, 엔지니어링 접기",
+            CompactFoldReason::Threshold => "압축 기준선 도달, 엔지니어링 접기",
+            CompactFoldReason::Suppressed => "요약이 억제되어 엔지니어링 접기로 전환",
+            CompactFoldReason::SummaryFailed => "요약 실패, 도구 출력 접기로 폴백",
+            CompactFoldReason::SummaryTimedOut => "요약 시간 초과, 도구 출력 접기로 폴백",
+            CompactFoldReason::ManualFallback =>
+                "수동 압축에 요약할 항목이 없어 도구 출력 접기로 폴백",
+            CompactFoldReason::OverflowFold => "컨텍스트 초과, 도구 출력 긴급 접기",
+            CompactFoldReason::OverflowTruncate => "컨텍스트 초과, 과도하게 긴 메시지 잘라내기",
+        }
+        .into(),
         Msg::AgentRetryEmpty { attempt, max, wait } => if wait > 0 {
             format!("모델이 빈 응답을 반환했습니다. {wait}초 후 재시도합니다({attempt}/{max})…")
         } else {

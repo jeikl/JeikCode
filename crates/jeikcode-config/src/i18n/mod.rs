@@ -16,7 +16,7 @@ mod zh_cn;
 mod zh_tw;
 
 pub use crate::locale::Locale;
-pub use messages::{ConfigSyncChange, Msg};
+pub use messages::{CompactFoldReason, ConfigSyncChange, Msg};
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -82,6 +82,7 @@ pub fn format_compaction_mark(
     removed_messages: usize,
     estimated_tokens_before: usize,
     estimated_tokens_after: usize,
+    fold_reason: Option<CompactFoldReason>,
 ) -> String {
     if removed_messages > 0 {
         let before = fmt_compaction_tokens(estimated_tokens_before);
@@ -95,7 +96,14 @@ pub fn format_compaction_mark(
     } else {
         let saved =
             fmt_compaction_tokens(estimated_tokens_before.saturating_sub(estimated_tokens_after));
-        t(Msg::CompactMarkStub { saved: &saved }).into_owned()
+        let reason = fold_reason
+            .map(|reason| t(Msg::CompactFoldReason(reason)).into_owned())
+            .unwrap_or_default();
+        t(Msg::CompactMarkStub {
+            saved: &saved,
+            reason: &reason,
+        })
+        .into_owned()
     }
 }
 
@@ -938,7 +946,10 @@ mod tests {
 
     #[test]
     fn compact_mark_stub_renders_saved_without_arrow() {
-        let s = crate::i18n::t(crate::i18n::Msg::CompactMarkStub { saved: "6.0K" });
+        let s = crate::i18n::t(crate::i18n::Msg::CompactMarkStub {
+            saved: "6.0K",
+            reason: "",
+        });
         assert!(s.contains("6.0K"), "saved figure missing: {s}");
         assert!(
             !s.contains('→'),
@@ -949,16 +960,77 @@ mod tests {
 
     #[test]
     fn format_compaction_mark_renders_drain_estimates() {
-        let s = format_compaction_mark(129, 42_900, 11_103);
+        let s = format_compaction_mark(129, 42_900, 11_103, None);
 
         assert!(s.contains("129") && s.contains("42.9K") && s.contains("11.1K"));
     }
 
     #[test]
     fn format_compaction_mark_renders_stub_savings() {
-        let s = format_compaction_mark(0, 42_900, 34_320);
+        let s = format_compaction_mark(0, 42_900, 34_320, None);
 
         assert!(s.contains("8.6K") && !s.contains('→'));
+    }
+
+    #[test]
+    fn format_compaction_mark_renders_fold_reason() {
+        let plain = format_compaction_mark(0, 42_900, 34_320, None);
+        let s = format_compaction_mark(
+            0,
+            42_900,
+            34_320,
+            Some(CompactFoldReason::PrecomputeUnavailable),
+        );
+
+        assert!(s.contains("8.6K") && !s.contains('→'));
+        assert_ne!(s, plain, "fold reason must be visible in the notice");
+    }
+
+    #[test]
+    fn compact_fold_reasons_are_localized_in_every_locale() {
+        let reasons = [
+            CompactFoldReason::ColdCache,
+            CompactFoldReason::PrecomputeUnavailable,
+            CompactFoldReason::MaxWatermark,
+            CompactFoldReason::ColdWatermark,
+            CompactFoldReason::Threshold,
+            CompactFoldReason::Suppressed,
+            CompactFoldReason::SummaryFailed,
+            CompactFoldReason::SummaryTimedOut,
+            CompactFoldReason::ManualFallback,
+            CompactFoldReason::OverflowFold,
+            CompactFoldReason::OverflowTruncate,
+        ];
+        let locales = [
+            Locale::En,
+            Locale::Vi,
+            Locale::ZhCn,
+            Locale::ZhTw,
+            Locale::Ja,
+            Locale::Ko,
+            Locale::Ru,
+            Locale::Fr,
+            Locale::Es,
+            Locale::De,
+            Locale::Ar,
+        ];
+        for reason in reasons {
+            let en = t_with(Locale::En, Msg::CompactFoldReason(reason));
+            assert!(!en.is_empty(), "English fold reason missing: {reason:?}");
+            for locale in locales {
+                let localized = t_with(locale, Msg::CompactFoldReason(reason));
+                assert!(
+                    !localized.is_empty(),
+                    "{locale:?} fold reason missing: {reason:?}"
+                );
+                if locale != Locale::En {
+                    assert_ne!(
+                        localized, en,
+                        "{locale:?} must translate fold reason instead of falling back: {reason:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

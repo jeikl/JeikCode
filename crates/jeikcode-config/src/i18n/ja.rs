@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,29 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "圧縮中…（遅い）".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("圧縮済み · {} 件を要約 · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("ツール出力を折りたたみました · ~{} tok 節約", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("ツール出力を折りたたみました（{}） · ~{} tok 節約", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "コールドキャッシュのアイドルによる無料折りたたみ",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "事前圧縮に失敗したため強制折りたたみを実行",
+            CompactFoldReason::MaxWatermark => "最大水位に達したため緊急回避の折りたたみを実行",
+            CompactFoldReason::ColdWatermark =>
+                "コールドキャッシュが水位に達したため折りたたみを実行",
+            CompactFoldReason::Threshold => "圧縮ラインに達したため折りたたみを実行",
+            CompactFoldReason::Suppressed => "要約が抑制されたため強制折りたたみに切り替え",
+            CompactFoldReason::SummaryFailed =>
+                "要約に失敗したためツール出力の折りたたみへフォールバック",
+            CompactFoldReason::SummaryTimedOut =>
+                "要約がタイムアウトしたためツール出力の折りたたみへフォールバック",
+            CompactFoldReason::ManualFallback =>
+                "手動圧縮で要約対象がなくツール出力の折りたたみへフォールバック",
+            CompactFoldReason::OverflowFold => "コンテキスト溢れのためツール出力を緊急折りたたみ",
+            CompactFoldReason::OverflowTruncate => "コンテキスト溢れのため超長メッセージを切り詰め",
+        }
+        .into(),
         Msg::AgentRetryEmpty { attempt, max, wait } => if wait > 0 {
             format!("モデルが空の応答を返しました。{wait}秒後に再試行します（{attempt}/{max}）…")
         } else {

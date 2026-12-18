@@ -951,6 +951,8 @@ pub struct CompactionOutcome {
     pub committed: bool,
     pub estimated_tokens_before: usize,
     pub estimated_tokens_after: usize,
+    /// 仅原地折叠/截断（未摘除消息）时，紫线通知展示的原因标签。
+    pub fold_reason: Option<jeikcode_kernel::message::CompactFoldReason>,
     /// Exact candidate used for a committed manual compaction. For a session-bound
     /// runtime its durable checkpoint has already succeeded; ephemeral runtimes may
     /// also carry it so driver projections can converge on the live state.
@@ -1076,9 +1078,13 @@ pub async fn compact_snapshot_with_context(
         })
         .await;
     let consumed_precompute = plan.consumed_precompute;
+    let fold_reason = plan
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.fold_reason);
     let mutation = snapshot_mutation(&conversation, &plan);
     let report = conversation.apply_plan(plan, floor);
-    let outcome = CompactionOutcome::from_kernel(
+    let mut outcome = CompactionOutcome::from_kernel(
         trigger,
         report.epoch_after,
         report.removed,
@@ -1087,6 +1093,7 @@ pub async fn compact_snapshot_with_context(
         report.committed,
         Some(used_tokens as usize).filter(|tokens| *tokens > 0),
     );
+    outcome.fold_reason = fold_reason;
     let mutation = if report.committed {
         mutation
     } else {
@@ -1148,6 +1155,7 @@ impl CompactionOutcome {
             committed,
             estimated_tokens_before,
             estimated_tokens_after,
+            fold_reason: None,
             committed_snapshot: None,
         }
     }
@@ -8283,7 +8291,7 @@ fn handle_compaction_event(
             bytes_after,
             committed,
             snapshot,
-            metrics: _,
+            metrics,
         } => {
             compactions.finished(&trigger);
             let mut outcome = CompactionOutcome::from_kernel(
@@ -8295,6 +8303,7 @@ fn handle_compaction_event(
                 committed,
                 *observed_tokens,
             );
+            outcome.fold_reason = metrics.and_then(|metrics| metrics.fold_reason);
             outcome.committed_snapshot = snapshot.map(Arc::new);
             if committed {
                 *observed_tokens = Some(outcome.estimated_tokens_after);

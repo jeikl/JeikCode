@@ -7774,6 +7774,7 @@ mod tests {
                 committed: true,
                 estimated_tokens_before: 25,
                 estimated_tokens_after: 12,
+                fold_reason: None,
                 committed_snapshot: Some(std::sync::Arc::new(SessionSnapshot::new(vec![
                     kernel_message,
                 ]))),

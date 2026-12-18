@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,34 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "Komprimiere… (langsam)".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("Komprimiert · {} Nachricht(en) zusammengefasst · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("Tool-Ausgabe eingeklappt · ~{} tok gespart", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("Tool-Ausgabe eingeklappt ({}) · ~{} tok gespart", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "Kaltcache im Leerlauf, kostenloses Einklappen",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "Vorverdichtung fehlgeschlagen, technisches Einklappen ausgelöst",
+            CompactFoldReason::MaxWatermark =>
+                "Maximalwasserstand erreicht, technisches Notfall-Einklappen",
+            CompactFoldReason::ColdWatermark =>
+                "Kaltcache-Wasserstand erreicht, technisches Einklappen",
+            CompactFoldReason::Threshold =>
+                "Verdichtungsschwelle erreicht, technisches Einklappen",
+            CompactFoldReason::Suppressed =>
+                "Zusammenfassung unterdrückt, technisches Einklappen verwendet",
+            CompactFoldReason::SummaryFailed =>
+                "Zusammenfassung fehlgeschlagen, Rückfall auf Werkzeugausgabe-Einklappen",
+            CompactFoldReason::SummaryTimedOut =>
+                "Zeitüberschreitung der Zusammenfassung, Rückfall auf Werkzeugausgabe-Einklappen",
+            CompactFoldReason::ManualFallback =>
+                "manuelle Verdichtung ohne zusammenzufassenden Inhalt, Rückfall auf Werkzeugausgabe-Einklappen",
+            CompactFoldReason::OverflowFold =>
+                "Kontextüberlauf, Notfall-Einklappen der Werkzeugausgabe",
+            CompactFoldReason::OverflowTruncate =>
+                "Kontextüberlauf, überlange Nachrichten gekürzt",
+        }
+        .into(),
         Msg::AgentRetryEmpty { attempt, max, wait } => if wait > 0 {
             format!("Modell lieferte eine leere Antwort, neuer Versuch in {wait}s ({attempt}/{max})…")
         } else {

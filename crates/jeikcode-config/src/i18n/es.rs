@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,31 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "Compactando… (lento)".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("Compactado · {} mensaje(s) resumido(s) · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("Salida de herramienta plegada · ~{} tok ahorrados", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("Salida de herramienta plegada ({}) · ~{} tok ahorrados", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "caché frío inactivo, plegado gratuito",
+            CompactFoldReason::PrecomputeUnavailable =>
+                "precompresión fallida, plegado técnico activado",
+            CompactFoldReason::MaxWatermark =>
+                "nivel máximo alcanzado, plegado técnico de emergencia",
+            CompactFoldReason::ColdWatermark => "caché frío alcanzó el nivel, plegado técnico",
+            CompactFoldReason::Threshold => "umbral de compresión alcanzado, plegado técnico",
+            CompactFoldReason::Suppressed => "resumen suprimido, usando plegado técnico",
+            CompactFoldReason::SummaryFailed =>
+                "resumen fallido, vuelta al plegado de salidas de herramienta",
+            CompactFoldReason::SummaryTimedOut =>
+                "tiempo de resumen agotado, vuelta al plegado de salidas de herramienta",
+            CompactFoldReason::ManualFallback =>
+                "compresión manual sin nada que resumir, vuelta al plegado de salidas de herramienta",
+            CompactFoldReason::OverflowFold =>
+                "desbordamiento de contexto, plegado de emergencia de salidas de herramienta",
+            CompactFoldReason::OverflowTruncate =>
+                "desbordamiento de contexto, mensajes demasiado largos truncados",
+        }
+        .into(),
         Msg::AgentRetryEmpty { attempt, max, wait } => if wait > 0 {
             format!("El modelo devolvió una respuesta vacía, reintentando en {wait}s ({attempt}/{max})…")
         } else {

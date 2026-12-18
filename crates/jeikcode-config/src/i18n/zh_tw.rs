@@ -1,4 +1,4 @@
-use super::messages::Msg;
+use super::messages::{CompactFoldReason, Msg};
 use std::borrow::Cow;
 
 pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
@@ -130,8 +130,23 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactingSlow => "正在壓縮…（較慢）".into(),
         Msg::CompactMarkDrain { messages, before, after } =>
             format!("已壓縮 · 摘要 {} 條 · ~{}→~{} tok", messages, before, after).into(),
-        Msg::CompactMarkStub { saved } =>
+        Msg::CompactMarkStub { saved, reason } if reason.is_empty() =>
             format!("已摺疊工具輸出 · 節省 ~{} tok", saved).into(),
+        Msg::CompactMarkStub { saved, reason } =>
+            format!("已摺疊工具輸出（{}） · 節省 ~{} tok", reason, saved).into(),
+        Msg::CompactFoldReason(reason) => match reason {
+            CompactFoldReason::ColdCache => "冷快取閒置，免費預摺疊",
+            CompactFoldReason::PrecomputeUnavailable => "預壓縮失敗，觸發工程摺疊",
+            CompactFoldReason::MaxWatermark => "達到最大水位，觸發緊急工程摺疊",
+            CompactFoldReason::ColdWatermark => "冷快取達到水位，觸發工程摺疊",
+            CompactFoldReason::Threshold => "達到壓縮線，觸發工程摺疊",
+            CompactFoldReason::Suppressed => "摘要介面遭抑制，改用工程摺疊",
+            CompactFoldReason::SummaryFailed => "摘要失敗，回退工具輸出摺疊",
+            CompactFoldReason::SummaryTimedOut => "摘要逾時，回退工具輸出摺疊",
+            CompactFoldReason::ManualFallback => "手動壓縮無可摘要輪次，回退工具輸出摺疊",
+            CompactFoldReason::OverflowFold => "上下文溢位，緊急摺疊工具輸出",
+            CompactFoldReason::OverflowTruncate => "上下文溢位，截斷超長訊息",
+        }.into(),
         Msg::CompactThresholdStatus { summary, effective, path } =>
             format!(
                 "  自動壓縮閾值：{summary}\n  \

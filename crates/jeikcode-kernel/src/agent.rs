@@ -2770,6 +2770,40 @@ impl RunningAgent {
         }
         let mut post_compact_notice = None;
         if report.committed {
+            let (strategy, stage, summary_mode) = plan_metrics
+                .as_ref()
+                .map(|m| {
+                    (
+                        m.strategy.as_str(),
+                        m.stage.as_str(),
+                        m.summary_mode.as_str(),
+                    )
+                })
+                .unwrap_or(("", "", ""));
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = now_epoch_ms(),
+                lifecycle = "compaction_committed",
+                status = "succeeded",
+                trigger = ?trigger_for_event,
+                epoch = report.epoch_after,
+                removed = report.removed,
+                used_tokens,
+                ctx_window,
+                commit_ms = plan_metrics.as_ref().map(|m| m.commit_ms).unwrap_or(0),
+                bytes_before = report.bytes_before,
+                bytes_after = report.bytes_after,
+                strategy,
+                stage,
+                summary_mode,
+                cache_warm = plan_metrics.as_ref().map(|m| m.cache_warm).unwrap_or(false),
+                max_watermark_takeover = plan_metrics
+                    .as_ref()
+                    .is_some_and(|m| m.max_watermark_takeover),
+                held_hit = plan_metrics.as_ref().is_some_and(|m| m.held_hit),
+                fold_reason = ?plan_metrics.as_ref().and_then(|m| m.fold_reason),
+                "compaction committed"
+            );
             self.anchor_stale.store(true, Ordering::Relaxed);
             // 断电幂等：仅在主快照落盘与 `commit_prepared` 均成功后通知策略删侧文件并重置熔断。
             self.compaction.on_compaction_committed(consumed_precompute);
@@ -2785,6 +2819,7 @@ impl RunningAgent {
                 0
             };
             let event_id = format!("compact:epoch:{}", report.epoch_after);
+            let fold_reason = plan_metrics.as_ref().and_then(|m| m.fold_reason);
             let notice = SystemNotice {
                 part_id: format!("{event_id}:1:notice"),
                 event_id,
@@ -2792,7 +2827,12 @@ impl RunningAgent {
                 severity: NoticeSeverity::Info,
                 status: NoticeStatus::Settled,
                 revision: 1,
-                text: i18n::format_compaction_mark(report.removed, est_before, est_after),
+                text: i18n::format_compaction_mark(
+                    report.removed,
+                    est_before,
+                    est_after,
+                    fold_reason,
+                ),
                 anchor_message_id: pre_compact_anchor,
                 anchor_part_id: None,
                 turn_id: ctx.map(|c| c.turn_id),

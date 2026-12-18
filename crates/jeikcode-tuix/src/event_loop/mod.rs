@@ -20422,6 +20422,7 @@ fn handle_coding_runtime_event(
                                 outcome.removed_messages,
                                 outcome.estimated_tokens_before,
                                 outcome.estimated_tokens_after,
+                                outcome.fold_reason,
                             ),
                         ));
                         renderer.flush();
@@ -20521,6 +20522,7 @@ mod coding_runtime_event_tests {
             committed,
             estimated_tokens_before: 10_000,
             estimated_tokens_after: 2_500,
+            fold_reason: None,
             committed_snapshot: None,
         }
     }

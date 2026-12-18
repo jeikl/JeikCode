@@ -3298,7 +3298,8 @@ pub(crate) async fn run_native_headless(
                             jeikcode_config::i18n::format_compaction_mark(
                                 outcome.removed_messages,
                                 outcome.estimated_tokens_before,
-                                outcome.estimated_tokens_after
+                                outcome.estimated_tokens_after,
+                                outcome.fold_reason,
                             )
                         );
                     }

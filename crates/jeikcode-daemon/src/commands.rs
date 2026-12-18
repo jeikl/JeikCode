@@ -457,6 +457,7 @@ async fn exec_native_compact(
             compacted.outcome.removed_messages,
             compacted.outcome.estimated_tokens_before,
             compacted.outcome.estimated_tokens_after,
+            compacted.outcome.fold_reason,
         );
         notice_text = Some(mark.clone());
         let mgr = NativeSessionManager::with_root(mgr_root);
