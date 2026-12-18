@@ -1,5 +1,6 @@
 import { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { getPageZoom } from '../lib/pageZoom';
 
 export interface SelectOption<T extends string> {
   value: T;
@@ -54,11 +55,13 @@ export function Select<T extends string>({
   const toggleOpen = () => {
     if (disabled) return;
     if (!open && ref.current) {
+      // rect / bounds 为 :root CSS zoom 后的视觉坐标，换算回布局像素再与菜单高度阈值比较。
+      const zoom = getPageZoom() || 1.0;
       const rect = ref.current.getBoundingClientRect();
       const scrollParent = ref.current.closest('.system-settings-content, .modal-body, .modal-content');
       const bounds = scrollParent ? scrollParent.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
-      const spaceBelow = bounds.bottom - rect.bottom;
-      const spaceAbove = rect.top - bounds.top;
+      const spaceBelow = (bounds.bottom - rect.bottom) / zoom;
+      const spaceAbove = (rect.top - bounds.top) / zoom;
       setDropUp(spaceBelow < 220 && spaceAbove > spaceBelow);
     }
     setOpen((prev) => !prev);

@@ -132,20 +132,23 @@ export function ImageLightbox({ src, images, onNavigate, onClose }: ImageLightbo
     }
   }, [copying, src, t]);
 
-  // 右键菜单：点空白、滚轮、缩放窗口都关闭。
+  // 右键菜单：点空白、滚轮、缩放窗口或页面缩放变更都关闭。
   useEffect(() => {
     if (!menu) return;
     const closeOnOutside = (e: Event) => {
       if (menuRef.current?.contains(e.target as Node)) return;
       setMenu(null);
     };
+    const closeOnZoom = () => setMenu(null);
     window.addEventListener('pointerdown', closeOnOutside);
     window.addEventListener('resize', closeOnOutside);
     window.addEventListener('scroll', closeOnOutside, true);
+    window.addEventListener('jeikcode:zoom_change', closeOnZoom);
     return () => {
       window.removeEventListener('pointerdown', closeOnOutside);
       window.removeEventListener('resize', closeOnOutside);
       window.removeEventListener('scroll', closeOnOutside, true);
+      window.removeEventListener('jeikcode:zoom_change', closeOnZoom);
     };
   }, [menu]);
 

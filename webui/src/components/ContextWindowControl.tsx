@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { Select } from './Select';
 import { useT } from '../settings';
+import { anchoredDropdownCoords } from '../lib/menuPosition';
 
 /** 上下文窗口预设（计算机标准二进制 1024 进制：256K / 512K / 1M / 2M）。 */
 export const CONTEXT_WINDOW_PRESETS = [262144, 524288, 1048576, 2097152];
@@ -95,33 +96,35 @@ export function ContextWindowControl({
 
   useLayoutEffect(() => {
     if (!compact || !open) return;
-    // 用可见视口高度定位：移动端软键盘打开后 innerHeight 会缩短，
-    // 菜单据此向上收起或改到触发器上方，避免被键盘挡住。
+    // 菜单 portal 挂在 document.body 下，:root CSS zoom 会把 fixed 菜单的
+    // top/left 二次放大；统一交给 anchoredDropdownCoords 按页面缩放归一化，
+    // 同时用可见视口定位，移动端软键盘打开后自动向上收起避开遮挡。
     const place = () => {
       const rect = triggerRef.current?.getBoundingClientRect();
       if (!rect) return;
-      const width = Math.max(rect.width, 156);
       const visualViewport = window.visualViewport;
-      const viewportHeight = visualViewport ? visualViewport.height : window.innerHeight;
-      const viewportTop = visualViewport ? visualViewport.offsetTop : 0;
-      const menuHeight = 186;
-      const spaceBelow = viewportTop + viewportHeight - rect.bottom;
-      setPosition({
-        top: spaceBelow >= menuHeight || spaceBelow >= rect.top - viewportTop
-          ? rect.bottom + 4
-          : Math.max(viewportTop + 8, rect.top - menuHeight - 4),
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
-        width,
-      });
+      setPosition(
+        anchoredDropdownCoords(rect, {
+          menuHeight: 186,
+          minWidth: 156,
+          margin: 8,
+          viewportLeft: visualViewport ? visualViewport.offsetLeft : 0,
+          viewportTop: visualViewport ? visualViewport.offsetTop : 0,
+          viewportWidth: visualViewport ? visualViewport.width : window.innerWidth,
+          viewportHeight: visualViewport ? visualViewport.height : window.innerHeight,
+        }),
+      );
     };
     place();
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
+    window.addEventListener('jeikcode:zoom_change', place);
     window.visualViewport?.addEventListener('resize', place);
     window.visualViewport?.addEventListener('scroll', place);
     return () => {
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
+      window.removeEventListener('jeikcode:zoom_change', place);
       window.visualViewport?.removeEventListener('resize', place);
       window.visualViewport?.removeEventListener('scroll', place);
     };

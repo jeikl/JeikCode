@@ -2605,10 +2605,12 @@ export function Sidebar({
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
     window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('jeikcode:zoom_change', close);
     return () => {
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', close);
       window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('jeikcode:zoom_change', close);
     };
   }, [settingsMenuOpen]);
 
@@ -2827,10 +2829,12 @@ export function Sidebar({
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
     window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('jeikcode:zoom_change', close);
     return () => {
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', close);
       window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('jeikcode:zoom_change', close);
     };
   }, [skillsMenuOpen]);
 
@@ -2927,10 +2931,12 @@ export function Sidebar({
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
     window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('jeikcode:zoom_change', close);
     return () => {
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', close);
       window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('jeikcode:zoom_change', close);
     };
   }, [mcpMenuOpen]);
 
@@ -3244,13 +3250,15 @@ export function Sidebar({
   const renderMcpMenu = () => {
     if (!mcpMenuOpen || !mcpMenuPos) return null;
     const rows = (capabilities ?? []).filter((c) => c.kind === 'mcp');
+    // mcpMenuPos 已按页面缩放归一化，夹取右边界时视口宽度也必须使用同一坐标系。
+    const viewportWidth = (typeof window !== 'undefined' ? window.innerWidth : 400) / (getPageZoom() || 1.0);
     return createPortal(
       <div
         class="item-menu mcp-menu"
         ref={mcpMenuRef}
         style={{
           top: `${mcpMenuPos.top}px`,
-          left: `${Math.max(8, Math.min(mcpMenuPos.left, (typeof window !== 'undefined' ? window.innerWidth : 400) - 340))}px`,
+          left: `${Math.max(8, Math.min(mcpMenuPos.left, viewportWidth - 340))}px`,
           minWidth: `${Math.max(mcpMenuPos.width, 280)}px`,
         }}
       >

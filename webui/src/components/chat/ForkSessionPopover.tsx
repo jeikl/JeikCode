@@ -8,6 +8,7 @@ import {
 } from '../../api';
 import { deleteSessionCache } from '../../lib/sessionCache';
 import { stripExtendedPathPrefix } from '../../lib/displayPath';
+import { getPageZoom } from '../../lib/pageZoom';
 import { useT } from '../../settings';
 import { showToast } from '../Toast';
 import { WorkspaceSelector } from '../WorkspaceSelector';
@@ -164,45 +165,56 @@ export function ForkSessionPopover({
       return;
     }
     const updatePos = () => {
+      // 页面使用 :root CSS zoom：getBoundingClientRect / window 尺寸都是缩放后的视觉坐标，
+      // fixed 弹层的 top/left 会被 zoom 再次放大，需统一除以缩放比例换算回布局像素。
+      const zoom = getPageZoom() || 1.0;
       const popRect = popoverRef.current?.getBoundingClientRect();
-      const popW = popRect?.width || 560;
-      const popH = popRect?.height || 96;
+      const popW = popRect ? popRect.width / zoom : 560;
+      const popH = popRect ? popRect.height / zoom : 96;
       const pad = 12;
+      const vw = window.innerWidth / zoom;
+      const vh = window.innerHeight / zoom;
       if (!anchorEl) {
         setCoords({
-          top: Math.max(pad, Math.round((window.innerHeight - popH) / 2)),
-          left: Math.max(pad, Math.round((window.innerWidth - popW) / 2)),
+          top: Math.max(pad, Math.round((vh - popH) / 2)),
+          left: Math.max(pad, Math.round((vw - popW) / 2)),
         });
         return;
       }
       const rect = anchorEl.getBoundingClientRect();
+      const anchorLeft = rect.left / zoom;
+      const anchorRight = rect.right / zoom;
+      const anchorTop = rect.top / zoom;
+      const anchorBottom = rect.bottom / zoom;
       // 方向贴合：用户气泡向左展开（菜单栏靠右紧邻按钮）；模型回答与侧栏菜单向右展开（菜单栏靠左紧邻按钮）。
       let left: number;
       if (direction === 'left') {
-        const candidate = rect.left - popW - 8;
-        left = candidate >= pad ? candidate : Math.min(window.innerWidth - popW - pad, rect.right - popW);
+        const candidate = anchorLeft - popW - 8;
+        left = candidate >= pad ? candidate : Math.min(vw - popW - pad, anchorRight - popW);
       } else {
-        const candidate = rect.right + 8;
-        left = candidate + popW + pad <= window.innerWidth
+        const candidate = anchorRight + 8;
+        left = candidate + popW + pad <= vw
           ? candidate
-          : Math.max(pad, window.innerWidth - popW - pad);
+          : Math.max(pad, vw - popW - pad);
       }
-      left = Math.max(pad, Math.min(window.innerWidth - popW - pad, left));
+      left = Math.max(pad, Math.min(vw - popW - pad, left));
 
       // 为内置的 WorkspaceSelector 下拉留出适当下方余量（同时不越出视口）
-      const preferredTop = rect.top + (rect.height - popH) / 2;
+      const preferredTop = anchorTop + ((anchorBottom - anchorTop) - popH) / 2;
       const top = Math.max(
         pad,
-        Math.min(window.innerHeight - popH - pad, preferredTop),
+        Math.min(vh - popH - pad, preferredTop),
       );
       setCoords({ top, left });
     };
     updatePos();
     window.addEventListener('resize', updatePos);
     window.addEventListener('scroll', updatePos, true);
+    window.addEventListener('jeikcode:zoom_change', updatePos);
     return () => {
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('scroll', updatePos, true);
+      window.removeEventListener('jeikcode:zoom_change', updatePos);
     };
   }, [anchorEl, direction, isMobile]);
 

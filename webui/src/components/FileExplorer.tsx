@@ -795,7 +795,11 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
   useEffect(() => {
     const handleClose = () => setContextMenu(null);
     window.addEventListener('click', handleClose);
-    return () => window.removeEventListener('click', handleClose);
+    window.addEventListener('jeikcode:zoom_change', handleClose);
+    return () => {
+      window.removeEventListener('click', handleClose);
+      window.removeEventListener('jeikcode:zoom_change', handleClose);
+    };
   }, []);
 
   // 递归渲染树节点

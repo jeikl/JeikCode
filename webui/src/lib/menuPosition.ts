@@ -27,6 +27,25 @@ export interface AnchorRectLike {
   bottom: number;
 }
 
+export interface AnchoredDropdownOptions {
+  /** Estimated menu height, in zoom-normalized layout pixels. */
+  menuHeight: number;
+  /** Minimum menu width, in zoom-normalized layout pixels. */
+  minWidth?: number;
+  margin?: number;
+  zoom?: number;
+  viewportLeft?: number;
+  viewportTop?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+}
+
+export interface AnchoredDropdownCoords {
+  left: number;
+  top: number;
+  width: number;
+}
+
 export interface MenuPointOptions {
   /** Viewport edge padding, in the same (zoom-normalized) coordinate space. */
   margin?: number;
@@ -70,6 +89,44 @@ export function anchoredMenuCoords(
   return {
     left,
     top: Math.round((anchorRect.bottom + 4) / zoom),
+  };
+}
+
+/**
+ * Pure geometry: anchor a fixed dropdown below its trigger while normalizing
+ * root CSS `zoom` and respecting the visible viewport (including mobile
+ * `visualViewport` offsets when the soft keyboard pans the page).
+ */
+export function anchoredDropdownCoords(
+  anchorRect: AnchorRectLike,
+  options: AnchoredDropdownOptions,
+): AnchoredDropdownCoords {
+  const zoom = options.zoom || (getPageZoom() || 1.0);
+  const viewportWidth = (options.viewportWidth
+    ?? (typeof window !== 'undefined' ? window.innerWidth : 0)) / zoom;
+  const viewportHeight = (options.viewportHeight
+    ?? (typeof window !== 'undefined' ? window.innerHeight : 0)) / zoom;
+  const viewportLeft = (options.viewportLeft ?? 0) / zoom;
+  const viewportTop = (options.viewportTop ?? 0) / zoom;
+  const margin = options.margin ?? 8;
+  const anchorLeft = anchorRect.left / zoom;
+  const anchorTop = anchorRect.top / zoom;
+  const anchorBottom = anchorRect.bottom / zoom;
+  const width = Math.max(
+    (anchorRect.right - anchorRect.left) / zoom,
+    options.minWidth ?? 0,
+  );
+  const maxLeft = Math.max(viewportLeft + margin, viewportLeft + viewportWidth - width - margin);
+  const left = Math.max(viewportLeft + margin, Math.min(anchorLeft, maxLeft));
+  const spaceBelow = viewportTop + viewportHeight - anchorBottom;
+  const spaceAbove = anchorTop - viewportTop;
+  const top = spaceBelow >= options.menuHeight || spaceBelow >= spaceAbove
+    ? anchorBottom + 4
+    : Math.max(viewportTop + margin, anchorTop - options.menuHeight - 4);
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    width: Math.round(width),
   };
 }
 

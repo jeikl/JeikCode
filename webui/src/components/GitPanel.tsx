@@ -231,10 +231,12 @@ export function GitPanel({
     window.addEventListener('click', close);
     window.addEventListener('contextmenu', close);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('jeikcode:zoom_change', close);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('contextmenu', close);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('jeikcode:zoom_change', close);
     };
   }, [contextMenu]);
 
@@ -416,10 +418,12 @@ export function GitPanel({
     window.addEventListener('click', close);
     window.addEventListener('contextmenu', close);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('jeikcode:zoom_change', close);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('contextmenu', close);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('jeikcode:zoom_change', close);
     };
   }, [branchContextMenu]);
 
