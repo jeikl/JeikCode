@@ -18033,7 +18033,16 @@ mod chat_event_type_tests {
     #[test]
     fn native_steered_event_reaches_chat_projection() {
         let mut projector = ChatRuntimeProjector::default();
-        projector.current_message_id = Some("assistant-before-steer".into());
+        let _ = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::AssistantMessage {
+                message_id: "assistant-before-steer".into(),
+            },
+            "test-session",
+        );
+        let _ = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::TextDelta("before steer".into()),
+            "test-session",
+        );
         let events = projector.project_agent(
             jeikcode_kernel::event::AgentEvent::Steered {
                 count: 1,
