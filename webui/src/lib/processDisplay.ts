@@ -5,7 +5,7 @@
  * wire events, `origIdx` indices, or search/anchor identities.
  */
 
-import type { SystemEventMeta } from '../api.ts';
+import type { SystemEventKind, SystemEventMeta } from '../api.ts';
 import type { CanvasRecord } from './canvas/records.ts';
 import { textMatchesSearch, toolMatchesSearch } from './canvasSearch.ts';
 import { subtasksFromTaskArgs } from './subtasks.ts';
@@ -280,9 +280,35 @@ function pulseTaskSignature(meta: SystemEventMeta): string {
     .join('\u0000');
 }
 
+/** 已终结后台任务的系统事件类型：命中后蓝/绿后台计数不再计入该 task。 */
+const SETTLED_BACKGROUND_EVENT_KINDS: ReadonlySet<SystemEventKind> = new Set([
+  'task_completed',
+  'task_failed',
+  'hard_timeout',
+  'user_terminated',
+  'external_killed',
+  'daemon_restarted',
+]);
+
+function collectSettledTaskIds(
+  target: Set<string>,
+  meta: SystemEventMeta | undefined,
+): void {
+  if (!meta || !SETTLED_BACKGROUND_EVENT_KINDS.has(meta.kind)) return;
+  for (const task of meta.tasks) {
+    const taskId = task.task_id?.trim();
+    if (taskId) target.add(taskId);
+  }
+}
+
 export function summarizeProcessItems(
   items: ProcessItem[],
-  opts?: { isActiveGroupRunning?: boolean; pulseCountOverride?: number },
+  opts?: {
+    isActiveGroupRunning?: boolean;
+    pulseCountOverride?: number;
+    /** 跨组/跨轮已终结的 task_id；纯派生集合天然幂等，多任务同时结束无需共享可变计数器。 */
+    settledTaskIds?: ReadonlySet<string>;
+  },
 ): ProcessGroupSummary {
   const counts = new Map<ProcessCategory, number>();
   const firstSeenOrder: ProcessCategory[] = [];
@@ -307,17 +333,15 @@ export function summarizeProcessItems(
   let latestReasoningText = '';
   let latestPulseDetail = '';
 
-  // 已明确失败/超时的后台任务不再算作“成功进入后台”，避免折叠条同时出现
-  // 绿色/蓝色后台圆点与红色失败徽标。
-  const failedTaskIds = new Set<string>();
+  // 已完成/失败/超时/外部终止/用户取消/守护进程重启的后台任务都不再算作“仍在后台”，
+  // 对应蓝/绿计数不显示；仅 progress_pulse / hard_timeout_warning 等运行态仍计入。
+  const settledTaskIds = new Set<string>();
+  if (opts?.settledTaskIds) {
+    for (const taskId of opts.settledTaskIds) settledTaskIds.add(taskId);
+  }
   for (const item of items) {
-    if (
-      item.kind === 'system_event' &&
-      (item.systemEvent.kind === 'task_failed' || item.systemEvent.kind === 'hard_timeout')
-    ) {
-      for (const task of item.systemEvent.tasks) {
-        if (task.task_id) failedTaskIds.add(task.task_id);
-      }
+    if (item.kind === 'system_event') {
+      collectSettledTaskIds(settledTaskIds, item.systemEvent);
     }
   }
 
@@ -374,9 +398,9 @@ export function summarizeProcessItems(
       waitingApprovalCount += 1;
       activeRunningTool = tool;
     } else if (tool.status === 'promoted') {
-      if (!(tool.task_id && failedTaskIds.has(tool.task_id))) promotedCount += 1;
+      if (!(tool.task_id && settledTaskIds.has(tool.task_id.trim()))) promotedCount += 1;
     } else if (tool.status === 'detached') {
-      if (!(tool.task_id && failedTaskIds.has(tool.task_id))) detachedCount += 1;
+      if (!(tool.task_id && settledTaskIds.has(tool.task_id.trim()))) detachedCount += 1;
     } else if (tool.status === 'error') {
       errorCount += 1;
     } else if (tool.status === 'done') {
@@ -488,7 +512,7 @@ function clearRecoveredProcessGroupErrors(groups: ProcessGroupBlock[]): void {
 
 export function buildAssistantTurnSegment(
   entries: Array<{ msg: CanvasRecord; origIdx: number }>,
-  opts: { isLive: boolean; searchTrim: string },
+  opts: { isLive: boolean; searchTrim: string; settledTaskIds?: ReadonlySet<string> },
 ): AssistantTurnSegment {
   const firstEntry =
     entries.find((entry) => entry.msg.role === 'assistant') ?? entries[0]!;
@@ -500,6 +524,13 @@ export function buildAssistantTurnSegment(
   let pendingProcess: ProcessItem[] = [];
   let pendingOrigSet = new Set<number>();
   let groupOrdinal = 0;
+  const segmentSettledTaskIds = new Set<string>();
+  if (opts.settledTaskIds) {
+    for (const taskId of opts.settledTaskIds) segmentSettledTaskIds.add(taskId);
+  }
+  for (const entry of entries) {
+    collectSettledTaskIds(segmentSettledTaskIds, entry.msg.systemEvent);
+  }
 
   const flushPendingProcess = (isTrailingGroup: boolean) => {
     if (pendingProcess.length === 0) return;
@@ -549,6 +580,7 @@ export function buildAssistantTurnSegment(
     const keyBase = firstEntry.msg.id ?? `idx-${firstEntry.origIdx}`;
     const summary = summarizeProcessItems(items, {
       isActiveGroupRunning: isTrailingGroup && opts.isLive,
+      settledTaskIds: segmentSettledTaskIds,
     });
     blocks.push({
       kind: 'process_group',
@@ -681,6 +713,7 @@ export function buildAssistantTurnSegment(
       ? summarizeProcessItems(allProcessItems, {
           isActiveGroupRunning: opts.isLive && processGroups.some((g) => g.summary.isRunning),
           pulseCountOverride: totalPulseCount,
+          settledTaskIds: segmentSettledTaskIds,
         })
       : null;
   const hasSearchHitInProcess = processGroups.some((g) => g.hasSearchHit);
@@ -737,6 +770,10 @@ export function projectTimelineForKeyDetails(
   const out: TimelineProjectionItem[] = [];
   let pendingAssistants: Array<{ msg: CanvasRecord; origIdx: number }> = [];
   const searchTrim = (opts.searchTrim ?? '').trim().toLowerCase();
+  const visibleSettledTaskIds = new Set<string>();
+  for (const entry of visibleMessages) {
+    collectSettledTaskIds(visibleSettledTaskIds, entry.msg.systemEvent);
+  }
 
   const flushAssistants = () => {
     if (pendingAssistants.length === 0) return;
@@ -745,7 +782,13 @@ export function projectTimelineForKeyDetails(
       [...pendingAssistants].reverse().find((entry) => entry.msg.role === 'assistant') ??
       lastEntry;
     const isLive = opts.busy && lastAssistant.origIdx === opts.lastNonSystemIdx;
-    out.push(buildAssistantTurnSegment(pendingAssistants, { isLive, searchTrim }));
+    out.push(
+      buildAssistantTurnSegment(pendingAssistants, {
+        isLive,
+        searchTrim,
+        settledTaskIds: visibleSettledTaskIds,
+      }),
+    );
     pendingAssistants = [];
   };
 

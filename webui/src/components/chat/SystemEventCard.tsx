@@ -106,6 +106,7 @@ export function TaskCommandBar({
   rootId,
   rootRef,
   isActiveSearchMatch = false,
+  showKindDot = true,
 }: {
   task: SystemEventTaskRef;
   sessionId?: string;
@@ -119,6 +120,8 @@ export function TaskCommandBar({
   rootId?: string;
   rootRef?: (el: HTMLElement | null) => void;
   isActiveSearchMatch?: boolean;
+  /** 蓝/青绿后台类型点只用于仍在后台的任务；完成/失败/取消/重启等终态卡不再展示。 */
+  showKindDot?: boolean;
 }) {
   const t = useT();
   const taskActions = useTaskActions();
@@ -203,11 +206,13 @@ export function TaskCommandBar({
           {statusIcon}
         </span>
       )}
-      <span
-        class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
-        aria-hidden="true"
-        title={kindLabel}
-      />
+      {showKindDot && (
+        <span
+          class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
+          aria-hidden="true"
+          title={kindLabel}
+        />
+      )}
       <code class="system-event-command-text notranslate" translate={false} dir="auto">
         {highlightText(displayCommand, search)}
       </code>
@@ -316,6 +321,7 @@ export function SystemEventCard({
       .join('\n'),
   );
   const singleTask = meta.tasks.length === 1 ? meta.tasks[0]! : null;
+  const showKindDot = meta.kind === 'progress_pulse' || meta.kind === 'hard_timeout_warning';
 
   if (singleTask) {
     return (
@@ -331,6 +337,7 @@ export function SystemEventCard({
         rootId={msg.id}
         rootRef={cardRef}
         isActiveSearchMatch={isActiveSearchMatch}
+        showKindDot={showKindDot}
       />
     );
   }
@@ -395,6 +402,7 @@ export function SystemEventCard({
                   search={search}
                   showMetaPills
                   tone={tone}
+                  showKindDot={showKindDot}
                 />
               </div>
             ))}

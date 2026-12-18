@@ -655,8 +655,12 @@ test('Key Details folds all system_events into process_group and splits at repli
     'reply',
   ]);
   const g0 = turn.processGroups[0]!;
-  assert.equal(g0.summary.promotedCount, 1);
-  assert.equal(g0.summary.detachedCount, 1);
+  // job_1 已完成（同组 task_completed）、job_2 已失败（后续组 task_failed），
+  // 两者都不再是活跃后台任务，蓝/绿计数必须归零，避免与完成/失败图标并存。
+  assert.equal(g0.summary.promotedCount, 0);
+  assert.equal(g0.summary.detachedCount, 0);
+  assert.equal(turn.turnSummary?.promotedCount, 0);
+  assert.equal(turn.turnSummary?.detachedCount, 0);
   assert.equal(g0.summary.progressPulseCount, 1);
   assert.equal(g0.summary.systemEventCount, 1);
   assert.equal(g0.summary.completedEventCount, 1);
@@ -669,6 +673,114 @@ test('Key Details folds all system_events into process_group and splits at repli
   assert.equal(g1.summary.failedEventCount, 1);
   assert.deepEqual(g1.summary.rankedCategories, ['events']);
   assert.equal(shouldAutoOpenProcessGroup(g1), true);
+});
+
+test('terminal events decrement blue/green counters across groups and simultaneous finishes stay idempotent', () => {
+  const promotedTool = (id: string, taskId: string) => ({
+    kind: 'tool' as const,
+    tool: {
+      id,
+      name: 'run_command',
+      args: `{"command":"${id}"}`,
+      status: 'promoted' as const,
+      task_id: taskId,
+      background_kind: 'promoted_foreground' as const,
+    },
+  });
+  const detachedTool = (id: string, taskId: string) => ({
+    kind: 'tool' as const,
+    tool: {
+      id,
+      name: 'run_command',
+      args: `{"command":"${id}"}`,
+      status: 'detached' as const,
+      task_id: taskId,
+      background_kind: 'detached_service' as const,
+    },
+  });
+  const taskRef = (taskId: string, kind: 'promoted_foreground' | 'detached_service') => ({
+    task_id: taskId,
+    kind,
+    command: taskId,
+    duration_secs: 10,
+  });
+  const eventMsg = (
+    id: string,
+    kind:
+      | 'task_completed'
+      | 'task_failed'
+      | 'hard_timeout'
+      | 'user_terminated'
+      | 'external_killed'
+      | 'daemon_restarted'
+      | 'progress_pulse'
+      | 'hard_timeout_warning',
+    tasks: ReturnType<typeof taskRef>[],
+  ): { msg: CanvasRecord; origIdx: number } => ({
+    msg: {
+      role: 'user',
+      id,
+      systemEvent: { kind, tasks },
+      parts: [{ kind: 'text', text: id }],
+    },
+    origIdx: 0,
+  });
+
+  const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '多任务并发' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        promotedTool('fg_done_1', 'job_fg_done_1'),
+        promotedTool('fg_done_2', 'job_fg_done_2'),
+        promotedTool('fg_cancel', 'job_fg_cancel'),
+        promotedTool('fg_ext', 'job_fg_ext'),
+        promotedTool('fg_timeout', 'job_fg_timeout'),
+        promotedTool('fg_restart', 'job_fg_restart'),
+        promotedTool('fg_fail', 'job_fg_fail'),
+        promotedTool('fg_live', 'job_fg_live'),
+        detachedTool('bg_cancel', 'job_bg_cancel'),
+        detachedTool('bg_live', 'job_bg_live'),
+      ]),
+      origIdx: 1,
+    },
+    { msg: assistantRecord('m2', [{ kind: 'text', text: '先汇报一轮，再等待后台结束。' }]), origIdx: 2 },
+    eventMsg('ev_done_batch', 'task_completed', [
+      taskRef('job_fg_done_1', 'promoted_foreground'),
+      taskRef('job_fg_done_2', 'promoted_foreground'),
+    ]),
+    // 重复到达同一终态事件必须幂等，不能把计数减成负数。
+    eventMsg('ev_done_dup', 'task_completed', [taskRef('job_fg_done_1', 'promoted_foreground')]),
+    eventMsg('ev_fail', 'task_failed', [taskRef('job_fg_fail', 'promoted_foreground')]),
+    eventMsg('ev_timeout', 'hard_timeout', [taskRef('job_fg_timeout', 'promoted_foreground')]),
+    eventMsg('ev_user_stop', 'user_terminated', [
+      taskRef('job_fg_cancel', 'promoted_foreground'),
+      taskRef('job_bg_cancel', 'detached_service'),
+    ]),
+    eventMsg('ev_ext', 'external_killed', [taskRef('job_fg_ext', 'promoted_foreground')]),
+    eventMsg('ev_restart', 'daemon_restarted', [taskRef('job_fg_restart', 'promoted_foreground')]),
+    // 运行态事件不应回收仍在后台的任务。
+    eventMsg('ev_pulse', 'progress_pulse', [
+      taskRef('job_fg_live', 'promoted_foreground'),
+      taskRef('job_bg_live', 'detached_service'),
+    ]),
+    eventMsg('ev_warn', 'hard_timeout_warning', [taskRef('job_fg_live', 'promoted_foreground')]),
+  ];
+  msgs.forEach((entry, idx) => {
+    entry.origIdx = idx;
+  });
+
+  const projected = projectTimelineForKeyDetails(msgs, {
+    busy: false,
+    lastNonSystemIdx: 11,
+  });
+  const turn = projected[1];
+  assert.equal(turn?.kind, 'assistant_turn');
+  if (turn?.kind !== 'assistant_turn') return;
+  // 终态事件在后续分组到达，也必须回扣到最早启动后台任务的分组蓝/绿计数。
+  assert.equal(turn.processGroups[0]?.summary.promotedCount, 1);
+  assert.equal(turn.processGroups[0]?.summary.detachedCount, 1);
+  assert.equal(turn.turnSummary?.promotedCount, 1);
+  assert.equal(turn.turnSummary?.detachedCount, 1);
 });
 
 test('Key Details merges consecutive same-task progress_pulse blocks and counts pulses accurately', () => {

@@ -2275,6 +2275,9 @@ export function Chat({
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [dockLocateVersion, setDockLocateVersion] = useState(0);
   const taskHighlightTimerRef = useRef<number | null>(null);
+  // 非阻塞序号守卫（无互斥锁/无死锁风险）：多个任务同时结束时可能并发触发多次拉取，
+  // 只允许最新一次请求回写，避免旧响应晚到把已结束任务重新塞回蓝绿计数。
+  const sessionTasksRequestSeqRef = useRef<Map<string, number>>(new Map());
 
   const refreshSessionTasks = useCallback(async (targetSid?: string | null) => {
     const sid = targetSid ?? activeIdRef.current ?? sessionId;
@@ -2284,9 +2287,12 @@ export function Chat({
       setPulseIntervalSecs(null);
       return;
     }
+    const seq = (sessionTasksRequestSeqRef.current.get(sid) ?? 0) + 1;
+    sessionTasksRequestSeqRef.current.set(sid, seq);
     try {
       const res = await getSessionTasks(sid);
       if ((activeIdRef.current ?? sessionId) !== sid) return;
+      if (sessionTasksRequestSeqRef.current.get(sid) !== seq) return;
       setSessionTasks(res.tasks);
       setNextPulseAtMs(typeof res.next_pulse_at_ms === 'number' ? res.next_pulse_at_ms : null);
       setPulseIntervalSecs(typeof res.pulse_interval_secs === 'number' ? res.pulse_interval_secs : null);
@@ -2345,6 +2351,7 @@ export function Chat({
 
   useEffect(() => {
     setHighlightedTaskId(null);
+    sessionTasksRequestSeqRef.current.clear();
     if (!sessionId) {
       setSessionTasks([]);
       return;
@@ -2359,6 +2366,7 @@ export function Chat({
       window.removeEventListener('jeikcode:config-reloaded', onConfigReload);
     };
   }, [sessionId, refreshSessionTasks]);
+
   /** Last applied server snapshot stamp per session (daemon instance + revision). */
   const todoStampBySessionRef = useRef(new Map<string, RevisionStamp>());
   /** Last queue revision observed from `/chat/queue`; guards stale whole-list writes. */
