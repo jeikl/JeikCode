@@ -31,7 +31,6 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_RESULTS_CAP: usize = 2000;
-/// `glob` 单次返回字节软上限（16 KiB，防止超长路径列表灌爆上下文）。
 
 pub struct GlobTool {
     context_window: Arc<AtomicU32>,
@@ -139,7 +138,10 @@ impl Tool for GlobTool {
         // file look like it "does not exist". An absolute prefix in the pattern wins
         // over `path`; otherwise fall back to `path` (default: the working dir).
         let display_base = a.path.clone().unwrap_or_else(|| ".".to_string());
-        let (base, match_pattern) = match split_absolute_base(&a.pattern) {
+        let bare_directory = is_bare_directory_pattern(&a.pattern);
+        let absolute_split = split_absolute_base(&a.pattern);
+        let had_absolute = absolute_split.is_some();
+        let (base, match_pattern) = match absolute_split {
             Some((dir, rest)) => (dir, rest),
             None => {
                 let raw = a.path.clone().unwrap_or_else(|| ".".to_string());
@@ -165,9 +167,25 @@ impl Tool for GlobTool {
 
         // Normalize Windows backslashes so GlobBuilder doesn't treat `\` as an escape character.
         // Models often prefix a pattern with `./`; the walked relative path never has that prefix.
-        let normalized_pattern = normalize_match_pattern(&match_pattern);
+        let normalized = normalize_match_pattern(&match_pattern);
+        // A bare directory path (e.g. `src/`, `/abs/dir/`) lists that directory's direct
+        // children. The absolute form was already reduced to `*` by split_absolute_base;
+        // the relative form still ends in `/` and needs its trailing `*`.
+        let normalized_pattern = if bare_directory && !had_absolute && normalized != "*" {
+            format!("{}/*", normalized.trim_end_matches('/'))
+        } else {
+            normalized
+        };
         let has_separator = normalized_pattern.contains('/');
-        let fixed_max_depth = glob_fixed_max_depth(&normalized_pattern);
+        // A trailing separator on a glob (`*/`, `src/*/`) restricts it to directories;
+        // the walker appends `/` to directory candidates while matching.
+        let dir_only = normalized_pattern.ends_with('/');
+        let fixed_max_depth = if bare_directory && !has_separator {
+            // The bare absolute directory (or `.`/`./`) form lists the base's direct children.
+            Some(1)
+        } else {
+            glob_fixed_max_depth(&normalized_pattern)
+        };
 
         // 防线 2（N5②）：HARD_SKIP_DIRS 冲突 0ms 快纠偏（如 pattern 含 `.jeikcode/` 而 path 非该目录）。
         if let Some(redirect) = check_hard_skip_pattern_conflict(&normalized_pattern, &base, "glob")
@@ -213,6 +231,7 @@ impl Tool for GlobTool {
                 has_separator,
                 fixed_max_depth,
                 include_dirs,
+                dir_only,
                 include_ignored,
                 deadline,
                 Some(&cancel),
@@ -230,6 +249,7 @@ impl Tool for GlobTool {
                 if unescaped != match_pattern_clone {
                     let norm = normalize_match_pattern(&unescaped);
                     let has_sep = norm.contains('/');
+                    let retry_dir_only = norm.ends_with('/');
                     let retry_max_depth = glob_fixed_max_depth(&norm);
                     if let Ok(g) = GlobBuilder::new(&norm)
                         .literal_separator(true)
@@ -244,6 +264,7 @@ impl Tool for GlobTool {
                             has_sep,
                             retry_max_depth,
                             include_dirs,
+                            retry_dir_only,
                             include_ignored,
                             deadline,
                             Some(&cancel),
@@ -275,12 +296,15 @@ impl Tool for GlobTool {
                     if !is_file && !(include_dirs && is_dir) {
                         return true;
                     }
-                    let matched = if has_separator {
-                        let rel = path.strip_prefix(&base2).unwrap_or(path);
-                        matcher.is_match(rel)
-                    } else {
-                        matcher.is_match(entry.file_name())
-                    };
+                    let rel = path.strip_prefix(&base2).unwrap_or(path);
+                    let matched = matches_glob_entry(
+                        &matcher,
+                        rel,
+                        entry.file_name(),
+                        has_separator,
+                        dir_only,
+                        is_dir,
+                    );
                     if matched {
                         let mut shown =
                             crate::pathnorm::to_display(path.strip_prefix(&wd).unwrap_or(path));
@@ -458,6 +482,11 @@ impl Tool for GlobTool {
                                 rule(&hint.noise_source)
                             ));
                         }
+                        if dir_only {
+                            s.push_str(&format!(
+                                "\n[Pattern ends with '/' (directory-only), but glob returns files; use read(path=\"{display_base}\", offset=1) to inspect directory entries.]"
+                            ));
+                        }
                         s
                     }
                 };
@@ -623,6 +652,31 @@ fn glob_fixed_max_depth(normalized_pattern: &str) -> Option<usize> {
     Some(trimmed.split('/').count())
 }
 
+/// Match a discovered entry against the compiled pattern. Patterns without a
+/// separator match the basename recursively; patterns with a separator match
+/// the base-relative path. Directory-only patterns (trailing `/`) match a
+/// directory only when its relative path carries the trailing `/`.
+fn matches_glob_entry(
+    matcher: &globset::GlobMatcher,
+    rel: &Path,
+    file_name: &std::ffi::OsStr,
+    has_separator: bool,
+    dir_only: bool,
+    is_dir: bool,
+) -> bool {
+    if !has_separator {
+        return matcher.is_match(file_name);
+    }
+    if matcher.is_match(rel) {
+        return true;
+    }
+    if dir_only && is_dir {
+        let with_slash = format!("{}/", crate::pathnorm::to_display(rel));
+        return matcher.is_match(with_slash);
+    }
+    false
+}
+
 /// 执行并行文件系统遍历并搜集命中项（贯通 `cancel`、`max_depth` 与无路径敏感下限计数）
 #[allow(clippy::too_many_arguments)]
 fn run_glob_walk(
@@ -632,6 +686,7 @@ fn run_glob_walk(
     has_separator: bool,
     max_depth: Option<usize>,
     include_dirs: bool,
+    dir_only: bool,
     include_ignored: bool,
     deadline: Instant,
     cancel: Option<&tokio_util::sync::CancellationToken>,
@@ -690,12 +745,15 @@ fn run_glob_walk(
             // If pattern contains a path separator (e.g. "src/*.rs", "**/*.sh"), match the relative path.
             // If pattern does not contain any path separator (e.g. "*.sh", "*release*", "Cargo.toml"),
             // match against the file basename directly, enabling recursive auto-penetration across all subdirectories.
-            let matched = if has_separator {
-                let rel = path.strip_prefix(base).unwrap_or(path);
-                matcher.is_match(rel)
-            } else {
-                matcher.is_match(entry.file_name())
-            };
+            let rel = path.strip_prefix(base).unwrap_or(path);
+            let matched = matches_glob_entry(
+                matcher,
+                rel,
+                entry.file_name(),
+                has_separator,
+                dir_only,
+                is_dir,
+            );
 
             if matched {
                 // Display relative to the working dir for usable paths.
@@ -760,6 +818,14 @@ fn strip_glob_metachar_escapes(p: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// True when `pattern` is a literal path ending in a directory separator
+/// (e.g. `src/`, `/abs/dir/`, `~/proj/`): the pasted-directory form whose
+/// direct children are listed instead of matching nothing.
+fn is_bare_directory_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim_end_matches(['/', '\\']);
+    !trimmed.is_empty() && trimmed.len() < pattern.len() && !trimmed.contains(['*', '?', '[', '{'])
 }
 
 /// Drop a leading `./` (repeated) and turn `\` into `/`.
@@ -1006,12 +1072,90 @@ mod tests {
         // A model pastes a bare absolute directory path (trailing slash, no glob).
         let target = tempfile::tempdir().unwrap();
         std::fs::write(target.path().join("screenshare.jks"), "").unwrap();
+        std::fs::create_dir_all(target.path().join("nested")).unwrap();
+        std::fs::write(target.path().join("nested/deep.jks"), "").unwrap();
         let work = tempfile::tempdir().unwrap();
         let pattern = format!("{}/", target.path().display());
         let args = serde_json::json!({ "pattern": pattern }).to_string();
         let r = GlobTool::new().execute(&args, &ctx(work.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("screenshare.jks"), "{}", r.content);
+        assert!(
+            !r.content.contains("deep.jks"),
+            "trailing-slash directory listing must stay at direct children: {}",
+            r.content
+        );
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_wildcard_matches_directories_only() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("alpha/sub")).unwrap();
+        std::fs::create_dir_all(d.path().join("beta")).unwrap();
+        std::fs::write(d.path().join("root.txt"), "").unwrap();
+        std::fs::write(d.path().join("alpha/a.txt"), "").unwrap();
+        std::fs::write(d.path().join("beta/b.txt"), "").unwrap();
+
+        // Files-only default: a directory-only glob matches no files and explains why.
+        let files = GlobTool::new()
+            .execute(r#"{"pattern":"*/"}"#, &ctx(d.path()))
+            .await;
+        assert!(!files.is_error, "{}", files.content);
+        assert!(
+            files.content.contains("No files matching \"*/\""),
+            "{}",
+            files.content
+        );
+        assert!(
+            files.content.contains("directory-only"),
+            "zero-match must explain a trailing-slash pattern: {}",
+            files.content
+        );
+
+        // With include_dirs the trailing-slash glob matches directories, never descendants.
+        let dirs = GlobTool::new()
+            .execute(r#"{"pattern":"*/","include_dirs":true}"#, &ctx(d.path()))
+            .await;
+        assert!(!dirs.is_error, "{}", dirs.content);
+        assert!(dirs.content.contains("alpha/"), "{}", dirs.content);
+        assert!(dirs.content.contains("beta/"), "{}", dirs.content);
+        assert!(
+            !dirs.content.contains("alpha/a.txt") && !dirs.content.contains("alpha/sub"),
+            "top-level `*/` must not match nested entries: {}",
+            dirs.content
+        );
+
+        let nested_dirs = GlobTool::new()
+            .execute(
+                r#"{"pattern":"alpha/*/","include_dirs":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!nested_dirs.is_error, "{}", nested_dirs.content);
+        assert!(
+            nested_dirs.content.contains("alpha/sub/"),
+            "{}",
+            nested_dirs.content
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_bare_directory_lists_direct_children_only() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src/nested")).unwrap();
+        std::fs::write(d.path().join("src/top.rs"), "").unwrap();
+        std::fs::write(d.path().join("src/nested/deep.rs"), "").unwrap();
+
+        let r = GlobTool::new()
+            .execute(r#"{"pattern":"src/"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("src/top.rs"), "{}", r.content);
+        assert!(
+            !r.content.contains("nested/deep.rs"),
+            "bare directory pattern must list direct children only: {}",
+            r.content
+        );
     }
 
     #[tokio::test]
@@ -1308,7 +1452,9 @@ mod tests {
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
 
         // N4: 默认遵循 `.gitignore`（滤掉 secret.txt 与 .jeik/），普通有命中搜索不扫描 .jeikcode_store
-        let r = GlobTool::new().execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
+        let r = GlobTool::new()
+            .execute(r#"{"pattern":"*"}"#, &ctx(d.path()))
+            .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("keep.rs"), "{}", r.content);
         assert!(!r.content.contains("secret.txt"), "{}", r.content);
@@ -1372,9 +1518,8 @@ mod tests {
         assert!(props.get("require_prior_success").is_none());
         let priority_args = r#"{"pattern":"*.rs","priority":4}"#;
         assert_eq!(GlobTool::new().execution_priority(priority_args), 4);
-        assert!(
-            !GlobTool::new().require_prior_success(r#"{"pattern":"*.rs","require_prior_success":true}"#)
-        );
+        assert!(!GlobTool::new()
+            .require_prior_success(r#"{"pattern":"*.rs","require_prior_success":true}"#));
 
         // N5②: HARD_SKIP_DIRS 冲突 0ms 快纠偏
         let d = tempfile::tempdir().unwrap();
@@ -1465,7 +1610,9 @@ mod tests {
         std::fs::write(d.path().join("noise.txt"), "").unwrap();
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
 
-        let default = GlobTool::new().execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
+        let default = GlobTool::new()
+            .execute(r#"{"pattern":"*"}"#, &ctx(d.path()))
+            .await;
         assert!(default.content.contains("keep.rs"), "{}", default.content);
         assert!(
             !default.content.contains("noise.txt"),
