@@ -327,6 +327,64 @@ mod tests {
         assert_eq!(title, None);
         assert_eq!(body, "Just regular thinking without title");
     }
+
+    #[test]
+    fn latest_reasoning_single_line_tracks_latest_substantive_line() {
+        assert_eq!(
+            latest_reasoning_single_line(
+                "## 初步思路\n- 第一步读取配置\n- **第二步验证流式刷新效果**"
+            ),
+            "第二步验证流式刷新效果"
+        );
+        assert_eq!(
+            latest_reasoning_single_line(
+                "**Inspecting PR workflow**\n\nChecking   files now...\n\n"
+            ),
+            "Checking files now..."
+        );
+        assert_eq!(latest_reasoning_single_line("   \n\n"), "");
+        assert_eq!(latest_reasoning_single_line("-"), "-");
+    }
+}
+
+/// Normalize one reasoning line for the collapsed `+ Thought:` preview.
+/// Mirrors WebUI `latestReasoningSingleLine`: strip `^#+\s*` heading markers,
+/// `^[-*]\s+` list markers, `**` bold markers, then collapse whitespace.
+fn clean_reasoning_preview_line(raw: &str) -> String {
+    let mut line = raw.trim();
+    if line.starts_with('#') {
+        line = line.trim_start_matches('#').trim_start();
+    }
+    if let Some(rest) = line.strip_prefix('-').or_else(|| line.strip_prefix('*')) {
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            line = rest.trim_start();
+        }
+    }
+    let line = line.replace("**", "");
+    let mut out = String::with_capacity(line.len());
+    let mut pending_space = false;
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    out
+}
+
+/// Latest substantive single line from streaming/settled reasoning, matching
+/// the WebUI key-details collapsed row (`latestReasoningSingleLine`): blank
+/// lines are skipped and the LAST non-empty normalized line is returned.
+pub fn latest_reasoning_single_line(text: &str) -> String {
+    text.rsplit('\n')
+        .map(clean_reasoning_preview_line)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
 }
 
 /// Extracts a title from OpenAI/DeepSeek/Qwen style bolded thinking blocks like `**Inspecting PR workflow**\n\n<body>`.

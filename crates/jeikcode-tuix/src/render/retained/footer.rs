@@ -276,6 +276,106 @@ impl<W: Write + Send> RetainedRenderer<W> {
         rows
     }
 
+    /// WebUI `.chat-bottom-dock.has-both` parity: when the todo list and the
+    /// background-task panel are both active, split the available rule width
+    /// 50/50 with a 3-column divider (` │ `) instead of stacking them
+    /// vertically. Returns `None` (stacked fallback) when either panel is
+    /// absent/hidden or the terminal is too narrow for two readable columns.
+    pub(super) fn todo_task_side_by_side_widths(
+        &self,
+        rule_width: usize,
+    ) -> Option<(usize, usize)> {
+        if self.status.subtasks.is_some() || self.modal_panel_rows() > 0 {
+            return None;
+        }
+        let todo = self.status.todo.as_ref()?;
+        let tasks = self.status.tasks.as_ref()?;
+        if todo.items.is_empty() || tasks.rows.is_empty() {
+            return None;
+        }
+        const GAP: usize = 3; // " │ "
+        const MIN_COL: usize = 28;
+        if rule_width < MIN_COL * 2 + GAP {
+            return None;
+        }
+        let avail = rule_width - GAP;
+        let left = avail / 2;
+        Some((left, avail - left))
+    }
+
+    /// Height of the combined todo + background-task dock: side-by-side uses
+    /// `max` (keeping the todo panel's leading spacer), stacked uses `sum`.
+    fn combined_todo_task_rows(todo_rows: usize, task_rows: usize, side_by_side: bool) -> usize {
+        if side_by_side {
+            let spacer = usize::from(todo_rows >= 2);
+            spacer + (todo_rows - spacer).max(task_rows)
+        } else {
+            todo_rows + task_rows
+        }
+    }
+
+    /// Height contribution of the todo + background-task dock, mirroring
+    /// `paint_footer` for both stacked and side-by-side layouts.
+    pub(super) fn todo_task_panel_row_count(&self) -> usize {
+        let rule_width = (self.screen.width() as usize).saturating_sub(PAD_COL * 2);
+        let todo_rows = if self.status.subtasks.is_none() {
+            self.status
+                .todo
+                .as_ref()
+                .map(|t| self.todo_panel_row_count(t))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let task_rows = if self.modal_panel_rows() == 0 {
+            self.status
+                .tasks
+                .as_ref()
+                .map(|view| self.task_panel_row_count(view))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let side_by_side = self.todo_task_side_by_side_widths(rule_width).is_some();
+        Self::combined_todo_task_rows(todo_rows, task_rows, side_by_side)
+    }
+
+    /// Compose the todo panel (left) and background-task panel (right) into
+    /// one 50/50 row band separated by ` │ `. The todo panel's leading spacer
+    /// stays a full-width row above both columns so their headers align.
+    pub(super) fn build_todo_task_side_by_side_rows(
+        &self,
+        todo: &crate::render::TodoProgress,
+        tasks: &crate::render::TasksPanelView,
+        left_width: usize,
+        right_width: usize,
+    ) -> Vec<Vec<Cell>> {
+        let mut todo_rows = self.build_todo_rows(todo, left_width);
+        let leading_spacer = todo_rows.first().is_some_and(|row| row.is_empty());
+        if leading_spacer {
+            todo_rows.remove(0);
+        }
+        let task_rows = self.build_task_rows(tasks, right_width);
+        let body_len = todo_rows.len().max(task_rows.len());
+        let mut out = Vec::with_capacity(body_len + usize::from(leading_spacer));
+        if leading_spacer {
+            out.push(Vec::new());
+        }
+        let divider_style = self.style_for(Role::Muted);
+        let pad_style = CellStyle::default();
+        for i in 0..body_len {
+            let mut left = todo_rows.get(i).cloned().unwrap_or_default();
+            clamp_cell_row(&mut left, left_width);
+            Self::pad_row_to_width(&mut left, left_width, pad_style.clone());
+            push_str_cells(&mut left, " │ ", &divider_style);
+            let mut right = task_rows.get(i).cloned().unwrap_or_default();
+            clamp_cell_row(&mut right, right_width);
+            left.extend(right);
+            out.push(left);
+        }
+        out
+    }
+
     /// Number of rows the todo panel will occupy — mirrors `build_todo_rows`'
     /// row count without building cells (used by the footer height math).
     pub(super) fn todo_panel_row_count(&self, todo: &crate::render::TodoProgress) -> usize {
@@ -1317,18 +1417,18 @@ impl<W: Write + Send> RetainedRenderer<W> {
             .len()
     }
 
-    /// Paint the full footer into `self.screen`. Layout (top to bottom):
+    /// Paint the full footer into `self.screen`, bottom-docked to the viewport
+    /// (`footer_top = screen.height - total_rows`). Layout (top to bottom):
     ///
-    ///   rows 0..T:   todo panel (T = todo_rows, a standing view above input)
-    ///   row T:       top rule
-    ///   rows T+1..:  middle input lines (N = wrap_with_cursor line count)
-    ///   row T+1+N:   bottom rule
+    ///   pending messages / todo|process dock (optional top panels)
+    ///   top rule
+    ///   middle input lines (N = wrap_with_cursor line count)
+    ///   bottom rule
     ///   approval panel (A = approval_rows, compact action bar below the input)
     ///   attachments / menu (M = up to half screen height)
     ///   goal|loop row / status line (if any chrome)
     ///
-    /// `footer_top = screen.height - total_rows`; `rules_top = footer_top +
-    /// todo_rows`. Cursor parks at `(rules_top + 2 + cursor_row_in_middle,
+    /// Cursor parks at `(rules_top + 2 + cursor_row_in_middle,
     /// PAD_COL + 2 + cursor_col_in_row)` — 1-indexed at emit.
     pub(super) fn paint_footer(&mut self) {
         let w = self.screen.width() as usize;
@@ -1703,9 +1803,12 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             0
         };
+        let side_by_side_widths = self.todo_task_side_by_side_widths(rule_width);
+        let side_by_side = side_by_side_widths.is_some();
+        let todo_task_rows = Self::combined_todo_task_rows(todo_rows, task_rows, side_by_side);
         let pending_message_cells = self.build_pending_message_rows();
         let pending_message_rows = pending_message_cells.len();
-        let top_panel_rows = pending_message_rows + task_rows + subtask_rows + todo_rows;
+        let top_panel_rows = pending_message_rows + todo_task_rows + subtask_rows;
         // Cap the input-box height so a long paste / typed text can't grow the
         // footer past the screen (overflow). The full text stays in input_buf;
         // we render a scrolling window that keeps the cursor row visible. The
@@ -1759,17 +1862,15 @@ impl<W: Write + Send> RetainedRenderer<W> {
             hide_input_box,
         );
         let pad_style = CellStyle::default();
-        // Append-only: footer sits directly below the last body row,
-        // not pinned to the screen bottom. The VISIBLE body count is
-        // `body_lines.len() - scrolled_off` (rows before `scrolled_off`
-        // already promoted to native scrollback). When body+footer
-        // would exceed screen height, the cap kicks in and the footer
-        // pins to `h - total_rows` — the terminal's native scrollback
-        // absorbs any further body growth via the LF in
-        // `emit_body_line_inner`.
-        let visible_body_len = self.body_lines.len().saturating_sub(self.scrolled_off);
-        let body_rows_on_screen = visible_body_len.min(h.saturating_sub(total_rows));
-        let footer_top = body_rows_on_screen;
+        // Pin the footer/composer to the bottom edge of the viewport (WebUI
+        // bottom-docked composer parity). When the transcript is shorter than
+        // the available body area the blank rows sit above the composer
+        // instead of leaving an empty rectangle below the status row.
+        // `paint_body_into_cells` reserves the same `h - footer_rows` body
+        // height, so the top-anchored body and bottom-anchored footer never
+        // overlap; when the body overflows, `emit_body_line_inner` promotes
+        // rows via bottom-row LFs exactly as before.
+        let footer_top = h.saturating_sub(total_rows);
 
         // `!` shell mode: derived live from the buffer, so the purple treatment
         // arms/reverts with the leading `!` (no persistent mode state).
@@ -1808,12 +1909,6 @@ impl<W: Write + Send> RetainedRenderer<W> {
             .goal
             .as_ref()
             .map(|g| self.build_goal_row(g, rule_width));
-        let todo_cells: Vec<Vec<Cell>> = status_clone
-            .todo
-            .as_ref()
-            .filter(|_| status_clone.subtasks.is_none())
-            .map(|t| self.build_todo_rows(t, rule_width))
-            .unwrap_or_default();
         let subtask_cells: Vec<Vec<Cell>> = if approval_rows == 0 {
             status_clone
                 .subtasks
@@ -1823,14 +1918,41 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             Vec::new()
         };
-        let task_cells: Vec<Vec<Cell>> = if approval_rows == 0 {
-            status_clone
+        let (todo_cells, task_cells, side_by_side_cells): (
+            Vec<Vec<Cell>>,
+            Vec<Vec<Cell>>,
+            Vec<Vec<Cell>>,
+        ) = if let Some((left_width, right_width)) = side_by_side_widths {
+            let todo = status_clone
+                .todo
+                .as_ref()
+                .expect("side-by-side layout requires a todo panel");
+            let tasks = status_clone
                 .tasks
                 .as_ref()
-                .map(|view| self.build_task_rows(view, rule_width))
-                .unwrap_or_default()
+                .expect("side-by-side layout requires a task panel");
+            (
+                Vec::new(),
+                Vec::new(),
+                self.build_todo_task_side_by_side_rows(todo, tasks, left_width, right_width),
+            )
         } else {
-            Vec::new()
+            let todo = status_clone
+                .todo
+                .as_ref()
+                .filter(|_| status_clone.subtasks.is_none())
+                .map(|t| self.build_todo_rows(t, rule_width))
+                .unwrap_or_default();
+            let tasks = if approval_rows == 0 {
+                status_clone
+                    .tasks
+                    .as_ref()
+                    .map(|view| self.build_task_rows(view, rule_width))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (todo, tasks, Vec::new())
         };
         // Modal panel cells: approval OR user_input OR round_cap_panel (mutually
         // exclusive; approval wins, then user_input, then round_cap_panel).
@@ -2186,13 +2308,26 @@ impl<W: Write + Send> RetainedRenderer<W> {
             Self::pad_row_to_width(&mut padded, w, CellStyle::default());
             self.screen.draw_row(pending_top + i, 0, &padded);
         }
-        let task_top = pending_top + pending_message_rows;
-        for (i, row) in task_cells.into_iter().enumerate() {
-            let mut padded = row;
-            Self::pad_row_to_width(&mut padded, w, CellStyle::default());
-            self.screen.draw_row(task_top + i, 0, &padded);
+        let panels_top = pending_top + pending_message_rows;
+        if side_by_side {
+            for (i, row) in side_by_side_cells.into_iter().enumerate() {
+                let mut padded = row;
+                Self::pad_row_to_width(&mut padded, w, CellStyle::default());
+                self.screen.draw_row(panels_top + i, 0, &padded);
+            }
+        } else {
+            for (i, row) in task_cells.into_iter().enumerate() {
+                let mut padded = row;
+                Self::pad_row_to_width(&mut padded, w, CellStyle::default());
+                self.screen.draw_row(panels_top + i, 0, &padded);
+            }
         }
-        let subtask_top = task_top + task_rows;
+        let subtask_top = panels_top
+            + if side_by_side {
+                todo_task_rows
+            } else {
+                task_rows
+            };
         for (i, row) in subtask_cells.into_iter().enumerate() {
             let mut padded = row;
             Self::pad_row_to_width(&mut padded, w, CellStyle::default());
@@ -2510,26 +2645,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             0
         };
-        let todo_rows = if self.status.subtasks.is_none() {
-            self.status
-                .todo
-                .as_ref()
-                .map(|t| self.todo_panel_row_count(t))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let task_rows = if approval_rows == 0 {
-            self.status
-                .tasks
-                .as_ref()
-                .map(|view| self.task_panel_row_count(view))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let todo_task_rows = self.todo_task_panel_row_count();
         let pending_message_rows = self.build_pending_message_rows().len();
-        let top_panel_rows = pending_message_rows + task_rows + subtask_rows + todo_rows;
+        let top_panel_rows = pending_message_rows + todo_task_rows + subtask_rows;
         let attachment_rows = self.input_attachments.len();
         let command_output_rows = self.build_command_output_rows().len();
         // Cap the input height (mirrors paint_footer) so a long paste / typed
@@ -2615,24 +2733,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             0
         };
-        let todo_rows = if self.status.subtasks.is_none() {
-            self.status
-                .todo
-                .as_ref()
-                .map(|todo| self.todo_panel_row_count(todo))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let task_rows = if modal_rows == 0 {
-            self.status
-                .tasks
-                .as_ref()
-                .map(|view| self.task_panel_row_count(view))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let todo_task_rows = self.todo_task_panel_row_count();
         let reserved_rows = 1 // input top rule
             + 1 // at least one input row
             + 1 // input bottom rule
@@ -2641,9 +2742,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
             + self.max_menu_rows(h, 0)
             + status_rows
             + goal_rows
-            + task_rows
+            + todo_task_rows
             + subtask_rows
-            + todo_rows
             + modal_rows
             + self.build_command_output_rows().len();
         let available_rows = h.saturating_sub(reserved_rows);

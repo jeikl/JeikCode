@@ -720,6 +720,15 @@ pub struct RetainedRenderer<W: Write + Send> {
     reasoning_line_buf: String,
     /// True when the initial `+ Thought` header was rendered for the current reasoning segment.
     reasoning_header_emitted: bool,
+    /// Index into `body_lines` of the collapsed `+ Thought:` row created by
+    /// the latest `UiLine::ReasoningHeader`. `UiLine::ReasoningPreview`
+    /// rewrites that row in place while reasoning streams (WebUI key-details
+    /// parity). Adjusted on front drains and rebuilt by the resize reflow.
+    live_reasoning_row: Option<usize>,
+    /// Matching slot in `body_log` for the logged `ReasoningHeader`; preview
+    /// refreshes update it too so a resize reflow replays the latest preview
+    /// without growing the log.
+    live_reasoning_log_idx: Option<usize>,
     /// Markdown parser state (code-block tracking, table row
     /// buffering) passed to `crate::markdown::render_line` on each
     /// completed assistant line.

@@ -220,16 +220,55 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 }
             }
             UiLine::ReasoningHeader(title) => {
-                self.flush_assistant_remainder();
-                let style = self.style_bold(Role::ThinkingHeader);
-                let safe = scrub_controls(&title);
-                let label = if safe.is_empty() {
-                    "+ Thought".to_string()
+                // Do NOT flush the partial assistant line here: a model can
+                // interleave reasoning and body text within one round, and
+                // flushing split the in-flight line around the header
+                // ("进度检查" | + Thought | "：三条…"). Hard boundaries (tool
+                // calls, system-event cards, turn terminals) already flush the
+                // remainder before pushing their own row; same-round assistant
+                // fragments stay buffered and land as one paragraph after the
+                // header.
+                //
+                // Always exactly one row so live preview refreshes below can
+                // rewrite it without wrapping/scrolling the transcript.
+                let row = self.build_reasoning_header_row(&title);
+                self.push_body_row(row);
+                self.live_reasoning_row = Some(self.body_lines.len().saturating_sub(1));
+                // `log_body_event` just appended this ReasoningHeader as the
+                // newest log entry (none is logged while replaying).
+                self.live_reasoning_log_idx = if self.replaying {
+                    None
                 } else {
-                    format!("+ Thought: {safe}")
+                    self.body_log.len().checked_sub(1)
                 };
-                self.push_body_text(&label, &style);
                 self.reasoning_header_emitted = true;
+            }
+            UiLine::ReasoningPreview(title) => {
+                // Live refresh of the collapsed `+ Thought:` row: rewrite the
+                // row created by the latest `ReasoningHeader` in place. Never
+                // push a body row / never touch `assistant_line_buf`; the next
+                // 5ms coalesced flush repaints the changed cells via cell diff.
+                let Some(row_idx) = self.live_reasoning_row else {
+                    return;
+                };
+                if row_idx >= self.body_lines.len() {
+                    self.live_reasoning_row = None;
+                    return;
+                }
+                let row = self.build_reasoning_header_row(&title);
+                if self.body_lines[row_idx] == row {
+                    return;
+                }
+                self.body_lines[row_idx] = row;
+                if !self.replaying {
+                    if let Some(log_idx) = self.live_reasoning_log_idx {
+                        if let Some(UiLine::ReasoningHeader(prev)) =
+                            self.body_log.get_mut(log_idx)
+                        {
+                            *prev = title;
+                        }
+                    }
+                }
             }
             UiLine::ReasoningText(text) => {
                 let safe = scrub_controls(&text);
@@ -1251,6 +1290,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         self.message_marks.clear();
         self.assistant_line_buf.clear();
         self.reasoning_line_buf.clear();
+        self.live_reasoning_row = None;
+        self.live_reasoning_log_idx = None;
         self.md_state.reset();
         self.user_input_tail_compacted = false;
         self.force_continuous_body_projection = false;

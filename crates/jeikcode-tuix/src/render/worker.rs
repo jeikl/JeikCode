@@ -546,6 +546,7 @@ fn ui_line_tag(l: &UiLine) -> &'static str {
         UiLine::UserWithAttachments { .. } => "UserWithAttachments",
         UiLine::AssistantText(_) => "AssistantText",
         UiLine::ReasoningHeader(_) => "ReasoningHeader",
+        UiLine::ReasoningPreview(_) => "ReasoningPreview",
         UiLine::ReasoningText(_) => "ReasoningText",
         UiLine::AssistantLineBreak => "AssistantLineBreak",
         UiLine::ToolCall { .. } => "ToolCall",

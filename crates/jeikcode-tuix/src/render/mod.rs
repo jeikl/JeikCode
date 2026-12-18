@@ -53,6 +53,11 @@ pub enum UiLine {
     /// Collapsed thinking header (`+ Thought: …`). Always shown so the user
     /// can see that the model is thinking; the body stays behind Ctrl+O.
     ReasoningHeader(String),
+    /// In-place refresh of the active collapsed thinking header with the
+    /// latest single-line reasoning preview. Retained renderers rewrite the
+    /// row created by the latest `ReasoningHeader` without appending rows or
+    /// growing scrollback; plain/one-shot renderers ignore it.
+    ReasoningPreview(String),
     /// LLM reasoning/thinking content (displayed in gray/dimmed style)
     ReasoningText(String),
     AssistantLineBreak,

@@ -842,15 +842,23 @@ pub(crate) fn replay_session(
                         .filter(|s| !s.is_empty())
                     {
                         let (title, body) = crate::think::reasoning_summary(reasoning);
-                        let header = title.unwrap_or_else(|| {
-                            body.lines()
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .chars()
-                                .take(72)
-                                .collect()
-                        });
+                        // WebUI key-details parity: replayed folded headers use
+                        // the same latest-substantive-line preview as the live
+                        // streaming row (`latestReasoningSingleLine`).
+                        let latest = crate::think::latest_reasoning_single_line(reasoning);
+                        let header = if !latest.is_empty() {
+                            latest
+                        } else {
+                            title.unwrap_or_else(|| {
+                                body.lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .chars()
+                                    .take(72)
+                                    .collect()
+                            })
+                        };
                         if !header.is_empty() {
                             renderer.render(UiLine::ReasoningHeader(header.clone()));
                             state.upsert_process_entry(
@@ -1985,9 +1993,10 @@ mod tests {
         replay_session(&mut rec, &mut state, &session, false);
 
         assert!(
-            rec.lines
-                .iter()
-                .any(|line| matches!(line, UiLine::ReasoningHeader(h) if h.contains("Inspecting"))),
+            rec.lines.iter().any(|line| matches!(
+                line,
+                UiLine::ReasoningHeader(h) if h.contains("looking at a.rs")
+            )),
             "thinking header missing: {:?}",
             rec.lines
         );

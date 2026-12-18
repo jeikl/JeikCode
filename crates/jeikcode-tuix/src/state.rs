@@ -1200,17 +1200,18 @@ pub struct UiState {
     pub process_entries: Vec<ProcessEntry>,
     /// call_id → index in `process_entries` for updating a running tool entry.
     pub tool_process_index: std::collections::HashMap<String, usize>,
-    /// True after the first reasoning delta of a segment until its header is
-    /// flushed (we wait for a complete first line instead of freezing on a
-    /// tiny first chunk like "The").
-    pub reasoning_pending_header: bool,
-    /// True while the current reasoning segment is still open; any
-    /// non-reasoning event closes it so a later round in the same turn starts
-    /// a fresh ThinkingBlock (header/process entry) instead of being ignored.
+    /// True while the current reasoning segment is still open. Only hard
+    /// transcript barriers (tool calls/batches, notices, turn terminals,
+    /// user/steer echoes) close it — interleaved assistant text in the same
+    /// round keeps accumulating into the same block.
     pub reasoning_segment_open: bool,
-    /// Full accumulated reasoning text for the active segment (drives a stable
-    /// header summary + the process inspector body).
+    /// Full accumulated reasoning text for the active segment (drives the live
+    /// collapsed `+ Thought:` preview + the process inspector body).
     pub reasoning_accumulated: String,
+    /// Bytes of `reasoning_accumulated` already streamed to the verbose
+    /// `ReasoningText` body for this segment. Ctrl+O expand backfills only the
+    /// unseen tail (WebUI click-expand parity) without duplicating chunks.
+    pub reasoning_body_rendered_bytes: usize,
     pub reasoning_started_at: Option<std::time::Instant>,
     pub reasoning_entry_index: Option<usize>,
     /// Consecutive progress-pulse counts per task id (for structured cards).
@@ -1432,9 +1433,9 @@ impl UiState {
             task_board: Vec::new(),
             process_entries: Vec::new(),
             tool_process_index: std::collections::HashMap::new(),
-            reasoning_pending_header: false,
             reasoning_segment_open: false,
             reasoning_accumulated: String::new(),
+            reasoning_body_rendered_bytes: 0,
             reasoning_started_at: None,
             reasoning_entry_index: None,
             pulse_counts: std::collections::HashMap::new(),
@@ -1780,9 +1781,9 @@ impl UiState {
         // won't wrongly suppress its reason based on a prior turn's error line.
         self.turn_error_line_shown = false;
         self.turn_output_chars = 0;
-        self.reasoning_pending_header = false;
         self.reasoning_segment_open = false;
         self.reasoning_accumulated.clear();
+        self.reasoning_body_rendered_bytes = 0;
         self.reasoning_started_at = Some(now);
         self.reasoning_entry_index = None;
         self.pulse_counts.clear();
@@ -1832,9 +1833,9 @@ impl UiState {
         self.turn_output_chars = 0;
         self.turn_rendered_visible_text = false;
         self.turn_saw_reasoning = false;
-        self.reasoning_pending_header = false;
         self.reasoning_segment_open = false;
         self.reasoning_accumulated.clear();
+        self.reasoning_body_rendered_bytes = 0;
         self.reasoning_started_at = None;
         self.reasoning_entry_index = None;
         // Turn finished normally — no need to offer resubmit of the
@@ -1883,9 +1884,9 @@ impl UiState {
         self.turn_output_chars = 0;
         self.turn_rendered_visible_text = false;
         self.turn_saw_reasoning = false;
-        self.reasoning_pending_header = false;
         self.reasoning_segment_open = false;
         self.reasoning_accumulated.clear();
+        self.reasoning_body_rendered_bytes = 0;
         self.reasoning_started_at = None;
         self.reasoning_entry_index = None;
         self.subagent_activity = None;
@@ -1918,9 +1919,9 @@ impl UiState {
         self.task_board.clear();
         self.process_entries.clear();
         self.tool_process_index.clear();
-        self.reasoning_pending_header = false;
         self.reasoning_segment_open = false;
         self.reasoning_accumulated.clear();
+        self.reasoning_body_rendered_bytes = 0;
         self.reasoning_started_at = None;
         self.reasoning_entry_index = None;
         self.pulse_counts.clear();

@@ -246,6 +246,10 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                     let _ = writeln!(self.out, "+ Thought: {}", self.dg(&safe));
                 }
             }
+            UiLine::ReasoningPreview(_) => {
+                // Plain mode has no in-place row refresh; the initial
+                // `ReasoningHeader` already printed the thinking line.
+            }
             UiLine::ReasoningText(text) => {
                 // Display reasoning in gray/dimmed style
                 let _ = write!(

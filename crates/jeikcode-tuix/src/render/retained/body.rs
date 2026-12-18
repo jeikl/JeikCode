@@ -642,6 +642,10 @@ impl<W: Write + Send> RetainedRenderer<W> {
             // to native scrollback once `body_lines` exceeds
             // MAX_SCROLLBACK_ROWS ≫ visible cap).
             self.scrolled_off = self.scrolled_off.saturating_sub(drain);
+            // The live reasoning preview tracks a `body_lines` index too.
+            if let Some(idx) = self.live_reasoning_row {
+                self.live_reasoning_row = idx.checked_sub(drain);
+            }
             // welcome_line_count is also a front-anchored index; keep
             // it consistent or `reflow_welcome_prefix.splice(0..wlc)`
             // would later splice over non-welcome rows.
@@ -871,6 +875,31 @@ impl<W: Write + Send> RetainedRenderer<W> {
         for _ in 0..n {
             let _ = self.out.write_all(b"\n");
         }
+    }
+
+    /// Build the single-row collapsed thinking header (`  + Thought: …`).
+    /// Shared by `UiLine::ReasoningHeader` (create the row) and
+    /// `UiLine::ReasoningPreview` (refresh it in place). Always exactly one
+    /// terminal row: long previews are ellipsized at the content width so live
+    /// updates never wrap/scroll the transcript (WebUI's collapsed key-details
+    /// preview is likewise single-line ellipsis).
+    pub(super) fn build_reasoning_header_row(&self, title: &str) -> Vec<Cell> {
+        let style = self.style_bold(Role::ThinkingHeader);
+        let safe = scrub_controls(title);
+        let label = if safe.is_empty() {
+            "+ Thought".to_string()
+        } else {
+            format!("+ Thought: {safe}")
+        };
+        let w = (self.screen.width() as usize)
+            .saturating_sub(PAD_COL * 2)
+            .max(1);
+        let clipped = crate::width::truncate_with_ellipsis(&label, w);
+        let mut row = Vec::new();
+        let pad = CellStyle::default();
+        push_str_cells(&mut row, &" ".repeat(PAD_COL), &pad);
+        push_str_cells(&mut row, &clipped, &style);
+        row
     }
 
     /// Wrap `text` to content width and push each wrapped chunk as
@@ -1552,6 +1581,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             | UiLine::InputCommit
             | UiLine::DiffPanel { .. }
             | UiLine::ModalOverlayClear
+            | UiLine::ReasoningPreview(_)
             | UiLine::ToolCallLiveTail { .. } => return,
             _ => {}
         }
@@ -1582,6 +1612,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // it no longer gates the scrollback wipe).
         if self.body_log.len() > MAX_SCROLLBACK_ROWS {
             self.body_log.remove(0);
+            if let Some(idx) = self.live_reasoning_log_idx {
+                self.live_reasoning_log_idx = idx.checked_sub(1);
+            }
             self.body_log_truncated = true;
         }
     }
@@ -1605,6 +1638,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
         self.message_marks.clear();
         self.assistant_line_buf.clear();
         self.reasoning_line_buf.clear();
+        self.live_reasoning_row = None;
+        self.live_reasoning_log_idx = None;
         self.md_state.reset();
         self.live_group = None;
         self.inflight_tool = None;
@@ -1629,6 +1664,15 @@ impl<W: Write + Send> RetainedRenderer<W> {
         }
         self.replaying = false;
         self.body_log = log;
+        // Re-attach live preview tracking to the replayed header row (if any)
+        // and its matching log slot so mid-stream preview refreshes continue to
+        // work after the width change.
+        if self.live_reasoning_row.is_some() {
+            self.live_reasoning_log_idx = self
+                .body_log
+                .iter()
+                .rposition(|line| matches!(line, UiLine::ReasoningHeader(_)));
+        }
     }
 
     /// Rebuild a bounded suffix of the retained body into native scrollback.
@@ -1663,10 +1707,17 @@ impl<W: Write + Send> RetainedRenderer<W> {
             return;
         }
         let rows = self.build_welcome_rows(&model, &working_dir, &chosen);
+        let old_len = self.welcome_line_count;
         let new_len = rows.len();
-        self.body_lines
-            .splice(0..self.welcome_line_count, rows.into_iter());
+        self.body_lines.splice(0..old_len, rows.into_iter());
         self.welcome_line_count = new_len;
+        if let Some(idx) = self.live_reasoning_row {
+            self.live_reasoning_row = if idx >= old_len {
+                Some(idx - old_len + new_len)
+            } else {
+                None
+            };
+        }
     }
 
     pub(super) fn push_user_message(&mut self, text: &str, attachments: &[usize]) {

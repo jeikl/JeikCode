@@ -8424,7 +8424,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
                 if old_ids != new_ids || (idle && !new_ids.is_empty()) {
                     if idle {
-                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                        redraw_idle_preserving_menu(&app, &ctx, renderer);
                     } else if matches!(app.state.phase, UiPhase::Streaming) {
                         draw_spinner_now(
                             &mut app.state,
@@ -8489,7 +8489,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         || auth_changed
                         || clipboard_hint_changed)
                 {
-                    redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                    redraw_idle_preserving_menu(&app, &ctx, renderer);
                 }
             }
 
@@ -8515,19 +8515,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         redraw_modal_guarded(&**modal, &app.buf, &app.state, &ctx, renderer);
                     }
                 } else {
-                    let items = menu_for_display(&app.buf, &ctx);
-                    if let Some(items) = items {
-                        redraw_with_menu(
-                            &app.buf,
-                            &items,
-                            app.menu.selected,
-                            &app.state,
-                            &ctx,
-                            renderer,
-                        );
-                    } else {
-                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
-                    }
+                    redraw_idle_preserving_menu(&app, &ctx, renderer);
                 }
             }
 
@@ -8538,7 +8526,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 handle_upgrade_event(ev, &mut upgrade_last_pct, &mut upgrade_done, &mut ctx, renderer);
                 if upgrade_done.is_some() { break; }
                 if matches!(app.state.phase, UiPhase::Idle) {
-                    redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                    redraw_idle_preserving_menu(&app, &ctx, renderer);
                 }
             }
 
@@ -8618,7 +8606,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         // authorized it. Other idle events may redraw, but can
                         // never advance type-ahead work.
                         if !app.queue_drain_authorized {
-                            redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                            redraw_idle_preserving_menu(&app, &ctx, renderer);
                         } else if provider_transition_blocks_queue_drain(
                             provider_transition_pending(&ctx),
                             ctx.live_binding.is_some(),
@@ -8629,7 +8617,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             // (AwaitingProvider/Starting/Failed). A reload failure
                             // that rolled back to Ready must not strand the queue.
                             if config_redraw || provider_reload_failed {
-                                redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                                redraw_idle_preserving_menu(&app, &ctx, renderer);
                             }
                         } else if let Some(queued) = pop_authorized_type_ahead(
                             &mut app.message_queue,
@@ -8650,7 +8638,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
                         } else {
                             crate::tuix_trace!("PH", "turn_end -> Idle, queue empty, redraw_idle");
-                            redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                            redraw_idle_preserving_menu(&app, &ctx, renderer);
                         }
                     }
                 } else {
@@ -8789,7 +8777,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
                 if old_ids != new_ids || (idle && !new_ids.is_empty()) {
                     if idle {
-                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                        redraw_idle_preserving_menu(&app, &ctx, renderer);
                     } else if matches!(app.state.phase, UiPhase::Streaming) {
                         draw_spinner_now(
                             &mut app.state,
@@ -8832,7 +8820,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         || auth_changed
                         || clipboard_hint_changed)
                 {
-                    redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                    redraw_idle_preserving_menu(&app, &ctx, renderer);
                 }
             }
 
@@ -8875,19 +8863,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         redraw_modal_guarded(&**modal, &app.buf, &app.state, &ctx, renderer);
                     }
                 } else {
-                    let items = menu_for_display(&app.buf, &ctx);
-                    if let Some(items) = items {
-                        redraw_with_menu(
-                            &app.buf,
-                            &items,
-                            app.menu.selected,
-                            &app.state,
-                            &ctx,
-                            renderer,
-                        );
-                    } else {
-                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
-                    }
+                    redraw_idle_preserving_menu(&app, &ctx, renderer);
                 }
             }
 
@@ -8898,7 +8874,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 handle_upgrade_event(ev, &mut upgrade_last_pct, &mut upgrade_done, &mut ctx, renderer);
                 if upgrade_done.is_some() { break; }
                 if matches!(app.state.phase, UiPhase::Idle) {
-                    redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                    redraw_idle_preserving_menu(&app, &ctx, renderer);
                 }
             }
 
@@ -8971,7 +8947,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     if matches!(app.state.phase, UiPhase::Idle) {
                         let config_redraw = poll_shared_state(&mut ctx, renderer);
                         if !app.queue_drain_authorized {
-                            redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                            redraw_idle_preserving_menu(&app, &ctx, renderer);
                         } else if provider_transition_blocks_queue_drain(
                             provider_transition_pending(&ctx),
                             ctx.live_binding.is_some(),
@@ -8982,7 +8958,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             // (AwaitingProvider/Starting/Failed). A reload failure
                             // that rolled back to Ready must not strand the queue.
                             if config_redraw || provider_reload_failed {
-                                redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                                redraw_idle_preserving_menu(&app, &ctx, renderer);
                             }
                         } else if let Some(queued) = pop_authorized_type_ahead(
                             &mut app.message_queue,
@@ -9003,7 +8979,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
                         } else {
                             crate::tuix_trace!("PH", "turn_end -> Idle, queue empty, redraw_idle");
-                            redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                            redraw_idle_preserving_menu(&app, &ctx, renderer);
                         }
                     }
                 } else {
@@ -13001,6 +12977,22 @@ fn redraw_idle_plain(buf: &Buffer, state: &UiState, ctx: &LoopCtx, renderer: &mu
     }
 }
 
+/// Idle repaint for background-driven refreshes (heartbeat task snapshot,
+/// config/auth/clipboard polling, version/upgrade wakes). Unlike
+/// [`redraw_idle_plain`] it keeps an open `/`, `@`, or `$` menu visible — a
+/// menu-less repaint on those periodic paths erased the palette right after
+/// the user typed `/` (the typing state stayed alive, so the next keystroke
+/// briefly re-opened it). Callers that intentionally dismiss the menu still
+/// call [`redraw_idle_plain`] directly.
+fn redraw_idle_preserving_menu(app: &App, ctx: &LoopCtx, renderer: &mut dyn Renderer) {
+    if let Some(items) = menu_for_display(&app.buf, ctx) {
+        let selected = app.menu.selected.min(items.len().saturating_sub(1));
+        redraw_with_menu(&app.buf, &items, selected, &app.state, ctx, renderer);
+    } else {
+        redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
+    }
+}
+
 /// True iff startup should auto-open the OnboardingWizard:
 /// no providers configured AND we're running in an interactive
 /// renderer. Leftover OAuth files must not skip the wizard — CodingPlan
@@ -14141,6 +14133,20 @@ fn handle_streaming_key(
     // Ctrl+O toggles verbose mode (real-time tool output + reasoning visibility)
     if is_ctrl_letter(code, modifiers, 'o') {
         app.state.toggle_tool_output();
+        if app.state.show_reasoning {
+            // Expand parity with WebUI's ReasoningBlock click: immediately
+            // backfill the reasoning accumulated so far instead of waiting for
+            // future deltas; subsequent chunks continue streaming below it.
+            if let Some(tail) = expand_reasoning_body_now(&mut app.state, &mut app.reasoning_buffer)
+            {
+                renderer.render(UiLine::ReasoningText(tail));
+                renderer.flush();
+            }
+        } else {
+            // Drop any unflushed verbose chunk; toggling back on backfills it
+            // from `reasoning_accumulated` so it is neither lost nor duplicated.
+            app.reasoning_buffer.clear();
+        }
         // Show feedback to the user about the current state
         // Use muted style matching ToolResult's summary_style:
         // light theme → SGR 90 (DarkGrey), dark theme → SGR 2 (faint)
@@ -16647,7 +16653,6 @@ fn flush_deferred_background_notices(
 }
 
 fn complete_turn_presentation(state: &mut crate::state::UiState, renderer: &mut dyn Renderer) {
-    flush_pending_reasoning_header(state, renderer);
     state.on_turn_complete();
     // A bash/git child that stole the foreground pgrp dies with the turn and
     // leaves a dead TTY pgrp. The next stdin read then returns EIO (SIGTTIN
@@ -16662,7 +16667,6 @@ fn complete_turn_presentation(state: &mut crate::state::UiState, renderer: &mut 
 }
 
 fn cancel_turn_presentation(state: &mut crate::state::UiState, renderer: &mut dyn Renderer) {
-    flush_pending_reasoning_header(state, renderer);
     state.on_turn_cancelled();
     flush_deferred_background_notices(state, renderer);
 }
@@ -18091,14 +18095,12 @@ pub(crate) fn ui_lines_for_system_event(
                 format!("{glyph} {title} · {} · {cmd}", task.task_id)
             };
             line.push_str(&format!(" · ×{count}"));
-            if let Some(summary) = task
-                .progress_summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                line.push_str(&format!(" · {}", truncate_task_command(summary, 56)));
-            } else if task.duration_secs > 0 {
+            // `progress_summary` is the model-facing "Task [id] `cmd` running …"
+            // sentence: it repeats the id/command already shown on this row and
+            // truncating it to 56 chars leaves only that duplicate, wrapping
+            // into a confusing second line. Keep the structured duration on the
+            // card instead, matching the WebUI TaskCommandBar.
+            if task.duration_secs > 0 {
                 line.push_str(&format!(" · {}", fmt_task_secs(task.duration_secs)));
             }
             out.push(UiLine::SystemEventCard {
@@ -18292,9 +18294,14 @@ mod tui_semantic_display_tests {
             other => panic!("expected system card, got {other:?}"),
         }
 
+        let mut pulse_task = sample_task("job_a", None, 120);
+        pulse_task.progress_summary = Some(
+            "Task [job_a] `for i in $(seq 1 18); do echo step $i; done` running 2m0s (PID 42), 0 new log lines."
+                .into(),
+        );
         let pulse = SystemEventMeta {
             kind: SystemEventKind::ProgressPulse,
-            tasks: vec![sample_task("job_a", None, 120)],
+            tasks: vec![pulse_task],
         };
         let mut counts = std::collections::HashMap::new();
         counts.insert("job_a".to_string(), 3usize);
@@ -18305,9 +18312,76 @@ mod tui_semantic_display_tests {
                 assert_eq!(*tone, crate::render::SystemEventTone::Pulse);
                 assert!(text.contains("×3"), "pulse count missing: {text}");
                 assert!(!text.contains("<system-event"), "raw XML leaked: {text}");
+                assert!(
+                    !text.contains("Task [job_a]"),
+                    "model-facing progress_summary must not repeat the command: {text}"
+                );
+                assert!(
+                    text.contains(&fmt_task_secs(120)),
+                    "structured duration missing: {text}"
+                );
             }
             other => panic!("expected pulse card, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn interleaved_text_keeps_reasoning_segment_open_until_hard_barrier() {
+        assert!(!event_ends_reasoning_segment(&AgentEvent::TextDelta(
+            "正文".into()
+        )));
+        assert!(!event_ends_reasoning_segment(&AgentEvent::PhaseChange(
+            AgentPhase::Thinking
+        )));
+        assert!(event_ends_reasoning_segment(
+            &AgentEvent::ToolCallStreaming {
+                name: "wait".into(),
+                hint: String::new(),
+                arg_chars: 0,
+            }
+        ));
+        assert!(event_ends_reasoning_segment(
+            &AgentEvent::VisibleSystemEvent {
+                message_id: "m1".into(),
+                text: String::new(),
+                system_event: SystemEventMeta {
+                    kind: SystemEventKind::ProgressPulse,
+                    tasks: Vec::new(),
+                },
+            }
+        ));
+        // WebUI PART_MERGE_BARRIER also splits on notices and rate_limited.
+        assert!(event_ends_reasoning_segment(&AgentEvent::Warning(
+            "notice".into()
+        )));
+        assert!(event_ends_reasoning_segment(&AgentEvent::RateLimited {
+            reset_at_display: String::new(),
+            reset_label: String::new(),
+            secs_until_reset: None,
+            auto_resuming: false,
+            server_message: None,
+        }));
+    }
+
+    #[test]
+    fn ctrl_o_expand_backfills_only_unseen_reasoning_tail() {
+        let mut state = UiState::with_unicode(true);
+        state.reasoning_segment_open = true;
+        state.reasoning_accumulated = "第一段思考\n第二段".into();
+        state.reasoning_body_rendered_bytes = "第一段思考\n".len();
+        let mut buffer = "pending chunk".to_string();
+        let tail = expand_reasoning_body_now(&mut state, &mut buffer)
+            .expect("unseen reasoning tail must be backfilled");
+        assert_eq!(tail, "第二段");
+        assert_eq!(
+            state.reasoning_body_rendered_bytes,
+            state.reasoning_accumulated.len()
+        );
+        assert!(buffer.is_empty());
+        assert!(
+            expand_reasoning_body_now(&mut state, &mut buffer).is_none(),
+            "second expand must not duplicate the body"
+        );
     }
 }
 
@@ -19714,6 +19788,7 @@ fn finish_failed_turn_without_snapshot(
     reasoning_buffer: &mut String,
 ) {
     state.response_finalized = true;
+    flush_reasoning_verbose_tail(state, renderer, reasoning_buffer);
     complete_turn_presentation(state, renderer);
     think.reset();
     pending_tools.clear();
@@ -20874,25 +20949,73 @@ fn reasoning_header_text(text: &str) -> String {
     })
 }
 
-/// Emit the deferred `+ Thought: …` header for the current reasoning segment.
-/// Called once a complete first line / enough text arrived, and unconditionally
-/// before any non-reasoning event (tool call, text, turn end).
-fn flush_pending_reasoning_header(state: &mut UiState, renderer: &mut dyn Renderer) {
-    if !state.reasoning_pending_header {
+/// Whether an event is a hard transcript barrier that ends the current
+/// thinking block. Models can interleave `ReasoningDelta` and `TextDelta`
+/// inside one round (`思考→正文→思考→正文`); text and passive telemetry must not
+/// split the thinking block, otherwise the next reasoning delta prints a
+/// fresh `+ Thought:` header mid-sentence (the WebUI `coalesceRoundParts` rule:
+/// same round merges same-kind parts; tools / notices / turn terminals stay
+/// hard barriers).
+fn event_ends_reasoning_segment(ev: &AgentEvent) -> bool {
+    matches!(
+        ev,
+        AgentEvent::ToolCallStreaming { .. }
+            | AgentEvent::ToolCallStarted { .. }
+            | AgentEvent::ToolBatchStarted { .. }
+            | AgentEvent::ToolBatchCompleted { .. }
+            | AgentEvent::ToolCallResult { .. }
+            | AgentEvent::ApprovalNeeded { .. }
+            | AgentEvent::VisibleSystemEvent { .. }
+            | AgentEvent::Warning(_)
+            | AgentEvent::RateLimited { .. }
+            | AgentEvent::UserEcho(_)
+            | AgentEvent::Steered { .. }
+            | AgentEvent::TurnComplete { .. }
+            | AgentEvent::TurnCancelled { .. }
+            | AgentEvent::Error { .. }
+            | AgentEvent::ConversationTruncated { .. }
+            | AgentEvent::ConversationRestored { .. }
+            | AgentEvent::MessagesSync { .. }
+    )
+}
+
+/// Flush the verbose reasoning chunk buffer before a hard boundary / turn
+/// terminal drops it, so expanded reasoning never loses a short trailing
+/// chunk (WebUI shows the full accumulated body).
+fn flush_reasoning_verbose_tail(
+    state: &mut UiState,
+    renderer: &mut dyn Renderer,
+    reasoning_buffer: &mut String,
+) {
+    if !state.show_reasoning || reasoning_buffer.is_empty() {
         return;
     }
-    state.reasoning_pending_header = false;
-    let title = reasoning_header_text(&state.reasoning_accumulated);
-    let header = if title.is_empty() {
-        "Thinking".to_string()
-    } else {
-        title
-    };
-    renderer.render(UiLine::ReasoningHeader(header.clone()));
+    let output = std::mem::take(reasoning_buffer);
+    state.reasoning_body_rendered_bytes = state
+        .reasoning_body_rendered_bytes
+        .saturating_add(output.len());
+    renderer.render(UiLine::ReasoningText(output));
     renderer.flush();
-    let elapsed = state.reasoning_started_at.map(|t| t.elapsed());
-    let body = state.reasoning_accumulated.clone();
-    state.sync_reasoning_process_entry(&header, &body, elapsed);
+}
+
+/// Ctrl+O expand backfill (WebUI click-expand parity): when verbose reasoning
+/// is turned on mid-segment, return the accumulated body tail that has not
+/// been streamed yet so the expanded block appears immediately. Clears the
+/// pending chunk buffer; `reasoning_body_rendered_bytes` keeps later deltas
+/// from re-rendering the same bytes.
+fn expand_reasoning_body_now(state: &mut UiState, reasoning_buffer: &mut String) -> Option<String> {
+    reasoning_buffer.clear();
+    if !state.reasoning_segment_open {
+        return None;
+    }
+    let total = state.reasoning_accumulated.len();
+    let mut start = state.reasoning_body_rendered_bytes.min(total);
+    while start < total && !state.reasoning_accumulated.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = state.reasoning_accumulated[start..].to_string();
+    state.reasoning_body_rendered_bytes = total;
+    (!tail.is_empty()).then_some(tail)
 }
 
 /// Query the authoritative runtime task snapshot for the current session and
@@ -20919,10 +21042,11 @@ fn handle_agent_event(
     // Any foreground event means the stream is alive — refresh the stall clock so
     // the spinner only warns "network may be down" after genuine silence.
     state.note_stream_activity();
-    // A non-reasoning event closes the current thinking segment: flush its
-    // deferred header before anything else is written to the transcript.
-    if !matches!(&ev, AgentEvent::ReasoningDelta(_)) {
-        flush_pending_reasoning_header(state, renderer);
+    // Only a hard transcript barrier closes the thinking segment — an
+    // interleaved TextDelta inside the same round keeps accumulating into the
+    // same block (its collapsed `+ Thought:` row keeps refreshing in place).
+    if !matches!(&ev, AgentEvent::ReasoningDelta(_)) && event_ends_reasoning_segment(&ev) {
+        flush_reasoning_verbose_tail(state, renderer, reasoning_buffer);
         state.reasoning_segment_open = false;
     }
 
@@ -20988,8 +21112,8 @@ fn handle_agent_event(
                     );
                 }
                 state.reasoning_segment_open = true;
-                state.reasoning_pending_header = true;
                 state.reasoning_accumulated.clear();
+                state.reasoning_body_rendered_bytes = 0;
                 state.reasoning_started_at = Some(std::time::Instant::now());
                 state.reasoning_entry_index = None;
             }
@@ -21012,13 +21136,21 @@ fn handle_agent_event(
             let body = state.reasoning_accumulated.clone();
             state.sync_reasoning_process_entry(&title, &body, elapsed);
 
-            // Wait for a complete first line (or ~72 chars) before printing the
-            // collapsed header; short first chunks like "The" no longer freeze it.
-            if state.reasoning_pending_header
-                && (state.reasoning_accumulated.contains('\n')
-                    || state.reasoning_accumulated.chars().count() >= 72)
-            {
-                flush_pending_reasoning_header(state, renderer);
+            // Refresh the collapsed `+ Thought:` row in place with the latest
+            // substantive reasoning line (WebUI key-details parity): the first
+            // delta creates the row, later deltas update it without appending
+            // scrollback rows or freezing on a short first chunk/line.
+            let preview = crate::think::latest_reasoning_single_line(&state.reasoning_accumulated);
+            let preview = if preview.is_empty() {
+                "Thinking".to_string()
+            } else {
+                preview
+            };
+            if starting_segment {
+                renderer.render(UiLine::ReasoningHeader(preview));
+                renderer.flush();
+            } else {
+                renderer.render(UiLine::ReasoningPreview(preview));
             }
             // Body stays collapsed unless the user has Ctrl+O verbose on.
             if state.show_reasoning {
@@ -21026,6 +21158,9 @@ fn handle_agent_event(
                 // Flush on newline or when buffer gets large
                 if reasoning_buffer.contains('\n') || reasoning_buffer.len() > 80 {
                     let output = std::mem::take(reasoning_buffer);
+                    state.reasoning_body_rendered_bytes = state
+                        .reasoning_body_rendered_bytes
+                        .saturating_add(output.len());
                     // Render as gray/dimmed text with automatic line wrapping
                     renderer.render(UiLine::ReasoningText(output));
                     renderer.flush();
@@ -21922,7 +22057,9 @@ fn handle_agent_event(
             // while datalog proves the model did return text.
             think.reset();
 
-            // Clear reasoning buffer between turns
+            // Flush a short trailing verbose-reasoning chunk, then clear the
+            // buffer between turns (WebUI expanded-body parity).
+            flush_reasoning_verbose_tail(state, renderer, reasoning_buffer);
             reasoning_buffer.clear();
 
             // Record this turn's stats (anchored by message count) so /resume

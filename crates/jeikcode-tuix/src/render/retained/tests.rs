@@ -538,10 +538,18 @@ fn pending_messages_have_one_blank_row_above_and_below_on_screen() {
         .find(|row| vterm.row_text(*row).contains('─'))
         .unwrap_or_else(|| panic!("input top rule missing:\n{}", vterm.dump()));
 
-    assert_eq!(
-        pending_title_row,
-        spinner_row + 2,
-        "pending panel must leave exactly one blank row below the spinner:\n{}",
+    // The footer (including the pending panel) is bottom-docked: the
+    // transcript/spinner stays top-anchored and the composer sticks to the
+    // bottom, so the breathing row sits above the pending title and between
+    // the pending panel and the input top rule.
+    assert!(
+        pending_title_row > spinner_row,
+        "pending panel must stay below the streaming body:\n{}",
+        vterm.dump()
+    );
+    assert!(
+        vterm.row_text(pending_title_row - 1).trim().is_empty(),
+        "pending panel must keep a blank spacer above it:\n{}",
         vterm.dump()
     );
     assert_eq!(
@@ -1535,8 +1543,11 @@ fn retained_menu_toggle_byte_cost() {
         "[RETAINED BYTE] menu open={} B, close={} B, nav avg={} B",
         open_cost, close_cost, nav_avg
     );
-    assert!(open_cost < 2200, "retained open: {} B", open_cost);
-    assert!(close_cost < 2200, "retained close: {} B", close_cost);
+    // The footer is bottom-docked, so growing/shrinking the menu also shifts
+    // the 4-row composer vertically by 4 rows (~100 extra bytes of cleared +
+    // repainted cells in the diff). Still far below a full-frame repaint.
+    assert!(open_cost < 2600, "retained open: {} B", open_cost);
+    assert!(close_cost < 2600, "retained close: {} B", close_cost);
     assert!(nav_avg < 800, "retained nav: {} B", nav_avg);
 }
 
@@ -3263,10 +3274,10 @@ fn retained_resize_clears_old_footer_via_vterm() {
     });
     r.flush_deferred();
     drain_into_vterm(&buf, &mut vterm);
-    // Append-only layout: body is empty, footer hugs the top of
-    // the screen. Middle row holding "originaltag" sits at row 1
-    // (top_rule=0, middle=1, bot_rule=2, status=3).
-    assert!(vterm.row_text(1).contains("originaltag"));
+    // Footer is bottom-docked: with an empty body, the middle row holding
+    // "originaltag" sits one row below `height - current_footer_rows()`.
+    let footer_top = 24usize.saturating_sub(r.current_footer_rows());
+    assert!(vterm.row_text(footer_top + 1).contains("originaltag"));
 
     // Resize + then push a frame with EMPTY input so the new
     // layout has no legitimate reason to contain "originaltag".
@@ -3395,14 +3406,14 @@ fn retained_wide_char_lands_on_screen_via_vterm() {
     r.flush_deferred();
     drain_into_vterm(&buf, &mut vterm);
 
-    // Append-only layout: body empty, footer hugs the top.
-    // Footer 4 rows: top_rule=0, middle=1, bot_rule=2, status=3.
-    // "你是谁" in middle row (col 0-indexed, flush-left now):
+    // Footer is bottom-docked; with an empty body the 4-row footer starts at
+    // `height - footer_rows` (top_rule, middle, bot_rule, status).
+    // "你是谁" in the middle row (col 0-indexed, flush-left now):
     //   col 0 '❯', col 1 ' ',
     //   col 2 '你' (cols 2-3, right half blank), col 4 '是',
     //   col 6 '谁'.
     //   (caps_with_color has unicode_symbols=true so prompt_chevron() is "❯ ".)
-    let middle_row = 1;
+    let middle_row = 24usize.saturating_sub(r.current_footer_rows()) + 1;
     assert_eq!(vterm.cell_at(middle_row, 0).ch, '\u{276f}');
     assert_eq!(vterm.cell_at(middle_row, 1).ch, ' ');
     assert_eq!(
@@ -3458,18 +3469,12 @@ fn retained_menu_open_renders_via_vterm() {
     r.flush_deferred();
     drain_into_vterm(&buf, &mut vterm);
 
-    // Append-only layout: body empty, footer hugs the top.
-    // Footer with menu = top_rule + middle + bot_rule + 4 menu
-    // + status = 8 rows. Layout from row 0:
-    //   row 0: top rule
-    //   row 1: middle ("❯ /")
-    //   row 2: bot rule
-    //   rows 3-6: menu rows (selected @ 3)
-    //   row 7: status
-    //
-    // Inspect menu row 0 (row 3): reverse-video strip starting
-    // from PAD_COL, with "▸" marker present.
-    let menu0_row = 3;
+    // Footer is bottom-docked. Find the middle row dynamically, then the
+    // first menu row sits right after the bottom rule (middle + 2).
+    let middle_row = (0..24usize)
+        .find(|&row| vterm.row_text(row).contains("❯ /"))
+        .unwrap_or_else(|| panic!("input middle row missing:\n{}", vterm.dump()));
+    let menu0_row = middle_row + 2;
     let row_text = vterm.row_text(menu0_row);
     assert!(
         row_text.contains("▸"),
@@ -3491,9 +3496,8 @@ fn retained_menu_open_renders_via_vterm() {
         arrow_col, cell
     );
 
-    // Non-selected row (menu row 1 = screen row 4) must NOT be
-    // reverse-video.
-    let row1_text = vterm.row_text(4);
+    // Non-selected row (menu row 1) must NOT be reverse-video.
+    let row1_text = vterm.row_text(menu0_row + 1);
     assert!(
         row1_text.contains("/provider"),
         "menu row 1 missing: {:?}",
@@ -3501,7 +3505,7 @@ fn retained_menu_open_renders_via_vterm() {
     );
     let provider_col = row1_text.find('/').unwrap();
     assert!(
-        !vterm.cell_at(4, provider_col).reverse,
+        !vterm.cell_at(menu0_row + 1, provider_col).reverse,
         "non-selected menu row should not be reverse-video"
     );
 }
@@ -5978,13 +5982,11 @@ fn retained_bot_rule_full_width_after_wrap() {
     // Inspect the newly-emitted frame (prev_cells after swap).
     let h = r.screen.height() as usize;
     let footer_rows = r.current_footer_rows();
-    // Append-only: footer sits at body_rows_on_screen (= 0 here
-    // since body_lines is empty), not at the screen bottom.
-    let footer_top = r.body_lines.len().min(h.saturating_sub(footer_rows));
-    // Layout: top_rule + middle×N + bot_rule + status (spinner no
-    // longer reserves a footer row — lives in body now).
-    // With 2-row middle: bot_rule at footer_top + 1 + 2 = footer_top + 3.
+    // Footer is bottom-docked (`footer_top = h - footer_rows`) even with an
+    // empty body. Layout: top_rule + middle×N + bot_rule + status.
+    // With 2-row middle: bot_rule at footer_top + 1 + 2.
     // text_budget = w - 2 ("> " prefix) = 38 for w=40.
+    let footer_top = h.saturating_sub(footer_rows);
     let (lines, _, _) = crate::width::wrap_with_cursor(&long, 40 - 2, long.len());
     assert!(lines.len() >= 2, "test setup: expected wrap");
     let bot_rule_row = footer_top + 1 + lines.len();
@@ -7018,6 +7020,126 @@ fn todo_panel_renders_above_the_input_box() {
         panel < input,
         "todo panel must render ABOVE the input box (panel row {panel} vs input row {input})\n{}",
         vterm.dump()
+    );
+}
+
+#[test]
+fn footer_sticks_to_the_bottom_when_transcript_is_short() {
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+    r.render(UiLine::AssistantText("short reply\n".into()));
+    r.render(UiLine::InputPrompt {
+        buf: "hi".into(),
+        cursor_byte: 2,
+        menu: None,
+        status: status_basic(),
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let grid = vterm.dump();
+    let footer_top = 24usize.saturating_sub(r.current_footer_rows());
+    assert!(
+        vterm.row_text(0).contains("short reply"),
+        "body stays top-anchored:\n{grid}"
+    );
+    assert!(
+        vterm.row_text(footer_top + 1).contains("❯ hi"),
+        "composer must dock to the bottom:\n{grid}"
+    );
+    assert!(
+        vterm.row_text(23).contains("~/project/jeikcode"),
+        "status row must hug the bottom edge:\n{grid}"
+    );
+    for row in 1..footer_top {
+        assert!(
+            vterm.row_text(row).trim().is_empty(),
+            "row {row} must be part of the blank gap above the docked composer:\n{grid}"
+        );
+    }
+}
+
+#[test]
+fn todo_and_background_tasks_render_side_by_side_when_wide() {
+    use jeikcode_capabilities::tools::todo::TodoStatus;
+    let _locale = crate::i18n::test_lock();
+    crate::i18n::set_locale(crate::i18n::Locale::En);
+
+    let mut status = status_basic();
+    status.todo = Some(crate::render::TodoProgress {
+        current: Some("wire it".into()),
+        completed: 1,
+        in_progress: 1,
+        total: 3,
+        items: vec![
+            (TodoStatus::Completed, "done a".into()),
+            (TodoStatus::InProgress, "wire it".into()),
+            (TodoStatus::Pending, "later".into()),
+        ],
+    });
+    status.tasks = Some(crate::render::TasksPanelView {
+        promoted: 1,
+        detached: 0,
+        rows: vec![crate::render::TaskRowView {
+            task_id: "job_a".into(),
+            promoted: true,
+            command: "sleep 240".into(),
+            meta: "12s / 30m".into(),
+        }],
+    });
+
+    fn render(w: u16, status: &StatusLine) -> (crate::test_term::VirtualTerminal, usize, usize) {
+        let (mut r, buf) = new_capturing(w, 24);
+        let mut vterm = crate::test_term::VirtualTerminal::new(w, 24);
+        r.render(UiLine::InputPrompt {
+            buf: String::new(),
+            cursor_byte: 0,
+            menu: None,
+            status: status.clone(),
+            attachments: Vec::new(),
+        });
+        r.flush_deferred();
+        drain_into_vterm(&buf, &mut vterm);
+        (vterm, r.current_footer_rows(), r.last_painted_footer_rows)
+    }
+
+    let (wide, wide_rows, wide_painted) = render(120, &status);
+    assert_eq!(wide_rows, wide_painted, "side-by-side height math mismatch");
+    let grid = wide.dump();
+    let header_row = (0..24usize)
+        .find(|&row| {
+            let text = wide.row_text(row);
+            text.contains("Tasks (") && text.contains("Processes · foreground 1")
+        })
+        .unwrap_or_else(|| panic!("todo and processes headers must share one row:\n{grid}"));
+    let header_text = wide.row_text(header_row);
+    assert!(
+        header_text.contains('│'),
+        "side-by-side dock needs a column divider:\n{grid}"
+    );
+    assert!(
+        header_text.find("Tasks (").unwrap() < header_text.find("Processes").unwrap(),
+        "todo list must be the left column:\n{grid}"
+    );
+
+    // Narrow terminals fall back to the original stacked layout.
+    let (narrow, narrow_rows, narrow_painted) = render(60, &status);
+    assert_eq!(narrow_rows, narrow_painted, "stacked height math mismatch");
+    let tasks_row = (0..24usize)
+        .find(|&row| narrow.row_text(row).contains("Tasks ("))
+        .expect("narrow todo header");
+    let procs_row = (0..24usize)
+        .find(|&row| narrow.row_text(row).contains("Processes · foreground 1"))
+        .expect("narrow processes header");
+    assert_ne!(
+        tasks_row,
+        procs_row,
+        "narrow terminal must stack the panels:\n{}",
+        narrow.dump()
+    );
+    assert!(
+        wide_rows < narrow_rows,
+        "side-by-side layout must save rows (wide={wide_rows}, narrow={narrow_rows})"
     );
 }
 
@@ -11870,6 +11992,165 @@ fn retained_reasoning_text_does_not_embed_sgr_bytes_as_cells() {
 }
 
 #[test]
+fn retained_reasoning_preview_updates_header_row_in_place() {
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+    r.render(UiLine::ReasoningHeader("第一步思考".into()));
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    // Wide-glyph continuation cells are blanks in the vterm grid, so compare
+    // after stripping spaces (`第 一 步 思 考` -> `第一步思考`).
+    let screen_has = |vterm: &crate::test_term::VirtualTerminal, needle: &str| {
+        let needle = needle.replace(' ', "");
+        vterm.any_row(|row| row.replace(' ', "").contains(&needle))
+    };
+    assert!(screen_has(&vterm, "+Thought:第一步思考"));
+
+    r.render(UiLine::ReasoningPreview("第二步思考进行中".into()));
+    r.render(UiLine::ReasoningPreview("第三步最新思考".into()));
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    assert_eq!(
+        r.body_lines.len(),
+        1,
+        "preview refreshes must update the existing header row, not append rows"
+    );
+    let text: String = r.body_lines[0]
+        .iter()
+        .filter(|c| c.width != 0)
+        .map(|c| c.ch)
+        .collect();
+    assert!(text.contains("+ Thought: 第三步最新思考"), "{text}");
+    assert!(
+        !text.contains("第一步思考"),
+        "stale preview retained: {text}"
+    );
+    assert!(
+        screen_has(&vterm, "+Thought:第三步最新思考"),
+        "updated preview not painted:\n{}",
+        vterm.dump()
+    );
+    assert!(
+        !screen_has(&vterm, "第一步思考"),
+        "stale preview still visible:\n{}",
+        vterm.dump()
+    );
+    assert_eq!(
+        r.body_log.len(),
+        1,
+        "preview refreshes must not grow body_log"
+    );
+    assert!(
+        matches!(&r.body_log[0], UiLine::ReasoningHeader(h) if h == "第三步最新思考"),
+        "reflow log must hold the latest preview: {:?}",
+        r.body_log
+    );
+}
+
+#[test]
+fn retained_reasoning_preview_without_header_is_noop() {
+    let (mut r, _buf) = new_capturing(80, 24);
+    r.render(UiLine::ReasoningPreview("no header yet".into()));
+    r.flush_deferred();
+    assert!(r.body_lines.is_empty());
+    assert!(r.body_log.is_empty());
+}
+
+#[test]
+fn retained_reasoning_preview_updates_below_rows_and_survives_reflow() {
+    let (mut r, _buf) = new_capturing(80, 24);
+    let row_text = |row: &Vec<Cell>| {
+        row.iter()
+            .filter(|c| c.width != 0)
+            .map(|c| c.ch)
+            .collect::<String>()
+    };
+    r.render(UiLine::ReasoningHeader("旧预览".into()));
+    r.render(UiLine::SystemEventCard {
+        text: "↻ 后台定时进度巡检".into(),
+        tone: crate::render::SystemEventTone::Pulse,
+    });
+    // The header row is no longer the last body row, but still inside the
+    // visible window: same-round interleaved reasoning must refresh it in
+    // place instead of appending another `+ Thought:` row.
+    r.render(UiLine::ReasoningPreview("新预览".into()));
+    r.flush_deferred();
+    assert_eq!(r.body_lines.len(), 2);
+    assert!(
+        row_text(&r.body_lines[0]).contains("+ Thought: 新预览"),
+        "{}",
+        row_text(&r.body_lines[0])
+    );
+
+    r.on_resize(100, 24);
+    assert_eq!(r.body_lines.len(), 2);
+    assert!(
+        row_text(&r.body_lines[0]).contains("+ Thought: 新预览"),
+        "resize reflow must replay the latest preview: {}",
+        row_text(&r.body_lines[0])
+    );
+    assert!(!row_text(&r.body_lines[0]).contains("旧预览"));
+}
+
+#[test]
+fn retained_reasoning_header_stays_single_row_when_truncated() {
+    let (mut r, _buf) = new_capturing(40, 24);
+    let long = "这是一个非常长的思考预览内容".repeat(5);
+    r.render(UiLine::ReasoningHeader(long.clone()));
+    r.render(UiLine::ReasoningPreview(format!("{long} 更新")));
+    r.flush_deferred();
+    assert_eq!(
+        r.body_lines.len(),
+        1,
+        "collapsed thinking header must stay one row"
+    );
+    let text: String = r.body_lines[0]
+        .iter()
+        .filter(|c| c.width != 0)
+        .map(|c| c.ch)
+        .collect();
+    assert!(text.contains("+ Thought: "), "{text}");
+    assert!(
+        text.contains('…'),
+        "overlong preview must be ellipsized: {text}"
+    );
+}
+
+#[test]
+fn retained_reasoning_header_does_not_split_partial_assistant_line() {
+    let (mut r, _buf) = new_capturing(80, 24);
+    // Same-round interleaved stream: reasoning -> partial assistant text ->
+    // reasoning -> rest of the same assistant line. The header must not flush
+    // the partial line, otherwise the body gets cut in half around it.
+    r.render(UiLine::ReasoningHeader("检查后台任务".into()));
+    r.render(UiLine::AssistantText("进度检查".into()));
+    r.render(UiLine::ReasoningHeader("继续等待".into()));
+    r.render(UiLine::AssistantText("：三条任务已运行。\n".into()));
+    r.flush_deferred();
+
+    let rows: Vec<String> = r
+        .body_lines
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|c| c.width != 0)
+                .map(|c| c.ch)
+                .collect::<String>()
+        })
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("进度检查：三条任务已运行。")),
+        "assistant line must stay contiguous across the header\n{rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.trim() == "进度检查"),
+        "partial assistant fragment must not be emitted alone\n{rows:#?}"
+    );
+}
+
+#[test]
 fn retained_reasoning_text_line_buffering() {
     let w: u16 = 80;
     let h: u16 = 24;
@@ -12727,44 +13008,43 @@ fn footer_height_mirrors_match_during_approval() {
         "current_footer_rows() must equal 1 (top_rule) + 5 (approval) = 6 during approval"
     );
 
-    // Paint and confirm the layout: with no body lines, footer starts at row 0.
-    // The top rule is at row 0, approval options at rows 1-3, hint at row 4.
+    // Paint and confirm the layout: with no body lines, the bottom-docked
+    // footer starts at row H - expected_footer_rows (18 for H=24, rows=6).
     let mut vterm = crate::test_term::VirtualTerminal::new(W, H);
     drain_into_vterm(&buf, &mut vterm);
-    // Row 0 = top rule (─────…).
-    let top_rule_row_text = vterm.row_text(0);
+    let footer_top = (H as usize).saturating_sub(expected_footer_rows);
+    let top_rule_row_text = vterm.row_text(footer_top);
     let is_rule = !top_rule_row_text.trim().is_empty()
         && top_rule_row_text
             .chars()
             .all(|c| c == '─' || c == '-' || c == ' ');
     assert!(
         is_rule,
-        "row 0 must be a top rule; got: {:?}",
+        "row {footer_top} must be a top rule; got: {:?}",
         top_rule_row_text
     );
-    // Row 1 = header row.
-    let header_row = vterm.row_text(1);
+    let header_row = vterm.row_text(footer_top + 1);
     assert!(
         header_row.contains("Allow"),
-        "row 1 must be the header row; got: {:?}",
+        "row {} must be the header row; got: {:?}",
+        footer_top + 1,
         header_row
     );
-    // Row 2 = first approval option.
-    let option_row = vterm.row_text(2);
+    let option_row = vterm.row_text(footer_top + 2);
     assert!(
         option_row.contains("1. "),
-        "row 2 must be the first approval option; got: {:?}",
+        "row {} must be the first approval option; got: {:?}",
+        footer_top + 2,
         option_row
     );
-    // Rows 4..H-1 should be blank (no status, no input, no second rule).
-    // Verify row expected_footer_rows (5) is blank — nothing leaked beyond the 5 footer rows.
-    let row_after_footer = vterm.row_text(expected_footer_rows);
-    assert!(
-        row_after_footer.trim().is_empty(),
-        "row {} (just below footer) must be blank; got: {:?}",
-        expected_footer_rows,
-        row_after_footer
-    );
+    // Everything above the bottom-docked footer is blank with an empty body.
+    for row in 0..footer_top {
+        assert!(
+            vterm.row_text(row).trim().is_empty(),
+            "row {row} above the footer must be blank; got: {:?}",
+            vterm.row_text(row)
+        );
+    }
 }
 
 // helper: collect body_lines chars, skipping wide-glyph continuation cells

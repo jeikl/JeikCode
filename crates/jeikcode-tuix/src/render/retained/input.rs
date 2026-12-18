@@ -36,6 +36,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
             assistant_line_buf: String::new(),
             reasoning_line_buf: String::new(),
             reasoning_header_emitted: false,
+            live_reasoning_row: None,
+            live_reasoning_log_idx: None,
             md_state: crate::markdown::MdState::new(),
             dirty: false,
             last_painted_footer_rows: 0,
