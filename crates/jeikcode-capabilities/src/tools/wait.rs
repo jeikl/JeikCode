@@ -80,7 +80,7 @@ impl Tool for WaitTool {
         if !has_promoted {
             return err("No promoted foreground background task is running; cannot enter sleep.");
         }
-        ok("sleeped successfully")
+        ok("Slept successfully.")
     }
 }
 
@@ -166,6 +166,6 @@ mod tests {
         let tool = WaitTool::with_runtime_state(Arc::clone(&rt));
         let result = tool.execute("{}", &dummy_ctx()).await;
         assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("sleeped successfully"));
+        assert!(result.content.contains("Slept successfully."));
     }
 }
