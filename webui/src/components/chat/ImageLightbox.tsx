@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { ImageData } from '../../api';
 import { copyImageSrcToClipboard } from '../../lib/clipboard';
 import { stepImageIndex } from '../../lib/imageGallery';
+import { menuPointFromEvent } from '../../lib/menuPosition';
 import { useT } from '../../settings';
 import { showToast } from '../Toast';
 
@@ -111,13 +112,12 @@ export function ImageLightbox({ src, images, onNavigate, onClose }: ImageLightbo
   const openMenu = (e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    // 菜单固定宽度，贴边时向内收，避免被视口裁掉。
+    // 页面使用 :root CSS zoom，fixed 菜单的 left/top 会被缩放二次放大；
+    // 统一走 menuPointFromEvent 按页面缩放归一化并贴边翻转，保证菜单紧跟鼠标。
     const menuW = 176;
     const menuH = 56;
-    setMenu({
-      x: Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8)),
-      y: Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8)),
-    });
+    const point = menuPointFromEvent(e.clientX, e.clientY, menuW, menuH);
+    setMenu({ x: point.left, y: point.top });
   };
 
   const copyCurrent = useCallback(async () => {
