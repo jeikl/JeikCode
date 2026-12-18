@@ -3274,7 +3274,8 @@ impl RunningAgent {
                 }
             }
         }
-        self.compaction.cancel_inflight_precompute();
+        // 正常会话循环结束（含单轮 /chat 短生命周期 runtime 退出）绝不取消后台预压缩：
+        // 预压缩归会话级生命周期管理，只有显式 Cancel / 策略切换 / 会话清理才取消。
         self.hooks.session_end(&convo).await;
     }
 

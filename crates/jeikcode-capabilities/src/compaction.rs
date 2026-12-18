@@ -41,8 +41,9 @@ mod compaction_precompute;
 mod compaction_summary;
 
 pub use compaction_precompute::{
-    cancel_all_active_precomputes_and_purge, has_ready_sidecar_on_disk,
-    invalidate_active_precompute_for_session, invalidate_precompute_sidecar_if_stale_at,
+    cancel_all_active_precomputes_and_purge, cancel_session_precomputes_and_purge,
+    has_ready_sidecar_on_disk, invalidate_active_precompute_for_session,
+    invalidate_precompute_sidecar_if_stale_at,
 };
 
 /// Tool results at or below this byte size are left alone. A produced stub is far under
@@ -681,7 +682,7 @@ const MAX_SUMMARY_TOKENS: u32 = 16_000;
 /// 180s (up from 120s): gives a slow model more room now that the summary INPUT is bounded
 /// (tool outputs truncated — see `SUMMARY_TOOL_OUTPUT_MAX_CHARS`), so a legit slow-but-
 /// progressing summary isn't cut early, while still bounding a genuinely hung call.
-const SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
+const SUMMARY_TIMEOUT: Duration = compaction_summary::SUMMARY_TOTAL_TIMEOUT;
 /// Surfaced (as a `resume_note` → synthetic user message) when the summary times out and we
 /// fall back to stub compaction, so the user understands why they got a lighter compaction.
 const SUMMARY_TIMEOUT_NOTE: &str =
@@ -739,23 +740,27 @@ pub struct OverflowCompaction {
 impl Drop for OverflowCompaction {
     fn drop(&mut self) {
         if let Some(rt) = self.runtime_cell.get() {
-            // Drop 时只取消后台在飞任务，严禁删除已合法落盘的持久化侧文件（供重启恢复消费）。
             let had_inflight = rt
                 .slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .inflight
                 .is_some();
-            tracing::info!(
-                session_id = rt.session_id.as_deref().unwrap_or("-"),
-                ts_ms = compaction_now_ms(),
-                lifecycle = "precompute_runtime_dropped",
-                status = "cancelled",
-                had_inflight,
-                "compaction precompute runtime dropped"
-            );
-            rt.cancel_inflight_only();
-            compaction_precompute::unregister_active_runtime(rt.instance_id);
+            if had_inflight {
+                // 单轮 / 短生命周期 runtime 结束不是取消预压缩的理由：后台任务持有
+                // Arc<PrecomputeRuntimeState>，且同一 session 的下一实例通过 SharedPrecomputeSlot
+                // 复用同一槽位，因此这里只 detach，不 cancel、不删 sidecar。
+                tracing::info!(
+                    session_id = rt.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "precompute_runtime_detached",
+                    status = "detached",
+                    had_inflight = true,
+                    "compaction precompute runtime dropped; background task survives"
+                );
+            } else {
+                compaction_precompute::unregister_active_runtime(rt.instance_id);
+            }
         }
     }
 }
@@ -1047,7 +1052,7 @@ impl OverflowCompaction {
                 ..CompactionPlan::default()
             })
         } else {
-            tracing::debug!(
+            tracing::info!(
                 session_id = self.session_id.as_deref().unwrap_or("-"),
                 ts_ms = compaction_now_ms(),
                 lifecycle = "engineering_fold_insufficient",
@@ -1057,6 +1062,9 @@ impl OverflowCompaction {
                 saved_tokens = res.estimated_saved_tokens,
                 projected_after,
                 target_tokens,
+                rewrites = res.rewrites.len(),
+                cleared_images = res.clear_images.len(),
+                persist_artifacts,
                 "compaction tier1.5 engineering fold insufficient"
             );
             None
@@ -1204,6 +1212,7 @@ impl OverflowCompaction {
                 let giant_prefix = giant_plan
                     .as_ref()
                     .map(compaction_summary::format_giant_turn_preserved_prefix);
+                let summary_started = std::time::Instant::now();
                 // Same wall-clock cap as `/compact`; on timeout or error degrade to pointer/plain drain
                 // rather than freezing emergency overflow recovery.
                 match tokio::time::timeout(
@@ -1233,6 +1242,20 @@ impl OverflowCompaction {
                         }
                     }
                     _ => {
+                        tracing::warn!(
+                            session_id = self.session_id.as_deref().unwrap_or("-"),
+                            ts_ms = compaction_now_ms(),
+                            lifecycle = "sync_summary_timed_out",
+                            status = "timed_out",
+                            strategy = strategy_label,
+                            stage = "overflow_emergency",
+                            elapsed_ms = summary_started.elapsed().as_millis() as u64,
+                            timeout_secs = SUMMARY_TIMEOUT.as_secs(),
+                            used_tokens = view.used_tokens,
+                            ctx_window = view.ctx_window,
+                            messages = msgs.len(),
+                            "compaction overflow emergency summary timed out or failed; falling back"
+                        );
                         let fallback_summary =
                             self.archive_span(&msgs[floor..drain_to]).map(|ptr| {
                                 compaction_summary::append_runtime_work_sections_with_runtime(
@@ -1857,6 +1880,7 @@ impl OverflowCompaction {
             .as_ref()
             .map(|gp| gp.intra_turn_rewrites.clone())
             .unwrap_or_default();
+        let summary_started = std::time::Instant::now();
 
         match tokio::time::timeout(
             SUMMARY_TIMEOUT,
@@ -1963,6 +1987,22 @@ impl OverflowCompaction {
             }
             Err(_) => {
                 // 超时（> 180s）记录并回退保留当前 Turn 的温和存根 + 超时提示。
+                tracing::warn!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "sync_summary_timed_out",
+                    status = "timed_out",
+                    strategy = strategy_label,
+                    stage = stage_label,
+                    elapsed_ms = summary_started.elapsed().as_millis() as u64,
+                    timeout_secs = SUMMARY_TIMEOUT.as_secs(),
+                    used_tokens = view.used_tokens,
+                    ctx_window = view.ctx_window,
+                    messages = msgs.len(),
+                    drain_from = floor,
+                    drain_to,
+                    "compaction sync summary timed out; falling back to stub fold"
+                );
                 self.rt()
                     .slot
                     .lock()
@@ -4459,6 +4499,93 @@ Dependencies verified.
         );
     }
 
+    /// 首趟带思考请求挂起（provider 流永不产出），但显式关闭思考后能立即返回完整摘要。
+    /// 验证 per-attempt 超时确实触发 Off 兜底，而不是等到外层 180s 直接落 stub。
+    struct HangingThinkingThenOffProvider {
+        calls: Arc<std::sync::Mutex<Vec<Option<jeikcode_kernel::provider::ReasoningEffort>>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for HangingThinkingThenOffProvider {
+        fn model_name(&self) -> &str {
+            "hanging-thinking-off"
+        }
+        fn context_window(&self) -> u32 {
+            262_000
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[jeikcode_kernel::tool::ToolDef],
+            opts: &ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, StreamEvent>,
+            jeikcode_kernel::stream::ProviderError,
+        > {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(opts.reasoning_effort.clone());
+            if matches!(
+                opts.reasoning_effort,
+                Some(jeikcode_kernel::provider::ReasoningEffort::Off)
+            ) {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    StreamEvent::TextDelta(valid_13_section_summary("timeout-off-fallback")),
+                    StreamEvent::Done { truncated: false },
+                ])))
+            } else {
+                Ok(Box::pin(futures::stream::pending::<StreamEvent>()))
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn summary_first_attempt_timeout_retries_with_reasoning_off() {
+        let msgs = build_large_multi_turn_history(6, 4_000);
+        let calls: Arc<std::sync::Mutex<Vec<Option<jeikcode_kernel::provider::ReasoningEffort>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(HangingThinkingThenOffProvider {
+            calls: Arc::clone(&calls),
+        });
+        let strat = OverflowCompaction::new(StubCompaction::default(), Some(provider));
+        let high_opts = ChatOptions {
+            reasoning_effort: Some(jeikcode_kernel::provider::ReasoningEffort::High),
+            ..Default::default()
+        };
+        let plan = strat
+            .plan(&CompactionView {
+                messages: &msgs,
+                trigger: CompactTrigger::Manual { focus: None },
+                ctx_window: 236_000,
+                used_tokens: 150_000,
+                utilization: 0.65,
+                sacred_floor: 2,
+                at_turn_boundary: true,
+                now_ms: 1_002_000,
+                wire_messages: Some(&msgs),
+                chat_options: Some(&high_opts),
+                raw_ctx_window: 262_000,
+                ..CompactionView::default()
+            })
+            .await;
+        assert!(
+            plan.summary.is_some(),
+            "first attempt timeout must retry with Off and produce a summary"
+        );
+        assert!(plan.drain_to > plan.drain_from);
+        let seen = calls.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(seen.len(), 2, "expected first thinking attempt + Off retry");
+        assert_eq!(
+            seen[0],
+            Some(jeikcode_kernel::provider::ReasoningEffort::High)
+        );
+        assert_eq!(
+            seen[1],
+            Some(jeikcode_kernel::provider::ReasoningEffort::Off)
+        );
+    }
+
     #[tokio::test]
     async fn summary_is_capped_at_max_bytes() {
         let msgs = vec![
@@ -6531,6 +6658,56 @@ Dependencies verified.
         };
         let p = strat.plan(&reclaim_96).await;
         assert!(!p.is_noop());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(precompute_global)]
+    async fn precompute_survives_owner_drop_and_reuses_session_slot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pre_path = tmp.path().join("sess-drop-survive.precompact.json");
+        let shared = Arc::new(std::sync::RwLock::new(
+            ContextCompactionRuntimeConfig::default(),
+        ));
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let provider =
+            Arc::new(ScriptedStructuredProvider::new(vec![], 1_000_000).with_gate(gate_rx));
+        let msgs = build_large_multi_turn_history(6, 4_000);
+        let takeoff = CompactionView {
+            messages: &msgs,
+            trigger: CompactTrigger::Auto { utilization: 0.85 },
+            ctx_window: 980_000,
+            used_tokens: 830_000,
+            utilization: 0.85,
+            sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 1_001_000,
+            ..CompactionView::default()
+        };
+        {
+            let strat = OverflowCompaction::new(StubCompaction::default(), Some(provider.clone()))
+                .with_precompute_path(pre_path.clone())
+                .with_session_id("sess-drop-survive")
+                .with_compaction_config(Arc::clone(&shared));
+            assert!(strat.maybe_start_precompute(&takeoff));
+            assert!(strat.has_inflight_precompute());
+            // 模拟 /chat 单回合 owned runtime 退出：Drop 只 detach，不取消在飞预压缩。
+        }
+        let strat2 = OverflowCompaction::new(StubCompaction::default(), Some(provider))
+            .with_precompute_path(pre_path.clone())
+            .with_session_id("sess-drop-survive")
+            .with_compaction_config(Arc::clone(&shared));
+        assert!(
+            strat2.has_inflight_precompute(),
+            "new runtime for the same session must observe the shared inflight slot"
+        );
+        let _ = gate_tx.send(true);
+        wait_for_precompute_finish(&strat2).await;
+        assert!(
+            pre_path.exists(),
+            "precompute sidecar must be written after detach"
+        );
+        assert!(!strat2.has_inflight_precompute());
+        cancel_session_precomputes_and_purge("sess-drop-survive");
     }
 
     #[tokio::test]

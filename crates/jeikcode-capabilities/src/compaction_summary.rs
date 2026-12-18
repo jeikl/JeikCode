@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt};
 use jeikcode_kernel::message::{
@@ -33,6 +33,12 @@ use super::{
 
 /// 摘要生成输出 Token 底线（避免极大窗口剩得太少截断必填章节）。
 pub(super) const MIN_SUMMARY_OUTPUT_TOKENS: u32 = 4_000;
+/// 单次摘要任务总预算（与 compaction.rs 外层 `SUMMARY_TIMEOUT` 对齐）。
+pub(super) const SUMMARY_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+/// 首趟带思考摘要的最大预算：超过即视为思考跑空，留给显式 Off 兜底重试。
+pub(super) const SUMMARY_FIRST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(105);
+/// 触发 Off 兜底所需的最小剩余预算（过小则直接报超时，避免空转）。
+const SUMMARY_MIN_RETRY_WINDOW: Duration = Duration::from_secs(5);
 /// 收缩阶梯比例（第 3 档由老到新依次收紧至有效原始窗口的 85% / 70% / 50% / 35%）。
 const SHRINK_PASS_RATIOS: [f32; 4] = [0.85, 0.70, 0.50, 0.35];
 /// 第 4 档（分块递归）触发阈值：超过原始窗口 60% 即直接走分块。
@@ -1075,7 +1081,10 @@ async fn collect_stream_once(
     })
 }
 
-/// 采集单次摘要流；若模型因过度思考导致正文为空或被长度截断，自动以关闭思考重跑一次兜底。
+/// 采集单次摘要流；首趟若因过度思考超时/被截断/正文为空，自动以显式关闭思考兜底重跑一次。
+///
+/// 关键约束：第一趟必须受 `SUMMARY_FIRST_ATTEMPT_TIMEOUT` 限制，否则一个挂起的带思考请求会
+/// 吃掉外层全部 `SUMMARY_TIMEOUT`，导致兜底根本没有执行预算（旧 bug 的根因）。
 async fn collect_with_thinking_fallback(
     provider: &dyn LlmProvider,
     pinned: Option<&PinnedProviderSnapshot>,
@@ -1083,24 +1092,183 @@ async fn collect_with_thinking_fallback(
     tools: &[ToolDef],
     opts: &mut ChatOptions,
     cancel: Option<&CancellationToken>,
+    deadline: Instant,
 ) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
     let max_body =
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
-    let first = collect_stream_once(provider, pinned, msgs, tools, opts, cancel).await?;
-    let mut total_usage = first.usage;
+    let first_effort = opts.reasoning_effort.clone();
+    let first_off = matches!(first_effort, Some(ReasoningEffort::Off));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(SummarizeFailure::TimedOut);
+    }
+    let first_budget = if first_off {
+        remaining
+    } else {
+        remaining.min(SUMMARY_FIRST_ATTEMPT_TIMEOUT)
+    };
+    let first_started = Instant::now();
+    let first_result = match tokio::time::timeout(
+        first_budget,
+        collect_stream_once(provider, pinned, msgs, tools, opts, cancel),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                attempt = 1,
+                reasoning_effort = ?first_effort,
+                elapsed_ms = first_started.elapsed().as_millis() as u64,
+                budget_ms = first_budget.as_millis() as u64,
+                outcome = "timed_out",
+                "compaction summary attempt timed out"
+            );
+            if first_off {
+                return Err(SummarizeFailure::TimedOut);
+            }
+            let retry_remaining = deadline.saturating_duration_since(Instant::now());
+            if retry_remaining < SUMMARY_MIN_RETRY_WINDOW {
+                return Err(SummarizeFailure::TimedOut);
+            }
+            return run_off_thinking_retry(
+                provider,
+                pinned,
+                msgs,
+                tools,
+                opts,
+                cancel,
+                max_body,
+                TokenUsage::default(),
+                deadline,
+                "timeout_fallback",
+            )
+            .await;
+        }
+    };
+    let first = match first_result {
+        Ok(first) => first,
+        Err(error) => {
+            tracing::warn!(
+                attempt = 1,
+                reasoning_effort = ?first_effort,
+                elapsed_ms = first_started.elapsed().as_millis() as u64,
+                outcome = error.log_kind().0,
+                "compaction summary attempt failed"
+            );
+            return Err(error);
+        }
+    };
+    let total_usage = first.usage;
     let first_body = normalize_generated_body(&first.text, max_body);
-    let thinking_exhausted = !matches!(opts.reasoning_effort, Some(ReasoningEffort::Off))
-        && (first.truncated || (first_body.is_empty() && first.saw_reasoning));
+    let thinking_exhausted =
+        !first_off && (first.truncated || (first_body.is_empty() && first.saw_reasoning));
+    tracing::info!(
+        attempt = 1,
+        reasoning_effort = ?first_effort,
+        elapsed_ms = first_started.elapsed().as_millis() as u64,
+        truncated = first.truncated,
+        saw_reasoning = first.saw_reasoning,
+        called_tool = first.called_tool,
+        body_chars = first_body.chars().count(),
+        outcome = if thinking_exhausted { "thinking_exhausted" } else { "ok" },
+        "compaction summary attempt finished"
+    );
     if thinking_exhausted {
-        let mut off_opts = opts.clone();
-        off_opts.reasoning_effort = Some(ReasoningEffort::Off);
-        let second = collect_stream_once(provider, pinned, msgs, tools, &off_opts, cancel).await?;
-        total_usage.merge_max(second.usage);
-        *opts = off_opts;
-        let second_body = normalize_generated_body(&second.text, max_body);
-        return Ok((second_body, second.called_tool, total_usage));
+        let retry_remaining = deadline.saturating_duration_since(Instant::now());
+        if retry_remaining < SUMMARY_MIN_RETRY_WINDOW {
+            return Err(SummarizeFailure::TimedOut);
+        }
+        return run_off_thinking_retry(
+            provider,
+            pinned,
+            msgs,
+            tools,
+            opts,
+            cancel,
+            max_body,
+            total_usage,
+            deadline,
+            if first.truncated {
+                "truncated_fallback"
+            } else {
+                "empty_reasoning_fallback"
+            },
+        )
+        .await;
     }
     Ok((first_body, first.called_tool, total_usage))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_off_thinking_retry(
+    provider: &dyn LlmProvider,
+    pinned: Option<&PinnedProviderSnapshot>,
+    msgs: &[Message],
+    tools: &[ToolDef],
+    opts: &mut ChatOptions,
+    cancel: Option<&CancellationToken>,
+    max_body: usize,
+    mut total_usage: TokenUsage,
+    deadline: Instant,
+    reason: &'static str,
+) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
+    let mut off_opts = opts.clone();
+    off_opts.reasoning_effort = Some(ReasoningEffort::Off);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(SummarizeFailure::TimedOut);
+    }
+    let started = Instant::now();
+    tracing::info!(
+        reason,
+        budget_ms = remaining.as_millis() as u64,
+        "compaction summary retrying with reasoning disabled"
+    );
+    let second = match tokio::time::timeout(
+        remaining,
+        collect_stream_once(provider, pinned, msgs, tools, &off_opts, cancel),
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                attempt = 2,
+                reasoning_effort = "off",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                outcome = error.log_kind().0,
+                "compaction summary off-thinking retry failed"
+            );
+            return Err(error);
+        }
+        Err(_) => {
+            tracing::warn!(
+                attempt = 2,
+                reasoning_effort = "off",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                budget_ms = remaining.as_millis() as u64,
+                outcome = "timed_out",
+                "compaction summary off-thinking retry timed out"
+            );
+            return Err(SummarizeFailure::TimedOut);
+        }
+    };
+    total_usage.merge_max(second.usage);
+    *opts = off_opts;
+    let second_body = normalize_generated_body(&second.text, max_body);
+    tracing::info!(
+        attempt = 2,
+        reasoning_effort = "off",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        truncated = second.truncated,
+        saw_reasoning = second.saw_reasoning,
+        called_tool = second.called_tool,
+        body_chars = second_body.chars().count(),
+        outcome = "ok",
+        "compaction summary off-thinking retry finished"
+    );
+    Ok((second_body, second.called_tool, total_usage))
 }
 
 /// 将 `ProviderError` 归类为抑制分级或瞬态失败。
@@ -1240,6 +1408,7 @@ pub(super) async fn execute_unified_summary(
     cancel: Option<&CancellationToken>,
 ) -> Result<SummarizeSuccess, SummarizeFailure> {
     let started = Instant::now();
+    let deadline = started + SUMMARY_TOTAL_TIMEOUT;
     let drained_tokens = span_tokens(span);
     let raw_ctx = pinned
         .map(|p| p.context_window)
@@ -1253,7 +1422,16 @@ pub(super) async fn execute_unified_summary(
 
     // 执行单次摘要尝试，携带至多一次 Nudge 补催、思考跑空关思考兜底、与 P1-1/P1-2 校验。
     let run_once_with_nudge = |msgs: Vec<Message>, tools: Vec<ToolDef>, opts: ChatOptions| {
-        run_summary_with_optional_nudge(provider, pinned, msgs, tools, opts, cancel, drained_tokens)
+        run_summary_with_optional_nudge(
+            provider,
+            pinned,
+            msgs,
+            tools,
+            opts,
+            cancel,
+            drained_tokens,
+            deadline,
+        )
     };
 
     // 第 1 档（热/冷统一全量路径）：完整保留历史、图片与工具定义并禁止调用工具（空工具列表由底层发包器省略 tool_choice）。
@@ -1372,7 +1550,7 @@ pub(super) async fn execute_unified_summary(
                 continue;
             }
             let opts = ChatOptions {
-                reasoning_effort: None,
+                reasoning_effort: Some(ReasoningEffort::Off),
                 max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
                 temperature: None,
                 tool_choice: ToolChoice::None,
@@ -1425,6 +1603,7 @@ pub(super) async fn execute_unified_summary(
         cancel,
         0,
         started,
+        deadline,
     )
     .await
 }
@@ -1439,9 +1618,12 @@ async fn run_summary_with_optional_nudge(
     mut opts: ChatOptions,
     cancel: Option<&CancellationToken>,
     drained_tokens: usize,
+    deadline: Instant,
 ) -> Result<(String, TokenUsage, bool), SummarizeFailure> {
-    let (first_body, called_tool, mut total_usage) =
-        collect_with_thinking_fallback(provider, pinned, &msgs, &tools, &mut opts, cancel).await?;
+    let (first_body, called_tool, mut total_usage) = collect_with_thinking_fallback(
+        provider, pinned, &msgs, &tools, &mut opts, cancel, deadline,
+    )
+    .await?;
     let need_nudge = (called_tool && first_body.is_empty())
         || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
             && (!passes_p1_quality_check(&first_body, called_tool)
@@ -1463,6 +1645,7 @@ async fn run_summary_with_optional_nudge(
             &tools,
             &mut opts,
             cancel,
+            deadline,
         )
         .await?;
         total_usage.merge_max(second_usage);
@@ -1503,6 +1686,7 @@ fn chunk_recursive_summarize<'a>(
     cancel: Option<&'a CancellationToken>,
     depth: u8,
     started: Instant,
+    deadline: Instant,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<SummarizeSuccess, SummarizeFailure>> + Send + 'a>>
 {
     Box::pin(async move {
@@ -1524,16 +1708,23 @@ fn chunk_recursive_summarize<'a>(
             msgs.extend(compact);
             msgs.push(Message::user(prompt_txt));
             let mut opts = ChatOptions {
-                reasoning_effort: None,
+                reasoning_effort: Some(ReasoningEffort::Off),
                 max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
                 temperature: None,
                 tool_choice: ToolChoice::None,
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
                 disable_cache_write: true,
             };
-            let (body, called_tool, usage) =
-                collect_with_thinking_fallback(provider, pinned, &msgs, &[], &mut opts, cancel)
-                    .await?;
+            let (body, called_tool, usage) = collect_with_thinking_fallback(
+                provider,
+                pinned,
+                &msgs,
+                &[],
+                &mut opts,
+                cancel,
+                deadline,
+            )
+            .await?;
             if is_summary_degenerate(&body, drained_tokens)
                 || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
                     && !passes_p1_quality_check(&body, called_tool))
@@ -1567,7 +1758,7 @@ fn chunk_recursive_summarize<'a>(
                     .map(|m| m.estimate_tokens() as usize)
                     .sum::<usize>();
                 let mut call_opts = ChatOptions {
-                    reasoning_effort: None,
+                    reasoning_effort: Some(ReasoningEffort::Off),
                     max_tokens: Some(fit_summary_output_tokens(raw_ctx, est)),
                     temperature: None,
                     tool_choice: ToolChoice::None,
@@ -1581,6 +1772,7 @@ fn chunk_recursive_summarize<'a>(
                     &[],
                     &mut call_opts,
                     cancel,
+                    deadline,
                 )
                 .await?;
                 Ok::<_, SummarizeFailure>((chunk_idx, raw, usage))
@@ -1622,6 +1814,7 @@ fn chunk_recursive_summarize<'a>(
             cancel,
             depth + 1,
             started,
+            deadline,
         )
         .await?;
         merged_usage.merge_max(next.usage);

@@ -965,6 +965,10 @@ pub(super) enum WireFormat {
 }
 
 async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) -> Response {
+    // 三大兼容对话端点（/v1/chat/completions、/v1/responses、/v1/messages）统一走
+    // `admit_chat_turn` → `process_chat_request` → `run_chat_turn_v2` 这条与 WebUI `/chat`
+    // 完全相同的会话准入与持久 session runtime 路径；不要在端点层另起 runtime，否则会
+    // 重新制造 SessionInUse / 双投影 / 预压缩被回合结束取消的问题。
     // ⚠️ 受保护行为（不要改）：兼容 API 的对话端点始终绑定 daemon **启动时**的
     // 工作目录（`bind_working_dir`），不跟随 WebUI 会话的 cwd 切换。
     // 这是 API 客户端（OpenAI / Anthropic / Responses）的稳定契约：同一个端口

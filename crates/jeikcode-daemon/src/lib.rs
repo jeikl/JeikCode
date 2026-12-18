@@ -14620,6 +14620,7 @@ async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
         pool.retire_session_id(&id_for_cleanup).await;
 
         // Cascade terminate all background services owned by this session
+        jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&id_for_cleanup);
         jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
         crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&id_for_cleanup);
         jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
@@ -15364,6 +15365,7 @@ async fn purge_sidebar_project(
                     .stop_and_wait(sid.clone(), Some(std::time::Duration::from_millis(1200)))
                     .await;
                 crate::native_live::force_release_session_for_purge(&sid).await;
+                jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&sid);
                 jeikcode_capabilities::session::inputs::clear_global(&sid);
                 jeikcode_capabilities::session::partial::clear_global(&sid);
                 let _ = jeikcode_capabilities::tools::task::cancel_subagents_for_session(&sid);

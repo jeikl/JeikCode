@@ -1317,6 +1317,26 @@ impl SessionRuntimeRegistry {
         }
     }
 
+    /// Remove `key` only if it is still bound to `runtime_instance_id`.
+    /// Used by an owner pump's idle-TTL / exit cleanup so it can never detach a
+    /// replacement runtime that was bound after this one stopped.
+    pub fn detach_if_runtime_instance(&self, key: &SessionKey, runtime_instance_id: &str) -> bool {
+        let mut guard = self
+            .entry_shard(key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = guard.get(key).is_some_and(|entry| {
+            entry.meta.runtime_instance_id.as_deref() == Some(runtime_instance_id)
+        });
+        if matches {
+            guard.remove(key);
+            self.live_entry_count.fetch_sub(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn shutdown_all(&self) {
         for shard in self.entry_shards.iter() {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
@@ -1506,6 +1526,22 @@ mod tests {
             reg.lookup(&key).unwrap().runtime_instance_id.as_deref(),
             Some(first_instance_id.as_str())
         );
+    }
+
+    #[test]
+    fn detach_if_runtime_instance_only_removes_matching_owner() {
+        let reg = SessionRuntimeRegistry::new();
+        let key = "s1".to_string();
+        reg.open_or_attach(key.clone(), PathBuf::from("/proj"))
+            .unwrap();
+        let (handle, _control) = crate::runtime::coding_runtime_control_channel();
+        let instance_id = handle.instance_id().to_string();
+        assert!(reg.bind_handle(&key, handle, None));
+
+        assert!(!reg.detach_if_runtime_instance(&key, "someone-else"));
+        assert!(reg.lookup(&key).is_some());
+        assert!(reg.detach_if_runtime_instance(&key, &instance_id));
+        assert!(reg.lookup(&key).is_none());
     }
 
     #[test]

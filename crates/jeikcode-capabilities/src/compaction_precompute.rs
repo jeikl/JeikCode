@@ -40,9 +40,19 @@ pub(super) const PRECOMPACT_TRANSIENT_BREAKER_LIMIT: u8 = 2;
 static ACTIVE_RUNTIMES: OnceLock<Mutex<HashMap<u64, Weak<PrecomputeRuntimeState>>>> =
     OnceLock::new();
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+/// 会话级共享预压缩槽位：同一 session 的多个短生命周期 runtime（或回合重建的 Agent）
+/// 复用同一个 slot / 取消门 / 信号量，预压缩不会随 Agent/OverflowCompaction Drop 而丢失。
+static SESSION_SLOTS: OnceLock<
+    Mutex<HashMap<(String, Option<PathBuf>), Weak<SharedPrecomputeSlot>>>,
+> = OnceLock::new();
 
 fn registry() -> &'static Mutex<HashMap<u64, Weak<PrecomputeRuntimeState>>> {
     ACTIVE_RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_slots() -> &'static Mutex<HashMap<(String, Option<PathBuf>), Weak<SharedPrecomputeSlot>>>
+{
+    SESSION_SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(super) fn register_active_runtime(rt: &Arc<PrecomputeRuntimeState>) {
@@ -66,6 +76,28 @@ pub fn cancel_all_active_precomputes_and_purge() {
     for rt in snapshot {
         rt.cancel_and_purge_all();
     }
+    let mut slots = session_slots().lock().unwrap_or_else(|e| e.into_inner());
+    slots.clear();
+}
+
+/// 会话删除/清空时调用：取消该会话所有存活预压缩、清理侧文件与 `.pin`，并移除会话共享槽。
+pub fn cancel_session_precomputes_and_purge(session_id: &str) {
+    if session_id.trim().is_empty() {
+        return;
+    }
+    let snapshot: Vec<Arc<PrecomputeRuntimeState>> = {
+        let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, w| w.strong_count() > 0);
+        map.values()
+            .filter_map(|w| w.upgrade())
+            .filter(|rt| rt.session_id.as_deref() == Some(session_id))
+            .collect()
+    };
+    for rt in snapshot {
+        rt.cancel_and_purge_all();
+    }
+    let mut slots = session_slots().lock().unwrap_or_else(|e| e.into_inner());
+    slots.retain(|(sid, _), w| sid != session_id && w.strong_count() > 0);
 }
 
 /// 当主 Loop 外部（如 WebUI 编辑/删除/回溯或 `/undo`）修改了会话消息时：取消对应存活会话在飞任务并核销过期侧文件。
@@ -531,6 +563,26 @@ impl InFlightPrecompute {
     }
 }
 
+/// 会话级共享预压缩状态（slot/取消门/信号量），跨 OverflowCompaction 实例存活。
+pub(super) struct SharedPrecomputeSlot {
+    pub(super) cancel_gate: CompactCancelGate,
+    pub(super) bg_semaphore: Arc<Semaphore>,
+    pub(super) slot: Mutex<PrecomputeSlotState>,
+}
+
+impl SharedPrecomputeSlot {
+    fn new(saved: Option<PrecomputedSidecar>) -> Self {
+        Self {
+            cancel_gate: CompactCancelGate::new(),
+            bg_semaphore: Arc::new(Semaphore::new(1)),
+            slot: Mutex::new(PrecomputeSlotState {
+                saved,
+                ..PrecomputeSlotState::default()
+            }),
+        }
+    }
+}
+
 /// `PrecomputeRuntimeState` 内部可变槽位，严格在极短同步锁内原子切换，永不持锁跨越 `.await`。
 pub(super) struct PrecomputeSlotState {
     pub(super) generation: u64,
@@ -555,6 +607,9 @@ impl Default for PrecomputeSlotState {
 }
 
 /// 每个 `OverflowCompaction` 实例持有的共享预压缩运行时上下文（支持从内部策略/后台任务/全局注册表安全共享）。
+///
+/// `slot` / `cancel_gate` / `bg_semaphore` 归 `SharedPrecomputeSlot`，同一 session 的所有实例
+/// 复用同一份会话级状态；本结构体保留实例级的 provider/archive/path，资源随任务 Arc 存活。
 pub(super) struct PrecomputeRuntimeState {
     pub(super) instance_id: u64,
     pub(super) precompute_path: Option<PathBuf>,
@@ -563,9 +618,32 @@ pub(super) struct PrecomputeRuntimeState {
     #[allow(dead_code)]
     pub(super) summary_provider: Option<Arc<dyn LlmProvider>>,
     pub(super) runtime_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
-    pub(super) cancel_gate: CompactCancelGate,
-    pub(super) bg_semaphore: Arc<Semaphore>,
-    pub(super) slot: Mutex<PrecomputeSlotState>,
+    pub(super) shared: Arc<SharedPrecomputeSlot>,
+}
+
+impl std::ops::Deref for PrecomputeRuntimeState {
+    type Target = SharedPrecomputeSlot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+fn trace_precompute_restored(session_id: &str, saved: Option<&PrecomputedSidecar>) {
+    let Some(sc) = saved else {
+        return;
+    };
+    tracing::info!(
+        session_id,
+        ts_ms = super::compaction_now_ms(),
+        lifecycle = "precompute_restored",
+        status = "ready",
+        takeoff_at_ms = sc.created_ms,
+        drain_to = sc.drain_to,
+        summarized_end = sc.summarized_end,
+        summary_mode = %sc.summary_mode,
+        "compaction precompute sidecar restored from disk"
+    );
 }
 
 impl PrecomputeRuntimeState {
@@ -576,20 +654,24 @@ impl PrecomputeRuntimeState {
         summary_provider: Option<Arc<dyn LlmProvider>>,
         runtime_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     ) -> Arc<Self> {
-        let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
-        if let Some(sc) = initial_saved.as_ref() {
-            tracing::info!(
-                session_id = session_id.as_deref().unwrap_or("-"),
-                ts_ms = super::compaction_now_ms(),
-                lifecycle = "precompute_restored",
-                status = "ready",
-                takeoff_at_ms = sc.created_ms,
-                drain_to = sc.drain_to,
-                summarized_end = sc.summarized_end,
-                summary_mode = %sc.summary_mode,
-                "compaction precompute sidecar restored from disk"
-            );
-        }
+        let shared = if let Some(sid) = session_id.as_deref().filter(|sid| !sid.is_empty()) {
+            let key = (sid.to_string(), precompute_path.clone());
+            let mut slots = session_slots().lock().unwrap_or_else(|e| e.into_inner());
+            slots.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = slots.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
+                trace_precompute_restored(sid, initial_saved.as_ref());
+                let slot = Arc::new(SharedPrecomputeSlot::new(initial_saved));
+                slots.insert(key, Arc::downgrade(&slot));
+                slot
+            }
+        } else {
+            let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
+            trace_precompute_restored(session_id.as_deref().unwrap_or("-"), initial_saved.as_ref());
+            Arc::new(SharedPrecomputeSlot::new(initial_saved))
+        };
         let rt = Arc::new(Self {
             instance_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             precompute_path,
@@ -597,12 +679,7 @@ impl PrecomputeRuntimeState {
             archive,
             summary_provider,
             runtime_config,
-            cancel_gate: CompactCancelGate::new(),
-            bg_semaphore: Arc::new(Semaphore::new(1)),
-            slot: Mutex::new(PrecomputeSlotState {
-                saved: initial_saved,
-                ..PrecomputeSlotState::default()
-            }),
+            shared,
         });
         register_active_runtime(&rt);
         rt

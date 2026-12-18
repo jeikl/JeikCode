@@ -464,21 +464,94 @@ fn live_current_working_dir(fallback: &Path) -> std::path::PathBuf {
 /// second storage lock and never shuts the shared handle down.
 enum ChatTurnEventSource {
     Owned(jeikcode_coding::CodingRuntimeEvents),
-    Observed(tokio::sync::broadcast::Receiver<jeikcode_coding::SequencedSessionEvent>),
+    Observed {
+        session_id: String,
+        rx: tokio::sync::broadcast::Receiver<jeikcode_coding::SequencedSessionEvent>,
+        last_sequence: Option<u64>,
+        replay: std::collections::VecDeque<jeikcode_coding::SequencedSessionEvent>,
+    },
 }
 
 impl ChatTurnEventSource {
+    fn observed(
+        session_id: String,
+        rx: tokio::sync::broadcast::Receiver<jeikcode_coding::SequencedSessionEvent>,
+        initial_replay: &[jeikcode_coding::SequencedSessionEvent],
+    ) -> Self {
+        // Pre-subscription journal entries are not part of this new turn's
+        // driver stream; remember the watermark so a later broadcast lag can
+        // replay only genuinely missing events.
+        let last_sequence = initial_replay.iter().map(|e| e.sequence).max();
+        Self::Observed {
+            session_id,
+            rx,
+            last_sequence,
+            replay: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn refill_observed_replay(
+        session_id: &str,
+        last_sequence: &mut Option<u64>,
+        replay: &mut std::collections::VecDeque<jeikcode_coding::SequencedSessionEvent>,
+    ) {
+        let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        let mut missing: Vec<_> = reg
+            .replay_events(&session_id.to_string())
+            .into_iter()
+            .filter(|event| last_sequence.is_none_or(|seq| event.sequence > seq))
+            .collect();
+        missing.sort_by_key(|event| event.sequence);
+        for event in missing {
+            if last_sequence.is_some_and(|seq| event.sequence <= seq) {
+                continue;
+            }
+            replay.push_back(event);
+        }
+    }
+
+    fn pop_observed_runtime(
+        last_sequence: &mut Option<u64>,
+        replay: &mut std::collections::VecDeque<jeikcode_coding::SequencedSessionEvent>,
+    ) -> Option<Option<CodingRuntimeEvent>> {
+        let Some(sequenced) = replay.pop_front() else {
+            return None;
+        };
+        if last_sequence.is_some_and(|seq| sequenced.sequence <= seq) {
+            return Some(None);
+        }
+        *last_sequence = Some(sequenced.sequence);
+        Some(sequenced.runtime)
+    }
+
     async fn recv(&mut self) -> Option<CodingRuntimeEvent> {
         match self {
             Self::Owned(rx) => rx.recv().await.map(|envelope| envelope.event),
-            Self::Observed(rx) => loop {
+            Self::Observed {
+                session_id,
+                rx,
+                last_sequence,
+                replay,
+            } => loop {
+                if let Some(runtime) = Self::pop_observed_runtime(last_sequence, replay) {
+                    if let Some(event) = runtime {
+                        return Some(event);
+                    }
+                    continue;
+                }
                 match rx.recv().await {
                     Ok(sequenced) => {
+                        if last_sequence.is_some_and(|seq| sequenced.sequence <= seq) {
+                            continue;
+                        }
+                        *last_sequence = Some(sequenced.sequence);
                         if let Some(event) = sequenced.runtime {
                             return Some(event);
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        Self::refill_observed_replay(session_id, last_sequence, replay);
+                    }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
             },
@@ -488,14 +561,31 @@ impl ChatTurnEventSource {
     fn try_recv(&mut self) -> Option<CodingRuntimeEvent> {
         match self {
             Self::Owned(rx) => rx.try_recv().ok().map(|envelope| envelope.event),
-            Self::Observed(rx) => loop {
+            Self::Observed {
+                session_id,
+                rx,
+                last_sequence,
+                replay,
+            } => loop {
+                if let Some(runtime) = Self::pop_observed_runtime(last_sequence, replay) {
+                    if let Some(event) = runtime {
+                        return Some(event);
+                    }
+                    continue;
+                }
                 match rx.try_recv() {
                     Ok(sequenced) => {
+                        if last_sequence.is_some_and(|seq| sequenced.sequence <= seq) {
+                            continue;
+                        }
+                        *last_sequence = Some(sequenced.sequence);
                         if let Some(event) = sequenced.runtime {
                             return Some(event);
                         }
                     }
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        Self::refill_observed_replay(session_id, last_sequence, replay);
+                    }
                     Err(broadcast::error::TryRecvError::Empty)
                     | Err(broadcast::error::TryRecvError::Closed) => return None,
                 }
@@ -511,6 +601,35 @@ struct PreparedChatTurn {
     owned_task: Option<tokio::task::JoinHandle<jeikcode_coding::RuntimeExit>>,
 }
 
+/// Cache the freshly started owned runtime's provider/session fingerprint so the
+/// next `/chat` turn (or compat endpoint turn) does not needlessly reassemble the
+/// provider on every request. Model/effort switches still invalidate the
+/// fingerprint through `/live/provider` / `/live/reasoning_effort`.
+fn cache_owned_runtime_provider_fingerprint(
+    session_id: &str,
+    working_dir: &Path,
+    provider_name: &str,
+) {
+    if provider_name.trim().is_empty() {
+        return;
+    }
+    let Ok(config) = Config::load(&Config::default_path()) else {
+        return;
+    };
+    if !config.selection_exists(provider_name) {
+        return;
+    }
+    if let Ok(fingerprint) = crate::native_live::session_provider_fingerprint(
+        &config,
+        provider_name,
+        working_dir,
+        Some(session_id),
+    ) {
+        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+            .set_provider_fingerprint(&session_id.to_string(), Some(fingerprint));
+    }
+}
+
 fn observe_existing_chat_turn(
     session_id: &str,
     working_dir: PathBuf,
@@ -521,12 +640,12 @@ fn observe_existing_chat_turn(
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
     let _ = reg.open_or_attach(key.clone(), working_dir.clone());
     let _ = reg.bind_handle(&key, handle.clone(), None);
-    let (_replay, rx) = reg
+    let (replay, rx) = reg
         .subscribe_or_empty(&key, working_dir, None)
         .map_err(|error| error.to_string())?;
     Ok(PreparedChatTurn {
         handle,
-        events: ChatTurnEventSource::Observed(rx),
+        events: ChatTurnEventSource::observed(session_id.to_string(), rx, &replay),
         coding_cfg,
         owned_task: None,
     })
@@ -1567,11 +1686,19 @@ pub(crate) async fn run_chat_turn_v2(
     // Every runtime is discoverable by session id: TUI / other views attach as
     // observers instead of colliding on the exclusive storage lease.
     crate::native_live::register_runtime_handle(&session_id, &runtime_working_dir, handle.clone());
+    if owned_task.is_some() {
+        cache_owned_runtime_provider_fingerprint(
+            &session_id,
+            &runtime_working_dir,
+            &coding_cfg.provider_name,
+        );
+    }
     if let Some(tx) = runtime_handle_tx {
         let _ = tx.send(handle.clone());
     }
-    // The non-sync `/chat` path creates a short-lived runtime for every turn
-    // when this view is the first owner. Do not block send on MCP: a stalled
+    // `/chat` (and the three compat endpoints sharing this path) keeps the
+    // first-owner session runtime alive across turns; subsequent turns attach as
+    // observers via `existing_runner_handle`. Do not block send on MCP: a stalled
     // catalog used to drop the user message. Soft-wait a warm cache, then
     // submit; late tools publish onto the next user turn.
     match handle
@@ -2223,17 +2350,73 @@ async fn drive_prepared_chat_turn(
         let mut c = conv.lock().await;
         install_authoritative_terminal_snapshot(&mut c, terminal.snapshot, &turn_base);
     }
-    // Observed unique runtimes stay alive for TUI / other tabs. Only the
-    // short-lived `/chat` owner spawned for this turn may shut down.
-    if let Some(mut task) = owned_task {
-        let finished = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let _ = handle.shutdown().await;
-            let _ = (&mut task).await;
-        })
-        .await;
-        if finished.is_err() {
-            task.abort();
-            let _ = task.await;
+    // 会话级 runtime 跨回合常驻：owned `/chat` runtime 在回合结束后不再 shutdown，
+    // 而是把原始事件 receiver 交给常驻 registry pump，供 TUI / WebUI 后续回合
+    // attach 为观察者（下一回合走 `existing_runner_handle` → Observed 分支）。
+    // 预压缩、TaskCoordinator、pump scheduler 及共享观察者因此不再被回合结束杀死；
+    // 真正的释放只发生在 idle mutation / session delete / purge / daemon exit。
+    if let Some(task) = owned_task {
+        match events {
+            ChatTurnEventSource::Owned(mut rx) => {
+                let pump_session_id = session_id.clone();
+                let pump_instance_id = handle.instance_id().to_string();
+                tracing::info!(
+                    session_id = %session_id,
+                    runtime_instance_id = %pump_instance_id,
+                    working_dir = %runtime_working_dir.display(),
+                    "chat runtime kept alive across turns; registry pump started"
+                );
+                tokio::spawn(async move {
+                    use jeikcode_coding::RuntimePhase;
+                    const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+                    let reg =
+                        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+                    let mut idle_deadline = tokio::time::Instant::now() + IDLE_TTL;
+                    loop {
+                        tokio::select! {
+                            maybe = rx.recv() => match maybe {
+                                Some(envelope) => {
+                                    idle_deadline = tokio::time::Instant::now() + IDLE_TTL;
+                                    let _ = reg.push_runtime_event_for_runtime(
+                                        &pump_session_id,
+                                        &pump_instance_id,
+                                        envelope.generation,
+                                        envelope.event,
+                                    );
+                                }
+                                None => break,
+                            },
+                            _ = tokio::time::sleep_until(idle_deadline) => {
+                                let phase = handle.status().phase;
+                                let busy = reg
+                                    .activity(&pump_session_id)
+                                    .is_some_and(|activity| activity.is_busy());
+                                if !busy && matches!(phase, RuntimePhase::Ready) {
+                                    tracing::info!(
+                                        session_id = %pump_session_id,
+                                        runtime_instance_id = %pump_instance_id,
+                                        idle_ttl_secs = IDLE_TTL.as_secs(),
+                                        "chat runtime idle TTL elapsed; releasing session runtime"
+                                    );
+                                    let _ = handle.shutdown().await;
+                                    let _ = reg.detach_if_runtime_instance(
+                                        &pump_session_id,
+                                        &pump_instance_id,
+                                    );
+                                    break;
+                                }
+                                idle_deadline = tokio::time::Instant::now() + IDLE_TTL;
+                            }
+                        }
+                    }
+                    let _ = reg.detach_if_runtime_instance(&pump_session_id, &pump_instance_id);
+                    let _ = task.await;
+                });
+            }
+            ChatTurnEventSource::Observed { .. } => {
+                // defensive: observed runtime has no owned task/lifecycle to keep.
+                let _ = task.await;
+            }
         }
     }
     // Dropping runtime_event_tx here closes the consumer loop, which then shapes
