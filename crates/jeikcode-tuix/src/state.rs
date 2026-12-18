@@ -1997,14 +1997,70 @@ impl UiState {
         self.pending_steers.push_back(pending);
     }
 
+    /// Another view (e.g. WebUI steer card) admitted a steer that is waiting to
+    /// fold into the running turn. Surface it in the same pending panel as a
+    /// local steer until the kernel confirms or it is withdrawn.
+    pub fn on_remote_steer_pending(
+        &mut self,
+        text: String,
+        display_text: Option<String>,
+        images: Vec<jeikcode_kernel::message::ImageContent>,
+    ) {
+        let display = display_text
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| text.clone());
+        if self
+            .pending_steers
+            .iter()
+            .any(|pending| pending.display_text == display || pending.message.text == text)
+        {
+            return;
+        }
+        self.pending_steers.push_back(PendingSteer {
+            message: QueuedMessage {
+                text,
+                images,
+                image_markers: Vec::new(),
+            },
+            display_text: display,
+        });
+    }
+
+    /// Remove a remote steer that was withdrawn/requeued before folding.
+    pub fn on_remote_steer_cancelled(&mut self, text: Option<&str>, display_text: Option<&str>) {
+        let Some(index) = self.pending_steers.iter().position(|pending| {
+            display_text.is_some_and(|display| pending.display_text == display)
+                || text.is_some_and(|text| {
+                    pending.message.text == text
+                        || strip_steer_envelope_for_tui(&pending.message.text)
+                            == strip_steer_envelope_for_tui(text)
+                })
+        }) else {
+            return;
+        };
+        self.pending_steers.remove(index);
+    }
+
     /// The kernel confirmed one or more steered prompts. Return locally-owned
     /// payloads whose content matches the authoritative folded inputs.
     pub fn on_steered(
         &mut self,
         inputs: &[jeikcode_kernel::event::SteeredInput],
     ) -> Vec<PendingSteer> {
+        self.on_steered_matched(inputs).0
+    }
+
+    /// Like [`Self::on_steered`], also reporting which authoritative inputs were
+    /// owned locally (and therefore already rendered when the steer was sent).
+    /// Unmatched inputs came from another view (e.g. WebUI) and still need a
+    /// user-message row in the TUI transcript.
+    pub fn on_steered_matched(
+        &mut self,
+        inputs: &[jeikcode_kernel::event::SteeredInput],
+    ) -> (Vec<PendingSteer>, Vec<bool>) {
         let mut confirmed = Vec::new();
-        for input in inputs {
+        let mut matched = vec![false; inputs.len()];
+        for (idx, input) in inputs.iter().enumerate() {
             let input_clean = input
                 .display_text
                 .as_deref()
@@ -2019,10 +2075,11 @@ impl UiState {
                     && (input.images.is_empty() || pending.message.images == input.images)
             });
             if let Some(i) = found_idx {
+                matched[idx] = true;
                 confirmed.push(self.pending_steers.remove(i).expect("valid index"));
             }
         }
-        confirmed
+        (confirmed, matched)
     }
 
     /// Record a diagnostic error observation without ending the turn locally.
@@ -3568,6 +3625,62 @@ mod tests {
         st.on_steer_sent(pending("fresh"));
         st.on_submit();
         assert!(st.pending_steers.is_empty(), "a fresh turn starts empty");
+    }
+
+    #[test]
+    fn remote_steer_pending_panel_tracks_fold_and_cancel() {
+        let mut st = UiState::new();
+        st.on_remote_steer_pending("turn left".into(), Some("turn left".into()), Vec::new());
+        st.on_remote_steer_pending("turn left".into(), Some("turn left".into()), Vec::new());
+        assert_eq!(
+            st.pending_steers.len(),
+            1,
+            "duplicate admission is idempotent"
+        );
+        let (confirmed, matched) = st.on_steered_matched(&[jeikcode_kernel::event::SteeredInput {
+            text: "turn left".into(),
+            images: Vec::new(),
+            message_id: Some("m-steer".into()),
+            display_text: Some("turn left".into()),
+        }]);
+        assert_eq!(matched, vec![true]);
+        assert_eq!(confirmed.len(), 1);
+        assert!(st.pending_steers.is_empty());
+
+        st.on_remote_steer_pending("cancel me".into(), Some("cancel me".into()), Vec::new());
+        st.on_remote_steer_cancelled(None, Some("cancel me"));
+        assert!(st.pending_steers.is_empty());
+    }
+
+    #[test]
+    fn on_steered_matched_marks_only_local_steers() {
+        let pending = |text: &str| PendingSteer {
+            message: QueuedMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+                image_markers: Vec::new(),
+            },
+            display_text: text.to_owned(),
+        };
+        let mut st = UiState::new();
+        st.on_steer_sent(pending("local"));
+        let remote = jeikcode_kernel::event::SteeredInput {
+            text: "remote".into(),
+            images: Vec::new(),
+            message_id: Some("m-remote".into()),
+            display_text: Some("remote".into()),
+        };
+        let local = jeikcode_kernel::event::SteeredInput {
+            text: "local".into(),
+            images: Vec::new(),
+            message_id: Some("m-local".into()),
+            display_text: Some("local".into()),
+        };
+        let (confirmed, matched) = st.on_steered_matched(&[remote, local]);
+        assert_eq!(matched, vec![false, true]);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].message.text, "local");
+        assert!(st.pending_steers.is_empty());
     }
 
     #[test]

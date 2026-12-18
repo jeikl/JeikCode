@@ -19,6 +19,7 @@ use crate::event_loop::{Buffer, LoopCtx};
 use crate::render::Renderer;
 use crate::state::UiState;
 
+pub mod confirm;
 pub mod diff_viewer;
 pub mod dir_picker;
 pub mod file_viewer;
@@ -35,6 +36,7 @@ pub mod session_picker;
 pub mod tasks;
 pub mod tokens;
 mod upstream_models;
+pub use confirm::{ConfirmModal, NoticeModal};
 pub use diff_viewer::DiffViewer;
 pub use dir_picker::DirPicker;
 pub use file_viewer::FileViewer;

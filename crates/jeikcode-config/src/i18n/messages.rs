@@ -271,6 +271,8 @@ pub enum Msg<'a> {
     ProviderPanelVisionNo,
     /// "Is this a reasoning / thinking model?"
     ProviderPanelFieldReasoningModel,
+    /// "Reasoning effort" selector label (shown for reasoning models).
+    ProviderPanelFieldReasoningEffort,
     /// Toggle label when reasoning_model is true.
     ProviderPanelReasoningYes,
     /// Toggle label when reasoning_model is false.
@@ -514,6 +516,8 @@ pub enum Msg<'a> {
     WelcomeTipInit,
     /// Welcome tip: /language command description.
     WelcomeTipLanguage,
+    /// Welcome tip: /tokens command description.
+    WelcomeTipTokens,
 
     // ── Slash-command high-frequency messages ──
     CmdSwitchedPlanMode,
@@ -676,6 +680,15 @@ pub enum Msg<'a> {
 
     // ── /init ──
     InitKickoff,
+    InitCodeGraphTitle,
+    InitCodeGraphBody,
+    InitCodeGraphConfirm,
+    InitCodeGraphCancel,
+    InitCodeGraphBusy,
+    InitCodeGraphSuccessTitle,
+    InitCodeGraphSuccessBody,
+    InitCodeGraphFailed,
+    InitCodeGraphNoticeHint,
 
     // ── /cd ──
     CdWorkingDir {

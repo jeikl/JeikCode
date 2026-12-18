@@ -249,8 +249,16 @@ enum ModelField {
     SupportsVision,
     /// Interactive: is this a reasoning model?
     ReasoningModel,
+    /// Interactive: thinking effort level (shown when `reasoning_model` is on).
+    ReasoningEffort,
     MakeDefault,
 }
+
+/// Reasoning-effort ladder matching the WebUI model dialog. Empty string means
+/// "auto-recommended" (let the provider/model default decide).
+const REASONING_EFFORT_LEVELS: &[&str] = &[
+    "", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 
 /// True iff adding a model to `account_id` should prompt for the provider's
 /// api_key: an account that has no explicit api_key yet. Filled once, stored
@@ -267,42 +275,34 @@ fn account_needs_key(config: &Config, account_id: &str) -> bool {
     }
 }
 
-fn capability_source_label(source: CapabilitySource) -> String {
-    let message = match source {
-        CapabilitySource::VendorList => crate::i18n::Msg::ProviderPanelCapabilitySourceVendorList,
-        CapabilitySource::ModelsDev => crate::i18n::Msg::ProviderPanelCapabilitySourceModelsDev,
-        CapabilitySource::NameInference => {
-            crate::i18n::Msg::ProviderPanelCapabilitySourceNameInference
-        }
-        CapabilitySource::Unknown => crate::i18n::Msg::ProviderPanelCapabilitySourceUnknown,
-    };
-    crate::i18n::t(message).into_owned()
+fn capability_auto_label() -> String {
+    crate::i18n::t(crate::i18n::Msg::ProviderPanelDefaultValue).into_owned()
 }
 
 fn capability_number_label(
     current: &str,
     recommended: Option<u32>,
-    source: CapabilitySource,
+    _source: CapabilitySource,
     editing: bool,
 ) -> String {
     let Some(recommended) = recommended else {
         return current.to_string();
     };
-    let source = capability_source_label(source);
+    let auto = capability_auto_label();
     if editing && current != recommended.to_string() {
         format!(
-            "{current} · {} {recommended} ({source})",
+            "{current} · {} {recommended} ({auto})",
             crate::i18n::t(crate::i18n::Msg::ProviderPanelRecommended)
         )
     } else {
-        format!("{current} · ({source})")
+        format!("{current} · ({auto})")
     }
 }
 
 fn capability_bool_label(
     current: bool,
     recommended: Option<bool>,
-    source: CapabilitySource,
+    _source: CapabilitySource,
     editing: bool,
 ) -> String {
     let current_label = if current {
@@ -313,7 +313,7 @@ fn capability_bool_label(
     let Some(recommended) = recommended else {
         return current_label.into_owned();
     };
-    let source = capability_source_label(source);
+    let auto = capability_auto_label();
     if editing && current != recommended {
         let recommended_label = if recommended {
             crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionYes)
@@ -321,12 +321,12 @@ fn capability_bool_label(
             crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionNo)
         };
         format!(
-            "{} · {} {recommended_label} ({source})",
+            "{} · {} {recommended_label} ({auto})",
             current_label,
             crate::i18n::t(crate::i18n::Msg::ProviderPanelRecommended)
         )
     } else {
-        format!("{current_label} · ({source})")
+        format!("{current_label} · ({auto})")
     }
 }
 
@@ -350,6 +350,8 @@ struct ModelForm {
     supports_vision: bool,
     /// Whether the model is a reasoning model (written as TOML `reasoning_model`).
     reasoning_model: bool,
+    /// Chosen reasoning effort ("" = auto-recommended/default).
+    reasoning_effort: String,
     make_default: bool,
     focus: ModelField,
     /// When set, this is an edit of an existing model id (account locked).
@@ -397,6 +399,7 @@ impl ModelForm {
             // accident. User Space-toggles on for multimodal gateways.
             supports_vision: false,
             reasoning_model: false,
+            reasoning_effort: String::new(),
             make_default: true,
             focus: ModelField::Account,
             edit_id: None,
@@ -442,6 +445,7 @@ impl ModelForm {
             reasoning_touched: false,
             supports_vision,
             reasoning_model,
+            reasoning_effort: m.reasoning_effort.clone().unwrap_or_default(),
             make_default: config.effective_model_selection().as_deref() == Some(id),
             focus: ModelField::Model,
             edit_id: Some(id.to_string()),
@@ -523,12 +527,28 @@ impl ModelForm {
             return false;
         }
         let chosen = candidates[self.candidate_idx.min(candidates.len() - 1)];
-        if self.model.trim() == chosen {
-            return false;
+        let changed = self.model.trim() != chosen;
+        if changed {
+            self.model = chosen.to_string();
         }
-        self.model = chosen.to_string();
+        // Always resolve recommendations — even when the typed id equals the
+        // highlighted row — so Enter/Tab on the model field prefills the
+        // WebUI-parity capability fields.
         self.query_capabilities_for_current_model(false);
-        true
+        changed
+    }
+
+    fn cycle_reasoning_effort(&mut self, forward: bool) {
+        let idx = REASONING_EFFORT_LEVELS
+            .iter()
+            .position(|level| *level == self.reasoning_effort)
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % REASONING_EFFORT_LEVELS.len()
+        } else {
+            (idx + REASONING_EFFORT_LEVELS.len() - 1) % REASONING_EFFORT_LEVELS.len()
+        };
+        self.reasoning_effort = REASONING_EFFORT_LEVELS[next].to_string();
     }
 
     fn capability_key(&self) -> String {
@@ -592,6 +612,9 @@ impl ModelForm {
             if let Some(reasoning) = capabilities.reasoning_model {
                 self.reasoning_model = reasoning;
             }
+        }
+        if !self.fields().contains(&self.focus) {
+            self.focus = ModelField::ReasoningModel;
         }
     }
 
@@ -745,6 +768,9 @@ impl ModelForm {
         v.push(ModelField::MaxTokens);
         v.push(ModelField::SupportsVision);
         v.push(ModelField::ReasoningModel);
+        if self.reasoning_model {
+            v.push(ModelField::ReasoningEffort);
+        }
         v.push(ModelField::MakeDefault);
         v
     }
@@ -895,7 +921,8 @@ impl ProviderPanel {
                 ModelField::Account
                 | ModelField::MakeDefault
                 | ModelField::SupportsVision
-                | ModelField::ReasoningModel => {}
+                | ModelField::ReasoningModel
+                | ModelField::ReasoningEffort => {}
             },
             Mode::List => {
                 self.query.push_str(clean);
@@ -1367,6 +1394,10 @@ impl ProviderPanel {
             .ok()
             .filter(|max_tokens| *max_tokens > 0);
         let max_tokens_touched = form.max_tokens_touched;
+        let reasoning_effort_choice = {
+            let value = form.reasoning_effort.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
         let recommended_reasoning_levels = form
             .capabilities
             .as_ref()
@@ -1450,6 +1481,9 @@ impl ProviderPanel {
                         }
                         model.supports_vision = Some(supports_vision);
                         model.reasoning_model = Some(signed_thinking || reasoning_model);
+                        if !(signed_thinking || reasoning_model) {
+                            model.reasoning_effort = None;
+                        }
                         if signed_thinking || reasoning_model {
                             if model.reasoning_levels.as_ref().is_none_or(|l| l.is_empty()) {
                                 model.reasoning_levels =
@@ -1457,7 +1491,9 @@ impl ProviderPanel {
                                         || default_reasoning_levels_for(&model_name),
                                     ));
                             }
-                            if model.reasoning_effort.is_none() {
+                            if let Some(effort) = &reasoning_effort_choice {
+                                model.reasoning_effort = Some(effort.clone());
+                            } else if model.reasoning_effort.is_none() {
                                 model.reasoning_effort = default_reasoning_effort_for(&model_name);
                             }
                             if persist_reasoning_history {
@@ -1472,6 +1508,9 @@ impl ProviderPanel {
                         }
                         provider.supports_vision = Some(supports_vision);
                         provider.reasoning_model = Some(signed_thinking || reasoning_model);
+                        if !(signed_thinking || reasoning_model) {
+                            provider.reasoning_effort = None;
+                        }
                         if signed_thinking || reasoning_model {
                             if provider
                                 .reasoning_levels
@@ -1483,7 +1522,9 @@ impl ProviderPanel {
                                         || default_reasoning_levels_for(&model_name),
                                     ));
                             }
-                            if provider.reasoning_effort.is_none() {
+                            if let Some(effort) = &reasoning_effort_choice {
+                                provider.reasoning_effort = Some(effort.clone());
+                            } else if provider.reasoning_effort.is_none() {
                                 provider.reasoning_effort =
                                     default_reasoning_effort_for(&model_name);
                             }
@@ -1520,7 +1561,13 @@ impl ProviderPanel {
                             thinking_keep: None,
                             reasoning_history: (signed_thinking || reasoning_model)
                                 .then(|| "exclude".to_string()),
-                            reasoning_effort: default_reasoning_effort_for(&model_name),
+                            reasoning_effort: if persist_reasoning {
+                                reasoning_effort_choice
+                                    .clone()
+                                    .or_else(|| default_reasoning_effort_for(&model_name))
+                            } else {
+                                None
+                            },
                             reasoning_levels: persist_reasoning.then(|| {
                                 recommended_reasoning_levels
                                     .clone()
@@ -1668,12 +1715,18 @@ impl Modal for ProviderPanel {
                     _ => {}
                 },
                 KeyCode::Enter => {
-                    let form = form.clone();
-                    if let Some(account_id) = self.save_add(&form, ctx, renderer) {
-                        self.show_models_for_account(&account_id);
+                    let is_last = form.fields().last().copied() == Some(form.focus);
+                    if is_last {
+                        let form = form.clone();
+                        if let Some(account_id) = self.save_add(&form, ctx, renderer) {
+                            self.show_models_for_account(&account_id);
+                        } else {
+                            // Save refused (missing endpoint): keep editing.
+                            self.mode = Mode::Add(form);
+                        }
                     } else {
-                        // Save refused (missing endpoint): keep editing.
-                        self.mode = Mode::Add(form);
+                        // Enter behaves like Tab: advance to the next field.
+                        form.advance_focus(true);
                     }
                 }
                 _ => {}
@@ -1705,11 +1758,17 @@ impl Modal for ProviderPanel {
                     _ => {}
                 },
                 KeyCode::Enter => {
-                    let form = form.clone();
-                    if self.save_edit(&form, ctx, renderer) {
-                        return Ok(ModalAction::Close);
+                    let is_last = form.fields().last().copied() == Some(form.focus);
+                    if is_last {
+                        let form = form.clone();
+                        if self.save_edit(&form, ctx, renderer) {
+                            return Ok(ModalAction::Close);
+                        }
+                        self.mode = Mode::EditAccount(form);
+                    } else {
+                        // Enter behaves like Tab: advance to the next field.
+                        form.advance_focus(true);
                     }
-                    self.mode = Mode::EditAccount(form);
                 }
                 _ => {}
             }
@@ -1744,6 +1803,9 @@ impl Modal for ProviderPanel {
                     let leaving_key = form.focus == ModelField::ApiKey;
                     if form.focus == ModelField::Model {
                         let _ = form.accept_highlighted_candidate();
+                        // Manual ids also prefill capabilities when leaving the
+                        // field (WebUI parity).
+                        form.query_capabilities_for_current_model(false);
                     }
                     form.advance_focus(true);
                     if form.focus == ModelField::Model {
@@ -1788,6 +1850,18 @@ impl Modal for ProviderPanel {
                 {
                     form.reasoning_model = !form.reasoning_model;
                     form.reasoning_touched = true;
+                    if !form.reasoning_model && form.focus == ModelField::ReasoningEffort {
+                        form.focus = ModelField::ReasoningModel;
+                    }
+                }
+                KeyCode::Char(' ') if form.focus == ModelField::ReasoningEffort => {
+                    form.cycle_reasoning_effort(true);
+                }
+                KeyCode::Left if form.focus == ModelField::ReasoningEffort => {
+                    form.cycle_reasoning_effort(false);
+                }
+                KeyCode::Right if form.focus == ModelField::ReasoningEffort => {
+                    form.cycle_reasoning_effort(true);
                 }
                 KeyCode::Char(c) => match form.focus {
                     ModelField::ApiKey => form.api_key.push(c),
@@ -1826,16 +1900,23 @@ impl Modal for ProviderPanel {
                     _ => {}
                 },
                 KeyCode::Enter => {
-                    if form.focus == ModelField::Model && form.accept_highlighted_candidate() {
-                        self.draw(buf, state, ctx, renderer);
-                        return Ok(ModalAction::Continue);
+                    let is_last = form.fields().last().copied() == Some(form.focus);
+                    if form.focus == ModelField::Model {
+                        let _ = form.accept_highlighted_candidate();
+                        form.query_capabilities_for_current_model(false);
                     }
-                    form.query_capabilities_for_current_model(false);
-                    let form = form.clone();
-                    if self.save_model(&form, ctx, renderer) {
-                        return Ok(ModalAction::Close);
+                    if is_last {
+                        form.query_capabilities_for_current_model(false);
+                        let form = form.clone();
+                        if self.save_model(&form, ctx, renderer) {
+                            return Ok(ModalAction::Close);
+                        }
+                        self.mode = Mode::Model(form);
+                    } else {
+                        // Enter behaves like Tab: selecting an upstream model
+                        // jumps straight to the next field (context window).
+                        form.advance_focus(true);
                     }
-                    self.mode = Mode::Model(form);
                 }
                 _ => {}
             }
@@ -2377,7 +2458,7 @@ impl Modal for ProviderPanel {
                     || reasoning.clone(),
                     |capabilities| {
                         let recommended = capabilities.reasoning_model;
-                        let source = capability_source_label(capabilities.reasoning_model_source);
+                        let auto = capability_auto_label();
                         match recommended {
                             Some(value) if editing && value != form.reasoning_model => {
                                 let label = if value {
@@ -2386,11 +2467,11 @@ impl Modal for ProviderPanel {
                                     crate::i18n::t(crate::i18n::Msg::ProviderPanelReasoningNo)
                                 };
                                 format!(
-                                    "{reasoning} · {} {label} ({source})",
+                                    "{reasoning} · {} {label} ({auto})",
                                     crate::i18n::t(crate::i18n::Msg::ProviderPanelRecommended)
                                 )
                             }
-                            Some(_) => format!("{reasoning} · ({source})"),
+                            Some(_) => format!("{reasoning} · ({auto})"),
                             None => reasoning.clone(),
                         }
                     },
@@ -2400,6 +2481,21 @@ impl Modal for ProviderPanel {
                     reasoning,
                     form.focus == ModelField::ReasoningModel,
                 ));
+                if form.reasoning_model {
+                    let effort_label = if form.reasoning_effort.is_empty() {
+                        crate::i18n::t(crate::i18n::Msg::ProviderPanelDefaultValue).into_owned()
+                    } else {
+                        form.reasoning_effort.clone()
+                    };
+                    items.push(field_row(
+                        &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldReasoningEffort),
+                        format!(
+                            "‹ {effort_label} ›   ({})",
+                            crate::i18n::t(crate::i18n::Msg::ProviderPanelSwitchHint)
+                        ),
+                        form.focus == ModelField::ReasoningEffort,
+                    ));
+                }
                 items.push(field_row(
                     &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldMakeDefault),
                     if form.make_default { "[✓]" } else { "[ ]" }.to_string(),
@@ -2562,6 +2658,7 @@ mod tests {
             reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_effort: String::new(),
             make_default: true,
             focus: ModelField::Account,
             edit_id: None,
@@ -2621,6 +2718,7 @@ mod tests {
             reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_effort: String::new(),
             make_default: true,
             focus: ModelField::Model,
             edit_id: None,
@@ -2657,6 +2755,7 @@ mod tests {
             reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_effort: String::new(),
             make_default: false,
             focus: ModelField::Model,
             edit_id: None,
@@ -2697,6 +2796,7 @@ mod tests {
             reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_effort: String::new(),
             make_default: false,
             focus: ModelField::Model,
             edit_id: None,
@@ -2908,6 +3008,71 @@ mod tests {
         form.apply_capability_recommendations();
         assert_eq!(form.window, "123456");
         assert_eq!(form.max_tokens, "4096");
+    }
+
+    #[test]
+    fn reasoning_effort_field_toggles_and_cycles_when_reasoning_model_enabled() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": { "acc": { "provider": "openai", "api_key": "k" } }
+        }))
+        .unwrap();
+        let mut form = ModelForm::new_add(&cfg, None).unwrap();
+        assert!(!form.fields().contains(&ModelField::ReasoningEffort));
+        form.reasoning_model = true;
+        let fields = form.fields();
+        let pos = fields
+            .iter()
+            .position(|f| *f == ModelField::ReasoningModel)
+            .expect("reasoning field");
+        assert_eq!(fields[pos + 1], ModelField::ReasoningEffort);
+        assert_eq!(fields.last().copied(), Some(ModelField::MakeDefault));
+        assert_eq!(form.reasoning_effort, "");
+        form.cycle_reasoning_effort(true);
+        assert_eq!(form.reasoning_effort, "off");
+        form.cycle_reasoning_effort(false);
+        assert_eq!(form.reasoning_effort, "");
+        for expected in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            form.cycle_reasoning_effort(true);
+            assert_eq!(form.reasoning_effort, expected);
+        }
+        form.cycle_reasoning_effort(true);
+        assert_eq!(form.reasoning_effort, "");
+    }
+
+    #[test]
+    fn accepting_upstream_candidate_prefills_vendor_capabilities() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": { "acc": { "provider": "openai", "api_key": "k" } }
+        }))
+        .unwrap();
+        let mut form = ModelForm::new_add(&cfg, None).unwrap();
+        form.focus = ModelField::Model;
+        form.model = "vendor-model-xyz".into();
+        form.candidates = vec!["vendor-model-xyz".into()];
+        form.candidate_models = vec![UpstreamModel {
+            id: "vendor-model-xyz".into(),
+            name: None,
+            context_window: Some(123_456),
+            max_output_tokens: Some(12_345),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            output_modalities: None,
+            reasoning_levels: Some(vec!["low".into(), "high".into()]),
+            reasoning_model: Some(true),
+        }];
+        // Even when the typed id matches the highlighted row, accepting it
+        // still resolves recommendations (WebUI parity).
+        assert!(!form.accept_highlighted_candidate());
+        assert_eq!(form.window, "123456");
+        assert_eq!(form.max_tokens, "12345");
+        assert!(form.supports_vision);
+        assert!(form.reasoning_model);
+        assert!(form.fields().contains(&ModelField::ReasoningEffort));
+        assert_eq!(
+            form.capabilities
+                .as_ref()
+                .and_then(|c| c.reasoning_levels.clone()),
+            Some(vec!["low".into(), "high".into()])
+        );
     }
 
     #[test]

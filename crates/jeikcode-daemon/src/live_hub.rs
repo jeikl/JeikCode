@@ -68,6 +68,17 @@ pub enum LiveViewEvent {
         client_input_ids: Vec<Option<String>>,
         anchor_message_id: Option<String>,
     },
+    SteerPending {
+        text: String,
+        display_text: Option<String>,
+        images: Vec<jeikcode_kernel::message::ImageContent>,
+        client_input_id: Option<String>,
+    },
+    SteerCancelled {
+        text: Option<String>,
+        display_text: Option<String>,
+        client_input_id: Option<String>,
+    },
     CommandOutput(String),
     /// A driver successfully delivered the response for a previously published
     /// runtime request. This is view coordination owned by the live hub, not a
@@ -391,10 +402,63 @@ impl LiveViewHub {
         snapshot: SessionSnapshot,
         control: Arc<dyn LiveRuntimeControl>,
     ) -> Result<LiveBinding, HubError> {
+        self.bind_with_provider_inner(
+            session_id,
+            working_dir,
+            provider,
+            provider_fingerprint,
+            snapshot,
+            control,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// Bind an already-active runtime (e.g. TUI `/webui` invoked mid-turn),
+    /// seeding the hub's replay buffer from the running turn's observations.
+    /// Unlike [`Self::bind_with_provider`], this accepts InTurn/
+    /// WaitingApproval/Reconfiguring phases because the caller supplies the
+    /// missing replay state needed for late-joining WebUI views.
+    pub fn bind_with_provider_with_replay(
+        &self,
+        session_id: impl Into<String>,
+        working_dir: PathBuf,
+        provider: impl Into<String>,
+        provider_fingerprint: impl Into<String>,
+        snapshot: SessionSnapshot,
+        control: Arc<dyn LiveRuntimeControl>,
+        initial_replay: Vec<LiveViewEvent>,
+        turn_active: bool,
+    ) -> Result<LiveBinding, HubError> {
+        self.bind_with_provider_inner(
+            session_id,
+            working_dir,
+            provider,
+            provider_fingerprint,
+            snapshot,
+            control,
+            initial_replay,
+            Some(turn_active),
+        )
+    }
+
+    fn bind_with_provider_inner(
+        &self,
+        session_id: impl Into<String>,
+        working_dir: PathBuf,
+        provider: impl Into<String>,
+        provider_fingerprint: impl Into<String>,
+        snapshot: SessionSnapshot,
+        control: Arc<dyn LiveRuntimeControl>,
+        initial_replay: Vec<LiveViewEvent>,
+        active_turn_override: Option<bool>,
+    ) -> Result<LiveBinding, HubError> {
         let status = control.status();
         match status.phase {
             RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring => {
-                return Err(HubError::ActiveTurn);
+                if active_turn_override.is_none() {
+                    return Err(HubError::ActiveTurn);
+                }
             }
             RuntimePhase::ShuttingDown | RuntimePhase::Stopped | RuntimePhase::Failed => {
                 return Err(HubError::RuntimeUnavailable);
@@ -429,8 +493,29 @@ impl LiveViewHub {
         state.replay.clear();
         state.pending_requests.clear();
         state.pending_web_steers.clear();
-        state.turn_active = false;
+        state.turn_active = active_turn_override.unwrap_or(false);
         state.last_runtime_sequence = None;
+        for event in initial_replay {
+            match &event {
+                LiveViewEvent::Runtime(jeikcode_coding::CodingRuntimeEvent::Request(request)) => {
+                    state
+                        .pending_requests
+                        .insert(request.id, request.kind.clone());
+                }
+                LiveViewEvent::RequestResolved { request_id, .. } => {
+                    state.pending_requests.remove(request_id);
+                }
+                _ => {}
+            }
+            state.next_cursor += 1;
+            let cursor = state.next_cursor;
+            state.replay.push(LiveObservation {
+                binding_id: identity.id,
+                generation: identity.generation,
+                cursor,
+                event,
+            });
+        }
         Ok(identity)
     }
 
@@ -1135,6 +1220,22 @@ impl LiveViewHub {
             return Err(HubError::Unbound);
         }
         self.publish_view_locked(&mut state, LiveViewEvent::CommandOutput(text), false);
+        Ok(())
+    }
+
+    /// Publish a view-coordination event (InputAccepted / RequestResolved / …)
+    /// from another driver into the bound hub, dual-writing the L2 registry.
+    pub fn publish_view_event(
+        &self,
+        binding: &LiveBinding,
+        event: LiveViewEvent,
+    ) -> Result<(), HubError> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
+        if current.identity.id != binding.id {
+            return Err(HubError::StaleBinding);
+        }
+        self.publish_view_locked(&mut state, event, false);
         Ok(())
     }
 
@@ -1855,6 +1956,58 @@ fn map_session_transition_error(error: jeikcode_coding::RuntimeError) -> HubErro
     }
 }
 
+/// Convert a session-registry view event into the equivalent hub live event.
+/// Used when seeding a hub binding from the registry's in-turn replay journal.
+pub(crate) fn live_view_from_session_view(
+    view: jeikcode_coding::session_runtime_registry::SessionViewEvent,
+) -> LiveViewEvent {
+    use jeikcode_coding::session_runtime_registry::SessionViewEvent;
+    match view {
+        SessionViewEvent::InputAccepted {
+            input,
+            client_input_id,
+        } => LiveViewEvent::InputAccepted {
+            input,
+            client_input_id,
+        },
+        SessionViewEvent::Steered {
+            count,
+            inputs,
+            client_input_ids,
+            anchor_message_id,
+        } => LiveViewEvent::Steered {
+            count,
+            inputs,
+            client_input_ids,
+            anchor_message_id,
+        },
+        SessionViewEvent::SteerPending {
+            text,
+            display_text,
+            images,
+            client_input_id,
+        } => LiveViewEvent::SteerPending {
+            text,
+            display_text,
+            images,
+            client_input_id,
+        },
+        SessionViewEvent::SteerCancelled {
+            text,
+            display_text,
+            client_input_id,
+        } => LiveViewEvent::SteerCancelled {
+            text,
+            display_text,
+            client_input_id,
+        },
+        SessionViewEvent::CommandOutput(text) => LiveViewEvent::CommandOutput(text),
+        SessionViewEvent::RequestResolved { request_id, kind } => {
+            LiveViewEvent::RequestResolved { request_id, kind }
+        }
+    }
+}
+
 fn session_view_from_live(
     event: &LiveViewEvent,
 ) -> Option<jeikcode_coding::session_runtime_registry::SessionViewEvent> {
@@ -1877,6 +2030,26 @@ fn session_view_from_live(
             inputs: inputs.clone(),
             client_input_ids: client_input_ids.clone(),
             anchor_message_id: anchor_message_id.clone(),
+        }),
+        LiveViewEvent::SteerPending {
+            text,
+            display_text,
+            images,
+            client_input_id,
+        } => Some(SessionViewEvent::SteerPending {
+            text: text.clone(),
+            display_text: display_text.clone(),
+            images: images.clone(),
+            client_input_id: client_input_id.clone(),
+        }),
+        LiveViewEvent::SteerCancelled {
+            text,
+            display_text,
+            client_input_id,
+        } => Some(SessionViewEvent::SteerCancelled {
+            text: text.clone(),
+            display_text: display_text.clone(),
+            client_input_id: client_input_id.clone(),
         }),
         LiveViewEvent::CommandOutput(text) => Some(SessionViewEvent::CommandOutput(text.clone())),
         LiveViewEvent::RequestResolved { request_id, kind } => {
@@ -2576,6 +2749,59 @@ mod tests {
                 .unwrap_err(),
             HubError::ActiveTurn
         );
+    }
+
+    #[test]
+    fn active_turn_can_bind_with_replay_and_restores_pending_request() {
+        let hub = LiveViewHub::new();
+        let (control, commands) = control();
+        control.status.lock().unwrap().phase = RuntimePhase::WaitingApproval;
+        let input = UserInput::from("active prompt");
+        let replay = vec![
+            LiveViewEvent::InputAccepted {
+                input: input.clone(),
+                client_input_id: None,
+            },
+            LiveViewEvent::Runtime(CodingRuntimeEvent::Request(
+                jeikcode_coding::RuntimeRequest {
+                    id: 42,
+                    kind: "approval".into(),
+                    payload: serde_json::json!({}),
+                    snapshot: None,
+                },
+            )),
+        ];
+        let binding = hub
+            .bind_with_provider_with_replay(
+                "session-1",
+                PathBuf::from("/one"),
+                "provider",
+                "fp",
+                snapshot("old"),
+                control,
+                replay,
+                true,
+            )
+            .unwrap();
+        assert_eq!(binding.generation, 1);
+        let live = hub.join().unwrap();
+        assert!(live.turn_active, "active-turn binding must report running");
+        assert_eq!(live.replay.len(), 2);
+        assert!(matches!(
+            &live.replay[0].event,
+            LiveViewEvent::InputAccepted { input, .. } if input.text == "active prompt"
+        ));
+        assert!(live.replay.iter().any(|observation| matches!(
+            &observation.event,
+            LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request)) if request.id == 42
+        )));
+        hub.respond(42, serde_json::json!({ "decision": "allow" }))
+            .unwrap();
+        assert!(commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| matches!(command, DriverCommand::Respond { id: 42, .. })));
     }
 
     #[test]

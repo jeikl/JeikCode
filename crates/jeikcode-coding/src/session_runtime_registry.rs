@@ -107,6 +107,20 @@ pub enum SessionViewEvent {
         client_input_ids: Vec<Option<String>>,
         anchor_message_id: Option<String>,
     },
+    /// A steer intent accepted by another view (e.g. a WebUI steer card)
+    /// waiting to fold into the running turn.
+    SteerPending {
+        text: String,
+        display_text: Option<String>,
+        images: Vec<jeikcode_kernel::message::ImageContent>,
+        client_input_id: Option<String>,
+    },
+    /// A previously admitted steer was withdrawn/requeued before folding.
+    SteerCancelled {
+        text: Option<String>,
+        display_text: Option<String>,
+        client_input_id: Option<String>,
+    },
     CommandOutput(String),
     RequestResolved {
         request_id: RequestId,
@@ -244,11 +258,13 @@ impl LiveInner {
 
     fn push_view(&mut self, view: SessionViewEvent) -> SequencedSessionEvent {
         let activity = match &view {
-            SessionViewEvent::InputAccepted { .. } | SessionViewEvent::Steered { .. } => {
-                RuntimeActivity::Running
-            }
+            SessionViewEvent::InputAccepted { .. }
+            | SessionViewEvent::Steered { .. }
+            | SessionViewEvent::SteerPending { .. } => RuntimeActivity::Running,
             SessionViewEvent::RequestResolved { .. } => RuntimeActivity::Running,
-            SessionViewEvent::CommandOutput(_) => self.meta.activity,
+            SessionViewEvent::SteerCancelled { .. } | SessionViewEvent::CommandOutput(_) => {
+                self.meta.activity
+            }
         };
         self.push(
             activity,
@@ -266,11 +282,13 @@ impl LiveInner {
         view: SessionViewEvent,
     ) -> SequencedSessionEvent {
         let activity = match &view {
-            SessionViewEvent::InputAccepted { .. } | SessionViewEvent::Steered { .. } => {
-                RuntimeActivity::Running
-            }
+            SessionViewEvent::InputAccepted { .. }
+            | SessionViewEvent::Steered { .. }
+            | SessionViewEvent::SteerPending { .. } => RuntimeActivity::Running,
             SessionViewEvent::RequestResolved { .. } => RuntimeActivity::Running,
-            SessionViewEvent::CommandOutput(_) => self.meta.activity,
+            SessionViewEvent::SteerCancelled { .. } | SessionViewEvent::CommandOutput(_) => {
+                self.meta.activity
+            }
         };
         self.push(
             activity,
@@ -1184,6 +1202,22 @@ impl SessionRuntimeRegistry {
             }
         }
         None
+    }
+
+    /// Clone the bounded in-turn replay journal for `key`.
+    ///
+    /// Used when a second view attaches to an already-running turn (e.g. TUI
+    /// `/webui` invoked mid-stream): the live hub is seeded with these
+    /// observations so late-joining WebUI clients can reconstruct the turn.
+    pub fn replay_events(&self, key: &SessionKey) -> Vec<SequencedSessionEvent> {
+        let guard = self
+            .entry_shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(key)
+            .map(|inner| inner.journal.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn subscribe(

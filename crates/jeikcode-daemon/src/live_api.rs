@@ -1246,6 +1246,19 @@ async fn await_chat_permission_response(
     }
 }
 
+/// Wait until another view (TUI / a peer) answers the runtime-owned request
+/// directly, which moves the runtime out of `WaitingApproval`. The `/chat`
+/// driver must stop waiting for its own HTTP responder instead of re-responding
+/// or stalling the turn.
+async fn wait_for_external_request_resolution(handle: &jeikcode_coding::CodingRuntimeHandle) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if handle.status().phase != jeikcode_coding::RuntimePhase::WaitingApproval {
+            return;
+        }
+    }
+}
+
 async fn next_chat_permission_driver_event<F>(
     cancel: &CancellationToken,
     cancelled: bool,
@@ -1551,6 +1564,9 @@ pub(crate) async fn run_chat_turn_v2(
         coding_cfg,
         owned_task,
     } = prepared;
+    // Every runtime is discoverable by session id: TUI / other views attach as
+    // observers instead of colliding on the exclusive storage lease.
+    crate::native_live::register_runtime_handle(&session_id, &runtime_working_dir, handle.clone());
     if let Some(tx) = runtime_handle_tx {
         let _ = tx.send(handle.clone());
     }
@@ -1574,6 +1590,7 @@ pub(crate) async fn run_chat_turn_v2(
     }
     // VL 预处理后的文本已包含图片描述，原图不再发给 kernel
     // （非视觉模型的 provider adapter 会因原图而报 400 错误）
+    let input_echo = input.clone();
     if text_carries_vl_caption(&input.text) {
         input.images.clear();
     }
@@ -1595,6 +1612,46 @@ pub(crate) async fn run_chat_turn_v2(
             }
             return;
         }
+    };
+    // Mirror the admitted user prompt to every shared view (TUI driver /
+    // observer, other WebUI tabs) after the runtime accepted the turn.
+    crate::native_live::publish_view_event_for_session(
+        &session_id,
+        &runtime_working_dir,
+        jeikcode_coding::session_runtime_registry::SessionViewEvent::InputAccepted {
+            input: input_echo,
+            client_input_id: client_input_id.clone(),
+        },
+    );
+
+    // A /chat-owned runtime must publish its raw CodingRuntimeEvents into the
+    // shared registry so TUI / other views observing the same session receive
+    // complete live output (tools, todos, process strips, terminal), not just
+    // the text deltas that the ChatEvent mirror used to forward.
+    let owns_runtime = owned_task.is_some();
+    let (runtime_event_tx, registry_mirror) = if owns_runtime {
+        let (forward_tx, mut forward_rx) = mpsc::unbounded_channel::<CodingRuntimeEvent>();
+        let sink = runtime_event_tx;
+        let mirror_session_id = session_id.clone();
+        let mirror_handle = handle.clone();
+        let mirror_instance_id = mirror_handle.instance_id().to_string();
+        let join = tokio::spawn(async move {
+            let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+            while let Some(event) = forward_rx.recv().await {
+                let _ = reg.push_runtime_event_for_runtime(
+                    &mirror_session_id,
+                    &mirror_instance_id,
+                    mirror_handle.status().generation,
+                    event.clone(),
+                );
+                if sink.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        (forward_tx, Some(join))
+    } else {
+        (runtime_event_tx, None)
     };
 
     drive_prepared_chat_turn(
@@ -1619,6 +1676,9 @@ pub(crate) async fn run_chat_turn_v2(
         owned_task,
     )
     .await;
+    if let Some(join) = registry_mirror {
+        let _ = join.await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1811,6 +1871,7 @@ async fn drive_prepared_chat_turn(
                 let session_mode = || live_session_approval_mode(Some(&session_id));
                 let current_mode = session_mode();
                 let mut accepted_envelope = None;
+                let mut externally_resolved = false;
                 let (decision, persist_requested) = match &permission_responders {
                     None => (fallback_approval_decision(current_mode), false),
                     Some(_) if current_mode == ApprovalMode::Auto => {
@@ -1895,12 +1956,25 @@ async fn drive_prepared_chat_turn(
                                             responders.unregister(&session_id, &approval_id);
                                             break (PermissionDecision::AllowOnce, false);
                                         }
+                                        // Another view already answered this request
+                                        // directly on the shared handle.
+                                        if handle.status().phase
+                                            != jeikcode_coding::RuntimePhase::WaitingApproval
+                                        {
+                                            responders.unregister(&session_id, &approval_id);
+                                            externally_resolved = true;
+                                            break (PermissionDecision::Deny, false);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 };
+                if externally_resolved {
+                    accepted_envelope.take();
+                    continue;
+                }
                 if persist_requested {
                     persist_after_start.insert(approval.call_id.clone(), approval.tool.clone());
                 }
@@ -1934,6 +2008,14 @@ async fn drive_prepared_chat_turn(
                         if let Some(envelope) = accepted_envelope.take() {
                             envelope.acknowledge();
                         }
+                        crate::native_live::publish_view_event_for_session(
+                            &session_id,
+                            &runtime_working_dir,
+                            jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+                                request_id: request.id,
+                                kind: APPROVAL_KIND.to_string(),
+                            },
+                        );
                     }
                     Some(Err(_)) => {
                         persist_after_start.remove(&approval.call_id);
@@ -1985,6 +2067,7 @@ async fn drive_prepared_chat_turn(
                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Request(request.clone()));
                 let answer = await_chat_user_input_response(rx, None);
                 tokio::pin!(answer);
+                let mut externally_resolved = false;
                 let value = tokio::select! {
                     _ = cancel.cancelled(), if !cancelled => {
                         cancelled = true;
@@ -1992,9 +2075,25 @@ async fn drive_prepared_chat_turn(
                         serde_json::Value::Null
                     }
                     answer = &mut answer => answer,
+                    _ = wait_for_external_request_resolution(&handle) => {
+                        externally_resolved = true;
+                        serde_json::Value::Null
+                    }
                 };
                 responders.unregister(&session_id, request.id);
+                if externally_resolved {
+                    continue;
+                }
                 let _ = handle.respond(request.id, value).await;
+                crate::native_live::publish_view_event_for_session(
+                    &session_id,
+                    &runtime_working_dir,
+                    jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+                        request_id: request.id,
+                        kind: jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
+                            .to_string(),
+                    },
+                );
             }
             CodingRuntimeEvent::Request(request) => {
                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Request(request.clone()));
@@ -3054,6 +3153,8 @@ impl NativeLiveWireProjector {
                 other: breakdown.other,
                 request_id: Some(request_id),
             },
+            crate::live_hub::LiveViewEvent::SteerPending { .. }
+            | crate::live_hub::LiveViewEvent::SteerCancelled { .. } => return None,
             crate::live_hub::LiveViewEvent::Runtime(_) => return None,
         })
     }
@@ -3191,6 +3292,26 @@ fn project_registry_event(
                 inputs,
                 client_input_ids,
                 anchor_message_id,
+            },
+            SessionViewEvent::SteerPending {
+                text,
+                display_text,
+                images,
+                client_input_id,
+            } => crate::live_hub::LiveViewEvent::SteerPending {
+                text,
+                display_text,
+                images,
+                client_input_id,
+            },
+            SessionViewEvent::SteerCancelled {
+                text,
+                display_text,
+                client_input_id,
+            } => crate::live_hub::LiveViewEvent::SteerCancelled {
+                text,
+                display_text,
+                client_input_id,
             },
             SessionViewEvent::CommandOutput(text) => {
                 crate::live_hub::LiveViewEvent::CommandOutput(text)

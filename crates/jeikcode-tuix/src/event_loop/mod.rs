@@ -77,14 +77,61 @@ fn runtime_user_input(text: String, images: Vec<ImageContent>) -> jeikcode_codin
     }
 }
 
+pub(crate) fn runtime_phase_busy(ctx: &LoopCtx) -> bool {
+    ctx.runtime
+        .active_handle_for_registry()
+        .is_some_and(|handle| {
+            matches!(
+                handle.status().phase,
+                jeikcode_coding::RuntimePhase::InTurn
+                    | jeikcode_coding::RuntimePhase::WaitingApproval
+                    | jeikcode_coding::RuntimePhase::Reconfiguring
+            )
+        })
+}
+
 fn submit_foreground_runtime(ctx: &LoopCtx, input: jeikcode_coding::UserInput) -> bool {
     if ctx.live_binding.is_some() {
         jeikcode_daemon::native_live::submit(input).is_ok()
     } else {
-        ctx.runtime
+        // Only a new-turn submit is a user-echo input; in-turn submits are
+        // steers and fold via the kernel's authoritative `Steered` event.
+        let record_echo = !runtime_phase_busy(ctx);
+        let echo = input.clone();
+        let ok = ctx
+            .runtime
             .dispatch(jeikcode_coding::DriverCommand::Submit(input))
-            .is_ok()
+            .is_ok();
+        if ok && record_echo {
+            record_local_input_in_registry(ctx, &echo);
+        }
+        ok
     }
+}
+
+/// Record a TUI-local submission as a registry `InputAccepted` view event.
+/// Without hub binding `native_live::submit` is bypassed, so this keeps the L2
+/// replay journal complete for a later mid-turn `/webui` attach (and for an
+/// already-running registry-backed WebUI).
+pub(crate) fn record_local_input_in_registry(ctx: &LoopCtx, input: &jeikcode_coding::UserInput) {
+    use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
+    let session_id = ctx.current_session.id.clone();
+    let reg = SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
+    if let Some(handle) = ctx.runtime.active_handle_for_registry() {
+        let _ = reg.bind_handle(
+            &session_id,
+            handle,
+            Some(ctx.foreground_runtime_id.as_u64()),
+        );
+    }
+    let _ = reg.push_view_event(
+        &session_id,
+        SessionViewEvent::InputAccepted {
+            input: input.clone(),
+            client_input_id: input.id.clone(),
+        },
+    );
 }
 
 fn reload_runtime_provider(ctx: &LoopCtx) -> Result<(), jeikcode_coding::RuntimeUnavailable> {
@@ -3729,6 +3776,13 @@ pub struct LoopCtx {
     /// Cancel token for an in-flight `!cmd` local shell. Wired so Idle Ctrl+C
     /// can stop the child (phase stays Idle, so streaming Cancel alone is not enough).
     pub(crate) local_shell_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// True while a TUI-only `/init` (`jeikcode init --force`) local command is
+    /// running so repeated `/init` invocations do not spawn duplicate indexes.
+    pub codegraph_init_running: bool,
+    /// Registry view-event bridge for the current foreground session while the
+    /// TUI is NOT live-hub bound (driver or shared observer). Lets remote views
+    /// (WebUI `/chat`, another observer) inject user echoes / resolved prompts.
+    pub(crate) foreground_view_task: Option<tokio::task::JoinHandle<()>>,
     /// Runtime-owned Rewind points loaded after the double-Esc gesture. The
     /// main loop installs the modal because this event handler does not own
     /// `App::active_modal`.
@@ -5350,6 +5404,36 @@ mod menu_tests {
         let items =
             build_menu_items("/", 0, &reg, &custom, None, None).expect("menu should show for '/'");
         assert!(!items.is_empty(), "builtin registry should have commands");
+    }
+
+    #[test]
+    fn bare_slash_shows_curated_recommendations_without_app() {
+        let reg = CommandRegistry::builtin();
+        let custom = UserCommandRegistry::empty();
+        let items =
+            build_menu_items("/", 0, &reg, &custom, None, None).expect("menu should show for '/'");
+        let names: Vec<&str> = items.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "webui",
+                "provider",
+                "modelsadd",
+                "model",
+                "sessions",
+                "init",
+                "tokens",
+                "tasks",
+                "setup"
+            ]
+        );
+        assert!(reg.find("app").is_none(), "/app command must be removed");
+        assert!(!names.contains(&"app"));
+        assert_eq!(
+            reg.find("modeladd").map(|c| c.name),
+            Some("modelsadd"),
+            "modeladd stays as an alias of /modelsadd"
+        );
     }
 
     #[test]
@@ -7985,13 +8069,15 @@ fn cancel_local_shell_if_running(ctx: &mut LoopCtx) -> bool {
 /// Cancel the bound Coding Runtime and any local `!cmd` shell.
 fn cancel_active_turn(ctx: &mut LoopCtx) -> bool {
     let _ = cancel_local_shell_if_running(ctx);
-    if ctx.live_binding.is_some() {
-        jeikcode_daemon::native_live::cancel().is_ok()
-    } else {
-        ctx.runtime
-            .dispatch(jeikcode_coding::DriverCommand::Cancel)
-            .is_ok()
+    if ctx.live_binding.is_some() && jeikcode_daemon::native_live::cancel().is_ok() {
+        return true;
     }
+    // Hub cancel() only knows about turns submitted through the hub. A turn
+    // started by WebUI `/chat` on the same unique runtime still lives on this
+    // handle, so fall back to cancelling the shared handle directly.
+    ctx.runtime
+        .dispatch(jeikcode_coding::DriverCommand::Cancel)
+        .is_ok()
 }
 
 /// True when a mid-turn overlay (`/sessions` loading/picker) owns the footer —
@@ -8025,6 +8111,11 @@ fn refresh_streaming_or_modal(app: &mut App, ctx: &LoopCtx, renderer: &mut dyn R
 
 pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<ExitReason> {
     let mut app = App::new(&ctx.caps);
+    // Register the initial foreground runtime before any event arrives: an
+    // idle TUI viewing a session must not look "occupied" to the daemon /"
+    // WebUI — they should discover this exact handle and attach as observers.
+    commands::sync_session_runtime_registry(&ctx, &app.state);
+    commands::restart_foreground_view_bridge(&mut ctx);
     apply_startup_bypass(
         ctx.dangerously_skip_permissions,
         &mut app.state.agent_mode,
@@ -8557,7 +8648,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         renderer.flush();
                     }
                     let pre_phase = app.state.phase;
-                    handle_runtime_event(runtime_event.event, &mut app.state, &mut app.think, renderer, &mut app.pending_tools, &mut ctx, &mut app.setup_pending, &mut app.reasoning_buffer, &mut app.buf);
+                    handle_runtime_event(runtime_event.event, &mut app.state, &mut app.think, renderer, &mut app.pending_tools, &mut ctx, &mut app.setup_pending, &mut app.reasoning_buffer, &mut app.buf, &mut app.active_modal);
                     restore_blocking_prompt_phase(&mut app.state);
                     let overlay_before_yield = app.active_modal.is_some();
                     yield_overlays_for_blocking_prompt(&mut app, &mut ctx);
@@ -8905,7 +8996,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         renderer.flush();
                     }
                     let pre_phase = app.state.phase;
-                    handle_runtime_event(runtime_event.event, &mut app.state, &mut app.think, renderer, &mut app.pending_tools, &mut ctx, &mut app.setup_pending, &mut app.reasoning_buffer, &mut app.buf);
+                    handle_runtime_event(runtime_event.event, &mut app.state, &mut app.think, renderer, &mut app.pending_tools, &mut ctx, &mut app.setup_pending, &mut app.reasoning_buffer, &mut app.buf, &mut app.active_modal);
                     restore_blocking_prompt_phase(&mut app.state);
                     let overlay_before_yield = app.active_modal.is_some();
                     yield_overlays_for_blocking_prompt(&mut app, &mut ctx);
@@ -11583,19 +11674,33 @@ fn build_menu_items(
         return None;
     }
     let prefix_lower = rest.to_ascii_lowercase();
-    // Top-level: built-ins (which now include the `/skills` gateway)
-    // followed by custom commands. Individual skills are intentionally
-    // hidden from this level — users access them via `/skills <name>`.
-    let mut matches: Vec<(String, String)> = commands
-        .matching_prefix(rest)
-        .into_iter()
-        .map(|c| {
-            let desc = crate::commands::cmd_desc_i18n(c.name)
-                .map(|cow| cow.into_owned())
-                .unwrap_or_else(|| c.desc.to_string());
-            (c.name.to_string(), desc)
-        })
-        .collect();
+    // Top-level: bare `/` shows the curated onboarding/daily-driver list in
+    // fixed order; typing a prefix falls back to registry prefix matching.
+    // Individual skills are hidden from this level — use `/skills <name>`.
+    let mut matches: Vec<(String, String)> = if rest.is_empty() {
+        crate::commands::DEFAULT_SLASH_RECOMMENDATIONS
+            .iter()
+            .filter_map(|name| {
+                commands.find(name).map(|c| {
+                    let desc = crate::commands::cmd_desc_i18n(c.name)
+                        .map(|cow| cow.into_owned())
+                        .unwrap_or_else(|| c.desc.to_string());
+                    (c.name.to_string(), desc)
+                })
+            })
+            .collect()
+    } else {
+        commands
+            .matching_prefix(rest)
+            .into_iter()
+            .map(|c| {
+                let desc = crate::commands::cmd_desc_i18n(c.name)
+                    .map(|cow| cow.into_owned())
+                    .unwrap_or_else(|| c.desc.to_string());
+                (c.name.to_string(), desc)
+            })
+            .collect()
+    };
     for (name, desc) in custom.command_names_and_descriptions() {
         if name.starts_with(&prefix_lower) && !matches.iter().any(|(n, _)| *n == name) {
             matches.push((name, desc));
@@ -12572,6 +12677,21 @@ fn handle_idle_key(
                     *slot = None;
                 }
                 {
+                    // A shared observer of a short-lived WebUI `/chat` runtime
+                    // becomes closed once that owner releases its turn. Replace
+                    // it with a fresh foreground runner so this view can keep
+                    // sending instead of dispatching into a dead handle.
+                    if ctx.runtime.is_shared_observer() && ctx.runtime.is_closed() {
+                        let session = ctx.current_session.clone();
+                        let (runtime_id, endpoint, session) = commands::spawn_runtime(ctx, session);
+                        commands::bind_observer_foreground(
+                            ctx,
+                            &mut app.state,
+                            runtime_id,
+                            endpoint,
+                            session,
+                        );
+                    }
                     let availability = ctx.runtime.ui_availability();
                     let unavailable_reason = ctx.runtime.provider_unavailable_reason();
                     if hold_submit_until_ready(
@@ -13129,6 +13249,25 @@ mod streaming_slash_tests {
                 "sub={sub}"
             );
         }
+    }
+
+    #[test]
+    fn webui_runs_mid_stream_with_any_subcommand() {
+        // `/webui` only opens/shares the web UI and must not wait for the turn
+        // to end (whether the running turn came from TUI or a synced WebUI).
+        assert_eq!(exec("/webui"), Some(("webui".to_string(), String::new())));
+        assert_eq!(
+            exec("/webui stop"),
+            Some(("webui".to_string(), "stop".to_string()))
+        );
+        assert_eq!(
+            exec("/webui lan"),
+            Some(("webui".to_string(), "lan".to_string()))
+        );
+        assert_eq!(
+            exec("/WEBUI --host 0.0.0.0"),
+            Some(("webui".to_string(), "--host 0.0.0.0".to_string()))
+        );
     }
 
     #[test]
@@ -14068,6 +14207,12 @@ fn should_stage_interrupt(send_ok: bool, bare_esc: bool, has_pending: bool) -> b
 /// whitelisted — only the halt sub-commands.
 fn streaming_executable_slash(line: &str) -> Option<(String, String)> {
     let (cmd, arg) = parse_slash_line(line)?;
+    // `/webui` only opens/shares the in-process web UI (or stops/reopens it);
+    // it never mutates the running conversation, so it must be available in
+    // any state — including while a TUI or synced WebUI turn is streaming.
+    if cmd.eq_ignore_ascii_case("webui") {
+        return Some(("webui".to_string(), arg.trim().to_string()));
+    }
     // 流式放行白名单。决策（用户已定）：`/clear` = 只清终端屏，`/new` = 切到新会话——
     // 二者都不改写“正在运行的会话”（在跑的回合留在旧会话里），因此中途执行安全；
     // 真正会改写会话/上下文的 `/compact`、`/undo`、`/context` 等仍必须等回合结束。
@@ -14810,6 +14955,17 @@ enum ApprovalChoice {
     Deny,
 }
 
+fn publish_local_request_resolved(ctx: &LoopCtx, id: u64, kind: &str) {
+    jeikcode_daemon::native_live::publish_view_event_for_session(
+        &ctx.current_session.id,
+        &ctx.working_dir,
+        jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+            request_id: id,
+            kind: kind.to_string(),
+        },
+    );
+}
+
 fn deliver_approval(ctx: &mut LoopCtx, choice: ApprovalChoice) {
     if let Some(id) = ctx.pending_runtime_request_id.take() {
         crate::tuix_trace!(
@@ -14831,11 +14987,18 @@ fn deliver_approval(ctx: &mut LoopCtx, choice: ApprovalChoice) {
                 crate::tuix_trace!("LIVE", "approval response failed: {error:?}");
             }
         } else {
-            if let Err(error) = ctx
+            match ctx
                 .runtime
                 .dispatch(jeikcode_coding::DriverCommand::Respond { id, value })
             {
-                crate::tuix_trace!("LIVE", "approval response failed: {error:?}");
+                Ok(()) => publish_local_request_resolved(
+                    ctx,
+                    id,
+                    jeikcode_capabilities::tools::APPROVAL_KIND,
+                ),
+                Err(error) => {
+                    crate::tuix_trace!("LIVE", "approval response failed: {error:?}");
+                }
             }
         }
         crate::tuix_trace!("APV", "stage=response_send_end request_id={}", id);
@@ -14863,11 +15026,18 @@ fn deliver_user_input(
             crate::tuix_trace!("LIVE", "user-input response failed: {error:?}");
         }
     } else {
-        if let Err(error) = ctx
+        match ctx
             .runtime
             .dispatch(jeikcode_coding::DriverCommand::Respond { id, value })
         {
-            crate::tuix_trace!("LIVE", "user-input response failed: {error:?}");
+            Ok(()) => publish_local_request_resolved(
+                ctx,
+                id,
+                jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND,
+            ),
+            Err(error) => {
+                crate::tuix_trace!("LIVE", "user-input response failed: {error:?}");
+            }
         }
     }
 }
@@ -14883,14 +15053,20 @@ fn deliver_user_input_null(ctx: &mut LoopCtx, id: u64) {
             crate::tuix_trace!("LIVE", "null user-input response failed: {error:?}");
         }
     } else {
-        if let Err(error) = ctx
+        match ctx
             .runtime
             .dispatch(jeikcode_coding::DriverCommand::Respond {
                 id,
                 value: serde_json::Value::Null,
-            })
-        {
-            crate::tuix_trace!("LIVE", "null user-input response failed: {error:?}");
+            }) {
+            Ok(()) => publish_local_request_resolved(
+                ctx,
+                id,
+                jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND,
+            ),
+            Err(error) => {
+                crate::tuix_trace!("LIVE", "null user-input response failed: {error:?}");
+            }
         }
     }
 }
@@ -18747,6 +18923,7 @@ fn drain_foreground_replay_events(app: &mut App, ctx: &mut LoopCtx, renderer: &m
             &mut app.setup_pending,
             &mut app.reasoning_buffer,
             &mut app.buf,
+            &mut app.active_modal,
         );
     }
 }
@@ -18761,6 +18938,7 @@ fn handle_runtime_event(
     setup_pending: &mut bool,
     reasoning_buffer: &mut String,
     buf: &mut Buffer,
+    active_modal: &mut Option<Box<dyn crate::modals::Modal>>,
 ) {
     match event {
         bg_runtime::RuntimeEventPayload::SequencedNative(envelope) => {
@@ -18804,6 +18982,7 @@ fn handle_runtime_event(
                 setup_pending,
                 reasoning_buffer,
                 buf,
+                active_modal,
             )
         }
         bg_runtime::RuntimeEventPayload::Ui(event) => handle_agent_event(
@@ -19625,6 +19804,44 @@ fn handle_runtime_event(
             renderer.flush();
         }
         bg_runtime::RuntimeEventPayload::Driver(
+            bg_runtime::DriverEvent::LocalRunCommandFinished { output, success },
+        ) => {
+            ctx.codegraph_init_running = false;
+            let fallback = if success {
+                crate::i18n::t(crate::i18n::Msg::InitCodeGraphSuccessTitle).into_owned()
+            } else {
+                crate::i18n::t(crate::i18n::Msg::InitCodeGraphFailed).into_owned()
+            };
+            let summary = if output.trim().is_empty() {
+                fallback
+            } else {
+                output.trim().to_string()
+            };
+            renderer.render(UiLine::ToolResult {
+                success,
+                summary,
+                diff_stats: None,
+            });
+            if success {
+                if ctx.is_plain_renderer {
+                    renderer.render(UiLine::CommandOutput(
+                        crate::i18n::t(crate::i18n::Msg::InitCodeGraphSuccessTitle).into_owned(),
+                    ));
+                    renderer.flush();
+                } else {
+                    let modal: Box<dyn crate::modals::Modal> =
+                        Box::new(crate::modals::NoticeModal::init_code_graph_success());
+                    modal.draw(buf, state, ctx, renderer);
+                    *active_modal = Some(modal);
+                }
+            } else {
+                renderer.render(UiLine::Error(
+                    crate::i18n::t(crate::i18n::Msg::InitCodeGraphFailed).into_owned(),
+                ));
+                renderer.flush();
+            }
+        }
+        bg_runtime::RuntimeEventPayload::Driver(
             bg_runtime::DriverEvent::SessionResumePrepared {
                 project_bucket,
                 session_id,
@@ -20088,6 +20305,9 @@ fn commit_native_session_changed(
         .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
     if let Some(binding) = next_live_binding {
         ctx.live_binding = Some(binding);
+        commands::stop_foreground_view_bridge(ctx);
+    } else {
+        commands::restart_foreground_view_bridge(ctx);
     }
 
     renderer.begin_sync();
@@ -20174,6 +20394,62 @@ fn escape_runtime_context(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// Run the WebUI-parity local command `jeikcode init --force` for `/init`.
+/// Rendered as a non-model `RunCommand` block; its output never enters the
+/// model conversation (unlike `!cmd`, which queues a local-context message).
+pub(crate) fn start_codegraph_init(ctx: &mut LoopCtx, renderer: &mut dyn Renderer) {
+    if ctx.codegraph_init_running {
+        return;
+    }
+    ctx.codegraph_init_running = true;
+    renderer.render(UiLine::ToolCall {
+        name: "RunCommand".to_string(),
+        detail: "jeikcode init --force".to_string(),
+    });
+    renderer.flush();
+    let working_dir = ctx.working_dir.clone();
+    let runtime_id = ctx.foreground_runtime_id;
+    let event_tx = ctx.runtime_event_tx.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("jeikcode"));
+            std::process::Command::new(exe)
+                .args(["init", "--force"])
+                .current_dir(&working_dir)
+                .output()
+        })
+        .await;
+        let (success, output) = match result {
+            Ok(Ok(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut text = String::new();
+                if !stdout.trim().is_empty() {
+                    text.push_str(stdout.trim_end());
+                }
+                if !stderr.trim().is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(stderr.trim_end());
+                }
+                (out.status.success(), text)
+            }
+            Ok(Err(error)) => (
+                false,
+                format!("failed to run `jeikcode init --force`: {error}"),
+            ),
+            Err(error) => (false, format!("failed to start code graph init: {error}")),
+        };
+        let _ = event_tx.send(bg_runtime::RuntimeEvent {
+            runtime_id,
+            event: bg_runtime::RuntimeEventPayload::Driver(
+                bg_runtime::DriverEvent::LocalRunCommandFinished { output, success },
+            ),
+        });
+    });
 }
 
 fn run_local_shell_command(command: String, ctx: &mut LoopCtx) {
@@ -22995,13 +23271,46 @@ fn handle_agent_event(
             renderer.flush();
         }
         AgentEvent::Steered { count: _, inputs } => {
-            let confirmed = state.on_steered(&inputs);
+            let (confirmed, matched) = state.on_steered_matched(&inputs);
             for pending in confirmed {
                 renderer.render(UiLine::UserWithAttachments {
                     text: pending.message.text,
                     attachments: pending.message.image_markers,
                 });
             }
+            // A steer folded from another view (e.g. WebUI steer card) has no
+            // local pending payload; paint the authoritative folded prompt so
+            // every view shows whether the steer actually turned.
+            for (input, was_local) in inputs.iter().zip(matched.into_iter()) {
+                if was_local {
+                    continue;
+                }
+                let text = input
+                    .display_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| crate::state::strip_steer_envelope_for_tui(&input.text))
+                    .to_string();
+                let echoed = echo_text_with_image_markers(text, input.images.len());
+                let attachments = image_markers_in_order(&echoed);
+                renderer.render(UiLine::UserWithAttachments {
+                    text: echoed,
+                    attachments,
+                });
+            }
+            renderer.flush();
+        }
+        AgentEvent::SteerPending {
+            text,
+            display_text,
+            images,
+        } => {
+            state.on_remote_steer_pending(text, display_text, images);
+            renderer.flush();
+        }
+        AgentEvent::SteerCancelled { text, display_text } => {
+            state.on_remote_steer_cancelled(text.as_deref(), display_text.as_deref());
             renderer.flush();
         }
     }

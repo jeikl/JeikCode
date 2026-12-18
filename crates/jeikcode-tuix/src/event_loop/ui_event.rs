@@ -185,6 +185,17 @@ pub enum UiEvent {
         count: usize,
         inputs: Vec<jeikcode_kernel::event::SteeredInput>,
     },
+    /// Another view (WebUI steer card) admitted a steer waiting to fold.
+    SteerPending {
+        text: String,
+        display_text: Option<String>,
+        images: Vec<ImageContent>,
+    },
+    /// Another view withdrew/requeued a pending steer before it folded.
+    SteerCancelled {
+        text: Option<String>,
+        display_text: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

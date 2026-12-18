@@ -891,15 +891,16 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             format!("+ Thought: {safe}")
         };
-        let w = (self.screen.width() as usize)
-            .saturating_sub(PAD_COL * 2)
-            .max(1);
-        let clipped = crate::width::truncate_with_ellipsis(&label, w);
-        let mut row = Vec::new();
-        let pad = CellStyle::default();
-        push_str_cells(&mut row, &" ".repeat(PAD_COL), &pad);
-        push_str_cells(&mut row, &clipped, &style);
-        row
+        // Flush-left at col 0, matching tool-call (`● Bash`) and parallel-tool
+        // batch (`● Running N tools in parallel`) headers via `build_one_row`.
+        // The old PAD_COL prefix put `+ Thought` at col 2, making the thinking
+        // block read like a second-level child of the preceding tool row.
+        build_one_row(
+            &label,
+            &style,
+            self.screen.width(),
+            self.caps.unicode_symbols,
+        )
     }
 
     /// Wrap `text` to content width and push each wrapped chunk as
@@ -1457,29 +1458,78 @@ impl<W: Write + Send> RetainedRenderer<W> {
             ));
         }
 
-        // ---- Right block: tips heading + [pinned + chosen] ----
+        // ---- Right block: tips heading + curated recommendations ----
         let heading = self.style_faint(Role::Secondary);
         let cmd_style = self.style_bold(Role::Accent);
         let desc_style = self.style_faint(Role::Secondary);
         let tips = crate::render::welcome_tips::tips_from_indices(tip_indices);
         let cmd_col = tips.iter().map(|tip| tip.cmd.len()).max().unwrap_or(0) + 2;
+        let row_width = |r: &Vec<Cell>| -> usize { r.iter().map(|c| c.width as usize).sum() };
 
-        let mut right: Vec<Vec<Cell>> = Vec::new();
-        {
-            let mut hrow = Vec::new();
-            push_str_cells(&mut hrow, &t(Msg::WelcomeTipsHeading), &heading);
-            right.push(hrow);
-        }
-        for tip in &tips {
-            let mut trow = Vec::new();
-            push_str_cells(&mut trow, tip.cmd, &cmd_style);
-            let pad_spaces = cmd_col.saturating_sub(tip.cmd.len());
-            push_str_cells(&mut trow, &" ".repeat(pad_spaces), &CellStyle::default());
-            push_str_cells(&mut trow, &t(tip.desc), &desc_style);
-            right.push(trow);
-        }
+        let mut heading_row = Vec::new();
+        push_str_cells(&mut heading_row, &t(Msg::WelcomeTipsHeading), &heading);
+        let tip_rows: Vec<Vec<Cell>> = tips
+            .iter()
+            .map(|tip| {
+                let mut trow = Vec::new();
+                push_str_cells(&mut trow, tip.cmd, &cmd_style);
+                let pad_spaces = cmd_col.saturating_sub(tip.cmd.len());
+                push_str_cells(&mut trow, &" ".repeat(pad_spaces), &CellStyle::default());
+                push_str_cells(&mut trow, &t(tip.desc), &desc_style);
+                trow
+            })
+            .collect();
 
-        // ---- Compose: two columns if wide enough, else stacked ----
+        // Four recommendation rows fit next to the 4-row mascot; the rest reuse
+        // the empty space to the right as a second column (rows-per-column = 4).
+        const TIPS_PER_COLUMN: usize = 4;
+        const TIPS_COL_GAP: usize = 4;
+        let col1_tips = &tip_rows[..tip_rows.len().min(TIPS_PER_COLUMN)];
+        let col2_tips = if tip_rows.len() > TIPS_PER_COLUMN {
+            &tip_rows[TIPS_PER_COLUMN..]
+        } else {
+            &[][..]
+        };
+        let col1_w = col1_tips
+            .iter()
+            .map(|r| row_width(r))
+            .max()
+            .unwrap_or(0)
+            .max(row_width(&heading_row));
+        let col2_w = col2_tips.iter().map(|r| row_width(r)).max().unwrap_or(0);
+
+        let mut single_col_block: Vec<Vec<Cell>> = Vec::with_capacity(tip_rows.len() + 1);
+        single_col_block.push(heading_row.clone());
+        single_col_block.extend(tip_rows.iter().cloned());
+        let single_block_w = single_col_block.iter().map(&row_width).max().unwrap_or(0);
+
+        let mut two_col_block: Vec<Vec<Cell>> = Vec::new();
+        let two_block_w = if col2_tips.is_empty() {
+            usize::MAX
+        } else {
+            two_col_block.push(heading_row.clone());
+            let rows_n = col1_tips.len().max(col2_tips.len());
+            for i in 0..rows_n {
+                let mut row = Vec::new();
+                if let Some(left) = col1_tips.get(i) {
+                    row.extend(left.clone());
+                }
+                let cur_w = row_width(&row);
+                for _ in cur_w..col1_w {
+                    row.push(Cell::blank());
+                }
+                if let Some(right) = col2_tips.get(i) {
+                    for _ in 0..TIPS_COL_GAP {
+                        row.push(Cell::blank());
+                    }
+                    row.extend(right.clone());
+                }
+                two_col_block.push(row);
+            }
+            col1_w + TIPS_COL_GAP + col2_w
+        };
+
+        // ---- Compose: mascot | tips (two columns when space permits), else stacked ----
         let gap = 4usize;
         let left_w = if show_mascot {
             PAD_COL + mascot_w
@@ -1487,31 +1537,23 @@ impl<W: Write + Send> RetainedRenderer<W> {
             PAD_COL
         };
         let tips_col = left_w + gap;
-        // Right-column width = the WIDEST tip row (cmd + padding + desc), not a
-        // fixed guess. The tip rows aren't truncated, so two-column mode must
-        // only engage when the widest tip actually fits beside the mascot;
-        // otherwise the tip overruns the edge and the emulator hard-wraps it,
-        // fragmenting the aligned column. A hardcoded underestimate let this
-        // happen on narrow terminals (and the wider mascot made it worse).
-        let min_right = right
-            .iter()
-            .map(|r| r.iter().map(|c| c.width as usize).sum::<usize>())
-            .max()
-            .unwrap_or(0);
-        // Two columns only make sense next to the mascot. With colours off the
-        // mascot is omitted, so `tips_col` would be tiny (just `PAD_COL`) and the
-        // wider cwd/model bullet rows would staircase the tips onto them — stack
-        // instead.
-        if show_mascot && content_w >= tips_col + min_right {
-            // Two columns: mascot | tips. Zip ONLY the mascot with the tips.
-            let n = left.len().max(right.len());
+        let mut beside_rows: Option<Vec<Vec<Cell>>> = None;
+        if show_mascot {
+            if !two_col_block.is_empty() && content_w >= tips_col + two_block_w {
+                beside_rows = Some(two_col_block.clone());
+            } else if content_w >= tips_col + single_block_w {
+                beside_rows = Some(single_col_block.clone());
+            }
+        }
+        if let Some(right_rows) = beside_rows {
+            let n = left.len().max(right_rows.len());
             for i in 0..n {
                 let mut row = left.get(i).cloned().unwrap_or_default();
-                let cur_w: usize = row.iter().map(|c| c.width as usize).sum();
+                let cur_w = row_width(&row);
                 for _ in cur_w..tips_col {
                     row.push(Cell::blank());
                 }
-                if let Some(rrow) = right.get(i) {
+                if let Some(rrow) = right_rows.get(i) {
                     row.extend(rrow.clone());
                 }
                 rows.push(row);
@@ -1522,10 +1564,16 @@ impl<W: Write + Send> RetainedRenderer<W> {
             // stacked: mascot (if any), then cwd/model, then tips (indented).
             rows.extend(left);
             rows.extend(below);
-            for rrow in right {
+            let mut stacked_rows = if !two_col_block.is_empty() && two_block_w <= content_w {
+                two_col_block
+            } else {
+                single_col_block
+            };
+            for rrow in &mut stacked_rows {
+                clamp_cell_row(rrow, content_w);
                 let mut row = Vec::new();
                 push_str_cells(&mut row, &" ".repeat(PAD_COL), &CellStyle::default());
-                row.extend(rrow);
+                row.extend(rrow.clone());
                 rows.push(row);
             }
         }

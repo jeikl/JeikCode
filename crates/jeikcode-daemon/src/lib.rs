@@ -5156,6 +5156,17 @@ impl ActiveChatRegistry {
         sess.standby_watchers.remove(session_id);
     }
 
+    /// Reserve the next stream-cursor sequence for a session relayed outside
+    /// of an `/chat` ActiveChatOperation (e.g. a TUI-owned live turn observed
+    /// by WebUI via the shared runtime registry).
+    pub(crate) async fn next_session_frame_seq(&self, session_id: &str) -> u64 {
+        let sess_shard = active_chat_shard_idx(session_id);
+        let mut sess = self.shards.sessions[sess_shard].write().await;
+        let entry = sess.session_seq.entry(session_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
     async fn active_session_ids(&self) -> Vec<String> {
         let mut sessions: Vec<String> = Vec::new();
         for shard in &self.shards.operations {
@@ -7302,38 +7313,19 @@ pub(crate) fn fanout_chat_events_for_session(
 }
 
 fn mirror_chat_event_to_registry(session_id: &str, event: &ChatEvent) {
-    use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
-    use jeikcode_kernel::event::AgentEvent;
+    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
     let reg = SessionRuntimeRegistry::global();
     let working_dir = reg
         .lookup(&session_id.to_string())
         .map(|e| e.working_dir)
         .unwrap_or_else(|| PathBuf::from("."));
     let _ = reg.open_or_attach(session_id.to_string(), working_dir);
+    // Runtime observations are mirrored at the raw CodingRuntimeEvent boundary
+    // (owned /chat runtimes in run_chat_turn_v2, or the owning TUI / observer
+    // for shared runtimes). Only set interactive activity here as a fallback
+    // for callers that synthesized ChatEvents without a raw runtime event;
+    // never mirror deltas / user echoes / terminals twice.
     match event {
-        ChatEvent::TextDelta { content, .. } => {
-            let _ = reg.push_runtime_event(
-                &session_id.to_string(),
-                0,
-                CodingRuntimeEvent::Agent(AgentEvent::TextDelta(content.clone())),
-            );
-        }
-        ChatEvent::ReasoningDelta { content, .. } => {
-            let _ = reg.push_runtime_event(
-                &session_id.to_string(),
-                0,
-                CodingRuntimeEvent::Agent(AgentEvent::Reasoning(content.clone())),
-            );
-        }
-        ChatEvent::User { content, .. } => {
-            let _ = reg.push_view_event(
-                &session_id.to_string(),
-                SessionViewEvent::InputAccepted {
-                    input: jeikcode_coding::UserInput::from(content.as_str()),
-                    client_input_id: None,
-                },
-            );
-        }
         ChatEvent::PermissionRequest { .. } => {
             let _ = reg.set_activity(
                 &session_id.to_string(),
@@ -7346,24 +7338,140 @@ fn mirror_chat_event_to_registry(session_id: &str, event: &ChatEvent) {
                 jeikcode_coding::session_runtime_registry::RuntimeActivity::WaitingUserInput,
             );
         }
-        ChatEvent::Done { stop_reason, .. } => {
-            let _ = reg.note_terminal(
-                &session_id.to_string(),
-                chat_done_terminal_label(stop_reason.as_deref()),
-            );
-        }
-        ChatEvent::Stopped => {
-            let _ = reg.note_terminal(&session_id.to_string(), "stopped");
-        }
-        ChatEvent::Error { .. } => {
-            let _ = reg.note_terminal(&session_id.to_string(), "failed");
-        }
         _ => {}
     }
 }
 impl Drop for SseConnectionGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod registry_chat_watch_projection_tests {
+    use super::{project_registry_event_to_chat, ChatEvent, ChatRuntimeProjector};
+    use jeikcode_coding::session_runtime_registry::{
+        RuntimeActivity, SequencedSessionEvent, SessionViewEvent,
+    };
+    use jeikcode_coding::{CodingRuntimeEvent, UserInput};
+    use jeikcode_kernel::event::AgentEvent;
+
+    fn sequenced(
+        runtime: Option<CodingRuntimeEvent>,
+        view: Option<SessionViewEvent>,
+    ) -> SequencedSessionEvent {
+        SequencedSessionEvent {
+            session_id: "s-1".into(),
+            runtime_instance_id: Some("rt-1".into()),
+            generation: 1,
+            sequence: 1,
+            activity: RuntimeActivity::Running,
+            runtime,
+            view,
+        }
+    }
+
+    #[test]
+    fn input_accepted_projects_to_chat_user_with_identity_and_images() {
+        let mut input = UserInput::from("hello");
+        input.id = Some("req-1".into());
+        input.display_text = Some("hello\n\nrefs".into());
+        let mut projector = ChatRuntimeProjector::default();
+        let events = project_registry_event_to_chat(
+            &mut projector,
+            "s-1",
+            sequenced(
+                None,
+                Some(SessionViewEvent::InputAccepted {
+                    input,
+                    client_input_id: Some("req-1".into()),
+                }),
+            ),
+        );
+        match events.as_slice() {
+            [ChatEvent::User {
+                content,
+                display_text,
+                client_input_id,
+                session_id,
+                ..
+            }] => {
+                assert_eq!(content, "hello");
+                assert_eq!(display_text.as_deref(), Some("hello\n\nrefs"));
+                assert_eq!(client_input_id.as_deref(), Some("req-1"));
+                assert_eq!(session_id.as_deref(), Some("s-1"));
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn steered_backfills_client_ids_from_message_ids() {
+        let mut projector = ChatRuntimeProjector::default();
+        let events = project_registry_event_to_chat(
+            &mut projector,
+            "s-1",
+            sequenced(
+                Some(CodingRuntimeEvent::Agent(AgentEvent::Steered {
+                    count: 1,
+                    inputs: vec![jeikcode_kernel::event::SteeredInput {
+                        text: "turn left".into(),
+                        images: Vec::new(),
+                        message_id: Some("steer-1".into()),
+                        display_text: Some("turn left".into()),
+                    }],
+                })),
+                None,
+            ),
+        );
+        match events.as_slice() {
+            [ChatEvent::Steered {
+                client_input_ids,
+                inputs,
+                ..
+            }] => {
+                assert_eq!(client_input_ids, &vec![Some("steer-1".to_string())]);
+                assert_eq!(inputs[0].text, "turn left");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn approval_request_without_approval_id_uses_request_id() {
+        let mut projector = ChatRuntimeProjector::default();
+        let events = project_registry_event_to_chat(
+            &mut projector,
+            "s-1",
+            sequenced(
+                Some(CodingRuntimeEvent::Request(
+                    jeikcode_coding::RuntimeRequest {
+                        id: 77,
+                        kind: jeikcode_capabilities::tools::APPROVAL_KIND.into(),
+                        payload: serde_json::json!({
+                            "tool": "bash",
+                            "args": "{\"command\":\"ls\"}",
+                            "call_id": "call-1"
+                        }),
+                        snapshot: None,
+                    },
+                )),
+                None,
+            ),
+        );
+        match events.as_slice() {
+            [ChatEvent::PermissionRequest {
+                approval_id,
+                tool_name,
+                call_id,
+                ..
+            }] => {
+                assert_eq!(approval_id, "77");
+                assert_eq!(tool_name, "bash");
+                assert_eq!(call_id, "call-1");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
     }
 }
 
@@ -17693,16 +17801,25 @@ async fn chat_steer_cancel(
         .session_id(&req.session_id)
         .await
         .unwrap_or_else(|| req.session_id.clone());
+    let cancel_text = match req.message.clone() {
+        Some(text) => Some(text),
+        None => match req.client_input_id.as_deref() {
+            Some(client_id) => find_session_input_async(&resolved_sid, client_id)
+                .await
+                .map(|row| row.text),
+            None => None,
+        },
+    };
     let _ = jeikcode_capabilities::session::inputs::mark_cancelled_global(
         &resolved_sid,
         req.client_input_id.as_deref(),
-        req.message.as_deref(),
+        cancel_text.as_deref(),
     );
     if resolved_sid != req.session_id {
         let _ = jeikcode_capabilities::session::inputs::mark_cancelled_global(
             &req.session_id,
             req.client_input_id.as_deref(),
-            req.message.as_deref(),
+            cancel_text.as_deref(),
         );
     }
 
@@ -17728,13 +17845,23 @@ async fn chat_steer_cancel(
     // 2. 若存在全局活跃 runner handle（Live / 共享会话模式），通过 handle 撤回
     if let Some(handle) = crate::native_live::existing_runner_handle(&req.session_id) {
         if handle
-            .cancel_steer(req.message, req.client_input_id)
+            .cancel_steer(req.message.clone(), req.client_input_id.clone())
             .await
             .is_ok()
         {
             _cancelled = true;
         }
     }
+    publish_session_view(
+        &state,
+        &resolved_sid,
+        jeikcode_coding::session_runtime_registry::SessionViewEvent::SteerCancelled {
+            text: cancel_text.clone(),
+            display_text: cancel_text,
+            client_input_id: req.client_input_id.clone(),
+        },
+    )
+    .await;
 
     (
         StatusCode::OK,
@@ -22744,6 +22871,199 @@ struct PreparedChatWatch {
     operation_id: Option<String>,
 }
 
+fn registry_watch_turn_active(handle: &jeikcode_coding::CodingRuntimeHandle) -> bool {
+    matches!(
+        handle.status().phase,
+        jeikcode_coding::RuntimePhase::InTurn
+            | jeikcode_coding::RuntimePhase::WaitingApproval
+            | jeikcode_coding::RuntimePhase::Reconfiguring
+    )
+}
+
+fn project_registry_event_to_chat(
+    projector: &mut ChatRuntimeProjector,
+    session_id: &str,
+    sequenced: jeikcode_coding::session_runtime_registry::SequencedSessionEvent,
+) -> Vec<ChatEvent> {
+    use jeikcode_coding::session_runtime_registry::SessionViewEvent;
+    if let Some(view) = sequenced.view {
+        return match view {
+            SessionViewEvent::InputAccepted {
+                input,
+                client_input_id,
+            } => {
+                let display_text = input
+                    .display_text
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| input.text.clone());
+                let images = if input.images.is_empty() {
+                    None
+                } else {
+                    Some(
+                        input
+                            .images
+                            .into_iter()
+                            .map(|image| ImageData {
+                                media_type: image.media_type,
+                                data: image.data,
+                                missing: false,
+                            })
+                            .collect(),
+                    )
+                };
+                vec![ChatEvent::User {
+                    content: input.text,
+                    display_text: Some(display_text),
+                    internal: Some(false),
+                    editable: Some(true),
+                    session_id: Some(session_id.to_string()),
+                    created_at: None,
+                    message_id: client_input_id.clone(),
+                    order: None,
+                    turn_ordinal: None,
+                    client_input_id,
+                    images,
+                }]
+            }
+            SessionViewEvent::Steered {
+                count,
+                inputs,
+                client_input_ids,
+                anchor_message_id,
+            } => vec![ChatEvent::Steered {
+                count,
+                inputs,
+                client_input_ids,
+                timestamps: Vec::new(),
+                anchor_message_id,
+            }],
+            SessionViewEvent::SteerPending { .. }
+            | SessionViewEvent::SteerCancelled { .. }
+            | SessionViewEvent::RequestResolved { .. }
+            | SessionViewEvent::CommandOutput(_) => Vec::new(),
+        };
+    }
+    let Some(runtime) = sequenced.runtime else {
+        return Vec::new();
+    };
+    use jeikcode_capabilities::tools::{
+        request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
+    };
+    use jeikcode_coding::CodingRuntimeEvent;
+    match runtime {
+        CodingRuntimeEvent::Request(request) if request.kind == APPROVAL_KIND => {
+            let approval_id = request
+                .payload
+                .get("approval_id")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| request.id.to_string());
+            let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload) else {
+                return Vec::new();
+            };
+            vec![ChatEvent::PermissionRequest {
+                session_id: session_id.to_string(),
+                approval_id,
+                tool_name: approval.tool,
+                reason: "Requires approval".into(),
+                call_id: approval.call_id,
+                arguments: approval.args,
+            }]
+        }
+        CodingRuntimeEvent::Request(request) if request.kind == REQUEST_USER_INPUT_KIND => {
+            vec![ChatEvent::UserInputRequest {
+                session_id: session_id.to_string(),
+                request_id: request.id,
+                payload: request.payload,
+            }]
+        }
+        CodingRuntimeEvent::Request(_) => Vec::new(),
+        runtime => {
+            let mut events = projector.project_runtime(runtime, session_id);
+            for event in &mut events {
+                if let ChatEvent::Steered {
+                    inputs,
+                    client_input_ids,
+                    timestamps,
+                    ..
+                } = event
+                {
+                    if client_input_ids.is_empty() {
+                        *client_input_ids = inputs
+                            .iter()
+                            .map(|input| input.message_id.clone())
+                            .collect();
+                        *timestamps = vec![None; inputs.len()];
+                    }
+                }
+            }
+            events
+        }
+    }
+}
+
+/// Attach `/chat/watch` to a runtime owned by another view (TUI / hub).
+/// Returns the projected in-flight replay head and whether a turn is running.
+async fn attach_registry_chat_watch(
+    state: &AppState,
+    session_id: &str,
+    tx: mpsc::UnboundedSender<(u64, ChatEvent)>,
+) -> Option<(Vec<(u64, ChatEvent)>, bool)> {
+    let handle = crate::native_live::existing_runner_handle(session_id)?;
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let working_dir = match reg.lookup(&session_id.to_string()) {
+        Some(entry) => entry.working_dir,
+        None => state.project.read().await.working_dir.clone(),
+    };
+    crate::native_live::register_runtime_handle(session_id, &working_dir, handle.clone());
+    let (replay, mut rx) = reg
+        .subscribe_or_empty(&session_id.to_string(), working_dir, None)
+        .ok()?;
+    let running = registry_watch_turn_active(&handle);
+    let mut projector = ChatRuntimeProjector::default();
+    let mut replay_head = Vec::new();
+    for sequenced in replay {
+        for chat_event in project_registry_event_to_chat(&mut projector, session_id, sequenced) {
+            let seq = state.active_chats.next_session_frame_seq(session_id).await;
+            replay_head.push((seq, chat_event));
+        }
+    }
+    let chats = state.active_chats.clone();
+    let sid = session_id.to_string();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(sequenced) => {
+                    let mut terminal = false;
+                    for chat_event in
+                        project_registry_event_to_chat(&mut projector, &sid, sequenced)
+                    {
+                        terminal |= matches!(
+                            chat_event,
+                            ChatEvent::Done { .. } | ChatEvent::Error { .. } | ChatEvent::Stopped
+                        );
+                        let seq = chats.next_session_frame_seq(&sid).await;
+                        if tx.send((seq, chat_event)).is_err() {
+                            return;
+                        }
+                    }
+                    if terminal {
+                        // Match a live /chat operation: close this SSE so the
+                        // browser reconnects its standby watcher (which will
+                        // re-attach here for the next TUI-initiated turn).
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    Some((replay_head, running))
+}
+
 async fn prepare_chat_watch(
     state: &AppState,
     q: &ChatWatchQuery,
@@ -22918,9 +23238,17 @@ async fn prepare_chat_watch(
                     spawn_chat_watch_bus_pump(session_id.clone(), bus_rx, tx);
                 }
                 WatchOutcome::Standby => {
-                    // 非 standby 主动重连进待机且没有可重放的终态事件（例如服务重启后
-                    // 或缓存已回收）：立即下发一条权威 `state` 帧，防止客户端停留在重连死等。
-                    if rx.is_empty() {
+                    // No /chat operation owns this session. If a TUI / shared
+                    // runtime is live here, relay its turn through the same
+                    // ChatEvent wire instead of waiting for a /chat admit.
+                    if let Some((head, running_now)) =
+                        attach_registry_chat_watch(state, &session_id, tx.clone()).await
+                    {
+                        replay_head.extend(head);
+                        handshake.push(chat_watch_state_json(&session_id, running_now));
+                    } else if rx.is_empty() {
+                        // 非 standby 主动重连进待机且没有可重放的终态事件（例如服务重启后
+                        // 或缓存已回收）：立即下发一条权威 `state` 帧，防止客户端停留在重连死等。
                         let running_now =
                             session_is_authoritatively_running(&state, &session_id).await;
                         handshake.push(chat_watch_state_json(&session_id, running_now));
@@ -22954,6 +23282,12 @@ async fn prepare_chat_watch(
                 spawn_chat_watch_bus_pump(session_id.clone(), bus_rx, tx);
             }
             WatchOutcome::Standby => {
+                if let Some((head, running_now)) =
+                    attach_registry_chat_watch(state, &session_id, tx.clone()).await
+                {
+                    replay_head.extend(head);
+                    handshake.push(chat_watch_state_json(&session_id, running_now));
+                }
                 tracing::debug!(
                     session_id = %session_id,
                     "chat_watch: STANDBY until next admit"
@@ -23522,6 +23856,25 @@ async fn stop_chat(
             &req.session_id,
             jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
         );
+    }
+    // Registry-owned (TUI / shared) turns cancel asynchronously. Wait briefly
+    // for the runtime to leave InTurn so the WebUI stop / send-now handover
+    // receives an honest `released: true` instead of flashing still-running.
+    if stopped_reg {
+        let wait_aliases: Vec<String> = std::iter::once(req.session_id.clone())
+            .chain(resolved_session_id.clone())
+            .filter(|sid| !sid.is_empty())
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            let any_running = wait_aliases
+                .iter()
+                .any(|sid| crate::native_live::live_turn_running(sid));
+            if !any_running || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
     let live_busy = crate::native_live::live_turn_running(&req.session_id)
         || resolved_session_id.as_deref().map_or(false, |sid| {
@@ -25932,6 +26285,52 @@ async fn mark_input_submitted_async(session_id: &str, client_input_id: &str) {
 /// before the client tries to submit it. This is the only client write needed;
 /// a refresh can then render the server-owned `steering` card and replay
 /// `/chat/steer` idempotently.
+async fn publish_session_view(
+    state: &AppState,
+    session_id: &str,
+    view: jeikcode_coding::session_runtime_registry::SessionViewEvent,
+) {
+    let working_dir =
+        match jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+            .lookup(&session_id.to_string())
+        {
+            Some(entry) => entry.working_dir,
+            None => state.project.read().await.working_dir.clone(),
+        };
+    crate::native_live::publish_view_event_for_session(session_id, &working_dir, view);
+}
+
+fn steer_pending_view(
+    req: &ChatSteerRequest,
+    client_id: Option<String>,
+) -> jeikcode_coding::session_runtime_registry::SessionViewEvent {
+    jeikcode_coding::session_runtime_registry::SessionViewEvent::SteerPending {
+        text: req.message.clone(),
+        display_text: (!req.message.trim().is_empty()).then(|| req.message.clone()),
+        images: req
+            .images
+            .iter()
+            .map(|image| {
+                jeikcode_kernel::message::ImageContent::user(
+                    image.media_type.clone(),
+                    image.data.clone(),
+                )
+            })
+            .collect(),
+        client_input_id: client_id,
+    }
+}
+
+fn steer_cancelled_view(
+    req: &ChatSteerRequest,
+) -> jeikcode_coding::session_runtime_registry::SessionViewEvent {
+    jeikcode_coding::session_runtime_registry::SessionViewEvent::SteerCancelled {
+        text: Some(req.message.clone()),
+        display_text: Some(req.message.clone()),
+        client_input_id: req.client_input_id.clone(),
+    }
+}
+
 async fn admit_chat_steer(
     State(state): State<AppState>,
     Json(req): Json<ChatSteerRequest>,
@@ -25973,7 +26372,9 @@ async fn admit_chat_steer(
         .active_chats
         .steer_sender(&req.session_id)
         .await
-        .is_some();
+        .is_some()
+        || crate::native_live::existing_runner_handle(&req.session_id)
+            .is_some_and(|handle| registry_watch_turn_active(&handle));
     if let Some(existing) = find_session_input_async(&req.session_id, &client_id).await {
         match existing.status.as_str() {
             "promoted" => {
@@ -26016,6 +26417,12 @@ async fn admit_chat_steer(
                     &client_id,
                     "steer",
                     Some(steer_queue_item(&req, client_id.clone(), "steer")),
+                )
+                .await;
+                publish_session_view(
+                    &state,
+                    &req.session_id,
+                    steer_pending_view(&req, Some(client_id)),
                 )
                 .await;
                 return (
@@ -26061,6 +26468,12 @@ async fn admit_chat_steer(
                     &client_id,
                     "steering",
                     Some(steer_queue_item(&req, client_id.clone(), "steering")),
+                )
+                .await;
+                publish_session_view(
+                    &state,
+                    &req.session_id,
+                    steer_pending_view(&req, Some(client_id)),
                 )
                 .await;
                 return (
@@ -26128,6 +26541,12 @@ async fn admit_chat_steer(
         &client_id,
         "steering",
         Some(steer_queue_item(&req, client_id.clone(), "steering")),
+    )
+    .await;
+    publish_session_view(
+        &state,
+        &req.session_id,
+        steer_pending_view(&req, Some(client_id)),
     )
     .await;
     (
@@ -26217,6 +26636,7 @@ async fn chat_steer(
         Some(client_id) => find_session_input_async(&req.session_id, client_id).await,
         None => None,
     };
+    let steer_was_admitted = existing.is_some();
     if let Some(existing) = &existing {
         match existing.status.as_str() {
             "promoted" => {
@@ -26291,15 +26711,6 @@ async fn chat_steer(
     let existing_admitted = existing
         .as_ref()
         .is_some_and(|row| matches!(row.status.as_str(), "admitted" | "submitted"));
-    let Some(tx) = state.active_chats.steer_sender(&req.session_id).await else {
-        return (
-            StatusCode::CONFLICT,
-            Json(ChatSteerResponse {
-                accepted: false,
-                error: Some("no active turn to steer".into()),
-            }),
-        );
-    };
     // Durable steer admission: visible in the rail even before the kernel folds
     // it, and recovered after a refresh. Promotion by the `Steered` fan-out
     // retires this row by the same client id.
@@ -26356,52 +26767,66 @@ async fn chat_steer(
         .active_chats
         .record_steer_metadata(&req.session_id, req.client_input_id.clone(), req.created_at)
         .await;
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let pending = live_api::PendingChatSteer {
-        display_text: (!steer_reference_text.is_empty()).then(|| req.message.clone()),
-        text: steer_prompt::compose_steer_text(&if steer_reference_text.is_empty() {
-            req.message.clone()
-        } else {
-            format!(
-                "{}
+    let steer_text = steer_prompt::compose_steer_text(&if steer_reference_text.is_empty() {
+        req.message.clone()
+    } else {
+        format!(
+            "{}
 
 {}",
-                req.message, steer_reference_text
+            req.message, steer_reference_text
+        )
+    });
+    let steer_images: Vec<jeikcode_kernel::message::ImageContent> = req
+        .images
+        .iter()
+        .map(|image| {
+            jeikcode_kernel::message::ImageContent::user(
+                image.media_type.clone(),
+                image.data.clone(),
             )
-        }),
-        images: req
-            .images
-            .into_iter()
-            .map(|image| jeikcode_kernel::message::ImageContent::user(image.media_type, image.data))
-            .collect(),
-        client_input_id: req.client_input_id.clone(),
-        urgent: req.urgent,
-        done: done_tx,
-    };
-    if tx.send(live_api::ChatSteerSignal::Submit(pending)).is_err() {
-        if let Some(client_id) = req.client_input_id.as_deref() {
-            mark_input_rejected_async(&req.session_id, client_id).await;
-            update_chat_queue_steer_state_with_chats(
-                Some(&state.active_chats),
-                &req.session_id,
-                client_id,
-                "queue",
-                None,
-            )
-            .await;
+        })
+        .collect();
+    let steer_display_text = (!steer_reference_text.is_empty()).then(|| req.message.clone());
+    let outcome: Result<(), String> = if let Some(tx) =
+        state.active_chats.steer_sender(&req.session_id).await
+    {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let pending = live_api::PendingChatSteer {
+            display_text: steer_display_text,
+            text: steer_text,
+            images: steer_images,
+            client_input_id: req.client_input_id.clone(),
+            urgent: req.urgent,
+            done: done_tx,
+        };
+        if tx.send(live_api::ChatSteerSignal::Submit(pending)).is_err() {
+            Err("turn ended before the steer was accepted".into())
+        } else {
+            match tokio::time::timeout(Duration::from_secs(30), done_rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("turn ended before the steer was accepted".into()),
+                Err(_) => Err("timed out waiting for the running turn to accept the steer".into()),
+            }
         }
-        return (
-            StatusCode::CONFLICT,
-            Json(ChatSteerResponse {
-                accepted: false,
-                error: Some("turn ended before the steer was accepted".into()),
-            }),
-        );
-    }
-    let outcome = match tokio::time::timeout(Duration::from_secs(30), done_rx).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("turn ended before the steer was accepted".into()),
-        Err(_) => Err("timed out waiting for the running turn to accept the steer".into()),
+    } else if let Some(handle) = crate::native_live::existing_runner_handle(&req.session_id) {
+        // Shared runtime owned by TUI / another view: steer the same unique
+        // handle directly instead of requiring an ActiveChatOperation.
+        if !registry_watch_turn_active(&handle) {
+            Err("no active turn to steer".into())
+        } else {
+            live_api::steer_into_running_turn(
+                &handle,
+                steer_text,
+                steer_images,
+                req.client_input_id.clone(),
+                steer_display_text,
+                req.urgent,
+            )
+            .await
+        }
+    } else {
+        Err("no active turn to steer".into())
     };
     match outcome {
         Ok(()) => {
@@ -26424,6 +26849,17 @@ async fn chat_steer(
                 terminal: None,
                 status: None,
             });
+            // `/chat/steer/admit` already published the pending card; only
+            // direct callers without an admitted row need this echo. Avoids
+            // re-adding a pending card after a fast fold already removed it.
+            if !steer_was_admitted {
+                publish_session_view(
+                    &state,
+                    &req.session_id,
+                    steer_pending_view(&req, req.client_input_id.clone()),
+                )
+                .await;
+            }
             (
                 StatusCode::OK,
                 Json(ChatSteerResponse {
@@ -26444,6 +26880,7 @@ async fn chat_steer(
                 )
                 .await;
             }
+            publish_session_view(&state, &req.session_id, steer_cancelled_view(&req)).await;
             (
                 StatusCode::CONFLICT,
                 Json(ChatSteerResponse {
@@ -26721,13 +27158,41 @@ async fn chat_pending(
         )
             .into_response();
     }
-    let active = state
+    let mut active = state
         .active_chats
         .active_session_ids()
         .await
         .iter()
         .any(|id| id == &session_id);
-    let (permission, user_input) = state.active_chats.pending_interactive(&session_id).await;
+    let (mut permission, mut user_input) =
+        state.active_chats.pending_interactive(&session_id).await;
+    // A TUI / shared-runtime turn has no ActiveChatOperation. Reconstruct its
+    // pending interactive cards from the registry journal so a WebUI refresh or
+    // mid-approval open still restores the exact prompt.
+    if !active {
+        if let Some(handle) = crate::native_live::existing_runner_handle(&session_id) {
+            if registry_watch_turn_active(&handle) {
+                active = true;
+                let reg =
+                    jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+                let mut projector = ChatRuntimeProjector::default();
+                let mut events = Vec::new();
+                let mut seq = 0u64;
+                for sequenced in reg.replay_events(&session_id) {
+                    for event in
+                        project_registry_event_to_chat(&mut projector, &session_id, sequenced)
+                    {
+                        seq = seq.saturating_add(1);
+                        events.push((seq, event));
+                    }
+                }
+                let (pending_permission, pending_user_input) =
+                    pending_interactive_from_replay(&events);
+                permission = pending_permission;
+                user_input = pending_user_input;
+            }
+        }
+    }
     // Auto never parks on tool approval. A leftover pending_permission.json from
     // Build must not resurrect a ghost card after the user switched to Auto.
     let auto_mode = live_api::live_session_approval_mode_async(Some(&session_id)).await
@@ -26735,7 +27200,7 @@ async fn chat_pending(
     let mut permission_json = if auto_mode {
         None
     } else {
-        permission.map(|ev| match ev {
+        permission.take().map(|ev| match ev {
             ChatEvent::PermissionRequest {
                 session_id,
                 approval_id,
@@ -26785,7 +27250,7 @@ async fn chat_pending(
             }
         }
     }
-    let user_input_json = user_input.map(|ev| match ev {
+    let user_input_json = user_input.take().map(|ev| match ev {
         ChatEvent::UserInputRequest {
             session_id,
             request_id,
@@ -26836,7 +27301,7 @@ async fn chat_permission(
     State(state): State<AppState>,
     Json(req): Json<PermissionDecisionRequest>,
 ) -> impl IntoResponse {
-    use jeikcode_capabilities::tools::parse_permission_decision;
+    use jeikcode_capabilities::tools::{parse_permission_decision, PermissionDecision};
     let requested_session_id = req.session_id.trim();
     let approval_id = req.approval_id.trim();
     if requested_session_id.is_empty() || approval_id.is_empty() {
@@ -26926,6 +27391,48 @@ async fn chat_permission(
             "error": "stale or unknown permission request"
         }));
     }
+    // Shared runtime owned by TUI / another view: our fallback watcher surfaces
+    // the runtime `RequestId` as `approval_id`, so answer that exact request
+    // directly on the shared handle and notify every observer it resolved.
+    if let Ok(request_id) = approval_id.parse::<jeikcode_kernel::event::RequestId>() {
+        if let Some(handle) = crate::native_live::existing_runner_handle(&canonical_session_id) {
+            let response = match decision {
+                PermissionDecision::AllowOnce => {
+                    jeikcode_capabilities::tools::ApprovalResponse::allow()
+                }
+                PermissionDecision::AllowAlways => {
+                    jeikcode_capabilities::tools::ApprovalResponse::allow_always()
+                }
+                _ => jeikcode_capabilities::tools::ApprovalResponse::deny(),
+            };
+            let value = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
+            match handle.respond(request_id, value).await {
+                Ok(()) => {
+                    let working_dir =
+                        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                            .lookup(&canonical_session_id)
+                            .map(|entry| entry.working_dir)
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    crate::native_live::publish_view_event_for_session(
+                        &canonical_session_id,
+                        &working_dir,
+                        jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+                            request_id,
+                            kind: jeikcode_capabilities::tools::APPROVAL_KIND.to_string(),
+                        },
+                    );
+                    return Json(serde_json::json!({ "success": true }));
+                }
+                Err(error) => {
+                    return Json(serde_json::json!({
+                        "success": false,
+                        "expired": true,
+                        "error": error.to_string()
+                    }));
+                }
+            }
+        }
+    }
     // A persisted checkpoint without an active turn is not an executable capability.
     // The daemon cannot prove whether the prior owner timed out, was cancelled, or
     // crashed after a side effect but before durable history was committed. Replaying
@@ -26974,6 +27481,7 @@ async fn chat_user_input(
     }
     let request_id = req.answer.request_id;
     let value = req.answer.into_response_value();
+    let fallback_value = value.clone();
     let accepted = state
         .pending_user_inputs
         .deliver(&req.session_id, request_id, value);
@@ -26983,6 +27491,25 @@ async fn chat_user_input(
             jeikcode_coding::session_runtime_registry::RuntimeActivity::Running,
         );
         return Json(serde_json::json!({ "accepted": true })).into_response();
+    }
+    if let Some(handle) = crate::native_live::existing_runner_handle(&req.session_id) {
+        if handle.respond(request_id, fallback_value).await.is_ok() {
+            let working_dir =
+                jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                    .lookup(&req.session_id)
+                    .map(|entry| entry.working_dir)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+            crate::native_live::publish_view_event_for_session(
+                &req.session_id,
+                &working_dir,
+                jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+                    request_id,
+                    kind: jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
+                        .to_string(),
+                },
+            );
+            return Json(serde_json::json!({ "accepted": true })).into_response();
+        }
     }
     Json(serde_json::json!({
         "accepted": false,

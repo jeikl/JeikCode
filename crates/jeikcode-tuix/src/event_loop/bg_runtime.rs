@@ -46,6 +46,12 @@ pub enum DriverEvent {
         output: String,
         failed: bool,
     },
+    /// A TUI-only command (e.g. `/init` running `jeikcode init --force`)
+    /// finished. Rendered as a RunCommand block; never enters model context.
+    LocalRunCommandFinished {
+        output: String,
+        success: bool,
+    },
     SessionTransitionFinished {
         operation: jeikcode_coding::ReconfigureKind,
         result: Result<jeikcode_coding::SessionChanged, jeikcode_coding::RuntimeError>,

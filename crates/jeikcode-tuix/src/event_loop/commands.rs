@@ -190,7 +190,7 @@ fn short_task_name(task: &str) -> String {
     out
 }
 
-fn spawn_runtime(
+pub(crate) fn spawn_runtime(
     ctx: &mut LoopCtx,
     session: Session,
 ) -> (bg_runtime::RuntimeId, super::RuntimeEndpoint, Session) {
@@ -201,6 +201,70 @@ fn spawn_runtime(
     let spawned = (ctx.runtime_spawn_override)(&ctx.config, &ctx.working_dir, &session);
     bg_runtime::spawn_event_forwarder(runtime_id, spawned.event_rx, ctx.runtime_event_tx.clone());
     (runtime_id, spawned.endpoint, session)
+}
+
+/// Observe an in-process unique runtime instead of taking a second lease.
+/// Project a registry view-coordination event into a TUI UiEvent.
+/// `include_unidentified_input` is true only when replaying a joining view's
+/// in-flight prompt (the local submit echo path would otherwise duplicate it).
+fn project_registry_view_event(
+    view: jeikcode_coding::session_runtime_registry::SessionViewEvent,
+    include_unidentified_input: bool,
+) -> Option<super::ui_event::UiEvent> {
+    use jeikcode_coding::session_runtime_registry::SessionViewEvent;
+    Some(match view {
+        SessionViewEvent::InputAccepted {
+            input,
+            client_input_id,
+        } => {
+            if client_input_id.is_none() && !include_unidentified_input {
+                return None;
+            }
+            let echo = super::echo_text_with_image_markers(input.text, input.images.len());
+            super::ui_event::UiEvent::UserEcho(echo)
+        }
+        SessionViewEvent::RequestResolved { request_id, kind } => {
+            super::ui_event::UiEvent::SharedRequestResolved { request_id, kind }
+        }
+        SessionViewEvent::SteerPending {
+            text,
+            display_text,
+            images,
+            ..
+        } => super::ui_event::UiEvent::SteerPending {
+            text,
+            display_text,
+            images,
+        },
+        SessionViewEvent::SteerCancelled {
+            text, display_text, ..
+        } => super::ui_event::UiEvent::SteerCancelled { text, display_text },
+        // Folded steers arrive through the authoritative runtime `Steered`
+        // event directly on the shared handle.
+        SessionViewEvent::Steered { .. } | SessionViewEvent::CommandOutput(_) => return None,
+    })
+}
+
+fn observer_event_to_payload(
+    sequenced: jeikcode_coding::session_runtime_registry::SequencedSessionEvent,
+    replay: bool,
+) -> Vec<bg_runtime::RuntimeEventPayload> {
+    let mut payloads = Vec::new();
+    if let Some(view) = sequenced.view {
+        if let Some(ui) = project_registry_view_event(view, replay) {
+            payloads.push(bg_runtime::RuntimeEventPayload::Ui(ui));
+        }
+    }
+    if let Some(runtime) = sequenced.runtime {
+        payloads.push(bg_runtime::RuntimeEventPayload::SequencedNative(
+            jeikcode_coding::SequencedRuntimeEvent {
+                generation: sequenced.generation,
+                sequence: sequenced.sequence,
+                event: runtime,
+            },
+        ));
+    }
+    payloads
 }
 
 /// Observe an in-process unique runtime instead of taking a second lease.
@@ -223,25 +287,26 @@ fn attach_observer_runtime(
     let _ = reg.open_or_attach(key.clone(), working_dir);
     let _ = reg.bind_handle(&key, handle.clone(), Some(runtime_id.as_u64()));
     tokio::spawn(async move {
-        let Ok((_, mut rx)) = reg.subscribe(&key, None) else {
+        let Ok((replay, mut rx)) = reg.subscribe(&key, None) else {
             return;
         };
+        // Replay the in-flight turn so selecting an already-running session
+        // shows current user prompt, streamed text/tools, todos and any
+        // pending approval/steer card instead of a blank Streaming view.
+        for sequenced in replay {
+            for payload in observer_event_to_payload(sequenced, true) {
+                if event_tx.send(payload).is_err() {
+                    return;
+                }
+            }
+        }
         loop {
             match rx.recv().await {
                 Ok(sequenced) => {
-                    let Some(runtime) = sequenced.runtime else {
-                        continue;
-                    };
-                    let envelope = jeikcode_coding::SequencedRuntimeEvent {
-                        generation: sequenced.generation,
-                        sequence: sequenced.sequence,
-                        event: runtime,
-                    };
-                    if event_tx
-                        .send(bg_runtime::RuntimeEventPayload::SequencedNative(envelope))
-                        .is_err()
-                    {
-                        break;
+                    for payload in observer_event_to_payload(sequenced, false) {
+                        if event_tx.send(payload).is_err() {
+                            return;
+                        }
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -267,7 +332,7 @@ fn attach_or_spawn_runtime(
     spawn_runtime(ctx, session)
 }
 
-fn bind_observer_foreground(
+pub(crate) fn bind_observer_foreground(
     ctx: &mut LoopCtx,
     state: &mut crate::state::UiState,
     runtime_id: bg_runtime::RuntimeId,
@@ -287,8 +352,10 @@ fn bind_observer_foreground(
     bind_spawned_foreground(ctx, state, runtime_id, endpoint, session);
     if busy {
         state.on_submit();
+        // bind_spawned_foreground synced while the UI was still Idle; refresh
+        // so registry activity matches the live busy runtime for stop/runtime APIs.
+        sync_session_runtime_registry(ctx, state);
     }
-    sync_session_runtime_registry(ctx, state);
 }
 
 /// Synchronise the current foreground session into `BgRuntimeManager`.
@@ -359,6 +426,7 @@ fn bind_spawned_foreground(
     state.approval_panel = None;
     ctx.pending_runtime_request_id = None;
     sync_session_runtime_registry(ctx, state);
+    restart_foreground_view_bridge(ctx);
 }
 
 /// Adopt `session` as the TUI ViewBinding. Never `resume_session` /
@@ -401,6 +469,7 @@ fn adopt_session_as_view(
         ctx.live_binding = None;
         ctx.pending_runtime_request_id = None;
         sync_session_runtime_registry(ctx, state);
+        restart_foreground_view_bridge(ctx);
         crate::tuix_trace!(
             "FOC",
             "stage=session_switch_end mode=existing_runner session={} runtime={} replay_events={} phase={:?}",
@@ -536,6 +605,60 @@ fn schedule_resumed_runtime_replay(
 
 /// Publish live runners into the L2 registry (OpenCode model: registry is
 /// authoritative for activity; the TUI only owns ViewBinding + local endpoints).
+/// Keep the foreground session's remote view-event bridge alive when the TUI
+/// is not hub-bound. Hub-bound TUIs already receive view events through
+/// `live_observation_task`, so this task must be stopped then to avoid echoes.
+pub(crate) fn restart_foreground_view_bridge(ctx: &mut LoopCtx) {
+    stop_foreground_view_bridge(ctx);
+    if ctx.live_binding.is_some() || ctx.runtime.is_shared_observer() {
+        // Hub-bound TUIs receive view events through live_observation_task;
+        // shared observers receive them through attach_observer_runtime's
+        // replay+live registry task.
+        return;
+    }
+    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
+    let session_id = ctx.current_session.id.clone();
+    let working_dir = ctx.working_dir.clone();
+    let event_tx = ctx.runtime_event_tx.clone();
+    let runtime_id = ctx.foreground_runtime_id;
+    let reg = SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(session_id.clone(), working_dir.clone());
+    let Ok((_replay, mut rx)) = reg.subscribe_or_empty(&session_id, working_dir, None) else {
+        return;
+    };
+    ctx.foreground_view_task = Some(tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(sequenced) => {
+                    let Some(view) = sequenced.view else {
+                        continue;
+                    };
+                    let Some(ui_event) = project_registry_view_event(view, false) else {
+                        continue;
+                    };
+                    if event_tx
+                        .send(bg_runtime::RuntimeEvent {
+                            runtime_id,
+                            event: bg_runtime::RuntimeEventPayload::Ui(ui_event),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }));
+}
+
+pub(crate) fn stop_foreground_view_bridge(ctx: &mut LoopCtx) {
+    if let Some(task) = ctx.foreground_view_task.take() {
+        task.abort();
+    }
+}
+
 pub(crate) fn sync_session_runtime_registry(ctx: &LoopCtx, state: &UiState) {
     use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
     use std::collections::HashSet;
@@ -632,6 +755,7 @@ pub(crate) fn apply_resume_outcome(
     ));
     renderer.flush();
     sync_session_runtime_registry(ctx, state);
+    restart_foreground_view_bridge(ctx);
 }
 
 /// Attach a live background runner by session id (`/sessions` picker path).
@@ -1031,7 +1155,14 @@ pub(crate) fn attach_live_runtime(
     mode: AgentMode,
     renderer: &mut dyn Renderer,
 ) -> Result<(), String> {
-    let snapshot = ctx.current_session.to_conversation_snapshot();
+    // `/webui` is allowed in any state (including mid-turn). If we are already
+    // attached, just reopen/reuse the server instead of trying to replace the
+    // active hub binding (which would fail with `ActiveTurn`).
+    if ctx.live_binding.is_some() {
+        jeikcode_daemon::live_set_mode(mode);
+        renderer.render(UiLine::CommandOutput(t(Msg::SessionShared).into_owned()));
+        return Ok(());
+    }
     // The running TUI resolves `default_model` before the legacy
     // `default_provider`, with a catalog fallback when both raw fields are
     // empty. Reuse that exact selection for the live binding. In particular,
@@ -1040,15 +1171,53 @@ pub(crate) fn attach_live_runtime(
     let provider_selection = live_provider_selection(&ctx.config)?;
     let provider_fingerprint =
         jeikcode_daemon::native_live::provider_fingerprint(&ctx.config, &provider_selection)?;
-    let binding = jeikcode_daemon::native_live::register_embedded_runtime(
-        ctx.current_session.id.to_string(),
-        ctx.working_dir.clone(),
-        provider_selection,
-        provider_fingerprint,
-        snapshot,
-        std::sync::Arc::new(ctx.runtime.clone()),
-    )
-    .map_err(|error| format!("共享当前 runtime 失败：{error:?}"))?;
+    let session_id = ctx.current_session.id.to_string();
+    // Ensure the L2 registry already tracks this TUI runtime before reading
+    // its in-turn journal (for a mid-turn `/webui` attach).
+    {
+        let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
+        if let Some(handle) = ctx.runtime.active_handle_for_registry() {
+            let _ = reg.bind_handle(
+                &session_id,
+                handle,
+                Some(ctx.foreground_runtime_id.as_u64()),
+            );
+        }
+    }
+    let (initial_replay, turn_active) =
+        jeikcode_daemon::native_live::embedded_replay_from_registry(&session_id);
+    let binding = if turn_active {
+        // Base snapshot = the last completed conversation (registry/disk). The
+        // in-flight turn is reconstructed from the registry journal replay, so
+        // using the TUI's live `current_session` snapshot here could duplicate
+        // partial turn messages that were already synced mid-turn.
+        let snapshot =
+            jeikcode_daemon::native_live::registry_session_snapshot(&ctx.working_dir, &session_id)
+                .unwrap_or_else(|_| jeikcode_kernel::message::SessionSnapshot::new(Vec::new()));
+        jeikcode_daemon::native_live::register_embedded_runtime_with_replay(
+            session_id.clone(),
+            ctx.working_dir.clone(),
+            provider_selection,
+            provider_fingerprint,
+            snapshot,
+            std::sync::Arc::new(ctx.runtime.clone()),
+            initial_replay,
+            turn_active,
+        )
+        .map_err(|error| format!("共享当前 runtime 失败：{error:?}"))?
+    } else {
+        let snapshot = ctx.current_session.to_conversation_snapshot();
+        jeikcode_daemon::native_live::register_embedded_runtime(
+            session_id.clone(),
+            ctx.working_dir.clone(),
+            provider_selection,
+            provider_fingerprint,
+            snapshot,
+            std::sync::Arc::new(ctx.runtime.clone()),
+        )
+        .map_err(|error| format!("共享当前 runtime 失败：{error:?}"))?
+    };
     // `/webui` must publish the unique handle before any WebUI `/chat` or
     // `/live/provider` runs. Waiting for a later runtime event used to miss
     // the bind, and the next send then collided with this lease.
@@ -1066,6 +1235,7 @@ pub(crate) fn attach_live_runtime(
     // live snapshot before any ModeChanged event exists.
     jeikcode_daemon::live_set_mode(mode);
     ctx.live_binding = Some(binding);
+    stop_foreground_view_bridge(ctx);
     let mut remote_commands = jeikcode_daemon::native_live::register_remote_command_sink();
     let runtime_id = ctx.foreground_runtime_id;
     let event_tx = ctx.runtime_event_tx.clone();
@@ -1126,6 +1296,19 @@ fn project_live_view_event(
         jeikcode_daemon::live_hub::LiveViewEvent::RequestResolved { request_id, kind } => {
             Some(super::ui_event::UiEvent::SharedRequestResolved { request_id, kind })
         }
+        jeikcode_daemon::live_hub::LiveViewEvent::SteerPending {
+            text,
+            display_text,
+            images,
+            ..
+        } => Some(super::ui_event::UiEvent::SteerPending {
+            text,
+            display_text,
+            images,
+        }),
+        jeikcode_daemon::live_hub::LiveViewEvent::SteerCancelled {
+            text, display_text, ..
+        } => Some(super::ui_event::UiEvent::SteerCancelled { text, display_text }),
         _ => None,
     }
 }
@@ -1135,9 +1318,11 @@ fn detach_live_runtime(ctx: &mut LoopCtx) -> Result<bool, String> {
     if let Some(task) = ctx.live_observation_task.take() {
         task.abort();
     }
-    detach_live_binding_with(&mut ctx.live_binding, |binding| {
+    let detached = detach_live_binding_with(&mut ctx.live_binding, |binding| {
         jeikcode_daemon::native_live::unregister_embedded_runtime(binding)
-    })
+    })?;
+    restart_foreground_view_bridge(ctx);
+    Ok(detached)
 }
 
 fn detach_live_binding_with(
@@ -1258,9 +1443,17 @@ fn submit_agent_text(ctx: &LoopCtx, text: String) -> bool {
     if ctx.live_binding.is_some() {
         jeikcode_daemon::native_live::submit(jeikcode_coding::UserInput::from(text)).is_ok()
     } else {
-        ctx.runtime
-            .dispatch(jeikcode_coding::DriverCommand::Submit(text.into()))
-            .is_ok()
+        let input = jeikcode_coding::UserInput::from(text);
+        let echo = input.clone();
+        let record_echo = !super::runtime_phase_busy(ctx);
+        let ok = ctx
+            .runtime
+            .dispatch(jeikcode_coding::DriverCommand::Submit(input))
+            .is_ok();
+        if ok && record_echo {
+            super::record_local_input_in_registry(ctx, &echo);
+        }
+        ok
     }
 }
 
@@ -2437,262 +2630,6 @@ fn execute_slash_command_impl(
             renderer.render(UiLine::CommandOutput(line));
             renderer.flush();
         }
-        "app" => {
-            // 把当前会话经【自建多租户中继】暴露给手机 App，二维码配对。
-            // 与 /webui 共用当前 Coding Runtime 和 live hub，
-            // 区别：① 不开浏览器，吐终端二维码；② 本机 server 走 daemon 模式
-            // （无 token，仅回环绑定），鉴权边界落在中继的 route token。
-            //
-            // 远程访问要连中继、并从中继的发布地址下载 relay-client 二进制。
-            // 没有自己中继的部署可设 JEIKCODE_ENABLE_RELAY=0 关掉整条链路。
-            if !jeikcode_config::endpoints::relay_enabled() {
-                renderer.render(UiLine::CommandOutput(
-                    match crate::i18n::current_locale() {
-                        crate::i18n::Locale::ZhCn => "远程访问在本部署中未启用（JEIKCODE_ENABLE_RELAY=0）。".to_string(),
-                        crate::i18n::Locale::Vi => "Truy cập từ xa chưa được bật trong bản triển khai này (JEIKCODE_ENABLE_RELAY=0).".to_string(),
-                        _ => "Remote access is not enabled in this deployment (JEIKCODE_ENABLE_RELAY=0).".to_string(),
-                    }
-                ));
-                renderer.flush();
-                return Ok(());
-            }
-
-            // 中继地址 → (ws 拨号 URL, App 用的 https 根)。
-            fn derive_relay_urls(base: &str) -> (String, String) {
-                let trimmed = base.trim().trim_end_matches('/');
-                // 用户可能直接给 wss://.../ws/daemon：剥掉路径还原成根。
-                let https_base = if let Some(rest) = trimmed.strip_prefix("wss://") {
-                    format!("https://{}", rest.trim_end_matches("/ws/daemon"))
-                } else if let Some(rest) = trimmed.strip_prefix("ws://") {
-                    format!("http://{}", rest.trim_end_matches("/ws/daemon"))
-                } else {
-                    trimmed.to_string()
-                };
-                let ws_url = if let Some(rest) = https_base.strip_prefix("https://") {
-                    format!("wss://{rest}/ws/daemon")
-                } else if let Some(rest) = https_base.strip_prefix("http://") {
-                    format!("ws://{rest}/ws/daemon")
-                } else {
-                    // 没写 scheme：默认按 TLS 处理。
-                    format!("wss://{https_base}/ws/daemon")
-                };
-                (ws_url, https_base)
-            }
-            // 最小百分号编码：query value 里除 unreserved 外全部转义，
-            // App 端 Uri.queryParameters 会自动解码还原。
-            fn pct(s: &str) -> String {
-                let mut out = String::with_capacity(s.len() * 3);
-                for b in s.bytes() {
-                    match b {
-                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                            out.push(b as char)
-                        }
-                        _ => out.push_str(&format!("%{b:02X}")),
-                    }
-                }
-                out
-            }
-
-            let a = arg.trim();
-            let msg = if a == "stop" {
-                // Remote access must stop immediately even when the live session
-                // is busy. A failed handoff keeps only the TUI attached so it can
-                // continue receiving the in-flight turn safely.
-                let detach_error = detach_live_runtime(ctx).err();
-                let killed = ctx
-                    .app_relay_child
-                    .take()
-                    .map(|mut c| {
-                        let _ = c.start_kill();
-                    })
-                    .is_some();
-                let server_stopped = jeikcode_daemon::stop_app_server();
-                let mut output = if killed || server_stopped {
-                    match crate::i18n::current_locale() {
-                        crate::i18n::Locale::ZhCn => "已停止 App 远程访问".to_string(),
-                        crate::i18n::Locale::Vi => "Đã dừng truy cập từ xa cho App".to_string(),
-                        _ => "Stopped App remote access".to_string(),
-                    }
-                } else {
-                    match crate::i18n::current_locale() {
-                        crate::i18n::Locale::ZhCn => "App 远程访问未在运行".to_string(),
-                        crate::i18n::Locale::Vi => "Truy cập từ xa cho App không chạy".to_string(),
-                        _ => "App remote access is not running".to_string(),
-                    }
-                };
-                if let Some(error) = detach_error {
-                    let sync_hint = match crate::i18n::current_locale() {
-                        crate::i18n::Locale::ZhCn => "TUI 暂时保持同步",
-                        crate::i18n::Locale::Vi => "TUI tạm thời duy trì đồng bộ",
-                        _ => "TUI temporarily stays synced",
-                    };
-                    output.push_str(&format!("\n{error}; {sync_hint}"));
-                }
-                output
-            } else {
-                // 部署默认中继。用户直接敲 `/app` 即可，无需选择/配置中继地址。
-                // 中继地址：命令参数 > endpoints（含 JEIKCODE_APP_RELAY 覆盖）。
-                let relay_base = if a.is_empty() {
-                    Some(jeikcode_config::endpoints::relay_url().to_string())
-                } else {
-                    Some(a.trim_start_matches("--relay").trim().to_string())
-                };
-                match relay_base.filter(|s| !s.is_empty()) {
-                    // 仅在显式给了空参数（如 `/app --relay`）时可达。
-                    None => match crate::i18n::current_locale() {
-                        crate::i18n::Locale::ZhCn => "用法：/app（默认连官方中继），或 /app <中继地址> 覆盖".to_string(),
-                        crate::i18n::Locale::Vi => "Cách dùng: /app (mặc định relay chính thức), hoặc /app <địa chỉ relay> để ghi đè".to_string(),
-                        _ => "Usage: /app (default official relay), or /app <relay-url> to override".to_string(),
-                    },
-                    Some(relay) => {
-                        // 起本机 App server（daemon 模式、不开浏览器、回环绑定）。
-                        //    每次 /app 都重建 server。
-                        //    Keep any current sync attachment until startup succeeds;
-                        //    attach_live_session replaces it atomically on the success path.
-                        jeikcode_daemon::stop_app_server();
-                        let app_user_id: Option<String> = None;
-                        let started = tokio::task::block_in_place(|| {
-                            tokio::runtime::Handle::current().block_on(
-                                jeikcode_daemon::ensure_app_server(
-                                    "127.0.0.1",
-                                    jeikcode_daemon::APP_DEFAULT_PORT,
-                                    app_user_id,
-                                ),
-                            )
-                        });
-                        match started {
-                            Err(e) => match crate::i18n::current_locale() {
-                                crate::i18n::Locale::ZhCn => format!("App server 启动失败：{e}"),
-                                crate::i18n::Locale::Vi => format!("Khởi động App server thất bại: {e}"),
-                                _ => format!("Failed to start App server: {e}"),
-                            },
-                            Ok((_h, port)) => {
-                                // 3) route token（中继路由 key + 凭证）+ 中继 URL。
-                                // token = user_id.随机hex，App 端扫码后校验 user_id 是否一致。
-                                let token = match jeikcode_auth::oauth::get_stored_auth() {
-                                    Some(auth) => format!(
-                                        "{}.{}",
-                                        auth.user.id,
-                                        uuid::Uuid::new_v4().simple()
-                                    ),
-                                    None => format!(
-                                        "{}{}",
-                                        uuid::Uuid::new_v4().simple(),
-                                        uuid::Uuid::new_v4().simple()
-                                    ),
-                                };
-                                let (ws_url, https_base) = derive_relay_urls(&relay);
-                                let machine = std::env::var("HOSTNAME")
-                                    .ok()
-                                    .or_else(|| std::env::var("COMPUTERNAME").ok());
-                                // 4) 确保 relay-client 二进制可用（查找本地或自动下载），
-                                //    然后拉起子进程。自身即 daemon，故
-                                //    --no-supervise-daemon。kill_on_drop：TUI 退出随之清理。
-                                let daemon_url = format!("http://127.0.0.1:{port}");
-                                let spawn_result = match ensure_relay_client_bin() {
-                                    Err(e) => format!("启动 relay-client 失败：{e}"),
-                                    Ok(bin) => {
-                                        let mut cmd = tokio::process::Command::new(&bin);
-                                        cmd.arg("run")
-                                            .arg("--relay")
-                                            .arg(&ws_url)
-                                            .arg("--token")
-                                            .arg(&token)
-                                            .arg("--daemon")
-                                            .arg(&daemon_url)
-                                            .arg("--supervise-daemon")
-                                            .arg("false")
-                                            .kill_on_drop(true)
-                                            .stdout(std::process::Stdio::null())
-                                            .stderr(std::process::Stdio::null());
-                                        if let Some(m) = &machine {
-                                            cmd.arg("--machine-name").arg(m);
-                                        }
-                                        if let Some(secret) =
-                                            std::env::var("JEIKCODE_APP_RELAY_SECRET")
-                                                .ok()
-                                                .or_else(|| {
-                                                    std::env::var("ATOM_RELAY_REGISTER_SECRET").ok()
-                                                })
-                                                .filter(|s| !s.is_empty())
-                                        {
-                                            cmd.arg("--register-secret").arg(secret);
-                                        }
-                                        match cmd.spawn() {
-                                            Err(e) => format!(
-                                                "启动 relay-client 失败（{e}）。已尝试路径 `{bin}`。\
-                                                 请确认 relay-client 在 {cache} 目录下，\
-                                                 或删除该目录后重试 /app 自动下载。",
-                                                cache = relay_client_cache_dir().display()
-                                            ),
-                                            Ok(child) => {
-                                                if let Some(mut old) = ctx.app_relay_child.take() {
-                                                    let _ = old.start_kill();
-                                                }
-                                                ctx.app_relay_child = Some(child);
-                                                // 5) 配对 URI（App 扫码解析 r= / t= / m=）。
-                                                let m_param = machine
-                                                    .as_deref()
-                                                    .map(|m| format!("&m={}", pct(m)))
-                                                    .unwrap_or_default();
-                                                let pair_uri = format!(
-                                                    "jeikcode-link://pair?r={}&t={}{}",
-                                                    pct(&https_base),
-                                                    token,
-                                                    m_param
-                                                );
-                                                // 6) 手机视图复用 TUI 当前 CodingRuntime。
-                                                if let Err(error) = attach_live_runtime(
-                                                    ctx,
-                                                    state.agent_mode,
-                                                    renderer,
-                                                ) {
-                                                    if let Some(mut child) =
-                                                        ctx.app_relay_child.take()
-                                                    {
-                                                        let _ = child.start_kill();
-                                                    }
-                                                    return Err(anyhow::anyhow!(error));
-                                                }
-                                                use base64::Engine;
-                                                let encoded =
-                                                    base64::engine::general_purpose::STANDARD
-                                                        .encode(pair_uri.as_bytes());
-                                                match crate::render::qr::render_login_qr(
-                                                    &pair_uri,
-                                                    crate::render::qr::QrStyle::Dense1x2,
-                                                ) {
-                                                    Some(q) => format!(
-                                                        "📱 使用 GitCode App 连接\n\
-                                                        \n\
-                                                        1. 在手机应用商店搜索「GitCode」下载最新版 App\n\
-                                                        2. 打开 App → 首页 → JeikCode 模块 → 扫一扫\n\
-                                                        3. 对准下方二维码即可配对连接\n\
-                                                        \n\
-                                                        {q}\n\
-                                                        \n\
-                                                        也可复制以下口令在App中连接：\n\
-                                                        {encoded}\n\
-                                                        \n\
-                                                        （/app stop 断开连接）"
-                                                    ),
-                                                    None => format!(
-                                                        "配对链接（二维码生成失败，手动填）：{pair_uri}"
-                                                    ),
-                                                }
-                                            }
-                                        }
-                                    }
-                                };
-                                spawn_result
-                            }
-                        }
-                    }
-                }
-            };
-            renderer.render(UiLine::CommandOutput(msg));
-            renderer.flush();
-        }
         "update" | "upgrade" => {
             if jeikcode_config::config::runtime_state::is_dead() {
                 return Ok(());
@@ -3013,12 +2950,22 @@ fn execute_slash_command_impl(
             renderer.flush();
         }
         "init" => {
-            // LLM-driven: submit the init prompt as a normal user turn; the agent explores the
-            // repo with its tools and writes/improves AGENTS.md via write_file. Replaces the old
-            // static .jeikcode.md generator.
-            submit_agent_turn(ctx, state, jeikcode_coding::INIT_PROMPT.to_string());
-            renderer.render(UiLine::CommandOutput(t(Msg::InitKickoff).into_owned()));
-            renderer.flush();
+            // Code-graph initialization, matching WebUI `/init`: confirm first
+            // (same large-root warning), then run the local
+            // `jeikcode init --force` as a non-model RunCommand block.
+            if ctx.codegraph_init_running {
+                renderer.render(UiLine::CommandOutput(
+                    t(Msg::InitCodeGraphBusy).into_owned(),
+                ));
+                renderer.flush();
+            } else if ctx.is_plain_renderer {
+                crate::event_loop::start_codegraph_init(ctx, renderer);
+            } else if !matches!(state.phase, crate::state::UiPhase::Idle) {
+                renderer.render(UiLine::Warning(t(Msg::InitCodeGraphBusy).into_owned()));
+                renderer.flush();
+            } else {
+                *active_modal = Some(Box::new(crate::modals::ConfirmModal::init_code_graph()));
+            }
         }
         "mcp" => {
             let sub = arg.trim();
@@ -7852,9 +7799,14 @@ mod todo_command_tests {
     }
 
     #[test]
-    fn init_submits_the_coding_init_prompt() {
-        // handler 用 jeikcode_coding::INIT_PROMPT 作为提交文本;这里锁定接线源。
-        assert!(jeikcode_coding::INIT_PROMPT.contains("AGENTS.md"));
+    fn init_command_is_code_graph_initialization() {
+        let reg = crate::commands::CommandRegistry::builtin();
+        let cmd = reg.find("init").expect("/init command registered");
+        assert_eq!(cmd.name, "init");
+        let _locale = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let desc = crate::commands::cmd_desc_i18n("init").expect("/init description");
+        assert!(desc.contains("代码图谱"), "unexpected /init desc: {desc}");
     }
 
     #[test]

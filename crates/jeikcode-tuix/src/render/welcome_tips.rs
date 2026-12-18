@@ -1,8 +1,8 @@
-//! Curated pool of "getting started" tips for the welcome banner.
-//! `/provider` is always pinned first; 3 more are chosen at random from `POOL`.
+//! Fixed "getting started" recommendations for the welcome banner. The list
+//! mirrors the WebUI onboarding shortcuts and uses the right-hand welcome
+//! space as a second column when needed.
 
 use crate::i18n::Msg;
-use rand::seq::SliceRandom;
 use rand::Rng;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,54 +11,27 @@ pub struct Tip {
     pub desc: Msg<'static>,
 }
 
-/// Always shown first.
-pub const PINNED: Tip = Tip {
-    cmd: "/provider",
-    desc: Msg::WelcomeTipProvider,
-};
-
-/// Random pool. Filtered to onboarding-relevant commands; excludes
-/// exit/clear/destructive and pure-utility commands.
-pub const POOL: &[Tip] = &[
+/// Curated six-command list shown on the welcome screen, in order.
+pub const TIPS: &[Tip] = &[
     Tip {
-        cmd: "/model",
-        desc: Msg::WelcomeTipModel,
+        cmd: "/provider",
+        desc: Msg::WelcomeTipProvider,
     },
     Tip {
-        cmd: "/sessions",
-        desc: Msg::WelcomeTipResume,
+        cmd: "/modelsadd",
+        desc: Msg::WelcomeTipProvider,
     },
     Tip {
-        cmd: "/skills",
-        desc: Msg::WelcomeTipSkills,
-    },
-    Tip {
-        cmd: "/plugin",
-        desc: Msg::WelcomeTipPlugin,
+        cmd: "/tokens",
+        desc: Msg::WelcomeTipTokens,
     },
     Tip {
         cmd: "/webui",
         desc: Msg::WelcomeTipWebui,
     },
     Tip {
-        cmd: "/mcp",
-        desc: Msg::WelcomeTipMcp,
-    },
-    Tip {
-        cmd: "/plan",
-        desc: Msg::WelcomeTipPlan,
-    },
-    Tip {
-        cmd: "/new",
-        desc: Msg::WelcomeTipSession,
-    },
-    Tip {
-        cmd: "/goal",
-        desc: Msg::WelcomeTipGoal,
-    },
-    Tip {
-        cmd: "/init",
-        desc: Msg::WelcomeTipInit,
+        cmd: "/sessions",
+        desc: Msg::WelcomeTipResume,
     },
     Tip {
         cmd: "/language",
@@ -66,30 +39,17 @@ pub const POOL: &[Tip] = &[
     },
 ];
 
-/// How many random tips to show below the pinned one.
-const RANDOM_COUNT: usize = 3;
-
-/// Pick `RANDOM_COUNT` distinct POOL indices (for caching a stable selection).
-pub fn choose_pool_indices(rng: &mut impl Rng) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..POOL.len()).collect();
-    idx.shuffle(rng);
-    idx.truncate(RANDOM_COUNT.min(POOL.len()));
-    idx
+/// Fixed recommendation list — cached indices are kept for replay parity.
+pub fn choose_pool_indices(_rng: &mut impl Rng) -> Vec<usize> {
+    (0..TIPS.len()).collect()
 }
 
-/// Resolve cached indices back to `[PINNED, ...selected]`.
-pub fn tips_from_indices(indices: &[usize]) -> Vec<Tip> {
-    let mut out = Vec::with_capacity(1 + indices.len());
-    out.push(PINNED);
-    for &i in indices {
-        if let Some(t) = POOL.get(i) {
-            out.push(*t);
-        }
-    }
-    out
+/// Resolve cached indices back to the fixed curated list.
+pub fn tips_from_indices(_indices: &[usize]) -> Vec<Tip> {
+    TIPS.to_vec()
 }
 
-/// `[PINNED, r1, r2, r3]` — pinned first, then up to 3 distinct random picks.
+/// The fixed recommendation list.
 pub fn choose_tips(rng: &mut impl Rng) -> Vec<Tip> {
     tips_from_indices(&choose_pool_indices(rng))
 }
@@ -104,56 +64,26 @@ mod tests {
     }
 
     #[test]
-    fn pinned_is_first_and_provider() {
-        let t = choose_tips(&mut fixed(1));
-        assert_eq!(t[0], PINNED);
-        assert_eq!(t[0].cmd, "/provider");
+    fn returns_the_six_curated_tips_in_order() {
+        let cmds: Vec<&str> = choose_tips(&mut fixed(1)).iter().map(|t| t.cmd).collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "/provider",
+                "/modelsadd",
+                "/tokens",
+                "/webui",
+                "/sessions",
+                "/language"
+            ]
+        );
     }
 
     #[test]
-    fn returns_exactly_four() {
-        assert_eq!(choose_tips(&mut fixed(1)).len(), 4);
-    }
-
-    #[test]
-    fn random_three_are_distinct_and_not_pinned() {
-        let t = choose_tips(&mut fixed(7));
-        let rest = &t[1..];
-        for w in rest {
-            assert_ne!(w.cmd, "/provider");
-        }
-        for i in 0..rest.len() {
-            for j in (i + 1)..rest.len() {
-                assert_ne!(rest[i].cmd, rest[j].cmd, "duplicate random tip");
-            }
-        }
-    }
-
-    #[test]
-    fn deterministic_for_same_seed() {
+    fn deterministic_and_includes_provider() {
         let a: Vec<_> = choose_tips(&mut fixed(42)).iter().map(|t| t.cmd).collect();
         let b: Vec<_> = choose_tips(&mut fixed(42)).iter().map(|t| t.cmd).collect();
         assert_eq!(a, b);
-    }
-
-    #[test]
-    fn pool_excludes_filtered_commands() {
-        let banned = [
-            "/quit",
-            "/clear",
-            "/status",
-            "/cd",
-            "/logout",
-            "/login",
-            "/usage",
-            "/delete_session",
-            "/undo",
-            "/stop",
-            "/whoami",
-            "/cost",
-        ];
-        for t in POOL {
-            assert!(!banned.contains(&t.cmd), "{} must not be in POOL", t.cmd);
-        }
+        assert_eq!(a[0], "/provider");
     }
 }

@@ -706,12 +706,12 @@ fn build_mascot_rows_shape_and_colors() {
     for row in &rows {
         assert_eq!(row.len(), crate::render::mascot::MASCOT_WIDTH);
     }
-    // At least one orange half-block cell exists.
-    let has_orange = rows
+    // At least one brand-blue half-block cell exists (the JeikCode "J" logo).
+    let has_brand_blue = rows
         .iter()
         .flatten()
-        .any(|c| c.ch == '▀' && c.style.fg == Some(crossterm::style::Color::AnsiValue(202)));
-    assert!(has_orange, "mascot must contain orange ▀ cells");
+        .any(|c| c.ch == '▀' && c.style.fg == Some(crossterm::style::Color::AnsiValue(75)));
+    assert!(has_brand_blue, "mascot must contain brand-blue ▀ cells");
 }
 
 /// Shell mode (`!`) paints the input box rules + the prompt chevron + the
@@ -11992,6 +11992,44 @@ fn retained_reasoning_text_does_not_embed_sgr_bytes_as_cells() {
 }
 
 #[test]
+fn retained_reasoning_header_aligns_with_tool_call_at_col_0() {
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+    r.render(UiLine::ReasoningHeader("检查工具结果".into()));
+    r.render(UiLine::ToolCall {
+        name: "bash".into(),
+        detail: "ls -la".into(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let thought_row = (0..24usize)
+        .find(|&row| vterm.row_text(row).contains("Thought"))
+        .unwrap_or_else(|| panic!("thinking header missing:\n{}", vterm.dump()));
+    let tool_row = (0..24usize)
+        .find(|&row| vterm.row_text(row).contains("bash"))
+        .unwrap_or_else(|| panic!("tool call row missing:\n{}", vterm.dump()));
+    assert_eq!(
+        vterm.cell_at(thought_row, 0).ch,
+        '+',
+        "thinking header glyph must land at col 0 like tool calls; row: {:?}\n{}",
+        vterm.row_text(thought_row),
+        vterm.dump()
+    );
+    assert_eq!(
+        vterm.cell_at(tool_row, 0).ch,
+        '●',
+        "tool-call glyph baseline changed; dump:\n{}",
+        vterm.dump()
+    );
+    assert!(
+        vterm.row_text(thought_row).starts_with("+ Thought"),
+        "thinking header must be flush-left: {:?}",
+        vterm.row_text(thought_row)
+    );
+}
+
+#[test]
 fn retained_reasoning_preview_updates_header_row_in_place() {
     let (mut r, buf) = new_capturing(80, 24);
     let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
@@ -13087,6 +13125,71 @@ fn welcome_wide_has_mascot_and_pinned_provider() {
 }
 
 #[test]
+fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
+    let (mut r, _c) = new_counting(140, 40);
+    r.caps.colors = true;
+    r.caps.unicode_symbols = true;
+    r.caps.modern_emulator = true;
+    r.push_welcome("GLM-5.2", "~/proj");
+    let rows: Vec<String> = r
+        .body_lines
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|c| c.width != 0)
+                .map(|c| c.ch)
+                .collect::<String>()
+        })
+        .collect();
+    let joined = rows.join("\n");
+    for cmd in [
+        "/provider",
+        "/modelsadd",
+        "/tokens",
+        "/webui",
+        "/sessions",
+        "/language",
+    ] {
+        assert!(
+            joined.contains(cmd),
+            "missing welcome tip {cmd} in:\n{joined}"
+        );
+    }
+    // The second column reuses the right-hand space beside the mascot/tips.
+    let provider_row = rows
+        .iter()
+        .find(|row| row.contains("/provider"))
+        .expect("provider tip row");
+    assert!(
+        provider_row.contains("/sessions"),
+        "second tip column should share the /provider row at 140 cols: {provider_row:?}"
+    );
+    let models_row = rows
+        .iter()
+        .find(|row| row.contains("/modelsadd"))
+        .expect("modelsadd tip row");
+    assert!(
+        models_row.contains("/language"),
+        "second tip column should share the /modelsadd row: {models_row:?}"
+    );
+    // The orange cat is replaced by the JeikCode blue J logo.
+    assert!(
+        r.build_mascot_rows()
+            .iter()
+            .flatten()
+            .any(|c| c.ch == '▀' && c.style.fg == Some(crossterm::style::Color::AnsiValue(75))),
+        "welcome mascot must use the blue JeikCode logo palette"
+    );
+    assert!(
+        !r.build_mascot_rows()
+            .iter()
+            .flatten()
+            .any(|c| c.style.fg == Some(crossterm::style::Color::AnsiValue(202))),
+        "old orange mascot pixels must be gone"
+    );
+}
+
+#[test]
 fn welcome_colors_off_omits_mascot() {
     let (mut r, _c) = new_counting(100, 30);
     r.caps.colors = false;
@@ -13204,11 +13307,11 @@ fn welcome_resize_via_body_replay_keeps_same_tips() {
 #[test]
 fn build_mascot_rows_transparent_top_uses_lower_half_block() {
     use super::mascot_cell;
-    let orange = crate::render::mascot::mascot_color(b'o');
+    let blue = crate::render::mascot::mascot_color(b'B');
     // Branch logic (mascot-independent): a transparent-top + coloured-bottom
     // pixel MUST render as lower-half `▄` (colour on fg), never `▀` with a
     // None fg (which paints the top half in the default fg — the dark-bar bug).
-    let c = mascot_cell(None, orange);
+    let c = mascot_cell(None, blue);
     assert_eq!(
         c.ch, '\u{2584}',
         "transparent-top pixel must render as lower-half '▄'"
@@ -13217,8 +13320,8 @@ fn build_mascot_rows_transparent_top_uses_lower_half_block() {
         c.style.fg.is_some(),
         "'▄' carries the bottom colour on its fg"
     );
-    assert_eq!(mascot_cell(orange, None).ch, '\u{2580}'); // top-only → '▀'
-    assert_eq!(mascot_cell(orange, orange).ch, '\u{2580}'); // both → '▀' + bg
+    assert_eq!(mascot_cell(blue, None).ch, '\u{2580}'); // top-only → '▀'
+    assert_eq!(mascot_cell(blue, blue).ch, '\u{2580}'); // both → '▀' + bg
     assert_eq!(mascot_cell(None, None), Cell::blank()); // both transparent → blank
 
     // And the actual mascot never emits the buggy `▀`-with-None-fg cell.

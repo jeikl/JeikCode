@@ -90,10 +90,10 @@ const COMMAND_ALIASES: &[(&str, &str)] = &[
     ("continue", "sessions"),
     // Keep `/exit` working while presenting one canonical quit command.
     ("exit", "quit"),
-    // `/modelsadd`, `/model-add`, `/models-add` alias to `/modeladd`.
-    ("modelsadd", "modeladd"),
-    ("model-add", "modeladd"),
-    ("models-add", "modeladd"),
+    // `/modeladd`, `/model-add`, `/models-add` alias to `/modelsadd`.
+    ("modeladd", "modelsadd"),
+    ("model-add", "modelsadd"),
+    ("models-add", "modelsadd"),
 ];
 
 /// Resolve an alias to its canonical command name (ASCII case-insensitive).
@@ -134,26 +134,40 @@ pub fn command_display_name(canonical: &str) -> String {
     }
 }
 
+/// Curated order for the bare `/` palette. Keeps the first screen focused on
+/// onboarding + daily-driver commands instead of dumping the full registry in
+/// declaration order.
+pub const DEFAULT_SLASH_RECOMMENDATIONS: &[&str] = &[
+    "webui",
+    "provider",
+    "modelsadd",
+    "model",
+    "sessions",
+    "init",
+    "tokens",
+    "tasks",
+    "setup",
+];
+
 const BUILTIN_COMMANDS: &[Command] = &[
     // needs_args=true so selecting it only completes to `/webui ` (does NOT
     // launch) — lets the user append a subcommand (stop / lan / --host <addr>)
     // before Enter. A bare `/webui ` + Enter still launches on 127.0.0.1.
-    Command { name: "webui",   desc: "Launch the browser webui (subcommands: stop, lan, --host <addr>)", needs_args: true, hidden: false },
-    Command { name: "app", desc: "Expose this session to the mobile App via relay (QR pairing; /app stop to detach)", needs_args: true, hidden: false },
+    Command { name: "webui",   desc: "Open WebUI (subcommands: stop, lan, --host <addr>)", needs_args: true, hidden: false },
     Command { name: "sessions", desc: "List and switch between sessions", needs_args: false, hidden: false },
-    Command { name: "setup",      desc: "Re-initialize JeikCode environment and configurations", needs_args: false, hidden: false },
+    Command { name: "setup",      desc: "Re-initialize JeikCode", needs_args: false, hidden: false },
     Command { name: "rename",  desc: "Rename current session", needs_args: true, hidden: false },
-    Command { name: "model",   desc: "Switch provider / model", needs_args: false, hidden: false },
-    Command { name: "modeladd", desc: "Add a model; fetches upstream /models as a picker", needs_args: false, hidden: false },
-    Command { name: "provider", desc: "Manage providers (add / edit / delete)", needs_args: false, hidden: false },
+    Command { name: "model",   desc: "Switch model", needs_args: false, hidden: false },
+    Command { name: "modelsadd", desc: "Add a model", needs_args: false, hidden: false },
+    Command { name: "provider", desc: "Add a provider", needs_args: false, hidden: false },
     Command { name: "proxy",   desc: "Switch outbound proxy mode", needs_args: false, hidden: false },
     Command { name: "status",  desc: "Show session status", needs_args: false, hidden: false },
-    Command { name: "tasks", desc: "Show active background tasks (log / kill)", needs_args: false, hidden: false },
+    Command { name: "tasks", desc: "Background tasks", needs_args: false, hidden: false },
     Command { name: "process", desc: "Open the key-details process inspector", needs_args: false, hidden: false },
     Command { name: "config",  desc: "Show config path", needs_args: false, hidden: false },
     Command { name: "reload",  desc: "Reload ~/.jeikcode/config.toml from disk", needs_args: false, hidden: false },
     Command { name: "cd",      desc: "Change working directory and start a new session", needs_args: false, hidden: false },
-    Command { name: "init",    desc: "Analyze the project and generate AGENTS.md", needs_args: false, hidden: false },
+    Command { name: "init",    desc: "Initialize the code graph", needs_args: false, hidden: false },
     Command { name: "bg",      desc: "Background sessions: /bg, /bg list, /bg <N>, /bg drop <N>", needs_args: false, hidden: true },
     Command { name: "background", desc: "Compatibility alias: start a one-shot task in a /bg slot", needs_args: true, hidden: false },
     Command { name: "diff",    desc: "Show git diff", needs_args: false, hidden: false },
@@ -163,7 +177,7 @@ const BUILTIN_COMMANDS: &[Command] = &[
     // price table — works for ANY model, including self-integrated ones.
     Command { name: "cost",    desc: "Show this session's token cost (any model)", needs_args: false, hidden: false },
     Command { name: "context", desc: "Show context budget breakdown", needs_args: false, hidden: false },
-    Command { name: "tokens",  desc: "Show detailed token and context usage", needs_args: false, hidden: false },
+    Command { name: "tokens",  desc: "Context usage", needs_args: false, hidden: false },
     Command { name: "compact", desc: "Compact conversation history (/compact threshold ... to configure auto-compact)", needs_args: false, hidden: false },
     Command { name: "remember", desc: "Save a fact to memory (/remember --global for global)", needs_args: true, hidden: false },
     Command { name: "forget", desc: "Remove matching memories", needs_args: true, hidden: false },
@@ -240,7 +254,7 @@ pub fn cmd_desc_i18n(name: &str) -> Option<std::borrow::Cow<'static, str>> {
         "continue" => Msg::CmdDescSessions,
         "rename" => Msg::CmdDescRename,
         "model" => Msg::CmdDescModel,
-        "modeladd" => Msg::CmdDescModelAdd,
+        "modelsadd" | "modeladd" | "model-add" | "models-add" => Msg::CmdDescModelAdd,
         "provider" => Msg::CmdDescProvider,
         "status" => Msg::CmdDescStatus,
         "tasks" => Msg::CmdDescTasks,
@@ -284,7 +298,6 @@ pub fn cmd_desc_i18n(name: &str) -> Option<std::borrow::Cow<'static, str>> {
         "copy" => Msg::CmdDescCopy,
         "save" => Msg::CmdDescSave,
         "view" => Msg::CmdDescView,
-        "app" => Msg::CmdDescApp,
         "review" => Msg::CmdDescReview,
         "goal" => Msg::CmdDescGoal,
         "proxy" => Msg::CmdDescProxy,

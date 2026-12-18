@@ -60,6 +60,72 @@ fn headless() -> &'static Mutex<Option<HeadlessRuntime>> {
     HEADLESS.get_or_init(|| Mutex::new(None))
 }
 
+/// Build the replay seed for an embedded TUI runtime that is already mid-turn
+/// (or parked on an interactive request). Reads the L2 registry's in-turn
+/// journal so late-joining WebUI views can reconstruct the active turn.
+///
+/// Stale `Request` events are filtered out except for the latest still-pending
+/// request when the runtime is in `WaitingApproval` (so old approval prompts
+/// never resurface after TUI already answered them).
+pub fn embedded_replay_from_registry(
+    session_id: &str,
+) -> (Vec<crate::live_hub::LiveViewEvent>, bool) {
+    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
+    use jeikcode_coding::RuntimePhase;
+    let reg = SessionRuntimeRegistry::global();
+    let key = session_id.to_string();
+    let events = reg.replay_events(&key);
+    let handle = reg.handle(&key);
+    let phase = handle.as_ref().map(|handle| handle.status().phase);
+    let current_instance = handle
+        .as_ref()
+        .map(|handle| handle.instance_id().to_string());
+    let busy = matches!(
+        phase,
+        Some(RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring)
+    );
+    let waiting_request = matches!(phase, Some(RuntimePhase::WaitingApproval));
+    let last_request_idx = events.iter().enumerate().rev().find_map(|(idx, ev)| {
+        ev.runtime
+            .as_ref()
+            .is_some_and(|event| matches!(event, jeikcode_coding::CodingRuntimeEvent::Request(_)))
+            .then_some(idx)
+    });
+    let mut replay = Vec::with_capacity(events.len());
+    for (idx, ev) in events.into_iter().enumerate() {
+        let jeikcode_coding::session_runtime_registry::SequencedSessionEvent {
+            runtime_instance_id,
+            generation: _,
+            sequence: _,
+            activity: _,
+            session_id: _,
+            runtime,
+            view,
+        } = ev;
+        if let (Some(current), Some(event_instance)) =
+            (current_instance.as_deref(), runtime_instance_id.as_deref())
+        {
+            if current != event_instance {
+                continue;
+            }
+        }
+        let live = if let Some(view) = view {
+            crate::live_hub::live_view_from_session_view(view)
+        } else if let Some(runtime) = runtime {
+            if matches!(&runtime, jeikcode_coding::CodingRuntimeEvent::Request(_))
+                && (!waiting_request || Some(idx) != last_request_idx)
+            {
+                continue;
+            }
+            crate::live_hub::LiveViewEvent::Runtime(runtime)
+        } else {
+            continue;
+        };
+        replay.push(live);
+    }
+    (replay, busy)
+}
+
 pub fn register_embedded_runtime(
     session_id: String,
     working_dir: PathBuf,
@@ -68,6 +134,49 @@ pub fn register_embedded_runtime(
     snapshot: SessionSnapshot,
     control: Arc<dyn LiveRuntimeControl>,
 ) -> Result<LiveBinding, HubError> {
+    register_embedded_runtime_inner(
+        session_id,
+        working_dir,
+        provider,
+        provider_fingerprint,
+        snapshot,
+        control,
+        None,
+    )
+}
+
+/// Register an embedded runtime that is already executing a turn, seeding the
+/// hub replay buffer with `initial_replay` from the registry journal.
+pub fn register_embedded_runtime_with_replay(
+    session_id: String,
+    working_dir: PathBuf,
+    provider: String,
+    provider_fingerprint: String,
+    snapshot: SessionSnapshot,
+    control: Arc<dyn LiveRuntimeControl>,
+    initial_replay: Vec<crate::live_hub::LiveViewEvent>,
+    turn_active: bool,
+) -> Result<LiveBinding, HubError> {
+    register_embedded_runtime_inner(
+        session_id,
+        working_dir,
+        provider,
+        provider_fingerprint,
+        snapshot,
+        control,
+        Some((initial_replay, turn_active)),
+    )
+}
+
+fn register_embedded_runtime_inner(
+    session_id: String,
+    working_dir: PathBuf,
+    provider: String,
+    provider_fingerprint: String,
+    snapshot: SessionSnapshot,
+    control: Arc<dyn LiveRuntimeControl>,
+    active_replay: Option<(Vec<crate::live_hub::LiveViewEvent>, bool)>,
+) -> Result<LiveBinding, HubError> {
     let headless_owner = headless()
         .try_lock()
         .map_err(|_| HubError::RuntimeUnavailable)?;
@@ -75,14 +184,26 @@ pub fn register_embedded_runtime(
         return Err(HubError::RuntimeUnavailable);
     }
     let control_for_lookup = Arc::clone(&control);
-    let binding = hub().bind_with_provider(
-        session_id,
-        working_dir,
-        provider,
-        provider_fingerprint,
-        snapshot,
-        control,
-    )?;
+    let binding = match active_replay {
+        Some((initial_replay, turn_active)) => hub().bind_with_provider_with_replay(
+            session_id,
+            working_dir,
+            provider,
+            provider_fingerprint,
+            snapshot,
+            control,
+            initial_replay,
+            turn_active,
+        )?,
+        None => hub().bind_with_provider(
+            session_id,
+            working_dir,
+            provider,
+            provider_fingerprint,
+            snapshot,
+            control,
+        )?,
+    };
     embedded_controls()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -364,10 +485,14 @@ fn cache_hub_execution_handle(session_id: &str, handle: jeikcode_coding::CodingR
 pub fn existing_runner_handle(session_id: &str) -> Option<jeikcode_coding::CodingRuntimeHandle> {
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
     if let Some(handle) = reg.handle(&session_id.to_string()) {
-        return Some(handle);
+        if !handle.is_stopped() {
+            return Some(handle);
+        }
     }
     if let Some(handle) = handle_from_embedded_control(session_id) {
-        return Some(handle);
+        if !handle.is_stopped() {
+            return Some(handle);
+        }
     }
     let execution = hub().execution_session_id();
     let embedded = embedded_binding();
@@ -394,16 +519,63 @@ fn try_attach_existing_runner(session_id: &str, working_dir: &Path) -> bool {
 pub async fn wait_for_existing_runner_handle(
     session_id: &str,
 ) -> Option<jeikcode_coding::CodingRuntimeHandle> {
-    // Deferred TUI runtimes publish the handle once Starting → Ready. A short
-    // wait covers that handoff; a 6s poll previously just delayed the same
-    // SessionInUse error when `/webui` never bound the handle at all.
-    for _ in 0..40 {
+    // Deferred TUI runtimes publish the handle once Starting → Ready, which
+    // can take several seconds (provider/MCP bootstrap). A 1s poll used to
+    // time out and falsely report the session as occupied while the shared
+    // runtime was still coming up.
+    for _ in 0..200 {
         if let Some(handle) = existing_runner_handle(session_id) {
             return Some(handle);
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     None
+}
+
+/// Publish a shared runtime handle into the L2 registry so every view (TUI,
+/// WebUI `/chat`, `/live`) discovers the same runtime instead of taking a
+/// second storage lease.
+pub fn register_runtime_handle(
+    session_id: &str,
+    working_dir: &Path,
+    handle: jeikcode_coding::CodingRuntimeHandle,
+) {
+    let key = session_id.to_string();
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(key.clone(), working_dir.to_path_buf());
+    let _ = reg.bind_handle(&key, handle, None);
+}
+
+/// Publish a session view-coordination event to every observer: via the bound
+/// live hub when it owns this session (which dual-writes the registry), else
+/// directly into the L2 registry journal.
+pub fn publish_view_event_for_session(
+    session_id: &str,
+    working_dir: &Path,
+    event: jeikcode_coding::session_runtime_registry::SessionViewEvent,
+) {
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(session_id.to_string(), working_dir.to_path_buf());
+    if let Ok(binding) = hub().binding() {
+        if binding.session_id == session_id {
+            let live = crate::live_hub::live_view_from_session_view(event.clone());
+            if hub().publish_view_event(&binding, live).is_ok() {
+                return;
+            }
+        }
+    }
+    if let jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+        request_id,
+        ..
+    } = &event
+    {
+        crate::publish_global(crate::GlobalWireEvent::ReviewResolved {
+            session_id: session_id.to_string(),
+            approval_id: None,
+            request_id: Some(*request_id),
+        });
+    }
+    let _ = reg.push_view_event(&session_id.to_string(), event);
 }
 
 /// Spawn (or attach) a CodingRuntime into the L2 registry without claiming the
@@ -623,15 +795,14 @@ pub async fn submit_via_registry(
         .lookup(&session_id.to_string())
         .map(|e| e.working_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    let _ = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
-        .ensure_and_push_view(
-            session_id.to_string(),
-            working_dir,
-            jeikcode_coding::session_runtime_registry::SessionViewEvent::InputAccepted {
-                input: echo_input,
-                client_input_id,
-            },
-        );
+    publish_view_event_for_session(
+        session_id,
+        &working_dir,
+        jeikcode_coding::session_runtime_registry::SessionViewEvent::InputAccepted {
+            input: echo_input,
+            client_input_id,
+        },
+    );
     Ok(receipt)
 }
 
@@ -669,9 +840,9 @@ pub fn resolve_via_registry(
         .lookup(&session_id.to_string())
         .map(|e| e.working_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    let _ = reg.ensure_and_push_view(
-        session_id.to_string(),
-        working_dir,
+    publish_view_event_for_session(
+        session_id,
+        &working_dir,
         jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
             request_id: id,
             kind: kind.to_string(),
@@ -709,18 +880,20 @@ pub async fn resolve_via_registry_confirmed(
         .respond_for_generation(jeikcode_coding::RuntimeGeneration(generation), id, value)
         .await
         .map_err(|error| format!("registry response rejected: {error}"))?;
-    if !reg.push_view_event_for_runtime(
-        &key,
-        runtime_instance_id,
-        generation,
-        jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
-            request_id: id,
-            kind: kind.to_string(),
-        },
-    ) {
+    let resolved = jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+        request_id: id,
+        kind: kind.to_string(),
+    };
+    if !reg.push_view_event_for_runtime(&key, runtime_instance_id, generation, resolved.clone()) {
         return Err(format!(
             "session {session_id} runtime changed before response confirmation"
         ));
+    }
+    if let Ok(binding) = hub().binding() {
+        if binding.session_id == session_id {
+            let live = crate::live_hub::live_view_from_session_view(resolved);
+            let _ = hub().publish_view_event(&binding, live);
+        }
     }
     Ok(())
 }
