@@ -1805,6 +1805,12 @@ pub fn read_todo_snapshot(session_id: &str) -> (Vec<TodoItem>, u64) {
         .unwrap_or_default()
 }
 
+#[inline]
+fn notify_view_board(session_id: &str) {
+    #[cfg(feature = "session")]
+    crate::session::view::publish_todo_snapshot(session_id);
+}
+
 /// Install a board loaded from disk, unless this process already has a newer slot.
 pub fn restore_todo_board(session_id: &str, mut board: TodoBoard) {
     if session_id.is_empty() || board.items.is_empty() || list_fully_completed(&board.items) {
@@ -1826,6 +1832,8 @@ pub fn restore_todo_board(session_id: &str, mut board: TodoBoard) {
             closed: false,
         },
     );
+    drop(guard);
+    notify_view_board(session_id);
 }
 
 /// Replace the session's single checklist. The same part id stays until it is closed.
@@ -1863,6 +1871,8 @@ pub fn commit_todo_board(session_id: &str, items: &[TodoItem]) -> TodoBoard {
         },
     };
     slot.board = Some(board.clone());
+    drop(guard);
+    notify_view_board(session_id);
     board
 }
 
@@ -1890,6 +1900,8 @@ pub fn rebind_todo_board(session_id: &str, items: &[TodoItem]) -> Option<TodoBoa
         slot.board = None;
         slot.closed = true;
         slot.revision = slot.revision.saturating_add(1);
+        drop(guard);
+        notify_view_board(session_id);
         return None;
     }
     slot.closed = false;
@@ -1917,6 +1929,8 @@ pub fn rebind_todo_board(session_id: &str, items: &[TodoItem]) -> Option<TodoBoa
         },
     };
     slot.board = Some(board.clone());
+    drop(guard);
+    notify_view_board(session_id);
     Some(board)
 }
 
@@ -1938,6 +1952,8 @@ pub fn clear_todo_board(session_id: &str) {
             revision,
         },
     );
+    drop(guard);
+    notify_view_board(session_id);
 }
 
 /// Fully purge the session slot and any associated live bindings when a session is deleted.
@@ -1947,6 +1963,7 @@ pub fn purge_todo_board(session_id: &str) {
         .unwrap_or_else(|err| err.into_inner());
     guard.remove(session_id);
     drop(guard);
+    notify_view_board(session_id);
 
     let mut bindings = live_bindings()
         .lock()
@@ -1960,22 +1977,27 @@ pub fn close_todo_board_if_complete(session_id: &str) -> Option<TodoBoard> {
     let mut guard = todo_registry()
         .write()
         .unwrap_or_else(|err| err.into_inner());
-    let Some(slot) = guard.get_mut(session_id) else {
-        return None;
+    let closed = {
+        let Some(slot) = guard.get_mut(session_id) else {
+            return None;
+        };
+        let Some(board) = slot.board.as_ref() else {
+            return None;
+        };
+        if !list_fully_completed(&board.items) {
+            return None;
+        }
+        let mut closed = slot.board.take()?;
+        slot.closed = true;
+        // Closing is a document transition, not just an in-memory cleanup: the
+        // empty snapshot handed to clients must carry a strictly newer revision,
+        // or their revision gate would keep the old non-empty list forever.
+        slot.revision = slot.revision.saturating_add(1);
+        closed.revision = slot.revision;
+        closed
     };
-    let Some(board) = slot.board.as_ref() else {
-        return None;
-    };
-    if !list_fully_completed(&board.items) {
-        return None;
-    }
-    let mut closed = slot.board.take()?;
-    slot.closed = true;
-    // Closing is a document transition, not just an in-memory cleanup: the
-    // empty snapshot handed to clients must carry a strictly newer revision,
-    // or their revision gate would keep the old non-empty list forever.
-    slot.revision = slot.revision.saturating_add(1);
-    closed.revision = slot.revision;
+    drop(guard);
+    notify_view_board(session_id);
     Some(closed)
 }
 

@@ -14,6 +14,7 @@ import {
   type UserInputSubmitResult,
 } from './lib/pendingPermission.ts';
 import type { ServerChatRuntime } from './lib/serverRuntime.ts';
+import type { SessionViewDelta, SessionViewSnapshot } from './lib/sessionViewStore.ts';
 import { observeServerTime } from './lib/serverClock.ts';
 import { normalizeSessionTodoSnapshot } from './lib/todoWire.ts';
 import {
@@ -937,7 +938,10 @@ export type SSEEvent =
   | { type: 'session_status'; session_id?: string; status: string }
   | { type: 'command_output'; text: string }
   /** 本会话待发卡片队列的权威全量快照（`push_to_session_queue` 等带内来源）。 */
-  | { type: 'queue_updated'; session_id: string; items: QueuedMessageApiItem[] }
+  | { type: 'queue_updated'; session_id: string; items: QueuedMessageApiItem[]; revision?: number }
+  /** 跨端待处理转向（registry 回放 / live 视图同步）。 */
+  | { type: 'steer_pending'; text: string; display_text?: string; client_input_id?: string }
+  | { type: 'steer_cancelled'; text?: string; client_input_id?: string }
   | {
       type: 'visible_system_event';
       message_id: string;
@@ -6173,5 +6177,82 @@ export async function getSessionTaskLog(
     throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
   }
   return resp.json();
+}
+
+export type SessionViewFrame =
+  | ({ type: 'view_snapshot' } & SessionViewSnapshot)
+  | ({ type: 'view_delta' } & SessionViewDelta);
+
+/**
+ * Subscribe to the unified session view stream (snapshot first, then deltas).
+ * Reconnects automatically until the signal aborts; the caller's store rejects
+ * older revisions and resets on a new boot_id.
+ */
+export async function watchSessionView(
+  sessionId: string,
+  onFrame: (frame: SessionViewFrame) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  while (!signal?.aborted) {
+    let sawAny = false;
+    try {
+      const resp = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/view`, {
+        headers: authHeaders(),
+        signal,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+      if (!resp.body) throw new Error('session view stream has no body');
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split('\n\n');
+          buffer = parts.pop() ?? '';
+          for (const part of parts) {
+            const dataLine = part.split('\n').find((line) => line.startsWith('data:'));
+            if (!dataLine) continue;
+            const jsonStr = dataLine.slice('data:'.length).trim();
+            if (!jsonStr) continue;
+            let frame: SessionViewFrame | null = null;
+            try {
+              frame = JSON.parse(jsonStr) as SessionViewFrame;
+            } catch {
+              frame = null; /* keep-alive / malformed frame */
+            }
+            if (frame && (frame.type === 'view_snapshot' || frame.type === 'view_delta')) {
+              sawAny = true;
+              onFrame(frame);
+            }
+          }
+        }
+      } finally {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        const error = new Error('session view aborted');
+        error.name = 'AbortError';
+        throw error;
+      }
+      // Network/HTTP error: hand control back to the caller for backoff. A
+      // 404 on older daemons is terminal (legacy polling fallback takes over).
+      throw err;
+    }
+    if (signal?.aborted) {
+      const error = new Error('session view aborted');
+      error.name = 'AbortError';
+      throw error;
+    }
+    // Clean stream end (server reconnect / keepalive reset): reconnect promptly.
+    await new Promise((resolve) => setTimeout(resolve, sawAny ? 400 : 200));
+  }
 }
 

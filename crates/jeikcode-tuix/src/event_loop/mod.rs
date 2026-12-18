@@ -8497,6 +8497,8 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     .map(|task| task.task_id.clone())
                     .collect();
                 refresh_task_board(&mut app.state, &ctx);
+                let todo_changed =
+                    sync_todo_panel_from_board(&mut app.state, &ctx.current_session.id);
                 let new_ids: Vec<String> = app
                     .state
                     .task_board
@@ -8520,7 +8522,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     jeikcode_daemon::publish_tasks_changed(&ctx.current_session.id);
                 }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
-                if old_ids != new_ids || (idle && !new_ids.is_empty()) {
+                if old_ids != new_ids || todo_changed || (idle && !new_ids.is_empty()) {
                     if idle {
                         redraw_idle_preserving_menu(&app, &ctx, renderer);
                     } else if matches!(app.state.phase, UiPhase::Streaming) {
@@ -8857,6 +8859,8 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     .map(|task| task.task_id.clone())
                     .collect();
                 refresh_task_board(&mut app.state, &ctx);
+                let todo_changed =
+                    sync_todo_panel_from_board(&mut app.state, &ctx.current_session.id);
                 let new_ids: Vec<String> = app
                     .state
                     .task_board
@@ -8880,7 +8884,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     jeikcode_daemon::publish_tasks_changed(&ctx.current_session.id);
                 }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
-                if old_ids != new_ids || (idle && !new_ids.is_empty()) {
+                if old_ids != new_ids || todo_changed || (idle && !new_ids.is_empty()) {
                     if idle {
                         redraw_idle_preserving_menu(&app, &ctx, renderer);
                     } else if matches!(app.state.phase, UiPhase::Streaming) {
@@ -21318,6 +21322,9 @@ pub(crate) fn refresh_task_board(state: &mut UiState, ctx: &LoopCtx) {
         &ctx.current_session.id,
     );
     state.apply_task_snapshot(tasks);
+    // Keep the shared view authority in sync even when the TUI is the runtime
+    // owner (WebUI observers consume the same revisioned task snapshot).
+    jeikcode_capabilities::session::view::publish_tasks_snapshot(&ctx.current_session.id);
 }
 
 fn handle_agent_event(
@@ -23314,6 +23321,17 @@ fn handle_agent_event(
                 });
             }
             renderer.flush();
+            // Shared runtime owns no `/chat` ActiveChatOperation; settle the
+            // folded steer through the same single writer used by `/chat`.
+            jeikcode_daemon::spawn_runtime_steer_settlement(
+                ctx.current_session.id.clone(),
+                inputs.clone(),
+                inputs
+                    .iter()
+                    .map(|input| input.message_id.clone())
+                    .collect(),
+                None,
+            );
         }
         AgentEvent::SteerPending {
             text,
@@ -25972,16 +25990,19 @@ pub(crate) fn todo_progress_from_board(session_id: &str) -> Option<crate::render
 /// Bind the footer todo panel to the session board, including the authoritative empty
 /// state. A cleared/closed board must remove the panel and its id→title cache; only
 /// non-empty boards should keep a panel.
-fn sync_todo_panel_from_board(state: &mut crate::state::UiState, session_id: &str) {
+fn sync_todo_panel_from_board(state: &mut crate::state::UiState, session_id: &str) -> bool {
     let items = jeikcode_capabilities::tools::read_todo_board(session_id)
         .map(|board| board.items)
         .unwrap_or_default();
-    state.active_todos = if items.is_empty() {
+    let next = if items.is_empty() {
         None
     } else {
         Some(todo_progress_from_items(&items))
     };
+    let changed = state.active_todos != next;
+    state.active_todos = next;
     sync_todo_titles(state);
+    changed
 }
 
 #[cfg(test)]

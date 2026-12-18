@@ -78,7 +78,12 @@ const STEER_NATURAL_DRAIN_GRACE_MS = 1500;
  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
  */
 const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
-import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, getSessionTasks, killSessionTask, type TaskView, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
+import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, watchSessionView, SSEEvent, type SessionViewFrame, getSessionFreshness, getSessionTasks, killSessionTask, type TaskView, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
+import {
+  sessionViewStore,
+  type SessionViewSnapshot,
+  type TasksView,
+} from '../lib/sessionViewStore';
 import { ForkSessionPopover, executeForkSession, type ForkActionMode } from './chat/ForkSessionPopover';
 import { pullSession } from '../lib/sessionPull';
 import { InlineBubbleEditor } from './InlineBubbleEditor';
@@ -2519,10 +2524,15 @@ export function Chat({
     }
     const seq = (sessionTasksRequestSeqRef.current.get(sid) ?? 0) + 1;
     sessionTasksRequestSeqRef.current.set(sid, seq);
+    const viewRevAtStart = sessionViewStore.get(sid)?.tasks.revision ?? null;
     try {
       const res = await getSessionTasks(sid);
       if ((activeIdRef.current ?? sessionId) !== sid) return;
       if (sessionTasksRequestSeqRef.current.get(sid) !== seq) return;
+      // If an authoritative view frame landed while this legacy fetch was in
+      // flight, do not overwrite it with the older HTTP snapshot.
+      const viewRevNow = sessionViewStore.get(sid)?.tasks.revision ?? null;
+      if (viewRevAtStart !== viewRevNow) return;
       setSessionTasks(res.tasks);
       setNextPulseAtMs(typeof res.next_pulse_at_ms === 'number' ? res.next_pulse_at_ms : null);
       setPulseIntervalSecs(typeof res.pulse_interval_secs === 'number' ? res.pulse_interval_secs : null);
@@ -2581,10 +2591,32 @@ export function Chat({
 
   useEffect(() => {
     setHighlightedTaskId(null);
-    sessionTasksRequestSeqRef.current.clear();
     if (!sessionId) {
       setSessionTasks([]);
       return;
+    }
+    // Render-first: paint the cached authoritative task snapshot synchronously
+    // when switching sessions, then reconcile in the background. Keeping the
+    // seq map monotonic prevents an older in-flight response for a revisited
+    // session from overwriting newer data.
+    const cachedView = sessionViewStore.get(sessionId);
+    if (cachedView) {
+      const cachedTasks = tasksFromView(cachedView.tasks.value);
+      setSessionTasks(cachedTasks);
+      setConfiguredMaxTimeoutSecs(cachedView.tasks.value.configured_max_timeout_secs || 3600);
+      setNextPulseAtMs(
+        typeof cachedView.tasks.value.next_pulse_at_ms === 'number'
+          ? cachedView.tasks.value.next_pulse_at_ms
+          : null,
+      );
+      setPulseIntervalSecs(
+        typeof cachedView.tasks.value.pulse_interval_secs === 'number'
+          ? cachedView.tasks.value.pulse_interval_secs
+          : null,
+      );
+    } else {
+      // Never leave the previous session's process list visible while loading.
+      setSessionTasks([]);
     }
     void refreshSessionTasks(sessionId);
     const onConfigReload = () => {
@@ -2628,6 +2660,173 @@ export function Chat({
     if (!sessionId) return;
     todoLiveEpochRef.current.set(sessionId, todoLiveEpoch(sessionId) + 1);
   }
+
+  /** Map the server-projected task section to the render TaskView shape. */
+  function tasksFromView(view: TasksView | null | undefined): TaskView[] {
+    if (!view || !Array.isArray(view.items)) return [];
+    const now = typeof serverNowMs === 'function' ? serverNowMs() : Date.now();
+    return view.items.map((row) => ({
+      task_id: row.task_id,
+      kind: (row.kind === 'detached_service' ? 'detached_service' : 'promoted_foreground') as TaskView['kind'],
+      pid: row.pid,
+      command: row.command,
+      uptime_secs:
+        row.started_at_ms > 0
+          ? Math.max(0, Math.floor((now - row.started_at_ms) / 1000))
+          : row.uptime_secs,
+      log_path: row.log_path,
+      hard_limit_secs: row.hard_limit_secs,
+      started_at_ms: row.started_at_ms,
+    }));
+  }
+
+  /** Track last applied per-section revisions so unrelated deltas stay cheap. */
+  const viewAppliedSectionsRef = useRef<
+    Map<string, { boot: string; todos: number; tasks: number; steers: number; activity: number }>
+  >(new Map());
+  const lastViewActivityStatusRef = useRef<Map<string, string>>(new Map());
+
+  function applyAuthorityTodos(sessionIdArg: string, view: SessionViewSnapshot['todos']['value'], bootId: string, epochChanged: boolean) {
+    if (epochChanged) {
+      todoStampBySessionRef.current.delete(sessionIdArg);
+    }
+    const items: TodoItem[] = (view.items ?? []).map((item) => ({
+      ...(item.id ? { id: item.id } : {}),
+      content: item.content,
+      status:
+        item.status === 'completed'
+          ? 'completed'
+          : item.status === 'in_progress'
+            ? 'in_progress'
+            : 'pending',
+    }));
+    // Reuse the existing authoritative snapshot path: it handles revision
+    // arbitration, empty-board close, epoch bump and cache persistence.
+    applyAuthoritativeTodos(sessionIdArg, items, undefined, view.revision, undefined);
+  }
+
+  function applyAuthorityFrame(sid: string, frame: SessionViewFrame, forceSections = false) {
+    const result =
+      frame.type === 'view_snapshot'
+        ? sessionViewStore.applySnapshot(frame)
+        : sessionViewStore.applyDelta(frame);
+    if (!result.accepted) {
+      if (!(forceSections && frame.type === 'view_snapshot')) {
+        if (result.gap) throw new Error('session_view_gap');
+        return;
+      }
+    }
+    const snap = sessionViewStore.get(sid) ?? (frame.type === 'view_snapshot' ? frame : null);
+    if (!snap) return;
+    if (result.epochChanged) {
+      // Daemon restart: revision watermarks reset for this session.
+      todoStampBySessionRef.current.delete(sid);
+      queueRevisionBySessionRef.current.delete(sid);
+      viewAppliedSectionsRef.current.delete(sid);
+      lastViewActivityStatusRef.current.delete(sid);
+    }
+    if (forceSections) {
+      viewAppliedSectionsRef.current.delete(sid);
+      lastViewActivityStatusRef.current.delete(sid);
+    }
+    const applied = viewAppliedSectionsRef.current.get(sid);
+    const needs = (section: 'todos' | 'tasks' | 'steers' | 'activity'): boolean => {
+      if (!applied || applied.boot !== snap.boot_id) return true;
+      return snap[section].revision > applied[section];
+    };
+    if (needs('todos')) {
+      applyAuthorityTodos(sid, snap.todos.value, snap.boot_id, result.epochChanged);
+    }
+    if (needs('tasks')) {
+      const cachedTasks = tasksFromView(snap.tasks.value);
+      if (activeIdRef.current === sid) {
+        setSessionTasks(cachedTasks);
+        const cfg = snap.tasks.value.configured_max_timeout_secs;
+        if (cfg > 0) setConfiguredMaxTimeoutSecs(cfg);
+        setNextPulseAtMs(
+          typeof snap.tasks.value.next_pulse_at_ms === 'number'
+            ? snap.tasks.value.next_pulse_at_ms
+            : null,
+        );
+        setPulseIntervalSecs(
+          typeof snap.tasks.value.pulse_interval_secs === 'number'
+            ? snap.tasks.value.pulse_interval_secs
+            : null,
+        );
+      }
+    }
+    if (needs('steers')) {
+      const queueView = snap.steers.value;
+      const known = queueRevisionBySessionRef.current.get(sid) ?? 0;
+      if (shouldApplyRevision(known, queueView.queue_revision)) {
+        queueRevisionBySessionRef.current.set(sid, queueView.queue_revision);
+        applyServerQueue(
+          sid,
+          queueView.queue as unknown as QueuedMessageApiItem[],
+        );
+      }
+    }
+    if (needs('activity')) {
+      const status = snap.activity.value.status;
+      if (lastViewActivityStatusRef.current.get(sid) !== status) {
+        lastViewActivityStatusRef.current.set(sid, status);
+        if (sid === activeIdRef.current) {
+          applyReplaySessionStatus(sid, status);
+        }
+      }
+    }
+    viewAppliedSectionsRef.current.set(sid, {
+      boot: snap.boot_id,
+      todos: snap.todos.revision,
+      tasks: snap.tasks.revision,
+      steers: snap.steers.revision,
+      activity: snap.activity.revision,
+    });
+  }
+
+  // Subscribe to the unified view authority for the active session. Cached
+  // snapshots are painted synchronously on switch; deltas are revision-checked
+  // and a gap / boot change triggers a clean reconnect snapshot.
+  useEffect(() => {
+    const sid = sessionId;
+    if (!sid) return;
+    let cancelled = false;
+    const abort = new AbortController();
+    const cached = sessionViewStore.get(sid);
+    if (cached) {
+      // Restore cached sections synchronously before any network round-trip.
+      applyAuthorityFrame(sid, { type: 'view_snapshot', ...cached }, true);
+    }
+    const run = async () => {
+      while (!cancelled && !abort.signal.aborted) {
+        try {
+          await watchSessionView(
+            sid,
+            (frame) => applyAuthorityFrame(sid, frame),
+            abort.signal,
+          );
+        } catch (error) {
+          if ((error as { name?: string })?.name === 'AbortError' || abort.signal.aborted) {
+            break;
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          if (/HTTP (400|404)\b/.test(message)) {
+            // Older daemons may not expose /sessions/:id/view; legacy
+            // /sessions/:id/tasks + /chat queue hydration remain the fallback.
+            break;
+          }
+        }
+        if (cancelled || abort.signal.aborted) break;
+        await new Promise((resolve) => window.setTimeout(resolve, 800));
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+      abort.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
   // 幂等键必须跨刷新存活：/chat/watch 会重放整轮事件，而 todowrite 的 plan/批量 add 是
   // 整表替换（todos.ts），重复折叠会把最新清单打回旧状态。直接从 localStorage 水合恢复。
   const todoAppliedCallIdsRef = useRef<Map<string, Set<string>>>(loadAppliedTodoCallIds());
@@ -4602,6 +4801,7 @@ export function Chat({
     busyRef.current = false;
     liveLifecycleRef.current = { running: false, terminalConsumed: true };
     onTurnRunningChange?.(sid, false);
+    flushDeferredSteers(sid);
     // 没有回合在跑了：残留的 pending 工具行不会再有结果帧，收尾成 incomplete。
     finalizeOrphanPendingTools(sid);
   }
@@ -4903,6 +5103,7 @@ export function Chat({
     }
     backgroundRunningSessionsRef.current.delete(loadId);
     localTurnSessionsRef.current.delete(loadId);
+    flushDeferredSteers(loadId);
     onTurnRunningChange?.(loadId, false);
     markSessionTerminalSettled(loadId);
     if (isForeground) {
@@ -9262,6 +9463,21 @@ export function Chat({
     }
   }
 
+  /** Terminal fallback: release still-deferred steers instead of losing them. */
+  function flushDeferredSteers(sid: string) {
+    const pending = deferredSteersBySessionRef.current.get(sid);
+    if (!pending || pending.length === 0) return;
+    deferredSteersBySessionRef.current.delete(sid);
+    for (const entry of pending) {
+      foldSteeredInputs(entry.inputs, entry.clientInputIds, sid, entry.timestamps, {
+        replay: true,
+        anchor: undefined,
+        skipQueued: true,
+        skipLedger: true,
+      });
+    }
+  }
+
   // Foreground retry trigger: every canvas mutation (including the assistant
   // row that finally carries the anchor) re-checks deferred steers.
   useEffect(() => {
@@ -12325,8 +12541,8 @@ export function Chat({
             window.setTimeout(() => resolveLingeringSteerCards(drainSid), STEER_NATURAL_DRAIN_GRACE_MS);
           }
           if (event.session_id) {
+            flushDeferredSteers(event.session_id);
             foldedSteersBySessionRef.current.delete(event.session_id);
-            deferredSteersBySessionRef.current.delete(event.session_id);
           }
         }
 
@@ -12397,7 +12613,59 @@ export function Chat({
 
       case 'queue_updated': {
         // 本会话待发卡片的权威全量：创建 / 点转向 / 取消 / 被内核消费都在内。
+        const revision = (event as { revision?: number }).revision;
+        if (typeof revision === 'number') {
+          const known = queueRevisionBySessionRef.current.get(event.session_id) ?? 0;
+          if (!shouldApplyRevision(known, revision)) break;
+          queueRevisionBySessionRef.current.set(event.session_id, revision);
+        }
         applyServerQueue(event.session_id, event.items);
+        break;
+      }
+
+      case 'steer_pending': {
+        // Another view admitted a steer (registry `/chat/watch` replay/live).
+        // Mirror it as a pending steer card; the authoritative queue snapshot
+        // will reconcile/retire it at fold time.
+        const steerEvent = event as SSEEvent & {
+          session_id?: string;
+          text?: string;
+          display_text?: string | null;
+          client_input_id?: string | null;
+        };
+        const targetSid = steerEvent.session_id ?? sessionId ?? activeIdRef.current ?? null;
+        const cid = steerEvent.client_input_id ?? null;
+        if (!targetSid || !cid) break;
+        const text = steerEvent.display_text ?? steerEvent.text ?? '';
+        if (!text.trim()) break;
+        const existing =
+          activeIdRef.current === targetSid
+            ? queuedRef.current
+            : (queuedBySessionRef.current.get(targetSid) ?? []);
+        if (existing.some((item) => item.clientInputId === cid)) break;
+        const card: QueuedMessage = {
+          id: cid,
+          text,
+          kind: 'steer',
+          clientInputId: cid,
+          approvalMode: modeState.confirmedMode,
+          createdAt: Date.now(),
+        };
+        if (activeIdRef.current === targetSid && steerCardAlreadyFolded(card, targetSid, messagesRef.current)) break;
+        updateQueuedForSession(targetSid, (items) =>
+          items.some((item) => item.clientInputId === cid) ? items : [...items, card],
+        );
+        break;
+      }
+
+      case 'steer_cancelled': {
+        const steerEvent = event as SSEEvent & { session_id?: string; client_input_id?: string | null };
+        const targetSid = steerEvent.session_id ?? sessionId ?? activeIdRef.current ?? null;
+        const cid = steerEvent.client_input_id ?? null;
+        if (!targetSid || !cid) break;
+        updateQueuedForSession(targetSid, (items) =>
+          items.filter((item) => item.clientInputId !== cid),
+        );
         break;
       }
 
@@ -12542,8 +12810,8 @@ export function Chat({
         setBusyAndClock(false);
         markTurnTerminal(activeIdRef.current ?? sessionId);
         if (activeIdRef.current) {
+          flushDeferredSteers(activeIdRef.current);
           foldedSteersBySessionRef.current.delete(activeIdRef.current);
-          deferredSteersBySessionRef.current.delete(activeIdRef.current);
         }
         // Recover the previous tail after the failed turn settles. The timer
         // re-checks busy/local-turn, so it cannot clobber a surviving new turn.

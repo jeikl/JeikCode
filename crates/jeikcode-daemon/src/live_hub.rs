@@ -335,12 +335,16 @@ fn correlate_web_steers_locked(
                 pending.runtime_input.text == input.text
                     && pending.runtime_input.images == input.images
             });
-            matches_front.then(|| {
-                steers
-                    .pop_front()
-                    .expect("front was checked above")
-                    .client_input_id
-            })
+            if matches_front {
+                let pending = steers.pop_front().expect("front was checked above");
+                Some(pending.client_input_id).or_else(|| input.message_id.clone())
+            } else {
+                // `/chat/steer` fallback submits directly through the shared
+                // handle and never registers in `pending_web_steers`; the
+                // kernel keeps the client correlation id as `message_id`, so
+                // use it instead of dropping the identity.
+                input.message_id.clone()
+            }
         })
         .collect()
 }
@@ -1888,8 +1892,9 @@ impl LiveViewHub {
                     terminal: None,
                     status: None,
                 });
-                // 中途转向已并入本轮：广播到全局，让没在看该会话的客户端也把它
-                // 写进本地画布缓存（切过去 / 冷启动时用户气泡已在）。
+                // 中途转向已并入本轮：由统一结算器推进输入账本、退役队列卡
+                // 并广播 SteerFolded（同一 fold 可能被 hub/TUI/fanout 多处观察，
+                // 结算器内部按身份去重）。
                 if let LiveViewEvent::Steered {
                     inputs,
                     client_input_ids,
@@ -1897,15 +1902,12 @@ impl LiveViewHub {
                     ..
                 } = &event
                 {
-                    crate::publish_global(crate::GlobalWireEvent::SteerFolded {
-                        session_id: session_id.clone(),
-                        inputs: inputs
-                            .iter()
-                            .map(crate::SteerFoldedInputWire::from_kernel)
-                            .collect(),
-                        client_input_ids: client_input_ids.clone(),
-                        anchor_message_id: anchor_message_id.clone(),
-                    });
+                    crate::spawn_runtime_steer_settlement(
+                        session_id.clone(),
+                        inputs.clone(),
+                        client_input_ids.clone(),
+                        anchor_message_id.clone(),
+                    );
                 }
             }
             _ => {}

@@ -5829,6 +5829,60 @@ pub(crate) fn publish_model_config_with_request(
 /// Broadcast an invalidation signal. No subscribers / lagged receivers are fine:
 /// the next invalidation (or a client's cold start) reconciles the state.
 pub(crate) fn publish_global(event: GlobalWireEvent) {
+    if let GlobalWireEvent::Activity {
+        session_id,
+        running,
+        terminal,
+        status,
+    } = &event
+    {
+        if !session_id.trim().is_empty() {
+            let status = status.clone().unwrap_or_else(|| {
+                if *running {
+                    "running".to_string()
+                } else {
+                    terminal
+                        .map(|label| label.to_string())
+                        .unwrap_or_else(|| "idle".to_string())
+                }
+            });
+            jeikcode_capabilities::session::view::global().set_activity(
+                session_id,
+                jeikcode_capabilities::session::view::ActivityView {
+                    running: *running,
+                    status,
+                    started_at: None,
+                    updated_at: 0,
+                },
+            );
+        }
+    }
+    if let GlobalWireEvent::RuntimeActivity {
+        session_id,
+        running,
+        phase,
+        ..
+    } = &event
+    {
+        if !session_id.trim().is_empty() {
+            let status = phase.clone().unwrap_or_else(|| {
+                if *running {
+                    "running".to_string()
+                } else {
+                    "idle".to_string()
+                }
+            });
+            jeikcode_capabilities::session::view::global().set_activity(
+                session_id,
+                jeikcode_capabilities::session::view::ActivityView {
+                    running: *running,
+                    status,
+                    started_at: None,
+                    updated_at: 0,
+                },
+            );
+        }
+    }
     if let Ok(ev_json) = serde_json::to_string(&event) {
         let ws_frame: Arc<str> = Arc::from(format!(r#"{{"channel":"global","event":{ev_json}}}"#));
         let event_json: Arc<str> = Arc::from(ev_json);
@@ -5846,6 +5900,9 @@ pub fn publish_tasks_changed(session_id: &str) {
     if trimmed.is_empty() {
         return;
     }
+    // Refresh the shared Session View Authority first so TUI/WebUI observers
+    // receive the exact same revisioned task snapshot.
+    jeikcode_capabilities::session::view::publish_tasks_snapshot(trimmed);
     publish_global(GlobalWireEvent::TasksChanged {
         session_id: trimmed.to_string(),
     });
@@ -6825,6 +6882,23 @@ impl ReplayLog {
                     false
                 }
             }
+                // Queue snapshots are state documents, not append-only events. Keeping only
+            // the latest one prevents a refresh replay from re-applying an older list
+            // after the current `/chat/queue` snapshot has already landed.
+            ChatEvent::QueueUpdated { .. } => {
+                if let Some((prev_seq, prev)) = self
+                    .events
+                    .iter_mut()
+                    .rev()
+                    .find(|(_, candidate)| matches!(candidate, ChatEvent::QueueUpdated { .. }))
+                {
+                    *prev = event.clone();
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
             // 每 250ms 广播一次的 ModelPerfUpdate 与 ToolProgress 属于覆盖型状态遥测，原地合并避免塞爆重放队列
             ChatEvent::ModelPerfUpdate {
                 request_id,
@@ -7159,35 +7233,13 @@ pub(crate) fn fanout_chat_events_for_session(
                     // 中途转向已并入本轮：异地客户端即使没在看这个会话，也要把这条
                     // 提问写进它自己的本地画布缓存（切过去 / 冷启动时气泡已在）。
                     if let Some(sid) = current_sid.clone() {
-                        // The kernel folded these steers into persisted user
-                        // messages: retire their pending input rows by client id
-                        // and bind the kernel message id for later reconciliation.
-                        let pairs: Vec<(Option<String>, Option<String>)> = client_input_ids
-                            .iter()
-                            .cloned()
-                            .zip(inputs.iter().map(|input| input.message_id.clone()))
-                            .collect();
-                        let sid_mark = sid.clone();
-                        let pairs_mark = pairs.clone();
-                        let anchor_mark = anchor_message_id.clone();
-                        let _ = spawn_blocking_isolated(move || {
-                            let _ = jeikcode_capabilities::session::inputs::mark_promoted_with_anchor_global(
-                                &sid_mark,
-                                &pairs_mark,
-                                anchor_mark.as_deref(),
-                            );
-                        })
+                        settle_runtime_steer_fold(
+                            &sid,
+                            inputs,
+                            client_input_ids.clone(),
+                            anchor_message_id.clone(),
+                        )
                         .await;
-                        retire_folded_steers_from_queue(&sid, &pairs).await;
-                        publish_global(GlobalWireEvent::SteerFolded {
-                            session_id: sid,
-                            inputs: inputs
-                                .iter()
-                                .map(SteerFoldedInputWire::from_kernel)
-                                .collect(),
-                            client_input_ids: client_input_ids.clone(),
-                            anchor_message_id: anchor_message_id.clone(),
-                        });
                     }
                 }
                 ChatEvent::Done {
@@ -7596,11 +7648,13 @@ impl AppState {
             force_send: None,
         });
         let cloned_list = list.clone();
+        drop(writer);
         if let Some(path) = session_queue_file_path(&sid) {
             if let Ok(json_str) = serde_json::to_string_pretty(&cloned_list) {
                 let _ = tokio::fs::write(path, json_str).await;
             }
         }
+        let revision = bump_queue_revision(&sid).await;
         let value_items: Vec<serde_json::Value> = cloned_list
             .iter()
             .map(|item| serde_json::to_value(item).unwrap_or_default())
@@ -7611,12 +7665,16 @@ impl AppState {
                 ChatEvent::QueueUpdated {
                     session_id: sid.clone(),
                     items: value_items,
+                    revision,
                 },
             )
             .await;
         // 会话总线只覆盖“正Watch着这个会话”的客户端。正在看其它会话的实例
         // 也必须知道卡片变了，否则切过去时看到的是过期队列。
-        publish_global(GlobalWireEvent::QueueUpdated { session_id: sid });
+        publish_global(GlobalWireEvent::QueueUpdated {
+            session_id: sid.clone(),
+        });
+        refresh_session_view_steers(&sid).await;
     }
 }
 
@@ -10304,15 +10362,177 @@ async fn get_session_tasks(
         let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
         Some((server_now_ms.saturating_add(remaining_ms), step_secs))
     });
+    let configured_max_timeout_secs =
+        jeikcode_capabilities::tools::bash::command_max_timeout_secs();
+    // Keep the shared view authority aligned with the daemon's full runtime
+    // lookup (this is the authoritative source for both TUI and WebUI).
+    jeikcode_capabilities::session::view::global().set_tasks(
+        &session_id,
+        jeikcode_capabilities::session::view::TasksView {
+            items: tasks
+                .iter()
+                .map(|task| jeikcode_capabilities::session::view::TaskViewRow {
+                    task_id: task.task_id.clone(),
+                    kind: task.kind.as_str().to_string(),
+                    pid: task.pid,
+                    command: task.command.clone(),
+                    uptime_secs: 0,
+                    log_path: task.log_path.clone(),
+                    hard_limit_secs: task.hard_limit_secs,
+                    started_at_ms: task.started_at_ms,
+                })
+                .collect(),
+            configured_max_timeout_secs,
+            next_pulse_at_ms: pulse_schedule.map(|(at, _)| at),
+            pulse_interval_secs: pulse_schedule.map(|(_, step)| step),
+        },
+    );
 
     Json(SessionTasksResponse {
         tasks,
-        configured_max_timeout_secs: jeikcode_capabilities::tools::bash::command_max_timeout_secs(),
+        configured_max_timeout_secs,
         server_now_ms,
         next_pulse_at_ms: pulse_schedule.map(|(at, _)| at),
         pulse_interval_secs: pulse_schedule.map(|(_, step)| step),
     })
     .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SessionViewQuery {
+    #[serde(default)]
+    after_rev: Option<u64>,
+}
+
+/// Seed the shared view authority from durable ledgers + runtime status so a
+/// cold subscriber (refresh, new tab, TUI observer) sees one coherent document.
+async fn seed_session_view_from_state(state: &AppState, session_id: &str) {
+    jeikcode_capabilities::session::view::publish_todo_snapshot(session_id);
+    jeikcode_capabilities::session::view::publish_tasks_snapshot(session_id);
+    {
+        let _claim_guard = queue_claim_lock_for_session(session_id).lock().await;
+        ensure_session_queue_loaded(session_id).await;
+    }
+    refresh_session_view_steers(session_id).await;
+    let (chat_active, chat_status, chat_started_at) = state
+        .active_chats
+        .runtime_status_for_session(session_id)
+        .await;
+    let ext = collect_session_external_runtime(session_id);
+    let running = chat_active || ext.is_running();
+    let status = chat_status
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if ext.compaction_phase_started_at.is_some() {
+                "compacting".to_string()
+            } else if ext.sleep_phase_started_at.is_some() {
+                "sleeping".to_string()
+            } else if running {
+                "running".to_string()
+            } else {
+                "idle".to_string()
+            }
+        });
+    jeikcode_capabilities::session::view::global().set_activity(
+        session_id,
+        jeikcode_capabilities::session::view::ActivityView {
+            running,
+            status,
+            started_at: chat_started_at,
+            updated_at: 0,
+        },
+    );
+}
+
+/// GET /sessions/:id/view — unified snapshot + delta stream for TUI/WebUI.
+async fn session_view_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(_q): Query<SessionViewQuery>,
+) -> axum::response::Response {
+    let session_id = id.trim().to_string();
+    if session_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session_id is required",
+            })),
+        )
+            .into_response();
+    }
+    seed_session_view_from_state(&state, &session_id).await;
+    let auth = jeikcode_capabilities::session::view::global();
+    let (snapshot, mut rx) = auth.subscribe_with_snapshot(&session_id);
+    let snapshot_json = {
+        let mut value = serde_json::to_value(&snapshot).unwrap_or_default();
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "type".to_string(),
+                serde_json::Value::String("view_snapshot".to_string()),
+            );
+        }
+        value.to_string()
+    };
+    let (sse_tx, sse_rx) = mpsc::channel::<Arc<str>>(256);
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(delta) => {
+                    if delta.session_id != session_id {
+                        continue;
+                    }
+                    let mut value = serde_json::to_value(&delta).unwrap_or_default();
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert(
+                            "type".to_string(),
+                            serde_json::Value::String("view_delta".to_string()),
+                        );
+                    }
+                    if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let snapshot = auth.snapshot(&session_id);
+                    let mut value = serde_json::to_value(&snapshot).unwrap_or_default();
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert(
+                            "type".to_string(),
+                            serde_json::Value::String("view_snapshot".to_string()),
+                        );
+                    }
+                    if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let head_stream = futures::stream::once(async move {
+        Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(snapshot_json))
+    });
+    let live_stream = tokio_stream::wrappers::ReceiverStream::new(sse_rx).map(|json| {
+        Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(json.as_ref()))
+    });
+    let stream = head_stream.chain(live_stream);
+    let mut resp = Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 /// POST /tasks/:id/kill - 终止单个活跃后台任务并广播 `tasks_changed` 失效信号。
@@ -14242,9 +14462,11 @@ async fn clear_session_queue_completely(session_id: &str) {
     if let Some(path) = session_queue_claims_path(session_id) {
         let _ = tokio::fs::remove_file(path).await;
     }
+    drop(_claim_guard);
     publish_global(GlobalWireEvent::QueueUpdated {
         session_id: session_id.to_string(),
     });
+    refresh_session_view_steers(session_id).await;
 }
 
 /// POST /projects/sidebar/purge - Hide a project and asynchronously purge all its sessions,
@@ -17197,6 +17419,25 @@ pub enum ChatEvent {
     QueueUpdated {
         session_id: String,
         items: Vec<serde_json::Value>,
+        #[serde(default)]
+        revision: u64,
+    },
+    /// A steer was admitted by another view and waits to fold into the turn.
+    #[serde(rename = "steer_pending")]
+    SteerPending {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_input_id: Option<String>,
+    },
+    /// A pending steer was withdrawn before folding.
+    #[serde(rename = "steer_cancelled")]
+    SteerCancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_input_id: Option<String>,
     },
     /// Authoritative message mutation in history (rewrite, delete, truncate).
     /// Emitted over the fan-out bus to notify all active tabs of incremental diffs.
@@ -17867,6 +18108,10 @@ async fn chat_steer_cancel(
         },
     )
     .await;
+    refresh_session_view_steers(&resolved_sid).await;
+    if resolved_sid != req.session_id {
+        refresh_session_view_steers(&req.session_id).await;
+    }
 
     (
         StatusCode::OK,
@@ -22943,10 +23188,27 @@ fn project_registry_event_to_chat(
                 timestamps: Vec::new(),
                 anchor_message_id,
             }],
-            SessionViewEvent::SteerPending { .. }
-            | SessionViewEvent::SteerCancelled { .. }
-            | SessionViewEvent::RequestResolved { .. }
-            | SessionViewEvent::CommandOutput(_) => Vec::new(),
+            SessionViewEvent::SteerPending {
+                text,
+                display_text,
+                client_input_id,
+                ..
+            } => vec![ChatEvent::SteerPending {
+                text,
+                display_text,
+                client_input_id,
+            }],
+            SessionViewEvent::SteerCancelled {
+                text,
+                display_text,
+                client_input_id,
+            } => vec![ChatEvent::SteerCancelled {
+                text: text.or(display_text),
+                client_input_id,
+            }],
+            SessionViewEvent::RequestResolved { .. } | SessionViewEvent::CommandOutput(_) => {
+                Vec::new()
+            }
         };
     }
     let Some(runtime) = sequenced.runtime else {
@@ -23009,12 +23271,29 @@ fn project_registry_event_to_chat(
     }
 }
 
+fn registry_watch_cursors() -> &'static std::sync::Mutex<HashMap<String, (u64, u64)>> {
+    static CURSORS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u64, u64)>>> =
+        std::sync::OnceLock::new();
+    CURSORS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn record_registry_watch_cursor(session_id: &str, registry_seq: u64, watch_seq: u64) {
+    let mut guard = registry_watch_cursors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard.insert(session_id.to_string(), (registry_seq, watch_seq));
+}
+
 /// Attach `/chat/watch` to a runtime owned by another view (TUI / hub).
 /// Returns the projected in-flight replay head and whether a turn is running.
 async fn attach_registry_chat_watch(
     state: &AppState,
     session_id: &str,
     tx: mpsc::UnboundedSender<(u64, ChatEvent)>,
+    after_seq: Option<u64>,
 ) -> Option<(Vec<(u64, ChatEvent)>, bool)> {
     let handle = crate::native_live::existing_runner_handle(session_id)?;
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
@@ -23027,11 +23306,28 @@ async fn attach_registry_chat_watch(
         .subscribe_or_empty(&session_id.to_string(), working_dir, None)
         .ok()?;
     let running = registry_watch_turn_active(&handle);
+    // Honor the client watch cursor: if the reconnect names the exact watch seq
+    // we last produced for this session, skip registry events already covered.
+    let skip_through_registry_seq = after_seq.and_then(|after| {
+        let guard = registry_watch_cursors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard
+            .get(session_id)
+            .copied()
+            .filter(|(_, watch_seq)| *watch_seq == after)
+            .map(|(reg_seq, _)| reg_seq)
+    });
     let mut projector = ChatRuntimeProjector::default();
     let mut replay_head = Vec::new();
     for sequenced in replay {
+        let registry_seq = sequenced.sequence;
+        if skip_through_registry_seq.is_some_and(|skip| registry_seq <= skip) {
+            continue;
+        }
         for chat_event in project_registry_event_to_chat(&mut projector, session_id, sequenced) {
             let seq = state.active_chats.next_session_frame_seq(session_id).await;
+            record_registry_watch_cursor(session_id, registry_seq, seq);
             replay_head.push((seq, chat_event));
         }
     }
@@ -23041,6 +23337,7 @@ async fn attach_registry_chat_watch(
         loop {
             match rx.recv().await {
                 Ok(sequenced) => {
+                    let registry_seq = sequenced.sequence;
                     let mut terminal = false;
                     for chat_event in
                         project_registry_event_to_chat(&mut projector, &sid, sequenced)
@@ -23050,6 +23347,7 @@ async fn attach_registry_chat_watch(
                             ChatEvent::Done { .. } | ChatEvent::Error { .. } | ChatEvent::Stopped
                         );
                         let seq = chats.next_session_frame_seq(&sid).await;
+                        record_registry_watch_cursor(&sid, registry_seq, seq);
                         if tx.send((seq, chat_event)).is_err() {
                             return;
                         }
@@ -23246,8 +23544,13 @@ async fn prepare_chat_watch(
                     // No /chat operation owns this session. If a TUI / shared
                     // runtime is live here, relay its turn through the same
                     // ChatEvent wire instead of waiting for a /chat admit.
-                    if let Some((head, running_now)) =
-                        attach_registry_chat_watch(state, &session_id, tx.clone()).await
+                    if let Some((head, running_now)) = attach_registry_chat_watch(
+                        state,
+                        &session_id,
+                        tx.clone(),
+                        q.after_seq.filter(|v| *v >= 0).map(|v| v as u64),
+                    )
+                    .await
                     {
                         replay_head.extend(head);
                         handshake.push(chat_watch_state_json(&session_id, running_now));
@@ -23287,8 +23590,13 @@ async fn prepare_chat_watch(
                 spawn_chat_watch_bus_pump(session_id.clone(), bus_rx, tx);
             }
             WatchOutcome::Standby => {
-                if let Some((head, running_now)) =
-                    attach_registry_chat_watch(state, &session_id, tx.clone()).await
+                if let Some((head, running_now)) = attach_registry_chat_watch(
+                    state,
+                    &session_id,
+                    tx.clone(),
+                    q.after_seq.filter(|v| *v >= 0).map(|v| v as u64),
+                )
+                .await
                 {
                     replay_head.extend(head);
                     handshake.push(chat_watch_state_json(&session_id, running_now));
@@ -24271,7 +24579,11 @@ async fn retire_folded_steers_from_queue(
     if queue_changed {
         bump_queue_revision(sid).await;
         persist_session_queue(sid).await;
+        publish_global(GlobalWireEvent::QueueUpdated {
+            session_id: sid.to_string(),
+        });
     }
+    refresh_session_view_steers(sid).await;
 }
 
 /// Try to take ownership of one card. `has_payload` covers a card the server
@@ -24334,6 +24646,7 @@ async fn broadcast_queue_snapshot(
     session_id: &str,
     items: &[QueuedMessageItem],
 ) {
+    let revision = queue_revision(session_id).await;
     if let Some(chats) = active_chats {
         let value_items: Vec<serde_json::Value> = items
             .iter()
@@ -24345,6 +24658,7 @@ async fn broadcast_queue_snapshot(
                 ChatEvent::QueueUpdated {
                     session_id: session_id.to_string(),
                     items: value_items,
+                    revision,
                 },
             )
             .await;
@@ -24352,6 +24666,177 @@ async fn broadcast_queue_snapshot(
     publish_global(GlobalWireEvent::QueueUpdated {
         session_id: session_id.to_string(),
     });
+}
+
+/// Publish the authoritative steer/queue view for `session_id` into the shared
+/// Session View Authority consumed by both TUI and WebUI.
+async fn refresh_session_view_steers(session_id: &str) {
+    let sid = session_id.trim().to_string();
+    if sid.is_empty() {
+        return;
+    }
+    let (queue_items, queue_rev) = {
+        let map = get_session_queues_map().await;
+        let reader = map.read().await;
+        let items = reader.get(&sid).cloned().unwrap_or_default();
+        drop(reader);
+        let rev = queue_revision(&sid).await;
+        (items, rev)
+    };
+    let sid_inputs = sid.clone();
+    let inputs = spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::inputs::list_global(&sid_inputs)
+    })
+    .await
+    .unwrap_or_default();
+    let queue: Vec<serde_json::Value> = queue_items
+        .iter()
+        .filter_map(|item| serde_json::to_value(item).ok())
+        .collect();
+    let pending = inputs
+        .into_iter()
+        .filter(|input| {
+            input.delivery == "steer" && matches!(input.status.as_str(), "admitted" | "submitted")
+        })
+        .map(
+            |input| jeikcode_capabilities::session::view::PendingSteerItem {
+                client_input_id: Some(input.id.clone()),
+                message_id: input.message_id,
+                text: input.text,
+                display_text: None,
+                status: input.status,
+                created_at: input.created_at,
+            },
+        )
+        .collect();
+    jeikcode_capabilities::session::view::global().set_steers(
+        &sid,
+        jeikcode_capabilities::session::view::SteersView {
+            queue,
+            queue_revision: queue_rev,
+            pending,
+        },
+    );
+}
+
+/// One fold can be observed through several observer paths (ChatEvent fanout,
+/// LiveViewHub, TUI event loop). Only the first caller broadcasts the global
+/// fold; ledger/queue settlement itself is idempotent.
+fn claim_steer_fold_broadcast(session_id: &str, keys: &[String]) -> bool {
+    static CLAIMED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let mut guard = CLAIMED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if guard.len() > 4096 {
+        guard.clear();
+    }
+    if keys.is_empty() {
+        return true;
+    }
+    let mut newly = false;
+    for key in keys {
+        if key.is_empty() {
+            continue;
+        }
+        if guard.insert(format!("{session_id}\x1f{key}")) {
+            newly = true;
+        }
+    }
+    newly
+}
+
+/// Single writer for the post-fold steer lifecycle, shared by `/chat` fanout,
+/// the live hub and TUI-owned runtimes:
+/// mark the durable SessionInput rows promoted with their anchor, retire the
+/// queue cards server-side, notify other views once, and refresh the shared
+/// view state.
+pub async fn settle_runtime_steer_fold(
+    session_id: &str,
+    inputs: &[jeikcode_kernel::event::SteeredInput],
+    client_input_ids: Vec<Option<String>>,
+    anchor_message_id: Option<String>,
+) {
+    let sid = session_id.trim().to_string();
+    if sid.is_empty() || inputs.is_empty() {
+        return;
+    }
+    let effective_ids: Vec<Option<String>> = inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, input)| {
+            client_input_ids
+                .get(idx)
+                .cloned()
+                .flatten()
+                .or_else(|| input.message_id.clone())
+        })
+        .collect();
+    let pairs: Vec<(Option<String>, Option<String>)> = effective_ids
+        .iter()
+        .cloned()
+        .zip(inputs.iter().map(|input| input.message_id.clone()))
+        .collect();
+    let sid_mark = sid.clone();
+    let pairs_mark = pairs.clone();
+    let anchor_mark = anchor_message_id.clone();
+    let _ = spawn_blocking_isolated(move || {
+        let _ = jeikcode_capabilities::session::inputs::mark_promoted_with_anchor_global(
+            &sid_mark,
+            &pairs_mark,
+            anchor_mark.as_deref(),
+        );
+    })
+    .await;
+    retire_folded_steers_from_queue(&sid, &pairs).await;
+    let keys: Vec<String> = effective_ids
+        .iter()
+        .flatten()
+        .cloned()
+        .chain(inputs.iter().filter_map(|input| input.message_id.clone()))
+        .collect();
+    if claim_steer_fold_broadcast(&sid, &keys) {
+        publish_global(GlobalWireEvent::SteerFolded {
+            session_id: sid.clone(),
+            inputs: inputs
+                .iter()
+                .map(SteerFoldedInputWire::from_kernel)
+                .collect(),
+            client_input_ids: effective_ids,
+            anchor_message_id,
+        });
+    }
+    refresh_session_view_steers(&sid).await;
+}
+
+/// Fire-and-forget wrapper for sync/observer call sites (hub, TUI event loop).
+pub fn spawn_runtime_steer_settlement(
+    session_id: String,
+    inputs: Vec<jeikcode_kernel::event::SteeredInput>,
+    client_input_ids: Vec<Option<String>>,
+    anchor_message_id: Option<String>,
+) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            settle_runtime_steer_fold(&session_id, &inputs, client_input_ids, anchor_message_id)
+                .await;
+        });
+    } else {
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(settle_runtime_steer_fold(
+                    &session_id,
+                    &inputs,
+                    client_input_ids,
+                    anchor_message_id,
+                ));
+            }
+        });
+    }
 }
 
 async fn update_chat_queue_steer_state_with_chats(
@@ -24371,6 +24856,7 @@ async fn update_chat_queue_steer_state_with_chats(
     let claims = load_effective_queue_claims(sid).await;
     if claims.iter().any(|claimed| claimed == cid) {
         drop(guard);
+        refresh_session_view_steers(sid).await;
         return;
     }
     let map = get_session_queues_map().await;
@@ -24391,6 +24877,7 @@ async fn update_chat_queue_steer_state_with_chats(
     if let Some(items) = updated_items {
         broadcast_queue_snapshot(active_chats, sid, &items).await;
     }
+    refresh_session_view_steers(sid).await;
 }
 
 #[allow(dead_code)]
@@ -24462,6 +24949,7 @@ async fn reconcile_stale_steer_queue(session_id: &str) {
             session_id: session_id.to_string(),
         });
     }
+    refresh_session_view_steers(session_id).await;
 }
 
 /// Startup recovery: no turn can be active before the listener is up, so every
@@ -24608,6 +25096,7 @@ async fn update_chat_queue(
             // 广播放在锁外：同时推当前会话流（零延迟同步转向/队列状态）与全局失效通道。
             broadcast_queue_snapshot(Some(&state.active_chats), &sid, &items).await;
         }
+        refresh_session_view_steers(&sid).await;
         return Json(serde_json::json!({ "success": true, "revision": revision })).into_response();
     }
     Json(serde_json::json!({ "success": true, "revision": 0 })).into_response()
@@ -24650,6 +25139,7 @@ async fn claim_chat_queue(Json(req): Json<ChatQueueClaimRequest>) -> impl IntoRe
     publish_global(GlobalWireEvent::QueueUpdated {
         session_id: sid.clone(),
     });
+    refresh_session_view_steers(&sid).await;
     Json(serde_json::json!({ "claimed": true, "revision": revision })).into_response()
 }
 
@@ -24697,6 +25187,7 @@ async fn release_chat_queue(Json(req): Json<ChatQueueReleaseRequest>) -> impl In
             session_id: sid.clone(),
         });
     }
+    refresh_session_view_steers(&sid).await;
     Json(serde_json::json!({ "released": true, "revision": revision })).into_response()
 }
 
@@ -24827,6 +25318,79 @@ mod chat_queue_tests {
         ));
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].kind, "steering");
+    }
+
+    #[test]
+    fn shared_runtime_steer_fold_settles_ledger_queue_and_view_authority() {
+        let _guard = crate::jeikcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(dir.path());
+        let sid = format!("shared-steer-settle-{}", uuid::Uuid::new_v4());
+        let cid = "cid-shared-1".to_string();
+        jeikcode_capabilities::session::inputs::clear_global(&sid);
+        let mut input = jeikcode_capabilities::session::SessionInput {
+            id: cid.clone(),
+            seq: 0,
+            session_id: sid.clone(),
+            delivery: "steer".into(),
+            status: "admitted".into(),
+            text: "go".into(),
+            images: Vec::new(),
+            created_at: 1,
+            message_id: None,
+            operation_id: None,
+            anchor_message_id: None,
+            turn_id: None,
+        };
+        jeikcode_capabilities::session::inputs::append_global(&mut input).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let card = QueuedMessageItem {
+                id: serde_json::Value::String(cid.clone()),
+                client_input_id: Some(cid.clone()),
+                text: "go".into(),
+                context_references: Vec::new(),
+                reference_labels: Vec::new(),
+                images: None,
+                kind: "steer".into(),
+                approval_mode: None,
+                created_at: None,
+                force_send: None,
+            };
+            update_chat_queue_steer_state_with_chats(None, &sid, &cid, "steer", Some(card)).await;
+            let inputs = vec![jeikcode_kernel::event::SteeredInput {
+                text: "go".into(),
+                images: Vec::new(),
+                message_id: Some("kernel-msg-1".into()),
+                display_text: Some("go".into()),
+            }];
+            settle_runtime_steer_fold(
+                &sid,
+                &inputs,
+                vec![Some(cid.clone())],
+                Some("anchor-1".into()),
+            )
+            .await;
+            let row = find_session_input_async(&sid, &cid)
+                .await
+                .expect("durable input row");
+            assert_eq!(row.status, "promoted");
+            assert_eq!(row.message_id.as_deref(), Some("kernel-msg-1"));
+            assert_eq!(row.anchor_message_id.as_deref(), Some("anchor-1"));
+            let map = get_session_queues_map().await;
+            let remaining = map.read().await.get(&sid).cloned().unwrap_or_default();
+            assert!(
+                remaining.is_empty(),
+                "folded steer must retire the queue card"
+            );
+            let view = jeikcode_capabilities::session::view::global().snapshot(&sid);
+            assert!(view.steers.value.pending.is_empty());
+            assert!(view.steers.value.queue.is_empty());
+        });
+        jeikcode_capabilities::session::inputs::clear_global(&sid);
+        jeikcode_capabilities::session::view::global().clear_session(&sid);
     }
 
     /// 全局 `steer_folded` 只带轻量字段：图片本体（可能是一整张 base64）
@@ -30406,6 +30970,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/sessions/:id/messages", post(append_session_messages))
         .route("/sessions/:id/seen", post(mark_session_seen))
         .route("/sessions/:id/tasks", get(get_session_tasks))
+        .route("/sessions/:id/view", get(session_view_stream))
         .route("/tasks/:id/kill", post(kill_session_task))
         .route("/tasks/:id/log", get(get_session_task_log))
         .route(

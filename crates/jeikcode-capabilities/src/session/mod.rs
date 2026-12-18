@@ -44,6 +44,7 @@ pub mod tool_metrics;
 pub mod transcript;
 mod usage_provider;
 pub mod user_wrap;
+pub mod view;
 #[cfg(feature = "tools")]
 pub use crate::tools::write_state::WriteStateHook;
 pub use context::SessionContextHook;
