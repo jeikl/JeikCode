@@ -6,8 +6,9 @@
 //! unconditionally excluded from ambient searches (reported only as a path-free lower-bound
 //! count + rule source); explicit `read` on a target file goes through `SensitivePathGate`.
 //! Smart-case when `case_insensitive` is omitted (insensitive unless the pattern has
-//! an uppercase letter); `true`/`false` force the mode. Regex mode treats a bare `{`
-//! as a literal (PCRE / GNU ERE semantics); other invalid patterns fail explicitly.
+//! an uppercase letter); `true`/`false` force the mode. Regex is the default and treats
+//! a bare `{` as a literal (PCRE / GNU ERE semantics); other invalid patterns fail
+//! explicitly. `literal=true` opts into exact-text search.
 //! A `path` pointing at a single file ignores `glob`/`type`
 //! so models that pass both do not get a spurious "0 files searched".
 
@@ -25,7 +26,7 @@ use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use grep::matcher::Matcher as _;
 use grep::regex::{RegexMatcher, RegexMatcherBuilder};
-use grep::searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use grep::searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -34,13 +35,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const DEFAULT_MAX_RESULTS: usize = 200;
-const DEFAULT_CONTEXT: usize = 0;
-const MAX_CONTEXT: usize = 10;
+const DEFAULT_MAX_RESULTS: usize = 100;
 const DEFAULT_DISPLAY_LINE_CHARS: usize = 1000;
-/// Hard upper cap on `max_results` — bounds the in-memory result buffer even if a
-/// caller sends an enormous value.
+/// Hard upper cap on `limit` for file-list/count modes — bounds the in-memory
+/// result buffer even if a caller sends an enormous value.
 const MAX_RESULTS_CAP: usize = 10_000;
+/// Content-mode hard cap (matches peer ripgrep wrappers: 2,000 lines).
+const CONTENT_MAX_RESULTS_CAP: usize = 2_000;
 /// Per-file heap cap for the searcher's line buffer. Without it the searcher would
 /// grow the buffer to hold the LONGEST single line — a multi-MB minified bundle or a
 /// one-line giant log would still buffer whole and OOM a small machine. Past this, the
@@ -50,7 +51,7 @@ const MAX_LINE_BUF_BYTES: usize = 10 * 1024 * 1024;
 
 /// N3 自适应双模默认直通门槛（未知窗口按 256K 锚点：40 KiB；绑定窗口后动态）。
 pub const DEFAULT_INLINE_OUTPUT_BYTES: usize = 40 * 1024;
-/// 单文件或显式 `context` 窗口模式的硬字节上限（未知窗口按 256K 锚点：50 KiB）。
+/// 单文件或非降级分支的硬字节上限（未知窗口按 256K 锚点：50 KiB）。
 const DEFAULT_HARD_OUTPUT_BYTES: usize = 50 * 1024;
 
 #[derive(Clone)]
@@ -152,12 +153,15 @@ struct Args {
     pattern: String,
     #[serde(default)]
     path: Option<String>,
-    #[serde(default, alias = "head_limit", deserialize_with = "lenient_usize")]
-    max_results: Option<usize>,
+    #[serde(
+        default,
+        alias = "max_results",
+        alias = "head_limit",
+        deserialize_with = "lenient_usize"
+    )]
+    limit: Option<usize>,
     #[serde(default, deserialize_with = "lenient_usize")]
     offset: Option<usize>,
-    #[serde(default, alias = "-C", deserialize_with = "lenient_usize")]
-    context: Option<usize>,
     /// File-name glob (`*.rs`, `*.{ts,tsx}`, `src/**/*.go`). Ripgrep-style:
     /// a pattern with no `/` matches at any depth.
     #[serde(default)]
@@ -172,8 +176,12 @@ struct Args {
         deserialize_with = "lenient_bool"
     )]
     case_insensitive: Option<bool>,
+    /// Legacy exact-text switch kept for silent wire compatibility:
+    /// `is_regex=false` means literal search; the new schema advertises `literal`.
     #[serde(default, alias = "regex", deserialize_with = "lenient_bool")]
     is_regex: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    literal: Option<bool>,
     #[serde(
         default,
         alias = "word",
@@ -402,14 +410,32 @@ fn has_regex_indicators(p: &str) -> bool {
             && (p.contains("0-9") || p.contains("a-z") || p.contains("A-Z")))
 }
 
-/// 字面量搜索零命中、pattern 里带 `.` / `{` / `}` 这类「既像正则又像普通文本」的
-/// 歧义字符、且不含任何显式正则特征时，附加一行引导（绝不自动按正则重试——
-/// 单个点号必须按字面量处理，避免 v1.2.3 / file.txt 这类模式被误判）。
-fn literal_metachar_hint(p: &str) -> Option<&'static str> {
+/// 零命中且 pattern 带 `.` / `{` / `}` 这类「既像正则又像普通文本」的歧义字符、
+/// 且不含任何显式正则复合特征时，附加一行语法切换引导（绝不自动改变语义）。
+fn syntax_metachar_hint(p: &str, literal_mode: bool) -> Option<&'static str> {
     if has_regex_indicators(p) || !(p.contains('.') || p.contains('{') || p.contains('}')) {
         return None;
     }
-    Some("[grep: exact-text search — `.` / `{` / `}` are literal characters here. Retry with is_regex=true for regex semantics.]")
+    if literal_mode {
+        Some("[grep: literal search — `.` / `{` / `}` are literal characters here. Retry with literal=false for regex semantics.]")
+    } else {
+        Some("[grep: regex search — `.` / `{` / `}` are regex syntax here. Retry with literal=true for exact-text search.]")
+    }
+}
+
+/// 零命中兜底：模型偶发把 pattern 包成 `` `foo` `` / `"foo"` / `'foo'`。
+/// 仅在首轮 0 命中时剥离一层成对包裹重试，不改变首轮语义。
+fn strip_wrapping_quotes(p: &str) -> Option<&str> {
+    let first = p.chars().next()?;
+    let last = p.chars().last()?;
+    if first != last || !matches!(first, '`' | '"' | '\'') {
+        return None;
+    }
+    let inner = &p[first.len_utf8()..p.len() - last.len_utf8()];
+    if inner.is_empty() || inner.contains(first) {
+        return None;
+    }
+    Some(inner)
 }
 
 fn file_type_to_glob(t: &str) -> String {
@@ -455,7 +481,7 @@ impl Tool for GrepTool {
         "grep"
     }
     fn description(&self) -> &str {
-        "Search file contents by literal text or regex (smart-case by default). Respects .gitignore/.codegraphignore and skips sensitive paths; broad matches return a count table, samples, and an artifact:// handle."
+        "Search file contents by regex or literal text (smart-case). Respects .gitignore/.codegraphignore and skips sensitive paths; broad results return a summary + artifact:// handle. Use read for context."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -463,7 +489,7 @@ impl Tool for GrepTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Text or regex pattern (smart-case by default)."
+                    "description": "Regex pattern (smart-case); escape metacharacters or set literal=true for exact text."
                 },
                 "path": {
                     "type": "string",
@@ -480,34 +506,39 @@ impl Tool for GrepTool {
                     "default": "content",
                     "description": "Output mode: 'content', 'files_with_matches', or 'count'."
                 },
-                "context": {
+                "limit": {
                     "type": "integer",
-                    "description": "Context lines before and after each match."
-                },
-                "max_results": {
-                    "type": "integer",
-                    "default": 200,
-                    "description": "Maximum matching lines or files to return (default 200). Over-budget content becomes a file-distribution summary with an artifact:// handle."
+                    "default": 100,
+                    "description": "Maximum matching lines or files to return (default 100; content cap 2000)."
                 },
                 "offset": {
                     "type": "integer",
                     "default": 0,
-                    "description": "Skip N leading matches before returning results (default 0; use the next offset from the previous result)."
+                    "description": "Skip N leading matches (default 0); use the previous result's next offset to page."
                 },
-                "is_regex": {
+                "literal": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Treat pattern as a regex (default false)."
+                    "description": "Treat pattern as literal text instead of a regex."
+                },
+                "case_insensitive": {
+                    "type": "boolean",
+                    "description": "Force case-insensitive (true) or case-sensitive (false); omit for smart-case."
                 },
                 "include_ignored": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include non-sensitive paths filtered by .gitignore/.codegraphignore."
+                    "description": "Include non-sensitive ignored paths; sensitive paths are never included."
                 },
                 "priority": super::priority_schema_property()
             },
             "required": ["pattern"]
         })
+    }
+    /// grep self-caps its output (adaptive inline/byte budget + artifact spill), so
+    /// skip the generic ArtifactMiddleware fold / kernel re-cap to avoid double-fold.
+    fn never_truncate_result(&self) -> bool {
+        true
     }
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
@@ -541,17 +572,16 @@ impl Tool for GrepTool {
             }
         };
         let root_is_file = root_meta.is_file();
-        let offset = a.offset.unwrap_or(0).min(MAX_RESULTS_CAP.saturating_sub(1));
-        let requested_max = a
-            .max_results
-            .unwrap_or(DEFAULT_MAX_RESULTS)
-            .clamp(1, MAX_RESULTS_CAP);
-        let max = requested_max.saturating_add(offset).min(MAX_RESULTS_CAP);
+        let output_mode = a.output_mode;
+        let mode_cap = match output_mode {
+            OutputMode::Content => CONTENT_MAX_RESULTS_CAP,
+            OutputMode::FilesWithMatches | OutputMode::Count => MAX_RESULTS_CAP,
+        };
+        let offset = a.offset.unwrap_or(0).min(mode_cap.saturating_sub(1));
+        let requested_max = a.limit.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, mode_cap);
+        let max = requested_max.saturating_add(offset).min(mode_cap);
         let display_line_chars = self.effective_display_line_chars();
         let hard_budget_bytes = self.effective_hard_budget_bytes();
-        let context_lines = a.context.unwrap_or(DEFAULT_CONTEXT).min(MAX_CONTEXT);
-        let before_ctx = context_lines;
-        let after_ctx = context_lines;
         let effective_glob = a
             .glob
             .as_deref()
@@ -597,7 +627,13 @@ impl Tool for GrepTool {
         let is_case_insensitive = a
             .case_insensitive
             .unwrap_or_else(|| !a.pattern.chars().any(|c| c.is_uppercase()));
-        let explicit_regex = a.is_regex.unwrap_or(false);
+        // Regex is the default. `literal=true` opts into exact text; the legacy
+        // `is_regex` switch stays silently compatible (false => literal).
+        let literal_mode = match (a.literal, a.is_regex) {
+            (Some(literal), _) => literal,
+            (None, Some(is_regex)) => !is_regex,
+            (None, None) => false,
+        };
         let word_bounded = a.word_match.unwrap_or(false);
         let make_pat = move |raw: &str, is_escaped: bool| -> String {
             if word_bounded {
@@ -611,20 +647,7 @@ impl Tool for GrepTool {
             }
         };
 
-        let initial_matcher = if explicit_regex {
-            let pat = make_pat(&a.pattern, false);
-            // 花括号宽容构建：`.sidebar {` / `function foo() {` 里的裸 `{` 仍按字面量
-            // 处理，保住 `.`、`.*` 等真实正则语义；其余无效正则语法直接报错。
-            match build_regex_lenient(&pat, is_case_insensitive) {
-                Ok(m) => m,
-                Err(e) => {
-                    return err(format!(
-                        "grep: invalid regex '{}': {e} (use default is_regex=false for literal text search)",
-                        a.pattern
-                    ))
-                }
-            }
-        } else {
+        let initial_matcher = if literal_mode {
             let esc = regex::escape(&a.pattern);
             let pat = make_pat(&esc, true);
             match RegexMatcherBuilder::new()
@@ -633,6 +656,19 @@ impl Tool for GrepTool {
             {
                 Ok(m) => m,
                 Err(e) => return err(format!("grep: invalid pattern '{}': {e}", a.pattern)),
+            }
+        } else {
+            let pat = make_pat(&a.pattern, false);
+            // 花括号宽容构建：`.sidebar {` / `function foo() {` 里的裸 `{` 仍按字面量
+            // 处理，保住 `.`、`.*` 等真实正则语义；其余无效正则语法直接报错。
+            match build_regex_lenient(&pat, is_case_insensitive) {
+                Ok(m) => m,
+                Err(e) => {
+                    return err(format!(
+                        "grep: invalid regex '{}': {e} (use literal=true for exact text search)",
+                        a.pattern
+                    ))
+                }
             }
         };
 
@@ -645,7 +681,6 @@ impl Tool for GrepTool {
         let display_path = raw.clone();
         let search_secs = effective_search_timeout_secs(&root, &ctx.working_dir);
         let deadline = Instant::now() + Duration::from_secs(search_secs);
-        let output_mode = a.output_mode;
         let include_ignored = a.include_ignored;
         // C5 + N4②：`include_logs` 并入 `include_ignored`，且显式指向日志目录/文件或 `glob="*.log"` 自动穿透。
         let root_targets_logs = root
@@ -665,8 +700,6 @@ impl Tool for GrepTool {
                 &root,
                 &initial_matcher,
                 max,
-                before_ctx,
-                after_ctx,
                 output_mode,
                 &base,
                 glob_filter.as_ref(),
@@ -677,32 +710,88 @@ impl Tool for GrepTool {
                 display_line_chars,
             );
 
-            // 零额外交互静默自愈：若默认字面量搜索 0 匹配（lines 为空）且处于字面量模式（!explicit_regex），
-            // 启动分层递进自愈机制：
-            // 1. 优先尝试「去转义字面量重试」：模型常在字面量搜索中防卫性转义元字符（如 \.register\(、items\[0\]），
-            //    剥离反斜杠转义后按字面量重新搜索，既精准又消除正则元字符副作用；
-            // 2. 若仍未匹配，且具有明显正则表达式复合语法特征（如 .*、\s+、\d+、| 等），
-            //    尝试作为「原生正则表达式」重试，实现免翻车救活。
-            if result.0.is_empty()
-                && !result.4.cancelled
-                && !explicit_regex
-                && Instant::now() < deadline
-            {
-                if has_escaped_punctuation(&search_pattern) {
-                    let unescaped = unescape_punctuation_escapes(&search_pattern);
-                    if unescaped != search_pattern {
-                        let esc = regex::escape(&unescaped);
+            // 零命中兜底（绝不改变首轮语义）：
+            // 1. pattern 被成对反引号/引号包裹时，剥离外层重试一次；
+            // 2. 字面量模式（literal=true 或旧 is_regex=false）下：
+            //    a) 防卫性转义标点（\.register\( / items\[0\]）→ 去转义字面量重试；
+            //    b) 带明显正则复合特征（.* / \s+ / \d+ / | 等）→ 正则重试自愈。
+            if result.0.is_empty() && !result.4.cancelled && Instant::now() < deadline {
+                if let Some(inner) = strip_wrapping_quotes(&search_pattern) {
+                    let retry_matcher = if literal_mode {
+                        let esc = regex::escape(inner);
                         let pat = make_pat(&esc, true);
-                        if let Ok(retry_matcher) = RegexMatcherBuilder::new()
+                        RegexMatcherBuilder::new()
                             .case_insensitive(is_case_insensitive)
                             .build(&pat)
-                        {
+                            .ok()
+                    } else {
+                        build_regex_lenient(&make_pat(inner, false), is_case_insensitive).ok()
+                    };
+                    if let Some(retry_matcher) = retry_matcher {
+                        let retry_res = search(
+                            &root,
+                            &retry_matcher,
+                            max,
+                            output_mode,
+                            &base,
+                            glob_filter.as_ref(),
+                            include_ignored,
+                            include_logs,
+                            deadline,
+                            Some(&cancel),
+                            display_line_chars,
+                        );
+                        if !retry_res.0.is_empty() {
+                            result = retry_res;
+                        }
+                    }
+                }
+
+                if result.0.is_empty() && literal_mode && Instant::now() < deadline {
+                    if has_escaped_punctuation(&search_pattern) {
+                        let unescaped = unescape_punctuation_escapes(&search_pattern);
+                        if unescaped != search_pattern {
+                            let esc = regex::escape(&unescaped);
+                            let pat = make_pat(&esc, true);
+                            if let Ok(retry_matcher) = RegexMatcherBuilder::new()
+                                .case_insensitive(is_case_insensitive)
+                                .build(&pat)
+                            {
+                                let retry_res = search(
+                                    &root,
+                                    &retry_matcher,
+                                    max,
+                                    output_mode,
+                                    &base,
+                                    glob_filter.as_ref(),
+                                    include_ignored,
+                                    include_logs,
+                                    deadline,
+                                    Some(&cancel),
+                                    display_line_chars,
+                                );
+                                if !retry_res.0.is_empty() {
+                                    result = retry_res;
+                                }
+                            }
+                        }
+                    }
+
+                    if result.0.is_empty()
+                        && !result.4.cancelled
+                        && has_regex_indicators(&search_pattern)
+                        && Instant::now() < deadline
+                    {
+                        // 花括号宽容构建：`side.*rail {` 这类含裸 `{` 的正则特征模式
+                        // 此前会因构建失败被静默丢弃，现在可以正常救活。
+                        if let Ok(retry_matcher) = build_regex_lenient(
+                            &make_pat(&search_pattern, false),
+                            is_case_insensitive,
+                        ) {
                             let retry_res = search(
                                 &root,
                                 &retry_matcher,
                                 max,
-                                before_ctx,
-                                after_ctx,
                                 output_mode,
                                 &base,
                                 glob_filter.as_ref(),
@@ -718,37 +807,6 @@ impl Tool for GrepTool {
                         }
                     }
                 }
-
-                if result.0.is_empty()
-                    && !result.4.cancelled
-                    && has_regex_indicators(&search_pattern)
-                    && Instant::now() < deadline
-                {
-                    // 花括号宽容构建：`side.*rail {` 这类含裸 `{` 的正则特征模式
-                    // 此前会因构建失败被静默丢弃，现在可以正常救活。
-                    if let Ok(retry_matcher) =
-                        build_regex_lenient(&make_pat(&search_pattern, false), is_case_insensitive)
-                    {
-                        let retry_res = search(
-                            &root,
-                            &retry_matcher,
-                            max,
-                            before_ctx,
-                            after_ctx,
-                            output_mode,
-                            &base,
-                            glob_filter.as_ref(),
-                            include_ignored,
-                            include_logs,
-                            deadline,
-                            Some(&cancel),
-                            display_line_chars,
-                        );
-                        if !retry_res.0.is_empty() {
-                            result = retry_res;
-                        }
-                    }
-                }
             }
 
             // N4②：主遍历 0 命中时兜底扫描 `<root>/.jeikcode_store`（显式指向或零命中才触达）。
@@ -761,8 +819,6 @@ impl Tool for GrepTool {
             {
                 let mut searcher = SearcherBuilder::new()
                     .line_number(true)
-                    .before_context(before_ctx)
-                    .after_context(after_ctx)
                     .binary_detection(BinaryDetection::quit(b'\x00'))
                     .heap_limit(Some(MAX_LINE_BUF_BYTES))
                     .build();
@@ -912,11 +968,9 @@ impl Tool for GrepTool {
                             let mut s = format!(
                                 "No matches found for '{pattern}' in {display_path} (file scanned completely)."
                             );
-                            if !explicit_regex {
-                                if let Some(meta_hint) = literal_metachar_hint(&pattern) {
-                                    s.push('\n');
-                                    s.push_str(meta_hint);
-                                }
+                            if let Some(meta_hint) = syntax_metachar_hint(&pattern, literal_mode) {
+                                s.push('\n');
+                                s.push_str(meta_hint);
                             }
                             s
                         } else {
@@ -986,11 +1040,9 @@ impl Tool for GrepTool {
                                 ));
                             }
                             // ⑤ 字面量元字符提示
-                            if !explicit_regex {
-                                if let Some(meta_hint) = literal_metachar_hint(&pattern) {
-                                    s.push('\n');
-                                    s.push_str(meta_hint);
-                                }
+                            if let Some(meta_hint) = syntax_metachar_hint(&pattern, literal_mode) {
+                                s.push('\n');
+                                s.push_str(meta_hint);
                             }
                             s
                         }
@@ -1005,10 +1057,7 @@ impl Tool for GrepTool {
                 let collected_matches = matches;
                 let matches = collected_matches.saturating_sub(offset);
                 if offset > 0 {
-                    lines = match a.output_mode {
-                        OutputMode::Content => skip_grep_content_matches(&lines, offset),
-                        _ => lines.into_iter().skip(offset).collect(),
-                    };
+                    lines = lines.into_iter().skip(offset).collect();
                 }
                 let truncated_by_max_results = (collected_matches >= max).then_some(requested_max);
                 let completeness = ScanCompleteness::from_walk(
@@ -1030,9 +1079,9 @@ impl Tool for GrepTool {
                     OutputMode::Count | OutputMode::Content => lines.join("\n"),
                 };
                 // N3 自适应双模输出 + artifact:// 无损落盘：
-                // - 单文件 `path` 直接走正文窗口（40 KiB 硬上限）；
-                // - `files_with_matches` / `count` 不进入分布表降级，仍受 `max_results` 与 40 KiB 硬上限保护；
-                // - 目录搜索下所有 `content` 模式（含显式传 `context > 0` 的宽搜）：
+                // - 单文件 `path` 直接走正文窗口（40–50 KiB 硬上限）；
+                // - `files_with_matches` / `count` 不进入分布表降级，仍受 `limit` 与硬上限保护；
+                // - 目录搜索下所有 `content` 模式：
                 //   <= inline_budget_bytes 直出完整正文；
                 //   > inline_budget_bytes 一律完整落盘当前会话 `ArtifactStore`，上下文仅返回按文件计数分布表 + 样本 + `artifact://` 句柄。
                 let inline_budget_bytes = self.effective_inline_budget_bytes();
@@ -1062,7 +1111,6 @@ impl Tool for GrepTool {
                         byte_overflow,
                         include_ignored,
                         include_logs,
-                        has_context: before_ctx > 0 || after_ctx > 0,
                         root: Some(&hint_root),
                         working_dir: Some(&hint_wd),
                         search_secs,
@@ -1088,14 +1136,14 @@ impl Tool for GrepTool {
                         }
                         ScanCompleteness::MaxResultsCap { max_results } => {
                             status_lines.push(format!(
-                                "[Truncated at max_results={max_results}: stopped after {matches} matches (remaining files unscanned).]"
+                                "[Truncated at limit={max_results}: stopped after {matches} matches (remaining files unscanned).]"
                             ));
                         }
                     }
                     if !matches!(completeness, ScanCompleteness::MaxResultsCap { .. }) {
                         if let Some(max_results) = truncated_by_max_results {
                             status_lines.push(format!(
-                                "[Truncated at max_results={max_results}: stopped after {matches} matches (remaining files unscanned).]"
+                                "[Truncated at limit={max_results}: stopped after {matches} matches (remaining files unscanned).]"
                             ));
                         }
                     }
@@ -1367,7 +1415,7 @@ fn next_constraint_field_start(rest: &str) -> usize {
 }
 
 /// Shape of a grep result that filled the display window. The hint tells the
-/// model which strategy to switch to instead of blindly raising `max_results`.
+/// model which strategy to switch to instead of blindly raising `limit`.
 struct GrepOverflow<'a> {
     matches: usize,
     max: usize,
@@ -1377,7 +1425,6 @@ struct GrepOverflow<'a> {
     byte_overflow: bool,
     include_ignored: bool,
     include_logs: bool,
-    has_context: bool,
     root: Option<&'a Path>,
     working_dir: Option<&'a Path>,
     search_secs: u64,
@@ -1433,11 +1480,11 @@ fn grep_overflow_hint(o: &GrepOverflow<'_>) -> String {
     if o.byte_overflow {
         if file_count <= 1 {
             return format!(
-                "[Output exceeded the byte budget in {first}. Next: grep(path=\"{first}\", max_results=50) or read(path=\"{first}\", keyword=\"...\", upward=20, downward=60); use output_mode=\"count\" to gauge volume.]{broad_scan}"
+                "[Output exceeded the byte budget in {first}. Next: grep(path=\"{first}\", limit=50) or read(path=\"{first}\", keyword=\"...\", upward=20, downward=60); use output_mode=\"count\" to gauge volume.]{broad_scan}"
             );
         }
         return format!(
-            "[Output exceeded the byte budget across {file_count} files. Next: switch output_mode to \"files_with_matches\" or \"count\", then grep one path at a time; remove -C context if not needed.]{broad_scan}"
+            "[Output exceeded the byte budget across {file_count} files. Next: switch output_mode to \"files_with_matches\" or \"count\", then grep one path at a time.]{broad_scan}"
         );
     }
 
@@ -1463,24 +1510,19 @@ fn grep_overflow_hint(o: &GrepOverflow<'_>) -> String {
 
     let content_hint = if o.mode == OutputMode::Content && file_count <= 1 {
         format!(
-            "Next: grep(path=\"{first}\", max_results=50) or read(path=\"{first}\", keyword=\"...\", upward=20, downward=60) for a focused window."
+            "Next: grep(path=\"{first}\", limit=50) or read(path=\"{first}\", keyword=\"...\", upward=20, downward=60) for a focused window."
         )
     } else {
         mode_hint.to_string()
     };
-    let context_hint = if o.has_context {
-        " Drop -C context if not needed."
-    } else {
-        ""
-    };
     format!(
-        "[Output window full: {} matches across {file_count} files. {content_hint}{context_hint}{broad_scan}]",
+        "[Output window full: {} matches across {file_count} files. {content_hint}{broad_scan}]",
         o.matches
     )
 }
 
 /// When content mode blows the byte display budget, return a file-list summary plus a
-/// short prefix of matches. Raising `max_results` cannot increase this byte cap.
+/// short prefix of matches. Raising `limit` cannot increase this byte cap.
 fn truncate_grep_output(
     lines: &[String],
     mode: OutputMode,
@@ -1530,21 +1572,20 @@ fn truncate_grep_output(
     summary
 }
 
-/// Best-effort path extraction from a grep output line (`(path, is_context)`):
-/// - `path:12:text` (match -> `is_context = false`)
-/// - `path-12-text` (context -> `is_context = true`)
+/// Best-effort path extraction from a grep output line:
+/// - `path:12:text` (content match)
 /// - `path: 3 matches` (count) / `path` (files_with_matches)
-fn grep_line_path_and_kind(line: &str) -> Option<(&str, bool)> {
+fn grep_match_path(line: &str) -> Option<&str> {
     if line == "--" || line.is_empty() {
         return None;
     }
     if let Some(idx) = line.find(": ") {
         if line[idx + 2..].contains("match") {
-            return Some((&line[..idx], false));
+            return Some(&line[..idx]);
         }
     }
     for (i, ch) in line.char_indices() {
-        if ch != ':' && ch != '-' {
+        if ch != ':' {
             continue;
         }
         let rest = &line[i + 1..];
@@ -1553,49 +1594,14 @@ fn grep_line_path_and_kind(line: &str) -> Option<(&str, bool)> {
             continue;
         }
         let after = rest.get(digits..).unwrap_or("");
-        match (ch, after.chars().next()) {
-            (':', Some(':')) | (':', None) => return Some((&line[..i], false)),
-            ('-', Some('-')) => return Some((&line[..i], true)),
-            _ => {}
+        if after.starts_with(':') || after.is_empty() {
+            return Some(&line[..i]);
         }
     }
-    Some((line, false))
+    Some(line)
 }
 
-fn grep_match_path(line: &str) -> Option<&str> {
-    grep_line_path_and_kind(line).map(|(p, _)| p)
-}
-
-/// Content mode 分页：跳过前 `offset` 个匹配行及其上下文，保留后续匹配与上下文。
-fn skip_grep_content_matches(lines: &[String], offset: usize) -> Vec<String> {
-    if offset == 0 {
-        return lines.to_vec();
-    }
-    let mut out = Vec::new();
-    let mut seen_matches = 0usize;
-    let mut keeping = false;
-    for line in lines {
-        if line == "--" {
-            if keeping {
-                out.push(line.clone());
-            }
-            continue;
-        }
-        let is_match = grep_line_path_and_kind(line).is_some_and(|(_, is_ctx)| !is_ctx);
-        if is_match {
-            seen_matches += 1;
-            if seen_matches > offset {
-                keeping = true;
-            }
-        }
-        if keeping {
-            out.push(line.clone());
-        }
-    }
-    out
-}
-
-/// Returns (formatted match+context lines, match count, files searched). Stops once
+/// Returns (formatted match lines, match count, files searched). Stops once
 /// `max` matches are collected. Each file is searched by a STREAMING searcher (never
 /// loads the whole file into memory; `heap_limit` caps the per-line buffer), so a huge
 /// file — or a huge single line — can't OOM the process.
@@ -1662,10 +1668,8 @@ fn render_adaptive_grep_summary(
 ) -> String {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for line in lines {
-        if let Some((path, is_context)) = grep_line_path_and_kind(line) {
-            if !is_context {
-                *counts.entry(path).or_insert(0) += 1;
-            }
+        if let Some(path) = grep_match_path(line) {
+            *counts.entry(path).or_insert(0) += 1;
         }
     }
     let mut by_count: Vec<(&str, usize)> = counts.into_iter().collect();
@@ -1692,12 +1696,12 @@ fn render_adaptive_grep_summary(
             "partial scan: cancelled after {files_searched} files, remainder unscanned"
         ),
         ScanCompleteness::MaxResultsCap { max_results } => format!(
-            "partial scan: truncated at max_results={max_results}, remainder unscanned"
+            "partial scan: truncated at limit={max_results}, remainder unscanned"
         ),
     };
     if !matches!(completeness, ScanCompleteness::MaxResultsCap { .. }) {
         if let Some(max_results) = truncated_by_max_results {
-            completeness_tag.push_str(&format!("; truncated at max_results={max_results}"));
+            completeness_tag.push_str(&format!("; truncated at limit={max_results}"));
         }
     }
 
@@ -1817,8 +1821,6 @@ fn search(
     root: &std::path::Path,
     matcher: &RegexMatcher,
     max: usize,
-    before_ctx: usize,
-    after_ctx: usize,
     output_mode: OutputMode,
     base: &std::path::Path,
     glob_filter: Option<&(GlobMatcher, String)>,
@@ -1855,8 +1857,6 @@ fn search(
         || {
             SearcherBuilder::new()
                 .line_number(true)
-                .before_context(before_ctx)
-                .after_context(after_ctx)
                 // Treat NUL-containing files as binary and stop (ripgrep-standard). Non-UTF-8
                 // text is searched lossily rather than skipped, so ASCII patterns still match in
                 // e.g. a GBK-encoded file (the old whole-file read skipped those entirely).
@@ -1939,25 +1939,10 @@ fn search(
                     guard.match_count += counted;
                 }
                 OutputMode::Content => {
-                    if file_sink_matches <= remaining {
-                        guard.out.extend(file_out);
-                        guard.match_count += file_sink_matches;
-                    } else {
-                        // 按剩余额度裁剪，保持与串行 GrepSink 一致的 max_results 精确上限。
-                        let mut kept = 0usize;
-                        for line in file_out {
-                            let is_match_line =
-                                grep_line_path_and_kind(&line).is_some_and(|(_, is_ctx)| !is_ctx);
-                            if is_match_line {
-                                if kept >= remaining {
-                                    break;
-                                }
-                                kept += 1;
-                            }
-                            guard.out.push(line);
-                        }
-                        guard.match_count += kept;
-                    }
+                    // Content mode emits one line per match (no context lines).
+                    let take = file_sink_matches.min(remaining);
+                    guard.out.extend(file_out.into_iter().take(take));
+                    guard.match_count += take;
                 }
             }
             global_matches.store(guard.match_count, Ordering::Release);
@@ -1995,8 +1980,8 @@ fn render_line(bytes: &[u8], display_line_chars: usize) -> String {
     }
 }
 
-/// Sink that formats each match/context line:
-/// - OutputMode::Content: `rel:num:content` for a match, `rel-num-content` for context, `--` between non-contiguous groups.
+/// Sink that formats each match:
+/// - OutputMode::Content: `rel:num:content` per match.
 /// - OutputMode::FilesWithMatches: pushes `rel` once, stops file search immediately.
 /// - OutputMode::Count: tallies matches in the file.
 struct GrepSink<'a> {
@@ -2035,25 +2020,6 @@ impl<'a> Sink for GrepSink<'a> {
                 Ok(*self.match_count < self.max) // stop this file at the cap
             }
         }
-    }
-
-    fn context(&mut self, _s: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, std::io::Error> {
-        if self.output_mode == OutputMode::Content {
-            let n = ctx.line_number().unwrap_or(0);
-            self.out.push(format!(
-                "{}-{n}-{}",
-                self.rel,
-                render_line(ctx.bytes(), self.display_line_chars)
-            ));
-        }
-        Ok(true)
-    }
-
-    fn context_break(&mut self, _s: &Searcher) -> Result<bool, std::io::Error> {
-        if self.output_mode == OutputMode::Content {
-            self.out.push("--".to_string());
-        }
-        Ok(true)
     }
 }
 
@@ -2253,18 +2219,21 @@ mod tests {
         );
     }
 
-    // Issue #722 parity (v2): weak models send max_results/context as a string ("50")
-    // or float (50.0 / "3.0") instead of an integer; the args must still deserialize.
+    // Issue #722 parity (v2): weak models send limit/aliases as strings ("50") or
+    // floats (50.0); legacy context is silently ignored.
     #[test]
-    fn args_accept_lenient_numeric_max_results_and_context() {
-        let a: Args = serde_json::from_str(r#"{"pattern":"x","max_results":"50","context":3.0}"#)
-            .expect("string max_results + float context must deserialize");
-        assert_eq!(a.max_results, Some(50));
-        assert_eq!(a.context, Some(3));
+    fn args_accept_lenient_numeric_limit_and_silent_legacy_aliases() {
+        let a: Args = serde_json::from_str(r#"{"pattern":"x","limit":"50","context":3.0}"#)
+            .expect("string limit + legacy ignored context must deserialize");
+        assert_eq!(a.limit, Some(50));
 
-        let b: Args = serde_json::from_str(r#"{"pattern":"x","max_results":"50.0"}"#)
-            .expect("float-string max_results must deserialize");
-        assert_eq!(b.max_results, Some(50));
+        let legacy: Args = serde_json::from_str(r#"{"pattern":"x","max_results":"50.0"}"#)
+            .expect("float-string legacy max_results must deserialize");
+        assert_eq!(legacy.limit, Some(50));
+
+        let head: Args = serde_json::from_str(r#"{"pattern":"x","head_limit":60}"#)
+            .expect("legacy head_limit must deserialize");
+        assert_eq!(head.limit, Some(60));
     }
 
     #[tokio::test]
@@ -2289,23 +2258,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_literal_matches_parenthesis_while_explicit_invalid_regex_errors() {
+    async fn regex_is_default_and_literal_opt_in_matches_parenthesis() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "value = foo(bar)\n").unwrap();
-        // 默认字面量模式下，未转义的 `foo(bar` 直接按文本命中。
-        let literal = GrepTool::new()
-            .execute(r#"{"pattern":"foo(bar"}"#, &ctx(d.path()))
-            .await;
-        assert!(!literal.is_error, "{}", literal.content);
-        assert!(literal.content.contains("a.txt:1:"), "{}", literal.content);
-
-        // 显式开启 is_regex=true 时，非法正则直接报错而不再静默退回字面量。
+        // 默认 regex：未闭合括号是非法正则，明确报错并提示 literal=true。
         let regex_err = GrepTool::new()
-            .execute(r#"{"pattern":"foo(bar","is_regex":true}"#, &ctx(d.path()))
+            .execute(r#"{"pattern":"foo(bar"}"#, &ctx(d.path()))
             .await;
         assert!(
             regex_err.is_error,
-            "explicit invalid regex must error: {}",
+            "default invalid regex must error: {}",
             regex_err.content
         );
         assert!(
@@ -2314,14 +2276,27 @@ mod tests {
             regex_err.content
         );
         assert!(
-            regex_err.content.contains("is_regex=false"),
+            regex_err.content.contains("literal=true"),
             "{}",
             regex_err.content
         );
+
+        // literal=true 显式字面量命中；legacy is_regex=false 静默兼容。
+        let literal = GrepTool::new()
+            .execute(r#"{"pattern":"foo(bar","literal":true}"#, &ctx(d.path()))
+            .await;
+        assert!(!literal.is_error, "{}", literal.content);
+        assert!(literal.content.contains("a.txt:1:"), "{}", literal.content);
+
+        let legacy = GrepTool::new()
+            .execute(r#"{"pattern":"foo(bar","is_regex":false}"#, &ctx(d.path()))
+            .await;
+        assert!(!legacy.is_error, "{}", legacy.content);
+        assert!(legacy.content.contains("a.txt:1:"), "{}", legacy.content);
     }
 
     #[tokio::test]
-    async fn code_symbols_with_parentheses_and_brackets_matched_by_default() {
+    async fn code_symbols_regex_and_literal_modes() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
             d.path().join("code.rs"),
@@ -2329,19 +2304,24 @@ mod tests {
         )
         .unwrap();
 
-        // 1. 默认精确字面量：带圆括号的代码调用绝不被捕获组吞掉
+        // 1. 默认正则：`status.is_success()` 作为正则仍命中该行。
         let r1 = GrepTool::new()
             .execute(r#"{"pattern":"status.is_success()"}"#, &ctx(d.path()))
             .await;
         assert!(!r1.is_error, "{}", r1.content);
         assert!(r1.content.contains("code.rs:1:"), "{}", r1.content);
 
-        // 2. 默认精确字面量：带方括号的数组索引绝不被字符集匹配误杀
+        // 2. 方括号字面量需要 literal=true（或正则转义 arr\[0\]）。
         let r2 = GrepTool::new()
-            .execute(r#"{"pattern":"arr[0]"}"#, &ctx(d.path()))
+            .execute(r#"{"pattern":"arr[0]","literal":true}"#, &ctx(d.path()))
             .await;
         assert!(!r2.is_error, "{}", r2.content);
         assert!(r2.content.contains("code.rs:2:"), "{}", r2.content);
+        let r3 = GrepTool::new()
+            .execute(r#"{"pattern":"arr\\[0\\]"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r3.is_error, "{}", r3.content);
+        assert!(r3.content.contains("code.rs:2:"), "{}", r3.content);
     }
 
     #[tokio::test]
@@ -2349,27 +2329,39 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("log.rs"), "let log_fatal_error = true;\n").unwrap();
 
-        // 未显式传 is_regex，但 pattern 包含明显的 .* 正则语法，字面量搜空后自动静默自愈
+        // 显式字面量模式下，pattern 含明显的 .* 正则语法且首轮搜空 → 正则重试自愈。
         let r = GrepTool::new()
-            .execute(r#"{"pattern":"log.*error"}"#, &ctx(d.path()))
+            .execute(r#"{"pattern":"log.*error","literal":true}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("log.rs:1:"), "{}", r.content);
     }
 
     #[tokio::test]
-    async fn lenient_bool_deserialization_test() {
-        let a: Args =
-            serde_json::from_str(r#"{"pattern":"x","is_regex":"true","case_insensitive":"false"}"#)
-                .expect("string booleans must deserialize smoothly");
-        assert_eq!(a.is_regex, Some(true));
-        assert_eq!(a.case_insensitive, Some(false));
+    async fn zero_match_backtick_wrapped_pattern_retries_inner() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("code.rs"), "fn setupApp() {}\n").unwrap();
+        let r = GrepTool::new()
+            .execute(r#"{"pattern":"`setupApp`"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("code.rs:1:"), "{}", r.content);
     }
 
     #[tokio::test]
-    async fn context_lines_are_marked_and_groups_separated() {
+    async fn lenient_bool_deserialization_test() {
+        let a: Args = serde_json::from_str(
+            r#"{"pattern":"x","is_regex":"true","case_insensitive":"false","literal":"true"}"#,
+        )
+        .expect("string booleans must deserialize smoothly");
+        assert_eq!(a.is_regex, Some(true));
+        assert_eq!(a.case_insensitive, Some(false));
+        assert_eq!(a.literal, Some(true));
+    }
+
+    #[tokio::test]
+    async fn legacy_context_argument_is_ignored() {
         let d = tempfile::tempdir().unwrap();
-        // 10 lines, matches on line 2 and line 8 → two non-contiguous groups at context 1.
         let content = (1..=10)
             .map(|i| match i {
                 2 => "NEEDLE two".to_string(),
@@ -2383,33 +2375,14 @@ mod tests {
             .execute(r#"{"pattern":"NEEDLE","context":1}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
-        // Match lines use `:`, context lines use `-`.
+        assert!(r.content.contains("f.txt:2:NEEDLE two"), "{}", r.content);
+        assert!(r.content.contains("f.txt:8:NEEDLE eight"), "{}", r.content);
         assert!(
-            r.content.contains("f.txt:2:NEEDLE two"),
-            "match line: {}",
+            !r.content.contains("line 1") && !r.content.contains("line 3"),
+            "removed context arg must not emit context lines: {}",
             r.content
         );
-        assert!(
-            r.content.contains("f.txt-1-line 1"),
-            "before-context: {}",
-            r.content
-        );
-        assert!(
-            r.content.contains("f.txt-3-line 3"),
-            "after-context: {}",
-            r.content
-        );
-        assert!(
-            r.content.contains("f.txt:8:NEEDLE eight"),
-            "second match: {}",
-            r.content
-        );
-        // Non-contiguous groups are separated by `--`.
-        assert!(
-            r.content.contains("\n--\n"),
-            "group separator: {}",
-            r.content
-        );
+        assert!(!r.content.contains("\n--\n"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -2456,38 +2429,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capped_message_counts_matches_not_output_rows() {
+    async fn default_limit_is_100_and_pages_with_offset() {
         let d = tempfile::tempdir().unwrap();
-        // 3 scattered matches at context 3 → ~23 output ROWS but only 3 MATCHES.
-        let lines: Vec<String> = (1..=30)
-            .map(|i| {
-                if i % 10 == 5 {
-                    format!("HIT {i}")
-                } else {
-                    format!("line {i}")
-                }
-            })
-            .collect();
-        std::fs::write(d.path().join("f.txt"), lines.join("\n") + "\n").unwrap();
-        // max_results 10: output rows (23) >= 10 but matches (3) < 10 → must NOT report capped.
+        let body = (1..=150)
+            .map(|i| format!("hit_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(d.path().join("a.txt"), body).unwrap();
         let r = GrepTool::new()
-            .execute(
-                r#"{"pattern":"HIT","max_results":10,"context":3}"#,
-                &ctx(d.path()),
-            )
+            .execute(r#"{"pattern":"hit_"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert_eq!(
-            r.content.matches("HIT").count(),
-            3,
-            "exactly 3 matches: {}",
+            r.content.matches("a.txt:").count(),
+            100,
+            "default limit must be 100: {}",
             r.content
         );
         assert!(
-            !r.content.contains("Results capped"),
-            "false 'capped' with only 3<10 matches: {}",
+            r.content.contains("Truncated at limit=100"),
+            "{}",
             r.content
         );
+        assert!(r.content.contains("next offset=100"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -3146,7 +3110,7 @@ mod tests {
             None,
             None,
         );
-        assert!(capped.contains("truncated at max_results=200"), "{capped}");
+        assert!(capped.contains("truncated at limit=200"), "{capped}");
 
         let complete = render_adaptive_grep_summary(
             &lines,
@@ -3166,7 +3130,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_results_cap_marks_truncation_and_files_with_matches_bypasses_distribution_table() {
+    async fn limit_cap_marks_truncation_and_files_with_matches_bypasses_distribution_table() {
         let d = tempfile::tempdir().unwrap();
         for f in 0..8 {
             let mut body = String::new();
@@ -3186,10 +3150,10 @@ mod tests {
             )
             .await;
         assert!(
-            capped
-                .content
-                .contains("[Truncated at max_results=3: stopped after 3 matches (remaining files unscanned).]"),
-            "max_results early stop must explicitly disclose truncation: {}",
+            capped.content.contains(
+                "[Truncated at limit=3: stopped after 3 matches (remaining files unscanned).]"
+            ),
+            "limit early stop must explicitly disclose truncation: {}",
             capped.content
         );
 
@@ -3323,7 +3287,6 @@ mod tests {
             byte_overflow: false,
             include_ignored: false,
             include_logs: false,
-            has_context: false,
             root: None,
             working_dir: None,
             search_secs: 20,
@@ -3340,7 +3303,6 @@ mod tests {
             byte_overflow: false,
             include_ignored: false,
             include_logs: false,
-            has_context: false,
             root: None,
             working_dir: None,
             search_secs: 20,
@@ -3356,7 +3318,6 @@ mod tests {
             byte_overflow: true,
             include_ignored: true,
             include_logs: true,
-            has_context: true,
             root: None,
             working_dir: None,
             search_secs: 20,
@@ -3377,7 +3338,6 @@ mod tests {
             byte_overflow: false,
             include_ignored: false,
             include_logs: false,
-            has_context: false,
             root: Some(ws.path()),
             working_dir: Some(ws.path()),
             search_secs: 20,
@@ -3406,7 +3366,6 @@ mod tests {
             byte_overflow: false,
             include_ignored: false,
             include_logs: false,
-            has_context: false,
             root: Some(&target_dir),
             working_dir: Some(ws.path()),
             search_secs: 20,
@@ -3453,21 +3412,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn default_context_is_zero() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("f.txt"), "line 1\nNEEDLE two\nline 3\n").unwrap();
-        let r = GrepTool::new()
-            .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
-            .await;
-        assert!(r.content.contains("f.txt:2:NEEDLE two"), "{}", r.content);
-        assert!(
-            !r.content.contains("f.txt-1-") && !r.content.contains("f.txt-3-"),
-            "default context must be 0: {}",
-            r.content
-        );
-    }
-
     #[test]
     fn description_and_schema_steer_to_code_explore() {
         let tool = GrepTool::new();
@@ -3477,7 +3421,7 @@ mod tests {
         let pat = schema["properties"]["pattern"]["description"]
             .as_str()
             .unwrap_or("");
-        assert!(pat.contains("regex pattern"), "{pat}");
+        assert!(pat.contains("Regex pattern"), "{pat}");
     }
 
     #[tokio::test]
@@ -3571,8 +3515,9 @@ mod tests {
 
     #[tokio::test]
     async fn grep_schema_10_params_and_adaptive_artifact_spill_over_20kib() {
-        // C5: 9 个业务参数 + priority，保留 is_regex（只读工具不再暴露 require_prior_success）
+        // 9 个业务参数 + priority；context/is_regex/type/max_results 从 schema 移除，旧名仅底层静默兼容。
         let tool = GrepTool::new();
+        assert!(tool.never_truncate_result());
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
@@ -3585,15 +3530,19 @@ mod tests {
             "path",
             "glob",
             "output_mode",
-            "context",
-            "max_results",
+            "limit",
             "offset",
-            "is_regex",
+            "literal",
+            "case_insensitive",
             "include_ignored",
             "priority",
         ] {
             assert!(props.contains_key(k), "missing {k}");
         }
+        assert!(props.get("type").is_none());
+        assert!(props.get("context").is_none());
+        assert!(props.get("is_regex").is_none());
+        assert!(props.get("max_results").is_none());
         assert!(props.get("require_prior_success").is_none());
         let priority_args = r#"{"pattern":"x","priority":-3}"#;
         assert_eq!(tool.execution_priority(priority_args), -3);
@@ -3617,7 +3566,10 @@ mod tests {
             .with_artifact_store(Arc::clone(&store))
             .with_inline_budget_bytes(20 * 1024);
         let r = grep
-            .execute(r#"{"pattern":"needle_token_line"}"#, &ctx(d.path()))
+            .execute(
+                r#"{"pattern":"needle_token_line","limit":500}"#,
+                &ctx(d.path()),
+            )
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(
@@ -3635,64 +3587,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broad_grep_with_context_over_inline_budget_degrades_to_artifact_summary() {
+    async fn content_mode_caps_at_2000_even_with_larger_limit() {
         let d = tempfile::tempdir().unwrap();
-        let art_dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(ArtifactStore::new(art_dir.path()));
-        for f in 0..4 {
-            let mut body = String::new();
-            for g in 0..10 {
-                body.push_str(&format!("before_a_{f}_{g}: {}\n", "pad_".repeat(20)));
-                body.push_str(&format!("before_b_{f}_{g}: {}\n", "pad_".repeat(20)));
-                body.push_str(&format!("hit_ctx_needle_{f}_{g}: {}\n", "pad_".repeat(20)));
-                body.push_str(&format!("after_a_{f}_{g}: {}\n", "pad_".repeat(20)));
-                body.push_str(&format!("after_b_{f}_{g}: {}\n", "pad_".repeat(20)));
-            }
-            std::fs::write(d.path().join(format!("ctx_{f}.rs")), body).unwrap();
-        }
-        let grep = GrepTool::new()
-            .with_artifact_store(Arc::clone(&store))
-            .with_inline_budget_bytes(20 * 1024);
-        let r = grep
+        let body = (1..=2100)
+            .map(|i| format!("hit_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(d.path().join("big.txt"), body).unwrap();
+        let r = GrepTool::new()
             .execute(
-                r#"{"pattern":"hit_ctx_needle","context":2}"#,
+                r#"{"pattern":"hit_","path":"big.txt","limit":5000}"#,
                 &ctx(d.path()),
             )
             .await;
         assert!(!r.is_error, "{}", r.content);
-        assert!(
-            r.content.contains("Matches by file:")
-                && r.content.contains("ctx_0.rs: 10")
-                && r.content.contains("read(path=\"artifact://"),
-            "broad grep with context > 0 must still degrade to summary + artifact handle and count true matches: {}",
+        assert_eq!(
+            r.content.matches("big.txt:").count(),
+            2000,
+            "content mode must cap at 2000 matches: {}",
             r.content
         );
         assert!(
-            r.content.len() < 8 * 1024,
-            "degraded context summary must stay compact, got {} bytes",
-            r.content.len()
-        );
-
-        // 单文件显式精确搜索保留上下文直出窗口
-        let single_file = d.path().join("ctx_0.rs");
-        let r_single = grep
-            .execute(
-                &serde_json::json!({
-                    "pattern": "hit_ctx_needle_0_0",
-                    "path": single_file,
-                    "context": 2
-                })
-                .to_string(),
-                &ctx(d.path()),
-            )
-            .await;
-        assert!(!r_single.is_error, "{}", r_single.content);
-        assert!(
-            !r_single.content.contains("Matches by file:")
-                && r_single.content.contains("before_a_0_0")
-                && r_single.content.contains("after_b_0_0"),
-            "single-file context grep must keep inline context: {}",
-            r_single.content
+            r.content.contains("Truncated at limit=2000"),
+            "{}",
+            r.content
         );
     }
 
@@ -3907,9 +3825,8 @@ mod tests {
     }
 
     #[test]
-    fn grep_match_path_parses_content_context_and_count() {
+    fn grep_match_path_parses_content_and_count() {
         assert_eq!(grep_match_path("src/foo.rs:12:hello"), Some("src/foo.rs"));
-        assert_eq!(grep_match_path("src/foo.rs-12-hello"), Some("src/foo.rs"));
         assert_eq!(grep_match_path("src/foo.rs: 3 matches"), Some("src/foo.rs"));
         assert_eq!(grep_match_path("src/foo.rs"), Some("src/foo.rs"));
         assert_eq!(grep_match_path("--"), None);
@@ -4086,10 +4003,10 @@ mod tests {
         assert!(r.content.contains("app.css:1:"), "{}", r.content);
     }
 
-    /// 零命中且 pattern 带单点号/花括号（歧义字符）时，提示可改走 is_regex=true；
+    /// 零命中且 pattern 带单点号/花括号（歧义字符）时，按当前模式提示切换 literal；
     /// 纯词搜零命中不附加该提示，保持原文案稳定。
     #[tokio::test]
-    async fn zero_match_with_ambiguous_metachars_hints_is_regex() {
+    async fn zero_match_with_ambiguous_metachars_hints_literal() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.css"), ".other {\n}\n").unwrap();
         let r = GrepTool::new()
@@ -4097,12 +4014,12 @@ mod tests {
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("No matches found"), "{}", r.content);
-        assert!(r.content.contains("is_regex=true"), "{}", r.content);
+        assert!(r.content.contains("literal=true"), "{}", r.content);
 
         let plain = GrepTool::new()
             .execute(r#"{"pattern":"absent_xyz"}"#, &ctx(d.path()))
             .await;
-        assert!(!plain.content.contains("is_regex"), "{}", plain.content);
+        assert!(!plain.content.contains("literal"), "{}", plain.content);
     }
 
     #[test]

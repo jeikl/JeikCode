@@ -176,7 +176,7 @@ By default, prioritize high-signal, targeted codebase exploration according to t
 ## 2. Dedicated Tool Mappings:
 Always use dedicated tools for files and codebase inspection:
 - code_explore: Analyze unfamiliar workflows or end-to-end features; trace semantic code graphs, call relationships, cross-module business flows, and complex logic via Chinese/English queries or exact symbols.
-- grep: Locate exact text (default) or regex patterns (`is_regex=true`) within an existing file or directory to examine distribution across files.
+- grep: Locate regex patterns within an existing file or directory to examine distribution across files.
 - read: Read file contents, view images, or explore directory structures.
 - glob: Find files and directories matching path patterns and extensions.
 

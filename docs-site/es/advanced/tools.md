@@ -12,7 +12,7 @@ JeikCode viene equipado con una suite de nivel industrial de herramientas nativa
 | `edit` | Reemplazos quirúrgicos exactos de cadenas en código | Canónica `edit` (alias `edit_file`); la coincidencia exacta de cadenas evita derivas por reescritura completa del archivo |
 | `write` | Creación completa de archivos o reemplazo total | Canónica `write` (alias `write_file`); crea automáticamente directorios padre de forma recursiva |
 | `glob` | Buscar archivos que coincidan con patrones comodín en carpetas | Coincidencia rápida y multiplataforma de patrones de rutas de archivos |
-| `grep` | Búsqueda literal o por expresiones regulares en archivos | Admite líneas de contexto y filtrado glob de archivos |
+| `grep` | Búsqueda de contenido por expresión regular (o literal) en archivos | Sensibilidad a mayúsculas inteligente, filtro glob, modos de salida, paginación offset, exclusión de rutas sensibles; use `read` para el contexto circundante |
 | `run_command` | Ejecutar comandos de shell en terminal nativa | Canónica `run_command` (alias `bash`); protecciones ante inactividad, los trabajos residentes en segundo plano devuelven PID y puerto |
 | `code_explore` | Grafo semántico de código y exploración de símbolos | Coincidencia por tesauro bilingüe para definiciones profundas de símbolos y resolución de grafos de llamadas |
 | `todo_write` | Mantener listas estructuradas de tareas multipaso | Canónica `todo_write` (alias `todo`); planifica, rastrea y combina lotes de acciones |

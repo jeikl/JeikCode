@@ -430,7 +430,7 @@ where
 
 /// Deserialize a usize that weak models may send as a float or a string (`50`, `"50"`,
 /// `50.0`, `"50.0"`) instead of an integer. Absent / null / empty → `None`.
-/// Shared with `grep` (max_results/context) — keep this the single source.
+/// Shared with `grep` (limit) — keep this the single source.
 pub(crate) fn lenient_usize<'de, D>(d: D) -> Result<Option<usize>, D::Error>
 where
     D: serde::Deserializer<'de>,

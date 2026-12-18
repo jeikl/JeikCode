@@ -12,7 +12,7 @@ JeikCode comes equipped with an industrial-grade suite of native tools covering 
 | `edit` | Surgical exact-string code replacements | Canonical `edit` (alias `edit_file`); precise string matching prevents full-file rewrite drift |
 | `write` | Full file creation or complete replacement | Canonical `write` (alias `write_file`); recursively creates parent directories automatically |
 | `glob` | Find files matching wildcard patterns across folders | Fast cross-platform file path pattern matching |
-| `grep` | Literal or regex pattern search across files | Supports context lines and file glob filtering |
+| `grep` | Regex (or literal) content search across files | Smart-case, glob filtering, output modes, offset paging, sensitive-path filtering; use `read` for surrounding context |
 | `run_command` | Execute shell commands in native terminal | Canonical `run_command` (alias `bash`); idle safeguards, resident background jobs return PID and port |
 | `code_explore` | Semantic code graph & symbol exploration | Bilingual thesaurus matching for deep symbol definitions and call graph resolution |
 | `todo_write` | Maintain structured multi-step task checklists | Canonical `todo_write` (alias `todo`); plans, tracks, and merges action batches |

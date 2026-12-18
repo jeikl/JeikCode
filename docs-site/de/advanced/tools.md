@@ -12,7 +12,7 @@ JeikCode ist mit einer industrietauglichen Suite nativer Tools ausgestattet, die
 | `edit` | Chirurgische exakte String-Ersetzungen im Code | Kanonisches `edit` (Alias `edit_file`); präziser String-Abgleich verhindert ungewollte Komplettüberschreibungen |
 | `write` | Vollständige Dateierstellung oder komplette Ersetzung | Kanonisches `write` (Alias `write_file`); legt übergeordnete Verzeichnisse automatisch rekursiv an |
 | `glob` | Dateien finden, die Wildcard-Mustern über Ordner hinweg entsprechen | Schneller plattformübergreifender Abgleich von Dateipfadmustern |
-| `grep` | Wörtliche oder Regex-Mustersuche über Dateien hinweg | Unterstützt Kontextzeilen und Dateifilterung per Glob |
+| `grep` | Regex- (oder wörtliche) Inhaltssuche über Dateien hinweg | Intelligente Groß-/Kleinschreibung, glob-Filter, Ausgabemodi, offset-Seitennavigation, Ausschluss sensibler Pfade; umgebenden Kontext mit `read` lesen |
 | `run_command` | Shell-Befehle im nativen Terminal ausführen | Kanonisches `run_command` (Alias `bash`); Leerlauf-Schutzmechanismen, residente Hintergrundjobs liefern PID und Port zurück |
 | `code_explore` | Semantische Code-Graph- & Symbolerkundung | Zweisprachiger Thesaurus-Abgleich für tiefgehende Symboldefinitionen und Auflösung von Aufrufgraphen |
 | `todo_write` | Strukturierte mehrstufige Aufgaben-Checklisten pflegen | Kanonisches `todo_write` (Alias `todo`); plant, verfolgt und führt Aktionspakete zusammen |

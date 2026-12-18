@@ -957,7 +957,6 @@ const KEY_RANK: Record<string, number> = {
   update: 12,
   lang: 13,
   type: 13,
-  max_results: 14,
   context: 15,
   include_ignored: 16,
   offset: 20,
@@ -977,7 +976,7 @@ const KEY_RANK: Record<string, number> = {
   reason: 34,
   mode: 35,
   options: 36,
-  is_regex: 37,
+  literal: 37,
   case_insensitive: 38,
   word_match: 39,
   old_string: 70,
@@ -1015,7 +1014,8 @@ const CANONICAL_ARG_KEYS: Record<string, string> = {
   cwd: 'path',
   workdir: 'path',
   working_dir: 'path',
-  head_limit: 'max_results',
+  head_limit: 'limit',
+  max_results: 'limit',
   match_count: 'max_matches',
   updates: 'update',
   actions: 'update',
@@ -1031,7 +1031,8 @@ const CANONICAL_ARG_KEYS: Record<string, string> = {
   ignore_case: 'case_insensitive',
   i: 'case_insensitive',
   '-i': 'case_insensitive',
-  regex: 'is_regex',
+  is_regex: 'literal',
+  regex: 'literal',
   word: 'word_match',
   '-w': 'word_match',
   whole_word: 'word_match',
@@ -1203,6 +1204,16 @@ function basenameOfPath(value: string): string {
   if (!clean) return '';
   const parts = clean.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || clean;
+}
+
+function displayBool(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+    if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+  }
+  return null;
 }
 
 function finiteNumber(value: unknown): number | null {
@@ -1760,6 +1771,17 @@ export function compactToolDisplay(
       if (pickAliasedArgString(args, ['output_mode']).trim() && pickAliasedArgString(args, ['output_mode']).trim() !== 'content') {
         flags.push(pickAliasedArgString(args, ['output_mode']).trim());
       }
+      const caseInsensitive = displayBool(args.case_insensitive ?? args.ignore_case ?? args.i ?? args['-i']);
+      if (caseInsensitive === true) flags.push('-i');
+      const wordMatch = displayBool(args.word_match ?? args.whole_word ?? args.word ?? args['-w']);
+      if (wordMatch === true) flags.push('-w');
+      const literalRaw = displayBool(args.literal);
+      const legacyRegexRaw = displayBool(args.is_regex ?? args.regex);
+      const literalMode = literalRaw ?? (legacyRegexRaw == null ? null : !legacyRegexRaw);
+      if (literalMode === true) flags.push('literal');
+      else if (literalRaw === false || legacyRegexRaw === true) flags.push('regex');
+      const limit = finiteNumber(args.limit) ?? finiteNumber(args.max_results) ?? finiteNumber(args.head_limit);
+      if (limit != null && limit !== 100) flags.push(`limit ${limit}`);
       const context = finiteNumber(args.context ?? args['-C']);
       if (context != null) flags.push(`-C${context}`);
       const offset = finiteNumber(args.offset);

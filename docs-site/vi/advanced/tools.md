@@ -12,7 +12,7 @@ JeikCode được trang bị bộ công cụ gốc chuẩn công nghiệp, bao g
 | `edit` | Thay thế chuỗi mã chính xác cục bộ | Tên chuẩn `edit` (bí danh `edit_file`); khớp chuỗi chính xác giúp tránh sai lệch do viết lại toàn bộ tệp |
 | `write` | Tạo mới hoặc thay thế toàn bộ tệp | Tên chuẩn `write` (bí danh `write_file`); tự động tạo đệ quy các thư mục cha |
 | `glob` | Tìm tệp khớp mẫu ký tự đại diện trên các thư mục | Khớp mẫu đường dẫn tệp đa nền tảng tốc độ cao |
-| `grep` | Tìm kiếm mẫu chữ nguyên văn hoặc regex trên nhiều tệp | Hỗ trợ dòng ngữ cảnh và lọc theo mẫu glob tệp |
+| `grep` | Tìm kiếm nội dung bằng biểu thức chính quy (hoặc văn bản nguyên văn) trên nhiều tệp | Phân biệt hoa thường thông minh, lọc glob, chế độ đầu ra, phân trang offset, loại trừ đường dẫn nhạy cảm; dùng `read` để xem ngữ cảnh xung quanh |
 | `run_command` | Thực thi lệnh shell trong terminal gốc | Tên chuẩn `run_command` (bí danh `bash`); cơ chế bảo vệ khi rảnh, tác vụ chạy nền trả về PID và cổng |
 | `code_explore` | Khám phá đồ thị mã ngữ nghĩa & ký hiệu | Khớp từ điển đồng nghĩa song ngữ để phân giải định nghĩa ký hiệu sâu và đồ thị lời gọi |
 | `todo_write` | Duy trì danh sách công việc nhiều bước có cấu trúc | Tên chuẩn `todo_write` (bí danh `todo`); lập kế hoạch, theo dõi và gộp các lô hành động |

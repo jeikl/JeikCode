@@ -223,7 +223,7 @@ pub struct AdaptiveToolOutputBudgets {
     pub terminal_fold_bytes: usize,
     /// `grep` 目录 `content` 模式直通门槛（字节）。
     pub grep_inline_bytes: usize,
-    /// `grep` 单文件/显式 context 模式硬上限（字节，上限 50 KiB）。
+    /// `grep` 单文件/非降级分支硬上限（字节，上限 50 KiB）。
     pub grep_hard_bytes: usize,
     /// `grep` 单行显示最大字符数（`>= 256K`: 1000；随窗口升至 2000）。
     pub grep_line_chars: usize,

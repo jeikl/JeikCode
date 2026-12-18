@@ -6965,6 +6965,25 @@ mod tool_format_tests {
             ),
             "TODO in src [*.rs] -i (files_with_matches) -C2"
         );
+        // Canonical grep params + legacy aliases stay silently renderable.
+        assert_eq!(
+            format_tool_detail(
+                "grep",
+                r#"{"pattern":"TODO","max_results":50,"is_regex":false}"#
+            ),
+            "TODO literal limit 50"
+        );
+        assert_eq!(
+            format_tool_detail(
+                "grep",
+                r#"{"pattern":"TODO","limit":30,"literal":true,"case_insensitive":true}"#
+            ),
+            "TODO -i literal limit 30"
+        );
+        assert_eq!(
+            format_tool_detail("grep", r#"{"pattern":"TODO","is_regex":true}"#),
+            "TODO regex"
+        );
         assert_eq!(
             format_tool_detail("glob", r#"{"pattern":"**/*.rs","path":"src","limit":20}"#),
             "**/*.rs in src limit 20"
@@ -25376,6 +25395,30 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
         }
         false
     };
+    let get_bool_opt_alias = |keys: &[&str]| -> Option<bool> {
+        for key in keys {
+            let raw = v.get(*key).or_else(|| {
+                v.as_object().and_then(|obj| {
+                    obj.iter()
+                        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                        .map(|(_, val)| val)
+                })
+            });
+            if let Some(val) = raw {
+                if let Some(b) = val.as_bool() {
+                    return Some(b);
+                }
+                if let Some(s) = val.as_str() {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" => return Some(true),
+                        "false" | "0" | "no" | "off" => return Some(false),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        None
+    };
 
     match name {
         // Canonical names first; the legacy names stay so a replayed pre-rename
@@ -25506,13 +25549,23 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
             if get_bool_alias(&["word_match", "whole_word", "word", "-w"]) {
                 detail.push_str(" -w");
             }
-            if get_bool_alias(&["is_regex", "regex"]) {
+            let literal_flag = get_bool_opt_alias(&["literal"]);
+            let legacy_regex = get_bool_opt_alias(&["is_regex", "regex"]);
+            let literal_mode = literal_flag.or_else(|| legacy_regex.map(|b| !b));
+            if literal_mode == Some(true) {
+                detail.push_str(" literal");
+            } else if literal_flag == Some(false) || legacy_regex == Some(true) {
                 detail.push_str(" regex");
             }
             if let Some(mode) =
                 get_alias(&["output_mode"]).filter(|m| !m.is_empty() && m != "content")
             {
                 detail.push_str(&format!(" ({mode})"));
+            }
+            if let Some(limit) = get_num_alias(&["limit", "max_results", "head_limit"]) {
+                if limit > 0 && limit != 100 {
+                    detail.push_str(&format!(" limit {limit}"));
+                }
             }
             if let Some(context) = get_num_alias(&["context", "-C"]) {
                 detail.push_str(&format!(" -C{context}"));

@@ -291,6 +291,43 @@ test('built-in tool display supports latest params and backend aliases', () => {
   ]);
 });
 
+test('grep display supports canonical params and legacy aliases', () => {
+  // Legacy aliases stay silently renderable in replayed transcripts.
+  const legacy = compactToolDisplay(
+    'grep',
+    JSON.stringify({ pattern: 'TODO', path: 'src', max_results: 50, is_regex: false, type: 'rust' }),
+  );
+  assert.deepEqual(legacy.params, [
+    { text: 'src', tone: 'path' },
+    { text: ' · ', tone: 'punct' },
+    { text: 'TODO', tone: 'pattern' },
+    { text: ' ', tone: 'punct' },
+    { text: '<rust>', tone: 'meta' },
+    { text: ' ', tone: 'punct' },
+    { text: 'literal limit 50', tone: 'meta' },
+  ]);
+
+  const canonical = compactToolDisplay(
+    'grep',
+    JSON.stringify({ pattern: 'TODO', limit: 30, literal: true, case_insensitive: true }),
+  );
+  assert.deepEqual(canonical.params, [
+    { text: 'TODO', tone: 'pattern' },
+    { text: ' ', tone: 'punct' },
+    { text: '-i literal limit 30', tone: 'meta' },
+  ]);
+
+  const legacyRegex = compactToolDisplay(
+    'grep',
+    JSON.stringify({ pattern: 'TODO', is_regex: true }),
+  );
+  assert.deepEqual(legacyRegex.params, [
+    { text: 'TODO', tone: 'pattern' },
+    { text: ' ', tone: 'punct' },
+    { text: 'regex', tone: 'meta' },
+  ]);
+});
+
 test('formatToolDetail puts summary then command ahead of shell', () => {
   assert.equal(
     formatToolDetail(

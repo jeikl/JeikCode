@@ -8927,6 +8927,10 @@ fn get_tool_arg_i64(args: &serde_json::Value, keys: &[&str]) -> Option<i64> {
 }
 
 fn get_tool_arg_bool(args: &serde_json::Value, keys: &[&str]) -> bool {
+    get_tool_arg_opt_bool(args, keys).unwrap_or(false)
+}
+
+fn get_tool_arg_opt_bool(args: &serde_json::Value, keys: &[&str]) -> Option<bool> {
     for key in keys {
         let raw = args.get(*key).or_else(|| {
             args.as_object().and_then(|object| {
@@ -8938,17 +8942,17 @@ fn get_tool_arg_bool(args: &serde_json::Value, keys: &[&str]) -> bool {
         });
         if let Some(value) = raw {
             if let Some(b) = value.as_bool() {
-                if b {
-                    return true;
-                }
+                return Some(b);
             } else if let Some(s) = value.as_str() {
-                if matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes") {
-                    return true;
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => return Some(true),
+                    "false" | "0" | "no" | "off" => return Some(false),
+                    _ => {}
                 }
             }
         }
     }
-    false
+    None
 }
 
 fn summarize_todo_update(value: &serde_json::Value) -> String {
@@ -9143,14 +9147,34 @@ fn format_tool_args(tool_name: &str, args_json: &str) -> String {
             if let Some(glob) = get_tool_arg_str(&args, &["glob"]).filter(|g| !g.is_empty()) {
                 detail.push_str(&format!(" [{}]", glob));
             }
-            if get_tool_arg_bool(&args, &["is_regex", "regex"]) {
-                detail.push_str(" regex");
+            if let Some(file_type) =
+                get_tool_arg_str(&args, &["type", "file_type"]).filter(|t| !t.trim().is_empty())
+            {
+                detail.push_str(&format!(" <{}>", file_type.trim()));
+            }
+            if let Some(mode) = get_tool_arg_str(&args, &["output_mode"])
+                .filter(|m| !m.is_empty() && m != "content")
+            {
+                detail.push_str(&format!(" ({mode})"));
             }
             if get_tool_arg_bool(&args, &["case_insensitive", "ignore_case", "i", "-i"]) {
                 detail.push_str(" -i");
             }
             if get_tool_arg_bool(&args, &["word_match", "whole_word", "word", "-w"]) {
                 detail.push_str(" -w");
+            }
+            let literal_flag = get_tool_arg_opt_bool(&args, &["literal"]);
+            let legacy_regex = get_tool_arg_opt_bool(&args, &["is_regex", "regex"]);
+            let literal_mode = literal_flag.or_else(|| legacy_regex.map(|b| !b));
+            if literal_mode == Some(true) {
+                detail.push_str(" literal");
+            } else if literal_flag == Some(false) || legacy_regex == Some(true) {
+                detail.push_str(" regex");
+            }
+            if let Some(limit) = get_tool_arg_i64(&args, &["limit", "max_results", "head_limit"]) {
+                if limit > 0 && limit != 100 {
+                    detail.push_str(&format!(" limit {limit}"));
+                }
             }
             if let Some(offset) = get_tool_arg_i64(&args, &["offset"]) {
                 if offset > 0 {
