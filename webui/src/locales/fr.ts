@@ -121,6 +121,7 @@ export const fr: Record<keyof typeof en, string> = {
   'chat.steered': 'Réorientation en attente',
   'chat.steering': 'Réorientation en cours…',
   'chat.stop': 'Arrêter',
+  'chat.escStopHint': 'Appuyez à nouveau sur Échap pour arrêter',
   'chat.thinking': 'Réflexion',
   'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',

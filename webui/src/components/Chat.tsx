@@ -10,7 +10,7 @@ import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { InputHistory, canNavigateInputHistory, inputHistoryKey } from '../lib/inputHistory';
 import { stripExtendedPathPrefix } from '../lib/displayPath';
-import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard } from '../lib/composerShortcuts';
+import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard, ESC_STOP_CONFIRM_WINDOW_MS, hasModelOutputSinceLastUser, lastUserMessageIsSteer } from '../lib/composerShortcuts';
 import { createTimelineFollow } from '../lib/timelineFollow';
 import { collapseComposerTextarea, resizeComposerTextarea } from '../lib/composerLayout';
 
@@ -1219,6 +1219,31 @@ export function Chat({
   const queuedRef = useRef(queued);
   queuedRef.current = queued;
   /**
+   * Esc 双击停止的待确认态：仅当前会话的当前运行回合内有效。
+   * 第一次 Esc 只提示（高亮停止按钮），窗口内第二次才真正停止。
+   */
+  const escStopArmedRef = useRef<{ sid: string | null; at: number } | null>(null);
+  const escStopArmedTimerRef = useRef<number | null>(null);
+  const [escStopArmed, setEscStopArmed] = useState(false);
+  // 武装期间用户继续按键或点击别处即撤销确认，避免下一次 Esc 误停。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') disarmEscStop();
+    };
+    const onPointer = () => disarmEscStop();
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('pointerdown', onPointer, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('pointerdown', onPointer, true);
+      if (escStopArmedTimerRef.current != null) {
+        window.clearTimeout(escStopArmedTimerRef.current);
+        escStopArmedTimerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  /**
    * 需要接管键盘焦点的待发卡片 id：用户在输入框按回车生成卡片后，卡片按钮
    * 立刻获得焦点，方向键即可在「转向 / 立即发送 / 取消」之间移动、回车即点击。
    */
@@ -2300,6 +2325,13 @@ export function Chat({
   const [isCompacting, setIsCompacting] = useState(false);
   const isCompactingRef = useRef(false);
   isCompactingRef.current = isCompacting;
+  // 回合收尾或切换会话时立刻撤销 Esc 待确认停止，防止新回合/新会话被误停。
+  useEffect(() => {
+    if (!busy && !isCompacting) disarmEscStop();
+  }, [busy, isCompacting]);
+  useEffect(() => {
+    disarmEscStop();
+  }, [sessionId]);
   const [isSleeping, setIsSleeping] = useState(false);
   /** 当前会话压缩 pass 的墙钟起点：计时器在压缩期间必须锚定它，而不是上一轮提问。 */
   const [compactionStartedAt, setCompactionStartedAt] = useState<number | null>(null);
@@ -15050,6 +15082,84 @@ export function Chat({
     });
   }
 
+  /** 撤销 Esc 双击停止的待确认态与提示计时器。 */
+  function disarmEscStop() {
+    const hadArmed = escStopArmedRef.current != null;
+    escStopArmedRef.current = null;
+    if (escStopArmedTimerRef.current != null) {
+      window.clearTimeout(escStopArmedTimerRef.current);
+      escStopArmedTimerRef.current = null;
+    }
+    if (hadArmed) setEscStopArmed(false);
+  }
+
+  /** 第一次 Esc：进入“再按一次停止”待确认态并弹出提示，不中断当前回合。 */
+  function armEscStop() {
+    disarmEscStop();
+    escStopArmedRef.current = { sid: activeIdRef.current ?? sessionId ?? null, at: Date.now() };
+    setEscStopArmed(true);
+    escStopArmedTimerRef.current = window.setTimeout(() => {
+      escStopArmedRef.current = null;
+      escStopArmedTimerRef.current = null;
+      setEscStopArmed(false);
+    }, ESC_STOP_CONFIRM_WINDOW_MS);
+    showToast(t('chat.escStopHint'), 'info', { replaceKey: 'esc-stop-confirm' });
+  }
+
+  /**
+   * 输入框内与全局键盘共用的 Esc 判定与执行，避免两处行为漂移。
+   * 返回 true 表示该按键已消费。
+   */
+  function handleComposerEscape(e: KeyboardEvent): boolean {
+    if (e.key !== 'Escape' || e.defaultPrevented) return false;
+    // 长按 Esc 的连发事件绝不能绕过第二次确认直接停止。
+    if (e.repeat) return true;
+    const currentSid = activeIdRef.current ?? sessionId ?? null;
+    const armedAt =
+      escStopArmedRef.current && escStopArmedRef.current.sid === currentSid
+        ? escStopArmedRef.current.at
+        : null;
+    const escapeAction = resolveComposerEscapeAction({
+      defaultPrevented: e.defaultPrevented,
+      pendingCardCount: queuedRef.current.length,
+      busy: busyRef.current || busy || isCompactingRef.current,
+      undoEnabled: escUndoEnabledRef.current,
+      steerCardPresent: lastUserMessageIsSteer(messagesRef.current),
+      modelOutputSinceLastUser: hasModelOutputSinceLastUser(messagesRef.current),
+      armedAt,
+      now: Date.now(),
+    });
+    if (escapeAction === 'cancel-card') {
+      const tail = tailQueuedCard(queuedRef.current);
+      if (!tail) return false;
+      e.preventDefault();
+      disarmEscStop();
+      handleCancelQueuedMessage(tail);
+      return true;
+    }
+    if (escapeAction === 'arm-stop') {
+      e.preventDefault();
+      armEscStop();
+      return true;
+    }
+    if (escapeAction === 'stop') {
+      e.preventDefault();
+      disarmEscStop();
+      // 语义等价于点击红色停止按钮；停止后把焦点交还输入框，便于立刻继续输入。
+      focusComposerSoon();
+      void handleStop();
+      return true;
+    }
+    if (escapeAction === 'stop-and-restore') {
+      e.preventDefault();
+      disarmEscStop();
+      void handleStopAndRestoreLastUserMessage();
+      return true;
+    }
+    disarmEscStop();
+    return false;
+  }
+
   function handleKeyDown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 
@@ -15186,24 +15296,7 @@ export function Chat({
       return;
     }
     if (e.key === 'Escape') {
-      const escapeAction = resolveComposerEscapeAction({
-        defaultPrevented: e.defaultPrevented,
-        pendingCardCount: queuedRef.current.length,
-        busy: busyRef.current || busy || isCompacting,
-        undoEnabled: escUndoEnabledRef.current,
-      });
-      if (escapeAction === 'cancel-card') {
-        const tail = tailQueuedCard(queuedRef.current);
-        if (tail) {
-          e.preventDefault();
-          handleCancelQueuedMessage(tail);
-          return;
-        }
-      } else if (escapeAction === 'stop-and-restore') {
-        e.preventDefault();
-        void handleStopAndRestoreLastUserMessage();
-        return;
-      }
+      if (handleComposerEscape(e)) return;
     }
   }
 
@@ -15267,6 +15360,8 @@ export function Chat({
     const skipCatchUp = Boolean(options && typeof options === 'object' && 'skipDiskCatchUp' in options && (options as { skipDiskCatchUp?: boolean }).skipDiskCatchUp);
     const currentSid = sessionId ?? activeIdRef.current;
     const requestAlias = requestIdRef.current;
+    // 任何停止路径都视为已完成 Esc 双击确认，立即撤销待确认态。
+    disarmEscStop();
     // 停止流程里有 await（排队回填 / 停止 RPC）。用户完全可以在那个窗口里发出下一条
     // 消息并建立新的 POST 流与观察流；若在 await 之后再读 abortRef / sessionWatchers
     // 再 abort，被掐死的就是**新回合**：服务端已经 admit，客户端却没有订阅，
@@ -16172,24 +16267,7 @@ export function Chat({
         if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
         if (activeMainTabId !== 'chat') return;
 
-        const escapeAction = resolveComposerEscapeAction({
-          defaultPrevented: e.defaultPrevented,
-          pendingCardCount: queuedRef.current.length,
-          busy: busyRef.current || busy,
-          undoEnabled: escUndoEnabledRef.current,
-        });
-        if (escapeAction === 'cancel-card') {
-          const tail = tailQueuedCard(queuedRef.current);
-          if (tail) {
-            e.preventDefault();
-            handleCancelQueuedMessage(tail);
-            return;
-          }
-        } else if (escapeAction === 'stop-and-restore') {
-          e.preventDefault();
-          void handleStopAndRestoreLastUserMessage();
-          return;
-        }
+        if (handleComposerEscape(e)) return;
       }
     };
     window.addEventListener('keydown', onKey);
@@ -16759,7 +16837,7 @@ export function Chat({
                     ↑
                   </button>
                 )}
-                <button class="btn-stop" onClick={() => void handleStop()} title={t('chat.stop')} aria-label={t('chat.stop')}>
+                <button class={'btn-stop' + (escStopArmed ? ' esc-stop-armed' : '')} onClick={() => void handleStop()} title={t('chat.stop')} aria-label={t('chat.stop')}>
                   <span class="stop-square" />
                 </button>
               </>

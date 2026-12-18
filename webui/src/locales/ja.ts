@@ -121,6 +121,7 @@ export const ja: Record<keyof typeof en, string> = {
   'chat.steered': '方向修正キュー済み',
   'chat.steering': '方向修正中…',
   'chat.stop': '停止',
+  'chat.escStopHint': 'もう一度 Esc を押して停止',
   'chat.thinking': '思考プロセス',
   'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',

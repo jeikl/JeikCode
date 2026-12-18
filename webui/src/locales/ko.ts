@@ -121,6 +121,7 @@ export const ko: Record<keyof typeof en, string> = {
   'chat.steered': '전환 대기 중',
   'chat.steering': '전환 중…',
   'chat.stop': '중지',
+  'chat.escStopHint': 'Esc를 한 번 더 눌러 중지',
   'chat.thinking': '추론 과정',
   'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',

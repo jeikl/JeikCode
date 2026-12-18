@@ -7700,6 +7700,20 @@ html[data-keyboard-open] .chat-landing {
 }
 .btn-stop:hover { filter: brightness(1.1); }
 .btn-stop .stop-square { width: 11px; height: 11px; border-radius: 2px; background: currentColor; }
+/* Esc 双击确认：首次按下后高亮停止按钮，提示再按一次即可停止。 */
+.input-turn-controls .btn-stop.esc-stop-armed {
+  animation: esc-stop-armed-pulse 0.6s ease-in-out infinite alternate;
+}
+@keyframes esc-stop-armed-pulse {
+  from { transform: scale(1); box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.3); }
+  to { transform: scale(1.08); box-shadow: 0 0 0 6px rgba(239, 68, 68, 0.5); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .input-turn-controls .btn-stop.esc-stop-armed {
+    animation: none;
+    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.35);
+  }
+}
 
 .btn-sync {
   width: 32px;

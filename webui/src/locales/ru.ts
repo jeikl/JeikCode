@@ -121,6 +121,7 @@ export const ru: Record<keyof typeof en, string> = {
   'chat.steered': 'Смена курса в очереди',
   'chat.steering': 'Смена курса…',
   'chat.stop': 'Остановить',
+  'chat.escStopHint': 'Нажмите Esc ещё раз, чтобы остановить',
   'chat.thinking': 'Рассуждения',
   'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',

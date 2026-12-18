@@ -121,6 +121,7 @@ export const de: Record<keyof typeof en, string> = {
   'chat.steered': 'Umlenkung eingereiht',
   'chat.steering': 'Wird umgelenkt…',
   'chat.stop': 'Anhalten',
+  'chat.escStopHint': 'Esc erneut drücken, um zu stoppen',
   'chat.thinking': 'Nachdenken',
   'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',

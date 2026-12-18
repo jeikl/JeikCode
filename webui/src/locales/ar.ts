@@ -121,6 +121,7 @@ export const ar: Record<keyof typeof en, string> = {
   'chat.steered': 'التوجيه في الانتظار',
   'chat.steering': 'جارٍ التوجيه…',
   'chat.stop': 'إيقاف',
+  'chat.escStopHint': 'اضغط Esc مرة أخرى للإيقاف',
   'chat.thinking': 'التفكير',
   'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',

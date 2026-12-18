@@ -121,6 +121,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'chat.steered': '轉向已排隊',
   'chat.steering': '正在轉向…',
   'chat.stop': '停止',
+  'chat.escStopHint': '再按一次 Esc 停止生成',
   'chat.thinking': '思考过程',
   'chat.modelSwitch': 'To',
   'chat.turnClockDone': 'Current：{current}',

@@ -134,13 +134,65 @@ export function isComposerTypedKey(event: {
   return event.key !== ' ';
 }
 
-export type ComposerEscapeAction = 'cancel-card' | 'stop-and-restore' | 'none';
+export type ComposerEscapeAction = 'cancel-card' | 'stop-and-restore' | 'arm-stop' | 'stop' | 'none';
+
+/** 双击 Esc 停止的确认窗口，与 TUI 端 DOUBLE_ESC_UNDO_WINDOW 保持一致。 */
+export const ESC_STOP_CONFIRM_WINDOW_MS = 2000;
+
+export interface EscapeTranscriptRow {
+  role: string;
+  isSteer?: boolean;
+  parts?: ReadonlyArray<{ kind?: string; text?: string }>;
+}
+
+/** 本轮最后一条用户消息是否为转向卡（已转向 / 未转向 / 转向中均算存在 steer 卡）。 */
+export function lastUserMessageIsSteer(rows: ReadonlyArray<EscapeTranscriptRow>): boolean {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i]?.role === 'user') return rows[i]?.isSteer === true;
+  }
+  return false;
+}
+
+/** 本轮最后一条用户消息之后，模型是否已有输出（思考 / 正文 / 工具调用）。 */
+export function hasModelOutputSinceLastUser(rows: ReadonlyArray<EscapeTranscriptRow>): boolean {
+  let lastUserIdx = -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i]?.role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return false;
+  for (let i = lastUserIdx + 1; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (row?.role !== 'assistant' || !row.parts) continue;
+    for (const part of row.parts) {
+      if (part.kind === 'tool') return true;
+      if ((part.kind === 'text' || part.kind === 'reasoning') && (part.text ?? '').trim().length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** 首次按 Esc 的武装时间戳是否仍在双击确认窗口内。 */
+export function isEscapeStopArmed(armedAt: number | null | undefined, now: number): boolean {
+  if (typeof armedAt !== 'number') return false;
+  const elapsed = now - armedAt;
+  return elapsed >= 0 && elapsed <= ESC_STOP_CONFIRM_WINDOW_MS;
+}
 
 /**
  * Esc inside the composer:
  * 0. If the user disabled ESC undo, do nothing (no card cancel, no stop/restore).
  * 1. If there is a pending card in the queue, cancel the tail card.
- * 2. If no card is in the queue and the session is running (playing), stop and restore the last message.
+ * 2. If no card is in the queue and the session is running (playing):
+ *    - When the turn has no steer card and the model has already produced output
+ *      (reasoning / text / tool), Esc means STOP: the first press arms a hint
+ *      and the second press within the window stops the turn (same as clicking
+ *      the red stop button) instead of restoring the last user message.
+ *    - Otherwise stop and restore the last message.
  * 3. Otherwise, do nothing.
  */
 export function resolveComposerEscapeAction(input: {
@@ -149,11 +201,25 @@ export function resolveComposerEscapeAction(input: {
   busy?: boolean;
   /** User preference; omitted/true keeps the historical ESC undo behavior. */
   undoEnabled?: boolean;
+  /** 本轮存在 steer 卡（最后一条用户消息是转向卡）。 */
+  steerCardPresent?: boolean;
+  /** 本轮最后一条用户消息之后模型已有输出（思考 / 正文 / 工具）。 */
+  modelOutputSinceLastUser?: boolean;
+  /** 首次按 Esc 武装停止的时间戳；窗口内第二次 Esc 返回 'stop'。 */
+  armedAt?: number | null;
+  /** 测试注入的当前时间戳。 */
+  now?: number;
 }): ComposerEscapeAction {
   if (input.defaultPrevented) return 'none';
   if (input.undoEnabled === false) return 'none';
   if (input.pendingCardCount > 0) return 'cancel-card';
-  if (input.busy) return 'stop-and-restore';
+  if (input.busy) {
+    if (input.modelOutputSinceLastUser && !input.steerCardPresent) {
+      const now = input.now ?? Date.now();
+      return isEscapeStopArmed(input.armedAt, now) ? 'stop' : 'arm-stop';
+    }
+    return 'stop-and-restore';
+  }
   return 'none';
 }
 

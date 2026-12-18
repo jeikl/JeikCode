@@ -9,6 +9,10 @@ import {
   resolveComposerEscapeAction,
   canEscapeRestoreLastTurn,
   tailQueuedCard,
+  ESC_STOP_CONFIRM_WINDOW_MS,
+  hasModelOutputSinceLastUser,
+  isEscapeStopArmed,
+  lastUserMessageIsSteer,
 } from './composerShortcuts.ts';
 
 const enter = (extras: Record<string, unknown> = {}) =>
@@ -107,6 +111,119 @@ test('ESC undo preference disables both card cancel and stop/restore', () => {
   // Default / explicit true keeps the historical behavior.
   assert.equal(resolveComposerEscapeAction({ pendingCardCount: 1 }), 'cancel-card');
   assert.equal(resolveComposerEscapeAction({ pendingCardCount: 1, undoEnabled: true }), 'cancel-card');
+});
+
+test('Esc 在 busy + 无 steer 卡 + 已有模型输出时改为双击停止', () => {
+  const base = {
+    pendingCardCount: 0,
+    busy: true,
+    steerCardPresent: false,
+    modelOutputSinceLastUser: true,
+    now: 10_000,
+  };
+  // 首按只武装提示，绝不停止/回退
+  assert.equal(resolveComposerEscapeAction(base), 'arm-stop');
+  // 窗口内第二下才返回 stop（等价点击红色停止按钮）
+  assert.equal(resolveComposerEscapeAction({ ...base, armedAt: 9_000 }), 'stop');
+  assert.equal(
+    resolveComposerEscapeAction({ ...base, armedAt: 10_000 - ESC_STOP_CONFIRM_WINDOW_MS }),
+    'stop',
+  );
+  // 超时后重新武装
+  assert.equal(
+    resolveComposerEscapeAction({ ...base, armedAt: 10_000 - ESC_STOP_CONFIRM_WINDOW_MS - 1 }),
+    'arm-stop',
+  );
+  // 本轮已有 steer 卡 → 仍走回退语义
+  assert.equal(
+    resolveComposerEscapeAction({ ...base, steerCardPresent: true, armedAt: 9_000 }),
+    'stop-and-restore',
+  );
+  // 尚无可判定输出 → 仍走回退语义
+  assert.equal(
+    resolveComposerEscapeAction({ ...base, modelOutputSinceLastUser: false, armedAt: 9_000 }),
+    'stop-and-restore',
+  );
+  // 待发卡片始终优先取消
+  assert.equal(resolveComposerEscapeAction({ ...base, pendingCardCount: 1 }), 'cancel-card');
+  // 设置关闭 / 非 busy 时不响应
+  assert.equal(resolveComposerEscapeAction({ ...base, undoEnabled: false }), 'none');
+  assert.equal(resolveComposerEscapeAction({ ...base, busy: false }), 'none');
+});
+
+test('isEscapeStopArmed 只在窗口内有效', () => {
+  assert.equal(isEscapeStopArmed(null, 1000), false);
+  assert.equal(isEscapeStopArmed(undefined, 1000), false);
+  assert.equal(isEscapeStopArmed(1000, 1000), true);
+  assert.equal(isEscapeStopArmed(1000, 1000 + ESC_STOP_CONFIRM_WINDOW_MS), true);
+  assert.equal(isEscapeStopArmed(1000, 1000 + ESC_STOP_CONFIRM_WINDOW_MS + 1), false);
+  assert.equal(isEscapeStopArmed(1000, 999), false);
+});
+
+test('hasModelOutputSinceLastUser 统计思考 / 正文 / 工具，忽略上一轮与空白', () => {
+  assert.equal(hasModelOutputSinceLastUser([]), false);
+  assert.equal(hasModelOutputSinceLastUser([{ role: 'user' }]), false);
+  assert.equal(
+    hasModelOutputSinceLastUser([
+      { role: 'user' },
+      { role: 'assistant', parts: [{ kind: 'reasoning', text: '  \n ' }, { kind: 'text', text: '' }] },
+    ]),
+    false,
+  );
+  assert.equal(
+    hasModelOutputSinceLastUser([
+      { role: 'user' },
+      { role: 'assistant', parts: [{ kind: 'reasoning', text: 'thinking' }] },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasModelOutputSinceLastUser([
+      { role: 'user' },
+      { role: 'assistant', parts: [{ kind: 'text', text: 'answer' }] },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasModelOutputSinceLastUser([
+      { role: 'user' },
+      { role: 'assistant', parts: [{ kind: 'tool', tool: {} }] },
+    ]),
+    true,
+  );
+  // 上一轮有输出、本轮提问后尚无输出：不能算作本轮已输出
+  assert.equal(
+    hasModelOutputSinceLastUser([
+      { role: 'user' },
+      { role: 'assistant', parts: [{ kind: 'text', text: 'previous answer' }] },
+      { role: 'user' },
+      { role: 'assistant', parts: [] },
+    ]),
+    false,
+  );
+});
+
+test('lastUserMessageIsSteer 识别本轮最后一条用户消息是否为转向卡', () => {
+  assert.equal(lastUserMessageIsSteer([]), false);
+  assert.equal(lastUserMessageIsSteer([{ role: 'user' }]), false);
+  assert.equal(lastUserMessageIsSteer([{ role: 'user', isSteer: true }]), true);
+  assert.equal(
+    lastUserMessageIsSteer([
+      { role: 'user' },
+      { role: 'assistant' },
+      { role: 'user', isSteer: true },
+      { role: 'assistant' },
+    ]),
+    true,
+  );
+  assert.equal(
+    lastUserMessageIsSteer([
+      { role: 'user', isSteer: true },
+      { role: 'assistant' },
+      { role: 'user' },
+    ]),
+    false,
+  );
 });
 
 test('the tail card is the most recently queued one', () => {

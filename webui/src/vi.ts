@@ -457,6 +457,7 @@ export const vi: Record<keyof typeof en, string> = {
   'chat.inputPlaceholder': 'Tin nhắn…',
   'chat.kbdHint': 'Enter để gửi · Shift+Enter để xuống dòng · Ctrl+Enter để điều hướng',
   'chat.stop': 'Dừng',
+  'chat.escStopHint': 'Nhấn Esc lần nữa để dừng',
   'chat.attachFiles': 'Đính kèm tệp hoặc ảnh',
   'chat.send': 'Gửi',
   'chat.turnElapsedLive': '{time}',
