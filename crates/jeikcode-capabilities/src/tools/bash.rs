@@ -123,7 +123,7 @@ impl BashTool {
 
 #[derive(Default, Deserialize)]
 struct Args {
-    #[serde(default)]
+    #[serde(default, alias = "Command", alias = "CommandLine")]
     command: String,
     #[serde(default, alias = "workdir", alias = "working_dir")]
     cwd: Option<String>,
