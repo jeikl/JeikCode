@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jeikcode_kernel::message::{
-    complete_turn_starts, estimate_history_tokens, CompactTrigger, CompactionMetrics,
-    CompactionPlan, CompactionStage, CompactionStrategy, CompactionView,
-    ContextCompactionRuntimeConfig, Message, Role, SharedCompactionConfig,
+    complete_turn_starts, CompactTrigger, CompactionMetrics, CompactionPlan, CompactionStage,
+    CompactionStrategy, CompactionView, ContextCompactionRuntimeConfig, Message, Role,
+    SharedCompactionConfig,
 };
 use jeikcode_kernel::provider::LlmProvider;
 
@@ -117,25 +117,6 @@ fn cold_fold_threshold_tokens(
         .max(rel_floor)
         .max(COLD_CACHE_MIN_SAVINGS_TOKENS)
 }
-
-/// 热脉冲锁 1：默认水位系数 `0.45 * W` 与绝对封顶 `250K` tokens。
-const HOT_PULSE_UTILIZATION_FRACTION: f32 = 0.45;
-const HOT_PULSE_MAX_TOKEN_MARK: usize = 250_000;
-/// 用户手动下调大压缩线时，一级线按 `二级 * 0.6` 同步下调，严禁与二级线重合。
-const HOT_PULSE_TIER2_SCALE: f32 = 0.6;
-
-/// 热脉冲锁 2：3 轮外净可省最低门槛 `max(16K tokens, used * 15%)`。
-const HOT_PULSE_MIN_SAVINGS_TOKENS: usize = 16_000;
-const HOT_PULSE_MIN_SAVINGS_RATIO: f32 = 0.15;
-
-/// 热脉冲锁 3：距上次脉冲至少隔开 3 个新掉出热窗的完整 Turn（防连折抖动）。
-const HOT_PULSE_MIN_COOLDOWN_TURNS: usize = 3;
-
-/// 热脉冲锁 4：距上次已提交压缩边界的上下文净增量系数 `0.18 * W`、封顶 `150K` tokens，
-/// 并按 `二级阈值 * 0.25 * W` 与自定大压缩线保持等比联动。
-const HOT_PULSE_DELTA_FRACTION: f32 = 0.18;
-const HOT_PULSE_MAX_DELTA_TOKENS: usize = 150_000;
-const HOT_PULSE_DELTA_TIER2_SCALE: f32 = 0.25;
 
 /// Tier-1.5 工程降级达标比例：收窄至仅保当前 Turn 后，若估算压回 `< Tier2 * 0.85`（约 `0.75 * W`），
 /// 跳过昂贵的 LLM 锚定摘要。
@@ -312,11 +293,6 @@ fn is_compact_stub(text: &str) -> bool {
         ) || t.ends_with(" | compacted; re-read if needed]")
             || (t.contains(" | artifact=") && t.ends_with(") to read more]"))
             || (t.contains(" | artifact=") && t.ends_with(") to inspect snapshot]")))
-}
-
-/// 判定一条消息是否已带有任意 Tier-1 脉冲产物（用于无状态推导距上次脉冲的完整 Turn 间隔）。
-fn has_tier1_pulse_artifact(m: &Message) -> bool {
-    is_compact_stub(m.text.trim())
 }
 
 #[derive(Clone, Debug)]
@@ -905,39 +881,25 @@ impl OverflowCompaction {
             .min(self.auto_drain_utilization)
     }
 
-    /// 计算 Tier-1 热脉冲水位（tokens）：`min(0.45 * W, 250K)`，并在用户下调大压缩线时按
-    /// `二级 * 0.6` 同步下调，确保轻重两道水位始终独立分离、永不重合。
-    fn tier1_hot_token_mark(&self, view: &CompactionView<'_>) -> usize {
-        let w = view.ctx_window as f64;
-        if w <= 0.0 {
-            return usize::MAX;
-        }
-        let tier2 = self.effective_tier2_utilization(view) as f64;
-        let default_mark =
-            ((w * HOT_PULSE_UTILIZATION_FRACTION as f64) as usize).min(HOT_PULSE_MAX_TOKEN_MARK);
-        let proportional_cap = (w * (tier2 * HOT_PULSE_TIER2_SCALE as f64)) as usize;
-        default_mark.min(proportional_cap).max(1)
-    }
-
-    /// 计算 Tier-1 热脉冲锁 4 上下文净增量门槛（tokens）：`min(0.18 * W, 150K)`，
-    /// 并随 `二级 * 0.25 * W` 缩放（中小窗口约 23K~46K，1M 大窗口封顶 150K）。
-    fn tier1_hot_delta_mark(&self, view: &CompactionView<'_>) -> usize {
-        let w = view.ctx_window as f64;
-        if w <= 0.0 {
-            return usize::MAX;
-        }
-        let tier2 = self.effective_tier2_utilization(view) as f64;
-        let default_delta =
-            ((w * HOT_PULSE_DELTA_FRACTION as f64) as usize).min(HOT_PULSE_MAX_DELTA_TOKENS);
-        let proportional_cap = (w * (tier2 * HOT_PULSE_DELTA_TIER2_SCALE as f64)) as usize;
-        default_delta.min(proportional_cap).max(1)
-    }
-
-    /// 无副作用判定在完整 Turn 边界是否满足 Tier-1 轻量脱脂触发条件（冷缓存 5 分钟免费清 / 热脉冲四锁 AND）。
+    /// 无副作用判定在完整 Turn 边界是否满足 Tier-1 冷缓存免费折叠条件：
+    /// 距最后一条真实助手消息闲置 >= 5 分钟，且达到动态冷起折线；
+    /// 到达最高压缩水位时直接豁免评分放行。
+    ///
+    /// 热聊天（< 5 分钟）永不触发 Tier-1 预折叠：热前缀只追加，交给后台预压缩或大压缩水位处理。
     fn should_trigger_tier1(&self, view: &CompactionView<'_>) -> bool {
         if !view.at_turn_boundary || view.ctx_window == 0 {
             return false;
         }
+        if compaction_summary::is_cache_warm(view.messages, view.used_tokens, view.now_ms) {
+            return false;
+        }
+        let Some(last_ts) = compaction_summary::last_assistant_activity_ms(view.messages) else {
+            return false;
+        };
+        if view.now_ms == 0 || view.now_ms.saturating_sub(last_ts) < COLD_CACHE_IDLE_MS {
+            return false;
+        }
+
         let rt_cfg = self.effective_runtime_config(Some(view));
         let used_tokens = view.used_tokens as usize;
         let max_mark = rt_cfg.max_mark(view.ctx_window) as usize;
@@ -965,74 +927,10 @@ impl OverflowCompaction {
         if sim.rewrites.is_empty() && sim.clear_images.is_empty() {
             return false;
         }
-
-        // 触发路径 A：冷缓存（距上一条助手响应 >= 5 分钟）先过动态起折线；
-        // 到达最高压缩水位（读取系统设置）时直接豁免评分放行。
-        if view.now_ms > 0 {
-            let last_ts = msgs
-                .iter()
-                .rev()
-                .find(|m| m.role == Role::Assistant && !m.is_display_only() && m.created_at_ms > 0)
-                .map(|m| m.created_at_ms)
-                .unwrap_or(0);
-            if last_ts > 0 && view.now_ms.saturating_sub(last_ts) >= COLD_CACHE_IDLE_MS {
-                if used_tokens >= max_mark {
-                    return true;
-                }
-                if sim.estimated_saved_tokens >= cold_fold_threshold_tokens(view, &rt_cfg) {
-                    return true;
-                }
-            }
+        if used_tokens >= max_mark {
+            return true;
         }
-
-        // 触发路径 B：热缓存脉冲（严格四道 AND 锁，防频折及大窗口高位频繁破 KV 缓存）：
-        // 锁 1：当前使用量 >= Tier-1 水位（min(0.45 * W, 250K) 且 <= 二级 * 0.6）
-        let tier1_mark = self.tier1_hot_token_mark(view);
-        if (view.used_tokens as usize) < tier1_mark {
-            return false;
-        }
-        // 锁 2：3 轮外净可省 >= max(16K tokens, used * 15%)
-        let min_savings = HOT_PULSE_MIN_SAVINGS_TOKENS
-            .max(((view.used_tokens as f64) * HOT_PULSE_MIN_SAVINGS_RATIO as f64) as usize);
-        if sim.estimated_saved_tokens < min_savings {
-            return false;
-        }
-        // 锁 3：距上次脉冲 >= 3 个新掉出热窗的完整 Turn（无状态扫描 messages 推导）
-        let mut last_stubbed_turn: Option<usize> = None;
-        for turn_idx in 0..cold_turn_count {
-            let t_start = starts[turn_idx];
-            let t_end = starts[turn_idx + 1];
-            if msgs[t_start..t_end].iter().any(has_tier1_pulse_artifact) {
-                last_stubbed_turn = Some(turn_idx);
-            }
-        }
-        if let Some(last_idx) = last_stubbed_turn {
-            let new_cold_turns = cold_turn_count.saturating_sub(last_idx + 1);
-            if new_cold_turns < HOT_PULSE_MIN_COOLDOWN_TURNS {
-                return false;
-            }
-        }
-        // 锁 4：距上次已提交压缩边界的上下文净增量 >= min(0.18 * W, 150K)（任意大压缩重置基线）
-        let current_est = estimate_history_tokens(msgs) as usize;
-        let baseline_est = view
-            .compaction_baseline_tokens
-            .map(|b| b as usize)
-            .unwrap_or_else(|| {
-                let anchor_idx = msgs.iter().rposition(is_anchor_message);
-                if let Some(last_idx) = last_stubbed_turn {
-                    let after = starts[last_idx + 1].max(anchor_idx.map_or(0, |a| a + 1));
-                    estimate_history_tokens(&msgs[..after]) as usize
-                } else if let Some(a_idx) = anchor_idx {
-                    estimate_history_tokens(&msgs[..=a_idx]) as usize
-                } else {
-                    0
-                }
-            });
-        let delta_tokens = current_est.saturating_sub(baseline_est);
-        if delta_tokens < self.tier1_hot_delta_mark(view) {
-            return false;
-        }
-        true
+        sim.estimated_saved_tokens >= cold_fold_threshold_tokens(view, &rt_cfg)
     }
 
     /// 评估 Tier-1.5 工程降级：到达大压缩线时，先临时收窄保护至仅当前完整 Turn (#1)，
@@ -1300,7 +1198,7 @@ impl OverflowCompaction {
     }
 
     /// 核验已落盘或内存暂存是否匹配当前视图，并可选在 `consume = true` 时从槽中取出准备提交。
-    /// 返回 `Ok(Some(plan))` 表示命中 4 大换入时机且校验全部通过，可以 0ms 消费。
+    /// 返回 `Ok(Some(plan))` 表示命中合法换入时机且校验全部通过，可以 0ms 消费。
     fn evaluate_and_take_saved_sidecar(
         &self,
         view: &CompactionView<'_>,
@@ -1359,7 +1257,7 @@ impl OverflowCompaction {
             return None;
         }
 
-        // 铁律 1：命中 4 大换入时机之一才允许换入，否则继续复用热前缀待命！
+        // 铁律 1：命中换入时机才允许换入（热聊不再因 Tier-1 提前换入），否则继续复用热前缀待命！
         let hit_trigger = match &view.trigger {
             CompactTrigger::Manual { focus } => focus
                 .as_deref()
@@ -1528,7 +1426,6 @@ impl OverflowCompaction {
         rt_cfg: &ContextCompactionRuntimeConfig,
         is_manual: bool,
         max_watermark_takeover: bool,
-        lookahead_skipped_fold: bool,
     ) -> CompactionPlan {
         let msgs = view.messages;
         let floor = view.sacred_floor;
@@ -1607,7 +1504,6 @@ impl OverflowCompaction {
         {
             Ok(Ok((summary_text, mut metrics))) => {
                 metrics.max_watermark_takeover = max_watermark_takeover;
-                metrics.lookahead_skipped_fold = lookahead_skipped_fold;
                 metrics.intra_turn_step_split = giant_plan.is_some();
                 metrics.suppressed_reason = self
                     .rt()
@@ -1738,7 +1634,7 @@ impl OverflowCompaction {
     ) -> CompactionPlan {
         let rt_cfg = self.effective_runtime_config(Some(view));
         let _ = keep_budget;
-        self.unified_sync_drain_plan(view, focus, &rt_cfg, true, false, false)
+        self.unified_sync_drain_plan(view, focus, &rt_cfg, true, false)
             .await
     }
 
@@ -2658,7 +2554,7 @@ impl CompactionStrategy for OverflowCompaction {
                             && drain_would_help_for_boundary(view, drain_to, tier2_util)
                         {
                             return self
-                                .unified_sync_drain_plan(view, None, &rt_cfg, false, false, false)
+                                .unified_sync_drain_plan(view, None, &rt_cfg, false, false)
                                 .await;
                         }
                     }
@@ -2776,7 +2672,7 @@ impl CompactionStrategy for OverflowCompaction {
                     }
                     self.rt().cancel_inflight_only();
                     return self
-                        .unified_sync_drain_plan(view, None, &rt_cfg, false, true, false)
+                        .unified_sync_drain_plan(view, None, &rt_cfg, false, true)
                         .await;
                 }
 
@@ -2800,33 +2696,16 @@ impl CompactionStrategy for OverflowCompaction {
                             return CompactionPlan::noop();
                         }
                         return self
-                            .unified_sync_drain_plan(view, None, &rt_cfg, false, false, false)
+                            .unified_sync_drain_plan(view, None, &rt_cfg, false, false)
                             .await;
                     }
                     if self.should_trigger_tier1(view) {
-                        let decision = {
-                            let g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
-                            compaction_precompute::simulate_precompute_lookahead(
-                                &self.inner,
-                                view,
-                                &rt_cfg,
-                                &g.suppression,
-                            )
-                        };
-                        match decision {
-                            compaction_precompute::LookaheadDecision::SkipFoldAndStartPrecompute => {
-                                self.maybe_start_precompute(view);
-                                return CompactionPlan::noop();
-                            }
-                            compaction_precompute::LookaheadDecision::AllowFold => {
-                                return self.inner.plan(view).await;
-                            }
-                        }
+                        return self.inner.plan(view).await;
                     }
                     return CompactionPlan::noop();
                 }
 
-                // 温热态且 >= watermark（错过预压缩窗口）：先试热折叠能否压回标准水位，不行才同步总结。
+                // 温热态且 >= watermark（错过预压缩窗口）：先试 Tier-1.5 工程降级能否压回标准水位，不行才同步总结。
                 if est_tokens >= watermark {
                     if let Some(fallback_plan) = self.tier15_engineering_fallback(view, true) {
                         return fallback_plan;
@@ -2840,32 +2719,12 @@ impl CompactionStrategy for OverflowCompaction {
                         return CompactionPlan::noop();
                     }
                     return self
-                        .unified_sync_drain_plan(view, None, &rt_cfg, false, false, false)
+                        .unified_sync_drain_plan(view, None, &rt_cfg, false, false)
                         .await;
                 }
 
-                // 温热态且 < watermark（Lookahead 热脱脂前瞻检查点）：
-                if self.should_trigger_tier1(view) {
-                    let decision = {
-                        let g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
-                        compaction_precompute::simulate_precompute_lookahead(
-                            &self.inner,
-                            view,
-                            &rt_cfg,
-                            &g.suppression,
-                        )
-                    };
-                    match decision {
-                        compaction_precompute::LookaheadDecision::SkipFoldAndStartPrecompute => {
-                            self.maybe_start_precompute(view);
-                            return CompactionPlan::noop();
-                        }
-                        compaction_precompute::LookaheadDecision::AllowFold => {
-                            return self.inner.plan(view).await;
-                        }
-                    }
-                }
-
+                // 热聊且 < watermark：严格禁折，前缀只追加；后台预压缩由内核电平触发起飞，
+                // sidecar 待命到 watermark / 变冷 / 手动 `/compact` 才换入。
                 CompactionPlan::noop()
             }
         }
@@ -2994,22 +2853,7 @@ impl CompactionStrategy for OverflowCompaction {
                 }
 
                 if self.should_trigger_tier1(view) {
-                    let g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
-                    match compaction_precompute::simulate_precompute_lookahead(
-                        &self.inner,
-                        view,
-                        &rt_cfg,
-                        &g.suppression,
-                    ) {
-                        compaction_precompute::LookaheadDecision::SkipFoldAndStartPrecompute => {
-                            drop(g);
-                            let _ = self.maybe_start_precompute(view);
-                            return CompactionStage::None;
-                        }
-                        compaction_precompute::LookaheadDecision::AllowFold => {
-                            return CompactionStage::Lightweight;
-                        }
-                    }
+                    return CompactionStage::Lightweight;
                 }
                 CompactionStage::None
             }
@@ -3283,7 +3127,9 @@ fn extract_artifact_id(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jeikcode_kernel::message::{CompactTrigger, Conversation, Message};
+    use jeikcode_kernel::message::{
+        estimate_history_tokens, CompactTrigger, Conversation, Message,
+    };
     use jeikcode_kernel::provider::ChatOptions;
     use jeikcode_kernel::stream::StreamEvent;
     use jeikcode_kernel::tool::ToolCall;
@@ -4356,7 +4202,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
-    async fn tier1_cold_cache_and_three_lock_hot_pulse_anti_thrash() {
+    async fn tier1_cold_cache_folds_only_when_cold_and_never_hot() {
         let big_tool = "Z".repeat(80_000); // ~20K tokens
         let mut msgs = vec![Message::system("sys")];
         for t in 1..=5 {
@@ -4367,6 +4213,13 @@ Dependencies verified.
             reply.created_at_ms = 1_000_000;
             msgs.push(reply);
         }
+        // 诊断消息（限流/报错提示）也带新鲜时间戳，但绝不能刷新冷热计时器。
+        let mut diagnostic = Message::assistant("rate limited diagnostic", vec![]);
+        diagnostic.internal_origin =
+            Some(jeikcode_kernel::message::TURN_DIAGNOSTIC_ORIGIN.to_string());
+        diagnostic.created_at_ms = 1_000_000 + 200_000;
+        msgs.push(diagnostic);
+
         let mut conv = Conversation {
             messages: msgs,
             cache_epoch: 0,
@@ -4378,7 +4231,7 @@ Dependencies verified.
             Some(Arc::new(CannedSummaryProvider)),
         );
 
-        // 1. 冷缓存（>= 5min）+ 3 轮外可省超过动态起折线（200K 窗口低占用峰值 24K）→ 触发 Tier-1！
+        // 1. 冷缓存（真实助手消息距 now >= 5min，即使末尾有新鲜诊断消息）→ 触发 Tier-1 冷折叠。
         let cold_view = CompactionView {
             messages: &conv.messages,
             trigger: CompactTrigger::Auto { utilization: 0.25 },
@@ -4388,17 +4241,26 @@ Dependencies verified.
             sacred_floor: floor,
             at_turn_boundary: true,
             now_ms: 1_000_000 + COLD_CACHE_IDLE_MS + 1_000,
-            compact_threshold: Some(0.90), // 老用户 0.90 配置下 Tier-1 依然独立生效！
+            compact_threshold: Some(0.90),
             allow_tier15_fallback: true,
             compaction_baseline_tokens: conv.compaction_baseline_tokens,
             ..CompactionView::default()
         };
+        assert!(!compaction_summary::is_cache_warm(
+            &conv.messages,
+            cold_view.used_tokens,
+            cold_view.now_ms
+        ));
+        assert_eq!(
+            compaction_summary::last_assistant_activity_ms(&conv.messages),
+            Some(1_000_000)
+        );
         assert_eq!(
             strat.classify_stage(&cold_view),
             CompactionStage::Lightweight
         );
 
-        // 2. 热脉冲（< 5min）：满足四锁 AND（水位 >= 90K、可省 >= max(16K, 15%)、首次脉冲无冷却限制、增量 >= 36K）
+        // 2. 热聊（< 5min）：即便水位和可省量与旧热脉冲一致，也不做任何原地预折叠。
         let hot_view = CompactionView {
             messages: &conv.messages,
             trigger: CompactTrigger::Auto { utilization: 0.50 },
@@ -4413,36 +4275,24 @@ Dependencies verified.
             compaction_baseline_tokens: conv.compaction_baseline_tokens,
             ..CompactionView::default()
         };
-        assert_eq!(
-            strat.classify_stage(&hot_view),
-            CompactionStage::Lightweight
+        assert_eq!(strat.classify_stage(&hot_view), CompactionStage::None);
+        assert!(
+            strat.plan(&hot_view).await.is_noop(),
+            "warm chat must stay append-only below watermark"
         );
-        // 中回合（at_turn_boundary = false）严禁跑 Tier-1 破热缓存！
-        let mut midturn_view = hot_view;
+
+        // 中回合（at_turn_boundary = false）始终禁止 Tier-1。
+        let mut midturn_view = cold_view.clone();
         midturn_view.at_turn_boundary = false;
         assert_eq!(strat.classify_stage(&midturn_view), CompactionStage::None);
 
-        // 执行一次热脉冲，折叠热 3 轮外的 turn 1 & turn 2
-        let plan = strat
-            .plan(&CompactionView {
-                messages: &conv.messages,
-                trigger: CompactTrigger::Auto { utilization: 0.50 },
-                ctx_window: 200_000,
-                used_tokens: 100_000,
-                utilization: 0.50,
-                sacred_floor: floor,
-                at_turn_boundary: true,
-                now_ms: 1_000_000 + 30_000,
-                compact_threshold: Some(0.90),
-                allow_tier15_fallback: true,
-                compaction_baseline_tokens: conv.compaction_baseline_tokens,
-                ..CompactionView::default()
-            })
-            .await;
+        // 3. 冷态真正执行折叠并刷新基线。
+        let plan = strat.plan(&cold_view).await;
+        assert!(!plan.is_noop());
         assert!(conv.apply_plan(plan, floor).committed);
         assert!(conv.compaction_baseline_tokens.is_some());
 
-        // 再新加 1 轮（turn 6，仅 1 个新冷轮 turn 3 掉出热窗 < 3）→ 冷却锁 3 阻止连折！
+        // 4. 折叠后新加一轮且保持温热：仍然不触发任何热折叠。
         conv.messages.push(Message::user("user turn 6"));
         conv.messages.push(asst_call("c6", "bash"));
         conv.messages
@@ -4464,11 +4314,7 @@ Dependencies verified.
             compaction_baseline_tokens: conv.compaction_baseline_tokens,
             ..CompactionView::default()
         };
-        assert_eq!(
-            strat.classify_stage(&after_1_turn),
-            CompactionStage::None,
-            "cooldown lock 3 must prevent thrashing on the very next turn"
-        );
+        assert_eq!(strat.classify_stage(&after_1_turn), CompactionStage::None);
     }
 
     #[test]
@@ -4504,32 +4350,12 @@ Dependencies verified.
     }
 
     #[tokio::test]
-    async fn tier1_lock4_scales_by_window_caps_150k_on_1m_and_resets_on_drain() {
+    async fn warm_never_prefolds_past_old_hot_pulse_and_baseline_resets_on_manual_drain() {
         let strat = OverflowCompaction::new(
             StubCompaction::default(),
             Some(Arc::new(StructuredCannedSummaryProvider)),
         );
-        let dummy = vec![Message::system("s"), Message::user("u")];
-        let mk = |w: u32| CompactionView {
-            messages: &dummy,
-            trigger: CompactTrigger::Auto { utilization: 0.5 },
-            ctx_window: w,
-            used_tokens: w / 2,
-            utilization: 0.5,
-            sacred_floor: 2,
-            at_turn_boundary: true,
-            now_ms: 0,
-            compact_threshold: Some(0.88),
-            allow_tier15_fallback: true,
-            compaction_baseline_tokens: None,
-            ..CompactionView::default()
-        };
-        assert_eq!(strat.tier1_hot_delta_mark(&mk(128_000)), 23_040);
-        assert_eq!(strat.tier1_hot_delta_mark(&mk(200_000)), 36_000);
-        assert_eq!(strat.tier1_hot_delta_mark(&mk(256_000)), 46_080);
-        assert_eq!(strat.tier1_hot_delta_mark(&mk(1_000_000)), 150_000);
-
-        // 1M 窗口高位压测：Turn 1~2 含工具(~60K)，Turn 3~5 含大量保留文本(~255K)，总计 ~315K
+        // 1M 窗口高位压测：Turn 1~2 含工具(~60K)，Turn 3~5 含大量保留文本(~255K)，总计 ~315K。
         let tool_30k = "T".repeat(120_000); // ~30K tokens
         let text_85k = "A".repeat(340_000); // ~85K tokens
         let mut msgs = vec![Message::system("sys")];
@@ -4537,11 +4363,15 @@ Dependencies verified.
             msgs.push(Message::user(format!("turn {t}")));
             msgs.push(asst_call(&format!("c{t}"), "bash"));
             msgs.push(Message::tool_result(&format!("c{t}"), &tool_30k, false));
-            msgs.push(Message::assistant(format!("done {t}"), vec![]));
+            let mut reply = Message::assistant(format!("done {t}"), vec![]);
+            reply.created_at_ms = 1_000_000;
+            msgs.push(reply);
         }
         for t in 3..=5 {
             msgs.push(Message::user(format!("turn {t}")));
-            msgs.push(Message::assistant(&text_85k, vec![]));
+            let mut reply = Message::assistant(&text_85k, vec![]);
+            reply.created_at_ms = 1_000_000;
+            msgs.push(reply);
         }
         let mut conv = Conversation {
             messages: msgs,
@@ -4550,92 +4380,25 @@ Dependencies verified.
         };
         let floor = conv.sacred_floor();
 
-        // 首次 Tier-1 脉冲触发：折叠 Turn 1~2，基线刷新并仍高于 250K
-        let p1 = strat
-            .plan(&CompactionView {
-                messages: &conv.messages,
-                trigger: CompactTrigger::Auto { utilization: 0.32 },
-                ctx_window: 1_000_000,
-                used_tokens: 320_000,
-                utilization: 0.32,
-                sacred_floor: floor,
-                at_turn_boundary: true,
-                now_ms: 0,
-                compact_threshold: Some(0.88),
-                allow_tier15_fallback: true,
-                compaction_baseline_tokens: conv.compaction_baseline_tokens,
-                ..CompactionView::default()
-            })
-            .await;
-        assert!(conv.apply_plan(p1, floor).committed);
-        let post_p1_base = conv.compaction_baseline_tokens.unwrap();
-        assert!(
-            post_p1_base > 250_000,
-            "baseline must persist above 250K, got {post_p1_base}"
-        );
-
-        // 往后新加 3 个小回合（每轮 20K 工具 = +60K < 150K）：
-        // 此时锁1(>=250K)、锁2(可省60K >= 15%*320K)、锁3(新冷3轮) 全都满足，但锁4(<150K) 必须拦截！
-        let tool_20k = "K".repeat(80_000);
-        for t in 6..=8 {
-            conv.messages.push(Message::user(format!("turn {t}")));
-            conv.messages.push(asst_call(&format!("c{t}"), "bash"));
-            conv.messages
-                .push(Message::tool_result(&format!("c{t}"), &tool_20k, false));
-            conv.messages
-                .push(Message::assistant(format!("done {t}"), vec![]));
-        }
-        let locked_view = CompactionView {
+        // 温热态且 < watermark：即便旧热脉冲四锁全部满足，也不得原地预折叠。
+        let warm_high = CompactionView {
             messages: &conv.messages,
-            trigger: CompactTrigger::Auto { utilization: 0.32 },
-            ctx_window: 1_000_000,
-            used_tokens: 320_000,
-            utilization: 0.32,
-            sacred_floor: floor,
-            at_turn_boundary: true,
-            now_ms: 0,
-            compact_threshold: Some(0.88),
-            allow_tier15_fallback: true,
-            compaction_baseline_tokens: conv.compaction_baseline_tokens,
-            ..CompactionView::default()
-        };
-        assert_eq!(
-            strat.classify_stage(&locked_view),
-            CompactionStage::None,
-            "lock 4 must stop thrashing on 1M when delta < 150K even though used > 250K and 3 turns passed"
-        );
-
-        // 再追加一个 +100K 回合使总增量突破 150K（达到 ~160K），随后续 3 轮推进落入冷区后锁 4 放行触发热脉冲
-        let mut msgs_unlocked = conv.messages.clone();
-        msgs_unlocked.push(Message::user("turn 9"));
-        msgs_unlocked.push(asst_call("c9", "bash"));
-        msgs_unlocked.push(Message::tool_result("c9", &"M".repeat(400_000), false));
-        msgs_unlocked.push(Message::assistant("done 9", vec![]));
-        for t in 10..=12 {
-            msgs_unlocked.push(Message::user(format!("turn {t}")));
-            msgs_unlocked.push(Message::assistant(format!("done {t}"), vec![]));
-        }
-        let unlocked_view = CompactionView {
-            messages: &msgs_unlocked,
             trigger: CompactTrigger::Auto { utilization: 0.42 },
             ctx_window: 1_000_000,
             used_tokens: 420_000,
             utilization: 0.42,
             sacred_floor: floor,
             at_turn_boundary: true,
-            now_ms: 0,
+            now_ms: 1_000_000 + 30_000,
             compact_threshold: Some(0.88),
             allow_tier15_fallback: true,
             compaction_baseline_tokens: conv.compaction_baseline_tokens,
             ..CompactionView::default()
         };
-        assert_eq!(
-            strat.classify_stage(&unlocked_view),
-            CompactionStage::Lightweight,
-            "once delta >= 150K on 1M, lock 4 opens and triggers Tier-1"
-        );
+        assert_eq!(strat.classify_stage(&warm_high), CompactionStage::None);
+        assert!(strat.plan(&warm_high).await.is_noop());
 
-        // 边界：若仍在 150K 以内执行大压缩（手动 /compact 或 Tier-2），会话基线必须立即重置为压缩后最新水位并随快照持久化
+        // 手动大压缩后，会话基线必须立即重置为压缩后最新水位并随快照持久化。
         let pre_manual_est = estimate_history_tokens(&conv.messages);
         let manual = strat
             .plan(&CompactionView {
@@ -4662,8 +4425,8 @@ Dependencies verified.
             "baseline must reset exactly to post-compaction history estimate"
         );
         assert!(
-            reset_base < post_p1_base && reset_base < pre_manual_est,
-            "drain/summary inside 150K must drop baseline ({post_p1_base} / {pre_manual_est} -> {reset_base})"
+            reset_base < pre_manual_est,
+            "drain/summary must drop baseline ({pre_manual_est} -> {reset_base})"
         );
         let snap = jeikcode_kernel::message::SessionSnapshot::from_conversation(&conv);
         let roundtrip: jeikcode_kernel::message::SessionSnapshot =
@@ -5955,51 +5718,39 @@ Dependencies verified.
     }
 
     #[tokio::test]
-    async fn lookahead_fold_triggers_precompute_or_falls_back_when_unsplittable() {
-        let rt_cfg = ContextCompactionRuntimeConfig::default();
-        let sup = compaction_precompute::CompactionSuppressionState::default();
-        let stub = StubCompaction::default();
+    async fn warm_below_watermark_never_prefolds_while_cold_still_folds() {
+        let strat = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(CannedSummaryProvider)),
+        );
+        // 8 轮大工具输出：旧热脉冲会满足水位/节省/冷却/增量四锁并提前原地折叠。
+        let msgs = build_large_multi_turn_history(8, 120_000);
 
-        // 场景 A：折完依然 >= prefire 且有多轮可切分 -> 跳过折叠直接起飞异步预压缩
-        let multi = build_large_multi_turn_history(6, 4_000);
-        let view_a = CompactionView {
-            messages: &multi,
+        // 温热态、prefire <= est < watermark：只能等待后台预压缩 / 大压缩，禁止预折叠。
+        let warm_view = CompactionView {
+            messages: &msgs,
             trigger: CompactTrigger::Auto { utilization: 0.85 },
             ctx_window: 980_000,
-            used_tokens: 850_000,
+            used_tokens: 830_000,
             utilization: 0.85,
             sacred_floor: 2,
             at_turn_boundary: true,
             now_ms: 1_001_000,
             ..CompactionView::default()
         };
-        assert_eq!(
-            compaction_precompute::simulate_precompute_lookahead(&stub, &view_a, &rt_cfg, &sup),
-            compaction_precompute::LookaheadDecision::SkipFoldAndStartPrecompute
-        );
+        assert_eq!(strat.classify_stage(&warm_view), CompactionStage::None);
+        assert!(strat.plan(&warm_view).await.is_noop());
 
-        // 场景 B：单轮单步无切分点 -> 必须立刻放行工程折叠（杜绝死锁）
-        let unsplittable = vec![
-            Message::system("sys"),
-            Message::user("single prompt"),
-            asst_call("c1", "bash"),
-            Message::tool_result("c1", &"Z".repeat(20_000), false),
-        ];
-        let view_b = CompactionView {
-            messages: &unsplittable,
-            trigger: CompactTrigger::Auto { utilization: 0.85 },
-            ctx_window: 980_000,
-            used_tokens: 850_000,
-            utilization: 0.85,
-            sacred_floor: 2,
-            at_turn_boundary: true,
-            now_ms: 1_001_000,
-            ..CompactionView::default()
+        // 冷态（>= 5 分钟）：仍允许零 LLM 冷折叠，不受本次改动影响。
+        let cold_view = CompactionView {
+            now_ms: 1_000_000 + COLD_CACHE_IDLE_MS + 1_000,
+            ..warm_view.clone()
         };
         assert_eq!(
-            compaction_precompute::simulate_precompute_lookahead(&stub, &view_b, &rt_cfg, &sup),
-            compaction_precompute::LookaheadDecision::AllowFold
+            strat.classify_stage(&cold_view),
+            CompactionStage::Lightweight
         );
+        assert!(!strat.plan(&cold_view).await.is_noop());
     }
 
     #[tokio::test]

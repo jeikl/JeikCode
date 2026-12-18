@@ -29,7 +29,7 @@ use crate::tools::output_artifact::ArtifactStore;
 use super::compaction_summary::{
     resolve_drain_target, span_tokens, GiantTurnSplitPlan, SummarizeFailure,
 };
-use super::{span_has_non_anchor, StubCompaction, MIN_COLLAPSE_SIZE};
+use super::span_has_non_anchor;
 
 /// 侧文件结构版本号（与历史/未来版本失配时静默销毁视为无缓存，绝不阻塞启动）。
 pub(super) const PRECOMPACT_SCHEMA_VERSION: u32 = 1;
@@ -675,15 +675,6 @@ impl PrecomputeRuntimeState {
     }
 }
 
-/// `Precompute` 策略下热态前瞻（Lookahead）模拟判定结果：消除「因跳过折叠等待预压缩而永久卡死」的死锁隐患。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LookaheadDecision {
-    /// 无需跳过：预折叠本身就能把水位压回起飞线以下，或者没有可切分换入点/不满足起飞条件 -> 立刻放行工程折叠。
-    AllowFold,
-    /// 跳过伤缓存工程折叠：折完依然 >= prefire，且已验证存在合法非空换入点，应直接异步起飞预压缩。
-    SkipFoldAndStartPrecompute,
-}
-
 /// 预先构造当前会话状态下唯一合法的预压缩起飞目标（常态完整轮次 vs 巨型单轮安全步骤）。
 #[derive(Debug, Clone)]
 pub(super) struct PlannedPrecomputeTarget {
@@ -710,54 +701,4 @@ pub(super) fn select_precompute_target(
         });
     }
     None
-}
-
-/// 内存空算前瞻模拟（Lookahead）：不修改真实对话，仅试算 Tier-1 折叠后能否回落至 `prefire` 以下。
-pub(super) fn simulate_precompute_lookahead(
-    inner: &StubCompaction,
-    view: &CompactionView<'_>,
-    rt: &ContextCompactionRuntimeConfig,
-    suppression: &CompactionSuppressionState,
-) -> LookaheadDecision {
-    if !rt.is_precompute() {
-        return LookaheadDecision::AllowFold;
-    }
-    let budget = view.ctx_window;
-    if !rt.precompute_window_eligible(budget) || !suppression.allows_background_precompute() {
-        return LookaheadDecision::AllowFold;
-    }
-
-    let boundary = super::active_turn_start(view.messages, inner.keep_recent_turns);
-    let saved_tokens = if boundary > view.sacred_floor {
-        inner
-            .plan_in_range(
-                view.messages,
-                view.sacred_floor,
-                boundary,
-                MIN_COLLAPSE_SIZE,
-                inner.exempt_read_file,
-                false,
-                false,
-                true,
-            )
-            .estimated_saved_tokens
-    } else {
-        0
-    };
-    let current_tokens = (view.used_tokens as usize).max(span_tokens(view.messages));
-    let projected_after_fold = current_tokens.saturating_sub(saved_tokens);
-    let prefire = rt.prefire(budget) as usize;
-
-    if projected_after_fold < prefire {
-        // 轻量折叠即可压回预压缩起飞线以下 -> 直接折叠。
-        return LookaheadDecision::AllowFold;
-    }
-
-    // 即使预折叠后仍 >= prefire，必须先核实确实存在可切分的合法非空换入点！
-    // 若无法切出换入点（例如单步巨输出），立刻返回 AllowFold，彻底杜绝状态机死锁。
-    if select_precompute_target(view.messages, view.sacred_floor, rt, budget).is_some() {
-        LookaheadDecision::SkipFoldAndStartPrecompute
-    } else {
-        LookaheadDecision::AllowFold
-    }
 }

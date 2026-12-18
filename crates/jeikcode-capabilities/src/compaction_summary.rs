@@ -113,17 +113,25 @@ pub(super) fn span_tokens(msgs: &[Message]) -> usize {
         .sum()
 }
 
+/// 最后一条真实助手消息的完成时间戳。
+///
+/// 排除 synthetic 与 display-only 诊断消息（限流/报错/超时提示等），只有模型真正完成一轮
+/// 响应（正文/工具调用/思考任一部件）才能刷新冷热计时。
+pub(super) fn last_assistant_activity_ms(msgs: &[Message]) -> Option<u64> {
+    msgs.iter()
+        .rev()
+        .find(|m| {
+            m.role == Role::Assistant && !m.synthetic && !m.is_display_only() && m.created_at_ms > 0
+        })
+        .map(|m| m.created_at_ms)
+}
+
 /// 计算缓存是否处于温热态。
 ///
-/// 判定准则：主对话至少完成过一轮（存在有效助手时间戳）且距 `now_ms` 未达 5 分钟冷阈值；
+/// 判定准则：主对话至少完成过一轮（存在有效真实助手时间戳）且距 `now_ms` 未达 5 分钟冷阈值；
 /// 无时间戳的早期测试夹具按 `used_tokens > 0` 默认视为温热以便稳定验证热路径。
 pub(super) fn is_cache_warm(msgs: &[Message], used_tokens: u32, now_ms: u64) -> bool {
-    let last_asst_ts = msgs
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::Assistant && !m.synthetic && m.created_at_ms > 0)
-        .map(|m| m.created_at_ms);
-    match last_asst_ts {
+    match last_assistant_activity_ms(msgs) {
         Some(ts) if now_ms > 0 => now_ms.saturating_sub(ts) < COLD_CACHE_IDLE_MS,
         _ => used_tokens > 0,
     }
