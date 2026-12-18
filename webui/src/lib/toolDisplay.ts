@@ -221,6 +221,7 @@ export function computeToolDiffStats(
   output?: string,
   args?: string,
 ): ToolDiffStats | null {
+  const isShell = name === 'bash' || name === 'run_command';
   const diff = resolveToolDiffPreview(name, output, args);
   if (diff && diff.lines.length > 0) {
     let additions = 0;
@@ -234,12 +235,12 @@ export function computeToolDiffStats(
     }
   }
 
-  // 关键防线 1：对于终端命令（bash / run_command），只有真正产生文件修改的写工具（isWritingTool）
-  // 或明确的只读 diff 命令（isViewOnlyShellDiff）才允许计算 diff 统计；
-  // 任何只读查询命令（如 gh pr view、cat、grep、curl、npm test 等）坚决不允许虚假推断出代码变更！
-  if ((name === 'bash' || name === 'run_command') && !isWritingTool(name, args) && !isViewOnlyShellDiff(name, output, args)) {
-    return null;
-  }
+  // Shell diffstat output (e.g. git commit summary) may only contribute stats
+  // when a segment actually writes file CONTENT. Cleanup/fs-only segments like
+  // `rm -f msg.txt` after `git commit` must not turn the whole command into a
+  // stats source and leak git's summary into folded rows/summaries.
+  if (isShell && !shellCommandWritesContent(args)) return null;
+
 
   if (output) {
     // 关键防线 2：匹配标准的单行 git diffstat 摘要格式（如 "3 files changed, 15 insertions(+), 2 deletions(-)"）
@@ -284,7 +285,7 @@ export function isViewOnlyShellDiff(
   args?: string,
 ): boolean {
   if (name !== 'bash' && name !== 'run_command') return false;
-  if (isWritingTool(name, args)) return false;
+  if (shellCommandWritesContent(args)) return false;
   if (!output) return false;
   return looksLikeUnifiedDiff(normalizeToolOutputText(output));
 }
@@ -583,6 +584,70 @@ function shellSegmentWritesFiles(segment: ShellAuditSegment): boolean {
     return rest.some((w) => /^-[a-zA-Z]*i/.test(w) || w === '--in-place' || w.startsWith('--in-place='));
   }
   return SHELL_WRITING_COMMANDS.has(command);
+}
+
+function gitSegmentSubcommand(rest: string[]): { sub: string; args: string[] } | null {
+  let i = 0;
+  while (i < rest.length) {
+    const w = rest[i]!;
+    if (w === '--') {
+      i += 1;
+      continue;
+    }
+    if (w.startsWith('-')) {
+      if (GIT_GLOBAL_OPTIONS_WITH_VALUE.has(w)) {
+        i += 2;
+        continue;
+      }
+      if (/^--(?:git-dir|work-tree|namespace|super-prefix|config-env|exec-path)=/.test(w)) {
+        i += 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    return { sub: w.toLowerCase(), args: rest.slice(i + 1) };
+  }
+  return null;
+}
+
+/**
+ * Segments that write file CONTENT (so shell diffstat output may belong to them),
+ * as opposed to cleanup/fs-only mutations like `rm -f temp` or `mkdir`.
+ * Keeps `git commit/add/status/diff/log/show` and temp cleanup out of folded stats.
+ */
+function shellSegmentWritesContent(segment: ShellAuditSegment): boolean {
+  if (segment.writesFile) return true;
+  const words = stripShellPrefixes(segment.words);
+  if (words.length === 0) return false;
+  const command = words[0]!.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  const rest = words.slice(1);
+  if (command === 'git') {
+    const parsed = gitSegmentSubcommand(rest);
+    if (!parsed) return false;
+    if (parsed.sub === 'apply') {
+      return !parsed.args.some((a) =>
+        ['--stat', '--numstat', '--check', '--summary'].includes(a),
+      );
+    }
+    return (
+      parsed.sub === 'restore' ||
+      parsed.sub === 'mv' ||
+      parsed.sub === 'rm' ||
+      (parsed.sub === 'checkout' && parsed.args.includes('--'))
+    );
+  }
+  if (command === 'sed') {
+    return rest.some((w) => /^-[a-zA-Z]*i/.test(w) || w === '--in-place' || w.startsWith('--in-place='));
+  }
+  return command === 'patch';
+}
+
+function shellCommandWritesContent(args?: string): boolean {
+  if (!args) return false;
+  const cmd = (jsonArgString(args, 'command') || jsonArgString(args, 'cmd') || '').trim();
+  if (!cmd) return false;
+  return parseShellAuditSegments(cmd).some(shellSegmentWritesContent);
 }
 
 /** True only for tools or shell commands that actually mutate/write to the filesystem.

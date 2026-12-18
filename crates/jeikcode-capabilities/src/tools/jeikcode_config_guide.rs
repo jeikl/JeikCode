@@ -195,7 +195,7 @@ impl Tool for JeikcodeConfigTool {
                     "type": "string",
                     "enum": ["guide", "reload"],
                     "default": "guide",
-                    "description": "Action to perform: 'guide' to query configuration documents, or 'reload' to hot-reload all configurations in the active session."
+                    "description": "'guide' to query configuration documents, or 'reload' to hot-reload all configurations."
                 },
                 "topic": {
                     "type": "string",
@@ -221,12 +221,12 @@ impl Tool for JeikcodeConfigTool {
                         "all"
                     ],
                     "default": "overview",
-                    "description": "Category of configuration guide to retrieve (for action='guide'): 'overview', 'prompts', 'models', 'providers', 'mcp', 'skills', 'thesaurus', 'tools', 'directories', 'project', 'updates', or 'all'."
+                    "description": "Guide topic (default 'overview'); 'all' returns every topic."
                 },
                 "lang": {
                     "type": "string",
                     "enum": ["en", "zh"],
-                    "description": "Language of the guide: 'en' for English or 'zh' for Chinese. When omitted, defaults to the active session locale."
+                    "description": "Guide language: 'en' or 'zh'; defaults to session locale."
                 }
             }
         })

@@ -627,6 +627,23 @@ test('git commit/status diffstat output stays in expanded block without folded-r
   assert.ok(preview?.lines.some((line) => line.kind === 'add'));
 });
 
+test('git commit + temp cleanup command does not leak folded diffstat', () => {
+  const commitOutput = [
+    '[beta 9068f6b] feat: test',
+    ' 10 files changed, 890 insertions(+), 120 deletions(-)',
+  ].join('\n');
+  const mixedArgs = JSON.stringify({
+    command:
+      'git add -- a.rs b.rs && git commit -F msg.txt && rm -f msg.txt && git status --short && git log -1 --oneline',
+  });
+  assert.equal(computeToolDiffStats('bash', commitOutput, mixedArgs), null);
+
+  // git diff display still works even when a cleanup segment is chained.
+  const gitDiffOutput = 'diff --git a/a.rs b/a.rs\n@@ -1,1 +1,2 @@\n ctx\n+add';
+  const mixedDiffArgs = JSON.stringify({ command: 'git diff -- a.rs && rm -f tmp.log' });
+  assert.equal(isViewOnlyShellDiff('bash', gitDiffOutput, mixedDiffArgs), true);
+});
+
 test('collectTurnDiffSummary ignores git diff when counting changed files', () => {
   const parts = [
     {

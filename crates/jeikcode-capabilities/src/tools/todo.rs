@@ -2048,7 +2048,7 @@ impl TodoTool {
     }
 }
 
-const TODOWRITE_DESCRIPTION: &str = "Track multi-step task checklists. Use `plan: [...]` for a full plan rebuild; `update: [...]` to tick progress or locally add, move, or remove tasks while preserving unmentioned tasks; pass an empty object, `plan: []`, or `update: []` to view current tasks; `clear: true` clears everything and must be used alone. Multiple items may be `in_progress` at once.";
+const TODOWRITE_DESCRIPTION: &str = "Maintain a task checklist: `plan` for full rebuild, `update` for partial updates/insert/move/delete, empty object or empty array to view, `clear` to clear all.";
 
 /// Absorb stringified / single-object / hybrid `actions` payloads. Idempotent.
 pub(crate) fn normalize_todo_write_args(args: &str) -> String {
@@ -2184,7 +2184,7 @@ impl Tool for TodoTool {
             "properties": {
                 "plan": {
                     "type": "array",
-                    "description": "Full plan rebuild. Array order defines execution sequence; duplicate titles merge. Items need `content` and optional `status` (pending | in_progress | completed | stable).",
+                    "description": "Full plan rebuild; array order defines execution order.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -2195,21 +2195,21 @@ impl Tool for TodoTool {
                             "status": {
                                 "type": "string",
                                 "enum": ["pending", "in_progress", "completed", "stable"],
-                                "description": "Status. 'stable' or omitted inherits existing status (default: pending)."
+                                "description": "pending | in_progress | completed | stable (default pending; stable/omitted keeps existing status)."
                             }
                         },
                         "required": ["content"]
                     }
                 },
                 "update": {
-                    "description": "Batch or single partial update. Bare items match `content` (title) or `id`; if not found they are appended. `after` / `after_id` name the preceding task and insert (or move) this item right after it. `status: \"delete\"` removes the matched task.",
+                    "description": "Partial update; items match by content/id, otherwise append.",
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
                             "content": {
                                 "type": "string",
-                                "description": "Task title. Matches an existing task, or the new task's text."
+                                "description": "Task title."
                             },
                             "id": {
                                 "type": "integer",
@@ -2219,27 +2219,27 @@ impl Tool for TodoTool {
                             "status": {
                                 "type": "string",
                                 "enum": ["pending", "in_progress", "completed", "stable", "delete"],
-                                "description": "New status. 'stable' or omitted keeps existing status; 'delete' removes the task."
+                                "description": "New status ('delete' removes; 'stable'/omitted keeps existing)."
                             },
                             "new_content": {
                                 "type": "string",
-                                "description": "Optional updated task description."
+                                "description": "Optional updated description."
                             },
                             "after": {
                                 "type": "string",
-                                "description": "The task immediately before the new item: insert or move this item right after this title."
+                                "description": "Insert or move this item after this task title."
                             },
                             "after_id": {
                                 "type": "integer",
                                 "minimum": 1,
-                                "description": "The 1-based number of the task immediately before the new item: insert or move this item right after it."
+                                "description": "Insert or move this item after this 1-based task number."
                             }
                         }
                     }
                 },
                 "clear": {
                     "type": "boolean",
-                    "description": "Clear the entire checklist. Use only when the user explicitly asks to clear all tasks."
+                    "description": "Clear the entire checklist; use only when the user explicitly asks."
                 },
                 "priority": super::priority_schema_property(),
                 "require_prior_success": super::require_prior_success_schema_property()

@@ -63,19 +63,19 @@ impl Tool for GlobTool {
         "glob"
     }
     fn description(&self) -> &str {
-        "Find files matching a glob pattern under a base directory (default limit: 100, 16 KiB cap). Respects .gitignore and .codegraphignore by default; set include_ignored=true or pass an explicit directory path to include ignored dirs. Sensitive paths are skipped by default and reported in a trailing badge."
+        "Find files matching a glob pattern; respects .gitignore/.codegraphignore and skips sensitive paths."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', 'src/**/*.toml')." },
-                "path": { "type": "string", "default": ".", "description": "Base directory to search in (default '.'). Must be a directory." },
+                "pattern": { "type": "string", "description": "Glob pattern (e.g. 'src/**/*.toml')." },
+                "path": { "type": "string", "default": ".", "description": "Base directory (default '.', must be a directory)." },
                 "limit": { "type": "integer", "default": 100, "description": "Maximum number of paths to return (default 100)." },
                 "include_ignored": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies)."
+                    "description": "Include non-sensitive paths filtered by ignore files."
                 },
                 "priority": super::priority_schema_property()
             },

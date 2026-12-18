@@ -39,11 +39,11 @@ impl Tool for WriteFileTool {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "File path to write (relative or absolute). Parent directories are created automatically if absent." },
-                "content": { "type": "string", "description": "Content to write. If the write is rejected, the rejected content is temporarily kept in the staging buffer to be written again when appropriate." },
+                "content": { "type": "string", "description": "Content to write. If rejected, it is staged for retry." },
                 "confirm_last": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Optional (default false). Set true only when a write was intercepted, the target file content was shown, and both the original content and the intended change match your expectation: when true, the staged content is applied directly to the target file. Ignored when false/omitted or when there is no staged write (for example, the target file's last write succeeded)."
+                    "description": "Optional retry flag for an intercepted/staged write: true only after the shown file content matches expectations."
                 },
                 "priority": super::priority_schema_property(),
                 "require_prior_success": super::require_prior_success_schema_property()

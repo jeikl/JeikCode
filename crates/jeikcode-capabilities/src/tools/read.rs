@@ -494,7 +494,7 @@ impl Tool for ReadFileTool {
         &[READ_TOOL_ALIAS]
     }
     fn description(&self) -> &str {
-        "Read local source files (default page: 900 lines / 50 KiB), view images, list directories, or inspect truncated tool outputs via 'artifact://<artifact_id>' (compact default page: 250 lines / 24 KiB; prefer `keyword` search)."
+        "Read files/directories/images, or inspect truncated output via 'artifact://<artifact_id>'; prefer `keyword` for quick key-information lookup."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -502,31 +502,31 @@ impl Tool for ReadFileTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file, directory, or virtual output URI ('artifact://<artifact_id>') to inspect."
+                    "description": "Path to the file, directory, or 'artifact://<artifact_id>' URI."
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "1-based starting line. Supports negative values to read from tail (e.g. -200). Use with `limit` to page large files. Ignored when keyword is provided."
+                    "description": "Start line (1-based; negative reads from tail). Use with `limit` for paging."
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Number of lines to read from `offset` (defaults to 900 for files, 250 for `artifact://`). Prefer `keyword` or targeted ranges for large files/artifacts. Ignored when keyword is provided."
+                    "description": "Lines to read (default: 900 for files, 250 for artifact://)."
                 },
                 "keyword": {
                     "type": "string",
-                    "description": "Optional snippet to center the reading window around (case-insensitive). When provided, `offset` and `limit` are ignored; use `upward`, `downward`, and `max_matches` instead."
+                    "description": "Optional case-insensitive snippet to center the window on; ignores offset/limit and uses upward/downward/max_matches."
                 },
                 "upward": {
                     "type": "integer",
-                    "description": "Context lines above each keyword match (default 25). Used only when keyword is specified; ignored otherwise."
+                    "description": "Context lines above each match (default 25)."
                 },
                 "downward": {
                     "type": "integer",
-                    "description": "Context lines below each keyword match (default 75). Used only when keyword is specified; ignored otherwise."
+                    "description": "Context lines below each match (default 75)."
                 },
                 "max_matches": {
                     "type": "integer",
-                    "description": "Maximum matches to show for keyword. Used only when keyword is specified; ignored otherwise. If omitted, all matches are shown."
+                    "description": "Maximum matches to show (default: all)."
                 },
                 "priority": super::priority_schema_property()
             },
@@ -2321,7 +2321,7 @@ mod tests {
             "250",
             "25",
             "75",
-            "Ignored when keyword",
+            "ignores offset/limit",
             "\"keyword\"",
         ];
         for kw in keywords {

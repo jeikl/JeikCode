@@ -194,7 +194,7 @@ impl Tool for BashTool {
                 "command": { "type": "string", "description": "The command in the selected shell's native syntax. On Windows, send PowerShell cmdlets directly with shell=powershell; never nest powershell -Command inside the default shell. In PowerShell, prefer single quotes ('...') for paths and strings with backslashes to avoid unterminated quote syntax errors." },
                 "cwd": {
                     "type": "string",
-                    "description": "Optional working directory for the command. Relative paths resolve against the workspace root. If omitted, defaults to the current workspace root directory."
+                    "description": "Optional working directory for the command. Supports relative and absolute paths. If omitted, uses the current workspace root directory."
                 },
                 "shell": {
                     "type": "string",
@@ -205,7 +205,7 @@ impl Tool for BashTool {
                 "background": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Run the command as a background process (e.g. resident services like dev servers, daemon APIs). Observes the process for `settle_secs` to catch fast startup errors, then detaches and returns its PID and listening port."
+                    "description": "Run the command as a background process (e.g. resident services such as npm, frontend servers, dev servers, daemon APIs). Observes the process for `settle_secs` to catch fast startup errors, then detaches and returns its PID and listening port. Omit this parameter for builds, tests, temporary tasks, or scheduled tasks with an expected duration."
                 },
                 "settle_secs": {
                     "type": "integer",
@@ -1925,21 +1925,16 @@ fn shell_tool_description(
     // macro (not a `const`) because `concat!` only splices literals.
     macro_rules! base {
         () => {
-            "Run a shell command and return stdout, stderr, and exit code. \
-             Use for builds, tests, package management, Git operations, binaries, and process checks. \
-             `&&`, `||`, and `|` are supported. Use `;` only when the next command must run even if the previous failed. \
-             Shell pipelines and aggregation (such as wc, sort, uniq, git log) are supported. \
-             Within a batch, run_command always executes after all other tools, and multiple non-destructive run_command calls run concurrently. To enforce command order, chain them in a single call (e.g., &&); to inspect files produced by a command, read them in the next turn. \
-             For high-impact or irreversible commands (e.g., deploy, migrate, delete, publish), confirm prior edits succeeded first and invoke the command separately in the next turn."
+            "Run a shell command. Use for builds, tests, package management, Git operations, binaries, and process checks. \
+             Use `;` only when the next command must run even if the previous failed."
         };
     }
     macro_rules! hang_suffix {
         () => {
             "\n\
-             This shell has no keyboard. Do NOT run pagers, REPLs, or follow/watch commands \
-             (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`) or anything waiting for \
-             a keypress — they block interactively. Use one-shot flags (`--no-pager`, `-n`, `-c`, \
-             `--batch`). Never chain a blocking server with later steps in one call."
+             This shell has no keyboard. Do not run interactive commands (e.g. `tail -f`, \
+             `journalctl -f`, `watch`, `ping` without `-c`); use one-shot flags \
+             (`--no-pager`, `-n`, `-c`, `--batch`) instead."
         };
     }
     macro_rules! cmd_suffix {
@@ -1968,26 +1963,17 @@ fn shell_tool_description(
     macro_rules! bash_suffix {
         () => {
             "\n\
-             Windows: a POSIX bash (Git Bash / MSYS2) is installed and this tool runs \
-             commands via `bash -c` — use bash syntax, NOT cmd.exe. `$(...)`, `&&`, `|`, \
-             quoting, heredocs and `printf` all work as on Linux.\n\
-             PATHS: bash treats `\\` as an escape, so a Windows path like `C:\\Windows` is \
-             mangled — use forward slashes (`C:/Windows`) or POSIX form (`/c/Windows`). \
-             Relative paths work (the working directory is already set). For UNC shares, prefer \
-             bash-native `//server/share$`, or set this tool's `shell` argument to `powershell` \
-             and run `Get-ChildItem -LiteralPath '\\\\server\\share$'`. Native PowerShell mode \
-             uses EncodedCommand and does not pass through Bash, so backslashes and `$` are not \
-             consumed by an outer shell. In PowerShell, prefer single quotes (`'...'`) for paths or \
-             literals with backslashes (e.g. `TrimEnd('\\\\')`); in double quotes, a trailing `\\\"` \
-             is parsed as an escaped quote and triggers an unclosed-string syntax error. \
+             Windows: this environment runs commands via `bash -c` (Git Bash / MSYS2) — use bash syntax, NOT cmd.exe. \
+             `$(...)`, `&&`, `|`, quoting, heredocs and `printf` all work as on Linux.\n\
+             PATHS: bash treats `\\` as an escape, so prefer `C:/Windows` or POSIX form `/c/Windows`; \
+             relative paths resolve against cwd. For UNC shares use `//server/share$`, or set `shell=powershell` \
+             and use `Get-ChildItem -LiteralPath '\\\\server\\share$'`. PowerShell mode uses EncodedCommand \
+             (no Bash, so `\\` and `$` are preserved); prefer single quotes (`TrimEnd('\\\\')`) — in double \
+             quotes a trailing `\\\"` is parsed as an escaped quote and triggers an unterminated-string error. \
              Do NOT nest `pwsh -Command` inside Bash.\n\
-             Windows-native tools (where, reg, tasklist, sc) are still callable by name. Do \
-             NOT emit cmd.exe builtins (`dir`, `type`, `copy`, `%VAR%`) — use their bash \
-             equivalents (`ls`, `cat`, `cp`, `$VAR`) or dedicated file tools.\n\
-             OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`) — no special \
-             spelling is needed.\n\
-             PATHS & FLAGS: hand paths to native Windows programs as `$TMPDIR`/`$DESKTOP` \
-             (never a hardcoded `/tmp/x` — that only works for MSYS tools)."
+             Windows-native tools (`reg`, `tasklist`, `sc`) are callable by name; do NOT emit cmd.exe builtins \
+             (`dir`, `type`, `copy`, `%VAR%`) — use bash equivalents (`ls`, `cat`, `cp`, `$VAR`) or dedicated file tools.\n\
+             OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`)."
         };
     }
     // Tell the model interactive password prompts work — ONLY when the askpass
@@ -8100,8 +8086,8 @@ mod tests {
             "must warn against the `nul` redirect target: {d}"
         );
         assert!(
-            d.contains("`&&`") && d.contains("`||`"),
-            "must tell the model && || | work: {d}"
+            d.contains("`&&`") && d.contains("`|`"),
+            "must tell the model && and | work in bash: {d}"
         );
         assert!(
             !lc.contains("&&` is not supported")
@@ -8158,10 +8144,11 @@ mod tests {
             !unix.contains("read_file"),
             "unix desc must not advertise purged/legacy tool names: {unix}"
         );
-        let lc = unix.to_lowercase();
         assert!(
-            lc.contains("aggregation") || lc.contains("pipeline"),
-            "must carve out shell pipelines/aggregation for bash: {unix}"
+            unix.contains(
+                "Use `;` only when the next command must run even if the previous failed"
+            ),
+            "unix desc must explain `;` sequencing: {unix}"
         );
         assert!(
             !unix.contains("cmd.exe"),
@@ -9441,7 +9428,7 @@ mod msys_arg_rewrite_tests {
         );
 
         let desc = shell_tool_description(false, false, false);
-        assert!(desc.contains("Within a batch, run_command always executes after all other tools"));
-        assert!(desc.contains("For high-impact or irreversible commands"));
+        assert!(!desc.contains("Within a batch, run_command always executes after all other tools"));
+        assert!(!desc.contains("For high-impact or irreversible commands"));
     }
 }

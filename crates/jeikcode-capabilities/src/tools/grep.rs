@@ -433,7 +433,7 @@ impl Tool for GrepTool {
         "grep"
     }
     fn description(&self) -> &str {
-        "Search file contents by literal text or regex (smart-case by default). Respects .gitignore and .codegraphignore; set include_ignored=true or target an explicit path/glob (e.g. path=\"logs\", glob=\"*.log\") to search ignored/log files. Sensitive paths are skipped and noted in a trailing badge. Broad matches >20 KiB return a per-file count table + samples + lossless artifact:// handle."
+        "Search file contents by literal text or regex (smart-case by default). Respects .gitignore/.codegraphignore and skips sensitive paths; broad matches return a count table, samples, and an artifact:// handle."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -441,16 +441,16 @@ impl Tool for GrepTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Text or regex pattern to search for (smart-case by default: lowercase is case-insensitive, any uppercase is case-sensitive)."
+                    "description": "Text or regex pattern (smart-case by default)."
                 },
                 "path": {
                     "type": "string",
                     "default": ".",
-                    "description": "Path to search: directory for recursive search, or single file path. Defaults to '.'."
+                    "description": "Directory to search recursively, or a single file (default '.')."
                 },
                 "glob": {
                     "type": "string",
-                    "description": "File glob pattern to filter search (e.g. '*.rs', '*.{ts,tsx}', '*.log')."
+                    "description": "File glob filter (e.g. '*.rs')."
                 },
                 "output_mode": {
                     "type": "string",
@@ -460,22 +460,22 @@ impl Tool for GrepTool {
                 },
                 "context": {
                     "type": "integer",
-                    "description": "Number of lines of context before and after each match."
+                    "description": "Context lines before and after each match."
                 },
                 "max_results": {
                     "type": "integer",
                     "default": 200,
-                    "description": "Maximum number of matching lines or files to return (default 200)."
+                    "description": "Maximum matching lines or files to return (default 200)."
                 },
                 "is_regex": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Whether pattern is a regular expression (default false). A bare `{` that is not a valid quantifier is matched literally."
+                    "description": "Treat pattern as a regex (default false)."
                 },
                 "include_ignored": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies, logs)."
+                    "description": "Include non-sensitive paths filtered by .gitignore/.codegraphignore."
                 },
                 "priority": super::priority_schema_property()
             },

@@ -454,12 +454,10 @@ impl Tool for CodeExploreTool {
     }
 
     fn description(&self) -> &str {
-        "Retrieve code call relationships and business flows using a semantic code graph, supporting natural-language queries in Chinese and English. \
-         Use to trace how business keywords, comments, or symbols operate across the codebase, as well as tracking call chains, variable references, and logic flows. \
-         For a field or identifier (e.g. `turn_cached_tokens`), lists definition and likely write/use sites before the call graph. \
-         Strategy: a ranked result is not exhaustive — if the hit count is low, retry with synonyms, English terms, or a wider path before concluding absence. \
-         Trait/interface/type-alias hits are declarations, not behavior; query `impl <name>` for implementations. \
-         Prefer a directory or module as `path`; use `read` to inspect a single file."
+        "Retrieve call relationships, business flows, and symbol read/write sites via a semantic code graph (Chinese/English natural-language queries). \
+         Ranked results are not exhaustive: retry with synonyms, English terms, or a wider path when hits are low. \
+         Trait/interface hits are declarations, not behavior; query `impl <name>` for implementations. \
+         Prefer a directory/module as `path`; use `read` for a single file."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -468,11 +466,11 @@ impl Tool for CodeExploreTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Scope path to search: module/directory (e.g. 'src/auth'), workspace root ('.'), or specific file path."
+                    "description": "Module/directory or workspace root ('.')."
                 },
                 "query": {
                     "type": "string",
-                    "description": "Natural-language question or precise symbol lookup in Chinese or English. Examples:\n- path='crates/jeikcode-coding' query='CodeExploreTool'\n- path='src/auth' query='用户登录如何校验'\n- path='.' query='会话压缩如何工作'\n- path='src/auth.rs' query='TokenClaims'\n- path='crates/jeikcode-coding' query='turn_cached_tokens' (field read/write sites)"
+                    "description": "Natural-language question or symbol lookup in Chinese or English (e.g. 'CodeExploreTool', 'turn_cached_tokens')."
                 },
                 "max_files": {
                     "type": "integer",

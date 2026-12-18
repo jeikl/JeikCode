@@ -57,7 +57,7 @@ impl Tool for TaskCtlTool {
                 "action": {
                     "type": "string",
                     "enum": ["list", "kill"],
-                    "description": "Control action: 'list' active background tasks (only to look up unknown task_ids or check for leftover processes), or 'kill' a running task by task_id."
+                    "description": "'list' active tasks, or 'kill' by task_id."
                 },
                 "task_id": {
                     "type": "string",
@@ -65,7 +65,7 @@ impl Tool for TaskCtlTool {
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Optional reason when killing a task (e.g. infinite loop or interactive prompt stall)."
+                    "description": "Optional reason for killing."
                 }
             },
             "required": ["action"]

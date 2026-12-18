@@ -465,7 +465,7 @@ pub(crate) fn priority_schema_property() -> serde_json::Value {
         "type": "integer",
         "minimum": 0,
         "default": 0,
-        "description": "Optional non-negative wave priority in this turn (minimum 0, higher runs first, default 0; equal priorities run concurrently). Omit unless strict cross-call ordering is needed (e.g. read after write)."
+        "description": "Optional wave priority (higher runs first, default 0)."
     })
 }
 
@@ -474,7 +474,7 @@ pub(crate) fn require_prior_success_schema_property() -> serde_json::Value {
     serde_json::json!({
         "type": "boolean",
         "default": false,
-        "description": "Optional cross-wave gate (default false). Set true only when this call must be skipped if any higher-priority call in the same turn failed (no effect within the same wave)."
+        "description": "Skip this call if a higher-priority call in this turn failed (default false)."
     })
 }
 

@@ -968,6 +968,48 @@ test('folded process summary ignores git commit/read-only diffstat output', () =
   assert.equal(turn.turnSummary?.toolCount, 2);
 });
 
+test('folded process summary ignores git commit diffstat when command removes a temp file', () => {
+  const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '提交并清理临时文件' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        {
+          kind: 'tool',
+          tool: {
+            id: 'w1',
+            name: 'write',
+            args: JSON.stringify({ file_path: 'a.rs', content: 'one\ntwo\nthree' }),
+            status: 'done',
+            output: '',
+          },
+        },
+        {
+          kind: 'tool',
+          tool: {
+            id: 'g1',
+            name: 'bash',
+            args: JSON.stringify({
+              command:
+                'git add -- a.rs && git commit -F msg.txt && rm -f msg.txt && git status --short && git log -1 --oneline',
+            }),
+            status: 'done',
+            output: '[beta 9068f6b] feat: test\n 10 files changed, 890 insertions(+), 120 deletions(-)',
+          },
+        },
+      ]),
+      origIdx: 1,
+    },
+  ];
+  const projected = projectTimelineForKeyDetails(msgs, { busy: false, lastNonSystemIdx: 1 });
+  const turn = projected[1];
+  assert.equal(turn?.kind, 'assistant_turn');
+  if (turn?.kind !== 'assistant_turn') return;
+  assert.equal(turn.processGroups[0]?.summary.additions, 3);
+  assert.equal(turn.processGroups[0]?.summary.deletions, 0);
+  assert.equal(turn.turnSummary?.additions, 3);
+  assert.equal(turn.turnSummary?.deletions, 0);
+});
+
 test('Key Details classifies progress_pulse with trailing reasoning under events category', () => {
   const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
     {
