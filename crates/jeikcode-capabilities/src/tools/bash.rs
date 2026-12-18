@@ -7497,6 +7497,12 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn native_powershell_mode_preserves_literal_windows_path() {
+        // This integration test asserts the foreground result path; on a loaded
+        // Windows CI runner a cold `powershell.exe` start can exceed the 20s
+        // promotion gate and turn the result into a background notice. Raise
+        // the thread-local gate for this test so it exercises the same code
+        // path deterministically.
+        let _promote = TestPromoteGuard::set(300);
         let project = tempfile::tempdir().unwrap();
         let share = project.path().join("erp code$");
         std::fs::create_dir(&share).unwrap();
