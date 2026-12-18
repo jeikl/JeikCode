@@ -100,6 +100,14 @@ import {
   type ContextBreakdown,
   type TokenUsage,
 } from '../lib/tokenEstimate';
+import {
+  collectReplayModelPerfFrames,
+  isReplayTelemetryFrame,
+  reduceReplayContextBreakdown,
+  reduceReplaySessionStatus,
+  reduceReplayTokens,
+  type ReplayTelemetryFrame,
+} from '../lib/replayTelemetry';
 import { formatMsgTime, formatMsgTimeFull, precedingUserTs } from '../lib/messageTime';
 import { anchorForSteer, decideSteerPaint } from '../lib/steerAnchor';
 import { imagesToPending, pendingImageData, sameImageSet } from '../lib/imageIdentity';
@@ -2155,6 +2163,20 @@ export function Chat({
     }
     const mem = tokenUsageCacheRef.current.get(sid);
     const running = sessionTokensRunning(sid);
+    // 运行中的会话已经持有权威实时投影（live tokens 或回放归约结果）时，
+    // 迟到的磁盘/IndexedDB 快照绝不能覆盖它（否则会先闪回旧值/0 再被实时帧拉回来）。
+    const hasLiveTurnProjection = Boolean(
+      mem &&
+        (mem.authoritative ||
+          mem.tokens.settled_request_id != null ||
+          mem.tokens.turn_id != null),
+    );
+    if (running && hasLiveTurnProjection && mem) {
+      if (activeIdRef.current === sid) {
+        applyTokenUsage(mem.tokens, mem.cacheState, mem.authoritative);
+      }
+      return;
+    }
     const hasUsage = serverUsage != null && (serverUsage.prompt > 0 || serverUsage.total > 0);
     // 新 daemon 始终下发 token_usage；null/全零是回溯或首轮取消后的权威空基线。
     // 旧 daemon 缺字段才允许本地估算。
@@ -2297,6 +2319,86 @@ export function Chat({
     }
     resetTokenTelemetry();
   };
+
+  /** 回放末态阶段落定：有序回放的最后一个 session_status 即当前阶段。 */
+  function applyReplaySessionStatus(sid: string, status: string) {
+    const normalized = status.trim().toLowerCase();
+    if (!sid || !normalized) return;
+    if (normalized === 'compacting') {
+      setSessionCompacting(sid, true);
+      setSessionSleeping(sid, false);
+    } else if (normalized === 'sleeping') {
+      setSessionCompacting(sid, false);
+      setSessionSleeping(sid, true);
+    } else {
+      setSessionCompacting(sid, false);
+      setSessionSleeping(sid, false);
+    }
+  }
+
+  /**
+   * 回放批次落地：把整段 `/chat/watch` 回放中的遥测归约成一份最终状态后一次性应用。
+   * 避免逐帧驱动 tokens / model perf / session status 造成刷新后数字跳动与休眠态残留。
+   */
+  function applyReplayTelemetry(
+    targetSid: string,
+    frames: Array<ReplayTelemetryFrame>,
+    opts?: { fullReplay?: boolean },
+  ) {
+    if (!targetSid || frames.length === 0) return;
+    const isActiveView = activeIdRef.current === targetSid;
+    const memSnapshot = tokenUsageCacheRef.current.get(targetSid);
+    const tokenReduction = reduceReplayTokens({
+      frames,
+      fullReplay: opts?.fullReplay === true,
+      seedTokens: isActiveView ? tokensRef.current : (memSnapshot?.tokens ?? null),
+      seedCacheState: isActiveView
+        ? tokenCacheRef.current
+        : (memSnapshot?.cacheState ?? createTokenCacheState()),
+      seedAuthoritative: isActiveView
+        ? tokensAuthoritativeRef.current
+        : Boolean(memSnapshot?.authoritative),
+      cancelled: cancelledTokenSessionsRef.current.has(targetSid),
+    });
+    if (tokenReduction) {
+      if (isActiveView) {
+        commitTokenUsage(
+          tokenReduction.tokens,
+          tokenReduction.cacheState,
+          tokenReduction.authoritative,
+        );
+      }
+      const prevMem = tokenUsageCacheRef.current.get(targetSid);
+      const nextSnap: SessionTokenSnapshot = {
+        tokens: { ...tokenReduction.tokens },
+        cacheState: { ...tokenReduction.cacheState },
+        authoritative: tokenReduction.authoritative,
+        ...(tokenReduction.authoritative
+          ? {}
+          : prevMem?.compacted
+            ? { compacted: true }
+            : {}),
+      };
+      tokenUsageCacheRef.current.set(targetSid, nextSnap);
+      if (tokenReduction.authoritative) {
+        tokenBaselineCacheRef.current.set(targetSid, {
+          tokens: { ...nextSnap.tokens },
+          cacheState: { ...nextSnap.cacheState },
+          authoritative: true,
+        });
+      }
+    }
+    const breakdown = reduceReplayContextBreakdown(frames);
+    if (breakdown?.applied) {
+      rememberContextBreakdown(targetSid, breakdown.value);
+    }
+    const perfFrames = collectReplayModelPerfFrames(frames);
+    if (perfFrames.length > 0) {
+      modelPerfStore.applyReplay(targetSid, perfFrames);
+    }
+    const status = reduceReplaySessionStatus(frames);
+    if (status) applyReplaySessionStatus(targetSid, status);
+  }
 
   useEffect(() => {
     if (!showTokenDetails) return;
@@ -3736,11 +3838,19 @@ export function Chat({
     onBackgroundTerminal: () => void;
     /** Current running operation: above-fold frames are its own open turn. */
     allowAboveFoldPaint?: boolean;
-  }): (event: SSEEvent) => void {
+  }): ((event: SSEEvent) => void) & { flushReplayTelemetry: () => void } {
     const fold = createReplayFold();
     let steerAnchor: TurnUserAnchor | undefined;
+    const replayFrames: ReplayTelemetryFrame[] = [];
+    const flushReplayTelemetry = () => {
+      if (replayFrames.length === 0) return;
+      const batch = replayFrames.splice(0, replayFrames.length);
+      applyReplayTelemetry(params.loadId, batch, {
+        fullReplay: params.attachNeedsDedup === true,
+      });
+    };
 
-    return (event: SSEEvent) => {
+    const handler = (event: SSEEvent) => {
       params.onValidEvent?.();
       if (event.type === 'resync') return;
       // 握手帧带 cursor。回放帧的 seq 要等决定落笔后再推进：
@@ -3751,6 +3861,17 @@ export function Chat({
         }
         writeStreamCursor(params.loadId, event.cursor);
         return;
+      }
+      // 回放期间的遥测帧只收集、不逐帧落笔；整段回放结束（replay_last）或下一条直播帧到来时
+      // 一次性归约成最终状态，避免刷新后上下文/TTFT/TPS 沿历史各轮持续跳动。
+      const replayFrame = isReplayUserFrame(event as SSEEvent & { replay?: boolean; seq?: number });
+      if (replayFrame) {
+        replayFrames.push(event as ReplayTelemetryFrame);
+        if ((event as ReplayTelemetryFrame).replay_last === true) {
+          flushReplayTelemetry();
+        }
+      } else if (replayFrames.length > 0) {
+        flushReplayTelemetry();
       }
       // Ignore synthetic done events from clean idle/watch disconnects.
       if (
@@ -3809,6 +3930,14 @@ export function Chat({
           frame.type !== 'session_status'
         ) {
           markTurnFrameSeen(params.loadId);
+        }
+        // 回放遥测已随批次归约（见 applyReplayTelemetry），这里不再逐帧 dispatch，
+        // 否则会重复累加本地估算并驱动 TTFT/TPS/session_status 抖动。
+        if (
+          isReplayUserFrame(frame as SSEEvent & { replay?: boolean; seq?: number }) &&
+          isReplayTelemetryFrame(frame.type)
+        ) {
+          continue;
         }
         const isCurrentView = activeIdRef.current === params.loadId;
         if (!isCurrentView) {
@@ -3894,6 +4023,9 @@ export function Chat({
         }
       }
     };
+    (handler as ((event: SSEEvent) => void) & { flushReplayTelemetry?: () => void }).flushReplayTelemetry =
+      flushReplayTelemetry;
+    return handler as ((event: SSEEvent) => void) & { flushReplayTelemetry: () => void };
   }
 
   function startDetachedHistoryPoll(
@@ -4048,13 +4180,10 @@ export function Chat({
         const attachAfterSeq = attachCursor ? attachCursor.seq : undefined;
         const attachNeedsDedup = attachAfterSeq === undefined;
 
-        try {
-          await watchChatSession(
-            loadId,
-            createWatchEventHandler({
-              loadId,
-              attachNeedsDedup,
-              // Active reconnect: the replay belongs to the current operation,
+        const watchEventHandler = createWatchEventHandler({
+          loadId,
+          attachNeedsDedup,
+          // Active reconnect: the replay belongs to the current operation,
               // whose early frames may legitimately start above the tail window.
               allowAboveFoldPaint: true,
               onValidEvent: () => {
@@ -4104,15 +4233,22 @@ export function Chat({
                 }
                 settleToIdleWatch(effectiveProjectHash, loadId, sessionGenerationRef.current);
               },
-              onBackgroundTerminal: () => {
-                terminalSeen = true;
-              },
-            }),
+          onBackgroundTerminal: () => {
+            terminalSeen = true;
+          },
+        });
+        try {
+          await watchChatSession(
+            loadId,
+            watchEventHandler,
             watchAbort.signal,
             { afterSeq: attachAfterSeq },
           );
         } catch (err: any) {
           if (err?.name === 'AbortError' || watchAbort.signal.aborted) break;
+        } finally {
+          // 流半途关闭时同样落定已收集的回放遥测，保证游标与已应用状态一致。
+          watchEventHandler.flushReplayTelemetry();
         }
 
         // 终态达成或被主动终止：正常退出自愈循环
@@ -4856,12 +4992,10 @@ export function Chat({
       ? resolveAfterSeq(readStreamCursor(loadId), messagesRef.current.length === 0)
       : -1;
     const idleNeedsDedup = idleAfterSeq === undefined;
-    void watchChatSession(
+    const idleWatchEventHandler = createWatchEventHandler({
       loadId,
-      createWatchEventHandler({
-        loadId,
-        attachNeedsDedup: idleNeedsDedup,
-        loadGeneration,
+      attachNeedsDedup: idleNeedsDedup,
+      loadGeneration,
         onBeforeForegroundFrame: (frame) => {
           if (activated) return 'proceed';
           let skipSecondHandle = false;
@@ -4930,10 +5064,13 @@ export function Chat({
           // 回合结束:回空闲态重新待机,保证下一个 API turn 一 admit 就被推到。
           settleToIdleWatch(projectHash, loadId, loadGeneration);
         },
-        onBackgroundTerminal: () => {
-          terminalSeen = true;
-        },
-      }),
+      onBackgroundTerminal: () => {
+        terminalSeen = true;
+      },
+    });
+    void watchChatSession(
+      loadId,
+      idleWatchEventHandler,
       abort.signal,
       // 刷新时 /chat/active 可能还没标上这个会话。standby 会跳过已经在跑的回放，
       // 思考和正文要等下一次落盘。第一次连接先要完整回放；回合真的空闲时服务端
@@ -5031,6 +5168,8 @@ export function Chat({
           startIdleWatch(projectHash, loadId, loadGeneration);
         }
       }, backoffMs);
+    }).finally(() => {
+      idleWatchEventHandler.flushReplayTelemetry();
     });
   }
   // Cache of session messages, used to preserve in-progress streaming turns when switching sessions.
@@ -7664,10 +7803,11 @@ export function Chat({
     targetSid: string | null | undefined,
     event: SSEEvent,
   ) {
+    const replay = isModelPerfReplayFrame(event);
     if (event.type === 'user') {
       const operation = event.client_input_id ?? event.message_id;
       // 仅过滤真正已取消操作或重连旧回放帧；异地实时新回合 user 必须解开 modelPerfStore 的取消保护并重启 TTFT。
-      if (shouldDropStaleUserFrame(targetSid, operation, isModelPerfReplayFrame(event))) return;
+      if (shouldDropStaleUserFrame(targetSid, operation, replay)) return;
       if (targetSid && event.internal !== true) {
         modelPerfStore.unlockCancelled(targetSid);
       }
@@ -7677,9 +7817,10 @@ export function Chat({
       targetSid &&
       (isTerminalFromOtherTurn(event, targetSid) || isStaleProgrammaticStop(event, targetSid))
     ) return;
-    modelPerfStore.handleEvent(targetSid, event, {
-      replay: isModelPerfReplayFrame(event),
-    });
+    // 回放帧由 watch 回放批次统一归约（applyReplayTelemetry → modelPerfStore.applyReplay），
+    // 逐帧驱动会让刷新/重连时 TTFT/TPS 沿历史各轮来回跳动。
+    if (replay) return;
+    modelPerfStore.handleEvent(targetSid, event);
   }
 
   function flushPendingText() {
@@ -11202,6 +11343,7 @@ export function Chat({
     }
     const observerOnly = opts?.observerOnly === true;
     const requireReplayDedup = opts?.requireReplayDedup === true;
+    const replayFrame = isReplayUserFrame(event as SSEEvent & { replay?: boolean; seq?: number });
     if (event.type !== 'text') {
       flushPendingText();
     }
@@ -11492,7 +11634,7 @@ export function Chat({
           },
           opts?.targetSid,
         );
-        if (!cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
+        if (!replayFrame && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
           const textDelta = estimateTextTokens(event.content);
           if (textDelta > 0) {
             const prev = tokensRef.current;
@@ -11522,7 +11664,7 @@ export function Chat({
           recordSeq: (event as { seq?: number }).seq,
           beforeMessageId: opts?.insertBeforeMessageId,
         });
-        if (!cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
+        if (!replayFrame && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
           const rDelta = estimateTextTokens(event.content);
           if (rDelta > 0) {
             const prev = tokensRef.current;
@@ -11542,7 +11684,7 @@ export function Chat({
 
       case 'tool_start': {
         const argsStr = formatArgs(event.arguments);
-        if (!cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
+        if (!replayFrame && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
           const toolDelta = estimateTextTokens(argsStr);
           if (toolDelta > 0) {
             const prev = tokensRef.current;
@@ -11677,7 +11819,7 @@ export function Chat({
       case 'model_request_started': {
         // 新一轮模型请求开始：只重置「当前小轮」的流式输出估算，避免上一轮流式桶
         // 与当前轮 authoritative completion 错位；本轮累积输出/计费保持不变。
-        if (!isModelPerfReplayFrame(event as any)) {
+        if (!replayFrame) {
           const prev = tokensRef.current;
           if (prev && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
             applyLocalTokenDelta({
@@ -11797,6 +11939,7 @@ export function Chat({
       }
 
       case 'tokens': {
+        if (replayFrame) break;
         if (cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) break;
         const targetSid = eventSessionId ?? activeIdRef.current;
         const resolved = resolveTokenCache(
@@ -11812,6 +11955,7 @@ export function Chat({
       }
 
       case 'context_breakdown': {
+        if (replayFrame) break;
         const sid = eventSessionId ?? activeIdRef.current ?? sessionId;
         rememberContextBreakdown(sid, contextBreakdownFromWire(event));
         break;
@@ -12266,11 +12410,16 @@ export function Chat({
         } else if (status === 'sleeping') {
           setSessionCompacting(targetSid, false);
           setSessionSleeping(targetSid, true);
-        } else if ((event as { replay?: boolean }).replay !== true) {
-          if (status === 'running') {
+        } else {
+          // 有序回放里的末态就是当前阶段：sleeping 之后的 running 必须解除休眠。
+          if (status === 'running' || replayFrame) {
             setSessionSleeping(targetSid, false);
+            if (replayFrame) setSessionCompacting(targetSid, false);
           }
-          if (!targetSid || !runtimeAuthoritativeBySessionRef.current.has(targetSid)) {
+          if (
+            !replayFrame &&
+            (!targetSid || !runtimeAuthoritativeBySessionRef.current.has(targetSid))
+          ) {
             // 旧协议没有 revision：只接受非回放帧结束阶段，避免重连回放里
             // 上一轮的 `idle/running` 把当前压缩标记误清。新协议的阶段由
             // `runtime_activity` 单独负责，这里不再参与。
@@ -12434,11 +12583,13 @@ export function Chat({
           }
           // 真正标记已上屏，临时的“正在压缩…”行不再需要。
           retireCompactPendingNotice();
-          applyCompactedTokenSnapshot(activeIdRef.current, event.tokens_after);
-          setSessionCompacting(
-            (event as { session_id?: string }).session_id ?? activeIdRef.current,
-            false,
-          );
+          if (!replayFrame) {
+            applyCompactedTokenSnapshot(activeIdRef.current, event.tokens_after);
+            setSessionCompacting(
+              (event as { session_id?: string }).session_id ?? activeIdRef.current,
+              false,
+            );
+          }
         } else {
           // 非致命提示：渲染成淡色 notice 行 —— 不染红、不并进
           // 回复文本、不结束回合（任务继续）。对齐 TUI 的黄色 "!" 提示。
@@ -12448,6 +12599,8 @@ export function Chat({
       }
 
       case 'context_compacted': {
+        // 回放帧由 applyReplayTelemetry 统一归约，不能在中途清游标/改写当前值。
+        if (replayFrame) break;
         // Compaction changed the context WITHOUT a usage frame: update the target
         // session's meter immediately, clear stale stream cursor, and persist snapshot.
         const compactSid = event.session_id || activeIdRef.current || sessionId;

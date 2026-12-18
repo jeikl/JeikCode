@@ -1039,6 +1039,43 @@ test('settleTokenUsage accumulates output across rounds within one turn', () => 
   assert.equal(switched.turn_id, 2);
 });
 
+test('empty usage frames never wipe existing context occupancy to zero', () => {
+  const prev = {
+    prompt: 600_000,
+    completion: 8_000,
+    total: 608_000,
+    cached: 540_000,
+    cached_estimated: false,
+    reasoning: 3_000,
+    tool: 1_000,
+    body: 4_000,
+    turn_completion: 12_000,
+    turn_billable: 70_000,
+    round_body: 1_500,
+    round_reasoning: 500,
+    round_tool: 0,
+    settled_request_id: 40,
+    turn_id: 7,
+  };
+  const empty = settleTokenUsage(
+    prev,
+    { prompt: 0, completion: 0, total: 0, request_id: 41, turn_id: 7 },
+    { cached: 0, cached_estimated: false },
+  );
+  assert.equal(empty.total, 608_000);
+  assert.equal(empty.prompt, 600_000);
+  assert.equal(empty.turn_completion, 12_000);
+  assert.equal(empty.round_body, 0);
+  assert.equal(empty.settled_request_id, 41);
+
+  const fresh = settleTokenUsage(
+    null,
+    { prompt: 0, completion: 0, total: 0, request_id: 1, turn_id: 1 },
+    { cached: 0, cached_estimated: false },
+  );
+  assert.equal(fresh.total, 0);
+});
+
 test('clampCachedToPrompt never exceeds occupancy', () => {
   assert.equal(clampCachedToPrompt(1_721_920, 50_000), 50_000);
   assert.equal(clampCachedToPrompt(8_000, 10_000), 8_000);

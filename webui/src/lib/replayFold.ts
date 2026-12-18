@@ -189,6 +189,19 @@ export function acceptReplayFrame(
     event.type === 'tokens' ||
     event.type === 'context_breakdown'
   ) {
+    // 尾帧恰好是遥测帧（例如休眠态 session_status）时，回放缓冲同样已经结束：
+    // 必须释放此前按住的本轮正文/工具帧，否则画布会一直停在空白直到下一条直播帧。
+    if (event.replay_last === true) {
+      state.overlapped = true;
+      const flushed = state.held.splice(0, state.held.length);
+      if (state.aboveFold && !allowAboveFoldPaint) return { paint: [event], placeUsers: [] };
+      if (state.aboveFold) {
+        const placeUsers = flushed.filter((held) => held.type === 'user');
+        const tailPaint = flushed.filter((held) => held.type !== 'user');
+        return { paint: [...tailPaint, event], placeUsers };
+      }
+      return { paint: [...flushed, event], placeUsers: [] };
+    }
     return { paint: [event], placeUsers: [] };
   }
   const terminal = TERMINAL.has(event.type);

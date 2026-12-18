@@ -54,6 +54,8 @@ export class ModelPerfStore {
   private states = new Map<string, ModelPerfState>();
   private listeners = new Map<string, Set<Listener>>();
   private ticker: ReturnType<typeof setInterval> | null = null;
+  /** 回放批次仿真期间静默：不逐帧通知/持久化/启停计时器。 */
+  private silent = false;
 
   private now: () => number;
 
@@ -150,6 +152,76 @@ export class ModelPerfStore {
       default:
         return;
     }
+  }
+
+  /**
+   * 一次性应用回放批次里的模型性能帧：在静默模式下把状态机推进到回放末尾，
+   * 只通知/持久化一次，避免刷新重连时 TTFT/TPS 沿历史各轮来回跳动。
+   */
+  applyReplay(
+    sessionId: string | null | undefined,
+    events: ReadonlyArray<SSEEvent & { replay?: boolean; seq?: number }>,
+  ): void {
+    if (!sessionId || events.length === 0) return;
+    const state = this.ensureState(sessionId);
+    const prior = {
+      requestId: state.requestId,
+      phase: state.snapshot.phase,
+      ttftMs: state.snapshot.ttftMs,
+      tps: state.snapshot.tps,
+      waitingStartedAtEpoch: state.waitingStartedAtEpoch,
+    };
+    this.silent = true;
+    try {
+      for (const event of events) {
+        this.handleEvent(sessionId, event, { replay: true });
+      }
+    } finally {
+      this.silent = false;
+    }
+    // 刷新时若回放末尾仍是同一 request 的等待首字，恢复本地持久化的等待起点，
+    // 不让页面重载把已经等待的时长清零。
+    if (
+      prior.phase === 'waiting' &&
+      state.snapshot.phase === 'waiting' &&
+      prior.requestId != null &&
+      prior.requestId === state.requestId &&
+      prior.waitingStartedAtEpoch != null
+    ) {
+      const elapsed = Math.max(0, Date.now() - prior.waitingStartedAtEpoch);
+      state.waitingStartedAtEpoch = prior.waitingStartedAtEpoch;
+      state.waitingMs = elapsed;
+      state.startedAt = this.now() - elapsed;
+      state.snapshot.ttftMs = elapsed;
+    }
+    // 本地持久化快照可能比服务端回放缓冲领先半拍：同一 request 的活跃阶段不回退。
+    const phaseRank: Record<ModelPerfPhase, number> = {
+      idle: 0,
+      waiting: 1,
+      streaming: 2,
+      done: 3,
+    };
+    if (
+      prior.requestId != null &&
+      prior.requestId === state.requestId &&
+      prior.phase !== 'idle' &&
+      phaseRank[prior.phase] > phaseRank[state.snapshot.phase]
+    ) {
+      state.snapshot = { ttftMs: prior.ttftMs, tps: prior.tps, phase: prior.phase };
+      if (prior.phase === 'waiting' && prior.waitingStartedAtEpoch != null) {
+        const elapsed = Math.max(0, Date.now() - prior.waitingStartedAtEpoch);
+        state.waitingStartedAtEpoch = prior.waitingStartedAtEpoch;
+        state.waitingMs = elapsed;
+        state.startedAt = this.now() - elapsed;
+        state.snapshot.ttftMs = elapsed;
+      }
+      const measured = measuredPerf(state.snapshot);
+      if (measured) state.completed = measured;
+    }
+    if (state.snapshot.phase === 'waiting') this.ensureTicker();
+    else this.maybeStopTicker();
+    this.notify(sessionId, state);
+    this.persist(sessionId, state);
   }
 
   hydrate(
@@ -439,6 +511,7 @@ export class ModelPerfStore {
   }
 
   private persist(sessionId: string, state: ModelPerfState): void {
+    if (this.silent) return;
     try {
       const storage = globalThis.localStorage;
       if (!storage) return;
@@ -505,16 +578,18 @@ export class ModelPerfStore {
   };
 
   private notify(sessionId: string, state: ModelPerfState): void {
+    if (this.silent) return;
     state.snapshot = { ...state.snapshot };
     this.listeners.get(sessionId)?.forEach((listener) => listener(state.snapshot));
   }
 
   private ensureTicker(): void {
-    if (this.ticker) return;
+    if (this.silent || this.ticker) return;
     this.ticker = setInterval(this.tick, TICK_MS);
   }
 
   private maybeStopTicker(): void {
+    if (this.silent) return;
     const active = [...this.states.values()].some((state) => state.snapshot.phase === 'waiting');
     if (!active && this.ticker) {
       clearInterval(this.ticker);

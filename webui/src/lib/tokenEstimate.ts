@@ -100,6 +100,36 @@ export function settleTokenUsage(
   ) {
     return prev;
   }
+  // 空 usage 帧（部分网关省略 usage / 空 200）不能把已有上下文占用清成 0：
+  // 保留上一轮权威占用，仅清掉当前小轮流式桶，等待下一次真实 usage 校准。
+  if (event.prompt <= 0 && event.completion <= 0 && event.total <= 0) {
+    if (!prev) {
+      return {
+        prompt: 0,
+        completion: 0,
+        total: 0,
+        cached: 0,
+        cached_estimated: false,
+        reasoning: 0,
+        tool: 0,
+        body: 0,
+        turn_completion: 0,
+        turn_billable: 0,
+        round_reasoning: 0,
+        round_tool: 0,
+        round_body: 0,
+        settled_request_id: event.request_id ?? null,
+        turn_id: event.turn_id ?? null,
+      };
+    }
+    return {
+      ...prev,
+      round_reasoning: 0,
+      round_tool: 0,
+      round_body: 0,
+      settled_request_id: event.request_id ?? prev.settled_request_id ?? null,
+    };
+  }
   const roundReasoning = prev?.round_reasoning ?? 0;
   const roundTool = prev?.round_tool ?? 0;
   const roundBody = prev?.round_body ?? 0;

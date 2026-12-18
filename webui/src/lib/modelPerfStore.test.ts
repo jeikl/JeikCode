@@ -552,3 +552,50 @@ test('unlockCancelled clears prior cancellation lock for remote/replayed turn me
   });
   store.dispose();
 });
+
+test('replay batch converges historical rounds to the latest request with a single notification', () => {
+  const store = new ModelPerfStore(() => 0);
+  const sessionId = 'model-perf-replay-batch-test';
+  store.hydrate(sessionId, { ttftMs: 800, tps: 110 });
+  const seen: Array<{ ttftMs: number | null; tps: number | null; phase: string }> = [];
+  store.subscribe(sessionId, (snapshot) => seen.push({ ...snapshot }));
+  seen.length = 0;
+  store.applyReplay(sessionId, [
+    { type: 'model_request_started', request_id: 31 },
+    { type: 'model_first_token', request_id: 31, message_id: 'm-31', ttft_ms: 300 },
+    { type: 'model_perf_update', request_id: 31, message_id: 'm-31', ttft_ms: 300, tps: 80 },
+    { type: 'tokens', prompt: 100, completion: 10, total: 110, ttft_ms: 300, output_tps: 78 },
+    { type: 'model_request_started', request_id: 32 },
+    { type: 'model_first_token', request_id: 32, message_id: 'm-32', ttft_ms: 900 },
+    { type: 'model_perf_update', request_id: 32, message_id: 'm-32', ttft_ms: 900, tps: 120 },
+    { type: 'tokens', prompt: 200, completion: 20, total: 220, ttft_ms: 900, output_tps: 118 },
+  ]);
+  assert.equal(seen.length, 1, 'whole replay batch must settle in one notification');
+  assert.deepEqual(store.getSnapshot(sessionId), {
+    ttftMs: 900,
+    tps: 118,
+    phase: 'done',
+  });
+  store.dispose();
+});
+
+test('replay batch keeps persisted waiting elapsed for the same pending request', () => {
+  const store = new ModelPerfStore(() => 5_000);
+  const sessionId = 'model-perf-replay-waiting-test';
+  store.handleEvent(sessionId, { type: 'model_request_started', request_id: 5 });
+  const internal = (store as any).states.get(sessionId);
+  const startedAt = Date.now() - 4_000;
+  internal.waitingStartedAtEpoch = startedAt;
+  internal.snapshot.ttftMs = 4_000;
+  store.applyReplay(sessionId, [
+    { type: 'model_request_started', request_id: 4 },
+    { type: 'model_first_token', request_id: 4, message_id: 'm-4', ttft_ms: 120 },
+    { type: 'tokens', prompt: 10, completion: 2, total: 12, ttft_ms: 120, output_tps: 50 },
+    { type: 'model_request_started', request_id: 5 },
+  ]);
+  const snapshot = store.getSnapshot(sessionId);
+  assert.equal(snapshot.phase, 'waiting');
+  assert.ok((snapshot.ttftMs ?? 0) >= 4_000, `waiting elapsed must continue, got ${snapshot.ttftMs}`);
+  assert.equal((store as any).states.get(sessionId).waitingStartedAtEpoch, startedAt);
+  store.dispose();
+});

@@ -492,5 +492,30 @@ test('长回合 after_seq 已在缓冲末尾：唯一补发的 opening_user (rep
   assert.deepEqual(out.placeUsers, [soleOpenUser]);
 });
 
+test('尾帧是遥测 session_status (replay_last) 时也要释放此前按住的本轮正文/提问', () => {
+  const canvas: ReplayFoldMessage[] = [assistant('m-old')];
+  const fold = createReplayFold();
+  const onCanvas = (event: SSEEvent) => replayFrameOnCanvas(canvas, event);
+  const user = {
+    ...seq({ type: 'user', content: '当前回合提问', message_id: 'u-new' }, 1),
+    replay: true,
+  };
+  const text = {
+    ...seq({ type: 'text', content: '当前回合正文', message_id: 'm-new' }, 2),
+    replay: true,
+  };
+  const status = {
+    ...seq({ type: 'session_status', session_id: 's-1', status: 'sleeping' }, 3),
+    replay: true,
+    replay_last: true,
+  };
+  assert.deepEqual(acceptReplayFrame(fold, user, 48, onCanvas).paint, []);
+  assert.deepEqual(acceptReplayFrame(fold, text, 48, onCanvas).paint, []);
+  assert.equal(fold.held.length, 2);
+  const out = acceptReplayFrame(fold, status, 48, onCanvas);
+  assert.deepEqual(out.paint.map((event) => event.type), ['user', 'text', 'session_status']);
+  assert.equal(fold.held.length, 0);
+});
+
 
 
