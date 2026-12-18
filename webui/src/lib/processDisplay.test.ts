@@ -861,6 +861,48 @@ test('Key Details merges consecutive same-task progress_pulse blocks and counts 
   }
 });
 
+test('folded process summary ignores git commit/read-only diffstat output', () => {
+  const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '提交并查看状态' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        {
+          kind: 'tool',
+          tool: {
+            id: 'g1',
+            name: 'run_command',
+            args: JSON.stringify({
+              command: "git add a.rs && git commit -F - <<'EOF'\nfix\n\nCo-Authored-By: jeikcode <code@jeikcode.top>\nEOF",
+            }),
+            status: 'done',
+            output: '[beta cb461447] fix: test\n 3 files changed, 120 insertions(+), 420 deletions(-)',
+          },
+        },
+        {
+          kind: 'tool',
+          tool: {
+            id: 'g2',
+            name: 'run_command',
+            args: JSON.stringify({ command: 'git status --short && git diff --stat' }),
+            status: 'done',
+            output: ' 1 file changed, 2 insertions(+), 1 deletion(-)',
+          },
+        },
+      ]),
+      origIdx: 1,
+    },
+  ];
+  const projected = projectTimelineForKeyDetails(msgs, { busy: false, lastNonSystemIdx: 1 });
+  const turn = projected[1];
+  assert.equal(turn?.kind, 'assistant_turn');
+  if (turn?.kind !== 'assistant_turn') return;
+  assert.equal(turn.processGroups[0]?.summary.additions, 0);
+  assert.equal(turn.processGroups[0]?.summary.deletions, 0);
+  assert.equal(turn.turnSummary?.additions, 0);
+  assert.equal(turn.turnSummary?.deletions, 0);
+  assert.equal(turn.turnSummary?.toolCount, 2);
+});
+
 test('Key Details classifies progress_pulse with trailing reasoning under events category', () => {
   const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
     {

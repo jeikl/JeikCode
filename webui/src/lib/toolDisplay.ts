@@ -289,8 +289,304 @@ export function isViewOnlyShellDiff(
   return looksLikeUnifiedDiff(normalizeToolOutputText(output));
 }
 
+type ShellAuditSegment = {
+  words: string[];
+  writesFile: boolean;
+};
+
+const SHELL_WRITING_COMMANDS = new Set(['patch', 'touch', 'cp', 'mv', 'rm', 'mkdir', 'rmdir']);
+const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+  '--exec-path',
+]);
+
+/**
+ * 轻量 shell 分段审计：只识别真正会写工作区文件的命令与未转义重定向。
+ * 关键点：尊重单/双引号与 heredoc 正文，避免把 `git commit -F - <<'EOF'` 里的
+ * `Co-Authored-By: ... <...>` 或 commit message 中的 `patch/rm/cp` 误判为写文件。
+ */
+function parseShellAuditSegments(cmd: string): ShellAuditSegment[] {
+  const segments: ShellAuditSegment[] = [];
+  let words: string[] = [];
+  let current = '';
+  let wordStarted = false;
+  let writesFile = false;
+  let quote: '"' | "'" | null = null;
+  const heredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  const pushWord = () => {
+    words.push(current);
+    current = '';
+    wordStarted = false;
+  };
+  const pushSegment = () => {
+    if (wordStarted) pushWord();
+    if (words.length > 0 || writesFile) {
+      segments.push({ words, writesFile });
+    }
+    words = [];
+    writesFile = false;
+  };
+  const isNullRedirect = (target: string): boolean => {
+    const t = target.trim();
+    return t === '/dev/null' || t === '/dev/stdout' || t === '/dev/stderr';
+  };
+  const n = cmd.length;
+  let i = 0;
+  while (i < n) {
+    const ch = cmd[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < n) {
+        current += cmd[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        i += 1;
+        continue;
+      }
+      current += ch === '\n' ? ' ' : ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < n) {
+      current += cmd[i + 1];
+      wordStarted = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      wordStarted = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      pushSegment();
+      i += 1;
+      while (heredocs.length > 0 && i < n) {
+        const { delimiter, stripTabs } = heredocs.shift()!;
+        while (i < n) {
+          const lineEnd = cmd.indexOf('\n', i);
+          const rawEnd = lineEnd < 0 ? n : lineEnd;
+          let line = cmd.slice(i, rawEnd);
+          if (stripTabs) line = line.replace(/^\t+/, '');
+          i = lineEnd < 0 ? n : lineEnd + 1;
+          if (line === delimiter) break;
+        }
+      }
+      continue;
+    }
+    // heredoc `<<DELIM` / `<<-DELIM`：捕获分隔符并在换行后跳过正文
+    if (ch === '<' && cmd[i + 1] === '<' && cmd[i + 2] !== '<') {
+      let j = i + 2;
+      let stripTabs = false;
+      if (cmd[j] === '-') {
+        stripTabs = true;
+        j += 1;
+      }
+      while (j < n && (cmd[j] === ' ' || cmd[j] === '\t')) j += 1;
+      let delimiter = '';
+      let dq: '"' | "'" | null = null;
+      while (j < n) {
+        const c = cmd[j]!;
+        if (dq) {
+          if (c === '\\' && dq === '"' && j + 1 < n) {
+            delimiter += cmd[j + 1];
+            j += 2;
+            continue;
+          }
+          if (c === dq) {
+            dq = null;
+            j += 1;
+            continue;
+          }
+          delimiter += c;
+          j += 1;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          dq = c;
+          j += 1;
+          continue;
+        }
+        if (c === '\\' && j + 1 < n) {
+          delimiter += cmd[j + 1];
+          j += 2;
+          continue;
+        }
+        if (/[\s;&|<>()]/.test(c)) break;
+        delimiter += c;
+        j += 1;
+      }
+      if (delimiter) heredocs.push({ delimiter, stripTabs });
+      i = j;
+      continue;
+    }
+    if (ch === '>') {
+      // 纯 fd 前缀 `2>file` 不进入命令词
+      if (wordStarted && /^\d+$/.test(current)) {
+        current = '';
+        wordStarted = false;
+      }
+      let j = i + 1;
+      if (cmd[j] === '>') j += 1;
+      if (cmd[j] === '&') {
+        const k = j + 1;
+        if (k < n && (/[0-9-]/.test(cmd[k]!))) {
+          j = k + 1;
+          while (j < n && /[0-9-]/.test(cmd[j]!)) j += 1;
+          i = j;
+          continue;
+        }
+        j += 1;
+      }
+      while (j < n && (cmd[j] === ' ' || cmd[j] === '\t')) j += 1;
+      let target = '';
+      let tq: '"' | "'" | null = null;
+      while (j < n) {
+        const c = cmd[j]!;
+        if (tq) {
+          if (c === '\\' && tq === '"' && j + 1 < n) {
+            target += cmd[j + 1];
+            j += 2;
+            continue;
+          }
+          if (c === tq) {
+            tq = null;
+            j += 1;
+            continue;
+          }
+          target += c;
+          j += 1;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          tq = c;
+          j += 1;
+          continue;
+        }
+        if (c === '\\' && j + 1 < n) {
+          target += cmd[j + 1];
+          j += 2;
+          continue;
+        }
+        if (/[\s;&|<>()]/.test(c)) break;
+        target += c;
+        j += 1;
+      }
+      if (target && !isNullRedirect(target)) writesFile = true;
+      i = j;
+      continue;
+    }
+    if (ch === '<') {
+      i += 1;
+      continue;
+    }
+    if ((ch === '&' && cmd[i + 1] === '&') || (ch === '|' && cmd[i + 1] === '|')) {
+      pushSegment();
+      i += 2;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')') {
+      pushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      if (wordStarted) pushWord();
+      i += 1;
+      continue;
+    }
+    if (ch === '#' && !wordStarted) {
+      while (i < n && cmd[i] !== '\n') i += 1;
+      continue;
+    }
+    current += ch;
+    wordStarted = true;
+    i += 1;
+  }
+  pushSegment();
+  return segments;
+}
+
+function stripShellPrefixes(words: string[]): string[] {
+  let i = 0;
+  while (i < words.length) {
+    const w = words[i]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+      i += 1;
+      continue;
+    }
+    const base = w.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+    if (base === 'env' || base === 'sudo' || base === 'command' || base === 'exec' || base === 'time' || base === 'nohup') {
+      i += 1;
+      while (i < words.length) {
+        const next = words[i]!;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(next) || next.startsWith('-')) {
+          i += 1;
+          if (next === '--') break;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  return words.slice(i);
+}
+
+function gitCommandWritesFiles(rest: string[]): boolean {
+  let i = 0;
+  while (i < rest.length) {
+    const w = rest[i]!;
+    if (w.startsWith('-')) {
+      if (w === '--') {
+        i += 1;
+        continue;
+      }
+      if (GIT_GLOBAL_OPTIONS_WITH_VALUE.has(w)) {
+        i += 2;
+        continue;
+      }
+      if (/^--(?:git-dir|work-tree|namespace|super-prefix|config-env|exec-path)=/.test(w)) {
+        i += 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    const sub = w.toLowerCase();
+    const args = rest.slice(i + 1);
+    if (sub === 'apply' || sub === 'restore' || sub === 'mv' || sub === 'rm') return true;
+    if (sub === 'checkout') return args.includes('--');
+    return false;
+  }
+  return false;
+}
+
+function shellSegmentWritesFiles(segment: ShellAuditSegment): boolean {
+  if (segment.writesFile) return true;
+  const words = stripShellPrefixes(segment.words);
+  if (words.length === 0) return false;
+  const command = words[0]!.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  const rest = words.slice(1);
+  if (command === 'git') return gitCommandWritesFiles(rest);
+  if (command === 'sed') {
+    return rest.some((w) => /^-[a-zA-Z]*i/.test(w) || w === '--in-place' || w.startsWith('--in-place='));
+  }
+  return SHELL_WRITING_COMMANDS.has(command);
+}
+
 /** True only for tools or shell commands that actually mutate/write to the filesystem.
- *  Read-only inspectors like `git diff`, `git log`, `grep`, `read_file` are strictly excluded. */
+ *  Read-only inspectors like `git diff`, `git log`, `git commit`, `grep`, `read_file` are strictly excluded. */
 export function isWritingTool(name: string, args?: string): boolean {
   switch (name) {
     case 'edit':
@@ -307,23 +603,7 @@ export function isWritingTool(name: string, args?: string): boolean {
       if (!args) return false;
       const cmd = (jsonArgString(args, 'command') || jsonArgString(args, 'cmd') || '').trim();
       if (!cmd) return false;
-      // 明确过滤只读 git 与 GitHub CLI 命令（尤其是 git diff/log/status/show、gh diff、gh pr/issue/run/repo 查看命令等）
-      if (/^\s*(?:git\s+(?:diff|log|status|show|branch|tag|rev-parse|remote)|gh\s+(?:diff|pr|issue|run|repo|workflow|api)\s*(?:view|list|status|diff)?)\b/.test(cmd)) {
-        return false;
-      }
-      // 过滤只读文件查看与检索命令
-      if (/^\s*(cat|grep|rg|find|ls|head|tail|less|more|which|where)\b/.test(cmd)) {
-        return false;
-      }
-      // 重定向输出到文件 (> 或 >>)
-      if (/(?:>|>>)\s*\S+/.test(cmd)) {
-        return true;
-      }
-      // 常见写/编辑类命令（如 sed -i、patch、git apply、git checkout --、git restore 等）
-      if (/\b(?:sed\s+-[a-zA-Z]*i|patch|git\s+(?:apply|restore|checkout\s+--)|touch|cp|mv|rm|mkdir)\b/.test(cmd)) {
-        return true;
-      }
-      return false;
+      return parseShellAuditSegments(cmd).some(shellSegmentWritesFiles);
     }
     default:
       return false;

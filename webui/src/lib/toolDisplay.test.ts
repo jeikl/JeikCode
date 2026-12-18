@@ -566,6 +566,65 @@ test('isWritingTool identifies filesystem mutations and filters out git diff rea
   // True for mutation shell commands
   assert.equal(isWritingTool('run_command', JSON.stringify({ command: 'echo "hello" > foo.txt' })), true);
   assert.equal(isWritingTool('run_command', JSON.stringify({ command: 'sed -i s/a/b/g file.rs' })), true);
+
+  // 回归：git 只读/提交类命令即使带 heredoc、消息文本或 2>/dev/null，也不能误判为写文件
+  const heredocCommit = [
+    'git add a.rs b.rs && git commit -F - <<\'EOF\'',
+    'fix: update patch handling',
+    '',
+    'Co-Authored-By: jeikcode <code@jeikcode.top>',
+    'EOF',
+  ].join('\n');
+  assert.equal(isWritingTool('run_command', JSON.stringify({ command: heredocCommit })), false);
+  assert.equal(
+    isWritingTool('bash', JSON.stringify({ command: 'git commit -m "patch rm cp > out"' })),
+    false,
+  );
+  assert.equal(
+    isWritingTool('bash', JSON.stringify({ command: 'git branch --show-current && git status --short && git diff --stat' })),
+    false,
+  );
+  assert.equal(
+    isWritingTool('bash', JSON.stringify({ command: 'git -C repo diff --stat 2>/dev/null' })),
+    false,
+  );
+  assert.equal(
+    isWritingTool('bash', JSON.stringify({ command: 'GIT_PAGER=cat git show --stat' })),
+    false,
+  );
+  assert.equal(
+    isWritingTool('bash', JSON.stringify({ command: 'echo helper > /dev/null 2>&1' })),
+    false,
+  );
+  // 真正改工作区的 git 命令仍应识别为写入工具
+  assert.equal(isWritingTool('bash', JSON.stringify({ command: 'git apply patch.diff' })), true);
+  assert.equal(isWritingTool('bash', JSON.stringify({ command: 'git restore -- src/a.rs' })), true);
+  assert.equal(isWritingTool('bash', JSON.stringify({ command: 'git checkout -- src/a.rs' })), true);
+});
+
+test('git commit/status diffstat output stays in expanded block without folded-row stats', () => {
+  const commitOutput = [
+    '[beta cb461447] fix(compaction): disable warm-chat tier-1 pre-folding',
+    ' 3 files changed, 120 insertions(+), 420 deletions(-)',
+  ].join('\n');
+  const commitArgs = JSON.stringify({
+    command: "git add a.rs b.rs && git commit -F - <<'EOF'\nfix\n\nCo-Authored-By: jeikcode <code@jeikcode.top>\nEOF",
+  });
+  assert.equal(computeToolDiffStats('run_command', commitOutput, commitArgs), null);
+  assert.equal(
+    collectTurnDiffSummary([
+      { kind: 'tool', tool: { id: 'c1', name: 'run_command', args: commitArgs, output: commitOutput } },
+    ] as any),
+    null,
+  );
+
+  // 块内预览保持：git diff 仍通过 isViewOnlyShellDiff + resolveToolDiffPreview 展示彩色 diff
+  const gitDiffOutput = 'diff --git a/a.rs b/a.rs\n@@ -1,1 +1,2 @@\n ctx\n+add';
+  const gitDiffArgs = JSON.stringify({ command: 'git diff -- a.rs' });
+  assert.equal(isWritingTool('run_command', gitDiffArgs), false);
+  assert.equal(isViewOnlyShellDiff('run_command', gitDiffOutput, gitDiffArgs), true);
+  const preview = resolveToolDiffPreview('run_command', gitDiffOutput, gitDiffArgs);
+  assert.ok(preview?.lines.some((line) => line.kind === 'add'));
 });
 
 test('collectTurnDiffSummary ignores git diff when counting changed files', () => {
