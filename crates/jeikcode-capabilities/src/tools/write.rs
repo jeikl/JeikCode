@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use jeikcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 pub struct WriteFileTool;
 
@@ -16,7 +17,10 @@ pub struct WriteFileTool;
 struct Args {
     #[serde(alias = "file_path")]
     path: String,
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    confirm_last: bool,
 }
 
 #[async_trait]
@@ -35,11 +39,16 @@ impl Tool for WriteFileTool {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "File path to write (relative or absolute). Parent directories are created automatically if absent." },
-                "content": { "type": "string", "description": "Content to write." },
+                "content": { "type": "string", "description": "Content to write. If the write is rejected, the rejected content is temporarily kept in the staging buffer to be written again when appropriate." },
+                "confirm_last": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Optional (default false). Set true only when a write was intercepted, the target file content was shown, and both the original content and the intended change match your expectation: when true, the staged content is applied directly to the target file. Ignored when false/omitted or when there is no staged write (for example, the target file's last write succeeded)."
+                },
                 "priority": super::priority_schema_property(),
                 "require_prior_success": super::require_prior_success_schema_property()
             },
-            "required": ["path", "content"]
+            "required": ["path"]
         })
     }
     fn execution_priority(&self, args: &str) -> i32 {
@@ -86,19 +95,86 @@ impl Tool for WriteFileTool {
             Err(e) => return err(e),
         };
 
-        // State machine check: if file exists, enforce read confirmation in current turn
+        // Peek the cached write before `check_write_permitted` may roll the per-turn
+        // state forward, so a confirm_last retry can reuse the content from the last
+        // unread-file interception without the model resending it.
         let existed = tokio::fs::try_exists(&path).await.unwrap_or(false);
+        let pending = if a.content.is_none() {
+            crate::tools::write_state::peek_pending_write(&path)
+        } else {
+            None
+        };
+        let mut applying_cached = false;
+        let effective_content: Arc<String> = match a.content {
+            Some(content) => {
+                // Fresh content supersedes any cached write from an earlier intercept.
+                crate::tools::write_state::clear_pending_write(&path);
+                Arc::new(content)
+            }
+            None if a.confirm_last => match pending.as_ref() {
+                Some(pending) => {
+                    applying_cached = true;
+                    Arc::clone(&pending.content)
+                }
+                None => {
+                    return err(format!(
+                        "write: missing required parameter `content`: confirm_last=true was ignored because the staging buffer is empty for {disp} (no immediately preceding unread-file interception). Provide `content` and retry."
+                    ));
+                }
+            },
+            None => {
+                return err(
+                    "write: missing required parameter `content`. Provide `content`.".to_string(),
+                );
+            }
+        };
+
+        // State machine check: if file exists, enforce read confirmation in current turn
         if existed
             && crate::tools::write_state::check_write_permitted(&path)
                 == crate::tools::write_state::WritePermission::RefusedUnread
         {
-            let refusal_msg =
-                crate::tools::write_state::build_unread_refusal_message(&path, &disp).await;
+            let refusal_msg = crate::tools::write_state::build_unread_refusal_message(
+                &path,
+                &disp,
+                Arc::clone(&effective_content),
+            )
+            .await;
             return err(refusal_msg);
         }
 
+        // Applying cached content is based on the snapshot shown by the interception;
+        // refuse if the file changed since then instead of overwriting unseen changes.
+        let verified_bytes = if applying_cached {
+            let snapshot = pending
+                .as_ref()
+                .expect("applying_cached implies a pending write snapshot")
+                .snapshot
+                .clone();
+            match tokio::fs::read(&path).await {
+                Ok(bytes) if snapshot.matches(&bytes) => Some(bytes),
+                Ok(_) => {
+                    crate::tools::write_state::clear_pending_write(&path);
+                    return err(format!(
+                        "write: confirm_last refused: `{disp}` changed after the unread-file interception, so the staging buffer is invalidated. Resend `write` with new `content`."
+                    ));
+                }
+                Err(e) => {
+                    crate::tools::write_state::clear_pending_write(&path);
+                    return err(format!(
+                        "write: confirm_last refused: cannot verify `{disp}` against the intercepted snapshot ({e}); the staging buffer is invalidated. Resend `write` with new `content`."
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
         // Capture pre-existing content and line count for an overwrite diff message.
-        let old_content = tokio::fs::read_to_string(&path).await.ok();
+        let old_content = match verified_bytes {
+            Some(bytes) => String::from_utf8(bytes).ok(),
+            None => tokio::fs::read_to_string(&path).await.ok(),
+        };
         let old_lines = old_content.as_ref().map(|s| s.lines().count());
 
         if let Some(parent) = path.parent() {
@@ -109,16 +185,16 @@ impl Tool for WriteFileTool {
                 ));
             }
         }
-        let new_lines = a.content.lines().count();
-        let bytes = a.content.len();
-        if let Err(e) = tokio::fs::write(&path, &a.content).await {
+        let new_lines = effective_content.lines().count();
+        let bytes = effective_content.len();
+        if let Err(e) = tokio::fs::write(&path, effective_content.as_str()).await {
             return err(format!("write: failed to write {disp}: {e}"));
         }
 
         crate::tools::write_state::record_write_success(&path);
 
         #[cfg(feature = "codeintel")]
-        crate::codeintel::notify_code_index_file_changed(&path, Some(&a.content));
+        crate::codeintel::notify_code_index_file_changed(&path, Some(effective_content.as_str()));
 
         let msg = match old_lines {
             Some(old) => {
@@ -135,7 +211,11 @@ impl Tool for WriteFileTool {
                     ));
                 }
                 if let Some(old_text) = old_content.as_deref() {
-                    let diff = super::edit::build_compact_diff(old_text, &a.content, Some(&path));
+                    let diff = super::edit::build_compact_diff(
+                        old_text,
+                        effective_content.as_str(),
+                        Some(&path),
+                    );
                     if !diff.is_empty() {
                         m.push('\n');
                         m.push_str(&diff);
@@ -150,7 +230,11 @@ impl Tool for WriteFileTool {
                 // `strip_tool_result_diff_for_model` 剥离它，模型只看到上面那行摘要。
                 // 既有文件但旧内容读不出（非 UTF-8 / 权限）时不伪造“全新增” diff。
                 if !existed {
-                    let diff = super::edit::build_compact_diff("", &a.content, Some(&path));
+                    let diff = super::edit::build_compact_diff(
+                        "",
+                        effective_content.as_str(),
+                        Some(&path),
+                    );
                     if diff.contains("@@") {
                         m.push('\n');
                         m.push_str(&diff);
@@ -699,6 +783,9 @@ mod tests {
         let props = &schema["properties"];
         assert_eq!(props["priority"]["type"], "integer");
         assert_eq!(props["require_prior_success"]["type"], "boolean");
+        assert_eq!(props["confirm_last"]["type"], "boolean");
+        assert_eq!(props["confirm_last"]["default"], false);
+        assert_eq!(schema["required"], json!(["path"]));
 
         let args =
             r#"{"path":"out.txt","content":"ok\n","priority":7,"require_prior_success":true}"#;
@@ -712,5 +799,276 @@ mod tests {
             std::fs::read_to_string(d.path().join("out.txt")).unwrap(),
             "ok\n"
         );
+    }
+
+    #[tokio::test]
+    async fn confirm_last_applies_cached_content_without_resending() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("cached.txt");
+        std::fs::write(&target, "original content\n").unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+
+        let big = "new content line\n".repeat(4000);
+        let first_args = json!({"file_path": "cached.txt", "content": big}).to_string();
+        let r1 = WriteFileTool.execute(&first_args, &ctx(d.path())).await;
+        assert!(r1.is_error, "{}", r1.content);
+        assert!(r1.content.contains("confirm_last=true"), "{}", r1.content);
+        assert!(r1.content.contains("original content"), "{}", r1.content);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original content\n"
+        );
+
+        let r2 = WriteFileTool
+            .execute(
+                r#"{"file_path":"cached.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r2.is_error, "{}", r2.content);
+        assert!(r2.content.contains("Overwrote"), "{}", r2.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), big);
+
+        // Buffer is cleared after the successful confirmed write.
+        let r3 = WriteFileTool
+            .execute(
+                r#"{"file_path":"cached.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r3.is_error, "{}", r3.content);
+        assert!(
+            r3.content.contains("staging buffer is empty"),
+            "{}",
+            r3.content
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_last_with_content_replaces_cache_and_clears_after_write() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("replace.txt");
+        std::fs::write(&target, "old\n").unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+
+        let r1 = WriteFileTool
+            .execute(
+                r#"{"path":"replace.txt","content":"first\n"}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r1.is_error, "{}", r1.content);
+
+        let r2 = WriteFileTool
+            .execute(
+                r#"{"path":"replace.txt","content":"second\n","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r2.is_error, "{}", r2.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second\n");
+
+        let r3 = WriteFileTool
+            .execute(
+                r#"{"path":"replace.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            r3.is_error,
+            "buffer must be empty after success: {}",
+            r3.content
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_write_success_clears_cached_write() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("normal.txt");
+        std::fs::write(&target, "start\n").unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+
+        let r1 = WriteFileTool
+            .execute(
+                r#"{"path":"normal.txt","content":"cached\n"}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r1.is_error, "{}", r1.content);
+
+        let r2 = WriteFileTool
+            .execute(
+                r#"{"path":"normal.txt","content":"direct\n"}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r2.is_error, "{}", r2.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "direct\n");
+
+        let r3 = WriteFileTool
+            .execute(
+                r#"{"path":"normal.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r3.is_error, "{}", r3.content);
+    }
+
+    #[tokio::test]
+    async fn confirm_last_refuses_when_file_changed_after_intercept() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("changed.txt");
+        std::fs::write(&target, "before\n").unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+
+        let r1 = WriteFileTool
+            .execute(
+                r#"{"path":"changed.txt","content":"cached\n"}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r1.is_error, "{}", r1.content);
+
+        std::fs::write(&target, "changed externally\n").unwrap();
+        let r2 = WriteFileTool
+            .execute(
+                r#"{"path":"changed.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r2.is_error, "{}", r2.content);
+        assert!(r2.content.contains("changed after"), "{}", r2.content);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "changed externally\n"
+        );
+
+        let r3 = WriteFileTool
+            .execute(
+                r#"{"path":"changed.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r3.is_error, "stale cache must be cleared: {}", r3.content);
+    }
+
+    #[tokio::test]
+    async fn confirm_last_does_not_bypass_read_for_truncated_file() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("huge.txt");
+        let original: String = (1..=1600).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&target, original).unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+
+        let r1 = WriteFileTool
+            .execute(
+                r#"{"path":"huge.txt","content":"replacement\n"}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r1.is_error, "{}", r1.content);
+        assert!(r1.content.contains("confirm_last=true"), "{}", r1.content);
+
+        // Without reading the remainder, confirm_last cannot bypass the unread guard.
+        let r2 = WriteFileTool
+            .execute(r#"{"path":"huge.txt","confirm_last":true}"#, &ctx(d.path()))
+            .await;
+        assert!(r2.is_error, "{}", r2.content);
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .starts_with("line 1\n"));
+
+        let read = crate::tools::read::ReadFileTool::default()
+            .execute(
+                r#"{"file_path":"huge.txt","offset":1501,"limit":1500}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!read.is_error, "{}", read.content);
+
+        let r3 = WriteFileTool
+            .execute(r#"{"path":"huge.txt","confirm_last":true}"#, &ctx(d.path()))
+            .await;
+        assert!(!r3.is_error, "{}", r3.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "replacement\n");
+    }
+
+    #[tokio::test]
+    async fn confirm_last_applies_empty_cached_content() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("empty.txt");
+        std::fs::write(&target, "non-empty\n").unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+
+        let r1 = WriteFileTool
+            .execute(r#"{"path":"empty.txt","content":""}"#, &ctx(d.path()))
+            .await;
+        assert!(r1.is_error, "{}", r1.content);
+
+        let r2 = WriteFileTool
+            .execute(
+                r#"{"path":"empty.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r2.is_error, "{}", r2.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn confirm_last_survives_one_turn_grace() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("grace.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+
+        let r1 = WriteFileTool
+            .execute(
+                r#"{"path":"grace.txt","content":"cached\n"}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r1.is_error, "{}", r1.content);
+
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+        let r2 = WriteFileTool
+            .execute(
+                r#"{"path":"grace.txt","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r2.is_error, "{}", r2.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "cached\n");
+    }
+
+    #[tokio::test]
+    async fn confirm_last_is_ignored_without_cache() {
+        let d = tempfile::tempdir().unwrap();
+        // New file: confirm_last has no cache to apply, so it is ignored and content writes normally.
+        let r = WriteFileTool
+            .execute(
+                r#"{"path":"fresh.txt","content":"hello\n","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("fresh.txt")).unwrap(),
+            "hello\n"
+        );
+
+        // Existing unread file: buffer is empty, so confirm_last is ignored and normal intercept applies.
+        let existing = d.path().join("existing.txt");
+        std::fs::write(&existing, "original\n").unwrap();
+        crate::tools::write_state::advance_turn_for_dir(d.path());
+        let r2 = WriteFileTool
+            .execute(
+                r#"{"path":"existing.txt","content":"overwrite\n","confirm_last":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r2.is_error, "{}", r2.content);
+        assert!(r2.content.contains("original"), "{}", r2.content);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original\n");
     }
 }

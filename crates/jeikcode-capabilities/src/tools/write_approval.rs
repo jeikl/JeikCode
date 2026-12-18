@@ -226,6 +226,42 @@ impl WriteApprovalGate {
         self
     }
 
+    /// Expand a confirm_last write call for the approval prompt so a reviewer sees
+    /// the actual cached content that will be written, not just `confirm_last:true`.
+    fn approval_display_args(&self, call: &ToolCall, tool: &Arc<dyn Tool>) -> String {
+        if tool.name() != "write" {
+            return call.arguments.clone();
+        }
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
+            return call.arguments.clone();
+        };
+        let confirm = value.get("confirm_last").is_some_and(|v| {
+            v.as_bool() == Some(true)
+                || v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+        });
+        let has_content = value.get("content").is_some_and(|v| !v.is_null());
+        if !confirm || has_content {
+            return call.arguments.clone();
+        }
+        let Some(raw_path) = value
+            .get("path")
+            .or_else(|| value.get("file_path"))
+            .and_then(|v| v.as_str())
+        else {
+            return call.arguments.clone();
+        };
+        let Ok(cwd) = self.cwd.read().map(|g| g.clone()) else {
+            return call.arguments.clone();
+        };
+        let path = resolve_path(raw_path, &cwd);
+        let Some(pending) = crate::tools::write_state::peek_pending_write(&path) else {
+            return call.arguments.clone();
+        };
+        value["content"] = serde_json::Value::String((*pending.content).clone());
+        value.to_string()
+    }
+
     /// Round-trip the driver for an approval decision (same wire shape as [`ApprovalMiddleware`],
     /// so the existing prompt UI renders it unchanged).
     async fn prompt(
@@ -237,7 +273,7 @@ impl WriteApprovalGate {
         let payload = serde_json::to_value(ApprovalRequest {
             call_id: call.id.clone(),
             tool: tool.name().to_string(),
-            args: call.arguments.clone(),
+            args: self.approval_display_args(call, tool),
         })
         .unwrap_or(serde_json::Value::Null);
         let wait_started = std::time::Instant::now();

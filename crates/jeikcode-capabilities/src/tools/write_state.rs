@@ -11,13 +11,18 @@
 //!    - Informs the model to read and confirm before writing.
 //!    - Directly returns the file's latest 1500 lines formatted with line anchors.
 //!    - If total lines > 1500, informs how many lines remain and instructs reading the remainder via offset/limit.
+//! 4. The rejected write content is cached with a snapshot of the shown file:
+//!    - Once the model confirms the original content matched its expectation, it can retry
+//!      `write` with `confirm_last=true` (omitting `content`) to apply the staged write.
+//!    - The cache is cleared on successful write/edit, snapshot mismatch, or state eviction.
 
 use async_trait::async_trait;
 use jeikcode_kernel::hook::LifecycleHooks;
 use jeikcode_kernel::message::Conversation;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const DEFAULT_READ_LIMIT: usize = 1500;
 const MAX_LINE_LEN: usize = 2000;
@@ -33,6 +38,40 @@ pub enum FileOpKind {
     Edit,
 }
 
+/// Hash + length of the original file bytes captured when an unread write was
+/// intercepted. A later `confirm_last=true` retry only applies the staged write if
+/// the file still matches this snapshot, so an external modification between the
+/// intercept and the confirmation cannot be silently overwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSnapshot {
+    len: u64,
+    sha256: [u8; 32],
+}
+
+impl FileSnapshot {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let digest = Sha256::digest(bytes);
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&digest);
+        Self {
+            len: bytes.len() as u64,
+            sha256,
+        }
+    }
+
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        self.len == bytes.len() as u64 && self.sha256.as_slice() == Sha256::digest(bytes).as_slice()
+    }
+}
+
+/// Content cached from the most recent unread-file write interception for a target.
+/// `confirm_last=true` may apply this content directly.
+#[derive(Debug, Clone)]
+pub struct PendingWrite {
+    pub content: Arc<String>,
+    pub snapshot: FileSnapshot,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileTurnState {
     /// True if confirmed read in this turn and persists until this turn ends.
@@ -43,6 +82,8 @@ pub struct FileTurnState {
     /// granted read confirmation. Survives into the immediately following turn (grace
     /// period) so the model can retry `write` in the next turn as prompted.
     pub confirmed_at_turn: Option<u64>,
+    /// Content from the latest failed (unread) write attempt for this path.
+    pub pending_write: Option<PendingWrite>,
 }
 
 #[derive(Debug)]
@@ -137,12 +178,16 @@ pub fn record_read(path: &Path) {
         .entry(p)
         .or_insert((turn, FileTurnState::default()));
     if entry.0 != turn {
+        // A read may follow a truncated interception in a later turn; keep the
+        // pending write so confirm_last can still avoid resending it.
+        let pending = entry.1.pending_write.take();
         *entry = (
             turn,
             FileTurnState {
                 read_confirmed: false,
                 last_op: Some(FileOpKind::Read),
                 confirmed_at_turn: Some(turn),
+                pending_write: pending,
             },
         );
     } else {
@@ -167,10 +212,13 @@ pub fn record_edit(path: &Path) {
                 read_confirmed: false,
                 last_op: Some(FileOpKind::Edit),
                 confirmed_at_turn: None,
+                pending_write: None,
             },
         );
     } else {
         entry.1.last_op = Some(FileOpKind::Edit);
+        // An edit invalidates the snapshot any cached write was based on.
+        entry.1.pending_write = None;
     }
 }
 
@@ -187,6 +235,7 @@ pub fn record_write_success(path: &Path) {
     entry.1.read_confirmed = true;
     entry.1.last_op = Some(FileOpKind::Write);
     entry.1.confirmed_at_turn = None;
+    entry.1.pending_write = None;
 }
 
 /// Record that a file has been confirmed read in this turn (e.g. by returning its full content on write intercept).
@@ -202,6 +251,37 @@ pub fn record_read_confirmed(path: &Path) {
     entry.1.read_confirmed = true;
     entry.1.last_op = Some(FileOpKind::Read);
     entry.1.confirmed_at_turn = Some(turn);
+}
+
+/// Cache the content of a write rejected by the unread-file guard.
+pub fn record_pending_write(path: &Path, content: Arc<String>, snapshot: FileSnapshot) {
+    let p = canon(path);
+    let mut lock = STATE_MACHINE.lock().unwrap();
+    let turn = get_turn_for_path(&p, &lock);
+    let entry = lock
+        .files
+        .entry(p)
+        .or_insert((turn, FileTurnState::default()));
+    entry.0 = turn;
+    entry.1.pending_write = Some(PendingWrite { content, snapshot });
+}
+
+/// Return the cached write for `path`, if the latest unread interception left one.
+pub fn peek_pending_write(path: &Path) -> Option<PendingWrite> {
+    let p = canon(path);
+    let lock = STATE_MACHINE.lock().unwrap();
+    lock.files
+        .get(&p)
+        .and_then(|(_, state)| state.pending_write.clone())
+}
+
+/// Drop any cached write for `path` (e.g. after success, edit, or snapshot mismatch).
+pub fn clear_pending_write(path: &Path) {
+    let p = canon(path);
+    let mut lock = STATE_MACHINE.lock().unwrap();
+    if let Some((_, state)) = lock.files.get_mut(&p) {
+        state.pending_write = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,12 +340,18 @@ pub fn check_write_permitted(path: &Path) -> WritePermission {
 }
 
 /// Build the unread refusal message returning up to 1500 lines of the target file.
-pub async fn build_unread_refusal_message(path: &Path, display_path: &str) -> String {
+/// The rejected write content is staged together with a snapshot of the shown file
+/// so a later `confirm_last=true` retry can apply it.
+pub async fn build_unread_refusal_message(
+    path: &Path,
+    display_path: &str,
+    rejected_content: Arc<String>,
+) -> String {
     let bytes = match tokio::fs::read(path).await {
         Ok(b) => b,
         Err(e) => {
             return format!(
-                "❌ **[Write Intercepted: File Unread Confirmation Required]**\n\
+                "**[Write Intercepted: File Unread Confirmation Required]**\n\
                  The target file `{display_path}` already exists and has not been read in this conversation.\n\
                  Please read and confirm the file contents before overwriting it. (Failed to read disk contents: {e})"
             );
@@ -274,7 +360,7 @@ pub async fn build_unread_refusal_message(path: &Path, display_path: &str) -> St
 
     if super::looks_binary(&bytes) {
         return format!(
-            "❌ **[Write Intercepted: File Unread Confirmation Required]**\n\
+            "**[Write Intercepted: File Unread Confirmation Required]**\n\
              The target file `{display_path}` already exists (binary file, {} bytes) and has not been read in this conversation.\n\
              Please read and confirm the file contents before overwriting it.",
             bytes.len()
@@ -287,7 +373,7 @@ pub async fn build_unread_refusal_message(path: &Path, display_path: &str) -> St
             Some(s) => std::borrow::Cow::Owned(s),
             None => {
                 return format!(
-                    "❌ **[Write Intercepted: File Unread Confirmation Required]**\n\
+                    "**[Write Intercepted: File Unread Confirmation Required]**\n\
                      The target file `{display_path}` already exists (cannot be parsed as text) and has not been read in this conversation.\n\
                      Please read and confirm the file contents before overwriting it."
                 );
@@ -295,6 +381,7 @@ pub async fn build_unread_refusal_message(path: &Path, display_path: &str) -> St
         },
     };
 
+    let snapshot = FileSnapshot::from_bytes(&bytes);
     let total = text.lines().count();
     let mut rendered_lines = String::new();
     let display_count = total.min(DEFAULT_READ_LIMIT);
@@ -319,22 +406,26 @@ pub async fn build_unread_refusal_message(path: &Path, display_path: &str) -> St
 
     let footer = if total > DEFAULT_READ_LIMIT {
         let remaining = total - DEFAULT_READ_LIMIT;
+        record_pending_write(path, rejected_content, snapshot);
         format!(
             "[Showing lines 1-{display_count} of {total}. {remaining} lines remaining.]\n\
-             ⚠️ **Note**: The target file contains {total} lines in total; currently showing the first {display_count} lines ({remaining} lines remaining).\
-             Please read the complete file (using `read` with offset={}, limit=1500) before writing.",
+             **Note**: The target file contains {total} lines in total; currently showing the first {display_count} lines ({remaining} lines remaining).\
+             Please read the complete file (using `read` with offset={}, limit=1500) before writing.\n\
+             Your previous `write` content is kept in the staging buffer. After confirming the complete file content matches your expectation, call `write` with `confirm_last=true` (omit `content`) to apply the staged content to the target file.",
             DEFAULT_READ_LIMIT + 1
         )
     } else {
         record_read_confirmed(path);
+        record_pending_write(path, rejected_content, snapshot);
         format!(
             "[Showing lines 1-{total} of {total} (complete content)]\n\
-             Note: The above displays the complete content of the target file ({total} lines total). The file state has now been marked as read. Please confirm your intended changes and call `write` again to proceed."
+             Note: The above displays the complete content of the target file ({total} lines total). The file state has now been marked as read.\n\
+             Your previous `write` content is kept in the staging buffer. If the original file content above and the intended change match your expectation, call `write` again with `confirm_last=true` (omit `content`) to apply the staged content to the target file. Otherwise, adjust it and call `write` with new `content`."
         )
     };
 
     format!(
-        "❌ **[Write Intercepted: File Unread Confirmation Required]**\n\
+        "**[Write Intercepted: File Unread Confirmation Required]**\n\
          The target file `{display_path}` already exists and has not been read in this conversation.\n\
          Safety rule: Before overwriting an existing file, you must first inspect its current content using `read`! Please verify the existing content before writing.\n\n\
          The first {display_count} lines of the current file content have been returned below for your inspection:\n\
