@@ -5091,6 +5091,7 @@ body {
 .tool-group-badge.ev-warning,
 .tool-group-badge.ev-stopped {
   gap: 3px;
+  padding: 1px 2px;
   background: transparent;
 }
 
@@ -5294,7 +5295,7 @@ body {
 .process-group-headline {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: 1 1 0%;
   min-width: 0;
   height: 20px;
@@ -5412,7 +5413,7 @@ body {
 }
 
 .process-summary-meta {
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
   margin-left: 0;
 }
@@ -5425,7 +5426,7 @@ body {
 }
 
 .process-group-toggle .diff-stat-badge {
-  margin: 0 0 0 2px;
+  margin: 0;
   font-weight: 500;
   font-size: 11.5px !important;
 }
@@ -10777,18 +10778,6 @@ html[data-keyboard-open] .chat-landing {
   opacity: 0.75;
   margin-bottom: 2px;
 }
-.tool-cli-row + .tool-cli-row { margin-top: 8px; }
-.tool-cli-label {
-  display: inline-flex;
-  align-items: center;
-  color: var(--app-secondary-foreground);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  margin-bottom: 4px;
-  opacity: 0.65;
-}
-
 /* 展开工具参数区：默认收拢为一行紧凑条，输出/diff 直接呈现。 */
 .tool-params { margin: 0 0 8px; }
 .tool-params-toggle {

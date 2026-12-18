@@ -755,8 +755,7 @@ export function ToolExpandedBody({
         </div>
       )}
       {tool.output && (
-        <div class="tool-cli-row">
-          <div class="tool-cli-label">{t('tool.output')}</div>
+        <>
           {diffPreview ? (
             <>
               {(diffIsPlanned || isDiagnostic || isFailed) && tool.output.trim() ? (
@@ -779,7 +778,7 @@ export function ToolExpandedBody({
               search={search}
             />
           )}
-        </div>
+        </>
       )}
     </div>
   );
