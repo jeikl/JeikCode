@@ -777,23 +777,31 @@ export interface TurnUserAnchor {
 }
 
 /**
- * 回放补回的中途转向（`steered`）的落位：紧跟在「被 steer 打断的那一轮」助手行之后。
+ * 回放补回的中途转向（`steered`）的落位：紧跟在「被 steer 打断的那一轮」已上屏消息之后
+ * （优先匹配已物化的助手行；若开场提问首轮尚未输出任何助手内容即被紧急转向，
+ * 服务端会将锚点定在开场用户提问本身，此处按 `id` / `clientInputId` 定位该用户行）。
  *
  * 刷新后画布又回到了这一轮的旧快照，steer 的气泡要么丢了、要么根本没落盘；
  * 它的后续正文（新一轮 loop）却已经在画布上。若直接追加，追问就会倒插到回答下面。
- * 回放是严格有序的：`anchor` 就是它前面最后一帧落到的助手行。
+ * 回放是严格有序的：`anchor` 就是它前面最后一帧真正落屏的行。
  *
- * 返回 -1 表示定位不到那一行（整段还没画上 / 本帧前面没有助手内容），
- * 调用方按「新回合追加到尾部」兜底。
+ * 返回 -1 表示定位不到那一行（整段还没画上），
+ * 调用方按「新回合追加到尾部」或权威延迟重试（`defer`）处理。
  */
 export function steerInsertAfterAnchor(
-  messages: Array<{ role: string; id?: string; parts?: MsgPart[] }>,
+  messages: Array<{ role: string; id?: string; clientInputId?: string; parts?: MsgPart[] }>,
   anchor?: TurnUserAnchor,
 ): number {
   if (!anchor) return -1;
   if (anchor.messageId) {
     const idx = identifiedAssistantIndex(messages, anchor.messageId);
     if (idx >= 0) return idx + 1;
+    const userIdx = messages.findIndex(
+      (message) =>
+        message.role === 'user' &&
+        (message.id === anchor.messageId || message.clientInputId === anchor.messageId),
+    );
+    if (userIdx >= 0) return userIdx + 1;
   }
   if (anchor.toolId) {
     const idx = messages.findIndex(

@@ -492,6 +492,10 @@ pub struct SessionMeta {
     /// 若本会话为 `task` 子 agent 会话，记录触发它的父工具调用 `call_id`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_call_id: Option<String>,
+    /// 显示历史破坏性变更版本（编辑 / 删除 / 回溯 / 修复）。
+    /// 与内核 `cache_epoch`（含无损压缩/折叠）严格隔离，避免无损压缩触发前端整页覆盖。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mutation_revision: u64,
 }
 
 impl SessionMeta {
@@ -527,6 +531,7 @@ impl SessionMeta {
             approval_mode: None,
             parent_session_id: None,
             parent_call_id: None,
+            mutation_revision: 0,
         }
     }
 
@@ -2409,7 +2414,11 @@ impl SessionManager {
                             snapshot,
                         });
                     }
+                    let mut updated_meta = meta;
+                    updated_meta.mutation_revision =
+                        updated_meta.mutation_revision.saturating_add(1);
                     self.write_presentation_unlocked(id, &PresentationFile::default())?;
+                    self.write_meta_unlocked(&updated_meta)?;
                     self.load_native_session_unlocked(id)
                         .map(NativeSessionRepairOutcome::Repaired)
                 }

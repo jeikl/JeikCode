@@ -36,7 +36,10 @@ import { readStreamCursor } from './streamCursor.ts';
 /// v17: 废弃被 idle standby replay 污染的画布：窗口起点之前的上一轮 assistant
 ///      终态曾被 held 缓冲释放到时间线末尾（q2 之后出现旧回合 r1stop）。
 ///      replayFold 已改为在命中窗口开场提问时把 held 段标记为 above-fold。
-export const CACHE_SCHEMA = 17;
+/// v18: 服务端 `revision` 改由 `mutation_revision` 提供（仅破坏性变更递进），与无损压缩
+///      `cache_epoch` 严格隔离；旧缓存条目中按 `cache_epoch` 落盘的较高版本号必须整体作废，
+///      避免升级后旧 `revision` 永久卡住写缓存版本闸门。
+export const CACHE_SCHEMA = 18;
 
 /** @deprecated 使用 [`CACHE_SCHEMA`]；保留别名仅为兼容既有导入。 */
 export const CACHE_DISPLAY_VERSION = CACHE_SCHEMA;

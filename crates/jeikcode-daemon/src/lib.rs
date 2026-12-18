@@ -2880,10 +2880,18 @@ fn append_pending_opening_prompts(
     working_dir: &std::path::Path,
     absolute_index_base: usize,
 ) {
-    let existing: std::collections::HashSet<String> = messages
+    let mut existing: std::collections::HashSet<String> = messages
         .iter()
-        .filter_map(|message| message.id.clone())
+        .flat_map(|message| {
+            message
+                .id
+                .iter()
+                .cloned()
+                .chain(message.client_input_id.iter().cloned())
+        })
         .collect();
+    let mut existing_turn_ids: std::collections::HashSet<String> =
+        turns.iter().filter_map(|turn| turn.id.clone()).collect();
     let mut next_seq = messages
         .iter()
         .filter_map(|message| message.seq)
@@ -2891,7 +2899,10 @@ fn append_pending_opening_prompts(
         .unwrap_or(0);
     if let Some(operation_id) = operation_id {
         for input in all_inputs.iter().filter(|input| {
-            input.status == "admitted"
+            // 提问进入内核后会立刻从 admitted 变为 promoted，但 DisplayHook 要到首个检查点或
+            // turn_complete 才刷盘（期间若先触发压缩写 .snapshot 且上游长时间卡顿，显示日志与快照均无该提问）。
+            // 对仍在运行中的当前操作，promoted 开场提问也必须在未落盘前兜底投影，防止与 promoted_steer 并存时丢失。
+            matches!(input.status.as_str(), "admitted" | "submitted" | "promoted")
                 && input.operation_id.as_deref() == Some(operation_id)
                 && (!input.text.trim().is_empty() || !input.images.is_empty())
         }) {
@@ -2899,7 +2910,12 @@ fn append_pending_opening_prompts(
             if input.delivery == "steer" {
                 continue;
             }
-            if existing.contains(&input.id) {
+            let resolved_id = input
+                .message_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| input.id.clone());
+            if existing.contains(&input.id) || existing.contains(&resolved_id) {
                 continue;
             }
             let content =
@@ -2922,16 +2938,13 @@ fn append_pending_opening_prompts(
                 content.clone()
             };
             let label = outline_label(&label_text);
-            if label.is_empty() {
-                continue;
-            }
             let index = absolute_index_base + messages.len();
             next_seq = next_seq.saturating_add(1);
             let user_info = message_info! {
-                turn_id: None,
+                turn_id: input.turn_id,
                 seq: Some(next_seq),
                 role: "user".into(),
-                id: Some(input.id.clone()),
+                id: Some(resolved_id.clone()),
                 content,
                 reasoning: None,
                 synthetic: false,
@@ -2944,14 +2957,23 @@ fn append_pending_opening_prompts(
                 elapsed_ms: None,
             };
             messages.push(user_info);
-            turns.push(SessionTurnOutline {
-                ordinal: turns.len(),
-                id: Some(input.id.clone()),
-                index,
-                label,
-                pending: true,
-                seq: Some(next_seq),
-            });
+            existing.insert(resolved_id.clone());
+            existing.insert(input.id.clone());
+            if !label.is_empty()
+                && !existing_turn_ids.contains(&input.id)
+                && !existing_turn_ids.contains(&resolved_id)
+            {
+                existing_turn_ids.insert(resolved_id.clone());
+                existing_turn_ids.insert(input.id.clone());
+                turns.push(SessionTurnOutline {
+                    ordinal: turns.len(),
+                    id: Some(resolved_id),
+                    index,
+                    label,
+                    pending: input.status != "promoted",
+                    seq: Some(next_seq),
+                });
+            }
         }
     }
 }
@@ -3407,8 +3429,9 @@ pub struct SessionDetail {
     pub updated_at: u64,
     /// Total messages in the transcript (not the returned window size).
     pub message_count: usize,
-    /// 会话权威版本号（内核 `cache_epoch`）。每次显式变更（编辑 / 删除 / 回溯）
-    /// 自增；客户端用它给缓存写入设闸门，旧快照永远不能覆盖新快照。
+    /// 显示历史破坏性变更版本（编辑 / 删除 / 回溯 / 修复）。
+    /// 与内核 `cache_epoch`（含无损压缩/折叠）严格隔离；客户端仅在其推进时作废旧画布，
+    /// 避免无损压缩或工具输出折叠整页覆盖历史消息。
     #[serde(default)]
     pub revision: u64,
     /// 本 daemon 的能力集（见 [`session_capabilities`]）。客户端据此关闭旧文本兜底。
@@ -6300,6 +6323,83 @@ mod folded_steer_outline_tests {
     }
 
     #[test]
+    fn promoted_opening_prompt_stays_projected_before_promoted_steer_during_upstream_stall() {
+        let _guard = crate::jeikcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(dir.path());
+        let session_id = format!("promoted-open-steer-{}", uuid::Uuid::new_v4());
+
+        // 模拟：开场提问 a 已进入内核并标记为 promoted，触发边界 micro-compact 后在首轮请求卡住；
+        // 此时仅 compact 边界写入 display.jsonl，随后用户紧急 steer 插入 B。
+        let mut opening = jeikcode_capabilities::session::SessionInput {
+            id: "op-open-a".into(),
+            seq: 0,
+            session_id: session_id.clone(),
+            delivery: "prompt".into(),
+            status: "promoted".into(),
+            text: "用户消息 a".into(),
+            images: Vec::new(),
+            created_at: 1_700_000_001_000,
+            message_id: Some("op-open-a".into()),
+            operation_id: Some("op-open-a".into()),
+            anchor_message_id: None,
+            turn_id: Some(48),
+        };
+        jeikcode_capabilities::session::inputs::append_global(&mut opening).unwrap();
+
+        let mut steer = jeikcode_capabilities::session::SessionInput {
+            id: "steer-b".into(),
+            seq: 0,
+            session_id: session_id.clone(),
+            delivery: "steer".into(),
+            status: "promoted".into(),
+            text: "用户转向 b".into(),
+            images: Vec::new(),
+            created_at: 1_700_000_092_000,
+            message_id: Some("steer-b".into()),
+            operation_id: Some("op-open-a".into()),
+            anchor_message_id: Some("m-prev".into()),
+            turn_id: Some(48),
+        };
+        jeikcode_capabilities::session::inputs::append_global(&mut steer).unwrap();
+
+        let mut compact_notice = jeikcode_kernel::message::Message::assistant(
+            "已折叠工具输出 · 节省 ~100.4K tok",
+            vec![],
+        );
+        compact_notice.id = Some("compact:epoch:7".into());
+        compact_notice.internal_origin = Some("turn_diagnostic".into());
+        let mut messages = vec![MessageInfo::from_kernel_in(&compact_notice, None)];
+        let mut turns = Vec::new();
+        append_streaming_before_pending(
+            &mut messages,
+            &mut turns,
+            &session_id,
+            Some("op-open-a"),
+            std::path::Path::new("/project"),
+            0,
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| (m.role.as_str(), m.id.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("assistant", Some("compact:epoch:7")),
+                ("user", Some("op-open-a")),
+                ("user", Some("steer-b")),
+            ]
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id.as_deref(), Some("op-open-a"));
+        assert_eq!(turns[1].id.as_deref(), Some("steer-b"));
+
+        jeikcode_capabilities::session::inputs::clear_global(&session_id);
+    }
+
+    #[test]
     fn rejected_steer_is_not_left_in_the_live_outline() {
         let inputs = vec![jeikcode_capabilities::session::SessionInput {
             id: "steer-rejected".into(),
@@ -7125,33 +7225,12 @@ pub(crate) fn fanout_chat_events_for_session(
                 let wd_opt = current_wd.clone();
                 let sid_owned = sid.to_string();
                 let _ = spawn_blocking_isolated(move || {
-                    let revision = wd_opt
-                        .as_deref()
-                        .and_then(|wd| {
-                            NativeSessionManager::for_project(wd)
-                                .load_snapshot(&sid_owned)
-                                .ok()
-                                .map(|s| s.cache_epoch)
-                        })
-                        .or_else(|| {
-                            resolve_session_by_id(&sid_owned)
-                                .ok()
-                                .flatten()
-                                .and_then(|resolved| {
-                                    NativeSessionManager::for_project(std::path::Path::new(
-                                        &resolved.meta.working_dir,
-                                    ))
-                                    .load_snapshot(&sid_owned)
-                                    .ok()
-                                    .map(|s| s.cache_epoch)
-                                })
-                        });
-                    if let Some(revision) = revision {
-                        publish_global(GlobalWireEvent::SessionMutated {
-                            session_id: sid_owned.clone(),
-                            revision,
-                        });
-                    }
+                    // 回合内压缩（含 micro-compact）对 display.jsonl 仅做追加（写入 compact 边界通知），
+                    // 绝不删改历史展示行；广播 DisplayAppended 让空闲后台清除陈旧缓存，同时避免在途前台
+                    // 将其误判为破坏性 revision 跃迁而整页覆盖画布、丢弃尚未刷盘的开场提问。
+                    publish_global(GlobalWireEvent::DisplayAppended {
+                        session_id: sid_owned.clone(),
+                    });
                     if let Some(wd) = wd_opt.as_deref() {
                         publish_session_upsert(wd, &sid_owned);
                     }
@@ -10875,7 +10954,7 @@ fn build_session_detail_response(
                 created_at: u64::try_from(session.meta.created_at.max(0)).unwrap_or(0),
                 updated_at: u64::try_from(session.meta.updated_at.max(0)).unwrap_or(0),
                 message_count,
-                revision: session.snapshot.cache_epoch,
+                revision: session.meta.mutation_revision,
                 caps: session_capabilities(),
                 cursor,
                 offset,
@@ -13585,10 +13664,10 @@ fn repair_session_file(
     })?;
     if response.applied {
         invalidate_display_log_cache(session_id);
-        if let Ok(snap) = manager.load_snapshot(session_id) {
+        if let Ok(meta) = manager.read_meta(session_id) {
             publish_global(GlobalWireEvent::SessionMutated {
                 session_id: session_id.to_string(),
-                revision: snap.cache_epoch,
+                revision: meta.mutation_revision,
             });
         }
         publish_global(GlobalWireEvent::DisplayAppended {
@@ -14733,8 +14812,9 @@ async fn patch_session_message(
         derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
     }
     snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立。
+    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
     meta.compacted_context_tokens = None;
+    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
     meta.updated_at = jeikcode_capabilities::session::now_ms();
     meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
     if truncate_after {
@@ -14824,7 +14904,7 @@ async fn patch_session_message(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: snapshot.cache_epoch,
+        revision: meta.mutation_revision,
         action: "patch".into(),
         message_id: req.expected_message_id,
         source_index: Some(real_index),
@@ -14844,7 +14924,7 @@ async fn patch_session_message(
     // 再走一条全局失效总线（只带 revision，不背 payload）。
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: snapshot.cache_epoch,
+        revision: meta.mutation_revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
 
@@ -14852,7 +14932,7 @@ async fn patch_session_message(
         StatusCode::OK,
         Json(serde_json::json!({
             "success": true,
-            "revision": snapshot.cache_epoch,
+            "revision": meta.mutation_revision,
             "source_index": real_index,
             "message_count": snapshot.messages.len(),
             "truncated": truncate_after,
@@ -14973,8 +15053,9 @@ async fn delete_session_message(
     snapshot.turn_counter = turn_c;
     snapshot.request_counter = req_c;
     snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立。
+    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
     meta.compacted_context_tokens = None;
+    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
     meta.updated_at = jeikcode_capabilities::session::now_ms();
     meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
     resync_todo_board_after_rewind(&id, &snapshot.messages);
@@ -15038,7 +15119,7 @@ async fn delete_session_message(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: snapshot.cache_epoch,
+        revision: meta.mutation_revision,
         action: "delete".into(),
         message_id: query.expected_message_id,
         source_index: Some(mutation_start_idx),
@@ -15056,13 +15137,13 @@ async fn delete_session_message(
         .await;
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: snapshot.cache_epoch,
+        revision: meta.mutation_revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
 
     (
             StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "revision": snapshot.cache_epoch, "source_index": mutation_start_idx })),
+            Json(serde_json::json!({ "success": true, "revision": meta.mutation_revision, "source_index": mutation_start_idx })),
         )
             .into_response()
 }
@@ -15168,8 +15249,9 @@ async fn truncate_session(
     snapshot.turn_counter = turn_c;
     snapshot.request_counter = req_c;
     snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立。
+    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
     meta.compacted_context_tokens = None;
+    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
     meta.updated_at = jeikcode_capabilities::session::now_ms();
     meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
     resync_todo_board_after_rewind(&id, &snapshot.messages);
@@ -15233,7 +15315,7 @@ async fn truncate_session(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: snapshot.cache_epoch,
+        revision: meta.mutation_revision,
         action: "truncate".into(),
         message_id: None,
         source_index: None,
@@ -15251,13 +15333,13 @@ async fn truncate_session(
         .await;
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: snapshot.cache_epoch,
+        revision: meta.mutation_revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
 
     (
             StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "revision": snapshot.cache_epoch, "target_index": keep_count })),
+            Json(serde_json::json!({ "success": true, "revision": meta.mutation_revision, "target_index": keep_count })),
         )
             .into_response()
 }
@@ -19193,6 +19275,10 @@ struct ChatRuntimeProjector {
     /// the opening call) must still anchor its notice to this prompt, otherwise
     /// the bubble lands under the previous answer or the next agent loop.
     current_user_message_id: Option<String>,
+    /// 最近一条**真正在前端画布上物化过**的消息身份（用户提问 / 已输出可见正文·思考·工具的助手轮 /
+    /// 先前合入的转向输入）。与仅代表“流边界已开、可能 0 token 被抢占丢弃”的 `current_message_id`
+    /// 严格区分，防止 `Steered` 发出幻影锚点 ID。
+    materialized_anchor_id: Option<String>,
     /// Monotonic per-message part counter; bumped when the streaming part KIND
     /// changes (reasoning → text → …) so each part gets a unique `part_id`.
     part_seq: u32,
@@ -19233,6 +19319,7 @@ impl Default for ChatRuntimeProjector {
             keep_raw_markdown: false,
             current_message_id: None,
             current_user_message_id: None,
+            materialized_anchor_id: None,
             part_seq: 0,
             part_rev: 0,
             last_part_kind: None,
@@ -19836,6 +19923,26 @@ impl ChatRuntimeProjector {
             .or_else(|| self.current_user_message_id.clone())
     }
 
+    fn events_materialize_assistant_row(events: &[ChatEvent]) -> bool {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                ChatEvent::TextDelta { .. }
+                    | ChatEvent::ReasoningDelta { .. }
+                    | ChatEvent::ToolCallStarted { .. }
+                    | ChatEvent::ToolBatchStarted { .. }
+                    | ChatEvent::ArtifactStart { .. }
+                    | ChatEvent::ArtifactContent { .. }
+            )
+        })
+    }
+
+    fn mark_current_assistant_materialized(&mut self) {
+        if let Some(id) = self.current_message_id.as_ref() {
+            self.materialized_anchor_id = Some(id.clone());
+        }
+    }
+
     /// Project an agent event and, when a provider switch just applied, append
     /// the display-only `ModelSwitch` marker after the first visible part of the
     /// new round. The marker is bound to that round's stable assistant message id,
@@ -19910,6 +20017,7 @@ impl ChatRuntimeProjector {
                 // 失败轮（尚未产生 assistant 边界）的提示必须锚到这轮提问上，
                 // 否则会挂到上一轮回答底部 / 下一条 loop 下面。
                 self.current_user_message_id = Some(message_id.clone());
+                self.materialized_anchor_id = Some(message_id.clone());
                 self.current_message_id = None;
                 self.last_settled_error_notice_id = None;
                 self.last_settled_terminal_notice_id = None;
@@ -19973,10 +20081,14 @@ impl ChatRuntimeProjector {
                         self.part_rev = last.saturating_sub(1);
                     }
                 }
+                if Self::events_materialize_assistant_row(&events) {
+                    self.mark_current_assistant_materialized();
+                }
                 events
             }
             Agent::Reasoning(content) => {
                 self.note_activity();
+                self.mark_current_assistant_materialized();
                 let (message_id, part_id, part_seq, part_rev) = self.next_part_stamp("reasoning");
                 self.note_partial_delta("reasoning", &message_id, &part_id, &content);
                 vec![ChatEvent::ReasoningDelta {
@@ -20006,6 +20118,7 @@ impl ChatRuntimeProjector {
                     )
                     .collect();
                 self.maybe_save_partial();
+                self.mark_current_assistant_materialized();
                 vec![ChatEvent::ToolBatchStarted { calls }]
             }
             Agent::ToolStarted { call } => {
@@ -20046,6 +20159,7 @@ impl ChatRuntimeProjector {
                 let id = call.id.clone();
                 let name = call.name.clone();
                 let mut events = self.project_tool_started(call);
+                self.mark_current_assistant_materialized();
                 events.push(ChatEvent::ToolTiming {
                     id,
                     name,
@@ -20357,13 +20471,19 @@ impl ChatRuntimeProjector {
                 }]
             }
             Agent::Steered { count, inputs } => {
-                let anchor_message_id = self.current_message_id.clone();
                 let mut events = Vec::new();
                 if let Some(event) = self.finish() {
+                    if Self::events_materialize_assistant_row(std::slice::from_ref(&event)) {
+                        self.mark_current_assistant_materialized();
+                    }
                     events.push(event);
                 }
+                // 只锚定到已在画布真实物化的消息，绝不使用仅有 AssistantMessage 边界、
+                // 尚未输出任何正文或工具的幻影 ID（被立即转向抢占时内核会丢弃该空消息）。
+                let anchor_message_id = self.materialized_anchor_id.clone();
                 if let Some(last_id) = inputs.last().and_then(|input| input.message_id.clone()) {
-                    self.current_user_message_id = Some(last_id);
+                    self.current_user_message_id = Some(last_id.clone());
+                    self.materialized_anchor_id = Some(last_id);
                 }
                 self.current_message_id = None;
                 self.part_seq = 0;
@@ -22309,6 +22429,173 @@ mod chat_part_identity_tests {
         // indistinguishable on replay: the browser then re-appends instead of
         // converging the part in place.
         assert_eq!(after, "m-1:2:text");
+    }
+
+    #[test]
+    fn stalled_assistant_before_steer_anchors_to_materialized_prompt_not_phantom_id() {
+        use jeikcode_kernel::event::{AgentEvent as Agent, SteeredInput};
+        let mut projector = ChatRuntimeProjector::default();
+        projector.project_agent(
+            Agent::UserMessage {
+                message_id: "user-a".into(),
+                turn_ordinal: 1,
+                message_index: 0,
+            },
+            "sess-1",
+        );
+        // 首轮请求发出流式边界 ID，但上游故障期间零内容产出即被 UrgentSteer 抢占丢弃。
+        projector.project_agent(
+            Agent::AssistantMessage {
+                message_id: "m-phantom".into(),
+            },
+            "sess-1",
+        );
+        let events = projector.project_agent(
+            Agent::Steered {
+                count: 1,
+                inputs: vec![SteeredInput {
+                    text: "b".into(),
+                    images: Vec::new(),
+                    message_id: Some("user-b".into()),
+                    display_text: None,
+                }],
+            },
+            "sess-1",
+        );
+        let steered = events
+            .iter()
+            .find_map(|event| match event {
+                ChatEvent::Steered {
+                    anchor_message_id, ..
+                } => Some(anchor_message_id.clone()),
+                _ => None,
+            })
+            .expect("steered event");
+        assert_eq!(steered.as_deref(), Some("user-a"));
+    }
+
+    #[test]
+    fn stalled_second_round_before_steer_anchors_to_prior_materialized_assistant() {
+        use jeikcode_kernel::event::{AgentEvent as Agent, SteeredInput};
+        let mut projector = ChatRuntimeProjector::default();
+        projector.project_agent(
+            Agent::UserMessage {
+                message_id: "user-a".into(),
+                turn_ordinal: 1,
+                message_index: 0,
+            },
+            "sess-1",
+        );
+        projector.project_agent(
+            Agent::AssistantMessage {
+                message_id: "m-1".into(),
+            },
+            "sess-1",
+        );
+        projector.project_agent(Agent::TextDelta("第一段已落屏幕".into()), "sess-1");
+        projector.project_agent(
+            Agent::AssistantMessage {
+                message_id: "m-2-phantom".into(),
+            },
+            "sess-1",
+        );
+        let events = projector.project_agent(
+            Agent::Steered {
+                count: 1,
+                inputs: vec![SteeredInput {
+                    text: "b".into(),
+                    images: Vec::new(),
+                    message_id: Some("user-b".into()),
+                    display_text: None,
+                }],
+            },
+            "sess-1",
+        );
+        let steered = events
+            .iter()
+            .find_map(|event| match event {
+                ChatEvent::Steered {
+                    anchor_message_id, ..
+                } => Some(anchor_message_id.clone()),
+                _ => None,
+            })
+            .expect("steered event");
+        assert_eq!(steered.as_deref(), Some("m-1"));
+    }
+
+    #[test]
+    fn session_detail_revision_ignores_compaction_cache_epoch_and_tracks_mutation_revision() {
+        use axum::body::to_bytes;
+        use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use jeikcode_kernel::message::{Message, SessionSnapshot};
+
+        let _guard = crate::jeikcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(dir.path());
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let hash = crate::response_project_hash(&ws);
+        let sid = format!("rev-iso-{}", uuid::Uuid::new_v4());
+        let mgr = crate::NativeSessionManager::for_project(&ws);
+
+        let mut snap =
+            SessionSnapshot::new(vec![Message::user("hi"), Message::assistant("ok", vec![])]);
+        snap.cache_epoch = 7;
+        mgr.save_snapshot(&sid, &snap).unwrap();
+
+        let mut meta = SessionMeta::new(&sid, ws.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.mutation_revision = 0;
+        mgr.write_meta(&meta).unwrap();
+        mgr.write_presentation(&sid, &PresentationFile::default())
+            .unwrap();
+
+        let query = SessionDetailQuery {
+            tail: None,
+            offset: None,
+            limit: None,
+            after_seq: None,
+            before_seq: None,
+            around: None,
+            turns_only: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 即使因压缩/折叠把 snapshot.cache_epoch 推到 7，只要没发生破坏性变更，revision 仍为 0。
+        let resp1 = build_session_detail_response(
+            &hash,
+            &sid,
+            &query,
+            &HeaderMap::new(),
+            false,
+            None,
+            "daemon-1",
+        );
+        let body1 = rt
+            .block_on(to_bytes(resp1.into_body(), usize::MAX))
+            .unwrap();
+        let json1: serde_json::Value = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(json1["revision"], 0);
+
+        // 一旦发生编辑/删除/回溯导致 meta.mutation_revision 推进，revision 同步推进。
+        meta.mutation_revision = 2;
+        mgr.write_meta(&meta).unwrap();
+        let resp2 = build_session_detail_response(
+            &hash,
+            &sid,
+            &query,
+            &HeaderMap::new(),
+            false,
+            None,
+            "daemon-1",
+        );
+        let body2 = rt
+            .block_on(to_bytes(resp2.into_body(), usize::MAX))
+            .unwrap();
+        let json2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(json2["revision"], 2);
     }
 }
 

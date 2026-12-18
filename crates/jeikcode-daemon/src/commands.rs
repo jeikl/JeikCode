@@ -197,8 +197,9 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                 .collect();
             presentation.retain_turns(&surviving_turn_ids);
             meta.message_count = persisted_message_count;
-            // 回溯改写了上下文：压缩估算的占用不再成立。
+            // 回溯改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
             meta.compacted_context_tokens = None;
+            meta.mutation_revision = meta.mutation_revision.saturating_add(1);
             meta.turn_count =
                 u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::TooLarge {
                     kind: "session turn stats",
@@ -547,10 +548,10 @@ async fn exec_undo(
         let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
         crate::invalidate_display_log_cache(sid);
         let mgr = NativeSessionManager::with_root(mgr_root);
-        if let Ok(snap) = mgr.load_snapshot(sid) {
+        if let Ok(meta) = mgr.read_meta(sid) {
             crate::publish_global(crate::GlobalWireEvent::SessionMutated {
                 session_id: sid.to_string(),
-                revision: snap.cache_epoch,
+                revision: meta.mutation_revision,
             });
         }
         crate::publish_session_upsert(working_dir, sid);
@@ -825,13 +826,13 @@ async fn exec_compact(
                 },
             )
             .await;
-        if let Some(revision) = revision {
+        if revision.is_some() {
             let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
             crate::invalidate_display_log_cache(sid);
-            // 全局总线：没打开该会话的标签页也要按新版本作废缓存。
-            crate::publish_global(crate::GlobalWireEvent::SessionMutated {
+            // 手动 /compact 仅向展示日志追加压缩边界而不删改历史行，
+            // 广播 DisplayAppended 与自动压缩保持一致，不触发客户端整页缓存作废。
+            crate::publish_global(crate::GlobalWireEvent::DisplayAppended {
                 session_id: sid.to_string(),
-                revision: *revision,
             });
             crate::publish_session_upsert(&working_dir, sid);
         }

@@ -227,21 +227,49 @@ impl HubState {
         }
     }
 
-    fn exec_last_assistant_message_id(&self) -> Option<String> {
+    /// 计算中途转向（`Steered`）的因果落点锚点：仅锚定到已在客户端上屏的行
+    /// （用户消息、已产出可见思考/正文/工具的助手轮次，或上一条已合入转向）；
+    /// 若最新 `AssistantMessage` 尚无任何可见帧，回退到上一个已物化锚点，
+    /// 绝不把即将被内核丢弃的幻影 ID 发给前端。
+    fn exec_last_steer_anchor_id(&self) -> Option<String> {
         let replay = self
             .stashed_execution
             .as_ref()
             .map(|stashed| &stashed.replay)
             .unwrap_or(&self.replay);
-        replay
-            .iter()
-            .rev()
-            .find_map(|observation| match &observation.event {
-                LiveViewEvent::Runtime(CodingRuntimeEvent::Agent(
-                    jeikcode_kernel::event::AgentEvent::AssistantMessage { message_id },
-                )) => Some(message_id.clone()),
-                _ => None,
-            })
+        let mut pending_assistant: Option<&str> = None;
+        let mut materialized: Option<String> = None;
+        for observation in replay {
+            match &observation.event {
+                LiveViewEvent::Runtime(CodingRuntimeEvent::Agent(event)) => match event {
+                    jeikcode_kernel::event::AgentEvent::UserMessage { message_id, .. } => {
+                        materialized = Some(message_id.clone());
+                        pending_assistant = None;
+                    }
+                    jeikcode_kernel::event::AgentEvent::AssistantMessage { message_id } => {
+                        pending_assistant = Some(message_id.as_str());
+                    }
+                    jeikcode_kernel::event::AgentEvent::TextDelta(_)
+                    | jeikcode_kernel::event::AgentEvent::Reasoning(_)
+                    | jeikcode_kernel::event::AgentEvent::ToolBatchStarted { .. }
+                    | jeikcode_kernel::event::AgentEvent::ToolStarted { .. } => {
+                        if let Some(id) = pending_assistant {
+                            materialized = Some(id.to_string());
+                        }
+                    }
+                    _ => {}
+                },
+                LiveViewEvent::Steered { inputs, .. } => {
+                    pending_assistant = None;
+                    if let Some(last_id) = inputs.last().and_then(|input| input.message_id.as_ref())
+                    {
+                        materialized = Some(last_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        materialized
     }
 
     fn execution_session_id(&self) -> Option<&str> {
@@ -1385,7 +1413,7 @@ impl LiveViewHub {
             .flatten();
         let mapped_steer = match &event {
             CodingRuntimeEvent::Agent(AgentEvent::Steered { count, inputs }) => {
-                let anchor = state.exec_last_assistant_message_id();
+                let anchor = state.exec_last_steer_anchor_id();
                 let client_ids = correlate_web_steers_locked(&mut state, inputs);
                 Some((*count, inputs.clone(), client_ids, anchor))
             }
@@ -3109,5 +3137,65 @@ mod tests {
             .unwrap();
         hub2.invalidate_provider_fingerprint(&binding2);
         assert!(hub2.binding().unwrap().provider_fingerprint.is_empty());
+    }
+
+    #[test]
+    fn steered_after_zero_token_assistant_uses_materialized_prompt_anchor() {
+        let hub = LiveViewHub::new();
+        let (ctl, _) = control();
+        let binding = hub
+            .bind(
+                "session-steer-anchor",
+                PathBuf::from("/w"),
+                snapshot("a"),
+                ctl,
+            )
+            .unwrap();
+        let mut rx = hub.events.subscribe();
+
+        for (seq, event) in [
+            AgentEvent::TurnStarted,
+            AgentEvent::UserMessage {
+                message_id: "user-a".into(),
+                turn_ordinal: 1,
+                message_index: 0,
+            },
+            AgentEvent::AssistantMessage {
+                message_id: "m-phantom".into(),
+            },
+            AgentEvent::Steered {
+                count: 1,
+                inputs: vec![jeikcode_kernel::event::SteeredInput {
+                    text: "b".into(),
+                    images: Vec::new(),
+                    message_id: Some("user-b".into()),
+                    display_text: None,
+                }],
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: 1,
+                    sequence: seq as u64 + 1,
+                    event: CodingRuntimeEvent::Agent(event),
+                },
+            )
+            .unwrap();
+        }
+
+        let mut anchor_seen = None;
+        while let Ok(obs) = rx.try_recv() {
+            if let LiveViewEvent::Steered {
+                anchor_message_id, ..
+            } = obs.event
+            {
+                anchor_seen = anchor_message_id;
+            }
+        }
+        assert_eq!(anchor_seen.as_deref(), Some("user-a"));
     }
 }

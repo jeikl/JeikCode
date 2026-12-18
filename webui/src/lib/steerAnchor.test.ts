@@ -122,3 +122,11 @@ test('锚点后紧跟进度脉冲系统事件卡时，转向气泡必须落在�
     'replay steer must sit after progress_pulse and before a2',
   );
 });
+
+test('首轮尚无助手气泡即被转向时，服务端锚定用户提问本身可立即落笔不永久悬空', () => {
+  const rows = [user('user-a')];
+  assert.deepEqual(
+    decideSteerPaint(rows, { messageId: 'user-a', authoritative: true }, true),
+    { at: 1, defer: false },
+  );
+});

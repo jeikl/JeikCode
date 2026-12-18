@@ -1742,6 +1742,18 @@ test('steerInsertAfterAnchor 把回放补回的转向插在被打断的那一轮
   ];
   assert.equal(steerInsertAfterAnchor(toolCanvas, { toolId: 'call-1' }), 1);
 
+  // 开场提问尚未产出任何助手内容即被 steer 打断时，服务端锚定到开场用户提问本身（id 或 clientInputId）。
+  const pendingUserCanvas = [
+    {
+      role: 'user',
+      id: 'user-a',
+      clientInputId: 'client-a',
+      parts: [{ kind: 'text' as const, text: '开场问题' }],
+    },
+  ];
+  assert.equal(steerInsertAfterAnchor(pendingUserCanvas, { messageId: 'user-a' }), 1);
+  assert.equal(steerInsertAfterAnchor(pendingUserCanvas, { messageId: 'client-a' }), 1);
+
   // 定位不到（锚点还没画上 / 没有锚点）→ -1，调用方按新回合追加到末尾。
   assert.equal(steerInsertAfterAnchor(canvas, { messageId: 'm-missing' }), -1);
   assert.equal(steerInsertAfterAnchor(canvas, undefined), -1);

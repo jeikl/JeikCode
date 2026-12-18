@@ -554,6 +554,7 @@ fn convert_legacy_session_with_diagnostic(
         approval_mode: None,
         parent_session_id: None,
         parent_call_id: None,
+        mutation_revision: 0,
     };
     meta.auto_name_from_messages(&snapshot.messages);
 
