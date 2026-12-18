@@ -525,7 +525,9 @@ fn format_tok_count(n: usize, round_clean: bool) -> String {
 /// Uses `▄` (lower-half) when ONLY the bottom is coloured so the transparent
 /// top stays the terminal background — NOT `▀` with a `None` fg, which paints
 /// the top half in the terminal's default fg (the "dark bar across the ears"
-/// bug). `▀` (fg=top, bg=bottom) covers the both-coloured case.
+/// bug). A cell whose two subpixels share one colour becomes a foreground-only
+/// `█` (no background required); only a mixed-colour cell falls back to
+/// `▀` with fg=top / bg=bottom.
 fn mascot_cell(top_c: Option<Color>, bot_c: Option<Color>) -> Cell {
     match (top_c, bot_c) {
         (None, None) => Cell::blank(),
@@ -542,6 +544,15 @@ fn mascot_cell(top_c: Option<Color>, bot_c: Option<Color>) -> Cell {
             ch: '▄',
             style: CellStyle {
                 fg: Some(b),
+                bg: None,
+                ..CellStyle::default()
+            },
+            width: 1,
+        },
+        (Some(t), Some(b)) if t == b => Cell {
+            ch: '█',
+            style: CellStyle {
+                fg: Some(t),
                 bg: None,
                 ..CellStyle::default()
             },

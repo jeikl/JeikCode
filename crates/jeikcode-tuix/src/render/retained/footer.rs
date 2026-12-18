@@ -12,12 +12,10 @@ impl<W: Write + Send> RetainedRenderer<W> {
         push_str_cells(&mut row, &" ".repeat(PAD_COL), &pad);
 
         // Status row carries load-bearing info (model / cwd / token count)
-        // and live hints. Use faint (SGR 2) over the terminal default fg:
-        // theme-aware muting that reads as subordinate without picking a
-        // fixed gray (DarkGrey collides with several iTerm2 light presets;
-        // unmuted default fg made the status row compete with primary
-        // body content on dark presets — see screenshot regression).
-        let secondary = self.style_faint(Role::Secondary);
+        // and live hints. Use the explicit high-contrast cool slate-blue `Hint`
+        // role rather than SGR-2 faint on the default fg: faint turns the meta
+        // text near-black on dark consoles and loses legibility.
+        let secondary = self.style_for(Role::Hint);
         let error = self.style_for(Role::Error);
         let brand = self.style_for(Role::Brand);
 
@@ -986,8 +984,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 push_line(&mut out, &panel.question, &self.style_bold(Role::Secondary));
                 blank_row(&mut out);
 
-                // Styles for the faint description lines.
-                let desc_style = self.style_faint(Role::Muted);
+                // Styles for the option description lines: readable slate-blue
+                // `Hint` instead of SGR-2 faint (which goes near-black on dark).
+                let desc_style = self.style_for(Role::Hint);
 
                 let other_index = panel.options.len();
                 // Emit one navigable option row (label) + optional description.
@@ -2827,7 +2826,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let base_style = if has_sgr {
             CellStyle::default()
         } else {
-            self.style_faint(Role::Secondary)
+            self.style_for(Role::Hint)
         };
         let safe = crate::sanitize::scrub_controls_keep_sgr(text);
         let mut rows = Vec::new();

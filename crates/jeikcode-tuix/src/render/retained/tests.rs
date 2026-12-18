@@ -706,12 +706,22 @@ fn build_mascot_rows_shape_and_colors() {
     for row in &rows {
         assert_eq!(row.len(), crate::render::mascot::MASCOT_WIDTH);
     }
-    // At least one brand-blue half-block cell exists (the JeikCode "J" logo).
-    let has_brand_blue = rows
-        .iter()
-        .flatten()
-        .any(|c| c.ch == '▀' && c.style.fg == Some(crossterm::style::Color::AnsiValue(75)));
-    assert!(has_brand_blue, "mascot must contain brand-blue ▀ cells");
+    // The foreground-only blue "J" logo uses the refined palette (ice/cobalt/
+    // indigo/deep-slate) and never relies on cell backgrounds.
+    let blue_palette = [
+        crossterm::style::Color::AnsiValue(111),
+        crossterm::style::Color::AnsiValue(68),
+        crossterm::style::Color::AnsiValue(62),
+        crossterm::style::Color::AnsiValue(61),
+    ];
+    let has_blue = rows.iter().flatten().any(|c| {
+        matches!(c.ch, '█' | '▀' | '▄') && c.style.fg.is_some_and(|fg| blue_palette.contains(&fg))
+    });
+    assert!(has_blue, "mascot must contain refined-blue block cells");
+    assert!(
+        rows.iter().flatten().all(|c| c.style.bg.is_none()),
+        "the J logo must stay foreground-only (no per-cell background)"
+    );
 }
 
 /// Shell mode (`!`) paints the input box rules + the prompt chevron + the
@@ -1326,7 +1336,9 @@ fn session_item_height_first_two_rest_three() {
 }
 
 #[test]
-fn directory_menu_row_places_current_label_after_path_in_muted() {
+fn directory_menu_row_places_current_label_after_path_in_hint_colour() {
+    let _theme = crate::highlight::theme::test_lock();
+    crate::highlight::theme::set_theme_mode(false);
     let (mut r, _c) = new_counting(80, 24);
     r.caps.colors = true;
     let row = r.build_menu_row(
@@ -1336,10 +1348,10 @@ fn directory_menu_row_places_current_label_after_path_in_muted() {
         70,
         crate::render::MenuKind::DirectoryList,
     );
-    let cells: Vec<(char, bool)> = row
+    let cells: Vec<(char, Option<Color>)> = row
         .iter()
         .filter(|c| c.width > 0)
-        .map(|c| (c.ch, c.style.faint))
+        .map(|c| (c.ch, c.style.fg))
         .collect();
     let s: String = cells.iter().map(|(c, _)| *c).collect();
     // The "current" label sits right after the path (2-space gap), not right-aligned
@@ -1349,12 +1361,19 @@ fn directory_menu_row_places_current_label_after_path_in_muted() {
         "label adjacent to path: {s:?}"
     );
     let idx = s.find("current").expect("current label present");
-    // The label is muted (faint); the path is not.
-    for (ch, faint) in &cells[idx..idx + "current".len()] {
-        assert!(*faint, "label char {ch:?} must be muted/faint");
+    let hint_fg = role(r.caps, Role::Hint);
+    assert!(
+        hint_fg.is_some(),
+        "colors-on Hint role must resolve a concrete fg"
+    );
+    for (ch, fg) in &cells[idx..idx + "current".len()] {
+        assert_eq!(
+            *fg, hint_fg,
+            "label char {ch:?} must use the high-contrast Hint colour"
+        );
     }
     let pidx = s.find("~/proj").unwrap();
-    assert!(!cells[pidx].1, "path must not be faint");
+    assert_eq!(cells[pidx].1, None, "path keeps the terminal default fg");
 }
 
 #[test]
@@ -3589,13 +3608,15 @@ fn retained_resize_preserves_welcome_via_vterm() {
         vterm.dump()
     );
 
-    // Resize smaller — welcome must still be on the new grid.
-    r.on_resize(50, 16);
+    // Resize narrower — welcome (now with the 6-row blue J mascot) must
+    // still be on the new grid. Keep enough height for the stacked narrow
+    // banner + pinned footer to fit in one viewport.
+    r.on_resize(50, 24);
     r.flush_deferred();
-    let mut vterm = crate::test_term::VirtualTerminal::new(50, 16);
+    let mut vterm = crate::test_term::VirtualTerminal::new(50, 24);
     drain_into_vterm(&buf, &mut vterm);
 
-    let post_has = (0..16).any(|r| vterm.row_text(r).contains("JeikCode"));
+    let post_has = (0..24).any(|r| vterm.row_text(r).contains("JeikCode"));
     assert!(
         post_has,
         "welcome disappeared after resize (regression of pre-fix behaviour)\n\
@@ -5056,15 +5077,13 @@ fn retained_spinner_renders_as_body_row_flush_left() {
     r.flush_deferred();
     drain_into_vterm(&buf, &mut vterm);
 
-    // Bottom-anchored: spinner is the only body row, so it hugs the
-    // composer (the last row above the footer).
-    let spinner_row_idx = 24usize
-        .saturating_sub(r.current_footer_rows())
-        .saturating_sub(1);
+    // Top-anchored before any scrollback: the spinner is the only body row,
+    // so it sits at the top of the body area rather than leaving a blank gap.
+    let spinner_row_idx = 0usize;
     let spinner_row = vterm.row_text(spinner_row_idx);
     assert!(
         spinner_row.contains("⠋") && spinner_row.contains("Thinking"),
-        "spinner not found on bottom body row (got {:?}):\n{}",
+        "spinner not found on top body row (got {:?}):\n{}",
         spinner_row,
         vterm.dump()
     );
@@ -5080,7 +5099,7 @@ fn retained_spinner_renders_as_body_row_flush_left() {
     // Footer no longer hosts the spinner — the top_rule row
     // (which USED to share a slot with the spinner) must be empty
     // of any spinner glyphs.
-    let top_rule_row = vterm.row_text(spinner_row_idx + 1);
+    let top_rule_row = vterm.row_text(24usize.saturating_sub(r.current_footer_rows()));
     assert!(
         !top_rule_row.contains("Thinking"),
         "footer row still carries spinner label: {:?}:\n{}",
@@ -7026,7 +7045,7 @@ fn todo_panel_renders_above_the_input_box() {
 }
 
 #[test]
-fn footer_sticks_to_the_bottom_when_transcript_is_short() {
+fn short_transcript_starts_at_top_above_docked_composer() {
     let (mut r, buf) = new_capturing(80, 24);
     let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
     r.render(UiLine::AssistantText("short reply\n".into()));
@@ -7042,8 +7061,8 @@ fn footer_sticks_to_the_bottom_when_transcript_is_short() {
     let grid = vterm.dump();
     let footer_top = 24usize.saturating_sub(r.current_footer_rows());
     assert!(
-        vterm.row_text(footer_top - 1).contains("short reply"),
-        "short body must stick to the bottom above the composer:\n{grid}"
+        vterm.row_text(0).contains("short reply"),
+        "short body must start at the top of the screen:\n{grid}"
     );
     assert!(
         vterm.row_text(footer_top + 1).contains("❯ hi"),
@@ -7053,10 +7072,10 @@ fn footer_sticks_to_the_bottom_when_transcript_is_short() {
         vterm.row_text(23).contains("~/project/jeikcode"),
         "status row must hug the bottom edge:\n{grid}"
     );
-    for row in 0..footer_top - 1 {
+    for row in 1..footer_top {
         assert!(
             vterm.row_text(row).trim().is_empty(),
-            "row {row} must be part of the blank space above the bottom-anchored body:\n{grid}"
+            "row {row} must be part of the blank space below the top-anchored body:\n{grid}"
         );
     }
 }
@@ -13108,6 +13127,37 @@ fn tip_cmds(r: &RetainedRenderer<CountingSink>) -> Vec<String> {
 }
 
 #[test]
+fn welcome_banner_starts_at_top_without_leading_blank_gap() {
+    let (mut r, buf) = new_capturing(100, 30);
+    let mut vterm = crate::test_term::VirtualTerminal::new(100, 30);
+    r.caps.colors = true;
+    r.caps.unicode_symbols = true;
+    r.caps.modern_emulator = true;
+    r.render(UiLine::Welcome {
+        model: "GLM-5.2".into(),
+        working_dir: "~/proj".into(),
+    });
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status: status_basic(),
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let grid = vterm.dump();
+    assert!(
+        vterm.row_text(0).contains("JeikCode"),
+        "welcome header must start at row 0 (no large blank gap above the logo):\n{grid}"
+    );
+    assert!(
+        vterm.any_row(|row| row.contains('█') || row.contains('▀') || row.contains('▄')),
+        "blue J logo must render in the welcome banner:\n{grid}"
+    );
+}
+
+#[test]
 fn welcome_wide_has_mascot_and_pinned_provider() {
     let (mut r, _c) = new_counting(100, 30);
     r.caps.colors = true;
@@ -13174,20 +13224,25 @@ fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
         models_row.contains("/language"),
         "second tip column should share the /modelsadd row: {models_row:?}"
     );
-    // The orange cat is replaced by the JeikCode blue J logo.
+    // The bracket-free blue "J" uses a refined blue palette (no bright
+    // sky-blue / cyan / old orange avatar pixels).
     assert!(
-        r.build_mascot_rows()
-            .iter()
-            .flatten()
-            .any(|c| c.ch == '▀' && c.style.fg == Some(crossterm::style::Color::AnsiValue(75))),
-        "welcome mascot must use the blue JeikCode logo palette"
+        r.build_mascot_rows().iter().flatten().any(|c| {
+            matches!(c.ch, '█' | '▀' | '▄')
+                && c.style.fg == Some(crossterm::style::Color::AnsiValue(68))
+        }),
+        "welcome mascot must use the refined JeikCode blue J palette"
     );
     assert!(
-        !r.build_mascot_rows()
-            .iter()
-            .flatten()
-            .any(|c| c.style.fg == Some(crossterm::style::Color::AnsiValue(202))),
-        "old orange mascot pixels must be gone"
+        !r.build_mascot_rows().iter().flatten().any(|c| matches!(
+            c.style.fg,
+            Some(crossterm::style::Color::AnsiValue(51))
+                | Some(crossterm::style::Color::AnsiValue(75))
+                | Some(crossterm::style::Color::AnsiValue(105))
+                | Some(crossterm::style::Color::AnsiValue(141))
+                | Some(crossterm::style::Color::AnsiValue(202))
+        )),
+        "old bright sky-blue / orange mascot pixels must be gone"
     );
 }
 
@@ -13205,11 +13260,11 @@ fn welcome_colors_off_omits_mascot() {
 }
 
 #[test]
-fn welcome_non_modern_emulator_omits_mascot() {
+fn welcome_fg_only_mascot_renders_on_non_modern_emulator() {
     // FinalShell-like: colours + unicode present, but NOT a modern emulator
-    // (no WT_SESSION / TERM_PROGRAM, e.g. bare SSH). Such terminals render
-    // the block glyphs but may drop the per-cell background, fragmenting the
-    // half-block art — so omit it and let the tips stack.
+    // (no WT_SESSION / TERM_PROGRAM, e.g. bare SSH). Such terminals may drop
+    // per-cell backgrounds, but the J logo is foreground-only block art
+    // (█/▀/▄, one colour per cell), so it must still render.
     let (mut r, _c) = new_counting(100, 30);
     r.caps.colors = true;
     r.caps.unicode_symbols = true;
@@ -13218,8 +13273,8 @@ fn welcome_non_modern_emulator_omits_mascot() {
     r.push_welcome("GLM-5.2", "~/proj");
     let text = body_text(&r);
     assert!(
-        !text.contains('▀'),
-        "no mascot on a non-modern emulator (FinalShell-like)"
+        text.contains('█') || text.contains('▀') || text.contains('▄'),
+        "foreground-only J mascot must render on non-modern emulators"
     );
     assert!(text.contains("/provider"), "tips still present");
 }
@@ -13323,10 +13378,22 @@ fn build_mascot_rows_transparent_top_uses_lower_half_block() {
         "'▄' carries the bottom colour on its fg"
     );
     assert_eq!(mascot_cell(blue, None).ch, '\u{2580}'); // top-only → '▀'
-    assert_eq!(mascot_cell(blue, blue).ch, '\u{2580}'); // both → '▀' + bg
+    let full = mascot_cell(blue, blue);
+    assert_eq!(full.ch, '\u{2588}'); // same colour → foreground-only '█'
+    assert!(
+        full.style.bg.is_none(),
+        "same-colour cell needs no background"
+    );
+    let mixed = mascot_cell(blue, Some(Color::AnsiValue(62)));
+    assert_eq!(mixed.ch, '\u{2580}');
+    assert!(
+        mixed.style.bg.is_some(),
+        "mixed-colour cell uses bg fallback"
+    );
     assert_eq!(mascot_cell(None, None), Cell::blank()); // both transparent → blank
 
-    // And the actual mascot never emits the buggy `▀`-with-None-fg cell.
+    // And the actual mascot never emits the buggy `▀`-with-None-fg cell and
+    // never requires cell-background support.
     let (r, _c) = new_counting(80, 24);
     assert!(
         r.build_mascot_rows()
@@ -13334,6 +13401,13 @@ fn build_mascot_rows_transparent_top_uses_lower_half_block() {
             .flatten()
             .all(|c| !(c.ch == '\u{2580}' && c.style.fg.is_none())),
         "'▀' with no fg paints the top half as the terminal default fg"
+    );
+    assert!(
+        r.build_mascot_rows()
+            .iter()
+            .flatten()
+            .all(|c| c.style.bg.is_none()),
+        "foreground-only J art must never require per-cell backgrounds"
     );
 }
 
@@ -13351,7 +13425,7 @@ fn welcome_no_unicode_omits_mascot() {
         !text.contains('#'),
         "mascot must be omitted, not '#'-downgraded"
     );
-    assert!(!text.contains('\u{2580}') && !text.contains('\u{2584}'));
+    assert!(!text.contains('\u{2580}') && !text.contains('\u{2584}') && !text.contains('\u{2588}'));
     assert!(
         text.contains("/provider"),
         "tips still present without a mascot"

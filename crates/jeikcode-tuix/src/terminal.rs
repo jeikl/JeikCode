@@ -56,15 +56,27 @@ pub struct EnvView {
     /// launchers that don't propagate `TERMINAL_EMULATOR` into our process
     /// (so auto-detect misses), and (b) A/B testing the path on-device.
     pub force_jediterm: Option<bool>,
+    /// Extra modern-terminal environment markers (COLORTERM=truecolor/24bit,
+    /// WT_PROFILE_ID, WEZTERM_*, ALACRITTY_*, KITTY_WINDOW_ID, VTE_VERSION,
+    /// GHOSTTY_RESOURCES_DIR, ConEmuPID/ANSI, JEIKCODE_DESKTOP*). Populated by
+    /// `probe()` so `from_env()` stays pure and testable.
+    pub modern_env: bool,
+    /// Windows console host / process ancestry identified a modern terminal
+    /// (Windows Terminal / OpenConsole / VS Code / JetBrains / mintty /
+    /// JeikCode Desktop) even when WT_SESSION / TERM_PROGRAM were stripped
+    /// (elevated launch or default-terminal handoff). Populated by `probe()`.
+    pub windows_modern_host: bool,
 }
 
 impl EnvView {
     pub fn probe() -> Self {
+        let is_stdout_tty = std::io::stdout().is_terminal();
+        let colorterm = std::env::var("COLORTERM").ok();
         Self {
-            is_stdout_tty: std::io::stdout().is_terminal(),
+            is_stdout_tty,
             no_color: std::env::var("NO_COLOR").is_ok(),
             term: std::env::var("TERM").ok(),
-            colorterm: std::env::var("COLORTERM").ok(),
+            colorterm: colorterm.clone(),
             force_ascii: std::env::var("JEIKCODE_ASCII").is_ok(),
             force_unicode: std::env::var("JEIKCODE_UNICODE").is_ok(),
             lang: std::env::var("LANG").ok(),
@@ -76,8 +88,199 @@ impl EnvView {
             force_jediterm: std::env::var("JEIKCODE_JEDITERM")
                 .ok()
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            modern_env: has_modern_env_marker(colorterm.as_deref()),
+            windows_modern_host: probe_windows_modern_host(is_stdout_tty),
         }
     }
+}
+
+fn env_nonempty(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| !v.is_empty())
+}
+
+/// Extra modern-emulator environment markers beyond `WT_SESSION` /
+/// `TERM_PROGRAM`. Covers launchers that drop the two classic vars (elevated
+/// shells, Windows Terminal default-host handoff, Desktop-hosted terminals)
+/// plus other modern emulators' well-known env vars.
+fn has_modern_env_marker(colorterm: Option<&str>) -> bool {
+    let colorterm_modern = colorterm.is_some_and(|v| {
+        let v = v.to_ascii_lowercase();
+        v.contains("truecolor") || v.contains("24bit")
+    });
+    colorterm_modern
+        || env_nonempty("WT_PROFILE_ID")
+        || env_nonempty("ConEmuPID")
+        || env_nonempty("ConEmuANSI")
+        || env_nonempty("WEZTERM_EXECUTABLE")
+        || env_nonempty("WEZTERM_PANE")
+        || env_nonempty("ALACRITTY_LOG")
+        || env_nonempty("ALACRITTY_SOCKET")
+        || env_nonempty("KITTY_WINDOW_ID")
+        || env_nonempty("VTE_VERSION")
+        || env_nonempty("GHOSTTY_RESOURCES_DIR")
+        || env_nonempty("JEIKCODE_DESKTOP")
+        || env_nonempty("JEIKCODE_DESKTOP_MANAGED")
+}
+
+#[cfg(not(windows))]
+fn probe_windows_modern_host(_is_tty: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn probe_windows_modern_host(is_tty: bool) -> bool {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    fn is_modern_terminal_exe(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        if n.starts_with("windowsterminal") || n.contains("windows terminal") {
+            return true;
+        }
+        matches!(
+            n.as_str(),
+            "openconsole.exe"
+                | "wt.exe"
+                | "mintty.exe"
+                | "wezterm-gui.exe"
+                | "wezterm-mux-server.exe"
+                | "alacritty.exe"
+                | "kitty.exe"
+                | "ghostty.exe"
+                | "conemu64.exe"
+                | "conemu.exe"
+                | "cmder.exe"
+                | "code.exe"
+                | "code - insiders.exe"
+                | "cursor.exe"
+                | "windsurf.exe"
+                | "idea64.exe"
+                | "pycharm64.exe"
+                | "webstorm64.exe"
+                | "goland64.exe"
+                | "clion64.exe"
+                | "rider64.exe"
+                | "rustrover64.exe"
+                | "devenv.exe"
+                | "jeikcode-desktop.exe"
+                | "jeikcode desktop.exe"
+        )
+    }
+
+    fn process_image_name(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            if ok == 0 || len == 0 {
+                return None;
+            }
+            let path = OsString::from_wide(&buf[..len as usize]);
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        }
+    }
+
+    // 1) Inspect the actual console host window: classic conhost owns a
+    // visible `ConsoleWindowClass` window; Windows Terminal / ConPTY hosts
+    // (`OpenConsole.exe`, `WindowsTerminal.exe`, hidden pseudo windows)
+    // expose a different process/class or a hidden window.
+    let mut classic_visible_host = false;
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if let Some(name) = process_image_name(pid) {
+                if is_modern_terminal_exe(&name) {
+                    return true;
+                }
+            }
+            let mut class_buf = [0u16; 256];
+            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if class_len > 0 {
+                let class = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                if !class.eq_ignore_ascii_case("ConsoleWindowClass") {
+                    return true;
+                }
+            }
+            if IsWindowVisible(hwnd) == 0 {
+                // Hidden console window under a pseudoconsole host.
+                return true;
+            }
+            classic_visible_host = true;
+        }
+    }
+
+    // 2) Walk the process ancestry: a shell hosted by Windows Terminal,
+    // VS Code, JetBrains, mintty, or JeikCode Desktop is a modern emulator
+    // even when the launcher stripped WT_SESSION / TERM_PROGRAM.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE {
+        let mut parents: HashMap<u32, (u32, String)> = HashMap::new();
+        unsafe {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    parents.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        let mut pid = std::process::id();
+        for _ in 0..32 {
+            let Some((ppid, name)) = parents.get(&pid) else {
+                break;
+            };
+            if is_modern_terminal_exe(name) {
+                return true;
+            }
+            if *ppid == 0 || *ppid == pid {
+                break;
+            }
+            pid = *ppid;
+        }
+    }
+
+    // 3) A TTY without a visible classic conhost window is a ConPTY / pty
+    // host (Windows Terminal handoff, MSYS pty, ...) — prefer Unicode over
+    // falsely downgrading to legacy-conhost ASCII.
+    is_tty && !classic_visible_host
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,15 +332,12 @@ pub struct TerminalCaps {
     /// per-`─`-CUP rule fragmentation that JediTerm's no-fallback paint layer
     /// produces. See `EnvView::terminal_emulator` for the full mechanism.
     pub jediterm: bool,
-    /// A modern terminal emulator was detected: Windows Terminal (`WT_SESSION`)
-    /// or iTerm2 / VS Code / WezTerm / Hyper (`TERM_PROGRAM`). Same signal as
-    /// the legacy-console heuristic. Consumed by the welcome-mascot gate: the
-    /// half-block + per-cell-background pixel art renders reliably only on
-    /// modern emulators; bare / SSH terminals (FinalShell, PuTTY, …) that set
-    /// neither var may not paint cell backgrounds, fragmenting the art — so we
-    /// omit it there (the tips stack cleanly instead). Note this is `false` over
-    /// SSH regardless of the client, since SSH doesn't forward these client-side
-    /// vars to the remote where jeikcode runs.
+    /// A modern terminal emulator was detected: Windows Terminal (`WT_SESSION`
+    /// / `WT_PROFILE_ID`), iTerm2 / VS Code / WezTerm / Hyper (`TERM_PROGRAM`),
+    /// another known emulator env marker (`COLORTERM`, WezTerm/Alacritty/Kitty/
+    /// ConEmu/Desktop), or a Windows console-host / process-ancestry probe.
+    /// Same signal as the legacy-console heuristic; also enables truecolor on
+    /// hosts whose launcher stripped `WT_SESSION`.
     pub modern_emulator: bool,
 }
 
@@ -181,7 +381,10 @@ impl TerminalCaps {
         // particular, pwsh7 on Win10 conhost commonly runs code page 65001 but
         // renders `▀/▄/█` with seams that destroy terminal QR codes. Only an
         // actual emulator marker is strong enough to enable Unicode artwork.
-        let on_modern_emulator = env.wt_session.is_some() || env.term_program.is_some();
+        let on_modern_emulator = env.wt_session.is_some()
+            || env.term_program.is_some()
+            || env.modern_env
+            || env.windows_modern_host;
         let windows_legacy_console = env.is_windows && !on_modern_emulator;
 
         let unicode_symbols = if env.force_unicode {
@@ -266,6 +469,8 @@ mod tests {
             term_program: None,
             terminal_emulator: None,
             force_jediterm: None,
+            modern_env: false,
+            windows_modern_host: false,
         }
     }
 
@@ -460,6 +665,38 @@ mod tests {
             caps.unicode_symbols,
             "VS Code's integrated terminal is fine"
         );
+    }
+
+    #[test]
+    fn modern_env_marker_keeps_unicode_on_windows() {
+        // Windows Terminal / Desktop launchers can strip WT_SESSION and
+        // TERM_PROGRAM (elevated launch, default-terminal handoff). Auxiliary
+        // markers such as COLORTERM / JEIKCODE_DESKTOP must still classify it
+        // as modern instead of downgrading the whole TUI to legacy ASCII.
+        let caps = TerminalCaps::from_env(EnvView {
+            is_windows: true,
+            wt_session: None,
+            term_program: None,
+            modern_env: true,
+            ..env()
+        });
+        assert!(caps.unicode_symbols);
+        assert!(!caps.legacy_conhost);
+        assert!(caps.modern_emulator);
+    }
+
+    #[test]
+    fn windows_modern_host_probe_overrides_missing_env_markers() {
+        let caps = TerminalCaps::from_env(EnvView {
+            is_windows: true,
+            wt_session: None,
+            term_program: None,
+            windows_modern_host: true,
+            ..env()
+        });
+        assert!(caps.unicode_symbols);
+        assert!(!caps.legacy_conhost);
+        assert!(caps.modern_emulator);
     }
 
     #[test]

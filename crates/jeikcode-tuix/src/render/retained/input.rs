@@ -978,10 +978,10 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             self.style_for(Role::Secondary)
         };
-        // Calm, theme-adaptive muted grey for the "current" label. Faint Secondary is
-        // the codebase's canonical muted hint; a fixed DarkGrey can vanish on some dark
-        // presets (see build_menu_row's note).
-        let label_style = self.style_faint(Role::Secondary);
+        // High-contrast cool slate-blue for the "current" label instead of
+        // SGR-2 faint on the default fg (which dims to near-black on dark
+        // consoles).
+        let label_style = self.style_for(Role::Hint);
 
         let mut row = Vec::new();
         push_str_cells_sgr(&mut row, &indicator, name_style.clone());

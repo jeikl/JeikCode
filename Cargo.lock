@@ -2298,6 +2298,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "vte",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 

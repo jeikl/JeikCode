@@ -543,7 +543,12 @@ impl MenuKind {
     /// rendering.
     pub fn max_visible_rows(&self, screen_height: usize, item_count: usize) -> usize {
         match self {
-            MenuKind::SlashCommand | MenuKind::AtMention => item_count.min(4),
+            // The bare `/` palette lists nine curated commands; cap it to half
+            // the screen (with a small-screen floor) so all recommendations
+            // are visible instead of a cramped four-row window. Prefix-filtered
+            // lists scroll through the same budget.
+            MenuKind::SlashCommand => item_count.min((screen_height / 2).max(4)),
+            MenuKind::AtMention => item_count.min(4),
             MenuKind::Skill | MenuKind::Action | MenuKind::TwoColumn { .. } => {
                 item_count.min((screen_height / 2).max(4))
             }
@@ -1118,10 +1123,16 @@ mod tests {
     }
 
     #[test]
-    fn fixed_kinds_cap_at_four() {
-        for k in [MenuKind::SlashCommand, MenuKind::AtMention] {
-            assert_eq!(k.max_visible_rows(40, 2), 2);
-            assert_eq!(k.max_visible_rows(40, 10), 4);
-        }
+    fn slash_command_uses_half_screen_budget_and_at_mention_caps_at_four() {
+        assert_eq!(MenuKind::SlashCommand.max_visible_rows(40, 2), 2);
+        // Bare `/` has nine curated items — all fit on a normal terminal.
+        assert_eq!(MenuKind::SlashCommand.max_visible_rows(40, 9), 9);
+        assert_eq!(MenuKind::SlashCommand.max_visible_rows(40, 50), 20);
+        // Tiny screens keep a four-row floor and never exceed item_count.
+        assert_eq!(MenuKind::SlashCommand.max_visible_rows(6, 50), 4);
+        assert_eq!(MenuKind::SlashCommand.max_visible_rows(6, 2), 2);
+
+        assert_eq!(MenuKind::AtMention.max_visible_rows(40, 2), 2);
+        assert_eq!(MenuKind::AtMention.max_visible_rows(40, 10), 4);
     }
 }

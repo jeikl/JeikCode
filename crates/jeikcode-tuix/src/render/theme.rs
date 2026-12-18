@@ -91,6 +91,10 @@ mod tones {
     pub const DIFF_ADD: Tone = tone(52, 211, 153, 79);
     pub const DIFF_REMOVE: Tone = tone(248, 113, 113, 210);
     pub const MUTED: Tone = tone(148, 163, 184, 109);
+    /// High-contrast cool slate-blue for explanatory/description text
+    /// (welcome tips, status meta, hint lines). Deliberately not SGR-2 faint:
+    /// dimming the terminal default fg renders near-black on dark consoles.
+    pub const HINT: Tone = tone(154, 169, 200, 110);
     pub const THINKING_HEADER: Tone = tone(251, 191, 36, 214);
     pub const THINKING_BODY: Tone = tone(148, 163, 184, 246);
     pub const BORDER: Tone = tone(75, 85, 99, 240);
@@ -142,6 +146,7 @@ mod light_tones {
     pub const DIFF_ADD: Tone = tone(21, 128, 61, 28);
     pub const DIFF_REMOVE: Tone = tone(220, 38, 38, 160);
     pub const MUTED: Tone = tone(100, 116, 139, 242);
+    pub const HINT: Tone = tone(82, 96, 122, 60);
     pub const THINKING_HEADER: Tone = tone(180, 83, 9, 130);
     pub const THINKING_BODY: Tone = tone(100, 116, 139, 242);
     pub const BORDER: Tone = tone(200, 205, 212, 250);
@@ -184,6 +189,7 @@ fn selected_tone(role: Role) -> Option<(Tone, Tone)> {
         Plan => (tones::PLAN, light_tones::PLAN),
         Shell => (tones::SHELL, light_tones::SHELL),
         Muted | AccentDim => (tones::MUTED, light_tones::MUTED),
+        Hint => (tones::HINT, light_tones::HINT),
         Accent => (tones::ACCENT, light_tones::ACCENT),
         ThinkingHeader => (tones::THINKING_HEADER, light_tones::THINKING_HEADER),
         ThinkingBody => (tones::THINKING_BODY, light_tones::THINKING_BODY),
@@ -247,6 +253,8 @@ impl Palette {
     pub const SHELL_LIGHT: Color = light_tones::SHELL.fallback;
     pub const MUTED_LIGHT: Color = light_tones::MUTED.fallback;
     pub const MUTED_DARK: Color = tones::MUTED.fallback;
+    pub const HINT_LIGHT: Color = light_tones::HINT.fallback;
+    pub const HINT_DARK: Color = tones::HINT.fallback;
     pub const MUTED: Color = Self::MUTED_LIGHT;
     pub const ACCENT: Color = tones::ACCENT.fallback;
     pub const BORDER: Color = tones::BORDER.fallback;
@@ -349,6 +357,8 @@ pub enum Role {
     Plan,
     Shell,
     Muted,
+    /// Explanatory/description text: readable, high-contrast cool slate-blue.
+    Hint,
     Accent,
     AccentDim,
     ThinkingHeader,
@@ -451,6 +461,17 @@ mod tests {
     #[test]
     fn back_compat_muted_alias_is_light_variant() {
         assert_eq!(Palette::MUTED, Palette::MUTED_LIGHT);
+    }
+
+    #[test]
+    fn hint_role_switches_with_theme_and_stays_high_contrast() {
+        let _theme = md_theme::test_lock();
+        md_theme::set_theme_mode(false);
+        assert_eq!(role(caps(true), Role::Hint), Some(Palette::HINT_DARK));
+        md_theme::set_theme_mode(true);
+        assert_eq!(role(caps(true), Role::Hint), Some(Palette::HINT_LIGHT));
+        assert_ne!(Palette::HINT_DARK, Palette::HINT_LIGHT);
+        md_theme::set_theme_mode(false);
     }
 
     #[test]

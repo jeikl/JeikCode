@@ -508,22 +508,12 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                     *slot = new_row.clone();
                 }
 
-                // Compute terminal row position. body_bottom_row is the
-                // bottom of the visible body strip; the live-group
-                // children sit just above it. body_lines maps to
-                // terminal rows from `body_bottom - (len-1)` upwards.
-                let bottom = self.body_bottom_row();
-                if bottom == 0 {
+                // Map the logical row through the active top/bottom anchor. If
+                // it has scrolled past the visible body strip into native
+                // scrollback, it can't be rewritten in place.
+                let Some(target_row) = self.body_row_for_index(row_idx) else {
                     return;
-                }
-                let n = self.body_lines.len();
-                let offset_from_bottom = (n - 1).saturating_sub(row_idx);
-                if (bottom as usize) <= offset_from_bottom {
-                    // Row has scrolled past the visible body strip
-                    // into native scrollback — can't rewrite.
-                    return;
-                }
-                let target_row = (bottom as usize) - offset_from_bottom;
+                };
                 let seq = format!("\x1b[{};1H\x1b[K", target_row);
                 let _ = self.out.write_all(seq.as_bytes());
                 let bytes = serialize_row(&new_row);
@@ -988,6 +978,10 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                     || text.starts_with("  `")
                     || text.starts_with("  \\");
                 if is_subordinate && self.body_lines.last().map_or(false, |r| r.is_empty()) {
+                    // Capture the erased row BEFORE popping: top-anchored
+                    // short bodies shrink from the bottom, so the popped blank
+                    // sat one row below the new `body_bottom_row()`.
+                    let bottom = self.body_bottom_row();
                     crate::tuix_trace!(
                         "BPOP",
                         "site=command_blank len_before={} n=1 scrolled_off={}",
@@ -995,7 +989,6 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                         self.scrolled_off
                     );
                     self.body_lines.pop();
-                    let bottom = self.body_bottom_row();
                     if bottom > 0 {
                         let seq = format!("\x1b[{};1H\x1b[K", bottom);
                         let _ = self.out.write_all(seq.as_bytes());
@@ -1053,6 +1046,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // trailing blank so the next turn's content still has
                 // paragraph separation.
                 if self.body_lines.last().map_or(false, |r| r.is_empty()) {
+                    // See the subordinate CommandOutput pop: capture the
+                    // popped row before top-anchored bodies shrink.
+                    let bottom = self.body_bottom_row();
                     crate::tuix_trace!(
                         "BPOP",
                         "site=image_blank len_before={} n=1 scrolled_off={}",
@@ -1060,7 +1056,6 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                         self.scrolled_off
                     );
                     self.body_lines.pop();
-                    let bottom = self.body_bottom_row();
                     if bottom > 0 {
                         let seq = format!("\x1b[{};1H\x1b[K", bottom);
                         let _ = self.out.write_all(seq.as_bytes());
@@ -1153,29 +1148,19 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         self.welcome_banner = Some((model_scrubbed, wd_scrubbed, chosen));
         self.reflow_welcome_prefix();
 
-        let bottom = self.body_bottom_row() as usize;
-        if bottom == 0 || self.welcome_line_count == 0 {
+        if self.welcome_line_count == 0 || self.body_lines.is_empty() {
             return;
         }
-        let n = self.body_lines.len();
-        if n == 0 {
-            return;
-        }
-        // Bottom-anchored body: visible row `i` sits `(n - 1 - i)` rows
-        // above the body bottom. Rows before `scrolled_off` already live in
+        // Map each welcome row through the same top/bottom anchoring as
+        // `paint_body_into_cells` — rows before `scrolled_off` already live in
         // native scrollback and cannot be refreshed in place.
         let mut seq: Vec<u8> = Vec::with_capacity(self.welcome_line_count * 64);
         seq.extend_from_slice(b"\x1b7");
         let mut wrote = false;
-        for i in 0..self.welcome_line_count.min(n) {
-            if i < self.scrolled_off {
+        for i in 0..self.welcome_line_count.min(self.body_lines.len()) {
+            let Some(abs) = self.body_row_for_index(i) else {
                 continue;
-            }
-            let offset_from_bottom = (n - 1).saturating_sub(i);
-            if offset_from_bottom >= bottom {
-                continue;
-            }
-            let abs = bottom - offset_from_bottom;
+            };
             use std::io::Write as _;
             let _ = write!(&mut seq, "\x1b[{};1H\x1b[K", abs);
             let bytes = serialize_row(&self.body_lines[i]);

@@ -170,12 +170,19 @@ impl<W: Write + Send> RetainedRenderer<W> {
         if transient_rows > 0 {
             rows.extend_from_slice(&self.body_lines[display_total - transient_rows..display_total]);
         }
-        // Bottom-anchor the transcript in the body area: when a dock panel
-        // (todo / processes) collapses after a turn, body_height grows and
-        // the existing tail must hug the composer instead of leaving a blank
-        // gap between the last transcript row and the footer.
+        // Top-anchor the startup / initial screen so the welcome banner and
+        // early turns grow downward from row 1 instead of leaving a large
+        // blank gap above the logo. Once the transcript has scrolled into
+        // native scrollback (`scrolled_off > 0`), short tail projections
+        // bottom-anchor: when a dock panel (todo / processes) collapses after
+        // a turn, the content hugs the composer instead of leaving a blank
+        // middle gap.
         let painted = rows.len();
-        let row_offset = body_height.saturating_sub(painted);
+        let row_offset = if self.body_bottom_anchored() {
+            body_height.saturating_sub(painted)
+        } else {
+            0
+        };
         for (i, row) in rows.iter().enumerate() {
             let clipped = clip_cells_to_width(row, body_width);
             self.screen.draw_row(row_offset + i, 0, &clipped);
@@ -192,17 +199,50 @@ impl<W: Write + Send> RetainedRenderer<W> {
         }
     }
 
+    /// Whether short body projections hug the composer. Before the transcript
+    /// has ever scrolled (`scrolled_off == 0`), rows stay top-anchored so the
+    /// startup welcome banner starts at the top of the screen; once scrollback
+    /// exists, short projections bottom-anchor so dock collapses hug the
+    /// composer instead of leaving a blank middle gap.
+    pub(super) fn body_bottom_anchored(&self) -> bool {
+        self.scrolled_off > 0
+    }
+
+    /// Map a logical `body_lines` index to its 1-indexed physical row on the
+    /// current frame, or `None` when the row is outside the visible body area.
+    /// Mirrors `paint_body_into_cells`'s top/bottom anchoring.
+    pub(super) fn body_row_for_index(&self, idx: usize) -> Option<u16> {
+        let h = self.screen.height() as usize;
+        let footer_rows = self.current_footer_rows();
+        let body_height = h.saturating_sub(footer_rows);
+        if body_height == 0 || idx < self.scrolled_off {
+            return None;
+        }
+        let visible_len = self.body_lines.len().saturating_sub(self.scrolled_off);
+        let painted = visible_len.min(body_height);
+        let vis = idx - self.scrolled_off;
+        if vis >= painted {
+            return None;
+        }
+        let row_offset = if self.body_bottom_anchored() {
+            body_height.saturating_sub(painted)
+        } else {
+            0
+        };
+        Some((row_offset + vis + 1) as u16)
+    }
+
     /// 1-indexed row where the LAST EXISTING body row sits on
     /// screen. `0` means "no body rows on screen yet" — callers
     /// that operate on the existing tail (live spinner update,
     /// commit_inflight_tool erase, etc.) should treat 0 as
     /// "nothing to do".
     ///
-    /// Append-only model: body grows downward from row 0 until it
-    /// hits the viewport cap (`h - footer_rows`); past that, the
-    /// terminal's native scrollback absorbs new rows so the last
-    /// visible row always sits at `min(visible_body_len, h - footer_rows)`
-    /// where `visible_body_len = body_lines.len() - scrolled_off`.
+    /// Append-only model: body grows downward from row 1 until it hits the
+    /// viewport cap (`h - footer_rows`); past that, the terminal's native
+    /// scrollback absorbs new rows. Before scrollback exists (`scrolled_off ==
+    /// 0`) the last row sits at `min(visible_body_len, cap)`; afterwards short
+    /// projections bottom-anchor at `cap`.
     pub(super) fn body_bottom_row(&self) -> u16 {
         let h = self.screen.height() as usize;
         let footer_rows = self.current_footer_rows();
@@ -210,8 +250,10 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let visible_len = self.body_lines.len().saturating_sub(self.scrolled_off);
         if visible_len == 0 {
             0
-        } else {
+        } else if self.body_bottom_anchored() {
             cap as u16
+        } else {
+            visible_len.min(cap) as u16
         }
     }
 
@@ -1444,19 +1486,13 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // ---- Left block: mascot (if colors) + cwd + model ----
         let secondary = self.style_for(Role::Secondary);
         let bullet = self.style_for(Role::AccentDim);
-        // The mascot is half-block art (`▀`/`▄`) that packs two vertical pixels
-        // per cell via fg (top) + per-cell BACKGROUND (bottom). It needs colour,
-        // unicode, AND a terminal that actually paints cell backgrounds. On a
-        // classic Windows console (`unicode_symbols = false`) the glyphs
-        // downgrade to `#`; and bare / SSH terminals like FinalShell render the
-        // block glyphs but drop the cell background, so the bottom pixels vanish
-        // and the art fragments. Gate on `modern_emulator` (WT_SESSION /
-        // TERM_PROGRAM) — reliably backgrounds-capable — plus JediTerm (a local
-        // modern IDE terminal that also paints backgrounds); omit elsewhere and
-        // let the tips stack cleanly.
-        let show_mascot = self.caps.colors
-            && self.caps.unicode_symbols
-            && (self.caps.modern_emulator || self.caps.jediterm);
+        // The mascot is foreground-only block art (`█`/`▀`/`▄`, one colour per
+        // cell) derived from the blue JeikCode "J" logo. It needs colour and
+        // Unicode half-block support, but no per-cell background painting, so
+        // it renders reliably even on terminals that drop cell backgrounds
+        // (FinalShell / bare SSH). Legacy ASCII-only consoles still omit it
+        // rather than downgrading to a `#`-soup.
+        let show_mascot = self.caps.colors && self.caps.unicode_symbols;
         let mascot_w = crate::render::mascot::MASCOT_WIDTH;
 
         let mut left: Vec<Vec<Cell>> = Vec::new();
@@ -1488,9 +1524,13 @@ impl<W: Write + Send> RetainedRenderer<W> {
         }
 
         // ---- Right block: tips heading + curated recommendations ----
-        let heading = self.style_faint(Role::Secondary);
+        // Explanatory text uses the explicit cool slate-blue `Hint` role
+        // instead of SGR-2 faint on the terminal default fg: faint dims the
+        // default fg to near-black on dark consoles, which made the tips
+        // heading/descriptions unreadable against the black background.
+        let heading = self.style_for(Role::Hint);
         let cmd_style = self.style_bold(Role::Accent);
-        let desc_style = self.style_faint(Role::Secondary);
+        let desc_style = self.style_for(Role::Hint);
         let tips = crate::render::welcome_tips::tips_from_indices(tip_indices);
         let cmd_col = tips.iter().map(|tip| tip.cmd.len()).max().unwrap_or(0) + 2;
         let row_width = |r: &Vec<Cell>| -> usize { r.iter().map(|c| c.width as usize).sum() };
@@ -1509,7 +1549,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             })
             .collect();
 
-        // Four recommendation rows fit next to the 4-row mascot; the rest reuse
+        // Four recommendation rows fit next to the 6-row mascot; the rest reuse
         // the empty space to the right as a second column (rows-per-column = 4).
         const TIPS_PER_COLUMN: usize = 4;
         const TIPS_COL_GAP: usize = 4;

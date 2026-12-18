@@ -501,7 +501,8 @@ pub async fn run(
     );
     crate::highlight::theme::set_theme_mode(theme_light);
     crate::render::theme::set_truecolor(
-        !caps.legacy_conhost && crate::render::theme::env_supports_truecolor(),
+        !caps.legacy_conhost
+            && (caps.modern_emulator || crate::render::theme::env_supports_truecolor()),
     );
 
     // If the terminal doesn't support Kitty keyboard protocol (CSI u),

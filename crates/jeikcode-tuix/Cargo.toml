@@ -77,6 +77,16 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 # Raw CF_DIB read for the clipboard-image fallback (see `image` dep note above).
 # Already present transitively via arboard, so no fresh registry fetch.
 clipboard-win = "5.4"
+# Console-host / process-ancestry probing for modern-terminal detection
+# (Windows Terminal default-host handoff strips WT_SESSION / TERM_PROGRAM).
+# Same 0.59 line already in Cargo.lock via arboard/clipboard deps.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 # Test-only isolation seam (thread-local home override; no process env writes).
