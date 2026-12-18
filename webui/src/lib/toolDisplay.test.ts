@@ -15,6 +15,8 @@ import {
   toolGlyph,
   toolRendersAsDiff,
   isWritingTool,
+  jsonShellCommand,
+  jsonShellSummary,
   computeToolDiffStats,
   collectTurnDiffSummary,
   isViewOnlyShellDiff,
@@ -217,6 +219,78 @@ test('MCP display uses the real server/tool and task uses its first label', () =
   assert.deepEqual(task.params, [{ text: '×2', tone: 'count' }]);
 });
 
+test('built-in tool display supports latest params and backend aliases', () => {
+  const read = compactToolDisplay(
+    'read',
+    JSON.stringify({ path: 'src/main.rs', keywords: 'fn main' }),
+  );
+  assert.deepEqual(read.params, [
+    { text: 'main.rs', tone: 'path' },
+    { text: ' · ', tone: 'punct' },
+    { text: 'fn main', tone: 'pattern' },
+  ]);
+  assert.equal(
+    compactToolDetail('read', JSON.stringify({ path: 'src/main.rs', focus: 'main' })),
+    'main.rs main',
+  );
+  assert.equal(
+    compactToolDetail(
+      'edit',
+      JSON.stringify({ path: 'src/lib.rs', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: 'd' }] }),
+    ),
+    'lib.rs ×2',
+  );
+  const todo = compactToolDisplay(
+    'todo_write',
+    JSON.stringify({ plan: [{ content: 'a' }, { content: 'b' }], update: [{ id: 2, status: 'completed' }] }),
+  );
+  assert.deepEqual(todo.params, [
+    { text: 'a', tone: 'title' },
+    { text: ' · ', tone: 'punct' },
+    { text: '×2', tone: 'count' },
+    { text: ' · ', tone: 'punct' },
+    { text: '1 update', tone: 'meta' },
+  ]);
+  const task = compactToolDisplay(
+    'task',
+    JSON.stringify({ tasks: [{ name: 'Fix parser' }, { title: 'Add tests' }] }),
+  );
+  assert.deepEqual(task.description, [
+    { text: 'Task', tone: 'name' },
+    { text: ' · ', tone: 'punct' },
+    { text: 'Fix parser', tone: 'summary' },
+  ]);
+  const ask = compactToolDisplay(
+    'request_user_input',
+    JSON.stringify({ header: 'Pick', question: 'Red or blue?', mode: 'single', options: [{ label: 'Red' }] }),
+  );
+  assert.deepEqual(ask.params, [{ text: 'Pick: Red or blue?', tone: 'title' }]);
+  const cfg = compactToolDisplay(
+    'jeikcode_config',
+    JSON.stringify({ actions: 'guide', topic: 'models', language: 'zh' }),
+  );
+  assert.deepEqual(cfg.params, [
+    { text: 'guide', tone: 'command' },
+    { text: ' ', tone: 'punct' },
+    { text: 'models', tone: 'meta' },
+    { text: ' ', tone: 'punct' },
+    { text: '(zh)', tone: 'meta' },
+  ]);
+  const grep = compactToolDisplay(
+    'grep',
+    JSON.stringify({ pattern: 'TODO', path: 'src', glob: '*.rs', output_mode: 'files_with_matches', context: 2 }),
+  );
+  assert.deepEqual(grep.params, [
+    { text: 'src', tone: 'path' },
+    { text: ' · ', tone: 'punct' },
+    { text: 'TODO', tone: 'pattern' },
+    { text: ' ', tone: 'punct' },
+    { text: '[*.rs]', tone: 'meta' },
+    { text: ' ', tone: 'punct' },
+    { text: 'files_with_matches -C2', tone: 'meta' },
+  ]);
+});
+
 test('formatToolDetail puts summary then command ahead of shell', () => {
   assert.equal(
     formatToolDetail(
@@ -225,6 +299,30 @@ test('formatToolDetail puts summary then command ahead of shell', () => {
     ),
     '{"summary": "confirm the build", "command": "cargo check", "shell": "default"}',
   );
+});
+
+test('run_command display resolves backend argument aliases', () => {
+  const raw = '{"CommandLine":"git status -sb","decripiton":"看工作区"}';
+  assert.equal(jsonShellCommand(raw), 'git status -sb');
+  assert.equal(jsonShellSummary(raw), '看工作区');
+  assert.equal(compactToolDetail('run_command', raw), 'git status -sb');
+  const display = compactToolDisplay('run_command', raw);
+  assert.deepEqual(display.description, [
+    { text: 'Bash', tone: 'name' },
+    { text: ' ', tone: 'punct' },
+    { text: '看工作区', tone: 'summary' },
+  ]);
+  assert.deepEqual(display.params, [{ text: 'git status -sb', tone: 'command' }]);
+  // Alias fields rank like their canonical shell keys in expanded JSON.
+  assert.equal(
+    formatToolCompactJson(raw),
+    '{"decripiton": "看工作区", "CommandLine": "git status -sb"}',
+  );
+  const lower = '{"commandline":"cargo check","description":"compile"}';
+  assert.equal(jsonShellCommand(lower), 'cargo check');
+  assert.equal(jsonShellSummary(lower), 'compile');
+  assert.equal(compactToolDetail('run_command', '{"Command":"cargo test","summary":"测试"}'), 'cargo test');
+  assert.equal(isWritingTool('run_command', '{"CommandLine":"rm -rf build"}'), true);
 });
 
 test('parseDiffPreview colors add/del and ignores non-diff output', () => {

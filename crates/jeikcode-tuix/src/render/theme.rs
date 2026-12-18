@@ -73,7 +73,7 @@ fn resolve(t: Tone) -> Color {
 
 /// WebUI dark tokens (see webui/src/styles/theme.css and app.css):
 /// canvas #131314, surfaces #1e1f20 / #282a2c, brand #3b82f6 / #60a5fa,
-/// success #34d399, error #f87171, warning #fbbf24, reasoning #c084fc.
+/// success #34d399, error #f87171, warning #fbbf24, reasoning amber #fbbf24.
 mod tones {
     use super::{tone, Tone};
 
@@ -91,7 +91,7 @@ mod tones {
     pub const DIFF_ADD: Tone = tone(52, 211, 153, 79);
     pub const DIFF_REMOVE: Tone = tone(248, 113, 113, 210);
     pub const MUTED: Tone = tone(148, 163, 184, 109);
-    pub const THINKING_HEADER: Tone = tone(192, 132, 252, 141);
+    pub const THINKING_HEADER: Tone = tone(251, 191, 36, 214);
     pub const THINKING_BODY: Tone = tone(148, 163, 184, 246);
     pub const BORDER: Tone = tone(75, 85, 99, 240);
     pub const SURFACE: Tone = tone(30, 31, 32, 234);
@@ -120,7 +120,7 @@ mod tones {
     pub const TOKEN_INPUT: Tone = tone(176, 180, 184, 249);
     pub const TOKEN_OUTPUT: Tone = tone(52, 211, 153, 79);
     pub const TOKEN_CACHED: Tone = tone(234, 179, 8, 178);
-    pub const TOKEN_REASONING: Tone = tone(192, 132, 252, 141);
+    pub const TOKEN_REASONING: Tone = tone(251, 191, 36, 214);
     pub const TOKEN_TOTAL: Tone = tone(227, 227, 227, 254);
 }
 
@@ -142,7 +142,7 @@ mod light_tones {
     pub const DIFF_ADD: Tone = tone(21, 128, 61, 28);
     pub const DIFF_REMOVE: Tone = tone(220, 38, 38, 160);
     pub const MUTED: Tone = tone(100, 116, 139, 242);
-    pub const THINKING_HEADER: Tone = tone(109, 40, 217, 92);
+    pub const THINKING_HEADER: Tone = tone(180, 83, 9, 130);
     pub const THINKING_BODY: Tone = tone(100, 116, 139, 242);
     pub const BORDER: Tone = tone(200, 205, 212, 250);
     pub const SURFACE: Tone = tone(246, 248, 250, 255);
@@ -171,7 +171,7 @@ mod light_tones {
     pub const TOKEN_INPUT: Tone = tone(71, 85, 105, 240);
     pub const TOKEN_OUTPUT: Tone = tone(21, 128, 61, 28);
     pub const TOKEN_CACHED: Tone = tone(180, 83, 9, 130);
-    pub const TOKEN_REASONING: Tone = tone(109, 40, 217, 92);
+    pub const TOKEN_REASONING: Tone = tone(180, 83, 9, 130);
     pub const TOKEN_TOTAL: Tone = tone(15, 23, 42, 16);
 }
 

@@ -22,6 +22,7 @@ pub const SECTION_ACTIVITY: &str = "activity";
 pub const SECTION_TODOS: &str = "todos";
 pub const SECTION_TASKS: &str = "tasks";
 pub const SECTION_STEERS: &str = "steers";
+pub const SECTION_CONFIG: &str = "config";
 pub const SECTION_INTERACTIVE: &str = "interactive";
 pub const SECTION_USAGE: &str = "usage";
 
@@ -108,6 +109,59 @@ pub struct SteersView {
     pub pending: Vec<PendingSteerItem>,
 }
 
+/// Session-scoped model / effort / approval-mode selection shared by TUI and
+/// WebUI so every observer renders the same header state without re-deriving
+/// it from independent event streams.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SessionConfigView {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub thinking_budget: Option<u32>,
+    #[serde(default)]
+    pub approval_mode: String,
+    #[serde(default)]
+    pub global_mode: bool,
+}
+
+/// One pending interactive card (permission approval / structured question).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InteractiveItemView {
+    /// `permission_request` | `user_input_request`.
+    pub kind: String,
+    pub request_id: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+impl InteractiveItemView {
+    pub fn permission(approval_id: impl Into<String>, payload: serde_json::Value) -> Self {
+        Self {
+            kind: "permission_request".to_string(),
+            request_id: approval_id.into(),
+            payload,
+        }
+    }
+
+    pub fn user_input(request_id: u64, payload: serde_json::Value) -> Self {
+        Self {
+            kind: "user_input_request".to_string(),
+            request_id: request_id.to_string(),
+            payload,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct InteractiveView {
+    #[serde(default)]
+    pub pending: Vec<InteractiveItemView>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionViewSnapshot {
     pub session_id: String,
@@ -117,7 +171,8 @@ pub struct SessionViewSnapshot {
     pub todos: SectionView<TodosView>,
     pub tasks: SectionView<TasksView>,
     pub steers: SectionView<SteersView>,
-    pub interactive: SectionView<serde_json::Value>,
+    pub config: SectionView<SessionConfigView>,
+    pub interactive: SectionView<InteractiveView>,
     pub usage: SectionView<serde_json::Value>,
 }
 
@@ -156,7 +211,8 @@ struct DocState {
     todos: SectionView<TodosView>,
     tasks: SectionView<TasksView>,
     steers: SectionView<SteersView>,
-    interactive: SectionView<serde_json::Value>,
+    config: SectionView<SessionConfigView>,
+    interactive: SectionView<InteractiveView>,
     usage: SectionView<serde_json::Value>,
 }
 
@@ -168,6 +224,7 @@ impl Default for DocState {
             todos: SectionView::default(),
             tasks: SectionView::default(),
             steers: SectionView::default(),
+            config: SectionView::default(),
             interactive: SectionView::default(),
             usage: SectionView::default(),
         }
@@ -209,6 +266,7 @@ impl SessionViewAuthority {
             todos: doc.todos,
             tasks: doc.tasks,
             steers: doc.steers,
+            config: doc.config,
             interactive: doc.interactive,
             usage: doc.usage,
         }
@@ -225,9 +283,17 @@ impl SessionViewAuthority {
             todos: doc.todos.clone(),
             tasks: doc.tasks.clone(),
             steers: doc.steers.clone(),
+            config: doc.config.clone(),
             interactive: doc.interactive.clone(),
             usage: doc.usage.clone(),
         })
+    }
+
+    /// Session ids currently tracked by the authority (bounded to live/cached
+    /// docs; used to fan out global approval-mode changes).
+    pub fn session_ids(&self) -> Vec<String> {
+        let docs = self.lock_docs();
+        docs.keys().cloned().collect()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionViewDelta> {
@@ -343,33 +409,215 @@ impl SessionViewAuthority {
         true
     }
 
-    pub fn set_interactive(&self, session_id: &str, value: serde_json::Value) -> bool {
-        self.set_json_section(session_id, SECTION_INTERACTIVE, value)
+    pub fn set_config(&self, session_id: &str, value: SessionConfigView) -> bool {
+        self.update_config(session_id, move |config| *config = value)
     }
 
-    pub fn set_usage(&self, session_id: &str, value: serde_json::Value) -> bool {
-        self.set_json_section(session_id, SECTION_USAGE, value)
-    }
-
-    fn set_json_section(&self, session_id: &str, section: &str, value: serde_json::Value) -> bool {
+    /// Atomically mutate the session config section; identical results do not
+    /// bump revisions. `f` always runs, so callers can patch one field without
+    /// racing other sections.
+    pub fn update_config<F>(&self, session_id: &str, f: F) -> bool
+    where
+        F: FnOnce(&mut SessionConfigView),
+    {
         if session_id.trim().is_empty() {
             return false;
         }
         let mut docs = self.lock_docs();
         let doc = docs.entry(session_id.to_string()).or_default();
-        let slot = if section == SECTION_INTERACTIVE {
-            &mut doc.interactive
-        } else {
-            &mut doc.usage
-        };
-        if slot.revision > 0 && slot.value == value {
+        let previous = doc.config.value.clone();
+        f(&mut doc.config.value);
+        if doc.config.revision > 0 && doc.config.value == previous {
             return false;
         }
         doc.rev = doc.rev.saturating_add(1);
-        slot.revision = slot.revision.saturating_add(1);
-        slot.value = value.clone();
-        let sec_rev = slot.revision;
-        let delta = self.make_delta(session_id, doc, section, sec_rev, &value);
+        doc.config.revision = doc.config.revision.saturating_add(1);
+        let value = doc.config.value.clone();
+        let sec_rev = doc.config.revision;
+        let delta = self.make_delta(session_id, doc, SECTION_CONFIG, sec_rev, &value);
+        drop(docs);
+        self.emit(delta);
+        true
+    }
+
+    pub fn set_interactive(&self, session_id: &str, value: InteractiveView) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let mut docs = self.lock_docs();
+        let doc = docs.entry(session_id.to_string()).or_default();
+        if doc.interactive.revision > 0 && doc.interactive.value == value {
+            return false;
+        }
+        doc.rev = doc.rev.saturating_add(1);
+        doc.interactive.revision = doc.interactive.revision.saturating_add(1);
+        doc.interactive.value = value.clone();
+        let sec_rev = doc.interactive.revision;
+        let delta = self.make_delta(session_id, doc, SECTION_INTERACTIVE, sec_rev, &value);
+        drop(docs);
+        self.emit(delta);
+        true
+    }
+
+    /// Insert or replace a pending interactive card (by kind + request_id).
+    pub fn upsert_interactive(&self, session_id: &str, item: InteractiveItemView) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let mut docs = self.lock_docs();
+        let doc = docs.entry(session_id.to_string()).or_default();
+        let mut pending = doc.interactive.value.pending.clone();
+        if let Some(existing) = pending
+            .iter_mut()
+            .find(|entry| entry.kind == item.kind && entry.request_id == item.request_id)
+        {
+            if *existing == item {
+                return false;
+            }
+            let mut merged = item;
+            // Preserve the numeric runtime request id when a later event carries
+            // a lighter payload for the same card (fanout vs runtime boundary).
+            if merged
+                .payload
+                .get("runtime_request_id")
+                .and_then(serde_json::Value::as_u64)
+                .is_none()
+            {
+                if let Some(runtime_request_id) = existing
+                    .payload
+                    .get("runtime_request_id")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    if let Some(object) = merged.payload.as_object_mut() {
+                        object.insert(
+                            "runtime_request_id".to_string(),
+                            serde_json::Value::from(runtime_request_id),
+                        );
+                    }
+                }
+            }
+            *existing = merged;
+        } else {
+            pending.push(item);
+        }
+        doc.rev = doc.rev.saturating_add(1);
+        doc.interactive.revision = doc.interactive.revision.saturating_add(1);
+        doc.interactive.value = InteractiveView { pending };
+        let value = doc.interactive.value.clone();
+        let sec_rev = doc.interactive.revision;
+        let delta = self.make_delta(session_id, doc, SECTION_INTERACTIVE, sec_rev, &value);
+        drop(docs);
+        self.emit(delta);
+        true
+    }
+
+    /// Remove a resolved pending card by approval id and/or request id.
+    pub fn remove_interactive(
+        &self,
+        session_id: &str,
+        approval_id: Option<&str>,
+        request_id: Option<u64>,
+    ) -> bool {
+        let approval_id = approval_id.map(str::trim).filter(|id| !id.is_empty());
+        if session_id.trim().is_empty() || (approval_id.is_none() && request_id.is_none()) {
+            return false;
+        }
+        let mut docs = self.lock_docs();
+        let Some(doc) = docs.get_mut(session_id) else {
+            return false;
+        };
+        let before = doc.interactive.value.pending.len();
+        let request_text = request_id.map(|id| id.to_string());
+        doc.interactive.value.pending.retain(|item| {
+            let matches_permission = item.kind == "permission_request"
+                && (approval_id.is_some_and(|id| item.request_id == id)
+                    || request_text
+                        .as_deref()
+                        .is_some_and(|id| item.request_id == id)
+                    || request_id.is_some_and(|id| {
+                        item.payload
+                            .get("runtime_request_id")
+                            .and_then(serde_json::Value::as_u64)
+                            == Some(id)
+                    }));
+            let matches_input = item.kind == "user_input_request"
+                && request_text
+                    .as_deref()
+                    .is_some_and(|id| item.request_id == id);
+            !(matches_permission || matches_input)
+        });
+        if doc.interactive.value.pending.len() == before {
+            return false;
+        }
+        doc.rev = doc.rev.saturating_add(1);
+        doc.interactive.revision = doc.interactive.revision.saturating_add(1);
+        let value = doc.interactive.value.clone();
+        let sec_rev = doc.interactive.revision;
+        let delta = self.make_delta(session_id, doc, SECTION_INTERACTIVE, sec_rev, &value);
+        drop(docs);
+        self.emit(delta);
+        true
+    }
+
+    pub fn clear_interactive(&self, session_id: &str) -> bool {
+        self.set_interactive(session_id, InteractiveView::default())
+    }
+
+    pub fn set_usage(&self, session_id: &str, value: serde_json::Value) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let mut docs = self.lock_docs();
+        let doc = docs.entry(session_id.to_string()).or_default();
+        if doc.usage.revision > 0 && doc.usage.value == value {
+            return false;
+        }
+        doc.rev = doc.rev.saturating_add(1);
+        doc.usage.revision = doc.usage.revision.saturating_add(1);
+        doc.usage.value = value.clone();
+        let sec_rev = doc.usage.revision;
+        let delta = self.make_delta(session_id, doc, SECTION_USAGE, sec_rev, &value);
+        drop(docs);
+        self.emit(delta);
+        true
+    }
+
+    /// Merge fields into the usage section (keeping unrelated fields intact).
+    pub fn merge_usage(&self, session_id: &str, patch: serde_json::Value) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let Some(patch_object) = patch.as_object() else {
+            return self.set_usage(session_id, patch);
+        };
+        if patch_object.is_empty() {
+            return false;
+        }
+        let mut docs = self.lock_docs();
+        let doc = docs.entry(session_id.to_string()).or_default();
+        if !doc.usage.value.is_object() {
+            doc.usage.value = serde_json::json!({});
+        }
+        let object = doc
+            .usage
+            .value
+            .as_object_mut()
+            .expect("usage value was coerced to object");
+        let mut changed = false;
+        for (key, value) in patch_object {
+            if object.get(key) != Some(value) {
+                object.insert(key.clone(), value.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        doc.rev = doc.rev.saturating_add(1);
+        doc.usage.revision = doc.usage.revision.saturating_add(1);
+        let value = doc.usage.value.clone();
+        let sec_rev = doc.usage.revision;
+        let delta = self.make_delta(session_id, doc, SECTION_USAGE, sec_rev, &value);
         drop(docs);
         self.emit(delta);
         true
@@ -570,6 +818,34 @@ mod tests {
         let sid = format!("view-sub-{}", std::process::id());
         let (snap, mut rx) = auth.subscribe_with_snapshot(&sid);
         assert_eq!(snap.boot_id, auth.boot_id());
+        assert_eq!(snap.config.revision, 0);
+        assert!(auth.update_config(&sid, |config| {
+            config.provider = "p1".into();
+            config.model = "m1".into();
+            config.reasoning_effort = Some("high".into());
+            config.approval_mode = "build".into();
+        }));
+        let config_delta = rx.try_recv().expect("config delta");
+        assert_eq!(config_delta.section, SECTION_CONFIG);
+        assert_eq!(
+            auth.snapshot(&sid).config.value.reasoning_effort.as_deref(),
+            Some("high")
+        );
+        assert!(
+            !auth.update_config(&sid, |_| {}),
+            "no-op config update is silent"
+        );
+        assert!(auth.upsert_interactive(
+            &sid,
+            InteractiveItemView::permission("ap1", serde_json::json!({"tool_name":"run_command"})),
+        ));
+        let interactive_delta = rx.try_recv().expect("interactive delta");
+        assert_eq!(interactive_delta.section, SECTION_INTERACTIVE);
+        assert_eq!(auth.snapshot(&sid).interactive.value.pending.len(), 1);
+        assert!(auth.remove_interactive(&sid, Some("ap1"), None));
+        assert!(auth.snapshot(&sid).interactive.value.pending.is_empty());
+        let removal_delta = rx.try_recv().expect("interactive removal delta");
+        assert_eq!(removal_delta.section, SECTION_INTERACTIVE);
         assert!(auth.set_steers(
             &sid,
             SteersView {

@@ -264,8 +264,12 @@ function ProcessSummaryBadges({
         </span>
       )}
       {summary.errorCount > 0 && (
-        <span class="tool-group-badge error">
-          {summary.errorCount} {t('tool.failed')}
+        <span
+          class="tool-group-badge error"
+          title={t('tool.failed')}
+          aria-label={t('tool.failed')}
+        >
+          {summary.errorCount}
         </span>
       )}
       {summary.incompleteCount > 0 && (

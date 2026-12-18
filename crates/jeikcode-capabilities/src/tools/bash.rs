@@ -123,9 +123,20 @@ impl BashTool {
 
 #[derive(Default, Deserialize)]
 struct Args {
-    #[serde(default, alias = "Command", alias = "CommandLine")]
+    #[serde(
+        default,
+        alias = "Command",
+        alias = "CommandLine",
+        alias = "commandline",
+        alias = "commandLine"
+    )]
     command: String,
-    #[serde(default, alias = "workdir", alias = "working_dir")]
+    #[serde(
+        default,
+        alias = "workdir",
+        alias = "working_dir",
+        alias = "workingDirectory"
+    )]
     cwd: Option<String>,
     #[serde(default)]
     shell: ShellMode,
@@ -7700,6 +7711,16 @@ mod tests {
         let annotated = r#"{"command":"cargo check","summary":"确认编译能过"}"#;
         let a = parse_args(annotated).expect("parse ok");
         assert_eq!(a.command, "cargo check");
+
+        // Compatibility aliases accepted by the backend (schema stays canonical).
+        for raw in [
+            r#"{"CommandLine":"cargo check"}"#,
+            r#"{"commandline":"cargo check"}"#,
+            r#"{"Command":"cargo check"}"#,
+        ] {
+            let a = parse_args(raw).expect("alias parse ok");
+            assert_eq!(a.command, "cargo check");
+        }
     }
 
     #[test]

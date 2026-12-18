@@ -3394,6 +3394,11 @@ fn execute_slash_command_impl(
                                     t(Msg::ThinkBudgetSet { n }).into_owned(),
                                     false,
                                 );
+                                jeikcode_daemon::update_session_config_effort(
+                                    &ctx.current_session.id,
+                                    ctx.reasoning_effort.as_deref(),
+                                    Some(n),
+                                );
                             }
                             Ok(n) => {
                                 renderer.render(UiLine::Error(
@@ -3454,6 +3459,13 @@ fn execute_slash_command_impl(
                             "  ○ Reasoning effort: default (API auto)\n".to_string(),
                             false,
                         );
+                        jeikcode_daemon::update_session_config_effort(
+                            &ctx.current_session.id,
+                            None,
+                            ctx.config
+                                .provider_config_for_selection(&provider_name)
+                                .and_then(|p| p.thinking_budget),
+                        );
                     } else if levels.iter().any(|l| l.eq_ignore_ascii_case(&sub)) || !sub.is_empty()
                     {
                         let mut desired = ctx.config.clone();
@@ -3466,6 +3478,13 @@ fn execute_slash_command_impl(
                             renderer,
                             format!("  ○ Reasoning effort set to: {sub}\n"),
                             false,
+                        );
+                        jeikcode_daemon::update_session_config_effort(
+                            &ctx.current_session.id,
+                            Some(&sub),
+                            ctx.config
+                                .provider_config_for_selection(&provider_name)
+                                .and_then(|p| p.thinking_budget),
                         );
                     } else {
                         renderer.render(UiLine::CommandOutput(format!(

@@ -76,6 +76,67 @@ export function jsonArgString(argsJson: string, key: string): string {
   }
 }
 
+// Shell tools accept compatibility aliases on the backend (`Command`,
+// `CommandLine`, `commandline`, `cmd`; `decripiton`/`description` for
+// `summary`; `workdir`/`working_dir` for `cwd`). The wire payload may still
+// carry the raw alias, so every display consumer resolves the same set here.
+const SHELL_COMMAND_ALIAS_KEYS = ['command', 'cmd', 'commandline', 'script'];
+const SHELL_SUMMARY_ALIAS_KEYS = ['summary', 'decripiton', 'description'];
+const SHELL_CWD_ALIAS_KEYS = ['cwd', 'workdir', 'working_dir'];
+const READ_KEYWORD_ALIAS_KEYS = [
+  'keyword', 'keywords', 'keystring', 'key_string', 'key_word', 'KeyString', 'focus', 'anchor', 'query',
+];
+const TASK_DESCRIPTION_ALIAS_KEYS = ['description', 'desc', 'name', 'title'];
+
+export function pickAliasedString(args: Record<string, unknown>, keys: string[]): string {
+  return pickAliasedArgString(args, keys);
+}
+
+function pickAliasedArgString(args: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const exact = args[key];
+    if (typeof exact === 'string' && exact.trim()) return exact;
+    const foundKey = Object.keys(args).find((candidate) => candidate.toLowerCase() === key.toLowerCase());
+    if (!foundKey) continue;
+    const value = args[foundKey];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return '';
+}
+
+
+export function shellCommandFromArgsObject(args: Record<string, unknown>): string {
+  return pickAliasedString(args, SHELL_COMMAND_ALIAS_KEYS);
+}
+
+export function shellSummaryFromArgsObject(args: Record<string, unknown>): string {
+  return pickAliasedString(args, SHELL_SUMMARY_ALIAS_KEYS);
+}
+
+export function shellCwdFromArgsObject(args: Record<string, unknown>): string {
+  return pickAliasedString(args, SHELL_CWD_ALIAS_KEYS);
+}
+
+function parseJsonObject(argsJson: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(argsJson) as unknown;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export function jsonShellCommand(argsJson: string): string {
+  const obj = parseJsonObject(argsJson);
+  return obj ? shellCommandFromArgsObject(obj) : '';
+}
+
+export function jsonShellSummary(argsJson: string): string {
+  const obj = parseJsonObject(argsJson);
+  return obj ? shellSummaryFromArgsObject(obj) : '';
+}
+
 export type DiffPreviewLine = {
   kind: 'add' | 'del' | 'ctx' | 'meta';
   text: string;
@@ -645,7 +706,7 @@ function shellSegmentWritesContent(segment: ShellAuditSegment): boolean {
 
 function shellCommandWritesContent(args?: string): boolean {
   if (!args) return false;
-  const cmd = (jsonArgString(args, 'command') || jsonArgString(args, 'cmd') || '').trim();
+  const cmd = jsonShellCommand(args).trim();
   if (!cmd) return false;
   return parseShellAuditSegments(cmd).some(shellSegmentWritesContent);
 }
@@ -666,7 +727,7 @@ export function isWritingTool(name: string, args?: string): boolean {
     case 'bash':
     case 'run_command': {
       if (!args) return false;
-      const cmd = (jsonArgString(args, 'command') || jsonArgString(args, 'cmd') || '').trim();
+      const cmd = jsonShellCommand(args).trim();
       if (!cmd) return false;
       return parseShellAuditSegments(cmd).some(shellSegmentWritesFiles);
     }
@@ -865,21 +926,48 @@ const KEY_RANK: Record<string, number> = {
   summary: 0,
   command: 1,
   query: 3,
+  keyword: 3,
   pattern: 4,
   file_path: 5,
   path: 6,
   target_directory: 7,
   url: 8,
   name: 9,
+  title: 9,
+  topic: 10,
+  question: 10,
+  header: 10,
   symbol: 10,
   action: 11,
   glob: 12,
+  plan: 12,
+  tasks: 12,
+  update: 12,
   lang: 13,
+  type: 13,
+  max_results: 14,
+  context: 15,
+  include_ignored: 16,
   offset: 20,
   limit: 21,
+  upward: 22,
+  downward: 23,
+  max_matches: 24,
+  line_start: 25,
+  line_end: 26,
+  confidence: 27,
+  priority: 28,
+  subagent_type: 29,
   shell: 30,
   background: 31,
   settle_secs: 32,
+  task_id: 33,
+  reason: 34,
+  mode: 35,
+  options: 36,
+  is_regex: 37,
+  case_insensitive: 38,
+  word_match: 39,
   old_string: 70,
   new_string: 71,
   content: 72,
@@ -889,9 +977,77 @@ const KEY_RANK: Record<string, number> = {
   replacement: 76,
   patch: 77,
   diff: 78,
+  suggestion: 79,
+  suggested_code: 80,
 };
 
 const UNKNOWN_KEY_RANK = 40;
+
+/** Map every built-in tool/serde alias key onto its canonical ranking key. */
+const CANONICAL_ARG_KEYS: Record<string, string> = {
+  decripiton: 'summary',
+  description: 'summary',
+  cmd: 'command',
+  commandline: 'command',
+  script: 'command',
+  keywords: 'keyword',
+  keystring: 'keyword',
+  key_string: 'keyword',
+  key_word: 'keyword',
+  focus: 'keyword',
+  anchor: 'keyword',
+  filepath: 'file_path',
+  filename: 'file_path',
+  target_file: 'file_path',
+  file: 'file_path',
+  cwd: 'path',
+  workdir: 'path',
+  working_dir: 'path',
+  head_limit: 'max_results',
+  match_count: 'max_matches',
+  updates: 'update',
+  actions: 'update',
+  language: 'lang',
+  locale: 'lang',
+  old_str: 'old_string',
+  oldtext: 'old_string',
+  search: 'old_string',
+  new_str: 'new_string',
+  newtext: 'new_string',
+  replace: 'new_string',
+  file_type: 'type',
+  ignore_case: 'case_insensitive',
+  i: 'case_insensitive',
+  '-i': 'case_insensitive',
+  regex: 'is_regex',
+  word: 'word_match',
+  '-w': 'word_match',
+  whole_word: 'word_match',
+  '-c': 'context',
+  no_ignore: 'include_ignored',
+  show_filtered: 'include_ignored',
+  include_filtered: 'include_ignored',
+  logs: 'include_logs',
+  include_log: 'include_logs',
+  agent_type: 'subagent_type',
+  role: 'subagent_type',
+  tier: 'difficulty',
+  level: 'difficulty',
+  model_tier: 'difficulty',
+  desc: 'title',
+};
+
+/** Rank alias keys exactly like their canonical built-in tool parameter names. */
+function argKeyRank(key: string): number {
+  if (Object.prototype.hasOwnProperty.call(KEY_RANK, key)) return KEY_RANK[key]!;
+  const lower = key.toLowerCase();
+  const canonical = CANONICAL_ARG_KEYS[lower] ?? lower;
+  if (Object.prototype.hasOwnProperty.call(KEY_RANK, canonical)) return KEY_RANK[canonical]!;
+  if (SHELL_SUMMARY_ALIAS_KEYS.includes(lower)) return KEY_RANK.summary!;
+  if (SHELL_COMMAND_ALIAS_KEYS.includes(lower)) return KEY_RANK.command!;
+  if (SHELL_CWD_ALIAS_KEYS.includes(lower)) return KEY_RANK.path!;
+  return UNKNOWN_KEY_RANK;
+}
 
 function stringifyCompactJson(val: unknown): string {
   if (val === null || val === undefined) return 'null';
@@ -905,7 +1061,7 @@ function stringifyCompactJson(val: unknown): string {
     const formatted = rawEntries.map(([k, v], idx) => ({
       fieldStr: `${JSON.stringify(k)}: ${stringifyCompactJson(v)}`,
       idx,
-      rank: KEY_RANK[k] ?? UNKNOWN_KEY_RANK,
+      rank: argKeyRank(k),
     }));
     formatted.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
     return '{' + formatted.map((f) => f.fieldStr).join(', ') + '}';
@@ -1071,13 +1227,14 @@ export function compactToolDetail(name: string, argsJson: string): string {
   const norm = name.trim().toLowerCase().replace(/[-_]/g, '');
   const pathKeys = [
     'path', 'file_path', 'filepath', 'filePath', 'file', 'target_file', 'targetFile',
-    'filename', 'fileName', 'dir', 'directory', 'cwd', 'artifact_id', 'artifactid', 'artifact',
+    'filename', 'fileName', 'dir', 'directory', 'cwd', 'workdir', 'working_dir', 'artifact_id', 'artifactid', 'artifact',
   ];
   let path = '';
   for (const key of pathKeys) {
     const value = args[key];
     if (typeof value === 'string' && value.trim()) { path = value; break; }
   }
+  if (!path) path = shellCwdFromArgsObject(args);
   // Some edit tools only put the path inside the edits array.
   if (!path && Array.isArray(args.edits)) {
     for (const edit of args.edits) {
@@ -1096,26 +1253,61 @@ export function compactToolDetail(name: string, argsJson: string): string {
     const limit = finiteNumber(args.limit);
     const end =
       finiteNumber(args.end_line) ?? finiteNumber(args.end) ?? finiteNumber(args.line_end) ??
-      (offset != null && limit != null ? offset + limit - 1 : null);
+      (offset != null && offset >= 0 && limit != null ? offset + limit - 1 : null);
+    const keyword = pickAliasedArgString(args, READ_KEYWORD_ALIAS_KEYS).trim();
+    const keywordText = keyword ? keyword.split(/\r?\n/)[0].slice(0, 50) : '';
     if (base) {
       if (offset != null && end != null) return `${base} ${offset}-${end}`;
       if (offset != null) return `${base} ${offset}+`;
       if (limit != null) return `${base} 1-${limit}`;
+      if (keywordText) return `${base} ${keywordText}`;
       return base;
     }
+    if (keywordText) return keywordText;
   }
 
   if (base && [
     'edit', 'editfile', 'write', 'writefile', 'createfile',
     'searchreplace', 'paralleleditfiles',
   ].includes(norm)) {
-    return base;
+    const edits = objectArray(args.edits);
+    return edits.length > 1 ? `${base} ×${edits.length}` : base;
+  }
+
+  // Todo / ask / config / report rows use the same compact display logic.
+  if (norm === 'todowrite' || norm === 'todo') {
+    const text = compactToolDisplay(name, argsJson).params.map((part) => part.text).join('').trim();
+    if (text) return text;
+  }
+  if (norm === 'requestuserinput') {
+    const questions = objectArray(args.questions);
+    const first = questions[0] ?? args;
+    const header = pickAliasedArgString(first, ['header']).trim();
+    const question = pickAliasedArgString(first, ['question']).trim();
+    const text = header && question ? `${header}: ${question}` : header || question;
+    if (text) return text.slice(0, 100);
+  }
+  if (norm === 'jeikcodeconfig' || norm === 'jeikcodeconfigguide' || norm === 'jeikcodeconfigreload') {
+    const action = pickAliasedArgString(args, ['action', 'actions']).trim() || (args.topic ? 'guide' : '');
+    const topic = pickAliasedArgString(args, ['topic']).trim();
+    const lang = pickAliasedArgString(args, ['lang', 'language', 'locale']).trim();
+    return [action, topic, lang ? `(${lang})` : ''].filter(Boolean).join(' ');
+  }
+  if (norm === 'reportfinding') {
+    const priority = pickAliasedArgString(args, ['priority']).trim();
+    const title = pickAliasedArgString(args, ['title']).trim();
+    const text = [priority, title].filter(Boolean).join(' ');
+    if (text) return text.slice(0, 100);
   }
 
   // Search tools: the pair that matters is the scanned directory and the matcher.
   if (['grep', 'glob', 'codeexplore', 'codesearch', 'search'].includes(norm)) {
     const matcher = args.pattern ?? args.query ?? args.glob ?? args.expression;
-    const matcherText = typeof matcher === 'string' ? matcher.trim().split(/\r?\n/)[0].slice(0, 80) : '';
+    let matcherText = typeof matcher === 'string' ? matcher.trim().split(/\r?\n/)[0].slice(0, 80) : '';
+    const globFilter = norm === 'grep' && typeof args.glob === 'string' ? args.glob.trim() : '';
+    if (globFilter && matcherText && matcherText !== globFilter) {
+      matcherText = `${matcherText} [${globFilter}]`;
+    }
     if (base && matcherText) return `${base} · ${matcherText}`;
     if (matcherText) return matcherText;
     if (base) return base;
@@ -1126,8 +1318,8 @@ export function compactToolDetail(name: string, argsJson: string): string {
     if (text) return text;
   }
 
-  const command = args.command ?? args.cmd ?? args.script;
-  if (typeof command === 'string' && command.trim()) {
+  const command = shellCommandFromArgsObject(args);
+  if (command.trim()) {
     return command.trim().split(/\r?\n/)[0].slice(0, 80);
   }
 
@@ -1197,6 +1389,7 @@ const FRONTEND_TOOL_ALIASES: Record<string, string> = {
   todo: 'Todo',
   jeikcode_config: 'Config',
   jeikcode_config_guide: 'Config',
+  jeikcode_config_reload: 'Config',
   request_user_input: 'Ask',
   task: 'Task',
   use_skill: 'Skill',
@@ -1447,13 +1640,14 @@ export function compactToolDisplay(
 
   const pathKeys = [
     'path', 'file_path', 'filepath', 'filePath', 'file', 'target_file', 'targetFile',
-    'filename', 'fileName', 'dir', 'directory', 'cwd', 'artifact_id', 'artifactid', 'artifact',
+    'filename', 'fileName', 'dir', 'directory', 'cwd', 'workdir', 'working_dir', 'artifact_id', 'artifactid', 'artifact',
   ];
   let path = '';
   for (const key of pathKeys) {
     const value = args[key];
     if (typeof value === 'string' && value.trim()) { path = value; break; }
   }
+  if (!path) path = shellCwdFromArgsObject(args);
   if (!path && Array.isArray(args.edits)) {
     for (const edit of args.edits) {
       if (edit && typeof edit === 'object') {
@@ -1466,13 +1660,13 @@ export function compactToolDisplay(
   const base = path ? basenameOfPath(path) : '';
 
   if (norm === 'bash' || norm === 'runcommand') {
-    const summary = typeof args.summary === 'string' ? args.summary.trim() : '';
+    const summary = shellSummaryFromArgsObject(args).trim();
     if (summary) {
       description.push({ text: ' ', tone: 'punct' });
       description.push({ text: summary, tone: 'summary' });
     }
-    const command = args.command ?? args.cmd ?? args.script;
-    if (typeof command === 'string' && command.trim()) {
+    const command = shellCommandFromArgsObject(args);
+    if (command.trim()) {
       params.push({ text: firstLine(command), tone: 'command' });
     }
     return { description, params };
@@ -1506,11 +1700,16 @@ export function compactToolDisplay(
     const limit = finiteNumber(args.limit);
     const end =
       finiteNumber(args.end_line) ?? finiteNumber(args.end) ?? finiteNumber(args.line_end) ??
-      (offset != null && limit != null ? offset + limit - 1 : null);
+      (offset != null && offset >= 0 && limit != null ? offset + limit - 1 : null);
     const range = offset != null && end != null ? `${offset}-${end}` : offset != null ? `${offset}+` : limit != null ? `1-${limit}` : '';
     if (range) {
       if (params.length) params.push({ text: ' ', tone: 'punct' });
       params.push({ text: range, tone: 'range' });
+    }
+    const keyword = pickAliasedArgString(args, READ_KEYWORD_ALIAS_KEYS).trim();
+    if (keyword) {
+      if (params.length) params.push(separator());
+      params.push({ text: firstLine(keyword, 80), tone: 'pattern' });
     }
     return { description, params };
   }
@@ -1533,6 +1732,37 @@ export function compactToolDisplay(
     if (matcherText) {
       if (params.length) params.push(separator());
       params.push({ text: matcherText, tone: 'pattern' });
+    }
+    if (norm === 'grep') {
+      const globFilter = typeof args.glob === 'string' ? args.glob.trim() : '';
+      if (globFilter && globFilter !== matcherText) {
+        if (params.length) params.push({ text: ' ', tone: 'punct' });
+        params.push({ text: `[${globFilter}]`, tone: 'meta' });
+      }
+      const fileType = pickAliasedArgString(args, ['type', 'file_type']).trim();
+      if (fileType) {
+        if (params.length) params.push({ text: ' ', tone: 'punct' });
+        params.push({ text: `<${fileType}>`, tone: 'meta' });
+      }
+      const flags: string[] = [];
+      if (pickAliasedArgString(args, ['output_mode']).trim() && pickAliasedArgString(args, ['output_mode']).trim() !== 'content') {
+        flags.push(pickAliasedArgString(args, ['output_mode']).trim());
+      }
+      const context = finiteNumber(args.context ?? args['-C']);
+      if (context != null) flags.push(`-C${context}`);
+      const offset = finiteNumber(args.offset);
+      if (offset != null && offset > 0) flags.push(`offset ${offset}`);
+      if (flags.length) {
+        if (params.length) params.push({ text: ' ', tone: 'punct' });
+        params.push({ text: flags.join(' '), tone: 'meta' });
+      }
+    }
+    if (norm === 'glob') {
+      const limit = finiteNumber(args.limit);
+      if (limit != null && limit !== 100) {
+        if (params.length) params.push(separator());
+        params.push({ text: `limit ${limit}`, tone: 'meta' });
+      }
     }
     return { description, params };
   }
@@ -1559,35 +1789,53 @@ export function compactToolDisplay(
       if (params.length) params.push(separator());
       params.push({ text: `×${rows.length}`, tone: 'count' });
     }
+    if (plan.length && update.length) {
+      params.push(separator());
+      params.push({ text: `${update.length} update${update.length > 1 ? 's' : ''}`, tone: 'meta' });
+    }
     return { description, params };
   }
 
-  if (norm === 'jeikcodeconfig' || norm === 'jeikcodeconfigguide') {
-    const action = typeof args.action === 'string' ? args.action.trim() : args.topic ? 'guide' : '';
-    const topic = typeof args.topic === 'string' ? args.topic.trim() : '';
+  if (norm === 'jeikcodeconfig' || norm === 'jeikcodeconfigguide' || norm === 'jeikcodeconfigreload') {
+    const action =
+      pickAliasedArgString(args, ['action', 'actions']).trim() || (args.topic ? 'guide' : '');
+    const topic = pickAliasedArgString(args, ['topic']).trim();
+    const lang = pickAliasedArgString(args, ['lang', 'language', 'locale']).trim();
     if (action) params.push({ text: action, tone: 'command' });
     if (topic) {
       if (params.length) params.push({ text: ' ', tone: 'punct' });
       params.push({ text: topic, tone: 'meta' });
     }
+    if (lang) {
+      if (params.length) params.push({ text: ' ', tone: 'punct' });
+      params.push({ text: `(${lang})`, tone: 'meta' });
+    }
     return { description, params };
   }
 
   if (norm === 'requestuserinput') {
-    const questions = Array.isArray(args.questions) ? args.questions : [];
-    if (questions.length) params.push({ text: `×${questions.length}`, tone: 'count' });
+    const questions = objectArray(args.questions);
+    const first = questions[0] ?? args;
+    const header = pickAliasedArgString(first, ['header']).trim();
+    const question = pickAliasedArgString(first, ['question']).trim();
+    const text = header && question ? `${header}: ${question}` : header || question;
+    if (text) params.push({ text: firstLine(text, 100), tone: 'title' });
+    if (questions.length > 1) {
+      if (params.length) params.push(separator());
+      params.push({ text: `×${questions.length}`, tone: 'count' });
+    }
     return { description, params };
   }
 
   if (norm === 'task') {
     const tasks = objectArray(args.tasks);
-    const firstDescription = tasks[0]?.description;
-    const taskDescription = typeof firstDescription === 'string' && firstDescription.trim()
-      ? firstDescription.trim()
-      : (opts.firstSubtaskDescription || '').trim();
+    const firstTask = tasks[0] ?? {};
+    const firstDescription = pickAliasedArgString(firstTask, TASK_DESCRIPTION_ALIAS_KEYS);
+    const promptFirstLine = pickAliasedArgString(firstTask, ['prompt']).trim().split(/\r?\n/)[0];
+    const taskDescription = (firstDescription.trim() || promptFirstLine || (opts.firstSubtaskDescription || '')).trim();
     if (taskDescription) {
       description.push(separator());
-      description.push({ text: taskDescription, tone: 'summary' });
+      description.push({ text: firstLine(taskDescription, 90), tone: 'summary' });
     }
     const count = tasks.length || opts.subtaskCount || 0;
     if (count > 1) params.push({ text: `×${count}`, tone: 'count' });
@@ -1625,6 +1873,7 @@ export function compactToolDisplay(
 
   const fallback = firstMappedString(args, [
     'query', 'pattern', 'url', 'command', 'path', 'file_path', 'name',
+    'title', 'topic', 'question', 'prompt',
   ]);
   if (fallback) {
     params.push({

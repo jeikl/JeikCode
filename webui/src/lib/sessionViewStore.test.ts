@@ -36,7 +36,18 @@ function snapshot(sessionId: string, bootId: string, rev: number): SessionViewSn
       },
     },
     steers: { revision: rev, value: { queue: [], queue_revision: rev, pending: [] } },
-    interactive: { revision: 0, value: null },
+    config: {
+      revision: rev,
+      value: {
+        provider: 'provider-a',
+        model: 'model-a',
+        reasoning_effort: 'high',
+        thinking_budget: 4096,
+        approval_mode: 'build',
+        global_mode: false,
+      },
+    },
+    interactive: { revision: 0, value: { pending: [] } },
     usage: { revision: 0, value: null },
   };
 }
@@ -116,6 +127,46 @@ test('revision gaps are reported while still applying the newer section value', 
   assert.equal(result.accepted, true);
   assert.equal(result.gap, true);
   assert.equal(store.get('s1')?.tasks.value.items.length, 0);
+});
+
+test('config and interactive sections ride the same revisioned stream', () => {
+  const store = new SessionViewStore();
+  store.applySnapshot(snapshot('s1', 'boot-a', 1));
+  const cfg = store.applyDelta({
+    session_id: 's1',
+    boot_id: 'boot-a',
+    rev: 2,
+    section: 'config',
+    section_revision: 2,
+    value: {
+      provider: 'p2',
+      model: 'm2',
+      reasoning_effort: 'low',
+      thinking_budget: 2048,
+      approval_mode: 'plan',
+      global_mode: true,
+    },
+  });
+  assert.equal(cfg.accepted, true);
+  assert.equal(store.get('s1')?.config.value.model, 'm2');
+  const interactive = store.applyDelta({
+    session_id: 's1',
+    boot_id: 'boot-a',
+    rev: 3,
+    section: 'interactive',
+    section_revision: 1,
+    value: {
+      pending: [
+        {
+          kind: 'permission_request',
+          request_id: 'ap-1',
+          payload: { type: 'permission_request', call_id: 'c1', tool_name: 'run_command' },
+        },
+      ],
+    },
+  });
+  assert.equal(interactive.accepted, true);
+  assert.equal(store.get('s1')?.interactive.value.pending.length, 1);
 });
 
 test('listeners are notified per session and unsubscribe cleanly', () => {

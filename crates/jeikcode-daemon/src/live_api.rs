@@ -1806,6 +1806,28 @@ async fn drive_prepared_chat_turn(
             );
             break None;
         };
+        // Keep the shared Session View Authority aligned with this /chat-owned
+        // runtime (interactive cards + model/provider switches).
+        crate::advance_runtime_interactive_for_event(&session_id, &ev);
+        match &ev {
+            CodingRuntimeEvent::ProviderChanged { provider, model } => {
+                crate::update_session_config_from_runtime(&session_id, provider, Some(model), None);
+            }
+            CodingRuntimeEvent::ModelSwitched {
+                provider,
+                model,
+                reasoning_effort,
+                ..
+            } => {
+                crate::update_session_config_from_runtime(
+                    &session_id,
+                    provider,
+                    Some(model),
+                    reasoning_effort.as_deref(),
+                );
+            }
+            _ => {}
+        }
         match ev {
             event @ CodingRuntimeEvent::Agent(_) => {
                 if let CodingRuntimeEvent::Agent(

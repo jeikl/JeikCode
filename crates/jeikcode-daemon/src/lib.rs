@@ -5793,6 +5793,268 @@ pub(crate) fn global_wire_frames() -> &'static tokio::sync::broadcast::Sender<Se
     })
 }
 
+/// Build the canonical session config view (provider/model/effort/approval mode)
+/// from durable metadata + draft slots + the live binding.
+fn build_session_config_view(
+    session_id: &str,
+) -> jeikcode_capabilities::session::view::SessionConfigView {
+    use jeikcode_capabilities::session::view::SessionConfigView;
+    let sid = session_id.trim();
+    let mut view = SessionConfigView::default();
+    if sid.is_empty() {
+        return view;
+    }
+    let resolved = crate::resolve_session_by_id(sid).ok().flatten();
+    let working_dir = crate::native_live::session_draft_working_dir(sid).or_else(|| {
+        resolved
+            .as_ref()
+            .map(|row| PathBuf::from(&row.meta.working_dir))
+    });
+    let meta = working_dir
+        .as_ref()
+        .and_then(|dir| NativeSessionManager::for_project(dir).read_meta(sid).ok());
+    let config = crate::api_config::load_config().ok();
+    let provider = meta
+        .as_ref()
+        .and_then(|m| m.preferred_model.clone())
+        .or_else(|| crate::native_live::get_session_draft_provider(sid))
+        .or_else(|| {
+            crate::native_live::binding()
+                .ok()
+                .filter(|binding| binding.session_id == sid)
+                .map(|binding| binding.provider)
+        })
+        .or_else(|| {
+            config
+                .as_ref()
+                .and_then(|cfg| cfg.effective_model_selection())
+        })
+        .unwrap_or_default();
+    let model = config
+        .as_ref()
+        .and_then(|cfg| cfg.resolve_model(Some(&provider)).ok())
+        .map(|resolved| resolved.model.clone())
+        .unwrap_or_else(|| provider.clone());
+    let (reasoning_effort, thinking_budget) = if let Some(meta) = meta.as_ref() {
+        (meta.reasoning_effort.clone(), meta.thinking_budget)
+    } else if let Some((effort, budget)) = crate::native_live::get_session_draft_effort(sid) {
+        (effort, budget)
+    } else {
+        let provider_config = config
+            .as_ref()
+            .and_then(|cfg| cfg.provider_config_for_selection(&provider));
+        (
+            provider_config
+                .as_ref()
+                .and_then(|provider| provider.reasoning_effort.clone()),
+            provider_config
+                .as_ref()
+                .and_then(|provider| provider.thinking_budget),
+        )
+    };
+    view.provider = provider;
+    view.model = model;
+    view.reasoning_effort = reasoning_effort;
+    view.thinking_budget = thinking_budget;
+    view.approval_mode = crate::live_api::live_display_approval_mode_wire(
+        sid,
+        meta.as_ref().and_then(|m| m.approval_mode.as_deref()),
+    );
+    view.global_mode = crate::live_api::live_global_mode_enabled();
+    view
+}
+
+/// Re-publish the session's canonical config view from ledgers/runtime state.
+pub fn sync_session_config_view(session_id: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let view = build_session_config_view(sid);
+    jeikcode_capabilities::session::view::global().set_config(sid, view);
+}
+
+/// Patch the config view from a runtime provider-switch event (ProviderChanged /
+/// ModelSwitched), including queued mid-turn switches that emit ModelSwitched.
+pub fn view_global_mode_enabled() -> bool {
+    crate::live_api::live_global_mode_enabled()
+}
+
+/// Patch the authority's approval-mode field for one session (called by TUI
+/// mode switches that use the process-level live mode path).
+pub fn update_session_config_approval_mode(session_id: &str, mode_wire: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let global_mode = crate::live_api::live_global_mode_enabled();
+    jeikcode_capabilities::session::view::global().update_config(sid, |config| {
+        config.approval_mode = mode_wire.to_string();
+        config.global_mode = global_mode;
+    });
+}
+
+/// Patch effort/budget in the authority config view (TUI Ctrl+T / `/effort`).
+pub fn update_session_config_effort(
+    session_id: &str,
+    reasoning_effort: Option<&str>,
+    thinking_budget: Option<u32>,
+) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    jeikcode_capabilities::session::view::global().update_config(sid, |config| {
+        config.reasoning_effort = reasoning_effort
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        config.thinking_budget = thinking_budget;
+    });
+}
+
+pub fn update_session_config_from_runtime(
+    session_id: &str,
+    provider: &str,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let model = model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let config = crate::api_config::load_config().ok()?;
+            config
+                .resolve_model(Some(provider))
+                .ok()
+                .map(|resolved| resolved.model.clone())
+        })
+        .unwrap_or_default();
+    let global_mode = crate::live_api::live_global_mode_enabled();
+    jeikcode_capabilities::session::view::global().update_config(sid, |config| {
+        if !provider.trim().is_empty() {
+            config.provider = provider.trim().to_string();
+        }
+        if !model.is_empty() {
+            config.model = model;
+        }
+        if let Some(effort) = reasoning_effort {
+            config.reasoning_effort = if effort.trim().is_empty() {
+                None
+            } else {
+                Some(effort.to_string())
+            };
+        }
+        config.global_mode = global_mode;
+    });
+}
+
+/// Publish a pending permission/question card into the shared view authority.
+pub fn publish_runtime_request_view(session_id: &str, request: &jeikcode_coding::RuntimeRequest) {
+    use jeikcode_capabilities::session::view::{global, InteractiveItemView};
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    if request.kind == jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND {
+        let mut payload = request.payload.clone();
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("type".into(), serde_json::json!("user_input_request"));
+            object.insert("session_id".into(), serde_json::json!(sid));
+            object.insert("request_id".into(), serde_json::json!(request.id));
+        }
+        global().upsert_interactive(sid, InteractiveItemView::user_input(request.id, payload));
+        return;
+    }
+    if request.kind == jeikcode_capabilities::tools::APPROVAL_KIND {
+        let approval_id = request
+            .payload
+            .get("approval_id")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| request.id.to_string());
+        let Ok(approval) = serde_json::from_value::<jeikcode_capabilities::tools::ApprovalRequest>(
+            request.payload.clone(),
+        ) else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "type": "permission_request",
+            "session_id": sid,
+            "approval_id": approval_id,
+            "runtime_request_id": request.id,
+            "tool_name": approval.tool,
+            "reason": "Requires approval",
+            "call_id": approval.call_id,
+            "arguments": approval.args,
+        });
+        global().upsert_interactive(sid, InteractiveItemView::permission(approval_id, payload));
+    }
+}
+
+/// Remove a resolved runtime request card from the shared view authority.
+pub(crate) fn resolve_runtime_request_view(session_id: &str, request_id: u64) {
+    jeikcode_capabilities::session::view::global().remove_interactive(
+        session_id.trim(),
+        None,
+        Some(request_id),
+    );
+}
+
+/// Drop a permission card once its tool call produced a result.
+pub(crate) fn clear_interactive_for_call_id(session_id: &str, call_id: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() || call_id.trim().is_empty() {
+        return;
+    }
+    let authority = jeikcode_capabilities::session::view::global();
+    let Some(snapshot) = authority.peek(sid) else {
+        return;
+    };
+    let approval_ids: Vec<String> = snapshot
+        .interactive
+        .value
+        .pending
+        .into_iter()
+        .filter(|item| {
+            item.kind == "permission_request"
+                && item
+                    .payload
+                    .get("call_id")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|id| id == call_id)
+        })
+        .map(|item| item.request_id)
+        .collect();
+    for approval_id in approval_ids {
+        authority.remove_interactive(sid, Some(&approval_id), None);
+    }
+}
+
+/// Keep interactive cards aligned with a raw runtime event (owner side).
+pub fn advance_runtime_interactive_for_event(
+    session_id: &str,
+    event: &jeikcode_coding::CodingRuntimeEvent,
+) {
+    match event {
+        jeikcode_coding::CodingRuntimeEvent::Request(request) => {
+            publish_runtime_request_view(session_id, request);
+        }
+        jeikcode_coding::CodingRuntimeEvent::TurnFinished(_)
+        | jeikcode_coding::CodingRuntimeEvent::RuntimeStopped(_) => {
+            jeikcode_capabilities::session::view::global().clear_interactive(session_id.trim());
+        }
+        _ => {}
+    }
+}
+
 /// Broadcast a model-config change to every instance. `session_id = None` means the
 /// new-session default model changed; `effort = None` means the event only carries a
 /// provider switch. `deferred` tells the UI the turn in flight keeps its assembled
@@ -5829,6 +6091,54 @@ pub(crate) fn publish_model_config_with_request(
 /// Broadcast an invalidation signal. No subscribers / lagged receivers are fine:
 /// the next invalidation (or a client's cold start) reconciles the state.
 pub(crate) fn publish_global(event: GlobalWireEvent) {
+    match &event {
+        GlobalWireEvent::ModelConfig {
+            session_id: Some(sid),
+            ..
+        } if !sid.trim().is_empty() => {
+            crate::sync_session_config_view(sid);
+        }
+        GlobalWireEvent::SessionMode { session_id, mode } => {
+            let authority = jeikcode_capabilities::session::view::global();
+            let global_mode = crate::live_api::live_global_mode_enabled();
+            match session_id {
+                Some(sid) if !sid.trim().is_empty() => {
+                    let mode = mode.clone();
+                    authority.update_config(sid.trim(), |config| {
+                        config.approval_mode = mode;
+                        config.global_mode = global_mode;
+                    });
+                }
+                None if global_mode => {
+                    for sid in authority.session_ids() {
+                        let mode = mode.clone();
+                        authority.update_config(&sid, |config| {
+                            config.approval_mode = mode;
+                            config.global_mode = true;
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        GlobalWireEvent::ModeGlobal { .. } => {
+            for sid in jeikcode_capabilities::session::view::global().session_ids() {
+                crate::sync_session_config_view(&sid);
+            }
+        }
+        GlobalWireEvent::ReviewResolved {
+            session_id,
+            approval_id,
+            request_id,
+        } => {
+            jeikcode_capabilities::session::view::global().remove_interactive(
+                session_id.trim(),
+                approval_id.as_deref(),
+                *request_id,
+            );
+        }
+        _ => {}
+    }
     if let GlobalWireEvent::Activity {
         session_id,
         running,
@@ -7176,22 +7486,57 @@ pub(crate) fn fanout_chat_events_for_session(
                 }
                 ChatEvent::PermissionRequest {
                     session_id,
+                    approval_id,
                     tool_name,
+                    reason,
                     call_id,
-                    ..
+                    arguments,
                 } => {
                     tracing::warn!(
                         tool = %tool_name,
                         call_id = %call_id,
                         "chat: PERMISSION REQUEST emitted (approval round-trip)"
                     );
+                    let payload = serde_json::json!({
+                        "type": "permission_request",
+                        "session_id": session_id,
+                        "approval_id": approval_id,
+                        "tool_name": tool_name,
+                        "reason": reason,
+                        "call_id": call_id,
+                        "arguments": arguments,
+                    });
+                    jeikcode_capabilities::session::view::global().upsert_interactive(
+                        session_id.trim(),
+                        jeikcode_capabilities::session::view::InteractiveItemView::permission(
+                            approval_id.clone(),
+                            payload,
+                        ),
+                    );
                     publish_global(GlobalWireEvent::ReviewAsked {
                         session_id: session_id.clone(),
                     });
                 }
-                ChatEvent::UserInputRequest { session_id, .. } => {
+                ChatEvent::UserInputRequest {
+                    session_id,
+                    request_id,
+                    payload,
+                } => {
                     tracing::warn!(
                         "chat: user_input_request emitted (model asked a structured question)"
+                    );
+                    let mut item_payload = payload.clone();
+                    if let Some(object) = item_payload.as_object_mut() {
+                        object.insert("type".into(), serde_json::json!("user_input_request"));
+                        object.insert("session_id".into(), serde_json::json!(session_id));
+                        object.insert("request_id".into(), serde_json::json!(request_id));
+                    }
+                    jeikcode_capabilities::session::view::global().upsert_interactive(
+                        session_id.trim(),
+                        jeikcode_capabilities::session::view::InteractiveItemView::user_input(
+                            *request_id,
+                            item_payload,
+                        ),
                     );
                     publish_global(GlobalWireEvent::ReviewAsked {
                         session_id: session_id.clone(),
@@ -7252,6 +7597,8 @@ pub(crate) fn fanout_chat_events_for_session(
                         stop_reason = ?stop_reason,
                         "chat: turn done"
                     );
+                    jeikcode_capabilities::session::view::global()
+                        .clear_interactive(session_id.trim());
                     if current_sid.is_none() {
                         current_sid = Some(session_id.clone());
                     }
@@ -7268,6 +7615,8 @@ pub(crate) fn fanout_chat_events_for_session(
                         tracing::info!("chat: turn stopped");
                     }
                     if let Some(sid) = current_sid.clone() {
+                        jeikcode_capabilities::session::view::global()
+                            .clear_interactive(sid.trim());
                         deferred_activity = Some(GlobalWireEvent::Activity {
                             session_id: sid,
                             running: false,
@@ -7280,6 +7629,9 @@ pub(crate) fn fanout_chat_events_for_session(
                     id, name, success, ..
                 } => {
                     tracing::info!(tool = %name, success, "chat: tool result");
+                    if let Some(sid) = current_sid.as_deref() {
+                        clear_interactive_for_call_id(sid, id);
+                    }
                     // shell 的 git 变更命令已执行完毕（关键节点）：向本项目全部会话广播一次
                     // Git 刷新；远端/引用类命令让客户端再按节流补一次 `git fetch`。
                     if let Some(intent) = pending_git.remove(id) {
@@ -8525,6 +8877,135 @@ fn extract_output_file_from_bash(command: &str) -> Option<String> {
     None
 }
 
+fn get_tool_arg_str(args: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let object = args.as_object()?;
+    for key in keys {
+        if let Some(text) = object.get(*key).and_then(|v| v.as_str()) {
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+        if let Some((_, value)) = object
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+        {
+            if let Some(text) = value.as_str() {
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn get_tool_arg_i64(args: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        let raw = args.get(*key).or_else(|| {
+            args.as_object().and_then(|object| {
+                object
+                    .iter()
+                    .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value)
+            })
+        });
+        if let Some(value) = raw {
+            if let Some(n) = value.as_i64() {
+                return Some(n);
+            }
+            if let Some(f) = value.as_f64() {
+                return Some(f as i64);
+            }
+            if let Some(s) = value.as_str() {
+                if let Ok(n) = s.trim().parse::<i64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn get_tool_arg_bool(args: &serde_json::Value, keys: &[&str]) -> bool {
+    for key in keys {
+        let raw = args.get(*key).or_else(|| {
+            args.as_object().and_then(|object| {
+                object
+                    .iter()
+                    .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value)
+            })
+        });
+        if let Some(value) = raw {
+            if let Some(b) = value.as_bool() {
+                if b {
+                    return true;
+                }
+            } else if let Some(s) = value.as_str() {
+                if matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn summarize_todo_update(value: &serde_json::Value) -> String {
+    let item_label = |item: &serde_json::Value| -> Option<String> {
+        if let Some(text) = item.as_str() {
+            if !text.trim().is_empty() {
+                return Some(text.trim().to_string());
+            }
+        }
+        [
+            "content",
+            "title",
+            "task",
+            "new_content",
+            "new_title",
+            "add",
+        ]
+        .iter()
+        .find_map(|key| {
+            item.get(*key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        })
+    };
+    let describe_one = |item: &serde_json::Value| -> String {
+        let id = item.get("id").and_then(|x| {
+            x.as_u64()
+                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+        });
+        let status = item
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        let label = item_label(item);
+        match (id, label, status) {
+            (Some(id), _, st) if !st.is_empty() => format!("#{id} → {st}"),
+            (Some(id), Some(label), _) => format!("#{id} {label}"),
+            (Some(id), None, _) => format!("#{id}"),
+            (None, Some(label), st) if !st.is_empty() => format!("{label} → {st}"),
+            (None, Some(label), _) => label,
+            (None, None, st) if !st.is_empty() => st.to_string(),
+            _ => String::new(),
+        }
+    };
+    if let Some(arr) = value.as_array() {
+        match arr.len() {
+            0 => String::new(),
+            1 => describe_one(&arr[0]),
+            n => format!("{n} updates"),
+        }
+    } else {
+        describe_one(value)
+    }
+}
+
 /// Format tool arguments for display (CLI style)
 fn format_tool_args(tool_name: &str, args_json: &str) -> String {
     let args: serde_json::Value = match serde_json::from_str(args_json) {
@@ -8534,57 +9015,80 @@ fn format_tool_args(tool_name: &str, args_json: &str) -> String {
 
     match tool_name {
         "read" | "read_file" => {
-            let path = args
-                .get("path")
-                .or_else(|| args.get("file_path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let short = short_path(path);
-            let mut s = short;
-            if let Some(offset) = args.get("offset").and_then(|v| v.as_u64()) {
-                if let Some(limit) = args.get("limit").and_then(|v| v.as_u64()) {
-                    s.push_str(&format!(" L{}-{}", offset, offset + limit));
+            let path = get_tool_arg_str(&args, &["path", "file_path", "filePath", "filename"])
+                .unwrap_or_default();
+            let mut s = short_path(&path);
+            if let Some(keyword) = get_tool_arg_str(
+                &args,
+                &[
+                    "keyword",
+                    "keywords",
+                    "keystring",
+                    "key_string",
+                    "key_word",
+                    "KeyString",
+                    "focus",
+                    "anchor",
+                    "query",
+                ],
+            )
+            .filter(|kw| !kw.trim().is_empty())
+            {
+                let kw: String = keyword.trim().chars().take(40).collect();
+                return format!("{s} (keyword: {kw})");
+            }
+            let offset = get_tool_arg_i64(&args, &["offset"]);
+            let limit = get_tool_arg_i64(&args, &["limit"]);
+            match (offset, limit) {
+                (Some(off), Some(lim)) if off >= 0 && lim > 0 => {
+                    s.push_str(&format!(" L{}-{}", off, off + lim));
                 }
+                (Some(off), _) if off < 0 => s.push_str(&format!(" L{off}")),
+                (Some(off), _) => s.push_str(&format!(" L{off}+")),
+                (None, Some(lim)) if lim > 0 => s.push_str(&format!(" L1-{lim}")),
+                _ => {}
             }
             s
         }
         "write" | "write_file" | "create_file" => {
-            let path = args
-                .get("path")
-                .or_else(|| args.get("file_path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let path = get_tool_arg_str(&args, &["path", "file_path", "filePath", "filename"])
+                .unwrap_or_default();
             let size = args
                 .get("content")
                 .and_then(|v| v.as_str())
                 .map(|s| s.len())
                 .unwrap_or(0);
-            format!("{} ({} bytes)", short_path(path), size)
+            format!("{} ({} bytes)", short_path(&path), size)
         }
         "edit" | "edit_file" => {
-            let path = args
-                .get("path")
-                .or_else(|| args.get("file_path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            short_path(path)
+            let path = get_tool_arg_str(
+                &args,
+                &["path", "file_path", "target_file", "filePath", "filename"],
+            )
+            .unwrap_or_default();
+            let mut detail = short_path(&path);
+            if let Some(count) = args
+                .get("edits")
+                .and_then(|e| e.as_array())
+                .map(|a| a.len())
+            {
+                if count > 1 {
+                    detail.push_str(&format!(" ×{count}"));
+                }
+            }
+            detail
         }
         "bash" | "run_command" => {
-            let cmd = args
-                .get("command")
-                .or_else(|| args.get("cmd"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let cmd = jeikcode_capabilities::shell_names::extract_shell_command_value(&args)
+                .unwrap_or_default();
             let shown = if cmd.chars().count() > 80 {
                 format!("{}...", cmd.chars().take(77).collect::<String>())
             } else {
-                cmd.to_string()
+                cmd
             };
-            let summary = args
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let summary = jeikcode_capabilities::shell_names::extract_shell_summary_value(&args)
+                .unwrap_or_default();
+            let summary = summary.trim();
             if summary.is_empty() {
                 format!("`{shown}`")
             } else {
@@ -8598,19 +9102,171 @@ fn format_tool_args(tool_name: &str, args_json: &str) -> String {
         }
         "task" => {
             if let Some(tasks) = args.get("tasks").and_then(|t| t.as_array()) {
-                format!("{} subtask(s)", tasks.len())
+                if tasks.len() == 1 {
+                    let first = &tasks[0];
+                    let label = ["description", "desc", "name", "title"]
+                        .iter()
+                        .find_map(|key| {
+                            first
+                                .get(*key)
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.trim().to_string())
+                        })
+                        .or_else(|| {
+                            first
+                                .get("prompt")
+                                .and_then(|v| v.as_str())
+                                .and_then(|p| p.lines().next())
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                        })
+                        .unwrap_or_default();
+                    let label: String = label.chars().take(60).collect();
+                    if label.is_empty() {
+                        "1 subtask".to_string()
+                    } else {
+                        format!("1 subtask: {label}")
+                    }
+                } else {
+                    format!("{} subtask(s)", tasks.len())
+                }
             } else {
                 "subtask".to_string()
             }
         }
         "grep" => {
-            let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            format!("\"{}\" in {}", pattern, short_path(path))
+            let pattern = get_tool_arg_str(&args, &["pattern"]).unwrap_or_default();
+            let path = get_tool_arg_str(&args, &["path", "file_path", "dir", "directory"])
+                .unwrap_or_else(|| ".".to_string());
+            let mut detail = format!("\"{}\" in {}", pattern, short_path(&path));
+            if let Some(glob) = get_tool_arg_str(&args, &["glob"]).filter(|g| !g.is_empty()) {
+                detail.push_str(&format!(" [{}]", glob));
+            }
+            if get_tool_arg_bool(&args, &["is_regex", "regex"]) {
+                detail.push_str(" regex");
+            }
+            if get_tool_arg_bool(&args, &["case_insensitive", "ignore_case", "i", "-i"]) {
+                detail.push_str(" -i");
+            }
+            if get_tool_arg_bool(&args, &["word_match", "whole_word", "word", "-w"]) {
+                detail.push_str(" -w");
+            }
+            if let Some(offset) = get_tool_arg_i64(&args, &["offset"]) {
+                if offset > 0 {
+                    detail.push_str(&format!(" offset {offset}"));
+                }
+            }
+            detail
         }
         "glob" => {
-            let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-            format!("\"{}\"", pattern)
+            let pattern = get_tool_arg_str(&args, &["pattern"]).unwrap_or_default();
+            let path = get_tool_arg_str(&args, &["path", "dir", "directory"]).unwrap_or_default();
+            if path.is_empty() || path == "." {
+                format!("\"{}\"", pattern)
+            } else {
+                format!("\"{}\" in {}", pattern, short_path(&path))
+            }
+        }
+        "task_ctl" | "taskctl" => {
+            let action = get_tool_arg_str(&args, &["action"]).unwrap_or_default();
+            let task_id = get_tool_arg_str(&args, &["task_id", "id"]).unwrap_or_default();
+            let reason = get_tool_arg_str(&args, &["reason"]).unwrap_or_default();
+            let mut detail = if task_id.is_empty() {
+                action
+            } else {
+                format!("{} {task_id}", action.trim())
+            };
+            if !reason.trim().is_empty() {
+                detail.push_str(&format!(" — {}", reason.trim()));
+            }
+            detail.trim().to_string()
+        }
+        "todo_write" | "todowrite" | "todo" => {
+            if let Some(plan) = args.get("plan").and_then(|p| p.as_array()) {
+                let mut detail = match plan.len() {
+                    0 => "0 tasks".to_string(),
+                    1 => "1 task".to_string(),
+                    n => format!("{n} tasks"),
+                };
+                if let Some(update) = args.get("update").or_else(|| args.get("updates")) {
+                    let summary = summarize_todo_update(update);
+                    if !summary.is_empty() {
+                        detail.push_str(&format!(" · {summary}"));
+                    }
+                }
+                detail
+            } else if let Some(update) = args.get("update").or_else(|| args.get("updates")) {
+                summarize_todo_update(update)
+            } else if let Some(todos) = args.get("todos").and_then(|t| t.as_array()) {
+                match todos.len() {
+                    0 => "0 tasks".to_string(),
+                    1 => "1 task".to_string(),
+                    n => format!("{n} tasks"),
+                }
+            } else if let Some(actions) = args.get("actions").and_then(|t| t.as_array()) {
+                match actions.len() {
+                    0 => String::new(),
+                    1 => summarize_todo_update(&actions[0]),
+                    n => format!("{n} actions"),
+                }
+            } else {
+                summarize_todo_update(&args)
+            }
+        }
+        "request_user_input" => {
+            let first = args
+                .get("questions")
+                .and_then(|q| q.as_array())
+                .and_then(|a| a.first())
+                .unwrap_or(&args);
+            let header = first.get("header").and_then(|v| v.as_str()).unwrap_or("");
+            let question = first.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            let mut detail = match (header.trim().is_empty(), question.trim().is_empty()) {
+                (false, false) => format!("{}: {}", header.trim(), question.trim()),
+                (false, true) => header.trim().to_string(),
+                (true, false) => question.trim().to_string(),
+                _ => String::new(),
+            };
+            let count = args
+                .get("questions")
+                .and_then(|q| q.as_array())
+                .map_or(0, |a| a.len());
+            if count > 1 {
+                detail = format!("{detail} ×{count}");
+            }
+            detail
+        }
+        "jeikcode_config" | "jeikcode_config_guide" | "jeikcode_config_reload" => {
+            let action = get_tool_arg_str(&args, &["action", "actions"]).unwrap_or_else(|| {
+                if args.get("topic").is_some() {
+                    "guide".to_string()
+                } else {
+                    String::new()
+                }
+            });
+            let topic = get_tool_arg_str(&args, &["topic"]).unwrap_or_default();
+            let lang = get_tool_arg_str(&args, &["lang", "language", "locale"]).unwrap_or_default();
+            let mut parts = Vec::new();
+            if !action.is_empty() {
+                parts.push(action);
+            }
+            if !topic.is_empty() {
+                parts.push(topic);
+            }
+            if !lang.is_empty() {
+                parts.push(format!("({lang})"));
+            }
+            parts.join(" ")
+        }
+        "report_finding" => {
+            let priority = get_tool_arg_str(&args, &["priority"]).unwrap_or_default();
+            let title = get_tool_arg_str(&args, &["title"]).unwrap_or_default();
+            if title.is_empty() {
+                priority
+            } else {
+                format!("{priority} {title}").trim().to_string()
+            }
         }
         "web_search" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -8618,7 +9274,19 @@ fn format_tool_args(tool_name: &str, args_json: &str) -> String {
         }
         "web_fetch" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            url.to_string()
+            match args.get("format").and_then(|v| v.as_str()) {
+                Some(format)
+                    if !format.trim().is_empty() && !format.eq_ignore_ascii_case("text") =>
+                {
+                    let lower = format.trim().to_ascii_lowercase();
+                    if lower == "markdown" || lower == "md" {
+                        format!("{url} (markdown)")
+                    } else {
+                        url.to_string()
+                    }
+                }
+                _ => url.to_string(),
+            }
         }
         _ => {
             if let Some(obj) = args.as_object() {
@@ -10409,11 +11077,45 @@ struct SessionViewQuery {
 async fn seed_session_view_from_state(state: &AppState, session_id: &str) {
     jeikcode_capabilities::session::view::publish_todo_snapshot(session_id);
     jeikcode_capabilities::session::view::publish_tasks_snapshot(session_id);
+    crate::sync_session_config_view(session_id);
     {
         let _claim_guard = queue_claim_lock_for_session(session_id).lock().await;
         ensure_session_queue_loaded(session_id).await;
     }
     refresh_session_view_steers(session_id).await;
+    let (_active, permission_json, user_input_json) =
+        collect_session_pending_interactive(state, session_id).await;
+    let mut pending = Vec::new();
+    if let Some(payload) = permission_json.filter(|payload| !payload.is_null()) {
+        let approval_id = payload
+            .get("approval_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !approval_id.is_empty() {
+            pending.push(
+                jeikcode_capabilities::session::view::InteractiveItemView::permission(
+                    approval_id,
+                    payload,
+                ),
+            );
+        }
+    }
+    if let Some(payload) = user_input_json.filter(|payload| !payload.is_null()) {
+        let request_id = payload
+            .get("request_id")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        pending.push(
+            jeikcode_capabilities::session::view::InteractiveItemView::user_input(
+                request_id, payload,
+            ),
+        );
+    }
+    jeikcode_capabilities::session::view::global().set_interactive(
+        session_id,
+        jeikcode_capabilities::session::view::InteractiveView { pending },
+    );
     let (chat_active, chat_status, chat_started_at) = state
         .active_chats
         .runtime_status_for_session(session_id)
@@ -20025,23 +20727,66 @@ impl ChatRuntimeProjector {
 
         match event {
             CodingRuntimeEvent::Agent(event) => {
-                self.project_agent_with_switch(event, permission_session_id)
+                let events = self.project_agent_with_switch(event, permission_session_id);
+                for event in &events {
+                    if let ChatEvent::TokenUsage {
+                        prompt,
+                        completion,
+                        total,
+                        cached,
+                        ttft_ms,
+                        output_tps,
+                        ..
+                    } = event
+                    {
+                        jeikcode_capabilities::session::view::global().merge_usage(
+                            permission_session_id,
+                            serde_json::json!({
+                                "prompt": prompt,
+                                "completion": completion,
+                                "total": total,
+                                "cached": cached,
+                                "ttft_ms": ttft_ms,
+                                "output_tps": output_tps,
+                            }),
+                        );
+                    }
+                }
+                events
             }
             CodingRuntimeEvent::ContextBreakdown {
                 request_id,
                 breakdown,
-            } => vec![ChatEvent::ContextBreakdown {
-                prompt: breakdown.prompt,
-                system_prompt: breakdown.system_prompt,
-                user_prompt: breakdown.user_prompt,
-                tool_defs: breakdown.tool_defs,
-                user_request: breakdown.user_request,
-                model_output: breakdown.model_output,
-                tool_result: breakdown.tool_result,
-                cold_summary: breakdown.cold_summary,
-                other: breakdown.other,
-                request_id: Some(request_id),
-            }],
+            } => {
+                jeikcode_capabilities::session::view::global().merge_usage(
+                    permission_session_id,
+                    serde_json::json!({
+                        "context": {
+                            "prompt": breakdown.prompt,
+                            "system_prompt": breakdown.system_prompt,
+                            "user_prompt": breakdown.user_prompt,
+                            "tool_defs": breakdown.tool_defs,
+                            "user_request": breakdown.user_request,
+                            "model_output": breakdown.model_output,
+                            "tool_result": breakdown.tool_result,
+                            "cold_summary": breakdown.cold_summary,
+                            "other": breakdown.other,
+                        }
+                    }),
+                );
+                vec![ChatEvent::ContextBreakdown {
+                    prompt: breakdown.prompt,
+                    system_prompt: breakdown.system_prompt,
+                    user_prompt: breakdown.user_prompt,
+                    tool_defs: breakdown.tool_defs,
+                    user_request: breakdown.user_request,
+                    model_output: breakdown.model_output,
+                    tool_result: breakdown.tool_result,
+                    cold_summary: breakdown.cold_summary,
+                    other: breakdown.other,
+                    request_id: Some(request_id),
+                }]
+            }
             CodingRuntimeEvent::ModelSwitched {
                 provider,
                 model,
@@ -27712,34 +28457,24 @@ struct ChatPendingQuery {
 ///
 /// Returns the latest unanswered permission and/or user-input prompt from the
 /// active turn's replay log (null when idle or already resolved).
-async fn chat_pending(
-    State(state): State<AppState>,
-    axum::extract::Query(q): axum::extract::Query<ChatPendingQuery>,
-) -> impl IntoResponse {
-    let session_id = q.session_id.trim().to_string();
-    if session_id.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "success": false,
-                "error": "session_id is required",
-            })),
-        )
-            .into_response();
-    }
+/// Reconstruct pending permission / user-input cards for a session from either
+/// an active `/chat` operation or the shared-runtime registry journal.
+async fn collect_session_pending_interactive(
+    state: &AppState,
+    session_id: &str,
+) -> (bool, Option<serde_json::Value>, Option<serde_json::Value>) {
     let mut active = state
         .active_chats
         .active_session_ids()
         .await
         .iter()
-        .any(|id| id == &session_id);
-    let (mut permission, mut user_input) =
-        state.active_chats.pending_interactive(&session_id).await;
+        .any(|id| id == session_id);
+    let (mut permission, mut user_input) = state.active_chats.pending_interactive(session_id).await;
     // A TUI / shared-runtime turn has no ActiveChatOperation. Reconstruct its
     // pending interactive cards from the registry journal so a WebUI refresh or
     // mid-approval open still restores the exact prompt.
     if !active {
-        if let Some(handle) = crate::native_live::existing_runner_handle(&session_id) {
+        if let Some(handle) = crate::native_live::existing_runner_handle(session_id) {
             if registry_watch_turn_active(&handle) {
                 active = true;
                 let reg =
@@ -27747,9 +28482,10 @@ async fn chat_pending(
                 let mut projector = ChatRuntimeProjector::default();
                 let mut events = Vec::new();
                 let mut seq = 0u64;
-                for sequenced in reg.replay_events(&session_id) {
+                let sid_string = session_id.to_string();
+                for sequenced in reg.replay_events(&sid_string) {
                     for event in
-                        project_registry_event_to_chat(&mut projector, &session_id, sequenced)
+                        project_registry_event_to_chat(&mut projector, session_id, sequenced)
                     {
                         seq = seq.saturating_add(1);
                         events.push((seq, event));
@@ -27764,7 +28500,7 @@ async fn chat_pending(
     }
     // Auto never parks on tool approval. A leftover pending_permission.json from
     // Build must not resurrect a ghost card after the user switched to Auto.
-    let auto_mode = live_api::live_session_approval_mode_async(Some(&session_id)).await
+    let auto_mode = live_api::live_session_approval_mode_async(Some(session_id)).await
         == crate::approval_mode::ApprovalMode::Auto;
     let mut permission_json = if auto_mode {
         None
@@ -27799,12 +28535,12 @@ async fn chat_pending(
     {
         if let Some(pending) =
             jeikcode_capabilities::session::SessionManager::load_pending_permission_any_project(
-                &session_id,
+                session_id,
             )
         {
             let stale = state
                 .active_chats
-                .replay_resolves_call(&session_id, &pending.call_id)
+                .replay_resolves_call(session_id, &pending.call_id)
                 .await;
             if !stale {
                 permission_json = Some(serde_json::json!({
@@ -27835,6 +28571,26 @@ async fn chat_pending(
         }
         _ => serde_json::Value::Null,
     });
+    (active, permission_json, user_input_json)
+}
+
+async fn chat_pending(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<ChatPendingQuery>,
+) -> impl IntoResponse {
+    let session_id = q.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session_id is required",
+            })),
+        )
+            .into_response();
+    }
+    let (active, permission_json, user_input_json) =
+        collect_session_pending_interactive(&state, &session_id).await;
     Json(serde_json::json!({
         "success": true,
         "active": active,
@@ -38354,6 +39110,113 @@ mod channel_mode_tests {
         // 6. task
         let task_args = r#"{"tasks":[{"description":"sub1"},{"description":"sub2"}]}"#;
         assert_eq!(format_tool_args("task", task_args), "2 subtask(s)");
+
+        // 7. modern schemas + backend compatibility aliases
+        assert_eq!(
+            format_tool_args(
+                "run_command",
+                r#"{"CommandLine":"git status","decripiton":"看工作区"}"#
+            ),
+            "看工作区 — `git status`"
+        );
+        assert_eq!(
+            format_tool_args("read", r#"{"path":"src/main.rs","keywords":"fn main"}"#),
+            "src/main.rs (keyword: fn main)"
+        );
+        assert_eq!(
+            format_tool_args(
+                "edit",
+                r#"{"target_file":"src/lib.rs","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}"#
+            ),
+            "src/lib.rs ×2"
+        );
+        assert_eq!(
+            format_tool_args(
+                "todo_write",
+                r#"{"plan":[{"content":"a"},{"content":"b"}]}"#
+            ),
+            "2 tasks"
+        );
+        assert_eq!(
+            format_tool_args(
+                "task_ctl",
+                r#"{"action":"kill","task_id":"job_1","reason":"stuck"}"#
+            ),
+            "kill job_1 — stuck"
+        );
+        assert_eq!(
+            format_tool_args(
+                "request_user_input",
+                r#"{"header":"Pick","question":"Red or blue?","mode":"single","options":[{"label":"Red"}]}"#
+            ),
+            "Pick: Red or blue?"
+        );
+        assert_eq!(
+            format_tool_args(
+                "jeikcode_config",
+                r#"{"actions":"guide","topic":"models","language":"zh"}"#
+            ),
+            "guide models (zh)"
+        );
+        assert_eq!(
+            format_tool_args(
+                "report_finding",
+                r#"{"title":"fix: x","priority":"P1","file_path":"a.rs"}"#
+            ),
+            "P1 fix: x"
+        );
+    }
+
+    #[test]
+    fn session_view_authority_tracks_config_and_interactive_cards() {
+        use jeikcode_capabilities::session::view::global;
+        let sid = format!("view-authority-{}", uuid::Uuid::new_v4());
+        update_session_config_from_runtime(&sid, "provider-a", Some("model-a"), Some("high"));
+        update_session_config_approval_mode(&sid, "plan");
+        let snap = global().snapshot(&sid);
+        assert_eq!(snap.config.value.provider, "provider-a");
+        assert_eq!(snap.config.value.model, "model-a");
+        assert_eq!(snap.config.value.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(snap.config.value.approval_mode, "plan");
+
+        let request = jeikcode_coding::RuntimeRequest {
+            id: 77,
+            kind: jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND.into(),
+            payload: serde_json::json!({
+                "questions": [{ "header": "Pick", "question": "Red or blue?", "mode": "single", "options": [{ "label": "Red" }] }]
+            }),
+            snapshot: None,
+        };
+        publish_runtime_request_view(&sid, &request);
+        let snap = global().snapshot(&sid);
+        assert_eq!(snap.interactive.value.pending.len(), 1);
+        assert_eq!(snap.interactive.value.pending[0].kind, "user_input_request");
+        assert_eq!(snap.interactive.value.pending[0].request_id, "77");
+        resolve_runtime_request_view(&sid, 77);
+        assert!(global().snapshot(&sid).interactive.value.pending.is_empty());
+
+        let approval = jeikcode_coding::RuntimeRequest {
+            id: 88,
+            kind: jeikcode_capabilities::tools::APPROVAL_KIND.into(),
+            payload: serde_json::json!({
+                "approval_id": "ap-88",
+                "tool": "run_command",
+                "args": "{\"command\":\"ls\"}",
+                "call_id": "call-88"
+            }),
+            snapshot: None,
+        };
+        publish_runtime_request_view(&sid, &approval);
+        let snap = global().snapshot(&sid);
+        assert_eq!(snap.interactive.value.pending.len(), 1);
+        assert_eq!(snap.interactive.value.pending[0].request_id, "ap-88");
+        assert_eq!(
+            snap.interactive.value.pending[0].payload["runtime_request_id"],
+            88
+        );
+        clear_interactive_for_call_id(&sid, "call-88");
+        assert!(global().snapshot(&sid).interactive.value.pending.is_empty());
+        global().clear_session(&sid);
     }
 
     #[test]

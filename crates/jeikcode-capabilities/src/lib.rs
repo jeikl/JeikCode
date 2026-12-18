@@ -154,7 +154,7 @@ pub(crate) mod call_signals;
 pub mod argument_repair;
 
 #[cfg(any(feature = "tools", feature = "provider", feature = "session"))]
-mod shell_names;
+pub mod shell_names;
 #[cfg(any(feature = "tools", feature = "provider", feature = "session"))]
 pub(crate) use shell_names::is_shell_tool_name;
 

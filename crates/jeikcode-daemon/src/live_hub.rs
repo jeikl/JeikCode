@@ -1614,20 +1614,51 @@ impl LiveViewHub {
                 let current = state.binding.as_mut().expect("binding checked above");
                 current.identity.working_dir = working_dir.clone();
             }
-            CodingRuntimeEvent::ProviderChanged { provider, .. } => {
-                let current = state.binding.as_mut().expect("binding checked above");
-                if current.identity.provider != *provider {
-                    current.identity.provider_fingerprint.clear();
+            CodingRuntimeEvent::ProviderChanged { provider, model } => {
+                {
+                    let current = state.binding.as_mut().expect("binding checked above");
+                    if current.identity.provider != *provider {
+                        current.identity.provider_fingerprint.clear();
+                    }
+                    current.identity.provider = provider.clone();
                 }
-                current.identity.provider = provider.clone();
+                let sid = state
+                    .execution_session_id()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| binding.session_id.clone());
+                crate::update_session_config_from_runtime(&sid, provider, Some(model), None);
             }
-            CodingRuntimeEvent::ModelSwitched { provider, .. } => {
-                let current = state.binding.as_mut().expect("binding checked above");
-                // 运行时热切换（含同模型切换思考等级）已生效，清空旧指纹确保后续切回也能重新构建。
-                current.identity.provider_fingerprint.clear();
-                current.identity.provider = provider.clone();
+            CodingRuntimeEvent::ModelSwitched {
+                provider,
+                model,
+                reasoning_effort,
+                ..
+            } => {
+                {
+                    let current = state.binding.as_mut().expect("binding checked above");
+                    // 运行时热切换（含同模型切换思考等级）已生效，清空旧指纹确保后续切回也能重新构建。
+                    current.identity.provider_fingerprint.clear();
+                    current.identity.provider = provider.clone();
+                }
+                let sid = state
+                    .execution_session_id()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| binding.session_id.clone());
+                crate::update_session_config_from_runtime(
+                    &sid,
+                    provider,
+                    Some(model),
+                    reasoning_effort.as_deref(),
+                );
             }
             _ => {}
+        }
+        {
+            let execution_sid = state
+                .execution_session_id()
+                .map(str::to_string)
+                .unwrap_or_else(|| binding.session_id.clone());
+            crate::advance_runtime_interactive_for_event(&execution_sid, &event);
         }
         // 权威运行态推送：live 回合的开始/结束与 `/loop`·`/goal` 控制器变化都会
         // 立即广播，WebUI 只需听事件，不再轮询 `/chat/active` 猜状态。

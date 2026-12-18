@@ -781,6 +781,9 @@ pub async fn run(
         // revision as observed here. The config passed into `run` was loaded
         // earlier, so another process may have committed between those reads.
         observed_config_revision: None,
+        authority_session_config: None,
+        authority_session_interactive: None,
+        authority_interactive_request_id: None,
         pending_provider_reload: None,
         pending_provider_projection: None,
         // Reconcile authentication against the runtime after startup. Keeping

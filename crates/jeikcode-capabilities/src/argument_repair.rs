@@ -285,20 +285,54 @@ fn repair_and_route_shell_args(tool_name: &str, args: &str) -> String {
     };
     let mut changed = false;
 
-    // 1. 协议无关/跨平台的命令字段自愈（兼容 cmd 别名）。别名集合定义在 `shell_names`，
-    //    与门禁/策略共用同一真源，新增别名时只需改一处，杜绝多处硬编码漂移。
+    // 1. 协议无关/跨平台的命令字段自愈（兼容 cmd / CommandLine / Command 等别名）。
+    //    别名集合定义在 `shell_names`，与门禁/策略/展示共用同一真源。
     if !object.contains_key(crate::shell_names::SHELL_COMMAND_KEY) {
-        for alias in crate::shell_names::SHELL_COMMAND_ALIASES {
-            if let Some(cmd) = object.get(*alias).and_then(serde_json::Value::as_str) {
-                let cmd = cmd.to_string();
-                object.remove(*alias);
-                object.insert(
-                    crate::shell_names::SHELL_COMMAND_KEY.into(),
-                    serde_json::Value::String(cmd),
-                );
-                changed = true;
-                break;
+        let candidates = std::iter::once(crate::shell_names::SHELL_COMMAND_KEY)
+            .chain(crate::shell_names::SHELL_COMMAND_ALIASES.iter().copied());
+        let mut found: Option<(String, String)> = None;
+        'command_alias: for candidate in candidates {
+            for (key, value) in object.iter() {
+                if key != crate::shell_names::SHELL_COMMAND_KEY
+                    && key.eq_ignore_ascii_case(candidate)
+                    && value.is_string()
+                {
+                    if let Some(cmd) = value.as_str() {
+                        found = Some((key.clone(), cmd.to_string()));
+                        break 'command_alias;
+                    }
+                }
             }
+        }
+        if let Some((key, cmd)) = found {
+            object.remove(&key);
+            object.insert(
+                crate::shell_names::SHELL_COMMAND_KEY.into(),
+                serde_json::Value::String(cmd),
+            );
+            changed = true;
+        }
+    }
+
+    // 1b. summary 兼容别名（含常见拼写错误 decripiton / description）归一化。
+    //     仅当 canonical `summary` 缺失时提升别名，已有 summary 时保持原样。
+    let has_summary = object
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(crate::shell_names::SHELL_SUMMARY_KEY));
+    if !has_summary {
+        let mut found_summary: Option<(String, serde_json::Value)> = None;
+        'summary_aliases: for alias in crate::shell_names::SHELL_SUMMARY_ALIASES {
+            for (key, value) in object.iter() {
+                if key.eq_ignore_ascii_case(alias) && value.is_string() {
+                    found_summary = Some((key.clone(), value.clone()));
+                    break 'summary_aliases;
+                }
+            }
+        }
+        if let Some((key, value)) = found_summary {
+            object.remove(&key);
+            object.insert(crate::shell_names::SHELL_SUMMARY_KEY.into(), value);
+            changed = true;
         }
     }
 
@@ -2847,6 +2881,25 @@ mod tests {
     fn shell_repair_does_not_promote_description_to_command() {
         let input = r#"{"description":"Run: git status -s","summary":"看工作区"}"#;
         assert_eq!(repair_and_route_shell_args("run_command", input), input);
+    }
+
+    #[test]
+    fn shell_repair_normalizes_command_and_summary_aliases() {
+        let input = r#"{"CommandLine":"cargo check","decripiton":"确认编译"}"#;
+        let out = repair_and_route_shell_args("run_command", input);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["command"], "cargo check");
+        assert_eq!(value["summary"], "确认编译");
+        assert!(value.get("CommandLine").is_none());
+        assert!(value.get("decripiton").is_none());
+
+        let lower = r#"{"commandline":"git status","description":"看工作区"}"#;
+        let out = repair_and_route_shell_args("run_command", lower);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["command"], "git status");
+        assert_eq!(value["summary"], "看工作区");
+        assert!(value.get("commandline").is_none());
+        assert!(value.get("description").is_none());
     }
 
     #[test]

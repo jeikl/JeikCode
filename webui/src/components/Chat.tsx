@@ -2682,9 +2682,22 @@ export function Chat({
 
   /** Track last applied per-section revisions so unrelated deltas stay cheap. */
   const viewAppliedSectionsRef = useRef<
-    Map<string, { boot: string; todos: number; tasks: number; steers: number; activity: number }>
+    Map<
+      string,
+      {
+        boot: string;
+        todos: number;
+        tasks: number;
+        steers: number;
+        config: number;
+        interactive: number;
+        activity: number;
+      }
+    >
   >(new Map());
   const lastViewActivityStatusRef = useRef<Map<string, string>>(new Map());
+  const authorityPermissionCallIdRef = useRef<Map<string, string>>(new Map());
+  const authorityUserInputIdRef = useRef<Map<string, number>>(new Map());
 
   function applyAuthorityTodos(sessionIdArg: string, view: SessionViewSnapshot['todos']['value'], bootId: string, epochChanged: boolean) {
     if (epochChanged) {
@@ -2703,6 +2716,109 @@ export function Chat({
     // Reuse the existing authoritative snapshot path: it handles revision
     // arbitration, empty-board close, epoch bump and cache persistence.
     applyAuthoritativeTodos(sessionIdArg, items, undefined, view.revision, undefined);
+  }
+
+  function applyAuthoritySessionConfig(
+    sid: string,
+    config: SessionViewSnapshot['config']['value'],
+  ) {
+    const isActive = activeIdRef.current === sid;
+    const hash =
+      projectHashBySessionRef.current.get(sid) ??
+      (isActive ? viewedProjectHashRef.current : null);
+    if (config.provider) {
+      const knownProvider =
+        providerCacheRef.current.get(providerCacheKey(sid)) ??
+        (isActive ? providerRef.current : null);
+      if (config.provider !== knownProvider) {
+        providerCacheRef.current.set(providerCacheKey(sid), config.provider);
+        if (hash) updateSessionCacheMeta(hash, sid, { preferredModel: config.provider });
+        if (isActive) {
+          setProvider(config.provider);
+          providerPinnedRef.current = true;
+        }
+      }
+    }
+    const effort = config.reasoning_effort ?? null;
+    const budget = config.thinking_budget ?? null;
+    const knownEffort = effortCacheRef.current.get(sid);
+    if (!knownEffort || knownEffort.effort !== effort || knownEffort.budget !== budget) {
+      effortCacheRef.current.set(sid, { effort, budget });
+      if (hash) updateSessionCacheMeta(hash, sid, { reasoningEffort: effort, thinkingBudget: budget });
+      if (isActive) {
+        setSessionEffort(effort);
+        setSessionBudget(budget);
+      }
+    }
+    const normalizedMode = String(config.approval_mode || '').trim().toLowerCase();
+    const mode: ApprovalMode | null =
+      normalizedMode === 'build' ||
+      normalizedMode === 'accept_edits' ||
+      normalizedMode === 'bypass' ||
+      normalizedMode === 'plan'
+        ? (normalizedMode as ApprovalMode)
+        : null;
+    if (config.global_mode !== globalModeRef.current) {
+      globalModeRef.current = config.global_mode;
+      setGlobalModeEnabled(config.global_mode);
+    }
+    if (mode) {
+      const key = modeCacheKey(sid);
+      if (!config.global_mode) modeCacheRef.current.set(sid, mode);
+      if (isActive) {
+        if (nativeModeRef.current !== mode || modeState.confirmedMode !== mode) {
+          nativeModeRef.current = mode;
+          setModeState(initModeState(mode));
+        }
+      } else if (modeCacheRef.current.get(key) !== mode) {
+        modeCacheRef.current.set(key, mode);
+      }
+    }
+  }
+
+  function applyAuthorityInteractive(
+    sid: string,
+    view: SessionViewSnapshot['interactive']['value'],
+  ) {
+    if (activeIdRef.current !== sid) return;
+    const pending = Array.isArray(view?.pending) ? view.pending : [];
+    const permissionItem = pending.find((item) => item.kind === 'permission_request');
+    const previousCallId = authorityPermissionCallIdRef.current.get(sid) ?? null;
+    if (permissionItem) {
+      const payload = permissionItem.payload as unknown as PermissionRequestEvent;
+      const callId = typeof payload?.call_id === 'string' ? payload.call_id : '';
+      if (callId && callId !== previousCallId) {
+        if (
+          nativeModeRef.current === 'bypass' ||
+          modeState.confirmedMode === 'bypass' ||
+          transcriptToolCallIsResolved(messagesRef.current, callId)
+        ) {
+          authorityPermissionCallIdRef.current.delete(sid);
+        } else {
+          authorityPermissionCallIdRef.current.set(sid, callId);
+          updateToolInLastAssistant(callId, { status: 'waiting_approval' });
+          onPermission(payload);
+        }
+      }
+    } else if (previousCallId) {
+      authorityPermissionCallIdRef.current.delete(sid);
+      onPermissionResolved?.(previousCallId);
+    }
+    const userInputItem = pending.find((item) => item.kind === 'user_input_request');
+    const previousInputId = authorityUserInputIdRef.current.get(sid) ?? null;
+    if (userInputItem) {
+      const payload = userInputItem.payload as unknown as UserInputRequestEvent;
+      const reqId = Number((payload as { request_id?: number }).request_id ?? userInputItem.request_id);
+      if (Number.isFinite(reqId) && reqId !== previousInputId) {
+        authorityUserInputIdRef.current.set(sid, reqId);
+        setUserInputReq(payload);
+      }
+    } else if (previousInputId != null) {
+      authorityUserInputIdRef.current.delete(sid);
+      setUserInputReq((cur) =>
+        cur && Number((cur as { request_id?: number }).request_id) === previousInputId ? null : cur,
+      );
+    }
   }
 
   function applyAuthorityFrame(sid: string, frame: SessionViewFrame, forceSections = false) {
@@ -2724,13 +2840,19 @@ export function Chat({
       queueRevisionBySessionRef.current.delete(sid);
       viewAppliedSectionsRef.current.delete(sid);
       lastViewActivityStatusRef.current.delete(sid);
+      authorityPermissionCallIdRef.current.delete(sid);
+      authorityUserInputIdRef.current.delete(sid);
     }
     if (forceSections) {
       viewAppliedSectionsRef.current.delete(sid);
       lastViewActivityStatusRef.current.delete(sid);
+      authorityPermissionCallIdRef.current.delete(sid);
+      authorityUserInputIdRef.current.delete(sid);
     }
     const applied = viewAppliedSectionsRef.current.get(sid);
-    const needs = (section: 'todos' | 'tasks' | 'steers' | 'activity'): boolean => {
+    const needs = (
+      section: 'todos' | 'tasks' | 'steers' | 'config' | 'interactive' | 'activity',
+    ): boolean => {
       if (!applied || applied.boot !== snap.boot_id) return true;
       return snap[section].revision > applied[section];
     };
@@ -2766,6 +2888,12 @@ export function Chat({
         );
       }
     }
+    if (needs('config')) {
+      applyAuthoritySessionConfig(sid, snap.config.value);
+    }
+    if (needs('interactive')) {
+      applyAuthorityInteractive(sid, snap.interactive.value);
+    }
     if (needs('activity')) {
       const status = snap.activity.value.status;
       if (lastViewActivityStatusRef.current.get(sid) !== status) {
@@ -2780,6 +2908,8 @@ export function Chat({
       todos: snap.todos.revision,
       tasks: snap.tasks.revision,
       steers: snap.steers.revision,
+      config: snap.config.revision,
+      interactive: snap.interactive.revision,
       activity: snap.activity.revision,
     });
   }

@@ -12,6 +12,8 @@ import {
   isViewOnlyShellDiff,
   isWritingTool,
   jsonArgString,
+  jsonShellCommand,
+  jsonShellSummary,
   prettyToolText,
   resolveToolDiffPreview,
   toolCategory,
@@ -73,8 +75,12 @@ export function ToolGroupSummaryBar({
           </span>
         )}
         {errorCount > 0 && (
-          <span class="tool-group-badge error">
-            {errorCount} {t('tool.failed')}
+          <span
+            class="tool-group-badge error"
+            title={t('tool.failed')}
+            aria-label={t('tool.failed')}
+          >
+            {errorCount}
           </span>
         )}
         {incompleteCount > 0 && (
@@ -413,17 +419,7 @@ export function ToolRowView({
                 aria-label={t('tasks.viewLog')}
                 onClick={(e) => {
                   e.stopPropagation();
-                  let rawCommand: string | undefined;
-                  if (tool.args) {
-                    try {
-                      const parsed = JSON.parse(tool.args) as { command?: unknown };
-                      if (typeof parsed.command === 'string' && parsed.command.trim()) {
-                        rawCommand = parsed.command.trim();
-                      }
-                    } catch {
-                      // 回退到摘要展示文本
-                    }
-                  }
+                  const rawCommand = tool.args ? jsonShellCommand(tool.args).trim() || undefined : undefined;
                   taskActions.openTaskLog({
                     taskId: tool.task_id!,
                     command: rawCommand ?? (compactDisplay.params.map((p) => p.text).join('') || undefined),
@@ -618,8 +614,8 @@ export function ToolTerminalBody({
 }) {
   const t = useT();
   const live = tool.status === 'pending';
-  const cmd = jsonArgString(tool.args, 'command') || tool.args;
-  const summary = jsonArgString(tool.args, 'summary').trim();
+  const cmd = jsonShellCommand(tool.args) || tool.args;
+  const summary = jsonShellSummary(tool.args).trim();
   const [copied, setCopied] = useState(false);
   const terminalOut = useMemo(() => formatTerminalOutput(tool.output), [tool.output]);
 

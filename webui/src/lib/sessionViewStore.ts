@@ -66,11 +66,31 @@ export interface SteersView {
   pending: PendingSteerItem[];
 }
 
+export interface SessionConfigView {
+  provider: string;
+  model: string;
+  reasoning_effort?: string | null;
+  thinking_budget?: number | null;
+  approval_mode: string;
+  global_mode: boolean;
+}
+
+export interface InteractiveItemView {
+  kind: string;
+  request_id: string;
+  payload: Record<string, unknown>;
+}
+
+export interface InteractiveView {
+  pending: InteractiveItemView[];
+}
+
 export type SessionViewSectionName =
   | 'activity'
   | 'todos'
   | 'tasks'
   | 'steers'
+  | 'config'
   | 'interactive'
   | 'usage';
 
@@ -83,7 +103,8 @@ export interface SessionViewSnapshot {
   todos: SessionViewSection<TodosView>;
   tasks: SessionViewSection<TasksView>;
   steers: SessionViewSection<SteersView>;
-  interactive: SessionViewSection<unknown>;
+  config: SessionViewSection<SessionConfigView>;
+  interactive: SessionViewSection<InteractiveView>;
   usage: SessionViewSection<unknown>;
 }
 
@@ -151,7 +172,15 @@ export class SessionViewStore {
         pulse_interval_secs: null,
       }),
       steers: snapshot.steers ?? emptySection({ queue: [], queue_revision: 0, pending: [] }),
-      interactive: snapshot.interactive ?? emptySection(null),
+      config: snapshot.config ?? emptySection({
+        provider: '',
+        model: '',
+        reasoning_effort: null,
+        thinking_budget: null,
+        approval_mode: '',
+        global_mode: false,
+      }),
+      interactive: snapshot.interactive ?? emptySection({ pending: [] }),
       usage: snapshot.usage ?? emptySection(null),
     };
     // Refresh LRU position.

@@ -3627,6 +3627,10 @@ pub struct LoopCtx {
     pub(crate) provider_selection_mode: crate::ProviderSelectionMode,
     pub(crate) config_store: ConfigStore,
     pub(crate) observed_config_revision: Option<ConfigRevision>,
+    /// Last authority config section applied to this TUI: (session_id, boot_id, rev).
+    pub(crate) authority_session_config: Option<(String, String, u64)>,
+    pub(crate) authority_session_interactive: Option<(String, String, u64)>,
+    pub(crate) authority_interactive_request_id: Option<(String, u64)>,
     pub(crate) pending_provider_reload: Option<PendingProviderReload>,
     pub(crate) pending_provider_projection: Option<ProviderProjectionObservation>,
     pub(crate) observed_auth: Option<AuthObservation>,
@@ -6918,6 +6922,134 @@ mod tool_format_tests {
             format_tool_detail("run_command", summary_only),
             "看工作区 — git status -sb"
         );
+        // Backend compatibility aliases must stay visible in the TUI too.
+        let aliased = r#"{"CommandLine":"git status -sb","decripiton":"看工作区"}"#;
+        assert_eq!(
+            format_tool_detail("run_command", aliased),
+            "看工作区 — git status -sb"
+        );
+        let lower = r#"{"commandline":"git status -sb","description":"看工作区"}"#;
+        assert_eq!(
+            format_tool_detail("bash", lower),
+            "看工作区 — git status -sb"
+        );
+    }
+
+    #[test]
+    fn format_tool_detail_matches_current_builtin_schemas_and_aliases() {
+        // read: keyword aliases + range
+        assert_eq!(
+            format_tool_detail("read", r#"{"path":"src/main.rs","keywords":"fn main"}"#),
+            "src/main.rs (keyword: fn main)"
+        );
+        assert_eq!(
+            format_tool_detail(
+                "read",
+                r#"{"file_path":"src/main.rs","offset":10,"limit":50}"#
+            ),
+            "src/main.rs L10-60"
+        );
+        // edit: path aliases + multi-hunk count
+        assert_eq!(
+            format_tool_detail(
+                "edit",
+                r#"{"target_file":"src/lib.rs","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}"#
+            ),
+            "lib.rs ×2"
+        );
+        // grep/glob: new fields + aliases
+        assert_eq!(
+            format_tool_detail(
+                "grep",
+                r#"{"pattern":"TODO","path":"src","glob":"*.rs","ignore_case":true,"output_mode":"files_with_matches","-C":2}"#
+            ),
+            "TODO in src [*.rs] -i (files_with_matches) -C2"
+        );
+        assert_eq!(
+            format_tool_detail("glob", r#"{"pattern":"**/*.rs","path":"src","limit":20}"#),
+            "**/*.rs in src limit 20"
+        );
+        // todo_write: new plan / update shapes + legacy shapes
+        assert_eq!(
+            format_tool_detail(
+                "todo_write",
+                r#"{"plan":[{"content":"a"},{"content":"b"}]}"#
+            ),
+            "2 tasks"
+        );
+        assert_eq!(
+            format_tool_detail(
+                "todo_write",
+                r#"{"plan":[{"content":"a"}],"update":[{"id":1,"status":"completed"}]}"#
+            ),
+            "1 task · #1 → completed"
+        );
+        assert_eq!(
+            format_tool_detail(
+                "todo_write",
+                r#"{"update":{"content":"补测试","status":"completed"}}"#
+            ),
+            "补测试 → completed"
+        );
+        assert_eq!(
+            format_tool_detail("todo_write", r#"{"clear":true}"#),
+            "clear all"
+        );
+        // task: description aliases + prompt fallback
+        assert_eq!(
+            format_tool_detail("task", r#"{"tasks":[{"name":"Fix parser"}]}"#),
+            "Fix parser"
+        );
+        assert_eq!(
+            format_tool_detail(
+                "task",
+                r#"{"tasks":[{"prompt":"Fix parser deeply\nmore"}]}"#
+            ),
+            "Fix parser deeply"
+        );
+        // task_ctl: reason
+        assert_eq!(
+            format_tool_detail(
+                "task_ctl",
+                r#"{"action":"kill","task_id":"job_1","reason":"stuck"}"#
+            ),
+            "kill job_1 — stuck"
+        );
+        // request_user_input flat + batch
+        assert_eq!(
+            format_tool_detail(
+                "request_user_input",
+                r#"{"header":"Pick","question":"Red or blue?","mode":"single","options":[{"label":"Red"}]}"#
+            ),
+            "Pick: Red or blue?"
+        );
+        assert_eq!(
+            format_tool_detail(
+                "request_user_input",
+                r#"{"questions":[{"header":"A","question":"Q1"},{"header":"B","question":"Q2"}]}"#
+            ),
+            "A: Q1 ×2"
+        );
+        // jeikcode_config aliases
+        assert_eq!(
+            format_tool_detail(
+                "jeikcode_config",
+                r#"{"actions":"guide","topic":"models","language":"zh"}"#
+            ),
+            "guide models (zh)"
+        );
+        // report_finding + web_fetch format
+        assert_eq!(
+            format_tool_detail(
+                "report_finding",
+                r#"{"title":"fix: x","priority":"P1","body":"b","confidence":0.5,"file_path":"a.rs","line_start":1,"suggestion":"y"}"#
+            ),
+            "P1 fix: x"
+        );
+        assert_eq!(
+            format_tool_detail("web_fetch", r#"{"url":"https://x","format":"markdown"}"#),
+            "https://x (markdown)"
+        );
     }
 
     #[test]
@@ -8115,6 +8247,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
     // idle TUI viewing a session must not look "occupied" to the daemon /"
     // WebUI — they should discover this exact handle and attach as observers.
     commands::sync_session_runtime_registry(&ctx, &app.state);
+    jeikcode_daemon::sync_session_config_view(&ctx.current_session.id);
     commands::restart_foreground_view_bridge(&mut ctx);
     apply_startup_bypass(
         ctx.dangerously_skip_permissions,
@@ -8499,6 +8632,13 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 refresh_task_board(&mut app.state, &ctx);
                 let todo_changed =
                     sync_todo_panel_from_board(&mut app.state, &ctx.current_session.id);
+                let config_changed = sync_authority_session_config(&mut app.state, &mut ctx);
+                let interactive_changed = reconcile_authority_interactive(
+                    &mut app.state,
+                    &mut ctx,
+                    &mut app.buf,
+                    renderer,
+                );
                 let new_ids: Vec<String> = app
                     .state
                     .task_board
@@ -8522,7 +8662,12 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     jeikcode_daemon::publish_tasks_changed(&ctx.current_session.id);
                 }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
-                if old_ids != new_ids || todo_changed || (idle && !new_ids.is_empty()) {
+                if old_ids != new_ids
+                    || todo_changed
+                    || config_changed
+                    || interactive_changed
+                    || (idle && !new_ids.is_empty())
+                {
                     if idle {
                         redraw_idle_preserving_menu(&app, &ctx, renderer);
                     } else if matches!(app.state.phase, UiPhase::Streaming) {
@@ -8861,6 +9006,13 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 refresh_task_board(&mut app.state, &ctx);
                 let todo_changed =
                     sync_todo_panel_from_board(&mut app.state, &ctx.current_session.id);
+                let config_changed = sync_authority_session_config(&mut app.state, &mut ctx);
+                let interactive_changed = reconcile_authority_interactive(
+                    &mut app.state,
+                    &mut ctx,
+                    &mut app.buf,
+                    renderer,
+                );
                 let new_ids: Vec<String> = app
                     .state
                     .task_board
@@ -8884,7 +9036,12 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     jeikcode_daemon::publish_tasks_changed(&ctx.current_session.id);
                 }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
-                if old_ids != new_ids || todo_changed || (idle && !new_ids.is_empty()) {
+                if old_ids != new_ids
+                    || todo_changed
+                    || config_changed
+                    || interactive_changed
+                    || (idle && !new_ids.is_empty())
+                {
                     if idle {
                         redraw_idle_preserving_menu(&app, &ctx, renderer);
                     } else if matches!(app.state.phase, UiPhase::Streaming) {
@@ -13051,9 +13208,10 @@ pub(crate) fn set_agent_mode(
         .dispatch(jeikcode_coding::DriverCommand::SetMode(runtime_mode(mode)))
         .ok();
     jeikcode_daemon::live_set_mode(mode); // daemon ApprovalMode == core Mode
-                                          // The footer persistently shows the current mode, so a scrollback feedback line
-                                          // is redundant in the interactive renderer — and it spams on rapid Tab / Shift+Tab
-                                          // cycling. Emit it ONLY in plain mode (pipe / CI), which has no persistent footer.
+    jeikcode_daemon::update_session_config_approval_mode(&ctx.current_session.id, mode.wire());
+    // The footer persistently shows the current mode, so a scrollback feedback line
+    // is redundant in the interactive renderer — and it spams on rapid Tab / Shift+Tab
+    // cycling. Emit it ONLY in plain mode (pipe / CI), which has no persistent footer.
     if ctx.is_plain_renderer {
         let msg = match mode {
             crate::state::AgentMode::Auto => {
@@ -18590,6 +18748,12 @@ fn apply_provider_projection(
     jeikcode_config::proxy::apply_process_proxy_config(&ctx.config.network.proxy);
     state.on_model_window_changed(ctx.config.default_context_window());
     sync_reasoning_effort_from_provider(ctx);
+    jeikcode_daemon::update_session_config_from_runtime(
+        &ctx.current_session.id,
+        &provider,
+        Some(&ctx.model_name),
+        ctx.reasoning_effort.as_deref(),
+    );
     let dir_display = crate::platform::collapse_home(&ctx.working_dir.to_string_lossy());
     renderer.refresh_welcome_banner(&ctx.model_name, &dir_display);
 }
@@ -19015,6 +19179,45 @@ fn handle_runtime_event(
             buf,
         ),
         bg_runtime::RuntimeEventPayload::Native(event) => {
+            jeikcode_daemon::advance_runtime_interactive_for_event(&ctx.current_session.id, &event);
+            match &event {
+                CodingRuntimeEvent::ProviderChanged { provider, model } => {
+                    jeikcode_daemon::update_session_config_from_runtime(
+                        &ctx.current_session.id,
+                        provider,
+                        Some(model),
+                        None,
+                    );
+                }
+                CodingRuntimeEvent::ModelSwitched {
+                    provider,
+                    model,
+                    reasoning_effort,
+                    ..
+                } => {
+                    jeikcode_daemon::update_session_config_from_runtime(
+                        &ctx.current_session.id,
+                        provider,
+                        Some(model),
+                        reasoning_effort.as_deref(),
+                    );
+                    ctx.model_name = model.clone();
+                    if reasoning_effort.is_some() {
+                        ctx.reasoning_effort = reasoning_effort.clone();
+                        state.reasoning_effort = reasoning_effort.clone();
+                    }
+                    state.on_model_window_changed(ctx.config.default_context_window());
+                    let dir_display =
+                        crate::platform::collapse_home(&ctx.working_dir.to_string_lossy());
+                    renderer.refresh_welcome_banner(&ctx.model_name, &dir_display);
+                    if matches!(state.phase, UiPhase::Idle) {
+                        redraw_idle_plain(buf, state, ctx, renderer);
+                    } else {
+                        renderer.flush();
+                    }
+                }
+                _ => {}
+            }
             if let CodingRuntimeEvent::Request(request) = &event {
                 crate::tuix_trace!(
                     "REQ",
@@ -19255,6 +19458,10 @@ fn handle_runtime_event(
                     };
                     state.agent_mode = agent_mode;
                     jeikcode_daemon::live_set_mode(agent_mode);
+                    jeikcode_daemon::update_session_config_approval_mode(
+                        &ctx.current_session.id,
+                        agent_mode.wire(),
+                    );
                     return;
                 }
                 CodingRuntimeEvent::WorkingDirectoryChanged(directory) => {
@@ -21317,6 +21524,211 @@ fn expand_reasoning_body_now(state: &mut UiState, reasoning_buffer: &mut String)
 /// Query the authoritative runtime task snapshot for the current session and
 /// replace the TUI task board. This is the single source for counts and the
 /// footer process panel; kills/exits disappear immediately.
+/// Apply the shared Session View Authority config section (provider/model/effort/
+/// approval mode) to the TUI header when another observer changed it.
+fn sync_authority_session_config(state: &mut UiState, ctx: &mut LoopCtx) -> bool {
+    let sid = ctx.current_session.id.clone();
+    let authority = jeikcode_capabilities::session::view::global();
+    let Some(snapshot) = authority.peek(&sid) else {
+        return false;
+    };
+    let key = (
+        sid.clone(),
+        snapshot.boot_id.clone(),
+        snapshot.config.revision,
+    );
+    if ctx.authority_session_config.as_ref() == Some(&key) {
+        return false;
+    }
+    ctx.authority_session_config = Some(key);
+    let config = &snapshot.config.value;
+    let mut changed = false;
+    if !config.provider.is_empty() {
+        let resolved = ctx.config.resolve_model(Some(&config.provider)).ok();
+        let model = if !config.model.is_empty() {
+            config.model.clone()
+        } else {
+            resolved
+                .as_ref()
+                .map(|resolved| resolved.model.clone())
+                .unwrap_or_default()
+        };
+        if ctx.config.default_model.as_deref() != Some(config.provider.as_str()) {
+            ctx.config.default_model = Some(config.provider.clone());
+            if ctx.config.providers.contains_key(&config.provider) {
+                ctx.config.default_provider = config.provider.clone();
+            }
+            changed = true;
+        }
+        if !model.is_empty() && ctx.model_name != model {
+            ctx.model_name = model;
+            changed = true;
+        }
+    }
+    if ctx.reasoning_effort != config.reasoning_effort
+        || state.reasoning_effort != config.reasoning_effort
+    {
+        ctx.reasoning_effort = config.reasoning_effort.clone();
+        state.reasoning_effort = config.reasoning_effort.clone();
+        changed = true;
+    }
+    let mode = match config.approval_mode.as_str() {
+        "bypass" | "auto" => Some(crate::state::AgentMode::Auto),
+        "accept_edits" => Some(crate::state::AgentMode::AcceptEdits),
+        "plan" => Some(crate::state::AgentMode::Plan),
+        "build" => Some(crate::state::AgentMode::Build),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        if state.agent_mode != mode {
+            state.agent_mode = mode;
+            changed = true;
+        }
+    }
+    if changed {
+        state.on_model_window_changed(ctx.config.default_context_window());
+    }
+    changed
+}
+
+/// Reconcile permission / user-input cards from the shared Session View
+/// Authority so a TUI observer sees cards raised by another view even when it
+/// missed the original runtime request frame, and dismisses cards resolved
+/// elsewhere.
+fn reconcile_authority_interactive(
+    state: &mut UiState,
+    ctx: &mut LoopCtx,
+    buf: &mut Buffer,
+    renderer: &mut dyn Renderer,
+) -> bool {
+    let sid = ctx.current_session.id.clone();
+    let authority = jeikcode_capabilities::session::view::global();
+    let Some(snapshot) = authority.peek(&sid) else {
+        return false;
+    };
+    let key = (
+        sid.clone(),
+        snapshot.boot_id.clone(),
+        snapshot.interactive.revision,
+    );
+    if ctx.authority_session_interactive.as_ref() == Some(&key) {
+        return false;
+    }
+    ctx.authority_session_interactive = Some(key);
+    let pending = snapshot.interactive.value.pending;
+    let permission = pending
+        .iter()
+        .find(|item| item.kind == "permission_request");
+    let user_input = pending
+        .iter()
+        .find(|item| item.kind == "user_input_request");
+    let mut changed = false;
+    if let Some(item) = permission {
+        let request_id = item
+            .payload
+            .get("runtime_request_id")
+            .and_then(|value| value.as_u64())
+            .or_else(|| item.request_id.parse().ok());
+        if state.approval_panel.is_none()
+            && state.user_input_panel.is_none()
+            && state.user_input_batch.is_none()
+            && state.round_cap_panel.is_none()
+            && !state.agent_mode.is_auto()
+        {
+            let tool_name = item
+                .payload
+                .get("tool_name")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arguments = item
+                .payload
+                .get("arguments")
+                .and_then(|value| value.as_str())
+                .unwrap_or("{}")
+                .to_string();
+            if !tool_name.is_empty() {
+                let display = display_tool_name(&tool_name);
+                let detail = format_tool_detail(&tool_name, &arguments);
+                let cache_key = get_approval_cache_key(&tool_name, &arguments);
+                state.approval_panel = Some(crate::state::ApprovalPanel {
+                    tool: display.clone(),
+                    detail,
+                    options: build_approval_options(&display),
+                    selected: 0,
+                    cache_key,
+                });
+                state.on_approval_needed(&display);
+                ctx.pending_runtime_request_id = request_id;
+                if let Some(id) = request_id {
+                    ctx.authority_interactive_request_id = Some((sid.clone(), id));
+                }
+                redraw_interactive_footer(buf, state, ctx, renderer);
+                changed = true;
+            }
+        } else if state.approval_panel.is_some() {
+            if let Some(id) = request_id {
+                ctx.authority_interactive_request_id = Some((sid.clone(), id));
+            }
+        }
+    } else if let Some(item) = user_input {
+        let request_id = item
+            .payload
+            .get("request_id")
+            .and_then(|value| value.as_u64())
+            .or_else(|| item.request_id.parse().ok())
+            .unwrap_or(0);
+        if state.user_input_panel.is_none()
+            && state.user_input_batch.is_none()
+            && state.approval_panel.is_none()
+            && state.round_cap_panel.is_none()
+        {
+            match classify_tui_user_input(item.payload.clone()) {
+                TuiUserInputPresentation::Batch(requests) => {
+                    state.user_input_batch =
+                        Some(crate::state::UserInputBatch::new(request_id, &requests));
+                    state.phase = UiPhase::UserInput;
+                    ctx.pending_runtime_request_id = Some(request_id);
+                    ctx.authority_interactive_request_id = Some((sid.clone(), request_id));
+                    redraw_interactive_footer(buf, state, ctx, renderer);
+                    changed = true;
+                }
+                TuiUserInputPresentation::Single(input) => {
+                    state.user_input_panel =
+                        Some(crate::state::UserInputPanel::new(request_id, &input));
+                    state.phase = UiPhase::UserInput;
+                    ctx.pending_runtime_request_id = Some(request_id);
+                    ctx.authority_interactive_request_id = Some((sid.clone(), request_id));
+                    redraw_interactive_footer(buf, state, ctx, renderer);
+                    changed = true;
+                }
+                TuiUserInputPresentation::Invalid => {}
+            }
+        } else if state.user_input_panel.is_some() || state.user_input_batch.is_some() {
+            ctx.authority_interactive_request_id = Some((sid.clone(), request_id));
+        }
+    } else if let Some((last_sid, last_request_id)) = ctx.authority_interactive_request_id.clone() {
+        // Authority reports the request resolved (possibly from another view).
+        if last_sid == sid
+            && ctx.pending_runtime_request_id == Some(last_request_id)
+            && (state.approval_panel.is_some()
+                || state.user_input_panel.is_some()
+                || state.user_input_batch.is_some())
+        {
+            ctx.pending_runtime_request_id = None;
+            ctx.authority_interactive_request_id = None;
+            if state.approval_panel.is_some() {
+                state.on_approval_resolved();
+            }
+            if state.user_input_panel.is_some() || state.user_input_batch.is_some() {
+                state.on_user_input_resolved();
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(crate) fn refresh_task_board(state: &mut UiState, ctx: &LoopCtx) {
     let tasks = jeikcode_capabilities::tools::bash_runtime::active_background_tasks_for_session(
         &ctx.current_session.id,
@@ -24768,9 +25180,10 @@ fn format_todo_action_detail(v: &serde_json::Value) -> String {
     }
 }
 
-fn format_run_command_detail(get_str: &impl Fn(&str) -> Option<String>) -> String {
-    let cmd = get_str("command").unwrap_or_default();
-    let summary = get_str("summary")
+fn format_run_command_detail(value: &serde_json::Value) -> String {
+    let cmd =
+        jeikcode_capabilities::shell_names::extract_shell_command_value(value).unwrap_or_default();
+    let summary = jeikcode_capabilities::shell_names::extract_shell_summary_value(value)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     match summary {
@@ -24805,6 +25218,12 @@ fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent:
                 ("Searching", "pattern".to_string(), "patterns".to_string())
             }
             "bash" | "run_command" => ("Running", "command".to_string(), "commands".to_string()),
+            "request_user_input" => ("Asking", "question".to_string(), "questions".to_string()),
+            "jeikcode_config" | "jeikcode_config_guide" | "jeikcode_config_reload" => {
+                ("Reading", "config".to_string(), "configs".to_string())
+            }
+            "report_finding" => ("Reporting", "finding".to_string(), "findings".to_string()),
+            "wait" => ("Waiting", "wait".to_string(), "waits".to_string()),
             "task_ctl" | "taskctl" => (
                 "Running",
                 "background task".to_string(),
@@ -24886,27 +25305,142 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
     };
     let get_str = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
     let basename = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    // Backend accepts many aliases/case variants for built-in tool arguments;
+    // resolve them here so replayed / streamed raw args still display detail.
+    let get_alias = |keys: &[&str]| -> Option<String> {
+        let object = v.as_object()?;
+        for key in keys {
+            if let Some(text) = object.get(*key).and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+            if let Some((_, val)) = object
+                .iter()
+                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+            {
+                if let Some(text) = val.as_str() {
+                    if !text.is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+    let get_num_alias = |keys: &[&str]| -> Option<i64> {
+        for key in keys {
+            let raw = v.get(*key).or_else(|| {
+                v.as_object().and_then(|obj| {
+                    obj.iter()
+                        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                        .map(|(_, val)| val)
+                })
+            });
+            if let Some(val) = raw {
+                if let Some(n) = val.as_i64() {
+                    return Some(n);
+                }
+                if let Some(f) = val.as_f64() {
+                    return Some(f as i64);
+                }
+                if let Some(s) = val.as_str() {
+                    if let Ok(n) = s.trim().parse::<i64>() {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let get_bool_alias = |keys: &[&str]| -> bool {
+        for key in keys {
+            let raw = v.get(*key).or_else(|| {
+                v.as_object().and_then(|obj| {
+                    obj.iter()
+                        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                        .map(|(_, val)| val)
+                })
+            });
+            if let Some(val) = raw {
+                if let Some(b) = val.as_bool() {
+                    if b {
+                        return true;
+                    }
+                } else if let Some(s) = val.as_str() {
+                    if matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
 
     match name {
         // Canonical names first; the legacy names stay so a replayed pre-rename
         // transcript still renders basenames instead of full paths.
         "read" | "read_file" => {
-            // 读类工具显示“路径本身”（截断），方便看目录/范围；
+            // 读类工具显示“路径本身”（截断）与范围/关键词焦点；
             // 写类工具只显示文件名（见下方分支与并列的测试）。
-            // 同时接受新写法 `file_path` 与老写法 `path`。
-            get_str("path")
-                .or_else(|| get_str("file_path"))
-                .map(|p| crate::width::truncate_with_ellipsis(&p, 100))
-                .unwrap_or_default()
+            let Some(path) =
+                get_alias(&["path", "file_path", "filePath", "filename", "target_file"])
+            else {
+                return String::new();
+            };
+            let mut detail = crate::width::truncate_with_ellipsis(&path, 100);
+            if let Some(keyword) = get_alias(&[
+                "keyword",
+                "keywords",
+                "keystring",
+                "key_string",
+                "key_word",
+                "KeyString",
+                "focus",
+                "anchor",
+                "query",
+            ])
+            .filter(|kw| !kw.trim().is_empty())
+            {
+                let kw = crate::width::truncate_with_ellipsis(keyword.trim(), 60);
+                return crate::width::truncate_with_ellipsis(
+                    &format!("{detail} (keyword: {kw})"),
+                    160,
+                );
+            }
+            let offset = get_num_alias(&["offset"]);
+            let limit = get_num_alias(&["limit"]);
+            match (offset, limit) {
+                (Some(off), Some(lim)) if off >= 0 && lim > 0 => {
+                    detail.push_str(&format!(" L{}-{}", off, off + lim));
+                }
+                (Some(off), _) if off < 0 => detail.push_str(&format!(" L{off}")),
+                (Some(off), _) => detail.push_str(&format!(" L{off}+")),
+                (None, Some(lim)) if lim > 0 => detail.push_str(&format!(" L1-{lim}")),
+                _ => {}
+            }
+            crate::width::truncate_with_ellipsis(&detail, 160)
         }
-        "write" | "write_file" | "create_file" | "edit" | "edit_file" => {
-            // Single-call path: basename only (compact). Batch disambiguation
-            // is handled by `disambiguate_batch_details` which runs after
-            // all child details are computed and can compare them.
-            get_str("file_path")
-                .or_else(|| get_str("path"))
+        "write" | "write_file" | "create_file" => {
+            get_alias(&["path", "file_path", "filePath", "filename", "target_file"])
                 .map(|p| basename(&p))
                 .unwrap_or_default()
+        }
+        "edit" | "edit_file" => {
+            // Single-call path: basename only (compact); batch edits carry a
+            // `×N` count so multi-hunk calls are distinguishable at a glance.
+            let Some(path) =
+                get_alias(&["path", "file_path", "target_file", "filePath", "filename"])
+            else {
+                return String::new();
+            };
+            let mut detail = basename(&path);
+            if let Some(count) = v.get("edits").and_then(|e| e.as_array()).map(|a| a.len()) {
+                if count > 1 {
+                    detail.push_str(&format!(" ×{count}"));
+                }
+            }
+            detail
         }
         "code_explore" => {
             let q = get_str("query").unwrap_or_default();
@@ -24937,13 +25471,60 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
                 crate::width::truncate_with_ellipsis(&detail, 120)
             }
         }
-        "glob" => get_str("pattern")
-            .map(|p| crate::width::truncate_with_ellipsis(&p, 100))
-            .unwrap_or_default(),
-        "grep" => get_str("pattern")
-            .map(|p| crate::width::truncate_with_ellipsis(&p, 100))
-            .unwrap_or_default(),
-        "bash" | "run_command" => format_run_command_detail(&get_str),
+        "glob" => {
+            let pattern = get_alias(&["pattern"]).unwrap_or_default();
+            let path = get_alias(&["path", "directory", "dir"]).unwrap_or_default();
+            let mut detail = crate::width::truncate_with_ellipsis(&pattern, 100);
+            if !path.is_empty() && path != "." && path != "./" {
+                detail.push_str(&format!(" in {path}"));
+            }
+            if let Some(limit) = get_num_alias(&["limit"]) {
+                if limit > 0 && limit != 100 {
+                    detail.push_str(&format!(" limit {limit}"));
+                }
+            }
+            crate::width::truncate_with_ellipsis(&detail, 140)
+        }
+        "grep" => {
+            let pattern = get_alias(&["pattern"]).unwrap_or_default();
+            let path = get_alias(&["path", "file_path", "directory", "dir"]).unwrap_or_default();
+            let mut detail = crate::width::truncate_with_ellipsis(&pattern, 80);
+            if !path.is_empty() && path != "." && path != "./" {
+                detail.push_str(&format!(" in {path}"));
+            }
+            if let Some(glob) = get_alias(&["glob"]).filter(|g| !g.trim().is_empty()) {
+                detail.push_str(&format!(" [{}]", glob.trim()));
+            }
+            if let Some(file_type) =
+                get_alias(&["type", "file_type"]).filter(|t| !t.trim().is_empty())
+            {
+                detail.push_str(&format!(" <{}>", file_type.trim()));
+            }
+            if get_bool_alias(&["case_insensitive", "ignore_case", "i", "-i"]) {
+                detail.push_str(" -i");
+            }
+            if get_bool_alias(&["word_match", "whole_word", "word", "-w"]) {
+                detail.push_str(" -w");
+            }
+            if get_bool_alias(&["is_regex", "regex"]) {
+                detail.push_str(" regex");
+            }
+            if let Some(mode) =
+                get_alias(&["output_mode"]).filter(|m| !m.is_empty() && m != "content")
+            {
+                detail.push_str(&format!(" ({mode})"));
+            }
+            if let Some(context) = get_num_alias(&["context", "-C"]) {
+                detail.push_str(&format!(" -C{context}"));
+            }
+            if let Some(offset) = get_num_alias(&["offset"]) {
+                if offset > 0 {
+                    detail.push_str(&format!(" offset {offset}"));
+                }
+            }
+            crate::width::truncate_with_ellipsis(&detail, 160)
+        }
+        "bash" | "run_command" => format_run_command_detail(&v),
         "code_review" => {
             if let Some(scope) = v.get("scope") {
                 return match scope.get("kind").and_then(|kind| kind.as_str()) {
@@ -24976,9 +25557,17 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
                 (None, false) => String::new(),
             }
         }
-        "web_fetch" => get_str("url")
-            .map(|u| crate::width::truncate_with_ellipsis(&u, 150))
-            .unwrap_or_default(),
+        "web_fetch" => {
+            let url = get_alias(&["url"]).unwrap_or_default();
+            let mut detail = crate::width::truncate_with_ellipsis(&url, 150);
+            if let Some(format) = get_alias(&["format"])
+                .map(|f| f.trim().to_ascii_lowercase())
+                .filter(|f| !f.is_empty() && f != "text")
+            {
+                detail.push_str(&format!(" ({format})"));
+            }
+            detail
+        }
         "web_search" => get_str("query")
             .map(|q| crate::width::truncate_with_ellipsis(&q, 100))
             .unwrap_or_default(),
@@ -25037,8 +25626,86 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
             }
         }
         // Merged `todowrite` (legacy `todo` still recognized for resumed sessions): the shape
-        // decides the detail — a full-list plan shows the count, an `{action}` shows what changed.
+        // decides the detail — a full-list `plan` shows the count, `update` shows what changed,
+        // legacy `todos` keeps "N tasks", and single actions show their detail.
         "todo_write" | "todowrite" | "todo" => {
+            let item_label = |item: &serde_json::Value| -> Option<String> {
+                if let Some(text) = item.as_str() {
+                    if !text.trim().is_empty() {
+                        return Some(text.trim().to_string());
+                    }
+                }
+                [
+                    "content",
+                    "title",
+                    "task",
+                    "new_content",
+                    "new_title",
+                    "add",
+                ]
+                .iter()
+                .find_map(|key| {
+                    item.get(*key)
+                        .and_then(|x| x.as_str())
+                        .filter(|text| !text.trim().is_empty())
+                        .map(|text| text.trim().to_string())
+                })
+            };
+            let describe_update_item = |item: &serde_json::Value| -> String {
+                let id = item.get("id").and_then(|x| {
+                    x.as_u64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                });
+                let status = item
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let label = item_label(item);
+                match (id, label, status) {
+                    (Some(id), _, st) if !st.is_empty() => format!("#{id} → {st}"),
+                    (Some(id), Some(label), _) => format!("#{id} {label}"),
+                    (Some(id), None, _) => format!("#{id}"),
+                    (None, Some(label), st) if !st.is_empty() => format!("{label} → {st}"),
+                    (None, Some(label), _) => label,
+                    (None, None, st) if !st.is_empty() => st.to_string(),
+                    _ => String::new(),
+                }
+            };
+            let describe_update_value = |value: &serde_json::Value| -> String {
+                if let Some(arr) = value.as_array() {
+                    match arr.len() {
+                        0 => String::new(),
+                        1 => describe_update_item(&arr[0]),
+                        n => format!("{n} updates"),
+                    }
+                } else {
+                    describe_update_item(value)
+                }
+            };
+            if v.get("clear").and_then(|x| x.as_bool()) == Some(true) {
+                return "clear all".to_string();
+            }
+            if v.get("list").and_then(|x| x.as_bool()) == Some(true) {
+                return "list all".to_string();
+            }
+            if let Some(plan) = v.get("plan").and_then(|p| p.as_array()) {
+                let mut out = match plan.len() {
+                    0 => "0 tasks".to_string(),
+                    1 => "1 task".to_string(),
+                    n => format!("{n} tasks"),
+                };
+                if let Some(update) = v.get("update").or_else(|| v.get("updates")) {
+                    let detail = describe_update_value(update);
+                    if !detail.is_empty() {
+                        out = format!("{out} · {detail}");
+                    }
+                }
+                return crate::width::truncate_with_ellipsis(&out, 120);
+            }
+            if let Some(update) = v.get("update").or_else(|| v.get("updates")) {
+                return crate::width::truncate_with_ellipsis(&describe_update_value(update), 120);
+            }
             if v.get("actions").and_then(|t| t.as_array()).is_some()
                 && jeikcode_capabilities::tools::todo::is_todo_action_args(&repaired_args)
             {
@@ -25058,12 +25725,92 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
                 format_todo_action_detail(&v)
             }
         }
+        "jeikcode_config" | "jeikcode_config_guide" | "jeikcode_config_reload" => {
+            let action = get_alias(&["action", "actions"]).unwrap_or_else(|| {
+                if v.get("topic").is_some() {
+                    "guide".to_string()
+                } else {
+                    String::new()
+                }
+            });
+            let topic = get_alias(&["topic"]).unwrap_or_default();
+            let lang = get_alias(&["lang", "language", "locale"]).unwrap_or_default();
+            let mut parts = Vec::new();
+            if !action.is_empty() {
+                parts.push(crate::width::truncate_with_ellipsis(&action, 40));
+            }
+            if !topic.is_empty() {
+                parts.push(crate::width::truncate_with_ellipsis(&topic, 60));
+            }
+            if !lang.is_empty() {
+                parts.push(format!("({lang})"));
+            }
+            crate::width::truncate_with_ellipsis(&parts.join(" "), 120)
+        }
+        "request_user_input" => {
+            let first = v
+                .get("questions")
+                .and_then(|q| q.as_array())
+                .and_then(|arr| arr.first())
+                .unwrap_or(&v);
+            let header = first
+                .get("header")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let question = first
+                .get("question")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let mut detail = match (header.is_empty(), question.is_empty()) {
+                (false, false) => format!("{header}: {question}"),
+                (false, true) => header.to_string(),
+                (true, false) => question.to_string(),
+                _ => String::new(),
+            };
+            let count = v
+                .get("questions")
+                .and_then(|q| q.as_array())
+                .map_or(0, |arr| arr.len());
+            if count > 1 {
+                detail = format!("{detail} ×{count}");
+            }
+            crate::width::truncate_with_ellipsis(&detail, 140)
+        }
+        "report_finding" => {
+            let priority = get_alias(&["priority"]).unwrap_or_default();
+            let title = get_alias(&["title"]).unwrap_or_default();
+            let file = get_alias(&["file_path", "path"]).unwrap_or_default();
+            let line = get_num_alias(&["line_start"]).unwrap_or(0);
+            let mut detail = String::new();
+            if !priority.is_empty() {
+                detail.push_str(&priority);
+            }
+            if !title.is_empty() {
+                if !detail.is_empty() {
+                    detail.push(' ');
+                }
+                detail.push_str(&title);
+            }
+            if detail.is_empty() && !file.is_empty() {
+                detail = if line > 0 {
+                    format!("{}:{line}", basename(&file))
+                } else {
+                    basename(&file)
+                };
+            }
+            crate::width::truncate_with_ellipsis(&detail, 140)
+        }
         "use_skill" => get_str("name").unwrap_or_default(),
         "wait" => String::new(),
         "task_ctl" | "taskctl" => {
             let action = get_str("action").unwrap_or_default().to_ascii_lowercase();
-            let task_id = get_str("task_id").unwrap_or_default();
-            match action.as_str() {
+            let task_id = get_alias(&["task_id", "id"]).unwrap_or_default();
+            let reason = get_str("reason")
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty());
+            let mut detail = match action.as_str() {
                 "kill" => {
                     if task_id.is_empty() {
                         "kill".to_string()
@@ -25082,18 +25829,43 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
                         format!("{other} {task_id}")
                     }
                 }
+            };
+            if let Some(reason) = reason {
+                detail.push_str(&format!(
+                    " — {}",
+                    crate::width::truncate_with_ellipsis(&reason, 60)
+                ));
             }
+            detail
         }
         "task" => {
-            // Header preview: a single subtask shows its description; a batch shows the
-            // count. (Per-subtask model/status is on the RESULT line — see
-            // `summarise_task_result`; the model isn't known until execution.)
-            match v.get("tasks").and_then(|t| t.as_array()) {
-                Some(arr) if arr.len() == 1 => arr[0]
-                    .get("description")
-                    .and_then(|d| d.as_str())
-                    .map(|s| crate::width::truncate_with_ellipsis(s, 100))
-                    .unwrap_or_default(),
+            // Header preview: a single subtask shows its (alias-aware) description or
+            // prompt first line; a batch shows the count.
+            let tasks = v.get("tasks").and_then(|t| t.as_array());
+            match tasks {
+                Some(arr) if arr.len() == 1 => {
+                    let first = &arr[0];
+                    let description = ["description", "desc", "name", "title"]
+                        .iter()
+                        .find_map(|key| {
+                            first
+                                .get(*key)
+                                .and_then(|d| d.as_str())
+                                .filter(|text| !text.trim().is_empty())
+                                .map(|text| text.trim().to_string())
+                        })
+                        .or_else(|| {
+                            first
+                                .get("prompt")
+                                .and_then(|p| p.as_str())
+                                .and_then(|p| p.lines().next())
+                                .map(|line| line.trim().to_string())
+                                .filter(|line| !line.is_empty())
+                        });
+                    description
+                        .map(|d| crate::width::truncate_with_ellipsis(&d, 100))
+                        .unwrap_or_default()
+                }
                 Some(arr) if !arr.is_empty() => format!("{} subtasks", arr.len()),
                 _ => String::new(),
             }
@@ -25141,6 +25913,11 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
                 "name",
                 "symbol",
                 "command",
+                "title",
+                "topic",
+                "question",
+                "prompt",
+                "content",
             ] {
                 if let Some(s) = get_str(key) {
                     return crate::width::truncate_with_ellipsis(&s, 100);
@@ -25860,6 +26637,13 @@ fn persist_reasoning_effort(ctx: &mut LoopCtx) {
         Ok(commit) => ctx.observed_config_revision = Some(commit.snapshot.revision),
         Err(e) => eprintln!("[reasoning_effort] failed to save config: {e}"),
     }
+    jeikcode_daemon::update_session_config_effort(
+        &ctx.current_session.id,
+        ctx.reasoning_effort.as_deref(),
+        ctx.config
+            .provider_config_for_selection(&selection)
+            .and_then(|provider| provider.thinking_budget),
+    );
 }
 
 pub(crate) fn reasoning_effort_applicable_on_provider(ctx: &LoopCtx) -> bool {

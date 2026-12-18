@@ -148,12 +148,18 @@ export function subtasksFromTaskArgs(argsJson: string): SubtaskItem[] | null {
   if (!Array.isArray(tasks) || tasks.length === 0) return null;
   return tasks.map((task, index) => {
     const t = task && typeof task === 'object' ? (task as Record<string, unknown>) : {};
-    const kind =
-      typeof t.subagent_type === 'string' && t.subagent_type
-        ? t.subagent_type
-        : 'explore';
-    const description =
-      typeof t.description === 'string' ? t.description : '';
+    const rawKind = [t.subagent_type, t.type, t.agent_type, t.role].find(
+      (value): value is string => typeof value === 'string' && value.trim() !== '',
+    );
+    const kind = rawKind ? rawKind.trim() : 'explore';
+    const rawDescription = [t.description, t.desc, t.name, t.title].find(
+      (value): value is string => typeof value === 'string' && value.trim() !== '',
+    );
+    const promptLine =
+      typeof t.prompt === 'string'
+        ? t.prompt.trim().split(/\r?\n/)[0]?.slice(0, 40) ?? ''
+        : '';
+    const description = rawDescription ? rawDescription.trim() : promptLine;
     return {
       label: `${kind}#${index + 1}`,
       description,
