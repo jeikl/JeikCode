@@ -3,16 +3,26 @@ import { useT } from '../../settings';
 import { textMatchesSearch } from '../../lib/canvasSearch';
 import { highlightText } from './highlight';
 
-export function ReasoningBlock({ text, search }: { text: string; search: string }) {
+export function ReasoningBlock({
+  text,
+  search,
+  forceExpanded = false,
+}: {
+  text: string;
+  search: string;
+  /** Full-detail wait groups show inner thinking already unfolded (fold once only). */
+  forceExpanded?: boolean;
+}) {
   const t = useT();
   // Default expanded while streaming (short / growing); collapse once settled
   // if the user prefers — start open so live thinking is visible.
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(forceExpanded);
   const bodyRef = useRef<HTMLDivElement>(null);
   // 搜索命中思考块时必须展开：折叠态下命中文本不在 DOM 上，会出现“计数有、页面上却找不到”。
   useEffect(() => {
-    if (textMatchesSearch(text, search)) setOpen(true);
-  }, [search, text]);
+    if (forceExpanded || textMatchesSearch(text, search)) setOpen(true);
+  }, [forceExpanded, search, text]);
+  const expanded = forceExpanded || open;
   // Follow latest tokens at the bottom until the user scrolls up (same policy
   // as the main timeline: sticky follow, release on manual up-scroll).
   const followBottomRef = useRef(true);
@@ -24,29 +34,32 @@ export function ReasoningBlock({ text, search }: { text: string; search: string 
       el.scrollHeight - el.scrollTop - el.clientHeight <= REASONING_BOTTOM_SLACK;
   };
   useEffect(() => {
-    if (!open) return;
+    if (!expanded) return;
     const el = bodyRef.current;
     if (!el || !followBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [text, open]);
+  }, [text, expanded]);
   if (!text.trim()) return null;
   return (
-    <div class={'reasoning-block' + (open ? ' is-open' : '')}>
+    <div class={'reasoning-block' + (expanded ? ' is-open' : '')}>
       <button
         type="button"
         class="reasoning-toggle"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
+        onClick={() => {
+          if (!forceExpanded) setOpen((v) => !v);
+        }}
+        aria-expanded={expanded}
+        aria-disabled={forceExpanded || undefined}
       >
         <span class="reasoning-label">{t('chat.thinking')}</span>
-        {!open && text.trim() && (
+        {!expanded && text.trim() && (
           <span class="reasoning-preview" dir="auto" aria-hidden="true">
             {text.replace(/\s+/g, ' ').trim()}
           </span>
         )}
-        <span class={'reasoning-chevron' + (open ? ' expanded' : '')}>▾</span>
+        <span class={'reasoning-chevron' + (expanded ? ' expanded' : '')}>▾</span>
       </button>
-      {open && (
+      {expanded && (
         <div class="reasoning-body" dir="auto" ref={bodyRef} onScroll={recomputeFollow}>
           {highlightText(text, search)}
         </div>

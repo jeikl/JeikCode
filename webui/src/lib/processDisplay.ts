@@ -86,6 +86,76 @@ export interface ProcessGroupSummary {
   hasAttention: boolean;
 }
 
+export interface WaitGroupBlock {
+  kind: 'wait_group';
+  key: string;
+  /** Number of `wait` tool calls in `items` (thinking/system events excluded). */
+  waitCount: number;
+  items: ProcessItem[];
+  startIndex: number;
+  /** Exclusive end index in the original ProcessItem[] array. */
+  endIndex: number;
+}
+
+export function isWaitToolItem(item: ProcessItem): boolean {
+  return item.kind === 'tool' && item.tool.name.trim().toLowerCase() === 'wait';
+}
+
+function isWaitGroupMember(item: ProcessItem): boolean {
+  return (
+    isWaitToolItem(item) ||
+    item.kind === 'reasoning' ||
+    item.kind === 'progress_pulse' ||
+    item.kind === 'system_event'
+  );
+}
+
+/**
+ * Shared wait-group rule (mirrored by TUI /process): maximal runs of wait +
+ * thinking + progress/system events fold into `wait ×N` only when at least
+ * two wait calls are present; single waits stay flat in original order.
+ */
+export function buildWaitGroups(items: ProcessItem[]): WaitGroupBlock[] {
+  const groups: WaitGroupBlock[] = [];
+  let i = 0;
+  while (i < items.length) {
+    if (!isWaitGroupMember(items[i]!)) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    let waitCount = 0;
+    while (i < items.length && isWaitGroupMember(items[i]!)) {
+      if (isWaitToolItem(items[i]!)) waitCount += 1;
+      i += 1;
+    }
+    if (waitCount >= 2) {
+      const anchor = items[start]!.key || `idx-${start}`;
+      groups.push({
+        kind: 'wait_group',
+        key: `wg:${anchor}`,
+        waitCount,
+        items: items.slice(start, i),
+        startIndex: start,
+        endIndex: i,
+      });
+    }
+  }
+  return groups;
+}
+
+export function processItemMatchesSearch(item: ProcessItem, searchTrim: string): boolean {
+  if (!searchTrim) return false;
+  if (item.kind === 'reasoning') return textMatchesSearch(item.text, searchTrim);
+  if (item.kind === 'tool') return toolMatchesSearch(item.tool, searchTrim);
+  if (item.kind === 'notice') return textMatchesSearch(item.part.text, searchTrim);
+  if (item.kind === 'rate_limited') return textMatchesSearch(item.text, searchTrim);
+  if (item.kind === 'progress_pulse' || item.kind === 'system_event') {
+    return systemEventMatchesSearch(item.systemEvent, item.text, searchTrim);
+  }
+  return textMatchesSearch(item.model, searchTrim);
+}
+
 export interface ProcessGroupBlock {
   kind: 'process_group';
   key: string;
@@ -539,19 +609,9 @@ export function buildAssistantTurnSegment(
     pendingProcess = [];
     pendingOrigSet = new Set<number>();
 
-    const matchesItemSearch = (item: ProcessItem) => {
-      if (!opts.searchTrim) return false;
-      if (item.kind === 'reasoning') return textMatchesSearch(item.text, opts.searchTrim);
-      if (item.kind === 'tool') return toolMatchesSearch(item.tool, opts.searchTrim);
-      if (item.kind === 'notice') return textMatchesSearch(item.part.text, opts.searchTrim);
-      if (item.kind === 'rate_limited') return textMatchesSearch(item.text, opts.searchTrim);
-      if (item.kind === 'progress_pulse' || item.kind === 'system_event') {
-        return systemEventMatchesSearch(item.systemEvent, item.text, opts.searchTrim);
-      }
-      return textMatchesSearch(item.model, opts.searchTrim);
-    };
-
-    const hasSearchHit = Boolean(opts.searchTrim && rawItems.some(matchesItemSearch));
+    const hasSearchHit = Boolean(
+      opts.searchTrim && rawItems.some((item) => processItemMatchesSearch(item, opts.searchTrim!)),
+    );
 
     // 连续的相同任务脉冲块合并为一个脉冲块，只保留最新状态并累加脉冲次数；
     // 不同任务的脉冲或被工具/思考/其他事件打断的脉冲保持各自独立块顺序。

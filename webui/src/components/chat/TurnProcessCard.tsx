@@ -25,15 +25,18 @@ import {
 } from 'lucide-react';
 import type { Lang, MsgKey } from '../../i18n';
 import {
+  buildWaitGroups,
   classifyToolProcessCategory,
   latestActiveProcessItem,
   latestReasoningSingleLine,
+  processItemMatchesSearch,
   shouldAutoOpenProcessGroup,
   type AssistantTurnSegment,
   type ProcessCategory,
   type ProcessGroupBlock,
   type ProcessGroupSummary,
   type ProcessItem,
+  type WaitGroupBlock,
 } from '../../lib/processDisplay';
 import { resolveInlineStatusMode } from '../../lib/compactionPhase';
 import { subtasksFromTaskArgs } from '../../lib/subtasks';
@@ -323,6 +326,65 @@ function ProcessPulseRow({
   );
 }
 
+function WaitGroupView({
+  group,
+  search,
+  sessionId,
+  registerRef,
+  fullDetails,
+}: {
+  group: WaitGroupBlock;
+  search: string;
+  sessionId: string | undefined;
+  registerRef: (origIdx: number, el: HTMLElement | null) => void;
+  fullDetails: boolean;
+}) {
+  const t = useT();
+  const searchTrim = search.trim().toLowerCase();
+  const searchHit = useMemo(
+    () =>
+      Boolean(
+        searchTrim && group.items.some((item) => processItemMatchesSearch(item, searchTrim)),
+      ),
+    [group.items, searchTrim],
+  );
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (searchHit) setOpen(true);
+  }, [searchHit]);
+  return (
+    <div class={'wait-group-block' + (open ? ' is-open' : '')} data-wait-group={group.key}>
+      <button
+        type="button"
+        class="process-group-toggle wait-group-toggle"
+        aria-expanded={open}
+        aria-label={open ? t('process.collapseGroup') : t('process.expandGroup')}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span class="process-group-icon" aria-hidden="true">
+          <Activity size={13.5} strokeWidth={1.9} />
+        </span>
+        <span class="process-group-headline">
+          <span class="wait-group-label notranslate" translate={false}>
+            wait ×{group.waitCount}
+          </span>
+          <span class={'process-group-chevron' + (open ? ' expanded' : '')} aria-hidden="true">
+            <ChevronRight size={13.5} strokeWidth={1.9} />
+          </span>
+        </span>
+      </button>
+      {open && (
+        <div class="wait-group-body process-group-body">
+          {renderProcessItems(group.items, search, sessionId, registerRef, null, 0, {
+            disableWaitGroups: true,
+            forceReasoningExpanded: fullDetails,
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function renderProcessItems(
   items: ProcessItem[],
   search: string,
@@ -330,10 +392,32 @@ function renderProcessItems(
   registerRef: (origIdx: number, el: HTMLElement | null) => void,
   toolBatchExpanded: boolean | null,
   toolBatchVersion: number,
+  opts?: { disableWaitGroups?: boolean; forceReasoningExpanded?: boolean },
 ): VNode[] {
+  const waitGroupByStart = new Map<number, WaitGroupBlock>();
+  if (!opts?.disableWaitGroups) {
+    for (const group of buildWaitGroups(items)) {
+      waitGroupByStart.set(group.startIndex, group);
+    }
+  }
   const out: VNode[] = [];
   let i = 0;
   while (i < items.length) {
+    const waitGroup = waitGroupByStart.get(i);
+    if (waitGroup) {
+      out.push(
+        <WaitGroupView
+          key={waitGroup.key}
+          group={waitGroup}
+          search={search}
+          sessionId={sessionId}
+          registerRef={registerRef}
+          fullDetails={Boolean(opts?.forceReasoningExpanded)}
+        />,
+      );
+      i = waitGroup.endIndex;
+      continue;
+    }
     const item = items[i]!;
     if (item.kind === 'reasoning') {
       const owner = item.origIdx;
@@ -343,7 +427,11 @@ function renderProcessItems(
           class="process-entry-anchor"
           ref={(el) => registerRef(owner, el)}
         >
-          <ReasoningBlock text={item.text} search={search} />
+          <ReasoningBlock
+            text={item.text}
+            search={search}
+            forceExpanded={Boolean(opts?.forceReasoningExpanded)}
+          />
         </div>,
       );
       i += 1;

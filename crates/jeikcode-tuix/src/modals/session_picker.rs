@@ -797,6 +797,7 @@ pub(crate) fn replay_session(
                             crate::state::ProcessEntry {
                                 id: format!("replay-event-{}", state.process_entries.len()),
                                 kind: crate::state::ProcessEntryKind::SystemEvent,
+                                tool_name: None,
                                 title: rendered[0].clone(),
                                 body: rendered.join("\n"),
                                 summary: String::new(),
@@ -857,6 +858,7 @@ pub(crate) fn replay_session(
                                 crate::state::ProcessEntry {
                                     id: format!("replay-thinking-{}", state.process_entries.len()),
                                     kind: crate::state::ProcessEntryKind::Thinking,
+                                    tool_name: None,
                                     title: header,
                                     body: body.clone(),
                                     summary: body

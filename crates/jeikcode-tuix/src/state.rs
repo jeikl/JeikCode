@@ -895,12 +895,25 @@ pub enum ProcessEntryKind {
 pub struct ProcessEntry {
     pub id: String,
     pub kind: ProcessEntryKind,
+    /// For `kind == Tool`, the raw tool name (e.g. `wait`, `read`). Lets the
+    /// process viewer derive wait groups without parsing display titles.
+    pub tool_name: Option<String>,
     pub title: String,
     pub body: String,
     pub summary: String,
     pub success: Option<bool>,
     pub started_at: Option<std::time::Instant>,
     pub elapsed: Option<std::time::Duration>,
+}
+
+impl ProcessEntry {
+    pub fn is_wait(&self) -> bool {
+        self.kind == ProcessEntryKind::Tool
+            && self
+                .tool_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("wait"))
+    }
 }
 
 pub struct UiState {
@@ -1959,6 +1972,7 @@ impl UiState {
         let entry = ProcessEntry {
             id: "thinking".to_string(),
             kind: ProcessEntryKind::Thinking,
+            tool_name: None,
             title: title.to_string(),
             body: body.to_string(),
             summary: body

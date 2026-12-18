@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CanvasRecord } from './canvas/records.ts';
 import {
+  buildWaitGroups,
   classifyToolProcessCategory,
   latestActiveProcessItem,
   latestReasoningSingleLine,
@@ -43,6 +44,70 @@ test('classifyToolProcessCategory maps built-in, inspect, subagent, and MCP tool
   assert.equal(classifyToolProcessCategory('todo_write'), 'plan');
   assert.equal(classifyToolProcessCategory('request_user_input'), 'questions');
   assert.equal(classifyToolProcessCategory('mcp__github__get_pr'), 'tools');
+});
+
+test('buildWaitGroups folds repeated waits with interleaved thinking/events and keeps lone waits flat', () => {
+  const waitItem = (id: string) => ({
+    kind: 'tool' as const,
+    key: id,
+    origIdx: 0,
+    tool: { id, name: 'wait', args: '{}', status: 'done' as const },
+  });
+  const reasoning = (id: string) => ({
+    kind: 'reasoning' as const,
+    key: id,
+    text: 'thinking',
+    origIdx: 0,
+  });
+  const otherTool = (id: string) => ({
+    kind: 'tool' as const,
+    key: id,
+    origIdx: 0,
+    tool: { id, name: 'read', args: '{}', status: 'done' as const },
+  });
+  const event = {
+    kind: 'system_event' as const,
+    key: 'e1',
+    origIdx: 0,
+    msg: {} as never,
+    text: '',
+    systemEvent: { kind: 'progress_pulse' as const, tasks: [] } as never,
+  };
+
+  // N = 1 stays flat even with adjacent thinking.
+  assert.equal(buildWaitGroups([reasoning('t0'), waitItem('w0')]).length, 0);
+
+  const groups = buildWaitGroups([
+    waitItem('w0'),
+    waitItem('w1'),
+    waitItem('w2'),
+    reasoning('t3'),
+    waitItem('w4'),
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0]!.waitCount, 4);
+  assert.deepEqual(
+    groups[0]!.items.map((item) => item.key),
+    ['w0', 'w1', 'w2', 't3', 'w4'],
+  );
+  assert.equal(groups[0]!.startIndex, 0);
+  assert.equal(groups[0]!.endIndex, 5);
+
+  // System events do not break the wait group; other tools do.
+  const withEvent = buildWaitGroups([waitItem('a'), event, waitItem('b')]);
+  assert.equal(withEvent.length, 1);
+  assert.equal(withEvent[0]!.waitCount, 2);
+  assert.equal(withEvent[0]!.items.length, 3);
+
+  const split = buildWaitGroups([
+    waitItem('a'),
+    waitItem('b'),
+    otherTool('r'),
+    waitItem('c'),
+  ]);
+  assert.equal(split.length, 1);
+  assert.equal(split[0]!.waitCount, 2);
+  assert.equal(split[0]!.endIndex, 2);
 });
 
 test('multi-round tool calls before final answer merge into one collapsible Turn process group with diff stats', () => {

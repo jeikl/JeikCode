@@ -21094,6 +21094,7 @@ fn handle_agent_event(
                 let entry = crate::state::ProcessEntry {
                     id: id.clone(),
                     kind: crate::state::ProcessEntryKind::Tool,
+                    tool_name: Some(name.clone()),
                     title,
                     body: arguments.clone(),
                     summary: String::new(),
@@ -22130,6 +22131,7 @@ fn handle_agent_event(
                 crate::state::ProcessEntry {
                     id: format!("event-{}", state.process_entries.len()),
                     kind: crate::state::ProcessEntryKind::SystemEvent,
+                    tool_name: None,
                     title,
                     body,
                     summary: String::new(),

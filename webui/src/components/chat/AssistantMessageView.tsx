@@ -1,5 +1,5 @@
 import { memo } from 'preact/compat';
-import { useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { VNode } from 'preact';
 import type { MsgKey } from '../../i18n';
 import { useT } from '../../settings';
@@ -18,6 +18,8 @@ import { ElapsedBadge } from './ElapsedBadge';
 import { LiveElapsedText } from './LiveElapsedText';
 import { statusLabelForMode } from './StatusRow';
 import { highlightText } from './highlight';
+import { textMatchesSearch, toolMatchesSearch } from '../../lib/canvasSearch';
+import { Activity, ChevronRight } from 'lucide-react';
 import { messageHasTools, messageText } from './messageText';
 import type { CanvasRecord as Message } from '../../lib/canvas/records';
 import type { MsgPart } from '../../lib/toolRows';
@@ -486,6 +488,93 @@ export function useTurnFooterActions({
   );
 }
 
+function isWaitPart(part: MsgPart): boolean {
+  return part.kind === 'tool' && part.tool.name.trim().toLowerCase() === 'wait';
+}
+
+function isFullWaitGroupMember(part: MsgPart): boolean {
+  return isWaitPart(part) || part.kind === 'reasoning';
+}
+
+function FullWaitGroupParts({
+  parts,
+  search,
+}: {
+  parts: MsgPart[];
+  search: string;
+}) {
+  const t = useT();
+  const waitCount = parts.filter(isWaitPart).length;
+  const searchTrim = search.trim().toLowerCase();
+  const searchHit = useMemo(
+    () =>
+      Boolean(
+        searchTrim &&
+          parts.some((part) =>
+            part.kind === 'reasoning'
+              ? textMatchesSearch(part.text, searchTrim)
+              : part.kind === 'tool'
+                ? toolMatchesSearch(part.tool, searchTrim)
+                : false,
+          ),
+      ),
+    [parts, searchTrim],
+  );
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (searchHit) setOpen(true);
+  }, [searchHit]);
+  return (
+    <div class={'wait-group-block' + (open ? ' is-open' : '')}>
+      <button
+        type="button"
+        class="process-group-toggle wait-group-toggle"
+        aria-expanded={open}
+        aria-label={open ? t('process.collapseGroup') : t('process.expandGroup')}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span class="process-group-icon" aria-hidden="true">
+          <Activity size={13.5} strokeWidth={1.9} />
+        </span>
+        <span class="process-group-headline">
+          <span class="wait-group-label notranslate" translate={false}>
+            wait ×{waitCount}
+          </span>
+          <span class={'process-group-chevron' + (open ? ' expanded' : '')} aria-hidden="true">
+            <ChevronRight size={13.5} strokeWidth={1.9} />
+          </span>
+        </span>
+      </button>
+      {open && (
+        <div class="wait-group-body process-group-body">
+          {parts.map((part, idx) => {
+            if (part.kind === 'reasoning') {
+              return (
+                <ReasoningBlock
+                  key={`wgr-${idx}`}
+                  text={part.text}
+                  search={search}
+                  forceExpanded={true}
+                />
+              );
+            }
+            if (part.kind === 'tool') {
+              return (
+                <ToolGroupView
+                  key={part.tool.id || `wgt-${idx}`}
+                  tools={[part.tool]}
+                  search={search}
+                />
+              );
+            }
+            return null;
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function renderAssistantParts(parts: MsgPart[], search: string, cwd?: string): VNode[] {
   const out: VNode[] = [];
   let trailingTodos: { kind: 'todo_list'; items: TodoItem[] } | null = null;
@@ -496,6 +585,23 @@ function renderAssistantParts(parts: MsgPart[], search: string, cwd?: string): V
       trailingTodos = p;
       i++;
       continue;
+    }
+    if (isFullWaitGroupMember(p)) {
+      const start = i;
+      let waitCount = 0;
+      const run: MsgPart[] = [];
+      while (i < parts.length && isFullWaitGroupMember(parts[i]!)) {
+        if (isWaitPart(parts[i]!)) waitCount++;
+        run.push(parts[i]!);
+        i++;
+      }
+      if (waitCount >= 2) {
+        out.push(
+          <FullWaitGroupParts key={`wg-${start}`} parts={run} search={search} />,
+        );
+        continue;
+      }
+      i = start;
     }
     if (p.kind === 'tool') {
       const groupKey = i;
