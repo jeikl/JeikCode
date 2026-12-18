@@ -1938,9 +1938,10 @@ fn shell_tool_description(
         () => {
             "Run a shell command. Use for builds, tests, package management, Git operations, binaries, and process checks. \
              Use `;` only when the next command must run even if the previous failed. \
-             Long output is auto-folded to a head/tail preview with a recoverable artifact:// handle; \
-             do not pipe to head/tail/sed/grep just to cap size — rely on automatic folding and \
-             read artifact:// with keyword/offset when needed."
+             Long output is auto-folded to a head/tail preview with a recoverable artifact:// handle \
+             (read via keyword/offset when needed). Rely on automatic folding; use head/tail/sed -n \
+             only when you deliberately need the first/last N lines or an exact line range, never to stay \
+             under the limit on a complete read/grep. Prefer read/grep/glob for file inspection."
         };
     }
     macro_rules! hang_suffix {
