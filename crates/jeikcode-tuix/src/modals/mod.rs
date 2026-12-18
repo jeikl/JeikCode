@@ -27,10 +27,12 @@ pub mod model_picker;
 pub mod onboarding_wizard;
 pub mod password;
 pub mod plugin_manager;
+pub mod process;
 pub mod provider_panel;
 pub mod proxy_picker;
 pub mod rewind;
 pub mod session_picker;
+pub mod tasks;
 mod upstream_models;
 pub use diff_viewer::DiffViewer;
 pub use dir_picker::DirPicker;
@@ -39,10 +41,12 @@ pub use language_picker::LanguagePicker;
 pub use model_picker::ModelPicker;
 pub use onboarding_wizard::OnboardingWizard;
 pub use plugin_manager::PluginManager;
+pub use process::ProcessModal;
 pub use provider_panel::ProviderPanel;
 pub use proxy_picker::ProxyPicker;
 pub use rewind::RewindModal;
 pub use session_picker::SessionPicker;
+pub use tasks::TasksModal;
 
 /// Render one tab-bar chip with palette-independent styling, shared by every
 /// tabbed modal (`/usage`, `/plugin`, …) so the active/inactive contrast is

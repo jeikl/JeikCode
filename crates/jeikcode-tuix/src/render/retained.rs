@@ -29,7 +29,8 @@ use super::cell::{push_str_cells, push_str_cells_sgr, serialize_row, Cell, CellS
 use super::screen::Screen;
 use super::theme::{role, Role};
 use super::{
-    DiffPanelRow, DiffPanelSpan, DiffPanelTone, MenuPayload, Renderer, StatusLine, UiLine,
+    DiffPanelRow, DiffPanelSpan, DiffPanelTone, MenuPayload, Renderer, StatusLine, SystemEventTone,
+    TasksPanelView, UiLine,
 };
 use crate::i18n::{t, Msg};
 use crate::sanitize::scrub_controls;
@@ -658,63 +659,10 @@ fn wrap_cells_to_width(cells: &[Cell], max_cols: usize) -> Vec<Vec<Cell>> {
 }
 
 fn apply_sgr(params: &str, style: &mut CellStyle) {
-    // `\x1b[m` (empty params) is treated as SGR 0 per ECMA-48.
-    let parts: Vec<&str> = if params.is_empty() {
-        vec!["0"]
-    } else {
-        params.split(';').collect()
-    };
-    let mut i = 0;
-    while i < parts.len() {
-        let part = parts[i];
-        match part.parse::<u32>().ok() {
-            Some(0) => *style = CellStyle::default(),
-            Some(1) => style.bold = true,
-            Some(2) => style.faint = true,
-            Some(22) => {
-                // ECMA-48 22 = normal intensity — clears both bold AND
-                // faint as a pair. There is no per-attribute toggle for
-                // faint, so bold→off and faint→off both route through 22.
-                style.bold = false;
-                style.faint = false;
-            }
-            // Italic (3/23) — no CellStyle bit; text renders plain.
-            Some(3) | Some(23) => {}
-            Some(7) => style.reverse = true,
-            Some(27) => style.reverse = false,
-            Some(39) => style.fg = None,
-            // SGR 37 (regular white → soft light-gray on dark themes). Used
-            // by `theme::md_border_open()` for table borders in dark mode,
-            // where SGR 90 (DarkGrey) collapses to ~3:1 against the bg and
-            // the grid goes invisible. Maps to Color::Grey, NOT bright white.
-            Some(37) => style.fg = Some(Color::Grey),
-            // SGR 34/35 (standard blue / magenta). Emitted by the LIGHT
-            // theme: `theme::md_heading_open()` → `1;34m` and
-            // `theme::md_inline_code_open()` → `35m` (dark uses bright cyan /
-            // SGR 96). Without these arms both fell through to `_ => {}` and
-            // rendered in the default fg (black) — the "all colours vanish on
-            // the light theme" bug. Mirror `render::cell::apply_sgr`.
-            Some(34) => style.fg = Some(Color::DarkBlue),
-            Some(35) => style.fg = Some(Color::DarkMagenta),
-            Some(90) => style.fg = Some(Color::DarkGrey),
-            Some(91) => style.fg = Some(Color::Red),
-            Some(92) => style.fg = Some(Color::Green),
-            Some(93) => style.fg = Some(Color::Yellow),
-            Some(94) => style.fg = Some(Color::Blue),
-            Some(95) => style.fg = Some(Color::Magenta),
-            Some(96) => style.fg = Some(Color::Cyan),
-            Some(97) => style.fg = Some(Color::White),
-            _ => {
-                // Other ANSI codes (30-33, 36, extended 38;5/38;2/48/49,
-                // underline) are silently ignored — the markdown/theme path
-                // is a documented 16-colour vocabulary (see theme.rs) and
-                // never emits them. 256-colour/truecolor decoding lives in
-                // render::cell::apply_sgr_params, the parser the modal menu
-                // overlay (e.g. the /usage heatmap) actually flows through.
-            }
-        }
-        i += 1;
-    }
+    // Reuse the single SGR parser from the cell module so markdown/theme
+    // colours support 256-colour and truecolor (including the WebUI-derived
+    // palette tokens emitted by highlight::theme).
+    crate::render::cell::apply_sgr_params(params, style);
 }
 
 pub struct RetainedRenderer<W: Write + Send> {
@@ -1178,13 +1126,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
     /// on dark, magenta on light — both pop against their background without
     /// needing a full reverse-video bar.
     fn session_highlight_style(&self) -> CellStyle {
-        let r = if crate::highlight::theme::is_light_for_render() {
-            Role::Brand
-        } else {
-            Role::Accent
-        };
         CellStyle {
-            fg: role(self.caps, r),
+            fg: role(self.caps, Role::Brand),
             bold: true,
             reverse: false,
             faint: false,
@@ -1578,11 +1521,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // it atomically. Rendering it as a standalone body row instead orphaned
         // the spinner glyph on commit (the reported bug).
         if let Some(hint) = self.inflight_hint.clone() {
-            let muted = if crate::highlight::theme::is_light_for_render() {
-                self.style_for(Role::Muted)
-            } else {
-                self.style_faint(Role::Muted)
-            };
+            let muted = self.style_for(Role::Muted);
             let marker = if self.caps.unicode_symbols {
                 "\u{25cb}"
             } else {
@@ -1894,7 +1833,11 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let mut row = Vec::with_capacity(rule_width);
         // `!` shell mode tints the box rules jeikcode brand-purple so the whole
         // input frame reads as "this runs in the shell, not the agent".
-        let border = self.style_for(if shell { Role::Shell } else { Role::Border });
+        let border = self.style_for(if shell {
+            Role::Shell
+        } else {
+            Role::InputBorder
+        });
         for _ in 0..rule_width {
             row.push(Cell {
                 ch: '─',
@@ -2892,11 +2835,94 @@ impl<W: Write + Send> RetainedRenderer<W> {
         self.build_marker_row(marker, &body, &meta)
     }
 
+    /// Maximum task rows shown in the footer process panel (overflow moves to
+    /// `/tasks`, keeping the composer usable on short terminals).
+    const MAX_TASK_PANEL_ROWS: usize = 3;
+
     /// Effective panel height cap: `MAX_TODO_PANEL_ROWS`, clamped so the panel
     /// never claims more than the screen can spare (rules + one input + status).
     fn todo_panel_cap(&self) -> usize {
         let h = self.screen.height() as usize;
         MAX_TODO_PANEL_ROWS.min(h.saturating_sub(4)).max(1)
+    }
+
+    /// Number of rows the footer process panel will occupy (0 when empty).
+    fn task_panel_row_count(&self, view: &TasksPanelView) -> usize {
+        if view.rows.is_empty() {
+            return 0;
+        }
+        let shown = view.rows.len().min(Self::MAX_TASK_PANEL_ROWS);
+        1 + shown + usize::from(view.rows.len() > shown)
+    }
+
+    /// WebUI RunningTasksPanel equivalent: compact header with foreground /
+    /// background counts + one line per active task with semantic kind colour.
+    fn build_task_rows(&self, view: &TasksPanelView, rule_width: usize) -> Vec<Vec<Cell>> {
+        if view.rows.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        let pad = CellStyle::default();
+        let header = crate::i18n::t(crate::i18n::Msg::TasksPanelHeader {
+            foreground: view.promoted,
+            background: view.detached,
+        })
+        .into_owned();
+        let mut head = Vec::new();
+        push_str_cells(&mut head, "  ", &pad);
+        push_str_cells(
+            &mut head,
+            if self.caps.unicode_symbols {
+                "● "
+            } else {
+                "* "
+            },
+            &self.style_bold(Role::Brand),
+        );
+        push_str_cells(&mut head, &header, &self.style_bold(Role::ProcessMeta));
+        rows.push(head);
+
+        let shown = view.rows.len().min(Self::MAX_TASK_PANEL_ROWS);
+        for task in view.rows.iter().take(shown) {
+            let tone = if task.promoted {
+                Role::TaskPromoted
+            } else {
+                Role::TaskDetached
+            };
+            let mut row = Vec::new();
+            push_str_cells(&mut row, "  ", &pad);
+            push_str_cells(
+                &mut row,
+                if self.caps.unicode_symbols {
+                    "● "
+                } else {
+                    "o "
+                },
+                &self.style_bold(tone),
+            );
+            let meta = task.meta.trim();
+            let meta_w = crate::width::display_width(meta);
+            let cmd_budget = rule_width.saturating_sub(PAD_COL + 4 + meta_w + 2).max(8);
+            let cmd =
+                crate::width::truncate_with_ellipsis(&task.command.replace('\n', " "), cmd_budget);
+            push_str_cells(&mut row, &cmd, &self.style_for(Role::FoldFg));
+            if !meta.is_empty() {
+                push_str_cells(&mut row, "  ", &pad);
+                push_str_cells(&mut row, meta, &self.style_for(Role::ProcessMeta));
+            }
+            rows.push(row);
+        }
+        if view.rows.len() > shown {
+            let more = crate::i18n::t(crate::i18n::Msg::TasksPanelMore {
+                count: view.rows.len() - shown,
+            })
+            .into_owned();
+            let mut row = Vec::new();
+            push_str_cells(&mut row, "    ", &pad);
+            push_str_cells(&mut row, &more, &self.style_for(Role::FoldMuted));
+            rows.push(row);
+        }
+        rows
     }
 
     /// Number of rows the todo panel will occupy — mirrors `build_todo_rows`'
@@ -4306,9 +4332,18 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             0
         };
+        let task_rows = if approval_rows == 0 {
+            self.status
+                .tasks
+                .as_ref()
+                .map(|view| self.task_panel_row_count(view))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let pending_message_cells = self.build_pending_message_rows();
         let pending_message_rows = pending_message_cells.len();
-        let top_panel_rows = pending_message_rows + subtask_rows + todo_rows;
+        let top_panel_rows = pending_message_rows + task_rows + subtask_rows + todo_rows;
         // Cap the input-box height so a long paste / typed text can't grow the
         // footer past the screen (overflow). The full text stays in input_buf;
         // we render a scrolling window that keeps the cursor row visible. The
@@ -4422,6 +4457,15 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 .subtasks
                 .as_ref()
                 .map(|progress| self.build_subtask_rows(progress, rule_width))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let task_cells: Vec<Vec<Cell>> = if approval_rows == 0 {
+            status_clone
+                .tasks
+                .as_ref()
+                .map(|view| self.build_task_rows(view, rule_width))
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -4778,13 +4822,19 @@ impl<W: Write + Send> RetainedRenderer<W> {
             Self::pad_row_to_width(&mut padded, w, CellStyle::default());
             self.screen.draw_row(pending_top + i, 0, &padded);
         }
-        let todo_top = pending_top + pending_message_rows;
+        let task_top = pending_top + pending_message_rows;
+        for (i, row) in task_cells.into_iter().enumerate() {
+            let mut padded = row;
+            Self::pad_row_to_width(&mut padded, w, CellStyle::default());
+            self.screen.draw_row(task_top + i, 0, &padded);
+        }
+        let subtask_top = task_top + task_rows;
         for (i, row) in subtask_cells.into_iter().enumerate() {
             let mut padded = row;
             Self::pad_row_to_width(&mut padded, w, CellStyle::default());
-            self.screen.draw_row(todo_top + i, 0, &padded);
+            self.screen.draw_row(subtask_top + i, 0, &padded);
         }
-        let todo_top = todo_top + subtask_rows;
+        let todo_top = subtask_top + subtask_rows;
         for (i, tr) in todo_cells.into_iter().enumerate() {
             let mut padded = tr;
             Self::pad_row_to_width(&mut padded, w, CellStyle::default());
@@ -5103,8 +5153,17 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             0
         };
+        let task_rows = if approval_rows == 0 {
+            self.status
+                .tasks
+                .as_ref()
+                .map(|view| self.task_panel_row_count(view))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let pending_message_rows = self.build_pending_message_rows().len();
-        let top_panel_rows = pending_message_rows + subtask_rows + todo_rows;
+        let top_panel_rows = pending_message_rows + task_rows + subtask_rows + todo_rows;
         let attachment_rows = self.input_attachments.len();
         let command_output_rows = self.build_command_output_rows().len();
         // Cap the input height (mirrors paint_footer) so a long paste / typed
@@ -5199,6 +5258,15 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             0
         };
+        let task_rows = if modal_rows == 0 {
+            self.status
+                .tasks
+                .as_ref()
+                .map(|view| self.task_panel_row_count(view))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let reserved_rows = 1 // input top rule
             + 1 // at least one input row
             + 1 // input bottom rule
@@ -5207,6 +5275,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             + self.max_menu_rows(h, 0)
             + status_rows
             + goal_rows
+            + task_rows
             + subtask_rows
             + todo_rows
             + modal_rows
@@ -7638,18 +7707,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 //   — and bold supplies the emphasis on both.
                 // - children: muted (high-frequency rows, not anchors)
                 // - summary: same fix as header (see Summary arm below)
-                let header_style = self.style_bold(Role::Secondary);
-                // Children sit under the bold header. On dark themes
-                // `Role::Muted` is SGR 37 (near-white) — the same tier as the
-                // bold header — so the batch reads flat with no hierarchy.
-                // Render children FAINT on dark to dim them to gray, matching
-                // light theme (DarkGrey children under a black bold header) and
-                // the single tool-call `●` fix.
-                let muted = if crate::highlight::theme::is_light_for_render() {
-                    self.style_for(Role::Muted)
-                } else {
-                    self.style_faint(Role::Muted)
-                };
+                let header_style = self.style_bold(Role::ToolBatch);
+                let muted = self.style_for(Role::ToolChild);
                 let screen_w = self.screen.width();
                 let header_row =
                     build_one_row(&header, &header_style, screen_w, self.caps.unicode_symbols);
@@ -7709,12 +7768,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                     None => return,
                 };
 
-                // Match the initial render: faint on dark for hierarchy.
-                let muted = if crate::highlight::theme::is_light_for_render() {
-                    self.style_for(Role::Muted)
-                } else {
-                    self.style_faint(Role::Muted)
-                };
+                let muted = self.style_for(Role::ToolChild);
                 let new_row = self.build_group_child_row(&new_text, &muted);
 
                 // Update in-memory.
@@ -7894,11 +7948,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // `MUTED_LIGHT` (DarkGrey). Light theme keeps the plain
                 // muted color: DarkGrey is already a readable gray, and
                 // faint-on-DarkGrey would over-dim it.
-                let muted_hint = if crate::highlight::theme::is_light_for_render() {
-                    self.style_for(Role::Muted)
-                } else {
-                    self.style_faint(Role::Muted)
-                };
+                let muted_hint = self.style_for(Role::Muted);
                 let summary_style = muted_hint.clone();
                 let continuation_style = self.style_for(Role::Secondary);
                 let error_header = self.style_bold(Role::Error);
@@ -8230,6 +8280,23 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // plain renderer streams to stdout.
                 let safe = crate::sanitize::scrub_controls_keep_sgr(&text);
                 self.push_body_text_sgr(&safe);
+            }
+            UiLine::SystemEventCard { text, tone } => {
+                self.flush_assistant_remainder();
+                let role = match tone {
+                    SystemEventTone::Completed => Role::EventCompleted,
+                    SystemEventTone::Failed => Role::EventFailed,
+                    SystemEventTone::Warning => Role::EventWarning,
+                    SystemEventTone::Stopped => Role::EventStopped,
+                    SystemEventTone::Pulse => Role::EventPulse,
+                    SystemEventTone::Neutral => Role::ProcessMeta,
+                };
+                let safe = scrub_controls(&text);
+                let style = match tone {
+                    SystemEventTone::Pulse | SystemEventTone::Neutral => self.style_for(role),
+                    _ => self.style_bold(role),
+                };
+                self.push_body_text(&safe, &style);
             }
             UiLine::ImageAttachment(n) => {
                 // `└` at col 2, under the `[` of `[Image #N]` in the
@@ -9662,6 +9729,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -9951,10 +10019,10 @@ mod tests {
         r.caps.unicode_symbols = true;
         md_theme::set_theme_mode(false); // dark → deterministic Role::Shell
         let shell_fg = role(r.caps, Role::Shell);
-        let border_fg = role(r.caps, Role::Border);
+        let border_fg = role(r.caps, Role::InputBorder);
         assert_ne!(
             shell_fg, border_fg,
-            "precondition: shell purple differs from border"
+            "precondition: shell purple differs from input border"
         );
 
         // Rule rows: purple in shell mode, border otherwise.
@@ -9966,7 +10034,7 @@ mod tests {
         let normal_rule = r.build_rule_row(40, false);
         assert!(
             normal_rule.iter().all(|c| c.style.fg == border_fg),
-            "non-shell rule stays cyan border"
+            "non-shell rule stays the WebUI brand input border"
         );
 
         // First middle row: chevron + the leading `!` go purple in shell mode.
@@ -10032,6 +10100,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -10087,6 +10156,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -10161,6 +10231,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -10211,6 +10282,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -10225,11 +10297,10 @@ mod tests {
             .expect("PLAN badge must be present");
         let badge: String = row[idx..idx + 4].iter().map(|c| c.ch).collect();
         assert_eq!(badge, "PLAN", "expected the PLAN mode badge at the left");
+        let mode_fg = role(r.caps, Role::Mode);
         assert!(
-            row[idx..idx + 4]
-                .iter()
-                .all(|c| c.style.fg == Some(crossterm::style::Color::AnsiValue(104))),
-            "PLAN mode badge must use the mode purple AnsiValue(104); got: {:?}",
+            row[idx..idx + 4].iter().all(|c| c.style.fg == mode_fg),
+            "PLAN mode badge must use the mode purple role; got: {:?}",
             row[idx..idx + 4]
                 .iter()
                 .map(|c| c.style.fg)
@@ -10265,6 +10336,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -10319,6 +10391,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -10357,6 +10430,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,
@@ -13494,17 +13568,12 @@ mod tests {
             attachments: Vec::new(),
         });
         r.flush_deferred();
+        let expected_muted = crate::render::theme::Palette::MUTED_DARK;
         assert!(
-            r.body_lines
-                .iter()
-                .flatten()
-                .any(|cell| cell.ch == '└' && cell.style.faint),
-            "renderer model must retain the faint result marker"
-        );
-        let raw = buf.lock().unwrap().clone();
-        assert!(
-            raw.windows(4).any(|window| window == b"\x1b[2m"),
-            "renderer byte stream must emit SGR 2 for the faint result marker"
+            r.body_lines.iter().flatten().any(|cell| {
+                cell.ch == '└' && cell.style.fg == Some(expected_muted) && !cell.style.faint
+            }),
+            "renderer model must use the slate muted role for the result marker"
         );
         drain_into_vterm(&buf, &mut vterm);
 
@@ -13514,9 +13583,10 @@ mod tests {
             .unwrap_or_else(|| panic!("result row missing\ndump:\n{}", vterm.dump()));
         let arrow_cell = vterm.cell_at(res_idx, 2);
         assert_eq!(arrow_cell.ch, '└');
-        assert!(
-            arrow_cell.faint,
-            "`└` glyph must be faint in dark theme, got {:?}",
+        assert_eq!(
+            arrow_cell.fg,
+            Some(expected_muted),
+            "`└` glyph must use the slate muted role, got {:?}",
             arrow_cell,
         );
         let summary_col = vterm
@@ -13525,9 +13595,10 @@ mod tests {
             .position(|ch| ch == '3')
             .unwrap();
         let summary_cell = vterm.cell_at(res_idx, summary_col);
-        assert!(
-            summary_cell.faint,
-            "summary metadata must be faint in dark theme, got {:?}",
+        assert_eq!(
+            summary_cell.fg,
+            Some(expected_muted),
+            "summary metadata must use the slate muted role, got {:?}",
             summary_cell,
         );
 
@@ -13584,9 +13655,10 @@ mod tests {
             !dark_cells.is_empty(),
             "muted line rendered no visible cells"
         );
+        let expected_dark = crate::render::theme::Palette::MUTED_DARK;
         assert!(
-            dark_cells.iter().all(|c| c.style.fg == Some(Color::Grey)),
-            "dark-theme muted must be Color::Grey (legible), got {:?}",
+            dark_cells.iter().all(|c| c.style.fg == Some(expected_dark)),
+            "dark-theme muted must use the WebUI slate fallback, got {:?}",
             dark_cells.iter().map(|c| c.style.fg).collect::<Vec<_>>(),
         );
         assert!(
@@ -13607,8 +13679,8 @@ mod tests {
                 .iter()
                 .flatten()
                 .filter(|c| c.ch != ' ')
-                .all(|c| c.style.fg == Some(Color::DarkGrey)),
-            "light-theme muted stays DarkGrey",
+                .all(|c| c.style.fg == Some(crate::render::theme::Palette::MUTED_LIGHT)),
+            "light-theme muted uses the light slate fallback",
         );
     }
 
@@ -13795,7 +13867,7 @@ mod tests {
         let header_cell = vterm.cell_at(header_idx, glyph_col);
         assert_eq!(
             header_cell.fg,
-            Some(crossterm::style::Color::Red),
+            Some(crate::render::theme::Palette::ERROR),
             "header `✗` must be red, got {:?}",
             header_cell,
         );
@@ -15137,8 +15209,8 @@ mod tests {
         );
         assert_eq!(
             code_cell.fg,
-            Some(Color::Cyan),
-            "inline code cell must carry bright cyan fg: {:?}",
+            Some(Color::AnsiValue(141)),
+            "inline code cell must carry the reasoning-purple fallback fg: {:?}",
             code_cell
         );
     }
@@ -21934,6 +22006,7 @@ mod tests {
             reasoning_effort: None,
             goal: None,
             todo: None,
+            tasks: None,
             subtasks: None,
             approval: None,
             user_input: None,

@@ -570,6 +570,7 @@ fn ui_line_tag(l: &UiLine) -> &'static str {
         UiLine::ClearTransient => "ClearTransient",
         UiLine::InputPrompt { .. } => "InputPrompt",
         UiLine::InputCommit => "InputCommit",
+        UiLine::SystemEventCard { .. } => "SystemEventCard",
         UiLine::CommandOutput(_) => "CommandOutput",
         UiLine::ImageAttachment(_) => "ImageAttachment",
         UiLine::VisionPreprocessSuccess { .. } => "VisionPreprocessSuccess",

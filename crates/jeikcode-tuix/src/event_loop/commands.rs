@@ -352,6 +352,7 @@ fn bind_spawned_foreground(
     ctx.live_binding = None;
     state.on_turn_complete();
     state.on_session_replaced();
+    crate::event_loop::refresh_task_board(state, ctx);
     state.active_todos = crate::event_loop::todo_progress_from_board(&ctx.current_session.id)
         .filter(|p| p.total > 0 && p.completed < p.total);
     crate::event_loop::sync_todo_titles(state);
@@ -2135,6 +2136,44 @@ fn execute_slash_command_impl(
             } else {
                 renderer.render(UiLine::CommandOutput(txt));
                 renderer.flush();
+            }
+        }
+        "tasks" => {
+            crate::event_loop::refresh_task_board(state, ctx);
+            if ctx.is_plain_renderer || !matches!(state.phase, crate::state::UiPhase::Idle) {
+                let mut out = t(Msg::TasksModalTitle).into_owned();
+                if state.task_board.is_empty() {
+                    out.push_str(&format!("\n  {}", t(Msg::TasksModalEmpty)));
+                } else {
+                    for task in &state.task_board {
+                        out.push_str(&format!("\n  {}  {}", task.task_id, task.command));
+                    }
+                }
+                renderer.render(UiLine::CommandOutput(out));
+                renderer.flush();
+            } else {
+                *active_modal = Some(Box::new(crate::modals::TasksModal::open()));
+            }
+        }
+        "process" => {
+            if ctx.is_plain_renderer || !matches!(state.phase, crate::state::UiPhase::Idle) {
+                let mut out = t(Msg::ProcessModalTitle).into_owned();
+                if state.process_entries.is_empty() {
+                    out.push_str(&format!("\n  {}", t(Msg::ProcessModalEmpty)));
+                } else {
+                    for entry in &state.process_entries {
+                        let kind = match entry.kind {
+                            crate::state::ProcessEntryKind::Thinking => t(Msg::ProcessKindThinking),
+                            crate::state::ProcessEntryKind::Tool => t(Msg::ProcessKindTool),
+                            crate::state::ProcessEntryKind::SystemEvent => t(Msg::ProcessKindEvent),
+                        };
+                        out.push_str(&format!("\n  [{kind}] {}", entry.title));
+                    }
+                }
+                renderer.render(UiLine::CommandOutput(out));
+                renderer.flush();
+            } else {
+                *active_modal = Some(Box::new(crate::modals::ProcessModal::open()));
             }
         }
         "diff" => {

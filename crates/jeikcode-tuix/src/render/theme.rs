@@ -1,236 +1,327 @@
 // crates/jeikcode-tuix/src/render/theme.rs
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crossterm::style::Color;
 
 use crate::highlight::theme as md_theme;
 use crate::terminal::TerminalCaps;
 
-/// Basic 16-color palette — SGR 30-37/90-97 only, no truecolor RGB.
-///
-/// **Why 16 colors:** truecolor RGB renders the same pixel regardless of
-/// terminal theme. On Mac Terminal.app's default "Basic" (light) profile,
-/// our old lavender/mint/grays landed on a light background and all but
-/// disappeared. The 16-color SGR palette (30-37, 90-97) is interpreted by
-/// the terminal's own theme engine — each user's colorscheme remaps the
-/// same escape into theme-appropriate RGB, so jeikcode adapts to whatever
-/// terminal theme the user runs.
-///
-/// **Compatibility floor:** SGR 30-37/90-97 are part of the 1996 ECMA-48
-/// baseline. Every modern terminal (macOS Terminal, iTerm2, Alacritty,
-/// Kitty, Wezterm, Windows Terminal, Win10 1511+ cmd.exe with VT mode,
-/// tmux, SSH-in-SSH) handles them identically. We specifically avoid
-/// `\x1b[2m` (dim) which isn't reliable on Windows conhost < 1809.
+/// Global truecolor switch. Resolved once at TUI startup from the terminal
+/// environment (`COLORTERM`, known modern emulator markers). Unit tests keep
+/// the default (`false`) so they assert the portable 256-colour fallback.
+static TRUECOLOR: AtomicBool = AtomicBool::new(false);
+
+pub fn set_truecolor(enabled: bool) {
+    TRUECOLOR.store(enabled, Ordering::Relaxed);
+}
+
+pub fn truecolor_enabled() -> bool {
+    TRUECOLOR.load(Ordering::Relaxed)
+}
+
+/// Whether the current environment advertises 24-bit colour support.
+/// Conservative: unknown/legacy hosts fall back to the 256-colour palette.
+pub fn env_supports_truecolor() -> bool {
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    let colorterm = std::env::var("COLORTERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+        return true;
+    }
+    if std::env::var_os("WT_SESSION").is_some() {
+        return true;
+    }
+    if std::env::var("TERM_PROGRAM")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ["kitty", "wezterm", "alacritty", "foot", "ghostty"]
+        .iter()
+        .any(|marker| term.contains(marker))
+}
+
+/// One WebUI-derived palette tone: the exact dark/light RGB token plus the
+/// closest xterm-256 fallback for hosts without truecolor.
+#[derive(Debug, Clone, Copy)]
+struct Tone {
+    rgb: Color,
+    fallback: Color,
+}
+
+const fn tone(r: u8, g: u8, b: u8, fallback: u8) -> Tone {
+    Tone {
+        rgb: Color::Rgb { r, g, b },
+        fallback: Color::AnsiValue(fallback),
+    }
+}
+
+fn resolve(t: Tone) -> Color {
+    if truecolor_enabled() {
+        t.rgb
+    } else {
+        t.fallback
+    }
+}
+
+/// WebUI dark tokens (see webui/src/styles/theme.css and app.css):
+/// canvas #131314, surfaces #1e1f20 / #282a2c, brand #3b82f6 / #60a5fa,
+/// success #34d399, error #f87171, warning #fbbf24, reasoning #c084fc.
+mod tones {
+    use super::{tone, Tone};
+
+    pub const BRAND: Tone = tone(96, 165, 250, 75);
+    pub const ACCENT: Tone = tone(59, 130, 246, 69);
+    pub const LINK: Tone = tone(96, 165, 250, 75);
+    pub const TOOL_NAME: Tone = tone(109, 168, 255, 75);
+    pub const TOOL_BATCH: Tone = tone(96, 165, 250, 75);
+    pub const TOOL_CHILD: Tone = tone(148, 163, 184, 246);
+    pub const TOOL_SUCCESS: Tone = tone(52, 211, 153, 79);
+    pub const TOOL_ERROR: Tone = tone(248, 113, 113, 210);
+    pub const SUCCESS: Tone = tone(52, 211, 153, 79);
+    pub const ERROR: Tone = tone(248, 113, 113, 210);
+    pub const WARNING: Tone = tone(251, 191, 36, 214);
+    pub const DIFF_ADD: Tone = tone(52, 211, 153, 79);
+    pub const DIFF_REMOVE: Tone = tone(248, 113, 113, 210);
+    pub const MUTED: Tone = tone(148, 163, 184, 109);
+    pub const THINKING_HEADER: Tone = tone(192, 132, 252, 141);
+    pub const THINKING_BODY: Tone = tone(148, 163, 184, 246);
+    pub const BORDER: Tone = tone(75, 85, 99, 240);
+    pub const SURFACE: Tone = tone(30, 31, 32, 234);
+    pub const SURFACE_ALT: Tone = tone(40, 42, 44, 235);
+    pub const SURFACE_BORDER: Tone = tone(42, 44, 47, 236);
+    pub const INPUT_BORDER: Tone = tone(59, 130, 246, 69);
+    pub const FOLD_BG: Tone = tone(28, 29, 31, 234);
+    pub const FOLD_FG: Tone = tone(203, 213, 225, 252);
+    pub const FOLD_FG_STRONG: Tone = tone(226, 232, 240, 254);
+    pub const FOLD_MUTED: Tone = tone(148, 163, 184, 109);
+    pub const FOLD_RAIL: Tone = tone(75, 85, 99, 240);
+    pub const PROCESS_META: Tone = tone(148, 163, 184, 246);
+    pub const MODE: Tone = tone(129, 140, 248, 105);
+    pub const PLAN: Tone = tone(251, 191, 36, 214);
+    pub const SHELL: Tone = tone(167, 139, 250, 141);
+    pub const PANEL_FG: Tone = tone(227, 227, 227, 254);
+    pub const PANEL_BG: Tone = tone(30, 31, 32, 234);
+    pub const TASK_PROMOTED: Tone = tone(96, 165, 250, 75);
+    pub const TASK_DETACHED: Tone = tone(45, 212, 191, 44);
+    pub const TASK_PULSE: Tone = tone(56, 189, 248, 117);
+    pub const EVENT_COMPLETED: Tone = tone(52, 211, 153, 79);
+    pub const EVENT_FAILED: Tone = tone(248, 113, 113, 210);
+    pub const EVENT_WARNING: Tone = tone(251, 191, 36, 214);
+    pub const EVENT_STOPPED: Tone = tone(148, 163, 184, 246);
+    pub const EVENT_PULSE: Tone = tone(56, 189, 248, 117);
+    pub const TOKEN_INPUT: Tone = tone(176, 180, 184, 249);
+    pub const TOKEN_OUTPUT: Tone = tone(52, 211, 153, 79);
+    pub const TOKEN_CACHED: Tone = tone(234, 179, 8, 178);
+    pub const TOKEN_REASONING: Tone = tone(192, 132, 252, 141);
+    pub const TOKEN_TOTAL: Tone = tone(227, 227, 227, 254);
+}
+
+/// WebUI light tokens (theme.css `:root[data-theme='light']`).
+mod light_tones {
+    use super::{tone, Tone};
+
+    pub const BRAND: Tone = tone(37, 99, 235, 26);
+    pub const ACCENT: Tone = tone(37, 99, 235, 26);
+    pub const LINK: Tone = tone(29, 78, 216, 25);
+    pub const TOOL_NAME: Tone = tone(29, 78, 216, 25);
+    pub const TOOL_BATCH: Tone = tone(29, 78, 216, 25);
+    pub const TOOL_CHILD: Tone = tone(100, 116, 139, 242);
+    pub const TOOL_SUCCESS: Tone = tone(21, 128, 61, 28);
+    pub const TOOL_ERROR: Tone = tone(220, 38, 38, 160);
+    pub const SUCCESS: Tone = tone(21, 128, 61, 28);
+    pub const ERROR: Tone = tone(220, 38, 38, 160);
+    pub const WARNING: Tone = tone(180, 83, 9, 130);
+    pub const DIFF_ADD: Tone = tone(21, 128, 61, 28);
+    pub const DIFF_REMOVE: Tone = tone(220, 38, 38, 160);
+    pub const MUTED: Tone = tone(100, 116, 139, 242);
+    pub const THINKING_HEADER: Tone = tone(109, 40, 217, 92);
+    pub const THINKING_BODY: Tone = tone(100, 116, 139, 242);
+    pub const BORDER: Tone = tone(200, 205, 212, 250);
+    pub const SURFACE: Tone = tone(246, 248, 250, 255);
+    pub const SURFACE_ALT: Tone = tone(225, 228, 232, 253);
+    pub const SURFACE_BORDER: Tone = tone(200, 205, 212, 250);
+    pub const INPUT_BORDER: Tone = tone(37, 99, 235, 26);
+    pub const FOLD_BG: Tone = tone(236, 239, 243, 253);
+    pub const FOLD_FG: Tone = tone(71, 85, 105, 240);
+    pub const FOLD_FG_STRONG: Tone = tone(30, 41, 59, 235);
+    pub const FOLD_MUTED: Tone = tone(100, 116, 139, 242);
+    pub const FOLD_RAIL: Tone = tone(200, 205, 212, 250);
+    pub const PROCESS_META: Tone = tone(100, 116, 139, 242);
+    pub const MODE: Tone = tone(37, 99, 235, 26);
+    pub const PLAN: Tone = tone(180, 83, 9, 130);
+    pub const SHELL: Tone = tone(109, 40, 217, 92);
+    pub const PANEL_FG: Tone = tone(15, 23, 42, 16);
+    pub const PANEL_BG: Tone = tone(246, 248, 250, 255);
+    pub const TASK_PROMOTED: Tone = tone(29, 78, 216, 25);
+    pub const TASK_DETACHED: Tone = tone(13, 148, 136, 30);
+    pub const TASK_PULSE: Tone = tone(3, 105, 161, 24);
+    pub const EVENT_COMPLETED: Tone = tone(21, 128, 61, 28);
+    pub const EVENT_FAILED: Tone = tone(220, 38, 38, 160);
+    pub const EVENT_WARNING: Tone = tone(180, 83, 9, 130);
+    pub const EVENT_STOPPED: Tone = tone(100, 116, 139, 242);
+    pub const EVENT_PULSE: Tone = tone(3, 105, 161, 24);
+    pub const TOKEN_INPUT: Tone = tone(71, 85, 105, 240);
+    pub const TOKEN_OUTPUT: Tone = tone(21, 128, 61, 28);
+    pub const TOKEN_CACHED: Tone = tone(180, 83, 9, 130);
+    pub const TOKEN_REASONING: Tone = tone(109, 40, 217, 92);
+    pub const TOKEN_TOTAL: Tone = tone(15, 23, 42, 16);
+}
+
+fn selected_tone(role: Role) -> Option<(Tone, Tone)> {
+    use Role::*;
+    let pair = match role {
+        Secondary => return None,
+        Brand => (tones::BRAND, light_tones::BRAND),
+        Mode => (tones::MODE, light_tones::MODE),
+        Plan => (tones::PLAN, light_tones::PLAN),
+        Shell => (tones::SHELL, light_tones::SHELL),
+        Muted | AccentDim => (tones::MUTED, light_tones::MUTED),
+        Accent => (tones::ACCENT, light_tones::ACCENT),
+        ThinkingHeader => (tones::THINKING_HEADER, light_tones::THINKING_HEADER),
+        ThinkingBody => (tones::THINKING_BODY, light_tones::THINKING_BODY),
+        Border => (tones::BORDER, light_tones::BORDER),
+        Warning => (tones::WARNING, light_tones::WARNING),
+        Error => (tones::ERROR, light_tones::ERROR),
+        Success => (tones::SUCCESS, light_tones::SUCCESS),
+        DiffAdd => (tones::DIFF_ADD, light_tones::DIFF_ADD),
+        DiffRemove => (tones::DIFF_REMOVE, light_tones::DIFF_REMOVE),
+        ToolName => (tones::TOOL_NAME, light_tones::TOOL_NAME),
+        ToolSuccess => (tones::TOOL_SUCCESS, light_tones::TOOL_SUCCESS),
+        ToolError => (tones::TOOL_ERROR, light_tones::TOOL_ERROR),
+        PanelFg => (tones::PANEL_FG, light_tones::PANEL_FG),
+        PanelBg => (tones::PANEL_BG, light_tones::PANEL_BG),
+        InputBorder => (tones::INPUT_BORDER, light_tones::INPUT_BORDER),
+        Surface => (tones::SURFACE, light_tones::SURFACE),
+        SurfaceAlt => (tones::SURFACE_ALT, light_tones::SURFACE_ALT),
+        BorderSubtle => (tones::SURFACE_BORDER, light_tones::SURFACE_BORDER),
+        FoldBg => (tones::FOLD_BG, light_tones::FOLD_BG),
+        FoldFg => (tones::FOLD_FG, light_tones::FOLD_FG),
+        FoldFgStrong => (tones::FOLD_FG_STRONG, light_tones::FOLD_FG_STRONG),
+        FoldMuted => (tones::FOLD_MUTED, light_tones::FOLD_MUTED),
+        FoldRail => (tones::FOLD_RAIL, light_tones::FOLD_RAIL),
+        ToolBatch => (tones::TOOL_BATCH, light_tones::TOOL_BATCH),
+        ToolChild => (tones::TOOL_CHILD, light_tones::TOOL_CHILD),
+        ProcessMeta => (tones::PROCESS_META, light_tones::PROCESS_META),
+        TaskPromoted => (tones::TASK_PROMOTED, light_tones::TASK_PROMOTED),
+        TaskDetached => (tones::TASK_DETACHED, light_tones::TASK_DETACHED),
+        TaskPulse => (tones::TASK_PULSE, light_tones::TASK_PULSE),
+        EventCompleted => (tones::EVENT_COMPLETED, light_tones::EVENT_COMPLETED),
+        EventFailed => (tones::EVENT_FAILED, light_tones::EVENT_FAILED),
+        EventWarning => (tones::EVENT_WARNING, light_tones::EVENT_WARNING),
+        EventStopped => (tones::EVENT_STOPPED, light_tones::EVENT_STOPPED),
+        EventPulse => (tones::EVENT_PULSE, light_tones::EVENT_PULSE),
+        TokenInput => (tones::TOKEN_INPUT, light_tones::TOKEN_INPUT),
+        TokenOutput => (tones::TOKEN_OUTPUT, light_tones::TOKEN_OUTPUT),
+        TokenCached => (tones::TOKEN_CACHED, light_tones::TOKEN_CACHED),
+        TokenReasoning => (tones::TOKEN_REASONING, light_tones::TOKEN_REASONING),
+        TokenTotal => (tones::TOKEN_TOTAL, light_tones::TOKEN_TOTAL),
+        Link => (tones::LINK, light_tones::LINK),
+    };
+    Some(pair)
+}
+
+/// Fallback constants retained for callers/tests that reason about the
+/// portable 256-colour palette directly. Runtime rendering goes through
+/// [`role`] and upgrades to the truecolor WebUI tokens when available.
 pub struct Palette;
 
 impl Palette {
-    // Using the bright (9X) variants for signal colours rather than the
-    // standard (3X) variants. On dark-theme terminals the standard set
-    // (32/33/31/36) renders muddy — "dark green" looks olive-khaki,
-    // "dark cyan" looks desaturated. CC uses bright variants for diff
-    // +/- and inline code for the same reason; aligning here so colours
-    // read consistently across Mac Terminal / iTerm / Alacritty dark
-    // Refined modern brand color: clean cyan/indigo tone matching OpenCode/Claude aesthetics.
-    pub const BRAND: Color = Color::Cyan;
-
-    /// Thinking accent on **dark** backgrounds: warm amber (#ffaf00 / AnsiValue 214).
-    pub const THINKING_DARK: Color = Color::AnsiValue(214);
-    /// Thinking accent on **light** backgrounds: deep gold (#d78700 / AnsiValue 172).
-    pub const THINKING_LIGHT: Color = Color::AnsiValue(172);
-
-    /// Thinking body text on dark: subtle warm dimmed (#afafaf / AnsiValue 246).
-    pub const THINKING_BODY_DARK: Color = Color::AnsiValue(246);
-    /// Thinking body text on light: subtle muted gray (#666666 / AnsiValue 242).
-    pub const THINKING_BODY_LIGHT: Color = Color::AnsiValue(242);
-
-    /// Tool accent name color: vibrant cyan.
-    pub const TOOL_NAME: Color = Color::Cyan;
-    /// Tool success green: vibrant emerald.
-    pub const TOOL_SUCCESS: Color = Color::AnsiValue(35);
-    /// Tool error red: vibrant coral red.
-    pub const TOOL_ERROR: Color = Color::AnsiValue(196);
-
-    /// Colour for the footer **mode badge** (`⏵ accept edits`, `PLAN`).
-    /// Deliberately a soft 256-colour periwinkle (`AnsiValue(104)` ≈ `#8787d7`)
-    /// rather than the global `BRAND` magenta: the mode indicator reads as a
-    /// distinct "current interaction mode" pill (mirrors Claude Code's purple)
-    /// while tool markers / spinner / prompt glyph stay Brand. 256-colour (not
-    /// truecolor) keeps parity with the `PanelBg` `AnsiValue` usage and stays
-    /// portable across terminals.
-    pub const MODE: Color = Color::AnsiValue(104);
-
-    /// Shell-mode (`!`) accent — jeikcode's brand **purple** (`#7c3aed` family),
-    /// deliberately NOT the reddish global `BRAND` magenta. Terminal chrome has
-    /// no 16-colour "purple" (SGR magenta is the red-leaning one), so we use
-    /// 256-colour `AnsiValue` like `MODE`. Split light/dark because `AnsiValue`
-    /// is fixed (doesn't track the terminal palette) — the periwinkle that pops
-    /// on dark washes out on white.
-    ///
-    /// Dark → periwinkle `AnsiValue(104)` (≈`#8787d7`, same hue as the mode
-    /// badge, so `!` shell mode reads as a sibling of `PLAN`/`auto`).
-    pub const SHELL_DARK: Color = Color::AnsiValue(104);
-    /// Light → deeper violet `AnsiValue(56)` (≈`#5f00d7`, close to the `#7c3aed`
-    /// brand) so the border / hint keep contrast on a white background.
-    pub const SHELL_LIGHT: Color = Color::AnsiValue(56);
-
-    /// Muted text on **light** backgrounds. SGR 90 ("bright black") maps
-    /// to a mid-gray on most light themes — contrast against `#FFFFFF`
-    /// lands around 4.5–5:1, comfortably above AA.
-    pub const MUTED_LIGHT: Color = Color::DarkGrey; // SGR 90
-
-    /// Muted text on **dark** backgrounds. SGR 37 ("regular white") maps
-    /// to a soft light-gray on dark themes — contrast against `#1B1B1B`
-    /// to `#303030` lands around 8–10:1.
-    ///
-    /// Earlier this was `Color::DarkGrey` (SGR 90) for both modes on the
-    /// theory that the terminal's palette would adapt. Reality from
-    /// Warp / iTerm2 / Mac Terminal screenshots: most dark themes map
-    /// SGR 90 to ~`#3F3F3F` (≈ 3:1 against the dark bg) — child rows
-    /// under a tool-batch header rendered almost invisible. Splitting
-    /// MUTED into light/dark variants and switching via
-    /// `is_light_for_render` recovers readable contrast on both.
-    pub const MUTED_DARK: Color = Color::Grey; // SGR 37
-
-    /// Back-compat alias — same value as `MUTED_LIGHT` so old call sites
-    /// that pre-date the dark-mode split keep compiling. New code should
-    /// call [`muted_for_current_theme`] instead so the shade tracks the
-    /// active palette.
+    pub const BRAND: Color = tones::BRAND.fallback;
+    pub const THINKING_DARK: Color = tones::THINKING_HEADER.fallback;
+    pub const THINKING_LIGHT: Color = light_tones::THINKING_HEADER.fallback;
+    pub const THINKING_BODY_DARK: Color = tones::THINKING_BODY.fallback;
+    pub const THINKING_BODY_LIGHT: Color = light_tones::THINKING_BODY.fallback;
+    pub const TOOL_NAME: Color = tones::TOOL_NAME.fallback;
+    pub const TOOL_SUCCESS: Color = tones::TOOL_SUCCESS.fallback;
+    pub const TOOL_ERROR: Color = tones::TOOL_ERROR.fallback;
+    pub const MODE: Color = tones::MODE.fallback;
+    pub const SHELL_DARK: Color = tones::SHELL.fallback;
+    pub const SHELL_LIGHT: Color = light_tones::SHELL.fallback;
+    pub const MUTED_LIGHT: Color = light_tones::MUTED.fallback;
+    pub const MUTED_DARK: Color = tones::MUTED.fallback;
     pub const MUTED: Color = Self::MUTED_LIGHT;
-
-    pub const ACCENT: Color = Color::Cyan; // bright cyan (96)
-    pub const BORDER: Color = Color::Cyan; // bright cyan (96) — 蓝绿色边框，和 Accent/prompt glyph 视觉呼应，对比度高于 DarkGrey 不易被背景吞掉
-    /// Warning on **light** backgrounds. Bright yellow (SGR 93 / `Color::Yellow`)
-    /// washes out to near-invisible on white; `DarkYellow` (SGR 33, an olive/gold)
-    /// keeps ~AA contrast. Mirrors the MUTED light/dark split.
-    pub const WARNING_LIGHT: Color = Color::DarkYellow; // SGR 33
-    /// Warning on **dark** backgrounds — bright yellow pops.
-    pub const WARNING_DARK: Color = Color::Yellow; // SGR 93
-    /// Back-compat alias (same as the old unconditional value). New code should
-    /// call [`warning_for_current_theme`] so the shade tracks the active palette.
+    pub const ACCENT: Color = tones::ACCENT.fallback;
+    pub const BORDER: Color = tones::BORDER.fallback;
+    pub const WARNING_LIGHT: Color = light_tones::WARNING.fallback;
+    pub const WARNING_DARK: Color = tones::WARNING.fallback;
     pub const WARNING: Color = Self::WARNING_DARK;
-    pub const ERROR: Color = Color::Red; // bright red (91)
-    pub const DIFF_ADD: Color = Color::Green; // bright green (92)
-    pub const DIFF_REMOVE: Color = Color::Red; // bright red (91) — paired with Error
-    /// Diff add on **light** backgrounds. `DarkGreen` (SGR 32) is more readable on white.
-    pub const DIFF_ADD_LIGHT: Color = Color::DarkGreen; // SGR 32
-    /// Diff add on **dark** backgrounds — keep bright green for contrast.
-    pub const DIFF_ADD_DARK: Color = Color::Green; // SGR 92
-    /// Diff remove on **light** backgrounds. `DarkRed` (SGR 31) is more readable on white.
-    pub const DIFF_REMOVE_LIGHT: Color = Color::DarkRed; // SGR 31
-    /// Diff remove on **dark** backgrounds — keep bright red for contrast.
-    pub const DIFF_REMOVE_DARK: Color = Color::Red; // SGR 91
-    pub const CODE: Color = Color::Cyan; // bright cyan (96)
-
-    /// Foreground paired with [`Role::PanelBg`] on a light palette.
-    /// User-message panels paint an explicit background, so inheriting the
-    /// terminal's default foreground is unsafe when automatic theme detection
-    /// is unavailable (notably Windows): a light terminal may otherwise put
-    /// its dark default text on our dark fallback panel.
-    pub const PANEL_FG_LIGHT: Color = Color::Black;
-    /// Foreground paired with [`Role::PanelBg`] on a dark palette. Bright white
-    /// (SGR 97): the panel bg is `AnsiValue(236)` (#303030), and a dim ANSI-7 grey
-    /// (SGR 37) reads as low-contrast on it in many dark themes — the echoed user
-    /// prompt looked washed out. Bright white keeps it legible on the block while
-    /// staying explicit (safe for the Windows dark-fallback case, where inheriting a
-    /// light terminal's dark default fg would be invisible on this dark panel).
-    pub const PANEL_FG_DARK: Color = Color::White;
-
-    /// Colour for the **Plan mode badge** (⏸ plan). Orange (`AnsiValue(208)` ≈
-    /// `#ff8700`) — deliberately distinct from the periwinkle MODE color used by
-    /// AcceptEdits, so the two non-default approval modes are visually separable.
-    /// 256-colour (not truecolor) keeps parity with the MODE/SHELL usage and stays
-    /// portable across terminals.
-    pub const PLAN: Color = Color::AnsiValue(208);
+    pub const ERROR: Color = tones::ERROR.fallback;
+    pub const DIFF_ADD: Color = tones::DIFF_ADD.fallback;
+    pub const DIFF_REMOVE: Color = tones::DIFF_REMOVE.fallback;
+    pub const DIFF_ADD_LIGHT: Color = light_tones::DIFF_ADD.fallback;
+    pub const DIFF_ADD_DARK: Color = tones::DIFF_ADD.fallback;
+    pub const DIFF_REMOVE_LIGHT: Color = light_tones::DIFF_REMOVE.fallback;
+    pub const DIFF_REMOVE_DARK: Color = tones::DIFF_REMOVE.fallback;
+    pub const CODE: Color = tones::TOOL_NAME.fallback;
+    pub const PANEL_FG_LIGHT: Color = light_tones::PANEL_FG.fallback;
+    pub const PANEL_FG_DARK: Color = tones::PANEL_FG.fallback;
+    pub const PANEL_BG_LIGHT: Color = light_tones::PANEL_BG.fallback;
+    pub const PANEL_BG_DARK: Color = tones::PANEL_BG.fallback;
+    pub const PLAN: Color = tones::PLAN.fallback;
 }
 
-/// Resolve the muted shade for the active palette.
-///
-/// Light theme → `MUTED_LIGHT` (SGR 90, dark gray on white).
-/// Dark theme  → `MUTED_DARK`  (SGR 37, light gray on dark).
-///
-/// Routed through this fn rather than a `const` so role lookups
-/// pick up live theme switches (auto-detect at startup + future
-/// `/theme` slash command) without restart.
 pub fn muted_for_current_theme() -> Color {
-    if md_theme::is_light_for_render() {
-        Palette::MUTED_LIGHT
+    resolve(if md_theme::is_light_for_render() {
+        light_tones::MUTED
     } else {
-        Palette::MUTED_DARK
-    }
+        tones::MUTED
+    })
 }
 
-/// Resolve the warning shade for the active palette — the `!` advisory line.
-///
-/// Light theme → `WARNING_LIGHT` (SGR 33 dark yellow, readable on white).
-/// Dark theme  → `WARNING_DARK`  (SGR 93 bright yellow, pops on dark).
-///
-/// Bright yellow (the old unconditional value) is near-invisible on light
-/// backgrounds; this split restores contrast, matching `muted_for_current_theme`.
 pub fn warning_for_current_theme() -> Color {
-    if md_theme::is_light_for_render() {
-        Palette::WARNING_LIGHT
+    resolve(if md_theme::is_light_for_render() {
+        light_tones::WARNING
     } else {
-        Palette::WARNING_DARK
-    }
+        tones::WARNING
+    })
 }
 
-/// Resolve the shell-mode (`!`) accent for the active palette — jeikcode's
-/// brand purple, kept readable on both backgrounds.
-///
-/// Light theme → `SHELL_LIGHT` (deeper violet, contrast on white).
-/// Dark theme  → `SHELL_DARK`  (periwinkle, pops on dark).
 pub fn shell_for_current_theme() -> Color {
-    if md_theme::is_light_for_render() {
-        Palette::SHELL_LIGHT
+    resolve(if md_theme::is_light_for_render() {
+        light_tones::SHELL
     } else {
-        Palette::SHELL_DARK
-    }
+        tones::SHELL
+    })
 }
 
-/// Resolve the diff add shade for the active palette.
-///
-/// Light theme → `DIFF_ADD_LIGHT` (SGR 32 dark green, readable on white).
-/// Dark theme  → `DIFF_ADD_DARK`  (SGR 92 bright green, pops on dark).
-///
-/// Bright green on light backgrounds lacks contrast; this split matches the
-/// light/dark strategy used by `warning_for_current_theme` and `muted_for_current_theme`.
 pub fn diff_add_for_current_theme() -> Color {
-    if md_theme::is_light_for_render() {
-        Palette::DIFF_ADD_LIGHT
+    resolve(if md_theme::is_light_for_render() {
+        light_tones::DIFF_ADD
     } else {
-        Palette::DIFF_ADD_DARK
-    }
+        tones::DIFF_ADD
+    })
 }
 
-/// Resolve the diff remove shade for the active palette.
-///
-/// Light theme → `DIFF_REMOVE_LIGHT` (SGR 31 dark red, readable on white).
-/// Dark theme  → `DIFF_REMOVE_DARK`  (SGR 91 bright red, pops on dark).
-///
-/// Bright red on light backgrounds lacks contrast; this split matches the
-/// light/dark strategy used by `warning_for_current_theme` and `muted_for_current_theme`.
 pub fn diff_remove_for_current_theme() -> Color {
-    if md_theme::is_light_for_render() {
-        Palette::DIFF_REMOVE_LIGHT
+    resolve(if md_theme::is_light_for_render() {
+        light_tones::DIFF_REMOVE
     } else {
-        Palette::DIFF_REMOVE_DARK
-    }
+        tones::DIFF_REMOVE
+    })
 }
 
-/// Resolve the thinking header accent (warm amber/gold) for the active palette.
 pub fn thinking_header_for_current_theme() -> Color {
-    if md_theme::is_light_for_render() {
-        Palette::THINKING_LIGHT
+    resolve(if md_theme::is_light_for_render() {
+        light_tones::THINKING_HEADER
     } else {
-        Palette::THINKING_DARK
-    }
+        tones::THINKING_HEADER
+    })
 }
 
-/// Resolve the thinking body text shade for the active palette.
 pub fn thinking_body_for_current_theme() -> Color {
-    if md_theme::is_light_for_render() {
-        Palette::THINKING_BODY_LIGHT
+    resolve(if md_theme::is_light_for_render() {
+        light_tones::THINKING_BODY
     } else {
-        Palette::THINKING_BODY_DARK
-    }
+        tones::THINKING_BODY
+    })
 }
 
 /// Semantic colour role → concrete Color, honouring NO_COLOR etc.
@@ -241,47 +332,17 @@ pub fn role(caps: TerminalCaps, role: Role) -> Option<Color> {
     if !caps.colors {
         return None;
     }
-    match role {
-        Role::Brand => Some(Palette::BRAND),
-        Role::Mode => Some(Palette::MODE),
-        Role::Plan => Some(Palette::PLAN),
-        Role::Shell => Some(shell_for_current_theme()),
-        Role::Muted => Some(muted_for_current_theme()),
-        Role::Accent => Some(Palette::ACCENT),
-        Role::AccentDim => Some(muted_for_current_theme()),
-        Role::ThinkingHeader => Some(thinking_header_for_current_theme()),
-        Role::ThinkingBody => Some(thinking_body_for_current_theme()),
-        // Secondary = default terminal foreground. Using None means
-        // "don't emit a colour SGR"; text shows in whatever colour the
-        // terminal's theme chose for regular output.
-        Role::Secondary => None,
-        Role::Border => Some(Palette::BORDER),
-        Role::Warning => Some(warning_for_current_theme()),
-        Role::Error => Some(Palette::ERROR),
-        Role::Success => Some(Palette::TOOL_SUCCESS),
-        Role::DiffAdd => Some(diff_add_for_current_theme()),
-        Role::DiffRemove => Some(diff_remove_for_current_theme()),
-        Role::ToolName => Some(Palette::TOOL_NAME),
-        Role::ToolSuccess => Some(Palette::TOOL_SUCCESS),
-        Role::ToolError => Some(Palette::TOOL_ERROR),
-        Role::PanelFg => {
-            if md_theme::is_light_for_render() {
-                Some(Palette::PANEL_FG_LIGHT)
-            } else {
-                Some(Palette::PANEL_FG_DARK)
-            }
-        }
-        Role::PanelBg => {
-            if md_theme::is_light_for_render() {
-                Some(Color::AnsiValue(254)) // Light gray for light theme
-            } else {
-                Some(Color::AnsiValue(236)) // Sleek dark gray for dark theme
-            }
-        }
-    }
+    let Some((dark, light)) = selected_tone(role) else {
+        return None;
+    };
+    Some(resolve(if md_theme::is_light_for_render() {
+        light
+    } else {
+        dark
+    }))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Brand,
     Mode,
@@ -304,6 +365,36 @@ pub enum Role {
     ToolError,
     PanelFg,
     PanelBg,
+    /// Active composer / panel border (WebUI brand blue).
+    InputBorder,
+    /// WebUI card/panel surface (`#1e1f20` dark / `#f6f8fa` light).
+    Surface,
+    /// Secondary surface / chip / selected row (`#282a2c`).
+    SurfaceAlt,
+    /// Subtle hairline border (`rgba(255,255,255,.08)` ≈ `#2a2c2f`).
+    BorderSubtle,
+    FoldBg,
+    FoldFg,
+    FoldFgStrong,
+    FoldMuted,
+    FoldRail,
+    ToolBatch,
+    ToolChild,
+    ProcessMeta,
+    TaskPromoted,
+    TaskDetached,
+    TaskPulse,
+    EventCompleted,
+    EventFailed,
+    EventWarning,
+    EventStopped,
+    EventPulse,
+    TokenInput,
+    TokenOutput,
+    TokenCached,
+    TokenReasoning,
+    TokenTotal,
+    Link,
 }
 
 #[cfg(test)]
@@ -335,98 +426,66 @@ mod tests {
     #[test]
     fn muted_switches_with_theme() {
         let _theme = md_theme::test_lock();
-        // Take the theme lock so we don't race other theme-switching
-        // tests in the highlight module — `MODE` is a process-wide
-        // AtomicU8 and parallel test runs would interleave reads.
-        use crate::highlight::theme as md_theme;
         md_theme::set_theme_mode(false); // dark
         assert_eq!(
             role(caps(true), Role::Muted),
             Some(Palette::MUTED_DARK),
-            "dark theme must use SGR 37 (regular white) for muted — \
-             SGR 90 reads invisible on Warp / iTerm2 / Mac Terminal dark"
+            "dark theme must use the slate muted fallback"
         );
-        assert_eq!(
-            role(caps(true), Role::AccentDim),
-            Some(Palette::MUTED_DARK),
-            "AccentDim must track the same muted shade as Role::Muted"
-        );
+        assert_eq!(role(caps(true), Role::AccentDim), Some(Palette::MUTED_DARK));
 
         md_theme::set_theme_mode(true); // light
         assert_eq!(
             role(caps(true), Role::Muted),
             Some(Palette::MUTED_LIGHT),
-            "light theme must use SGR 90 (bright black) — `white` would \
-             be invisible against the white background"
+            "light theme must use the light muted fallback"
         );
         assert_eq!(
             role(caps(true), Role::AccentDim),
             Some(Palette::MUTED_LIGHT)
         );
 
-        // Restore default (dark) so subsequent tests see the legacy state.
         md_theme::set_theme_mode(false);
     }
 
     #[test]
     fn back_compat_muted_alias_is_light_variant() {
-        // `Palette::MUTED` predates the dark-mode split. Pin that it
-        // continues to mean the light-mode shade so any caller that
-        // still references the bare constant doesn't silently break.
         assert_eq!(Palette::MUTED, Palette::MUTED_LIGHT);
     }
 
     #[test]
     fn warning_switches_with_theme() {
         let _theme = md_theme::test_lock();
-        // The `!` advisory colour must track the palette: bright yellow (SGR 93)
-        // is near-invisible on white, so light theme uses dark yellow (SGR 33).
         use crate::highlight::theme as md_theme;
-        md_theme::set_theme_mode(false); // dark
+        md_theme::set_theme_mode(false);
         assert_eq!(role(caps(true), Role::Warning), Some(Palette::WARNING_DARK));
-        md_theme::set_theme_mode(true); // light
+        md_theme::set_theme_mode(true);
         assert_eq!(
             role(caps(true), Role::Warning),
-            Some(Palette::WARNING_LIGHT),
-            "light theme must use SGR 33 (dark yellow) — bright yellow reads invisible on white"
+            Some(Palette::WARNING_LIGHT)
         );
-        // Distinct shades, else the split is pointless.
         assert_ne!(Palette::WARNING_LIGHT, Palette::WARNING_DARK);
-        md_theme::set_theme_mode(false); // restore default
+        md_theme::set_theme_mode(false);
     }
 
     #[test]
     fn shell_mode_uses_brand_purple_and_switches_with_theme() {
         let _theme = md_theme::test_lock();
-        // The `!` shell-mode accent is jeikcode's brand PURPLE (#7c3aed family),
-        // NOT the reddish `Brand` magenta. Because `AnsiValue` is fixed (doesn't
-        // track the terminal palette), a light-theme-safe deeper purple is used
-        // on light backgrounds and the periwinkle pops on dark.
         use crate::highlight::theme as md_theme;
-        md_theme::set_theme_mode(false); // dark
+        md_theme::set_theme_mode(false);
         assert_eq!(role(caps(true), Role::Shell), Some(Palette::SHELL_DARK));
-        md_theme::set_theme_mode(true); // light
-        assert_eq!(
-            role(caps(true), Role::Shell),
-            Some(Palette::SHELL_LIGHT),
-            "light theme must use the deeper purple — periwinkle washes out on white"
-        );
-        // Distinct shades, else the split is pointless; and never the red magenta.
+        md_theme::set_theme_mode(true);
+        assert_eq!(role(caps(true), Role::Shell), Some(Palette::SHELL_LIGHT));
         assert_ne!(Palette::SHELL_LIGHT, Palette::SHELL_DARK);
-        assert_ne!(
-            Palette::SHELL_DARK,
-            Palette::BRAND,
-            "shell must not be the red brand magenta"
-        );
-        md_theme::set_theme_mode(false); // restore default
+        assert_ne!(Palette::SHELL_DARK, Palette::BRAND);
+        md_theme::set_theme_mode(false);
     }
 
     #[test]
-    fn secondary_returns_none_toolname_is_cyan() {
-        // Secondary falls through to the terminal default foreground.
-        // Tool names use the cyan accent so call rows read like a live CLI.
+    fn secondary_returns_none_toolname_is_blue() {
         assert!(role(caps(true), Role::Secondary).is_none());
         assert_eq!(role(caps(true), Role::ToolName), Some(Palette::TOOL_NAME));
+        assert_ne!(Palette::TOOL_NAME, Color::Cyan);
     }
 
     #[test]
@@ -438,37 +497,45 @@ mod tests {
             role(caps(true), Role::PanelFg),
             Some(Palette::PANEL_FG_DARK)
         );
-        assert_eq!(role(caps(true), Role::PanelBg), Some(Color::AnsiValue(236)));
+        assert_eq!(
+            role(caps(true), Role::PanelBg),
+            Some(Palette::PANEL_BG_DARK)
+        );
 
         md_theme::set_theme_mode(true);
         assert_eq!(
             role(caps(true), Role::PanelFg),
             Some(Palette::PANEL_FG_LIGHT)
         );
-        assert_eq!(role(caps(true), Role::PanelBg), Some(Color::AnsiValue(254)));
+        assert_eq!(
+            role(caps(true), Role::PanelBg),
+            Some(Palette::PANEL_BG_LIGHT)
+        );
 
         md_theme::set_theme_mode(false);
     }
 
     #[test]
-    fn panel_fg_on_dark_is_bright_for_contrast_over_the_grey_block() {
-        // The dark panel bg is AnsiValue(236) (#303030). A dim ANSI-7 grey fg reads as
-        // low-contrast on it — the user-input echo looked washed out. Keep the paired
-        // dark fg a bright white so the echoed prompt stays legible on the block.
+    fn diff_colors_switch_with_theme() {
         let _theme = md_theme::test_lock();
+        md_theme::set_theme_mode(true);
+        assert_eq!(diff_add_for_current_theme(), Palette::DIFF_ADD_LIGHT);
+        assert_eq!(diff_remove_for_current_theme(), Palette::DIFF_REMOVE_LIGHT);
         md_theme::set_theme_mode(false);
-        assert_eq!(role(caps(true), Role::PanelFg), Some(Color::White));
-        md_theme::set_theme_mode(false);
+        assert_eq!(diff_add_for_current_theme(), Palette::DIFF_ADD_DARK);
+        assert_eq!(diff_remove_for_current_theme(), Palette::DIFF_REMOVE_DARK);
     }
 
     #[test]
-    fn diff_colors_soften_on_light_theme() {
+    fn webui_semantic_roles_have_distinct_colors() {
         let _theme = md_theme::test_lock();
-        md_theme::set_theme_mode(true); // light
-        assert_eq!(diff_add_for_current_theme(), Color::DarkGreen);
-        assert_eq!(diff_remove_for_current_theme(), Color::DarkRed);
-        md_theme::set_theme_mode(false); // dark
-        assert_eq!(diff_add_for_current_theme(), Color::Green);
-        assert_eq!(diff_remove_for_current_theme(), Color::Red);
+        md_theme::set_theme_mode(false);
+        let c = |r| role(caps(true), r).unwrap();
+        assert_ne!(c(Role::ThinkingHeader), c(Role::ToolName));
+        assert_ne!(c(Role::TaskPromoted), c(Role::TaskDetached));
+        assert_eq!(c(Role::EventCompleted), c(Role::Success));
+        assert_eq!(c(Role::EventFailed), c(Role::Error));
+        assert_ne!(c(Role::Surface), c(Role::SurfaceAlt));
+        md_theme::set_theme_mode(false);
     }
 }

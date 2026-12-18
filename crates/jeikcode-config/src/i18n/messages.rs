@@ -1988,4 +1988,42 @@ pub enum Msg<'a> {
     SysEventHardTimeoutWarning,
     SysEventDaemonRestarted,
     SysEventProgressPulse,
+    TasksPanelHeader {
+        foreground: usize,
+        background: usize,
+    },
+    TasksPanelMore {
+        count: usize,
+    },
+    CmdDescTasks,
+    CmdDescProcess,
+    TasksModalTitle,
+    TasksModalEmpty,
+    TasksModalHint,
+    TasksLogTitle {
+        id: &'a str,
+    },
+    TasksLogHint,
+    TasksLogMissing,
+    TasksKillHint {
+        id: &'a str,
+    },
+    TasksKilled {
+        id: &'a str,
+    },
+    TasksKilling {
+        id: &'a str,
+    },
+    TasksKillFailed {
+        id: &'a str,
+    },
+    ProcessModalTitle,
+    ProcessModalEmpty,
+    ProcessModalHint,
+    ProcessKindThinking,
+    ProcessKindTool,
+    ProcessKindEvent,
+    TaskKindPromoted,
+    TaskKindDetached,
+    CacheEstimateMarker,
 }

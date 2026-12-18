@@ -763,7 +763,9 @@ pub(crate) fn replay_session(
     // rebuilt batch's `todo update #N` children can splice in task titles the
     // same way the live path does. (Also resets a prior session's panel/titles.)
     state.active_todos = crate::event_loop::todo_progress_from_board(&session.id);
-    state.active_bg_tasks.clear();
+    state.task_board.clear();
+    state.process_entries.clear();
+    state.tool_process_index.clear();
     crate::event_loop::sync_todo_titles(state);
     for (i, m) in session.messages.iter().enumerate() {
         if is_real_user_message(m) {
@@ -781,7 +783,32 @@ pub(crate) fn replay_session(
         match m.role {
             Role::User if m.system_event.is_some() => {
                 if let Some(ref meta) = m.system_event {
-                    renderer.render(crate::event_loop::ui_line_for_system_event(meta, &m.text));
+                    let lines = crate::event_loop::ui_lines_for_system_event(meta, &m.text, None);
+                    let rendered: Vec<String> = lines
+                        .iter()
+                        .filter_map(|line| match line {
+                            UiLine::SystemEventCard { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !rendered.is_empty() {
+                        state.upsert_process_entry(
+                            None,
+                            crate::state::ProcessEntry {
+                                id: format!("replay-event-{}", state.process_entries.len()),
+                                kind: crate::state::ProcessEntryKind::SystemEvent,
+                                title: rendered[0].clone(),
+                                body: rendered.join("\n"),
+                                summary: String::new(),
+                                success: None,
+                                started_at: None,
+                                elapsed: None,
+                            },
+                        );
+                    }
+                    for line in lines {
+                        renderer.render(line);
+                    }
                 }
             }
             Role::User if is_real_user_message(m) => {
@@ -824,7 +851,31 @@ pub(crate) fn replay_session(
                                 .collect()
                         });
                         if !header.is_empty() {
-                            renderer.render(UiLine::ReasoningHeader(header));
+                            renderer.render(UiLine::ReasoningHeader(header.clone()));
+                            state.upsert_process_entry(
+                                None,
+                                crate::state::ProcessEntry {
+                                    id: format!("replay-thinking-{}", state.process_entries.len()),
+                                    kind: crate::state::ProcessEntryKind::Thinking,
+                                    title: header,
+                                    body: body.clone(),
+                                    summary: body
+                                        .lines()
+                                        .rev()
+                                        .find(|line| !line.trim().is_empty())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string(),
+                                    success: None,
+                                    started_at: None,
+                                    elapsed: m
+                                        .meta
+                                        .as_ref()
+                                        .map(|meta| meta.reasoning_elapsed_ms / 1000)
+                                        .filter(|secs| *secs > 0)
+                                        .map(std::time::Duration::from_secs),
+                                },
+                            );
                         }
                         if state.show_reasoning && !body.is_empty() {
                             renderer.render(UiLine::ReasoningText(body));
@@ -2045,10 +2096,11 @@ mod tests {
                 .count(),
             1
         );
-        assert!(rec
-            .lines
-            .iter()
-            .any(|line| matches!(line, UiLine::Error(s) if s.contains("job_9"))));
+        assert!(rec.lines.iter().any(|line| matches!(
+            line,
+            UiLine::SystemEventCard { text, tone: crate::render::SystemEventTone::Failed }
+                if text.contains("job_9")
+        )));
     }
 }
 #[tokio::test]

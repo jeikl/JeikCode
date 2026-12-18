@@ -8399,6 +8399,34 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     "stage=heartbeat {}",
                     crate::trace::kbd()
                 );
+                let old_ids: Vec<String> = app
+                    .state
+                    .task_board
+                    .iter()
+                    .map(|task| task.task_id.clone())
+                    .collect();
+                refresh_task_board(&mut app.state, &ctx);
+                let new_ids: Vec<String> = app
+                    .state
+                    .task_board
+                    .iter()
+                    .map(|task| task.task_id.clone())
+                    .collect();
+                let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
+                if old_ids != new_ids || (idle && !new_ids.is_empty()) {
+                    if idle {
+                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                    } else if matches!(app.state.phase, UiPhase::Streaming) {
+                        draw_spinner_now(
+                            &mut app.state,
+                            &app.buf,
+                            &ctx,
+                            renderer,
+                            app.message_queue.len(),
+                            app.menu.selected,
+                        );
+                    }
+                }
             }
 
             // ── OS SIGINT: prompt, `!cmd`, or a wedged Streaming keyboard ──
@@ -8727,6 +8755,34 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     "stage=heartbeat {}",
                     crate::trace::kbd()
                 );
+                let old_ids: Vec<String> = app
+                    .state
+                    .task_board
+                    .iter()
+                    .map(|task| task.task_id.clone())
+                    .collect();
+                refresh_task_board(&mut app.state, &ctx);
+                let new_ids: Vec<String> = app
+                    .state
+                    .task_board
+                    .iter()
+                    .map(|task| task.task_id.clone())
+                    .collect();
+                let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
+                if old_ids != new_ids || (idle && !new_ids.is_empty()) {
+                    if idle {
+                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
+                    } else if matches!(app.state.phase, UiPhase::Streaming) {
+                        draw_spinner_now(
+                            &mut app.state,
+                            &app.buf,
+                            &ctx,
+                            renderer,
+                            app.message_queue.len(),
+                            app.menu.selected,
+                        );
+                    }
+                }
             }
 
             _ = config_poll_tick.tick(), if !input_priority => {
@@ -16488,6 +16544,7 @@ fn turn_summary_label(
     tool_call_count: usize,
     total_tokens: usize,
     cached_pct: Option<u8>,
+    cached_estimated: bool,
     dur: &str,
 ) -> String {
     if errored {
@@ -16527,7 +16584,7 @@ fn turn_summary_label(
         state.last_turn_error = None;
         state.turn_error_line_shown = false;
         let done = state.next_done_label();
-        crate::i18n::t(crate::i18n::Msg::TurnSummary {
+        let mut label = crate::i18n::t(crate::i18n::Msg::TurnSummary {
             done,
             turn_count,
             tool_call_count,
@@ -16535,7 +16592,14 @@ fn turn_summary_label(
             total_tokens,
             cached_pct,
         })
-        .into_owned()
+        .into_owned();
+        if cached_estimated && cached_pct.is_some() {
+            label.push_str(&format!(
+                " · {}",
+                crate::i18n::t(crate::i18n::Msg::CacheEstimateMarker)
+            ));
+        }
+        label
     }
 }
 
@@ -16565,6 +16629,7 @@ fn flush_deferred_background_notices(
 }
 
 fn complete_turn_presentation(state: &mut crate::state::UiState, renderer: &mut dyn Renderer) {
+    flush_pending_reasoning_header(state, renderer);
     state.on_turn_complete();
     // A bash/git child that stole the foreground pgrp dies with the turn and
     // leaves a dead TTY pgrp. The next stdin read then returns EIO (SIGTTIN
@@ -16579,6 +16644,7 @@ fn complete_turn_presentation(state: &mut crate::state::UiState, renderer: &mut 
 }
 
 fn cancel_turn_presentation(state: &mut crate::state::UiState, renderer: &mut dyn Renderer) {
+    flush_pending_reasoning_header(state, renderer);
     state.on_turn_cancelled();
     flush_deferred_background_notices(state, renderer);
 }
@@ -16761,7 +16827,7 @@ mod turn_error_reason_tests {
         let mut state = UiState::new();
         state.last_turn_error = Some("账户余额不足（HTTP 402）".to_string());
         assert!(!state.turn_error_line_shown);
-        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, "3.2s");
+        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false, "3.2s");
         // Reason folded into the separator label (not a separate line).
         assert!(label.contains("账户余额不足（HTTP 402）"), "{label}");
         assert!(
@@ -16779,7 +16845,7 @@ mod turn_error_reason_tests {
         let mut state = UiState::new();
         state.last_turn_error = Some("API key 未授权或已失效（HTTP 401）".to_string());
         state.turn_error_line_shown = true;
-        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, "697ms");
+        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false, "697ms");
         // Still an interrupted summary…
         assert!(
             label.contains("已中断") || label.contains("Stopped"),
@@ -16815,7 +16881,7 @@ mod turn_error_reason_tests {
 
         // Deferred flush restores the snapshot before building the summary.
         state.turn_error_line_shown = snapshot;
-        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, "697ms");
+        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false, "697ms");
         assert!(
             !label.contains("401"),
             "deferred errored summary should dedup via snapshot: {label}"
@@ -16827,7 +16893,7 @@ mod turn_error_reason_tests {
         let mut state = UiState::new();
         // A stale reason from a prior no-summary error path.
         state.last_turn_error = Some("陈旧原因".to_string());
-        let label = turn_summary_label(&mut state, false, 1, 0, 0, None, "1s");
+        let label = turn_summary_label(&mut state, false, 1, 0, 0, None, false, "1s");
         assert!(!label.contains("陈旧原因"), "{label}");
         // Cleared so it can't fold into a LATER errored summary.
         assert!(state.last_turn_error.is_none());
@@ -16851,7 +16917,16 @@ fn flush_pending_separator(state: &mut UiState, renderer: &mut dyn Renderer, as_
     let dur = crate::render::fmt_dur(ps.duration);
     let cached = ps
         .cached_pct
-        .map(|p| format!(" · {p}% cache"))
+        .map(|p| {
+            if ps.cached_estimated {
+                format!(
+                    " · {p}% cache {}",
+                    crate::i18n::t(crate::i18n::Msg::CacheEstimateMarker)
+                )
+            } else {
+                format!(" · {p}% cache")
+            }
+        })
         .unwrap_or_default();
     let label = if as_goal_end {
         format!(
@@ -16883,6 +16958,7 @@ fn flush_pending_separator(state: &mut UiState, renderer: &mut dyn Renderer, as_
             ps.tool_call_count,
             ps.total_tokens,
             ps.cached_pct,
+            ps.cached_estimated,
             &dur,
         )
     };
@@ -17893,13 +17969,27 @@ fn bg_task_badge_suffix(meta: &jeikcode_kernel::tool::ToolBackgroundMeta) -> Str
     }
 }
 
-/// 将强类型 `SystemEventMeta` 映射为 TUI 滚动历史中的语义行（零文本猜测）。
-pub(crate) fn ui_line_for_system_event(
-    meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
-    raw_text: &str,
-) -> UiLine {
+fn system_event_tone(
+    kind: jeikcode_kernel::task_coordinator::SystemEventKind,
+) -> crate::render::SystemEventTone {
+    use crate::render::SystemEventTone;
     use jeikcode_kernel::task_coordinator::SystemEventKind;
-    let header_msg = match meta.kind {
+    match kind {
+        SystemEventKind::TaskCompleted => SystemEventTone::Completed,
+        SystemEventKind::TaskFailed | SystemEventKind::HardTimeout => SystemEventTone::Failed,
+        SystemEventKind::HardTimeoutWarning | SystemEventKind::DaemonRestarted => {
+            SystemEventTone::Warning
+        }
+        SystemEventKind::UserTerminated | SystemEventKind::ExternalKilled => {
+            SystemEventTone::Stopped
+        }
+        SystemEventKind::ProgressPulse => SystemEventTone::Pulse,
+    }
+}
+
+fn system_event_header_title(kind: jeikcode_kernel::task_coordinator::SystemEventKind) -> String {
+    use jeikcode_kernel::task_coordinator::SystemEventKind;
+    let msg = match kind {
         SystemEventKind::TaskCompleted => crate::i18n::Msg::SysEventTaskCompleted,
         SystemEventKind::TaskFailed => crate::i18n::Msg::SysEventTaskFailed,
         SystemEventKind::UserTerminated => crate::i18n::Msg::SysEventUserTerminated,
@@ -17909,51 +17999,297 @@ pub(crate) fn ui_line_for_system_event(
         SystemEventKind::DaemonRestarted => crate::i18n::Msg::SysEventDaemonRestarted,
         SystemEventKind::ProgressPulse => crate::i18n::Msg::SysEventProgressPulse,
     };
-    let header = crate::i18n::t(header_msg).into_owned();
-    let detail = if !meta.tasks.is_empty() {
-        meta.tasks
-            .iter()
-            .map(|task| {
-                let cmd = if task.command.chars().count() > 48 {
-                    let prefix: String = task.command.chars().take(45).collect();
-                    format!("{prefix}...")
-                } else {
-                    task.command.clone()
-                };
-                if let Some(code) = task.exit_code {
-                    format!("{} [exit={}] {}", task.task_id, code, cmd)
-                } else {
-                    format!("{} {}", task.task_id, cmd)
+    crate::i18n::t(msg).into_owned()
+}
+
+fn system_event_glyph(kind: jeikcode_kernel::task_coordinator::SystemEventKind) -> &'static str {
+    use jeikcode_kernel::task_coordinator::SystemEventKind;
+    match kind {
+        SystemEventKind::TaskCompleted => "✓",
+        SystemEventKind::TaskFailed | SystemEventKind::HardTimeout => "✗",
+        SystemEventKind::HardTimeoutWarning | SystemEventKind::DaemonRestarted => "!",
+        SystemEventKind::UserTerminated | SystemEventKind::ExternalKilled => "■",
+        SystemEventKind::ProgressPulse => "↻",
+    }
+}
+
+fn fmt_task_secs(secs: u64) -> String {
+    crate::render::fmt_dur(std::time::Duration::from_secs(secs))
+}
+
+fn truncate_task_command(command: &str, max_chars: usize) -> String {
+    let one_line = command.replace(['\n', '\r'], " ");
+    let one_line = one_line.trim();
+    if one_line.chars().count() <= max_chars {
+        one_line.to_string()
+    } else {
+        let mut out: String = one_line.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 将强类型 `SystemEventMeta` 映射为 TUI 滚动历史中的结构化语义行（零文本猜测）。
+pub(crate) fn ui_lines_for_system_event(
+    meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
+    raw_text: &str,
+    pulse_counts: Option<&std::collections::HashMap<String, usize>>,
+) -> Vec<UiLine> {
+    use crate::render::SystemEventTone;
+    use jeikcode_kernel::task_coordinator::SystemEventKind;
+    let title = system_event_header_title(meta.kind);
+    let glyph = system_event_glyph(meta.kind);
+    let tone = system_event_tone(meta.kind);
+    let raw_detail = raw_text
+        .trim()
+        .strip_prefix("<system-event")
+        .and_then(|s| s.split_once('>').map(|(_, rest)| rest))
+        .unwrap_or(raw_text)
+        .trim_end_matches("</system-event>")
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if meta.tasks.is_empty() {
+        let text = if raw_detail.is_empty() {
+            format!("{glyph} {title}")
+        } else {
+            format!("{glyph} {title} · {raw_detail}")
+        };
+        return vec![UiLine::SystemEventCard { text, tone }];
+    }
+    if meta.kind == SystemEventKind::ProgressPulse {
+        let mut out = Vec::new();
+        for task in &meta.tasks {
+            let count = pulse_counts
+                .and_then(|m| m.get(&task.task_id).copied())
+                .unwrap_or(1)
+                .max(1);
+            let cmd = truncate_task_command(&task.command, 44);
+            let mut line = if task.task_id.trim().is_empty() {
+                format!("{glyph} {title} · {cmd}")
+            } else {
+                format!("{glyph} {title} · {} · {cmd}", task.task_id)
+            };
+            line.push_str(&format!(" · ×{count}"));
+            if let Some(summary) = task
+                .progress_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                line.push_str(&format!(" · {}", truncate_task_command(summary, 56)));
+            } else if task.duration_secs > 0 {
+                line.push_str(&format!(" · {}", fmt_task_secs(task.duration_secs)));
+            }
+            out.push(UiLine::SystemEventCard {
+                text: line,
+                tone: SystemEventTone::Pulse,
+            });
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    if meta.tasks.len() == 1 {
+        let task = &meta.tasks[0];
+        let cmd = truncate_task_command(&task.command, 56);
+        let mut line = if task.task_id.trim().is_empty() {
+            format!("{glyph} {title} · {cmd}")
+        } else {
+            format!("{glyph} {title} · {} · {cmd}", task.task_id)
+        };
+        if task.duration_secs > 0 {
+            line.push_str(&format!(" · {}", fmt_task_secs(task.duration_secs)));
+        }
+        if let Some(code) = task.exit_code {
+            line.push_str(&format!(" · exit {code}"));
+        }
+        if matches!(
+            meta.kind,
+            SystemEventKind::TaskFailed | SystemEventKind::HardTimeout
+        ) {
+            if let Some(snippet) = task
+                .error_snippet
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let first = snippet.lines().next().unwrap_or("");
+                if !first.trim().is_empty() {
+                    line.push_str(&format!(" · {}", truncate_task_command(first, 56)));
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        raw_text
-            .trim()
-            .strip_prefix("<system-event")
-            .and_then(|s| s.split_once('>').map(|(_, rest)| rest))
-            .unwrap_or(raw_text)
-            .trim_end_matches("</system-event>")
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    };
-    let line = if detail.is_empty() {
-        format!("[{header}]")
-    } else {
-        format!("[{header}] {detail}")
-    };
-    match meta.kind {
-        SystemEventKind::TaskFailed | SystemEventKind::HardTimeout => UiLine::Error(line),
-        SystemEventKind::UserTerminated
-        | SystemEventKind::ExternalKilled
-        | SystemEventKind::HardTimeoutWarning
-        | SystemEventKind::DaemonRestarted => UiLine::Warning(line),
-        SystemEventKind::TaskCompleted | SystemEventKind::ProgressPulse => UiLine::Muted(line),
+            }
+        }
+        out.push(UiLine::SystemEventCard { text: line, tone });
+        return out;
+    }
+    out.push(UiLine::SystemEventCard {
+        text: format!("{glyph} {title} · ×{}", meta.tasks.len()),
+        tone,
+    });
+    for task in &meta.tasks {
+        let cmd = truncate_task_command(&task.command, 56);
+        let mut line = if task.task_id.trim().is_empty() {
+            format!("  • {cmd}")
+        } else {
+            format!("  • {} · {cmd}", task.task_id)
+        };
+        if task.duration_secs > 0 {
+            line.push_str(&format!(" · {}", fmt_task_secs(task.duration_secs)));
+        }
+        if let Some(code) = task.exit_code {
+            line.push_str(&format!(" · exit {code}"));
+        }
+        out.push(UiLine::SystemEventCard {
+            text: line,
+            tone: SystemEventTone::Neutral,
+        });
+    }
+    out
+}
+
+/// Single-line compatibility wrapper for callers/tests that only need the
+/// first rendered line.
+pub(crate) fn ui_line_for_system_event(
+    meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
+    raw_text: &str,
+) -> UiLine {
+    ui_lines_for_system_event(meta, raw_text, None)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| UiLine::Muted(String::new()))
+}
+
+#[cfg(test)]
+mod tui_semantic_display_tests {
+    use super::*;
+    use jeikcode_kernel::task_coordinator::{SystemEventKind, SystemEventMeta, SystemEventTaskRef};
+    use jeikcode_kernel::tool::TaskKind;
+
+    #[test]
+    fn reasoning_header_waits_for_full_first_line_instead_of_first_chunk() {
+        assert_eq!(reasoning_header_text("The"), "The");
+        assert_eq!(
+            reasoning_header_text("The user wants me to inspect the repository layout"),
+            "The user wants me to inspect the repository layout"
+        );
+        assert_eq!(
+            reasoning_header_text("**Inspecting PR workflow**\n\nChecking files now..."),
+            "Inspecting PR workflow"
+        );
+    }
+
+    #[test]
+    fn structured_task_ctl_results_are_semantic() {
+        assert_eq!(
+            structured_tool_result_body(
+                "task_ctl",
+                "kill job_abc",
+                "Stop signal sent to task [job_abc] (pid=1).",
+                true
+            )
+            .as_deref(),
+            Some("stopped job_abc")
+        );
+        assert_eq!(
+            structured_tool_result_body(
+                "task_ctl",
+                "list",
+                "Active background tasks (2):\n- task_id=job_a",
+                true
+            )
+            .as_deref(),
+            Some("2 active")
+        );
+        assert_eq!(
+            structured_tool_result_body(
+                "task_ctl",
+                "list",
+                "No active background tasks in this session.",
+                true
+            )
+            .as_deref(),
+            Some("no active tasks")
+        );
+    }
+
+    #[test]
+    fn tool_batch_label_is_webui_style_semantic() {
+        use jeikcode_kernel::event::ToolBatchCall;
+        let call = |id: &str, name: &str, safe: bool| ToolBatchCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+            parallel_safe: safe,
+        };
+        assert_eq!(
+            tool_batch_label(&[call("1", "read", true), call("2", "read", true)], true),
+            "Reading 2 files in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(&[call("1", "bash", false), call("2", "bash", false)], false),
+            "Running 2 commands"
+        );
+        assert_eq!(
+            tool_batch_label(
+                &[call("1", "task_ctl", true), call("2", "task_ctl", true)],
+                true
+            ),
+            "Running 2 background tasks in parallel"
+        );
+        assert_eq!(
+            tool_batch_label(&[call("1", "read", true), call("2", "bash", false)], false),
+            "Running 2 tools"
+        );
+    }
+
+    fn sample_task(id: &str, exit_code: Option<i32>, duration_secs: u64) -> SystemEventTaskRef {
+        SystemEventTaskRef {
+            task_id: id.into(),
+            kind: TaskKind::PromotedForeground,
+            command: "for i in $(seq 1 18); do echo step $i; done".into(),
+            exit_code,
+            duration_secs,
+            log_path: None,
+            error_snippet: None,
+            progress_summary: None,
+        }
+    }
+
+    #[test]
+    fn system_event_cards_are_structured_and_pulses_are_counted() {
+        let meta = SystemEventMeta {
+            kind: SystemEventKind::TaskCompleted,
+            tasks: vec![sample_task("job_a", Some(0), 95)],
+        };
+        let lines = ui_lines_for_system_event(&meta, "", None);
+        assert_eq!(lines.len(), 1);
+        match &lines[0] {
+            UiLine::SystemEventCard { text, tone } => {
+                assert_eq!(*tone, crate::render::SystemEventTone::Completed);
+                assert!(text.contains("job_a") || text.contains("for i in"));
+                assert!(text.contains("exit 0"));
+            }
+            other => panic!("expected system card, got {other:?}"),
+        }
+
+        let pulse = SystemEventMeta {
+            kind: SystemEventKind::ProgressPulse,
+            tasks: vec![sample_task("job_a", None, 120)],
+        };
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("job_a".to_string(), 3usize);
+        let lines = ui_lines_for_system_event(&pulse, "", Some(&counts));
+        assert_eq!(lines.len(), 1);
+        match &lines[0] {
+            UiLine::SystemEventCard { text, tone } => {
+                assert_eq!(*tone, crate::render::SystemEventTone::Pulse);
+                assert!(text.contains("×3"), "pulse count missing: {text}");
+                assert!(!text.contains("<system-event"), "raw XML leaked: {text}");
+            }
+            other => panic!("expected pulse card, got {other:?}"),
+        }
     }
 }
 
@@ -20505,6 +20841,52 @@ mod goal_end_tests {
     }
 }
 
+/// Derive a stable thinking header from the FULL accumulated reasoning text so
+/// a tiny first stream chunk ("The") can never freeze as the final title.
+fn reasoning_header_text(text: &str) -> String {
+    let (title, body) = reasoning_summary(text);
+    title.unwrap_or_else(|| {
+        body.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(72)
+            .collect()
+    })
+}
+
+/// Emit the deferred `+ Thought: …` header for the current reasoning segment.
+/// Called once a complete first line / enough text arrived, and unconditionally
+/// before any non-reasoning event (tool call, text, turn end).
+fn flush_pending_reasoning_header(state: &mut UiState, renderer: &mut dyn Renderer) {
+    if !state.reasoning_pending_header {
+        return;
+    }
+    state.reasoning_pending_header = false;
+    let title = reasoning_header_text(&state.reasoning_accumulated);
+    let header = if title.is_empty() {
+        "Thinking".to_string()
+    } else {
+        title
+    };
+    renderer.render(UiLine::ReasoningHeader(header.clone()));
+    renderer.flush();
+    let elapsed = state.reasoning_started_at.map(|t| t.elapsed());
+    let body = state.reasoning_accumulated.clone();
+    state.sync_reasoning_process_entry(&header, &body, elapsed);
+}
+
+/// Query the authoritative runtime task snapshot for the current session and
+/// replace the TUI task board. This is the single source for counts and the
+/// footer process panel; kills/exits disappear immediately.
+pub(crate) fn refresh_task_board(state: &mut UiState, ctx: &LoopCtx) {
+    let tasks = jeikcode_capabilities::tools::bash_runtime::active_background_tasks_for_session(
+        &ctx.current_session.id,
+    );
+    state.apply_task_snapshot(tasks);
+}
+
 fn handle_agent_event(
     ev: AgentEvent,
     state: &mut UiState,
@@ -20519,6 +20901,12 @@ fn handle_agent_event(
     // Any foreground event means the stream is alive — refresh the stall clock so
     // the spinner only warns "network may be down" after genuine silence.
     state.note_stream_activity();
+    // A non-reasoning event closes the current thinking segment: flush its
+    // deferred header before anything else is written to the transcript.
+    if !matches!(&ev, AgentEvent::ReasoningDelta(_)) {
+        flush_pending_reasoning_header(state, renderer);
+        state.reasoning_segment_open = false;
+    }
 
     // Whitelist which events should flush a buffered turn-end separator
     // BEFORE we handle them. The buffered separator was deferred at
@@ -20571,31 +20959,48 @@ fn handle_agent_event(
             // Record that reasoning was produced this turn REGARDLESS of
             // visibility — the blank-turn notice uses it to say "only reasoning,
             // press Ctrl+O" vs "no output at all".
-            let first = !state.turn_saw_reasoning;
-            if first {
-                crate::tuix_trace!(
-                    "MDL",
-                    "stage=first_reasoning chars={} snippet={:?}",
-                    text.chars().count(),
-                    text.chars().take(40).collect::<String>()
-                );
+            let starting_segment = !state.reasoning_segment_open;
+            if starting_segment {
+                if !state.turn_saw_reasoning {
+                    crate::tuix_trace!(
+                        "MDL",
+                        "stage=first_reasoning chars={} snippet={:?}",
+                        text.chars().count(),
+                        text.chars().take(40).collect::<String>()
+                    );
+                }
+                state.reasoning_segment_open = true;
+                state.reasoning_pending_header = true;
+                state.reasoning_accumulated.clear();
+                state.reasoning_started_at = Some(std::time::Instant::now());
+                state.reasoning_entry_index = None;
             }
             state.turn_saw_reasoning = true;
             // Reasoning counts as streamed output for the `↑ N tokens` indicator.
             state.turn_output_chars += text.chars().count();
-            if first {
-                let (title, body) = reasoning_summary(&text);
-                let header = title.unwrap_or_else(|| {
-                    body.lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(72)
-                        .collect()
-                });
-                renderer.render(UiLine::ReasoningHeader(header));
-                renderer.flush();
+            state.reasoning_accumulated.push_str(&text);
+
+            // Keep the process inspector's thinking entry current with the
+            // full text + a live-derived title.
+            let title = {
+                let t = reasoning_header_text(&state.reasoning_accumulated);
+                if t.is_empty() {
+                    "Thinking…".to_string()
+                } else {
+                    t
+                }
+            };
+            let elapsed = state.reasoning_started_at.map(|t| t.elapsed());
+            let body = state.reasoning_accumulated.clone();
+            state.sync_reasoning_process_entry(&title, &body, elapsed);
+
+            // Wait for a complete first line (or ~72 chars) before printing the
+            // collapsed header; short first chunks like "The" no longer freeze it.
+            if state.reasoning_pending_header
+                && (state.reasoning_accumulated.contains('\n')
+                    || state.reasoning_accumulated.chars().count() >= 72)
+            {
+                flush_pending_reasoning_header(state, renderer);
             }
             // Body stays collapsed unless the user has Ctrl+O verbose on.
             if state.show_reasoning {
@@ -20659,6 +21064,28 @@ fn handle_agent_event(
             let detail = format_tool_detail(&name, &arguments);
             let detail = enrich_todo_detail(&name, &arguments, &detail, &state.todo_titles);
             let display = display_tool_name(&name);
+            // Seed/refresh the key-details process inspector entry before any
+            // batch/approval/todo early-return so every tool call is inspectable.
+            {
+                let title = if detail.is_empty() {
+                    display.clone()
+                } else {
+                    format!("{display}({detail})")
+                };
+                let prev = state.tool_process_index.get(&id).copied();
+                let entry = crate::state::ProcessEntry {
+                    id: id.clone(),
+                    kind: crate::state::ProcessEntryKind::Tool,
+                    title,
+                    body: arguments.clone(),
+                    summary: String::new(),
+                    success: None,
+                    started_at: Some(std::time::Instant::now()),
+                    elapsed: None,
+                };
+                let idx = state.upsert_process_entry(prev, entry);
+                state.tool_process_index.insert(id.clone(), idx);
+            }
 
             // The merged `todowrite` carries the declarative PLAN shape (`{plan:[…]}` or legacy
             // `{todos:[…]}`) and/or the incremental `{action}` / `{actions:[…]}` / `{update:[…]}`
@@ -20845,10 +21272,41 @@ fn handle_agent_event(
             duration,
             background_meta,
         } => {
-            let bg_badge = background_meta.as_ref().map(|meta| {
-                state.note_bg_task_started(meta.task_id.clone(), meta.kind);
-                bg_task_badge_suffix(meta)
-            });
+            let bg_badge = background_meta.as_ref().map(bg_task_badge_suffix);
+            // Reconcile the live process panel with the authoritative runtime
+            // snapshot after every tool result. This makes `task_ctl kill`
+            // (and any natural exit observed during the call) drop the count
+            // immediately instead of waiting for a later system event.
+            refresh_task_board(state, ctx);
+            let process_detail = pending_tools
+                .get(&call_id)
+                .map(|(_, detail, _)| detail.clone())
+                .unwrap_or_default();
+            let structured_body =
+                structured_tool_result_body(&name, &process_detail, &output, success);
+            if let Some(&idx) = state.tool_process_index.get(&call_id) {
+                if let Some(entry) = state.process_entries.get_mut(idx) {
+                    entry.success = Some(success);
+                    entry.elapsed = Some(duration);
+                    entry.body = output.clone();
+                    entry.summary = structured_body.clone().unwrap_or_else(|| {
+                        let n = output.lines().count().max(1);
+                        if success {
+                            format!("{n} lines")
+                        } else {
+                            summarise(&output)
+                        }
+                    });
+                    if !process_detail.is_empty() {
+                        let short = display_tool_name_short(&name);
+                        entry.title = if is_shell_tool_name(&name) {
+                            format!("{short} {process_detail}")
+                        } else {
+                            format!("{short}({process_detail})")
+                        };
+                    }
+                }
+            }
             crate::trace::set_bash("after_exec");
             crate::trace::pulse_now(
                 "TOOL",
@@ -20939,6 +21397,8 @@ fn handle_agent_event(
                     .flatten();
                 let suffix = if !success {
                     format!(" {} \u{2717}", arrow)
+                } else if let Some(body) = structured_body.as_deref() {
+                    format!(" {} {}", arrow, body)
                 } else if let Some(srcs) = web_sources {
                     format!(" {} {}", arrow, srcs)
                 } else {
@@ -21065,6 +21525,8 @@ fn handle_agent_event(
                         // Collapse the `{line}\t{indented content}` preview so a
                         // deeply-indented line doesn't render as a big left gap.
                         summarise_read_result(&output)
+                    } else if let Some(body) = structured_body.as_deref() {
+                        format!("{}: {body}", display_tool_name_short(&name))
                     } else {
                         summarise(&output)
                     };
@@ -21332,6 +21794,7 @@ fn handle_agent_event(
             stop_reason,
             snapshot,
         } => {
+            refresh_task_board(state, ctx);
             crate::tuix_trace!(
                 "MDL",
                 "stage=turn_complete duration_ms={} tokens={} tools={} tty_seq={} loop_seq={}",
@@ -21378,6 +21841,7 @@ fn handle_agent_event(
             // usage ~10-100× on long multi-round turns — recompute from the
             // per-turn tallies instead. Falls back to the event value if no
             // per-round usage arrived (turn_prompt 0).
+            let cached_estimated = state.turn_cached_tokens == 0 && state.turn_cached_display > 0;
             let (total_tokens, cached_pct) = if state.turn_prompt_tokens > 0 {
                 let cached = if state.turn_cached_tokens > 0 {
                     state.turn_cached_tokens
@@ -21410,6 +21874,7 @@ fn handle_agent_event(
                     errored,
                     error_line_shown: state.turn_error_line_shown,
                     cached_pct,
+                    cached_estimated,
                 });
             } else {
                 // No active goal: render the turn summary immediately.
@@ -21421,6 +21886,7 @@ fn handle_agent_event(
                     tool_call_count,
                     total_tokens,
                     cached_pct,
+                    cached_estimated,
                     &dur,
                 );
                 renderer.render(UiLine::TurnSeparator { label });
@@ -21610,8 +22076,54 @@ fn handle_agent_event(
             text,
             system_event,
         } => {
-            state.apply_system_event_tasks(&system_event);
-            renderer.render(ui_line_for_system_event(&system_event, &text));
+            use jeikcode_kernel::task_coordinator::SystemEventKind;
+            if system_event.kind == SystemEventKind::ProgressPulse {
+                for task in &system_event.tasks {
+                    *state.pulse_counts.entry(task.task_id.clone()).or_default() += 1;
+                }
+            } else {
+                for task in &system_event.tasks {
+                    state.pulse_counts.remove(&task.task_id);
+                }
+            }
+            let lines = ui_lines_for_system_event(&system_event, &text, Some(&state.pulse_counts));
+            let rendered: Vec<String> = lines
+                .iter()
+                .filter_map(|line| match line {
+                    UiLine::SystemEventCard { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let title = rendered
+                .first()
+                .cloned()
+                .unwrap_or_else(|| system_event_header_title(system_event.kind));
+            let body = if rendered.is_empty() {
+                text.clone()
+            } else {
+                rendered.join("\n")
+            };
+            let elapsed = system_event
+                .tasks
+                .first()
+                .map(|task| std::time::Duration::from_secs(task.duration_secs));
+            state.upsert_process_entry(
+                None,
+                crate::state::ProcessEntry {
+                    id: format!("event-{}", state.process_entries.len()),
+                    kind: crate::state::ProcessEntryKind::SystemEvent,
+                    title,
+                    body,
+                    summary: String::new(),
+                    success: None,
+                    started_at: Some(std::time::Instant::now()),
+                    elapsed,
+                },
+            );
+            refresh_task_board(state, ctx);
+            for line in lines {
+                renderer.render(line);
+            }
             renderer.flush();
         }
         AgentEvent::HookWarningHint(msg) => {
@@ -21830,28 +22342,10 @@ fn handle_agent_event(
             // so "in parallel" would be a lie. `parallel_safe` is threaded from
             // Tool::parallel_safe() in the kernel so we never re-classify by name here.
             let concurrent = calls.iter().filter(|c| c.parallel_safe).count() >= 2;
-            let unique_names: std::collections::HashSet<&str> =
-                calls.iter().map(|c| c.name.as_str()).collect();
-            // Generic header — no per-tool verb table inside the
-            // framework. Same-name batches surface the model's own
-            // tool name; mixed batches use "tools". This avoids
-            // a `match tool_name { "bash" => "Running" ... }` table
-            // that drifts whenever new tools land or models invent
-            // names (mcp.foo, custom plugins).
-            let label = match (unique_names.len() == 1, concurrent) {
-                (true, true) => format!(
-                    "Running {} {} calls in parallel",
-                    count,
-                    unique_names.iter().next().copied().unwrap_or("tool")
-                ),
-                (true, false) => format!(
-                    "Running {} {} calls",
-                    count,
-                    unique_names.iter().next().copied().unwrap_or("tool")
-                ),
-                (false, true) => format!("Running {} tools in parallel", count),
-                (false, false) => format!("Running {} tools", count),
-            };
+            // Semantic header — well-known tool families get a WebUI-style
+            // present-tense verb + noun ("Reading 3 files in parallel"),
+            // unknown tools fall back to their raw name.
+            let label = tool_batch_label(&calls, concurrent);
             // Header alone — child rows are NOT pre-rendered. Each
             // child surfaces as a `  ↳ ✓ name` line when its
             // ToolCallResult arrives. Trade-off:
@@ -23079,14 +23573,6 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
             crate::i18n::t(hint_msg).into_owned(),
             crate::render::HintSeverity::Info,
         ))
-    } else if !state.active_bg_tasks.is_empty() {
-        Some((
-            crate::i18n::t(crate::i18n::Msg::StatusBgTasksBadge {
-                count: state.active_bg_tasks.len(),
-            })
-            .into_owned(),
-            crate::render::HintSeverity::Info,
-        ))
     } else if jeikcode_config::config::runtime_state::is_dead() {
         None
     } else if let Some(v) = ctx.update_hint.lock().ok().and_then(|g| g.clone()) {
@@ -23272,6 +23758,50 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
                 batch: None,
             })
     };
+    let tasks = if state.task_board.is_empty() {
+        None
+    } else {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut rows = Vec::with_capacity(state.task_board.len());
+        let (mut promoted, mut detached) = (0usize, 0usize);
+        for task in &state.task_board {
+            let is_promoted = matches!(
+                task.kind,
+                jeikcode_kernel::tool::TaskKind::PromotedForeground
+            );
+            if is_promoted {
+                promoted += 1;
+            } else {
+                detached += 1;
+            }
+            let elapsed_secs = if task.started_at_ms > 0 && now_ms >= task.started_at_ms {
+                (now_ms - task.started_at_ms) / 1000
+            } else {
+                task.uptime_secs
+            };
+            let elapsed = crate::render::fmt_dur(std::time::Duration::from_secs(elapsed_secs));
+            let meta = if is_promoted {
+                let limit_mins = task.hard_limit_secs.max(60) / 60;
+                format!("{elapsed} / {limit_mins}m")
+            } else {
+                elapsed
+            };
+            rows.push(crate::render::TaskRowView {
+                task_id: task.task_id.clone(),
+                promoted: is_promoted,
+                command: task.command.clone(),
+                meta,
+            });
+        }
+        Some(crate::render::TasksPanelView {
+            rows,
+            promoted,
+            detached,
+        })
+    };
     crate::render::StatusLine {
         model,
         cwd,
@@ -23296,6 +23826,7 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
         },
         session_name,
         goal,
+        tasks,
         todo,
         subtasks: state.active_subtasks.clone(),
         approval,
@@ -23752,6 +24283,102 @@ fn format_run_command_detail(get_str: &impl Fn(&str) -> Option<String>) -> Strin
     }
 }
 
+/// WebUI-style semantic batch header (present-tense verb + noun) instead of
+/// echoing raw tool names for well-known tools.
+fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent: bool) -> String {
+    let count = calls.len();
+    let unique: std::collections::HashSet<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+    let base = if unique.len() == 1 {
+        let raw = unique.iter().next().copied().unwrap_or("tool");
+        let lower = raw.trim().to_ascii_lowercase();
+        let (verb, singular, plural) = match lower.as_str() {
+            "read" | "read_file" => ("Reading", "file".to_string(), "files".to_string()),
+            "edit"
+            | "edit_file"
+            | "write"
+            | "write_file"
+            | "create_file"
+            | "search_replace"
+            | "global_search_replace"
+            | "parallel_edit_files" => ("Editing", "file".to_string(), "files".to_string()),
+            "grep" | "glob" | "code_explore" | "repo_map" => {
+                ("Searching", "pattern".to_string(), "patterns".to_string())
+            }
+            "bash" | "run_command" => ("Running", "command".to_string(), "commands".to_string()),
+            "task_ctl" | "taskctl" => (
+                "Running",
+                "background task".to_string(),
+                "background tasks".to_string(),
+            ),
+            "task" => (
+                "Coordinating",
+                "subagent".to_string(),
+                "subagents".to_string(),
+            ),
+            "todo_write" | "todowrite" | "todo" => {
+                ("Updating", "plan".to_string(), "plans".to_string())
+            }
+            "web_search" | "web_fetch" => ("Fetching", "page".to_string(), "pages".to_string()),
+            _ => ("Running", format!("{raw} call"), format!("{raw} calls")),
+        };
+        let noun = if count == 1 { singular } else { plural };
+        format!("{verb} {count} {noun}")
+    } else {
+        format!("Running {count} tools")
+    };
+    if concurrent {
+        format!("{base} in parallel")
+    } else {
+        base
+    }
+}
+
+/// Semantic result summary for structured tools (currently task_ctl). Returns
+/// `None` when the caller should keep the generic line-count fallback.
+fn structured_tool_result_body(
+    name: &str,
+    detail: &str,
+    output: &str,
+    success: bool,
+) -> Option<String> {
+    if !success {
+        return None;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "task_ctl" || lower == "taskctl" {
+        if output.contains("No active background tasks") {
+            return Some("no active tasks".into());
+        }
+        if output.contains("Active background tasks") {
+            let count = output
+                .lines()
+                .next()
+                .and_then(|line| line.split('(').nth(1))
+                .and_then(|rest| rest.split(')').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return Some(match count {
+                Some(n) => format!("{n} active"),
+                None => "list".into(),
+            });
+        }
+        if let Some(id) = detail.trim().strip_prefix("kill ") {
+            let id = id.trim();
+            if !id.is_empty() && !output.contains("no active task found") {
+                return Some(format!("stopped {id}"));
+            }
+        }
+        if output.contains("Stop signal sent to task") {
+            let id = output
+                .find("task [")
+                .and_then(|idx| output[idx + 6..].split(']').next())
+                .unwrap_or("task");
+            return Some(format!("stopped {id}"));
+        }
+    }
+    None
+}
+
 pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
     let repaired_args = jeikcode_capabilities::tools::repair::repair_tool_args(name, args_json);
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&repaired_args) else {
@@ -23932,6 +24559,30 @@ pub(crate) fn format_tool_detail(name: &str, args_json: &str) -> String {
             }
         }
         "use_skill" => get_str("name").unwrap_or_default(),
+        "task_ctl" | "taskctl" => {
+            let action = get_str("action").unwrap_or_default().to_ascii_lowercase();
+            let task_id = get_str("task_id").unwrap_or_default();
+            match action.as_str() {
+                "kill" => {
+                    if task_id.is_empty() {
+                        "kill".to_string()
+                    } else {
+                        format!(
+                            "kill {}",
+                            crate::width::truncate_with_ellipsis(&task_id, 40)
+                        )
+                    }
+                }
+                "list" | "" => "list".to_string(),
+                other => {
+                    if task_id.is_empty() {
+                        other.to_string()
+                    } else {
+                        format!("{other} {task_id}")
+                    }
+                }
+            }
+        }
         "task" => {
             // Header preview: a single subtask shows its description; a batch shows the
             // count. (Per-subtask model/status is on the RESULT line — see

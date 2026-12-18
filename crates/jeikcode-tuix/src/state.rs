@@ -880,6 +880,29 @@ pub struct PendingSteer {
     pub display_text: String,
 }
 
+/// Semantic process item tracked for the `/process` inspector (key-details
+/// view): thinking segments, tool calls and system events are kept in arrival
+/// order with their full body so the inspector can fold/expand them inside a
+/// bounded window without touching the append-only transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessEntryKind {
+    Thinking,
+    Tool,
+    SystemEvent,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessEntry {
+    pub id: String,
+    pub kind: ProcessEntryKind,
+    pub title: String,
+    pub body: String,
+    pub summary: String,
+    pub success: Option<bool>,
+    pub started_at: Option<std::time::Instant>,
+    pub elapsed: Option<std::time::Duration>,
+}
+
 pub struct UiState {
     pub phase: UiPhase,
     pub agent_mode: AgentMode,
@@ -1156,6 +1179,29 @@ pub struct UiState {
     /// belongs to an active batch" and skip the standalone row render
     /// (the batch header already represents it).
     pub active_tool_batches: std::collections::HashMap<String, ActiveToolBatch>,
+    /// Authoritative active background-task snapshot queried from the runtime
+    /// (`active_background_tasks_for_session`). Never updated by local guessing:
+    /// kill/exit/reconcile all converge through this snapshot.
+    pub task_board: Vec<jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask>,
+    /// Chronological process entries for the `/process` key-details inspector.
+    pub process_entries: Vec<ProcessEntry>,
+    /// call_id → index in `process_entries` for updating a running tool entry.
+    pub tool_process_index: std::collections::HashMap<String, usize>,
+    /// True after the first reasoning delta of a segment until its header is
+    /// flushed (we wait for a complete first line instead of freezing on a
+    /// tiny first chunk like "The").
+    pub reasoning_pending_header: bool,
+    /// True while the current reasoning segment is still open; any
+    /// non-reasoning event closes it so a later round in the same turn starts
+    /// a fresh ThinkingBlock (header/process entry) instead of being ignored.
+    pub reasoning_segment_open: bool,
+    /// Full accumulated reasoning text for the active segment (drives a stable
+    /// header summary + the process inspector body).
+    pub reasoning_accumulated: String,
+    pub reasoning_started_at: Option<std::time::Instant>,
+    pub reasoning_entry_index: Option<usize>,
+    /// Consecutive progress-pulse counts per task id (for structured cards).
+    pub pulse_counts: std::collections::HashMap<String, usize>,
     /// Reverse map call_id → batch_id for O(1) lookup when a per-call
     /// event arrives. Mirrors `active_tool_batches` membership; cleared
     /// together.
@@ -1174,8 +1220,6 @@ pub struct UiState {
     /// Unlike the old live-only row, this PERSISTS across turn boundaries — the
     /// panel is a standing view, hidden only when the list is empty or all done.
     pub active_todos: Option<crate::render::TodoProgress>,
-    /// 当前会话活跃的前台托管 / 常驻后台任务索引（与工具返回及系统事件实时同步，用于页脚状态提示）。
-    pub active_bg_tasks: Vec<(String, jeikcode_kernel::tool::TaskKind)>,
     /// Current reasoning_effort level for the active provider.
     pub reasoning_effort: Option<String>,
     /// Active goal condition string, if a `/goal` is running.
@@ -1235,6 +1279,9 @@ pub struct PendingSeparator {
     /// Cache-hit ratio over the turn's input, if the provider reported cached
     /// tokens. `None` ⇒ no annotation. Rendered as `· N% cached`.
     pub cached_pct: Option<u8>,
+    /// True when `cached_pct` came from the TUI's prefix-cache estimate rather
+    /// than a provider-reported cached count (rendered with an `est` marker).
+    pub cached_estimated: bool,
 }
 
 /// Turn-end token summary for the footer separator.
@@ -1369,9 +1416,17 @@ impl UiState {
             sub_agent_started_at: None,
             active_tool_batches: std::collections::HashMap::new(),
             call_id_to_batch: std::collections::HashMap::new(),
+            task_board: Vec::new(),
+            process_entries: Vec::new(),
+            tool_process_index: std::collections::HashMap::new(),
+            reasoning_pending_header: false,
+            reasoning_segment_open: false,
+            reasoning_accumulated: String::new(),
+            reasoning_started_at: None,
+            reasoning_entry_index: None,
+            pulse_counts: std::collections::HashMap::new(),
             todo_titles: std::collections::HashMap::new(),
             active_todos: None,
-            active_bg_tasks: Vec::new(),
             reasoning_effort: None,
             goal_condition: None,
             goal_round: 0,
@@ -1712,6 +1767,12 @@ impl UiState {
         // won't wrongly suppress its reason based on a prior turn's error line.
         self.turn_error_line_shown = false;
         self.turn_output_chars = 0;
+        self.reasoning_pending_header = false;
+        self.reasoning_segment_open = false;
+        self.reasoning_accumulated.clear();
+        self.reasoning_started_at = Some(now);
+        self.reasoning_entry_index = None;
+        self.pulse_counts.clear();
         // Seed the stall clock so the first silent stretch is measured from submit,
         // not a stale stamp from the previous turn (which would flash the warning).
         self.last_stream_activity = Some(now);
@@ -1758,6 +1819,11 @@ impl UiState {
         self.turn_output_chars = 0;
         self.turn_rendered_visible_text = false;
         self.turn_saw_reasoning = false;
+        self.reasoning_pending_header = false;
+        self.reasoning_segment_open = false;
+        self.reasoning_accumulated.clear();
+        self.reasoning_started_at = None;
+        self.reasoning_entry_index = None;
         // Turn finished normally — no need to offer resubmit of the
         // message any more. (On cancel, the streaming-key handler
         // already took() the Option before the TurnCancelled event
@@ -1804,6 +1870,11 @@ impl UiState {
         self.turn_output_chars = 0;
         self.turn_rendered_visible_text = false;
         self.turn_saw_reasoning = false;
+        self.reasoning_pending_header = false;
+        self.reasoning_segment_open = false;
+        self.reasoning_accumulated.clear();
+        self.reasoning_started_at = None;
+        self.reasoning_entry_index = None;
         self.subagent_activity = None;
         self.active_subtasks = None;
         self.approval_panel = None;
@@ -1831,44 +1902,78 @@ impl UiState {
         self.footer_persistence_warning = None;
         self.subagent_activity = None;
         self.active_subtasks = None;
-        self.active_bg_tasks.clear();
+        self.task_board.clear();
+        self.process_entries.clear();
+        self.tool_process_index.clear();
+        self.reasoning_pending_header = false;
+        self.reasoning_segment_open = false;
+        self.reasoning_accumulated.clear();
+        self.reasoning_started_at = None;
+        self.reasoning_entry_index = None;
+        self.pulse_counts.clear();
     }
 
-    /// 记录新转后台或常驻服务任务，按 `task_id` 去重更新。
-    pub fn note_bg_task_started(&mut self, task_id: String, kind: jeikcode_kernel::tool::TaskKind) {
-        if let Some((_, existing_kind)) = self
-            .active_bg_tasks
-            .iter_mut()
-            .find(|(existing_id, _)| existing_id == &task_id)
-        {
-            *existing_kind = kind;
-        } else {
-            self.active_bg_tasks.push((task_id, kind));
-        }
-    }
-
-    /// 根据强类型系统事件回收已终结的后台任务，保留仍在巡检预警的任务。
-    pub fn apply_system_event_tasks(
+    /// Replace the live task list from an authoritative runtime snapshot.
+    /// This is the ONLY writer for the footer process panel, so counts vanish
+    /// the instant the runtime reports a kill/exit (no event-order guessing).
+    pub fn apply_task_snapshot(
         &mut self,
-        meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
+        tasks: Vec<jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask>,
     ) {
-        use jeikcode_kernel::task_coordinator::SystemEventKind;
-        let removes_task = matches!(
-            meta.kind,
-            SystemEventKind::TaskCompleted
-                | SystemEventKind::TaskFailed
-                | SystemEventKind::UserTerminated
-                | SystemEventKind::ExternalKilled
-                | SystemEventKind::HardTimeout
-                | SystemEventKind::DaemonRestarted
-        );
-        if !removes_task {
-            return;
+        self.task_board = tasks;
+    }
+
+    /// `(promoted_foreground, detached_service)` counts for the panel header.
+    pub fn task_board_counts(&self) -> (usize, usize) {
+        use jeikcode_kernel::tool::TaskKind;
+        self.task_board
+            .iter()
+            .fold((0, 0), |(mut fg, mut bg), task| {
+                match task.kind {
+                    TaskKind::PromotedForeground => fg += 1,
+                    TaskKind::DetachedService => bg += 1,
+                }
+                (fg, bg)
+            })
+    }
+
+    /// Store/update a process-inspector entry.
+    pub fn upsert_process_entry(&mut self, index: Option<usize>, entry: ProcessEntry) -> usize {
+        if let Some(idx) = index {
+            if let Some(slot) = self.process_entries.get_mut(idx) {
+                *slot = entry;
+                return idx;
+            }
         }
-        for task in &meta.tasks {
-            self.active_bg_tasks
-                .retain(|(existing_id, _)| existing_id != &task.task_id);
-        }
+        self.process_entries.push(entry);
+        self.process_entries.len() - 1
+    }
+
+    /// Update the active reasoning process entry's body/title in place.
+    pub fn sync_reasoning_process_entry(
+        &mut self,
+        title: &str,
+        body: &str,
+        elapsed: Option<std::time::Duration>,
+    ) {
+        let entry = ProcessEntry {
+            id: "thinking".to_string(),
+            kind: ProcessEntryKind::Thinking,
+            title: title.to_string(),
+            body: body.to_string(),
+            summary: body
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            success: None,
+            started_at: self.reasoning_started_at,
+            elapsed,
+        };
+        let idx = self.upsert_process_entry(self.reasoning_entry_index, entry);
+        self.reasoning_entry_index = Some(idx);
     }
 
     /// The TUI dispatched a mid-turn steer to the kernel — one prompt now waiting
@@ -3492,53 +3597,33 @@ mod tests {
     }
 
     #[test]
-    fn active_bg_tasks_tracks_start_pulse_and_terminal_cleanup() {
-        use jeikcode_kernel::task_coordinator::{
-            SystemEventKind, SystemEventMeta, SystemEventTaskRef,
-        };
+    fn task_board_snapshot_is_the_single_source_of_counts() {
+        use jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask;
         use jeikcode_kernel::tool::TaskKind;
 
+        let mk = |id: &str, kind: TaskKind| ActiveBackgroundTask {
+            task_id: id.into(),
+            kind,
+            pid: 42,
+            command: "cargo test".into(),
+            uptime_secs: 10,
+            log_path: String::new(),
+            hard_limit_secs: 1800,
+            started_at_ms: 0,
+        };
         let mut st = UiState::new();
-        st.note_bg_task_started("job_fg".into(), TaskKind::PromotedForeground);
-        st.note_bg_task_started("job_bg".into(), TaskKind::DetachedService);
-        // Upsert by task_id must not create duplicate entries.
-        st.note_bg_task_started("job_fg".into(), TaskKind::PromotedForeground);
-        assert_eq!(st.active_bg_tasks.len(), 2);
+        st.apply_task_snapshot(vec![
+            mk("job_fg", TaskKind::PromotedForeground),
+            mk("job_bg", TaskKind::DetachedService),
+        ]);
+        assert_eq!(st.task_board_counts(), (1, 1));
 
-        // Progress pulse keeps active background tasks intact.
-        st.apply_system_event_tasks(&SystemEventMeta {
-            kind: SystemEventKind::ProgressPulse,
-            tasks: vec![SystemEventTaskRef {
-                task_id: "job_fg".into(),
-                kind: TaskKind::PromotedForeground,
-                command: "cargo test".into(),
-                exit_code: None,
-                duration_secs: 60,
-                log_path: None,
-                error_snippet: None,
-                progress_summary: Some("running".into()),
-            }],
-        });
-        assert_eq!(st.active_bg_tasks.len(), 2);
-
-        // Terminal system event removes the exited task while keeping others.
-        st.apply_system_event_tasks(&SystemEventMeta {
-            kind: SystemEventKind::TaskCompleted,
-            tasks: vec![SystemEventTaskRef {
-                task_id: "job_fg".into(),
-                kind: TaskKind::PromotedForeground,
-                command: "cargo test".into(),
-                exit_code: Some(0),
-                duration_secs: 95,
-                log_path: None,
-                error_snippet: None,
-                progress_summary: None,
-            }],
-        });
-        assert_eq!(st.active_bg_tasks.len(), 1);
-        assert_eq!(st.active_bg_tasks[0].0, "job_bg");
+        // Killing the foreground task updates the snapshot atomically: the
+        // count must drop immediately instead of waiting for a system event.
+        st.apply_task_snapshot(vec![mk("job_bg", TaskKind::DetachedService)]);
+        assert_eq!(st.task_board_counts(), (0, 1));
 
         st.on_session_replaced();
-        assert!(st.active_bg_tasks.is_empty());
+        assert!(st.task_board.is_empty());
     }
 }

@@ -214,6 +214,12 @@ pub enum UiLine {
     },
     /// User pressed Enter: commit the current InputPrompt to scrollback.
     InputCommit,
+    /// Structured system-event line (task completed/failed/terminated/pulse).
+    /// Rendered with the semantic tone colour instead of generic muted text.
+    SystemEventCard {
+        text: String,
+        tone: SystemEventTone,
+    },
     /// Slash-command output (arbitrary text, already sanitised by caller).
     CommandOutput(String),
     /// Image-attachment echo (`└ [Image #N]`). Emitted right after the
@@ -568,6 +574,18 @@ pub struct MenuPayload {
     pub kind: MenuKind,
 }
 
+/// Tone for a structured system-event row (mirrors WebUI SystemEventCard
+/// variants: green/rose/amber/sky/neutral).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemEventTone {
+    Completed,
+    Failed,
+    Warning,
+    Stopped,
+    Pulse,
+    Neutral,
+}
+
 /// Persistent status line drawn directly below the input box — CC-style
 /// Severity classification for the right-aligned status hint.
 /// Warning → Role::Error (red, e.g. "no provider", "model retired").
@@ -703,6 +721,28 @@ pub struct StatusLine {
     /// condition text — so users couldn't reliably see the goal while tool
     /// output scrolled. Its own row fixes that.
     pub goal: Option<GoalStatus>,
+    /// Live active background tasks (authoritative runtime snapshot). Rendered
+    /// as a dedicated footer process panel above the composer, mirroring the
+    /// WebUI RunningTasksPanel. `None` ⇒ no active tasks, panel omitted.
+    pub tasks: Option<TasksPanelView>,
+}
+
+/// Footer process panel projection (promoted foreground + detached services).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TasksPanelView {
+    pub rows: Vec<TaskRowView>,
+    pub promoted: usize,
+    pub detached: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRowView {
+    pub task_id: String,
+    /// True = 20s promoted foreground task (blue); false = detached service (teal).
+    pub promoted: bool,
+    pub command: String,
+    /// Pre-formatted timing/pulse meta (e.g. `12s / 30m` or `1m05s`).
+    pub meta: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

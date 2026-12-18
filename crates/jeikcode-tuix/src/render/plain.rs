@@ -258,6 +258,10 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                 self.drop_transient();
                 let _ = self.out.write_all(b"\n");
             }
+            UiLine::SystemEventCard { text, .. } => {
+                self.drop_transient();
+                let _ = writeln!(self.out, "{}", self.dg(&scrub_controls(&text)));
+            }
             UiLine::ToolCall { name, detail }
             | UiLine::ToolCallInFlight {
                 id: _,

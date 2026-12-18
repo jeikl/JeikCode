@@ -279,7 +279,7 @@ pub fn push_str_cells_sgr(row: &mut Vec<Cell>, s: &str, mut working_style: CellS
 /// Italic / underline and other codes outside `CellStyle`'s cosmetic
 /// surface are still silently skipped — adding a field to `CellStyle`
 /// is the trigger for extending this match.
-fn apply_sgr_params(params: &str, style: &mut CellStyle) {
+pub(crate) fn apply_sgr_params(params: &str, style: &mut CellStyle) {
     // `\x1b[m` (empty params) means "reset" — same as `\x1b[0m`.
     if params.is_empty() {
         *style = CellStyle::default();

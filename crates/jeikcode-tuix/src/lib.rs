@@ -500,6 +500,9 @@ pub async fn run(
         tui_start.elapsed().as_millis()
     );
     crate::highlight::theme::set_theme_mode(theme_light);
+    crate::render::theme::set_truecolor(
+        !caps.legacy_conhost && crate::render::theme::env_supports_truecolor(),
+    );
 
     // If the terminal doesn't support Kitty keyboard protocol (CSI u),
     // set an env var so the event loop can show a hint on startup.

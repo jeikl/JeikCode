@@ -98,10 +98,11 @@ pub const RESET: &str = "\x1b[0m";
 /// on white in most light-theme terminal profiles; blue still maps to a
 /// dark, readable variant on light profiles.
 pub fn md_heading_open() -> &'static str {
-    if is_light() {
-        "\x1b[1;34m"
-    } else {
-        "\x1b[1;96m"
+    match (is_light(), crate::render::theme::truecolor_enabled()) {
+        (true, true) => "\x1b[1;38;2;37;99;235m",
+        (true, false) => "\x1b[1;38;5;26m",
+        (false, true) => "\x1b[1;38;2;96;165;250m",
+        (false, false) => "\x1b[1;38;5;75m",
     }
 }
 
@@ -115,10 +116,11 @@ pub const MD_HEADING_CLOSE: &str = "\x1b[22;39m";
 /// `dark`: bright cyan (matches headings, minus the bold).
 /// `light`: standard magenta (SGR 35) — distinct from headings, readable on white.
 pub fn md_inline_code_open() -> &'static str {
-    if is_light() {
-        "\x1b[35m"
-    } else {
-        "\x1b[96m"
+    match (is_light(), crate::render::theme::truecolor_enabled()) {
+        (true, true) => "\x1b[38;2;109;40;217m",
+        (true, false) => "\x1b[38;5;92m",
+        (false, true) => "\x1b[38;2;192;132;252m",
+        (false, false) => "\x1b[38;5;141m",
     }
 }
 
@@ -150,10 +152,11 @@ pub const MD_MUTED_CLOSE: &str = "\x1b[39m";
 /// maps SGR 37 → `Color::Grey`; close with [`MD_MUTED_CLOSE`] (SGR 39,
 /// reset fg) on both themes.
 pub fn md_border_open() -> &'static str {
-    if is_light() {
-        "\x1b[90m"
-    } else {
-        "\x1b[37m"
+    match (is_light(), crate::render::theme::truecolor_enabled()) {
+        (true, true) => "\x1b[38;2;100;116;139m",
+        (true, false) => "\x1b[38;5;60m",
+        (false, true) => "\x1b[38;2;148;163;184m",
+        (false, false) => "\x1b[38;5;246m",
     }
 }
 
@@ -184,39 +187,33 @@ mod tests {
     }
 
     #[test]
-    fn dark_md_heading_is_bold_bright_cyan() {
-        with_dark(|| assert_eq!(md_heading_open(), "\x1b[1;96m"));
+    fn dark_md_heading_is_brand_blue() {
+        with_dark(|| assert_eq!(md_heading_open(), "\x1b[1;38;5;75m"));
     }
 
     #[test]
-    fn light_md_heading_is_bold_blue() {
-        with_light(|| assert_eq!(md_heading_open(), "\x1b[1;34m"));
+    fn light_md_heading_is_deep_blue() {
+        with_light(|| assert_eq!(md_heading_open(), "\x1b[1;38;5;26m"));
     }
 
     #[test]
-    fn dark_md_inline_code_is_bright_cyan_not_bold() {
-        with_dark(|| assert_eq!(md_inline_code_open(), "\x1b[96m"));
+    fn dark_md_inline_code_is_reasoning_purple_not_bold() {
+        with_dark(|| assert_eq!(md_inline_code_open(), "\x1b[38;5;141m"));
     }
 
     #[test]
-    fn dark_md_border_is_visible_gray_not_swallowed_darkgrey() {
-        // Regression: on dark themes a fixed SGR 90 (DarkGrey) collapsed to
-        // ~3:1 against the bg and the whole table grid went invisible until
-        // selected. Dark mode must emit SGR 37 (soft light-gray), which the
-        // cell parser maps to Color::Grey.
-        with_dark(|| assert_eq!(md_border_open(), "\x1b[37m"));
+    fn dark_md_border_is_slate_visible() {
+        with_dark(|| assert_eq!(md_border_open(), "\x1b[38;5;246m"));
     }
 
     #[test]
-    fn light_md_border_is_darkgrey() {
-        // On light themes SGR 90 is a readable mid-gray (~4.5:1 on white);
-        // SGR 37 would be near-invisible there, so light keeps SGR 90.
-        with_light(|| assert_eq!(md_border_open(), "\x1b[90m"));
+    fn light_md_border_is_slate() {
+        with_light(|| assert_eq!(md_border_open(), "\x1b[38;5;60m"));
     }
 
     #[test]
-    fn light_md_inline_code_is_magenta_not_bold() {
-        with_light(|| assert_eq!(md_inline_code_open(), "\x1b[35m"));
+    fn light_md_inline_code_is_deep_purple() {
+        with_light(|| assert_eq!(md_inline_code_open(), "\x1b[38;5;92m"));
     }
 
     #[test]
