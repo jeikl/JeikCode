@@ -19,18 +19,18 @@ use std::sync::Arc;
 /// UTF-8/GB18030 detection and codeintel. Refuse pathological inputs uniformly,
 /// including callers that supplied an offset/limit.
 const MAX_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
-/// 本地源码默认分页行数（900 行，覆盖绝大多数源码文件单轮直达）。
-pub const READ_LIMIT_DEFAULT: usize = 900;
-/// `artifact://` 回读紧凑默认分页行数（250 行，优先引导 `keyword` 精准查询）。
-pub const ARTIFACT_READ_LIMIT_DEFAULT: usize = 250;
+/// 本地源码默认分页行数（2000 行，对齐同行 2000 行上限）。
+pub const READ_LIMIT_DEFAULT: usize = 2000;
+/// `artifact://` 回读默认分页行数（500 行，优先引导 `keyword` 精准查询）。
+pub const ARTIFACT_READ_LIMIT_DEFAULT: usize = 500;
 /// Default context lines above each key_string match.
 pub const READ_UPWARD_DEFAULT: usize = 25;
 /// Default context lines below each key_string match.
 pub const READ_DOWNWARD_DEFAULT: usize = 75;
 /// 本地源码单页硬字节预算（50 KiB = 51,200 B）。
 pub const READ_BYTE_BUDGET: usize = 50 * 1024;
-/// `artifact://` 回读单页紧凑字节预算（24 KiB = 24,576 B，扣 2 KiB 页脚留 ~22 KiB 正文）。
-pub const ARTIFACT_READ_BYTE_BUDGET: usize = 24 * 1024;
+/// `artifact://` 回读单页字节预算（48 KiB，扣 2 KiB 页脚留 ~46 KiB 正文）。
+pub const ARTIFACT_READ_BYTE_BUDGET: usize = 48 * 1024;
 
 pub const DEFAULT_READ_LIMIT: usize = READ_LIMIT_DEFAULT;
 pub const MAX_READ_OUTPUT_BYTES: usize = READ_BYTE_BUDGET;
@@ -95,7 +95,7 @@ impl ReadFileTool {
         self
     }
 
-    /// 绑定固定模型上下文窗口（`< 256K` 时自动按窗口缩放本地源码与目录单页上限，`>= 256K` 封顶 `900 行 / 50 KiB`）。
+    /// 绑定固定模型上下文窗口（`< 256K` 时自动按窗口缩放本地源码与目录单页上限，`>= 256K` 封顶 `2000 行 / 50 KiB`）。
     pub fn with_context_window(self, context_window: u32) -> Self {
         self.context_window.store(context_window, Ordering::Release);
         self
@@ -510,7 +510,7 @@ impl Tool for ReadFileTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Lines to read (default: 900 for files, 250 for artifact://)."
+                    "description": "Lines to read (default & cap: 2000 for files, 500 for artifact://; 50 KiB byte cap)."
                 },
                 "keyword": {
                     "type": "string",
@@ -1671,12 +1671,12 @@ mod tests {
             .await;
 
         assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("900→line 900"), "{}", r.content);
-        assert!(!r.content.contains("line 901"), "{}", r.content);
+        assert!(r.content.contains("2000→line 2000"), "{}", r.content);
+        assert!(!r.content.contains("line 2001"), "{}", r.content);
         assert!(
             r.content
-                .contains("Showing lines 1-900 | Remaining: 901-3505")
-                && r.content.contains("offset=901")
+                .contains("Showing lines 1-2000 | Remaining: 2001-3505")
+                && r.content.contains("offset=2001")
                 && !r.content.contains("read_file("),
             "{}",
             r.content
@@ -1684,12 +1684,16 @@ mod tests {
 
         let page2 = ReadFileTool::default()
             .execute(
-                r#"{"file_path":"notes.txt","offset":901,"limit":100}"#,
+                r#"{"file_path":"notes.txt","offset":2001,"limit":100}"#,
                 &ctx(d.path()),
             )
             .await;
         assert!(!page2.is_error, "{}", page2.content);
-        assert!(page2.content.contains("901→line 901"), "{}", page2.content);
+        assert!(
+            page2.content.contains("2001→line 2001"),
+            "{}",
+            page2.content
+        );
         assert!(!page2.content.contains("read_file("), "{}", page2.content);
     }
 
@@ -2037,7 +2041,7 @@ mod tests {
         // body across the default 900-line page, never replace it with a symbol outline.
         let d = tempfile::tempdir().unwrap();
         let mut src = String::from("fn alpha() {\n");
-        for _ in 0..1400 {
+        for _ in 0..2400 {
             src.push_str("    let _ = 1;\n");
         }
         src.push_str("}\nfn beta() {}\n");
@@ -2058,13 +2062,13 @@ mod tests {
             page1.content
         );
         assert!(
-            page1.content.contains("Showing lines 1-900") && page1.content.contains("offset=901"),
-            "1403-line file must paginate at 900 lines: {}",
+            page1.content.contains("Showing lines 1-2000") && page1.content.contains("offset=2001"),
+            "2403-line file must paginate at 2000 lines: {}",
             page1.content
         );
 
         let page2 = ReadFileTool::default()
-            .execute(r#"{"file_path":"big.rs","offset":901}"#, &ctx(d.path()))
+            .execute(r#"{"file_path":"big.rs","offset":2001}"#, &ctx(d.path()))
             .await;
         assert!(!page2.is_error, "{}", page2.content);
         assert!(
@@ -2189,7 +2193,7 @@ mod tests {
     #[tokio::test]
     async fn large_file_paginates_without_continuation_json() {
         let d = tempfile::tempdir().unwrap();
-        let text = (1..=1800)
+        let text = (1..=2800)
             .map(|n| format!("line_{n}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2202,26 +2206,27 @@ mod tests {
         assert!(!r.is_error, "{}", r.content);
         assert!(
             r.content
-                .contains("Showing lines 1-900 | Remaining: 901-1800")
-                && r.content.contains("offset=901"),
+                .contains("Showing lines 1-2000 | Remaining: 2001-2800")
+                && r.content.contains("offset=2001"),
             "{}",
             r.content
         );
         assert!(!r.content.contains("read_file("), "{}", r.content);
         assert!(r.content.contains("1→line_1"), "{}", r.content);
-        assert!(r.content.contains("900→line_900"), "{}", r.content);
-        assert!(!r.content.contains("line_901"), "{}", r.content);
+        assert!(r.content.contains("2000→line_2000"), "{}", r.content);
+        assert!(!r.content.contains("line_2001"), "{}", r.content);
 
         // Read second page to EOF
         let r2 = ReadFileTool::default()
             .execute(
-                r#"{"file_path":"giant.txt","offset":901,"limit":900}"#,
+                r#"{"file_path":"giant.txt","offset":2001,"limit":900}"#,
                 &ctx(d.path()),
             )
             .await;
         assert!(!r2.is_error, "{}", r2.content);
         assert!(
-            r2.content.contains("Showing lines 901-1800 | End of file."),
+            r2.content
+                .contains("Showing lines 2001-2800 | End of file."),
             "{}",
             r2.content
         );
@@ -2305,20 +2310,20 @@ mod tests {
 
     #[test]
     fn ci_check_keywords_and_constants_integrity() {
-        assert_eq!(READ_LIMIT_DEFAULT, 900);
-        assert_eq!(ARTIFACT_READ_LIMIT_DEFAULT, 250);
+        assert_eq!(READ_LIMIT_DEFAULT, 2000);
+        assert_eq!(ARTIFACT_READ_LIMIT_DEFAULT, 500);
         assert_eq!(READ_UPWARD_DEFAULT, 25);
         assert_eq!(READ_DOWNWARD_DEFAULT, 75);
         assert_eq!(READ_BYTE_BUDGET, 50 * 1024);
-        assert_eq!(ARTIFACT_READ_BYTE_BUDGET, 24 * 1024);
+        assert_eq!(ARTIFACT_READ_BYTE_BUDGET, 48 * 1024);
 
         let tool = ReadFileTool::default();
         let schema = tool.parameters_schema();
         let schema_str = serde_json::to_string(&schema).unwrap();
 
         let keywords = [
-            "900",
-            "250",
+            "2000",
+            "500",
             "25",
             "75",
             "ignores offset/limit",
@@ -2383,10 +2388,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artifact_read_uses_compact_250_lines_and_24kib_budget() {
+    async fn artifact_read_uses_compact_500_lines_and_48kib_budget() {
         let d = tempfile::tempdir().unwrap();
         let store = Arc::new(ArtifactStore::new(d.path()));
-        let text = (1..=600)
+        let text = (1..=700)
             .map(|n| format!("artifact_line_{n}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2398,13 +2403,13 @@ mod tests {
         assert!(!r.is_error, "{}", r.content);
         assert!(
             r.content
-                .contains("Showing lines 1-250 | Remaining: 251-600"),
-            "artifact:// must use compact 250-line default page: {}",
+                .contains("Showing lines 1-500 | Remaining: 501-700"),
+            "artifact:// must use 500-line default page: {}",
             r.content
         );
         assert!(
             r.content.len() <= ARTIFACT_READ_BYTE_BUDGET + 256,
-            "artifact:// page must stay within 24 KiB budget"
+            "artifact:// page must stay within 48 KiB budget"
         );
     }
 
@@ -2798,7 +2803,7 @@ mod tests {
     #[tokio::test]
     async fn read_page_scales_for_small_windows_and_caps_at_256k_plus() {
         let d = tempfile::tempdir().unwrap();
-        let long_file = (1..=950)
+        let long_file = (1..=2100)
             .map(|i| format!("line_{i:04}_padding_text"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2807,25 +2812,25 @@ mod tests {
         let shared_win = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(64_000));
         let tool = ReadFileTool::default().with_shared_context_window(shared_win.clone());
 
-        // 64K window -> default 600 lines
+        // 64K window -> default 1350 lines
         let r64 = tool.execute(r#"{"path":"big.txt"}"#, &ctx(d.path())).await;
         assert!(!r64.is_error);
         assert!(
-            r64.content.contains("Showing lines 1-600"),
+            r64.content.contains("Showing lines 1-1350"),
             "{}",
             r64.content
         );
-        assert!(r64.content.contains("offset=601"));
+        assert!(r64.content.contains("offset=1351"));
 
-        // Hot-switch to 1M -> capped at 900 lines (sweet spot ceiling)
+        // Hot-switch to 1M -> capped at 2000 lines
         shared_win.store(1_000_000, std::sync::atomic::Ordering::Release);
         let r1m = tool.execute(r#"{"path":"big.txt"}"#, &ctx(d.path())).await;
         assert!(!r1m.is_error);
         assert!(
-            r1m.content.contains("Showing lines 1-900"),
+            r1m.content.contains("Showing lines 1-2000"),
             "{}",
             r1m.content
         );
-        assert!(r1m.content.contains("offset=901"));
+        assert!(r1m.content.contains("offset=2001"));
     }
 }

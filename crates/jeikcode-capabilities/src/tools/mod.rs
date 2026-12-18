@@ -174,7 +174,15 @@ pub fn register_coding_tools_with_vision_bash_and_window(
     bash_runtime: Arc<BashRuntimeState>,
     context_window: Option<Arc<std::sync::atomic::AtomicU32>>,
 ) {
-    reg.register(Arc::new(ReadFileTool::new(vision)));
+    let mut read = ReadFileTool::new(vision);
+    let mut grep = GrepTool::new();
+    let mut glob = GlobTool::new();
+    if let Some(window) = &context_window {
+        read = read.with_shared_context_window(Arc::clone(window));
+        grep = grep.with_shared_context_window(Arc::clone(window));
+        glob = glob.with_shared_context_window(Arc::clone(window));
+    }
+    reg.register(Arc::new(read));
     reg.register(Arc::new(WriteFileTool));
     reg.register(Arc::new(EditFileTool));
     reg.register(Arc::new(BashTool::with_runtime_state_and_context_window(
@@ -187,8 +195,8 @@ pub fn register_coding_tools_with_vision_bash_and_window(
     reg.register(Arc::new(WaitTool::with_runtime_state(Arc::clone(
         &bash_runtime,
     ))));
-    reg.register(Arc::new(GrepTool::new()));
-    reg.register(Arc::new(GlobTool));
+    reg.register(Arc::new(grep));
+    reg.register(Arc::new(glob));
     reg.register(Arc::new(JeikcodeConfigTool::new()));
     // Single `todo_write` tool: accepts the full-list plan shape AND the incremental
     // `{action}` shape (merged — was a separate `todo` tool). One tool = no plan-vs-patch

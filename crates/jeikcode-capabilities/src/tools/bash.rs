@@ -205,12 +205,12 @@ impl Tool for BashTool {
                 "background": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Run the command as a background process (e.g. resident services such as npm, frontend servers, dev servers, daemon APIs). Observes the process for `settle_secs` to catch fast startup errors, then detaches and returns its PID and listening port. Omit this parameter for builds, tests, temporary tasks, or scheduled tasks with an expected duration."
+                    "description": "ONLY for long-lived resident services (servers, watchers, daemons). Do NOT set for builds, tests, typecheck, git, or one-shot commands."
                 },
                 "settle_secs": {
                     "type": "integer",
                     "default": 3,
-                    "description": "Initial startup grace window in seconds when background=true (default: 3). If the process crashes during this window (e.g. port already in use, missing dependencies), the error is returned immediately."
+                    "description": "Startup observation window in seconds, used only with background=true (default 3)."
                 },
                 "summary": {
                     "type": "string",
@@ -1926,7 +1926,10 @@ fn shell_tool_description(
     macro_rules! base {
         () => {
             "Run a shell command. Use for builds, tests, package management, Git operations, binaries, and process checks. \
-             Use `;` only when the next command must run even if the previous failed."
+             Use `;` only when the next command must run even if the previous failed. \
+             Long output is auto-folded to a head/tail preview with a recoverable artifact:// handle; \
+             do not pipe to head/tail/sed/grep just to cap size — rely on automatic folding and \
+             read artifact:// with keyword/offset when needed."
         };
     }
     macro_rules! hang_suffix {

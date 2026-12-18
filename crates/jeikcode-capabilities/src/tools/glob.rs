@@ -25,14 +25,50 @@ use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_RESULTS_CAP: usize = 2000;
 /// `glob` 单次返回字节软上限（16 KiB，防止超长路径列表灌爆上下文）。
-const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
-pub struct GlobTool;
+pub struct GlobTool {
+    context_window: Arc<AtomicU32>,
+}
+
+impl Default for GlobTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlobTool {
+    pub fn new() -> Self {
+        Self {
+            context_window: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    /// 绑定固定模型上下文窗口，动态计算 glob 输出字节上限。
+    pub fn with_context_window(self, context_window: u32) -> Self {
+        self.context_window.store(context_window, Ordering::Release);
+        self
+    }
+
+    /// 绑定由 runtime 共享的模型上下文窗口，热切换模型即时生效。
+    pub fn with_shared_context_window(mut self, context_window: Arc<AtomicU32>) -> Self {
+        self.context_window = context_window;
+        self
+    }
+
+    fn effective_output_bytes(&self) -> usize {
+        crate::tools::output_artifact::adaptive_tool_output_budgets(
+            self.context_window.load(Ordering::Acquire),
+        )
+        .glob_bytes
+    }
+}
 
 #[derive(Deserialize)]
 struct Args {
@@ -436,13 +472,14 @@ impl Tool for GlobTool {
                 if total > cap {
                     hits.truncate(cap);
                 }
-                // C4: 16 KiB 字节上限保护
+                // 动态窗口字节上限保护（随模型窗口缩放，上限 50 KiB）
+                let max_output_bytes = self.effective_output_bytes();
                 let mut shown_lines: Vec<String> = Vec::with_capacity(hits.len());
                 let mut byte_len = 0usize;
                 let mut byte_capped = false;
                 for line in hits {
                     if !shown_lines.is_empty()
-                        && byte_len + line.len() + 1 > MAX_OUTPUT_BYTES.saturating_sub(512)
+                        && byte_len + line.len() + 1 > max_output_bytes.saturating_sub(512)
                     {
                         byte_capped = true;
                         break;
@@ -873,7 +910,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("app")).unwrap();
         std::fs::write(d.path().join("app/build.gradle"), "").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(
                 r#"{"pattern":"**/*.java","path":"app/src/main/java"}"#,
                 &ctx(d.path()),
@@ -895,7 +932,7 @@ mod tests {
         std::fs::write(d.path().join("src/a.rs"), "").unwrap();
         std::fs::write(d.path().join("src/sub/b.rs"), "").unwrap();
         std::fs::write(d.path().join("src/c.txt"), "").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"**/*.rs"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -911,7 +948,7 @@ mod tests {
         std::fs::write(d.path().join("top.rs"), "").unwrap();
         std::fs::write(d.path().join("src/deep.rs"), "").unwrap();
         // Pattern with path separator (e.g. "src/*.rs") strictly matches that directory level
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"src/*.rs"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("src/deep.rs"), "{}", r.content);
@@ -926,7 +963,7 @@ mod tests {
     async fn no_match_reports_cleanly() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"**/*.zig"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -945,7 +982,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap(); // unrelated cwd, on a "different drive"
         let pattern = format!("{}/keystore/*", target.path().display());
         let args = serde_json::json!({ "pattern": pattern }).to_string();
-        let r = GlobTool.execute(&args, &ctx(work.path())).await;
+        let r = GlobTool::new().execute(&args, &ctx(work.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("screenshare.jks"), "{}", r.content);
     }
@@ -959,7 +996,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let pattern = format!("{}/**/*.jks", target.path().display());
         let args = serde_json::json!({ "pattern": pattern }).to_string();
-        let r = GlobTool.execute(&args, &ctx(work.path())).await;
+        let r = GlobTool::new().execute(&args, &ctx(work.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("screenshare.jks"), "{}", r.content);
     }
@@ -972,7 +1009,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let pattern = format!("{}/", target.path().display());
         let args = serde_json::json!({ "pattern": pattern }).to_string();
-        let r = GlobTool.execute(&args, &ctx(work.path())).await;
+        let r = GlobTool::new().execute(&args, &ctx(work.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("screenshare.jks"), "{}", r.content);
     }
@@ -983,7 +1020,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("target")).unwrap();
         std::fs::write(d.path().join("target/x.rs"), "").unwrap();
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"**/*.rs"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("keep.rs"), "{}", r.content);
@@ -1000,7 +1037,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(60));
         std::fs::write(&f_new, "new content").unwrap();
 
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"*.txt"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1030,7 +1067,7 @@ mod tests {
         std::fs::write(sub_scripts.join("other.txt"), "").unwrap();
 
         // 1. "*.sh" matches root, scripts/, and deep a/b/c/
-        let r1 = GlobTool
+        let r1 = GlobTool::new()
             .execute(r#"{"pattern":"*.sh"}"#, &ctx(d.path()))
             .await;
         assert!(!r1.is_error, "{}", r1.content);
@@ -1044,7 +1081,7 @@ mod tests {
         assert!(!r1.content.contains("other.txt"), "{}", r1.content);
 
         // 2. "*release*" matches release-self-update.sh in scripts/
-        let r2 = GlobTool
+        let r2 = GlobTool::new()
             .execute(r#"{"pattern":"*release*"}"#, &ctx(d.path()))
             .await;
         assert!(!r2.is_error, "{}", r2.content);
@@ -1056,7 +1093,7 @@ mod tests {
         assert!(!r2.content.contains("root.sh"), "{}", r2.content);
 
         // 3. Pattern with slash (e.g. "scripts/*.sh") preserves strict path matching
-        let r3 = GlobTool
+        let r3 = GlobTool::new()
             .execute(r#"{"pattern":"scripts/*.sh"}"#, &ctx(d.path()))
             .await;
         assert!(!r3.is_error, "{}", r3.content);
@@ -1079,21 +1116,21 @@ mod tests {
         std::fs::write(work.path().join(".hidden-notes"), "note\n").unwrap();
 
         // 1. Windows backslash matching
-        let r1 = GlobTool
+        let r1 = GlobTool::new()
             .execute(r#"{"pattern":"src\\components\\*.tsx"}"#, &ctx(work.path()))
             .await;
         assert!(!r1.is_error, "r1 failed: {}", r1.content);
         assert!(r1.content.contains("Chat.tsx"));
 
         // 2. Case-insensitive matching
-        let r2 = GlobTool
+        let r2 = GlobTool::new()
             .execute(r#"{"pattern":"src/**/*chat.tsx"}"#, &ctx(work.path()))
             .await;
         assert!(!r2.is_error, "r2 failed: {}", r2.content);
         assert!(r2.content.contains("Chat.tsx"));
 
         // 3. Hidden file matching
-        let r3 = GlobTool
+        let r3 = GlobTool::new()
             .execute(r#"{"pattern":".hidden*"}"#, &ctx(work.path()))
             .await;
         assert!(!r3.is_error, "r3 failed: {}", r3.content);
@@ -1114,7 +1151,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(work.path().join(".env.example"), "SECRET=1\n").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":".env*"}"#, &ctx(work.path()))
             .await;
         assert!(!r.is_error, "failed: {}", r.content);
@@ -1129,7 +1166,7 @@ mod tests {
     async fn path_pointing_at_file_explains_usage() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("event.rs"), "").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"*","path":"event.rs"}"#, &ctx(d.path()))
             .await;
         assert!(r.is_error, "{}", r.content);
@@ -1146,11 +1183,11 @@ mod tests {
     async fn case_sensitive_does_not_match_different_case() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("Chat.tsx"), "").unwrap();
-        let r_ci = GlobTool
+        let r_ci = GlobTool::new()
             .execute(r#"{"pattern":"chat.tsx"}"#, &ctx(d.path()))
             .await;
         assert!(r_ci.content.contains("Chat.tsx"), "{}", r_ci.content);
-        let r_cs = GlobTool
+        let r_cs = GlobTool::new()
             .execute(
                 r#"{"pattern":"chat.tsx","case_sensitive":true}"#,
                 &ctx(d.path()),
@@ -1169,7 +1206,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("src/sub")).unwrap();
         std::fs::write(d.path().join("src/a.rs"), "").unwrap();
-        let r_files = GlobTool
+        let r_files = GlobTool::new()
             .execute(r#"{"pattern":"src/**"}"#, &ctx(d.path()))
             .await;
         assert!(r_files.content.contains("src/a.rs"), "{}", r_files.content);
@@ -1178,7 +1215,7 @@ mod tests {
             "dirs omitted by default: {}",
             r_files.content
         );
-        let r_dirs = GlobTool
+        let r_dirs = GlobTool::new()
             .execute(
                 r#"{"pattern":"src/**","include_dirs":true}"#,
                 &ctx(d.path()),
@@ -1196,10 +1233,10 @@ mod tests {
         std::fs::create_dir_all(d.path().join("nested")).unwrap();
         std::fs::write(d.path().join("Cargo.toml"), "").unwrap();
         std::fs::write(d.path().join("nested/other.toml"), "").unwrap();
-        let bare = GlobTool
+        let bare = GlobTool::new()
             .execute(r#"{"pattern":"*.toml"}"#, &ctx(d.path()))
             .await;
-        let dotted = GlobTool
+        let dotted = GlobTool::new()
             .execute(r#"{"pattern":"./*.toml"}"#, &ctx(d.path()))
             .await;
         assert!(bare.content.contains("Cargo.toml"), "{}", bare.content);
@@ -1208,7 +1245,7 @@ mod tests {
         assert!(dotted.content.contains("other.toml"), "{}", dotted.content);
         std::fs::write(d.path().join("nested/deep.rs"), "").unwrap();
         std::fs::write(d.path().join("top.rs"), "").unwrap();
-        let scoped = GlobTool
+        let scoped = GlobTool::new()
             .execute(r#"{"pattern":"./nested/*.rs"}"#, &ctx(d.path()))
             .await;
         assert!(scoped.content.contains("deep.rs"), "{}", scoped.content);
@@ -1239,7 +1276,7 @@ mod tests {
         std::fs::write(d.path().join("App/bin/x64/Release/junk.js"), "").unwrap();
         std::fs::write(d.path().join("obj/junk.js"), "").unwrap();
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"**/*"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1271,14 +1308,14 @@ mod tests {
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
 
         // N4: 默认遵循 `.gitignore`（滤掉 secret.txt 与 .jeik/），普通有命中搜索不扫描 .jeikcode_store
-        let r = GlobTool.execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
+        let r = GlobTool::new().execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("keep.rs"), "{}", r.content);
         assert!(!r.content.contains("secret.txt"), "{}", r.content);
         assert!(!r.content.contains("noise.md"), "{}", r.content);
 
         // N4②: 显式指向 `.jeikcode_store` 或主遍历 0 命中时自动触达上传附件目录
-        let store_direct = GlobTool
+        let store_direct = GlobTool::new()
             .execute(
                 r#"{"pattern":"*","path":".jeikcode_store"}"#,
                 &ctx(d.path()),
@@ -1290,7 +1327,7 @@ mod tests {
             store_direct.content
         );
 
-        let zero_hit_fallback = GlobTool
+        let zero_hit_fallback = GlobTool::new()
             .execute(r#"{"pattern":"notes.md"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1300,7 +1337,7 @@ mod tests {
         );
 
         // 显式指向忽略目录 `.jeik` 或传 `include_ignored=true` 自动穿透
-        let explicit_jeik = GlobTool
+        let explicit_jeik = GlobTool::new()
             .execute(r#"{"pattern":"*.md","path":".jeik"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1309,7 +1346,7 @@ mod tests {
             explicit_jeik.content
         );
 
-        let with_ignored = GlobTool
+        let with_ignored = GlobTool::new()
             .execute(r#"{"pattern":"*","include_ignored":true}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1322,7 +1359,7 @@ mod tests {
     #[tokio::test]
     async fn anti_blind_scan_defenses_schema_cancel_and_sensitive_badge() {
         // C4: 4 个业务参数 + priority（只读工具不再暴露 require_prior_success）
-        let schema = GlobTool.parameters_schema();
+        let schema = GlobTool::new().parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
@@ -1334,9 +1371,9 @@ mod tests {
         }
         assert!(props.get("require_prior_success").is_none());
         let priority_args = r#"{"pattern":"*.rs","priority":4}"#;
-        assert_eq!(GlobTool.execution_priority(priority_args), 4);
+        assert_eq!(GlobTool::new().execution_priority(priority_args), 4);
         assert!(
-            !GlobTool.require_prior_success(r#"{"pattern":"*.rs","require_prior_success":true}"#)
+            !GlobTool::new().require_prior_success(r#"{"pattern":"*.rs","require_prior_success":true}"#)
         );
 
         // N5②: HARD_SKIP_DIRS 冲突 0ms 快纠偏
@@ -1344,7 +1381,7 @@ mod tests {
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
         std::fs::write(d.path().join(".env"), "SECRET=1").unwrap();
         std::fs::write(d.path().join(".env.example"), "SECRET=demo").unwrap();
-        let conflict = GlobTool
+        let conflict = GlobTool::new()
             .execute(r#"{"pattern":"**/.jeikcode/sessions/*"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1354,7 +1391,7 @@ mod tests {
         );
 
         // N4④: 命中 `.env.example` 时末尾仍附无路径泄露的敏感下限计数角标
-        let env_hits = GlobTool
+        let env_hits = GlobTool::new()
             .execute(r#"{"pattern":".env*"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1394,7 +1431,7 @@ mod tests {
             !crate::tools::is_os_mega_root(&sibling, d.path()),
             "concrete subdirectory / sibling project must pass through"
         );
-        let mega_res = GlobTool
+        let mega_res = GlobTool::new()
             .execute(
                 &serde_json::json!({"pattern":"**/*.rs","path":home.to_string_lossy()}).to_string(),
                 &ctx(d.path()),
@@ -1411,7 +1448,7 @@ mod tests {
         // F5: 取消令牌立即中断
         let cancelled_ctx = ctx(d.path());
         cancelled_ctx.cancel.cancel();
-        let cancelled = GlobTool
+        let cancelled = GlobTool::new()
             .execute(r#"{"pattern":"*.rs"}"#, &cancelled_ctx)
             .await;
         assert!(
@@ -1428,7 +1465,7 @@ mod tests {
         std::fs::write(d.path().join("noise.txt"), "").unwrap();
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
 
-        let default = GlobTool.execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
+        let default = GlobTool::new().execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
         assert!(default.content.contains("keep.rs"), "{}", default.content);
         assert!(
             !default.content.contains("noise.txt"),
@@ -1436,7 +1473,7 @@ mod tests {
             default.content
         );
 
-        let unfiltered = GlobTool
+        let unfiltered = GlobTool::new()
             .execute(r#"{"pattern":"*","include_ignored":true}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1451,7 +1488,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("logs")).unwrap();
         std::fs::write(d.path().join("logs/app.log"), "").unwrap();
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"**/*.log"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1467,7 +1504,7 @@ mod tests {
         std::fs::write(d.path().join(".codegraphignore.graph"), ".env\n.env.*\n").unwrap();
         std::fs::write(d.path().join(".env.local"), "").unwrap();
 
-        let default = GlobTool
+        let default = GlobTool::new()
             .execute(r#"{"pattern":".env*"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1495,7 +1532,7 @@ mod tests {
             r#"{"pattern":".env*","show_sensitive":true}"#,
             r#"{"pattern":".env*","include_filtered_sensitive":true}"#,
         ] {
-            let attempt = GlobTool.execute(raw_args, &ctx(d.path())).await;
+            let attempt = GlobTool::new().execute(raw_args, &ctx(d.path())).await;
             assert!(
                 attempt.content.contains("No files matching")
                     && !attempt.content.contains(".env.local"),
@@ -1516,7 +1553,7 @@ mod tests {
         std::fs::write(d.path().join(".codegraphignore.graph"), ".ssh/\n").unwrap();
         std::fs::write(d.path().join("main.rs"), "").unwrap();
 
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"*.zig"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1592,7 +1629,7 @@ mod tests {
         std::fs::write(d.path().join("src/lib.rs"), "").unwrap();
 
         // 典型案例 1：LLM 防卫性转义通配符 \*.rs
-        let r1 = GlobTool
+        let r1 = GlobTool::new()
             .execute(r#"{"pattern":"\\*.rs"}"#, &ctx(d.path()))
             .await;
         assert!(!r1.is_error, "{}", r1.content);
@@ -1605,7 +1642,7 @@ mod tests {
 
         // 典型案例 2：LLM 防卫性转义点号 foo\.rs
         std::fs::write(d.path().join("main.ts"), "").unwrap();
-        let r2 = GlobTool
+        let r2 = GlobTool::new()
             .execute(r#"{"pattern":"main\\.ts"}"#, &ctx(d.path()))
             .await;
         assert!(!r2.is_error, "{}", r2.content);
@@ -1617,7 +1654,7 @@ mod tests {
 
         // 典型案例 3：LLM 防卫性转义 \*test\*
         std::fs::write(d.path().join("test_suite.py"), "").unwrap();
-        let r3 = GlobTool
+        let r3 = GlobTool::new()
             .execute(r#"{"pattern":"\\*test\\*"}"#, &ctx(d.path()))
             .await;
         assert!(!r3.is_error, "{}", r3.content);
@@ -1642,7 +1679,7 @@ mod tests {
             30
         );
 
-        let r = GlobTool
+        let r = GlobTool::new()
             .execute(r#"{"pattern":"*/package.json"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);

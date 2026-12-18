@@ -1502,6 +1502,10 @@ pub fn assemble(
             .with_optional_artifact_store(artifact_store.clone())
             .with_shared_context_window(Arc::clone(&parts.context_window)),
     ));
+    parts.registry.register(Arc::new(
+        jeikcode_capabilities::tools::GlobTool::new()
+            .with_shared_context_window(Arc::clone(&parts.context_window)),
+    ));
 
     // Must pass cfg.working_dir: the live/WebUI path never std::env::set_current_dir,
     // so falling back to process cwd leaves Block 1 stuck on the launch directory

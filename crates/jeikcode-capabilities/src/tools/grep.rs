@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_MAX_RESULTS: usize = 200;
 const DEFAULT_CONTEXT: usize = 0;
 const MAX_CONTEXT: usize = 10;
-const MAX_DISPLAY_LINE: usize = 1000;
+const DEFAULT_DISPLAY_LINE_CHARS: usize = 1000;
 /// Hard upper cap on `max_results` — bounds the in-memory result buffer even if a
 /// caller sends an enormous value.
 const MAX_RESULTS_CAP: usize = 10_000;
@@ -48,10 +48,10 @@ const MAX_RESULTS_CAP: usize = 10_000;
 /// per-line default.
 const MAX_LINE_BUF_BYTES: usize = 10 * 1024 * 1024;
 
-/// N3 自适应双模默认直通门槛（20 KiB，小窗 `<= 64K` 注入 16 KiB）。
-pub const DEFAULT_INLINE_OUTPUT_BYTES: usize = 20 * 1024;
-/// 单文件或显式 `context` 窗口模式的硬字节上限（40 KiB）。
-const MAX_OUTPUT_BYTES: usize = 40 * 1024;
+/// N3 自适应双模默认直通门槛（未知窗口按 256K 锚点：40 KiB；绑定窗口后动态）。
+pub const DEFAULT_INLINE_OUTPUT_BYTES: usize = 40 * 1024;
+/// 单文件或显式 `context` 窗口模式的硬字节上限（未知窗口按 256K 锚点：50 KiB）。
+const DEFAULT_HARD_OUTPUT_BYTES: usize = 50 * 1024;
 
 #[derive(Clone)]
 pub struct GrepTool {
@@ -116,6 +116,26 @@ impl GrepTool {
         }
         self.inline_budget_bytes
     }
+
+    fn effective_hard_budget_bytes(&self) -> usize {
+        if let Some(shared) = &self.shared_context_window {
+            return crate::tools::output_artifact::adaptive_tool_output_budgets(
+                shared.load(std::sync::atomic::Ordering::Acquire),
+            )
+            .grep_hard_bytes;
+        }
+        DEFAULT_HARD_OUTPUT_BYTES
+    }
+
+    fn effective_display_line_chars(&self) -> usize {
+        if let Some(shared) = &self.shared_context_window {
+            return crate::tools::output_artifact::adaptive_tool_output_budgets(
+                shared.load(std::sync::atomic::Ordering::Acquire),
+            )
+            .grep_line_chars;
+        }
+        DEFAULT_DISPLAY_LINE_CHARS
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -134,6 +154,8 @@ struct Args {
     path: Option<String>,
     #[serde(default, alias = "head_limit", deserialize_with = "lenient_usize")]
     max_results: Option<usize>,
+    #[serde(default, deserialize_with = "lenient_usize")]
+    offset: Option<usize>,
     #[serde(default, alias = "-C", deserialize_with = "lenient_usize")]
     context: Option<usize>,
     /// File-name glob (`*.rs`, `*.{ts,tsx}`, `src/**/*.go`). Ripgrep-style:
@@ -465,7 +487,12 @@ impl Tool for GrepTool {
                 "max_results": {
                     "type": "integer",
                     "default": 200,
-                    "description": "Maximum matching lines or files to return (default 200)."
+                    "description": "Maximum matching lines or files to return (default 200). Over-budget content becomes a file-distribution summary with an artifact:// handle."
+                },
+                "offset": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Skip N leading matches before returning results (default 0; use the next offset from the previous result)."
                 },
                 "is_regex": {
                     "type": "boolean",
@@ -514,10 +541,14 @@ impl Tool for GrepTool {
             }
         };
         let root_is_file = root_meta.is_file();
-        let max = a
+        let offset = a.offset.unwrap_or(0).min(MAX_RESULTS_CAP.saturating_sub(1));
+        let requested_max = a
             .max_results
             .unwrap_or(DEFAULT_MAX_RESULTS)
             .clamp(1, MAX_RESULTS_CAP);
+        let max = requested_max.saturating_add(offset).min(MAX_RESULTS_CAP);
+        let display_line_chars = self.effective_display_line_chars();
+        let hard_budget_bytes = self.effective_hard_budget_bytes();
         let context_lines = a.context.unwrap_or(DEFAULT_CONTEXT).min(MAX_CONTEXT);
         let before_ctx = context_lines;
         let after_ctx = context_lines;
@@ -643,6 +674,7 @@ impl Tool for GrepTool {
                 include_logs,
                 deadline,
                 Some(&cancel),
+                display_line_chars,
             );
 
             // 零额外交互静默自愈：若默认字面量搜索 0 匹配（lines 为空）且处于字面量模式（!explicit_regex），
@@ -678,6 +710,7 @@ impl Tool for GrepTool {
                                 include_logs,
                                 deadline,
                                 Some(&cancel),
+                                display_line_chars,
                             );
                             if !retry_res.0.is_empty() {
                                 result = retry_res;
@@ -709,6 +742,7 @@ impl Tool for GrepTool {
                             include_logs,
                             deadline,
                             Some(&cancel),
+                            display_line_chars,
                         );
                         if !retry_res.0.is_empty() {
                             result = retry_res;
@@ -761,6 +795,7 @@ impl Tool for GrepTool {
                             max,
                             output_mode,
                             file_matches: &mut file_matches,
+                            display_line_chars,
                         };
                         let _ = searcher.search_path(&initial_matcher, path, &mut sink);
                     }
@@ -966,8 +1001,16 @@ impl Tool for GrepTool {
                 }
                 ok(msg)
             }
-            Ok(((lines, matches, files, timed_out, walk_report), _)) => {
-                let truncated_by_max_results = (matches >= max).then_some(max);
+            Ok(((mut lines, matches, files, timed_out, walk_report), _)) => {
+                let collected_matches = matches;
+                let matches = collected_matches.saturating_sub(offset);
+                if offset > 0 {
+                    lines = match a.output_mode {
+                        OutputMode::Content => skip_grep_content_matches(&lines, offset),
+                        _ => lines.into_iter().skip(offset).collect(),
+                    };
+                }
+                let truncated_by_max_results = (collected_matches >= max).then_some(requested_max);
                 let completeness = ScanCompleteness::from_walk(
                     timed_out,
                     search_secs,
@@ -996,7 +1039,6 @@ impl Tool for GrepTool {
                 let adaptive_degrade = a.output_mode == OutputMode::Content
                     && !root_is_file
                     && full_out.len() > inline_budget_bytes;
-
                 let mut out = if adaptive_degrade {
                     render_adaptive_grep_summary(
                         &lines,
@@ -1010,10 +1052,10 @@ impl Tool for GrepTool {
                         self.artifact_store.as_deref(),
                     )
                 } else {
-                    let byte_overflow = full_out.len() > MAX_OUTPUT_BYTES;
+                    let byte_overflow = full_out.len() > hard_budget_bytes;
                     let hint = grep_overflow_hint(&GrepOverflow {
                         matches,
-                        max,
+                        max: requested_max,
                         lines: &lines,
                         mode: a.output_mode,
                         timed_out,
@@ -1064,7 +1106,8 @@ impl Tool for GrepTool {
                             .artifact_store
                             .as_deref()
                             .and_then(|s| s.put(full_out.as_bytes()).ok());
-                        let mut truncated = truncate_grep_output(&lines, a.output_mode, &hint);
+                        let mut truncated =
+                            truncate_grep_output(&lines, a.output_mode, &hint, hard_budget_bytes);
                         if !status_lines.is_empty() {
                             truncated = format!("{}\n{truncated}", status_lines.join("\n"));
                         }
@@ -1134,6 +1177,12 @@ impl Tool for GrepTool {
                         parts.join("\n")
                     }
                 };
+                if offset > 0 || truncated_by_max_results.is_some() {
+                    out.push_str(&format!(
+                        "\n[Paging: offset={offset}, returned {matches}; next offset={} with the same search args.]",
+                        offset + matches
+                    ));
+                }
                 if let Some(note) = recovered {
                     out = format!("{note}\n{out}");
                 }
@@ -1384,11 +1433,11 @@ fn grep_overflow_hint(o: &GrepOverflow<'_>) -> String {
     if o.byte_overflow {
         if file_count <= 1 {
             return format!(
-                "[Output exceeded 40KB in {first}. Next: grep(path=\"{first}\", max_results=50) or read(path=\"{first}\", keyword=\"...\", upward=20, downward=60); use output_mode=\"count\" to gauge volume.]{broad_scan}"
+                "[Output exceeded the byte budget in {first}. Next: grep(path=\"{first}\", max_results=50) or read(path=\"{first}\", keyword=\"...\", upward=20, downward=60); use output_mode=\"count\" to gauge volume.]{broad_scan}"
             );
         }
         return format!(
-            "[Output exceeded 40KB across {file_count} files. Next: switch output_mode to \"files_with_matches\" or \"count\", then grep one path at a time; remove -C context if not needed.]{broad_scan}"
+            "[Output exceeded the byte budget across {file_count} files. Next: switch output_mode to \"files_with_matches\" or \"count\", then grep one path at a time; remove -C context if not needed.]{broad_scan}"
         );
     }
 
@@ -1430,9 +1479,14 @@ fn grep_overflow_hint(o: &GrepOverflow<'_>) -> String {
     )
 }
 
-/// When content mode blows the 40KB display budget, return a file-list summary plus a
+/// When content mode blows the byte display budget, return a file-list summary plus a
 /// short prefix of matches. Raising `max_results` cannot increase this byte cap.
-fn truncate_grep_output(lines: &[String], mode: OutputMode, hint: &str) -> String {
+fn truncate_grep_output(
+    lines: &[String],
+    mode: OutputMode,
+    hint: &str,
+    max_bytes: usize,
+) -> String {
     let mut files: Vec<String> = Vec::new();
     for line in lines {
         if let Some(path) = grep_match_path(line) {
@@ -1443,7 +1497,8 @@ fn truncate_grep_output(lines: &[String], mode: OutputMode, hint: &str) -> Strin
     }
     let mut summary = if hint.is_empty() {
         format!(
-            "[Content exceeded 40KB ({} output lines across {} files).]\nFiles with matches:\n",
+            "[Content exceeded {}KiB ({} output lines across {} files).]\nFiles with matches:\n",
+            max_bytes / 1024,
             lines.len(),
             files.len()
         )
@@ -1462,7 +1517,7 @@ fn truncate_grep_output(lines: &[String], mode: OutputMode, hint: &str) -> Strin
         return summary;
     }
     summary.push_str("\nFirst matches (byte-capped):\n");
-    let budget = MAX_OUTPUT_BYTES.saturating_sub(summary.len().saturating_add(80));
+    let budget = max_bytes.saturating_sub(summary.len().saturating_add(80));
     let mut body = String::new();
     for line in lines {
         if body.len().saturating_add(line.len()).saturating_add(1) > budget {
@@ -1509,6 +1564,35 @@ fn grep_line_path_and_kind(line: &str) -> Option<(&str, bool)> {
 
 fn grep_match_path(line: &str) -> Option<&str> {
     grep_line_path_and_kind(line).map(|(p, _)| p)
+}
+
+/// Content mode 分页：跳过前 `offset` 个匹配行及其上下文，保留后续匹配与上下文。
+fn skip_grep_content_matches(lines: &[String], offset: usize) -> Vec<String> {
+    if offset == 0 {
+        return lines.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut seen_matches = 0usize;
+    let mut keeping = false;
+    for line in lines {
+        if line == "--" {
+            if keeping {
+                out.push(line.clone());
+            }
+            continue;
+        }
+        let is_match = grep_line_path_and_kind(line).is_some_and(|(_, is_ctx)| !is_ctx);
+        if is_match {
+            seen_matches += 1;
+            if seen_matches > offset {
+                keeping = true;
+            }
+        }
+        if keeping {
+            out.push(line.clone());
+        }
+    }
+    out
 }
 
 /// Returns (formatted match+context lines, match count, files searched). Stops once
@@ -1742,6 +1826,7 @@ fn search(
     include_logs: bool,
     deadline: Instant,
     cancel: Option<&tokio_util::sync::CancellationToken>,
+    display_line_chars: usize,
 ) -> (Vec<String>, usize, usize, bool, WalkReport) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -1827,6 +1912,7 @@ fn search(
                     max: local_budget,
                     output_mode,
                     file_matches: &mut file_matches,
+                    display_line_chars,
                 };
                 // io / binary / decode errors ⇒ skip the file (same as the old read failure).
                 let _ = searcher.search_path(matcher, path, &mut sink);
@@ -1898,12 +1984,12 @@ fn search(
 
 /// Render a raw line (bytes from the searcher) for display: strip the trailing line
 /// ending, lossily decode, and truncate an over-long (e.g. minified) line.
-fn render_line(bytes: &[u8]) -> String {
+fn render_line(bytes: &[u8], display_line_chars: usize) -> String {
     let cow = String::from_utf8_lossy(bytes);
     let line = cow.strip_suffix('\n').unwrap_or(&cow);
     let line = line.strip_suffix('\r').unwrap_or(line);
-    if line.chars().count() > MAX_DISPLAY_LINE {
-        line.chars().take(MAX_DISPLAY_LINE).collect::<String>() + "…"
+    if line.chars().count() > display_line_chars {
+        line.chars().take(display_line_chars).collect::<String>() + "…"
     } else {
         line.to_string()
     }
@@ -1920,6 +2006,7 @@ struct GrepSink<'a> {
     max: usize,
     output_mode: OutputMode,
     file_matches: &'a mut usize,
+    display_line_chars: usize,
 }
 
 impl<'a> Sink for GrepSink<'a> {
@@ -1939,8 +2026,11 @@ impl<'a> Sink for GrepSink<'a> {
             }
             OutputMode::Content => {
                 let n = mat.line_number().unwrap_or(0);
-                self.out
-                    .push(format!("{}:{n}:{}", self.rel, render_line(mat.bytes())));
+                self.out.push(format!(
+                    "{}:{n}:{}",
+                    self.rel,
+                    render_line(mat.bytes(), self.display_line_chars)
+                ));
                 *self.match_count += 1;
                 Ok(*self.match_count < self.max) // stop this file at the cap
             }
@@ -1950,8 +2040,11 @@ impl<'a> Sink for GrepSink<'a> {
     fn context(&mut self, _s: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, std::io::Error> {
         if self.output_mode == OutputMode::Content {
             let n = ctx.line_number().unwrap_or(0);
-            self.out
-                .push(format!("{}-{n}-{}", self.rel, render_line(ctx.bytes())));
+            self.out.push(format!(
+                "{}-{n}-{}",
+                self.rel,
+                render_line(ctx.bytes(), self.display_line_chars)
+            ));
         }
         Ok(true)
     }
@@ -1977,6 +2070,61 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    #[tokio::test]
+    async fn grep_offset_paginates_matches_with_next_hint() {
+        let d = tempfile::tempdir().unwrap();
+        let body = (1..=12)
+            .map(|i| format!("hit_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(d.path().join("a.txt"), body).unwrap();
+        let tool = GrepTool::new();
+
+        let r1 = tool
+            .execute(
+                r#"{"pattern":"hit_","path":"a.txt","max_results":4}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r1.is_error, "{}", r1.content);
+        assert!(
+            r1.content.contains("hit_1") && r1.content.contains("hit_4"),
+            "{}",
+            r1.content
+        );
+        assert!(!r1.content.contains("hit_5"), "{}", r1.content);
+        assert!(r1.content.contains("next offset=4"), "{}", r1.content);
+
+        let r2 = tool
+            .execute(
+                r#"{"pattern":"hit_","path":"a.txt","max_results":4,"offset":4}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r2.is_error, "{}", r2.content);
+        assert!(
+            r2.content.contains("hit_5") && r2.content.contains("hit_8"),
+            "{}",
+            r2.content
+        );
+        assert!(!r2.content.contains("hit_1"), "{}", r2.content);
+        assert!(!r2.content.contains("hit_9"), "{}", r2.content);
+        assert!(r2.content.contains("next offset=8"), "{}", r2.content);
+
+        let r3 = tool
+            .execute(
+                r#"{"pattern":"hit_","path":"a.txt","max_results":4,"offset":8}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r3.is_error, "{}", r3.content);
+        assert!(
+            r3.content.contains("hit_9") && r3.content.contains("hit_12"),
+            "{}",
+            r3.content
+        );
     }
 
     #[tokio::test]
@@ -3213,7 +3361,7 @@ mod tests {
             working_dir: None,
             search_secs: 20,
         });
-        assert!(byte.contains("40KB"), "{byte}");
+        assert!(byte.contains("byte budget"), "{byte}");
         assert!(byte.contains("include_ignored=true"), "{byte}");
         assert!(byte.contains("include_logs=true"), "{byte}");
 
@@ -3422,15 +3570,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_schema_9_params_and_adaptive_artifact_spill_over_20kib() {
-        // C5: 8 个业务参数 + priority，保留 is_regex（只读工具不再暴露 require_prior_success）
+    async fn grep_schema_10_params_and_adaptive_artifact_spill_over_20kib() {
+        // C5: 9 个业务参数 + priority，保留 is_regex（只读工具不再暴露 require_prior_success）
         let tool = GrepTool::new();
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
-            9,
-            "grep schema must expose 9 params: {props:?}"
+            10,
+            "grep schema must expose 10 params: {props:?}"
         );
         for k in [
             "pattern",
@@ -3439,6 +3587,7 @@ mod tests {
             "output_mode",
             "context",
             "max_results",
+            "offset",
             "is_regex",
             "include_ignored",
             "priority",

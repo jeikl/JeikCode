@@ -211,27 +211,36 @@ fn touch_mtime(path: &std::path::Path) {
 /// 65 KiB and opts out via `never_truncate_result()`, so a default page is not
 /// folded into fetch_output. Configurable per instance via
 /// [`ArtifactMiddleware::with_threshold_bytes`]; `0` disables compression.
-/// 基于模型有效输入预算的连续自适应输出预算：
-/// - `general_fold_bytes` 与 `read`（`< 256K`）随窗口连续平滑缩放；
-/// - `terminal_fold_bytes`（`bash`）与 `grep_inline_bytes` 保留旧版 `16 / 20 KiB` 规则；
-/// - `read` 在 `256K` 及以上封顶保持 `900 行 / 50 KiB`。
+/// 基于模型有效输入预算的连续自适应输出预算（任意窗口）：
+/// - 锚点 `256K`（有效预算 `W = 236_000`）→ 40 KiB；`1M`（`W = 980_000`）→ 50 KiB 封顶；
+/// - 对数线性曲线适应任意窗口，小窗叠加 `0.8 × W` bytes 安全护栏（≈ 20% 上下文 token）；
+/// - `read` 在 `256K` 及以上封顶 `2000 行 / 50 KiB`；预览随阈值连续缩放。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdaptiveToolOutputBudgets {
-    /// L0 通用工具（含 `web_fetch`、`mcp__*` 等）单次直通/折叠门槛（字节，16 ~ 42 KiB）。
+    /// L0 通用工具（含 `web_fetch`、`mcp__*` 等）单次直通/折叠门槛（字节）。
     pub general_fold_bytes: usize,
-    /// 终端（`bash`）直通/折叠门槛（字节，保留旧版 `<=64K: 16 KiB`, `>64K: 20 KiB`）。
+    /// 终端（`bash`）直通/折叠门槛（字节）。
     pub terminal_fold_bytes: usize,
-    /// `grep` 目录 `content` 模式直通门槛（字节，保留旧版 `<=64K: 16 KiB`, `>64K: 20 KiB`）。
+    /// `grep` 目录 `content` 模式直通门槛（字节）。
     pub grep_inline_bytes: usize,
-    /// `read` 本地源码默认单页行数上限（`< 256K`: 500~850 行；`>= 256K`: 900 行）。
+    /// `grep` 单文件/显式 context 模式硬上限（字节，上限 50 KiB）。
+    pub grep_hard_bytes: usize,
+    /// `grep` 单行显示最大字符数（`>= 256K`: 1000；随窗口升至 2000）。
+    pub grep_line_chars: usize,
+    /// `glob` 输出字节上限（字节）。
+    pub glob_bytes: usize,
+    /// `read` 本地源码默认单页行数上限（`>= 256K`: 2000 行）。
     pub read_line_limit: usize,
-    /// `read` 本地源码单页字节上限（`< 256K`: 28~46 KiB；`>= 256K`: 50 KiB）。
+    /// `read` 本地源码单页字节上限（上限 50 KiB）。
     pub read_byte_budget: usize,
-}
-
-#[inline]
-fn round_even_kib(kib: f64) -> usize {
-    (((kib / 2.0).round() as isize).max(0) as usize) * 2
+    /// 折叠预览：成功态头部体字节。
+    pub preview_head_bytes: usize,
+    /// 折叠预览：成功态尾部字节。
+    pub preview_tail_bytes: usize,
+    /// 折叠预览：失败态头部字节（较小）。
+    pub preview_error_head_bytes: usize,
+    /// 折叠预览：失败态尾部字节（较大，完整保留堆栈）。
+    pub preview_tail_error_bytes: usize,
 }
 
 #[inline]
@@ -239,51 +248,66 @@ fn round_to_50(lines: f64) -> usize {
     (((lines / 50.0).round() as isize).max(0) as usize) * 50
 }
 
-/// 以 `256K`（扣 20K 输出预留后有效预算 `W = 236_000`）为基准锚点连续计算工具输出预算：
-/// - `context_window == 0` 未知窗口回退至 `256K` 默认基准；
-/// - `bash` 与 `grep` 保持旧版双档（`0 < win <= 64K` 为 `16 KiB`，其余 `20 KiB`）；
-/// - 通用 L0 按 `(W / 236_000)^0.35` 缩放在 `[16, 42] KiB`；
-/// - `read` 按 `min(1, (W / 236_000)^0.28)` 缩放在 `[500, 900]` 行 / `[28, 50] KiB`。
+/// 以 `256K`（有效预算 `W = 236_000`）为 40 KiB 锚点、`1M`（`W = 980_000`）为 50 KiB 封顶的
+/// 对数线性连续曲线（任意窗口）；小窗口叠加 `floor(0.8 × W / 1024)` KiB 安全护栏。
 pub fn adaptive_tool_output_budgets(context_window: u32) -> AdaptiveToolOutputBudgets {
     const ANCHOR_EFFECTIVE_BUDGET: f64 = 236_000.0;
+    const ONE_M_EFFECTIVE_BUDGET: f64 = 980_000.0;
     let effective_budget = if context_window == 0 {
         ANCHOR_EFFECTIVE_BUDGET
     } else {
         let reserve = 20_000u32.min(context_window / 4);
         (context_window.saturating_sub(reserve)) as f64
     };
-    let ratio = (effective_budget / ANCHOR_EFFECTIVE_BUDGET).max(0.0);
-    let l0_scale = ratio.powf(0.35);
-    let read_scale = ratio.powf(0.28).min(1.0);
+    let ratio = (effective_budget / ANCHOR_EFFECTIVE_BUDGET).max(1e-9);
+    let ln_span = (ONE_M_EFFECTIVE_BUDGET / ANCHOR_EFFECTIVE_BUDGET).ln();
+    let raw_core_kib = 40.0 + 10.0 * ratio.ln() / ln_span;
+    let raw_core_kib = raw_core_kib.round().clamp(2.0, 50.0) as usize;
+    let safety_kib = (((0.8 * effective_budget) / 1024.0).floor() as usize).max(2);
+    let core_kib = raw_core_kib.min(safety_kib).max(2);
 
-    let general_fold_bytes = round_even_kib(26.0 * l0_scale).clamp(16, 42) * 1024;
-    let legacy_tight = if context_window > 0 && context_window <= 64_000 {
-        16 * 1024
-    } else {
-        20 * 1024
-    };
-    let read_line_limit = round_to_50(900.0 * read_scale).clamp(500, 900);
-    let read_byte_budget = round_even_kib(50.0 * read_scale).clamp(28, 50) * 1024;
+    let general_fold_bytes = core_kib * 1024;
+    let terminal_fold_bytes = core_kib * 1024;
+    let grep_inline_bytes = core_kib * 1024;
+    let grep_hard_bytes = core_kib.saturating_add(10).min(50) * 1024;
+    let grep_line_chars =
+        (((1000.0 * ratio.powf(0.5)) / 100.0).round() * 100.0).clamp(500.0, 2000.0) as usize;
+    let glob_bytes = core_kib * 1024;
+
+    let read_scale = ratio.powf(0.25).min(1.0);
+    let read_line_limit = round_to_50(2000.0 * read_scale).clamp(200, 2000);
+    let read_byte_kib = ((50.0 * ratio.powf(0.10).min(1.0)).round() as usize).clamp(28, 50);
+    let read_byte_budget = read_byte_kib.min(safety_kib).max(2) * 1024;
+
+    // 预留 1 KiB 给 marker；成功态 40%/60%，失败态 25%/75%。
+    let preview_total_kib = core_kib.saturating_sub(1).max(2);
+    let preview_head_kib = ((preview_total_kib as f64) * 0.40).round() as usize;
+    let preview_tail_kib = preview_total_kib.saturating_sub(preview_head_kib);
+    let preview_error_head_kib = ((preview_total_kib as f64) * 0.25).round() as usize;
+    let preview_tail_error_kib = preview_total_kib.saturating_sub(preview_error_head_kib);
 
     AdaptiveToolOutputBudgets {
         general_fold_bytes,
-        terminal_fold_bytes: legacy_tight,
-        grep_inline_bytes: legacy_tight,
+        terminal_fold_bytes,
+        grep_inline_bytes,
+        grep_hard_bytes,
+        grep_line_chars,
+        glob_bytes,
         read_line_limit,
         read_byte_budget,
+        preview_head_bytes: preview_head_kib * 1024,
+        preview_tail_bytes: preview_tail_kib * 1024,
+        preview_error_head_bytes: preview_error_head_kib * 1024,
+        preview_tail_error_bytes: preview_tail_error_kib * 1024,
     }
 }
 
-/// 通用工具默认折叠门槛（对应未知/`256K` 默认锚点）。
-pub const THRESHOLD_BYTES: usize = 26 * 1024;
-/// 终端工具默认折叠门槛（20 KiB，小窗 `<= 64K` 为 16 KiB）。
-pub const TERMINAL_THRESHOLD_BYTES: usize = 20 * 1024;
+/// 通用工具默认折叠门槛（未知窗口按 256K 锚点：40 KiB）。
+pub const THRESHOLD_BYTES: usize = 40 * 1024;
+/// 终端工具默认折叠门槛（未知窗口按 256K 锚点：40 KiB）。
+pub const TERMINAL_THRESHOLD_BYTES: usize = 40 * 1024;
 /// MCP 工具默认折叠门槛（与通用工具自适应锚点对齐）。
-pub const MCP_THRESHOLD_BYTES: usize = 26 * 1024;
-/// 折叠后保留的头尾预览字节数：成功态 头 2 KiB + 尾 4 KiB；失败态 头 2 KiB + 尾 6 KiB（完整保堆栈）。
-const PREVIEW_HEAD_BYTES: usize = 2 * 1024;
-const PREVIEW_TAIL_BYTES: usize = 4 * 1024;
-const PREVIEW_TAIL_ERROR_BYTES: usize = 6 * 1024;
+pub const MCP_THRESHOLD_BYTES: usize = 40 * 1024;
 /// Stable marker substring embedded in a conversation-visible result when the complete
 /// tool output was replaced by an artifact-backed preview.
 pub const ARTIFACT_TRUNCATION_MARKER_PREFIX: &str = "section of output folded";
@@ -325,6 +349,8 @@ fn tail_start(s: &str, n: usize) -> usize {
 
 pub struct ArtifactMiddleware {
     store: Arc<ArtifactStore>,
+    /// 当前窗口预算快照（未绑定共享窗口时使用；绑定共享窗口时实时重算）。
+    budgets: AdaptiveToolOutputBudgets,
     /// Compression threshold for THIS instance. `0` disables compression.
     threshold_bytes: usize,
     /// Earlier line for terminal (shell) tools — their effective line is
@@ -349,8 +375,10 @@ pub struct ArtifactMiddleware {
 
 impl ArtifactMiddleware {
     pub fn new(store: Arc<ArtifactStore>) -> Self {
+        let budgets = adaptive_tool_output_budgets(0);
         Self {
             store,
+            budgets,
             threshold_bytes: THRESHOLD_BYTES,
             terminal_threshold_bytes: TERMINAL_THRESHOLD_BYTES,
             mcp_threshold_bytes: MCP_THRESHOLD_BYTES,
@@ -365,10 +393,18 @@ impl ArtifactMiddleware {
     /// 按模型配置窗口一次性应用自适应阈值（后续可再叠加显式覆盖）。
     pub fn with_context_window(mut self, context_window: u32) -> Self {
         let budgets = adaptive_tool_output_budgets(context_window);
+        self.budgets = budgets;
         self.threshold_bytes = budgets.general_fold_bytes;
         self.terminal_threshold_bytes = budgets.terminal_fold_bytes;
         self.mcp_threshold_bytes = budgets.general_fold_bytes;
         self
+    }
+
+    fn current_budgets(&self) -> AdaptiveToolOutputBudgets {
+        if let Some(shared) = &self.shared_context_window {
+            return adaptive_tool_output_budgets(shared.load(Ordering::Acquire));
+        }
+        self.budgets
     }
 
     /// 绑定由 runtime 共享的模型上下文窗口，在未配置显式 env 覆盖时实时响应运行期模型切换。
@@ -404,7 +440,7 @@ impl ArtifactMiddleware {
 
     fn effective_thresholds(&self) -> (usize, usize, usize) {
         if let Some(shared) = &self.shared_context_window {
-            let budgets = adaptive_tool_output_budgets(shared.load(Ordering::Acquire));
+            let budgets = self.current_budgets();
             (
                 self.threshold_override
                     .unwrap_or(budgets.general_fold_bytes),
@@ -440,14 +476,33 @@ impl ArtifactMiddleware {
         raw_for_store: &str,
         existing_artifact_id: Option<String>,
         is_failure: bool,
+        threshold_bytes: usize,
         batch_reason: Option<&str>,
     ) -> String {
-        let tail_budget = if is_failure {
-            PREVIEW_TAIL_ERROR_BYTES
+        let budgets = self.current_budgets();
+        let head_budget = if is_failure {
+            budgets.preview_error_head_bytes
         } else {
-            PREVIEW_TAIL_BYTES
+            budgets.preview_head_bytes
         };
-        let head_end = head_boundary(content, PREVIEW_HEAD_BYTES);
+        let tail_budget = if is_failure {
+            budgets.preview_tail_error_bytes
+        } else {
+            budgets.preview_tail_bytes
+        };
+        // 显式降低阈值（env/测试）时，预览总预算也按阈值收敛，预留 1 KiB marker；
+        // 防止大窗口预览（head+tail）反而大于小阈值导致折叠后体积变大或首尾重叠。
+        let preview_total = (head_budget + tail_budget)
+            .min(threshold_bytes.saturating_sub(1024))
+            .max(256);
+        let (head_budget, tail_budget) = if is_failure {
+            let head = ((preview_total as f64) * 0.25).round() as usize;
+            (head, preview_total.saturating_sub(head))
+        } else {
+            let head = ((preview_total as f64) * 0.40).round() as usize;
+            (head, preview_total.saturating_sub(head))
+        };
+        let head_end = head_boundary(content, head_budget);
         let tail_begin = tail_start(content, tail_budget);
         let head = &content[..head_end];
         let tail = &content[tail_begin..];
@@ -457,15 +512,19 @@ impl ArtifactMiddleware {
             ""
         };
         let elided_lines = elided_content.lines().count();
+        let total_lines = content.lines().count();
+        let total_bytes = raw_for_store.len();
         let reason_prefix = batch_reason.map(|r| format!("{r}: ")).unwrap_or_default();
 
         if (raw_for_store.len() as u64) > GLOBAL_MAX_CAPACITY {
             let position_desc = if !head.is_empty() && !tail.is_empty() {
                 format!(
-                    "{reason_prefix}Middle section of output folded ({elided_lines} lines elided)"
+                    "{reason_prefix}Middle section of output folded ({elided_lines} of {total_lines} lines elided, {total_bytes} bytes total)"
                 )
             } else {
-                format!("{reason_prefix}Subsequent section of output folded ({elided_lines} lines truncated)")
+                format!(
+                    "{reason_prefix}Subsequent section of output folded ({elided_lines} of {total_lines} lines truncated, {total_bytes} bytes total)"
+                )
             };
             let marker = format!(
                 "\n\n[{position_desc}. Full output unavailable (exceeds {GLOBAL_MAX_CAPACITY}-byte artifact ceiling).]\n\n"
@@ -478,22 +537,30 @@ impl ArtifactMiddleware {
         let marker = match artifact_id {
             Some(id) => {
                 let position_desc = if !head.is_empty() && !tail.is_empty() {
-                    format!("{reason_prefix}Middle section of output folded ({elided_lines} lines elided)")
+                    format!(
+                        "{reason_prefix}Middle section of output folded ({elided_lines} of {total_lines} lines elided, {total_bytes} bytes total)"
+                    )
                 } else {
-                    format!("{reason_prefix}Subsequent section of output folded ({elided_lines} lines truncated)")
+                    format!(
+                        "{reason_prefix}Subsequent section of output folded ({elided_lines} of {total_lines} lines truncated, {total_bytes} bytes total)"
+                    )
                 };
                 format!(
                     "\n\n[{position_desc}, saved as artifact {id}. \
 If current information is insufficient to resolve the issue, \
-call `read(path=\"artifact://{id}\", keyword=\"<keyword>\")` or `read(path=\"artifact://{id}\", offset=1, limit=250)` to inspect more. \
+call `read(path=\"artifact://{id}\", keyword=\"<keyword>\")` or `read(path=\"artifact://{id}\", offset=1, limit=500)` to inspect more. \
 Prefer keyword match over sequential reading to quickly retrieve target details.]\n\n"
                 )
             }
             None => {
                 let position_desc = if !head.is_empty() && !tail.is_empty() {
-                    format!("{reason_prefix}Middle section of output folded ({elided_lines} lines elided)")
+                    format!(
+                        "{reason_prefix}Middle section of output folded ({elided_lines} of {total_lines} lines elided, {total_bytes} bytes total)"
+                    )
                 } else {
-                    format!("{reason_prefix}Subsequent section of output folded ({elided_lines} lines truncated)")
+                    format!(
+                        "{reason_prefix}Subsequent section of output folded ({elided_lines} of {total_lines} lines truncated, {total_bytes} bytes total)"
+                    )
                 };
                 format!("\n\n[{position_desc}. Full output unavailable (could not be saved).]\n\n")
             }
@@ -583,6 +650,7 @@ impl jeikcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
             &raw_original,
             artifact_id,
             is_failure,
+            threshold,
             None,
         );
         crate::call_signals::record_result_size(&result.call_id, total, true);
@@ -931,16 +999,16 @@ mod tests {
     }
 
     /// Terminal tools (both `run_command` and its `bash` alias) compress at
-    /// `min(configured, 24 KiB)` — 30 KiB folds even with 64 KiB configured,
+    /// `min(configured, 40 KiB)` — 42 KiB folds even with 64 KiB configured,
     /// and the emitted handle resolves to the full text in the store.
     #[tokio::test]
-    async fn terminal_tool_compresses_at_the_24k_line() {
+    async fn terminal_tool_compresses_at_the_40k_line() {
         use jeikcode_kernel::middleware::ToolMiddleware;
         use jeikcode_kernel::tool::ToolResult;
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(super::ArtifactStore::new(dir.path()));
         let mw = super::ArtifactMiddleware::new(store.clone()).with_threshold_bytes(64 * 1024);
-        let mid = "m".repeat(30 * 1024);
+        let mid = "m".repeat(42 * 1024);
         for probe in [NamedProbe("run_command"), NamedProbe("bash")] {
             let mut r = ToolResult {
                 call_id: "c".into(),
@@ -953,7 +1021,7 @@ mod tests {
             mw.after(&mut r, Some(&probe)).await;
             assert!(
                 r.content.contains("section of output folded"),
-                "{} must compress above the 24 KiB terminal line",
+                "{} must compress above the 40 KiB terminal line",
                 probe.0
             );
             assert!(
@@ -1172,20 +1240,16 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_budgets_scale_continuously_with_legacy_terminal_and_grep() {
+    fn adaptive_budgets_scale_continuously_with_dynamic_terminal_and_grep() {
         let cases = [
-            (0u32, 26 * 1024, 20 * 1024, 20 * 1024, 900usize, 50 * 1024),
-            (32_000, 16 * 1024, 16 * 1024, 16 * 1024, 500, 28 * 1024),
-            (64_000, 16 * 1024, 16 * 1024, 16 * 1024, 600, 32 * 1024),
-            (100_000, 18 * 1024, 20 * 1024, 20 * 1024, 650, 36 * 1024),
-            (128_000, 20 * 1024, 20 * 1024, 20 * 1024, 700, 40 * 1024),
-            (200_000, 24 * 1024, 20 * 1024, 20 * 1024, 850, 46 * 1024),
-            (256_000, 26 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
-            (320_000, 28 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
-            (400_000, 30 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
-            (500_000, 34 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
-            (1_000_000, 42 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
-            (2_000_000, 42 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
+            (0u32, 40 * 1024, 40 * 1024, 40 * 1024, 2000usize, 50 * 1024),
+            (32_000, 18 * 1024, 18 * 1024, 18 * 1024, 1150, 18 * 1024),
+            (64_000, 29 * 1024, 29 * 1024, 29 * 1024, 1350, 37 * 1024),
+            (128_000, 35 * 1024, 35 * 1024, 35 * 1024, 1650, 46 * 1024),
+            (256_000, 40 * 1024, 40 * 1024, 40 * 1024, 2000, 50 * 1024),
+            (512_000, 45 * 1024, 45 * 1024, 45 * 1024, 2000, 50 * 1024),
+            (1_000_000, 50 * 1024, 50 * 1024, 50 * 1024, 2000, 50 * 1024),
+            (2_000_000, 50 * 1024, 50 * 1024, 50 * 1024, 2000, 50 * 1024),
         ];
         for (win, gen, term, grep, r_lines, r_bytes) in cases {
             let b = super::adaptive_tool_output_budgets(win);
@@ -1200,7 +1264,25 @@ mod tests {
                 (gen, term, grep, r_lines, r_bytes),
                 "unexpected budgets for context_window={win}"
             );
+            assert!(b.general_fold_bytes <= 50 * 1024);
         }
+        let b256 = super::adaptive_tool_output_budgets(256_000);
+        assert_eq!(b256.grep_hard_bytes, 50 * 1024);
+        assert_eq!(b256.glob_bytes, 40 * 1024);
+        assert_eq!(b256.grep_line_chars, 1000);
+        assert_eq!(b256.preview_head_bytes, 16 * 1024);
+        assert_eq!(b256.preview_tail_bytes, 23 * 1024);
+        assert_eq!(b256.preview_error_head_bytes, 10 * 1024);
+        assert_eq!(b256.preview_tail_error_bytes, 29 * 1024);
+        let b1m = super::adaptive_tool_output_budgets(1_000_000);
+        assert_eq!(b1m.grep_hard_bytes, 50 * 1024);
+        assert_eq!(b1m.grep_line_chars, 2000);
+        assert_eq!(b1m.preview_head_bytes, 20 * 1024);
+        assert_eq!(b1m.preview_tail_bytes, 29 * 1024);
+        assert_eq!(b1m.preview_tail_error_bytes, 37 * 1024);
+        let b8 = super::adaptive_tool_output_budgets(8_000);
+        assert_eq!(b8.general_fold_bytes, 4 * 1024);
+        assert_eq!(b8.read_byte_budget, 4 * 1024);
     }
 
     #[tokio::test]
@@ -1215,10 +1297,10 @@ mod tests {
         let shared = Arc::new(AtomicU32::new(64_000));
         let mw = super::ArtifactMiddleware::new(store).with_shared_context_window(shared.clone());
 
-        // 20 KiB: exceeds 64K general threshold (16 KiB) -> folded
+        // 30 KiB: exceeds 64K general threshold (29 KiB) -> folded
         let mut r1 = ToolResult {
             call_id: "c1".into(),
-            content: "A".repeat(20 * 1024),
+            content: "A".repeat(30 * 1024),
             is_error: false,
             images: vec![],
             exit_status: None,
@@ -1229,17 +1311,17 @@ mod tests {
             .content
             .contains(super::ARTIFACT_TRUNCATION_MARKER_PREFIX));
 
-        // Hot-switch window to 1M (general threshold 42 KiB): 20 KiB passes through
+        // Hot-switch window to 1M (general threshold 50 KiB): 30 KiB passes through
         shared.store(1_000_000, Ordering::Release);
         let mut r2 = ToolResult {
             call_id: "c2".into(),
-            content: "B".repeat(20 * 1024),
+            content: "B".repeat(30 * 1024),
             is_error: false,
             images: vec![],
             exit_status: None,
             background_meta: None,
         };
         mw.after(&mut r2, None).await;
-        assert_eq!(r2.content.len(), 20 * 1024);
+        assert_eq!(r2.content.len(), 30 * 1024);
     }
 }
