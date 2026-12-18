@@ -464,8 +464,8 @@ const CONFIG_MUTATION_PREFIXES = [
   '/provider-accounts',
   '/config',
   '/api/config',
-  '/live/provider',
-  '/live/reasoning_effort',
+  '/chat/provider',
+  '/chat/reasoning_effort',
 ];
 
 export function invalidateCapabilitiesCache(): void {
@@ -998,7 +998,7 @@ export async function getSessionRequestParams(
 ): Promise<SessionRequestParams | Record<string, SessionRequestParams>> {
   const query = new URLSearchParams({ session_id: sessionId });
   if (provider) query.set('provider', provider);
-  const response = await apiFetch(`/live/session_request_params?${query.toString()}`, {
+  const response = await apiFetch(`/chat/session_request_params?${query.toString()}`, {
     headers: authHeaders(),
   });
   if (!response.ok) throw new Error(`get session request params failed: ${response.status}`);
@@ -1028,7 +1028,7 @@ export async function patchSessionRequestParams(
   provider: string,
   patch: SessionRequestParamsPatch,
 ): Promise<{ request_params: SessionRequestParams; queued?: boolean; deferred?: boolean }> {
-  const response = await apiFetch('/live/session_request_params', {
+  const response = await apiFetch('/chat/session_request_params', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ session_id: sessionId, provider, ...patch }),
@@ -3493,7 +3493,7 @@ export async function postLiveMcpTrust(
   workingDir?: string,
 ): Promise<{ ok: boolean; trusted?: boolean; reloaded?: boolean; deferred?: boolean; error?: string }> {
   const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : undefined;
-  const resp = await apiFetch('/live/mcp/trust', {
+  const resp = await apiFetch('/chat/mcp/trust', {
     method: 'POST',
     headers: cleanWd ? { 'Content-Type': 'application/json', ...authHeaders() } : authHeaders(),
     ...(cleanWd ? { body: JSON.stringify({ working_dir: cleanWd }) } : {}),
@@ -4738,7 +4738,7 @@ export async function postLiveProvider(
   provider: string,
   sessionId?: string | null,
 ): Promise<{ ok: boolean; activeTurn: boolean; queued: boolean; error?: string }> {
-  const resp = await apiFetch('/live/provider', {
+  const resp = await apiFetch('/chat/provider', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ provider, ...(sessionId ? { session_id: sessionId } : {}) }),
@@ -4886,7 +4886,7 @@ export async function postLiveReasoningEffort(
   clearThinkingBudget?: boolean,
   sessionId?: string | null,
 ): Promise<{ deferred?: boolean; queued?: boolean }> {
-  const resp = await apiFetch('/live/reasoning_effort', {
+  const resp = await apiFetch('/chat/reasoning_effort', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({
@@ -4952,7 +4952,7 @@ export async function postLiveUserInput(
   body: UserInputAnswer,
   sessionId?: string | null,
 ): Promise<UserInputSubmitResult> {
-  const resp = await apiFetch('/live/user-input', {
+  const resp = await apiFetch('/chat/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({

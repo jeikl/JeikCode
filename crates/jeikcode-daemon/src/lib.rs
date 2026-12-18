@@ -9437,36 +9437,6 @@ fn cors_layer() -> CorsLayer {
         .allow_credentials(true)
 }
 
-fn is_legacy_live_transport(path: &str) -> bool {
-    matches!(
-        path,
-        "/live" | "/live/message" | "/live/stop" | "/live/compact" | "/live/switch_session"
-    )
-}
-
-/// Mark the retired `/live` transport without breaking older clients. The
-/// current WebUI uses `/chat` + `/chat/watch`; these endpoints remain for an
-/// external compatibility window.
-async fn legacy_live_deprecation_middleware(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let path = req.uri().path().to_string();
-    let mut response = next.run(req).await;
-    if is_legacy_live_transport(&path) {
-        response.headers_mut().insert(
-            axum::http::header::HeaderName::from_static("deprecation"),
-            axum::http::HeaderValue::from_static("true"),
-        );
-        response.headers_mut().insert(
-            axum::http::header::HeaderName::from_static("link"),
-            axum::http::HeaderValue::from_static("</chat>; rel=\"successor-version\""),
-        );
-        tracing::warn!(path = %path, "deprecated /live transport used");
-    }
-    response
-}
-
 /// Middleware that updates `last_activity` timestamp on every request except
 /// GET /health and POST /shutdown (these should not prevent idle timeout).
 async fn activity_tracker_middleware(
@@ -28813,7 +28783,8 @@ async fn chat_permission(
 
 #[derive(Debug, serde::Deserialize)]
 struct ChatUserInputAnswerRequest {
-    session_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(flatten)]
     answer: live_api::UserInputAnswerReq,
 }
@@ -28830,28 +28801,39 @@ async fn chat_user_input(
         )
             .into_response();
     }
+    let session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+        .map(str::to_string);
+    let Some(session_id) = session_id else {
+        // Session-less legacy cards (bound hub runtime) keep working through
+        // the same canonical endpoint until they age out.
+        return live_api::live_user_input(State(state), Json(req.answer)).await;
+    };
     let request_id = req.answer.request_id;
     let value = req.answer.into_response_value();
     let fallback_value = value.clone();
     let accepted = state
         .pending_user_inputs
-        .deliver(&req.session_id, request_id, value);
+        .deliver(&session_id, request_id, value);
     if accepted {
         jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global().set_activity(
-            &req.session_id,
+            &session_id,
             jeikcode_coding::session_runtime_registry::RuntimeActivity::Running,
         );
         return Json(serde_json::json!({ "accepted": true })).into_response();
     }
-    if let Some(handle) = crate::native_live::existing_runner_handle(&req.session_id) {
+    if let Some(handle) = crate::native_live::existing_runner_handle(&session_id) {
         if handle.respond(request_id, fallback_value).await.is_ok() {
             let working_dir =
                 jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
-                    .lookup(&req.session_id)
+                    .lookup(&session_id.to_string())
                     .map(|entry| entry.working_dir)
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
             crate::native_live::publish_view_event_for_session(
-                &req.session_id,
+                &session_id,
                 &working_dir,
                 jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
                     request_id,
@@ -31841,6 +31823,23 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/chat/user-input",
             post(chat_user_input).layer(DefaultBodyLimit::max(USER_INPUT_BODY_LIMIT_BYTES)),
         )
+        // Canonical session control plane (replaces legacy /live/* handlers).
+        .route("/chat/provider", post(live_api::live_provider))
+        .route("/chat/reasoning_effort", post(live_api::live_reasoning_effort))
+        .route(
+            "/chat/session_request_params",
+            get(live_api::get_session_request_params)
+                .patch(live_api::patch_session_request_params),
+        )
+        .route("/chat/mcp/trust", post(live_api::live_mcp_trust))
+        .route("/chat/mode", post(live_api::live_mode))
+        .route("/chat/command", post(live_api::live_command))
+        .route("/chat/cancel", post(live_api::live_cancel))
+        .route("/chat/compact", post(live_api::live_compact))
+        .route(
+            "/chat/switch_session",
+            post(live_api::live_switch_session_endpoint),
+        )
         // OpenAI / Anthropic compatible surface (same token gate as /chat).
         .route("/v1/models", get(compat_api::openai_list_models))
         // Catch-all so public ids like `JeikCode/GLM-5.2` work (not only one path segment).
@@ -31873,39 +31872,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         // 远程访问状态（Tailscale 探测 + 绑定可达性 + 二维码）
         .route("/tunnel/status", get(get_tunnel_status))
-        // Live session API (阶段②)
-        .route("/live", get(live_api::live_stream))
-        .route(
-            "/live/message",
-            post(live_api::live_message)
-                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
-        )
-        .route("/live/stop", post(live_api::live_stop))
-        .route("/live/permission", post(live_api::live_permission))
-        .route(
-            "/live/user-input",
-            post(live_api::live_user_input)
-                .layer(DefaultBodyLimit::max(USER_INPUT_BODY_LIMIT_BYTES)),
-        )
-        .route("/live/provider", post(live_api::live_provider))
-        .route("/live/mode", post(live_api::live_mode))
-        .route("/live/cancel", post(live_api::live_cancel))
-        .route("/live/compact", post(live_api::live_compact))
-        .route("/live/command", post(live_api::live_command))
-        .route("/live/mcp/trust", post(live_api::live_mcp_trust))
+        // Legacy /live HTTP transport and /live/* control aliases are retired.
+        // The canonical control plane is /chat/* above; TUI/app bridge uses the
+        // in-process SessionRuntimeRegistry instead of HTTP /live.
         .route("/command", post(commands::run_command))
-        .route(
-            "/live/switch_session",
-            post(live_api::live_switch_session_endpoint),
-        )
-        .route(
-            "/live/reasoning_effort",
-            post(live_api::live_reasoning_effort),
-        )
-        .route(
-            "/live/session_request_params",
-            get(live_api::get_session_request_params).patch(live_api::patch_session_request_params),
-        )
         // Skills + user commands API
         .route("/skills", get(get_skills))
         .route("/api/skills", get(get_skills))
@@ -32077,9 +32047,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let app = public
         .merge(protected)
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn(
-            legacy_live_deprecation_middleware,
-        ))
         .layer(axum::middleware::from_fn(activity_tracker_middleware))
         .layer(axum::middleware::from_fn(add_noindex_header))
         .layer(axum::Extension(last_activity.clone()))
@@ -33933,7 +33900,7 @@ mod tests {
         let resp = chat_user_input(
             State(state),
             Json(ChatUserInputAnswerRequest {
-                session_id: "sess-cancelled".into(),
+                session_id: Some("sess-cancelled".into()),
                 answer: live_api::UserInputAnswerReq {
                     request_id: 77,
                     declined: true,
@@ -39590,35 +39557,6 @@ mod rewind_consistency_tests {
         assert!(!transcript.contains("\"turn_id\":1"));
         assert!(transcript.contains("\"turn_id\":2"));
         assert!(transcript.contains("\"turn_id\":3"));
-    }
-}
-
-#[cfg(test)]
-mod live_deprecation_tests {
-    use super::*;
-
-    #[test]
-    fn only_retired_live_transport_paths_are_marked() {
-        for path in [
-            "/live",
-            "/live/message",
-            "/live/stop",
-            "/live/compact",
-            "/live/switch_session",
-        ] {
-            assert!(is_legacy_live_transport(path), "{path}");
-        }
-        for path in [
-            "/live/provider",
-            "/live/mode",
-            "/live/reasoning_effort",
-            "/live/permission",
-            "/live/user-input",
-            "/chat",
-            "/chat/watch",
-        ] {
-            assert!(!is_legacy_live_transport(path), "{path}");
-        }
     }
 }
 

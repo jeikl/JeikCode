@@ -20,7 +20,7 @@ test('postLiveProvider scopes the runtime switch to the active session', async (
     await postLiveProvider('provider-b', 'session-1');
 
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, '/live/provider');
+    assert.equal(calls[0].url, '/chat/provider');
     assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
       provider: 'provider-b',
       session_id: 'session-1',
