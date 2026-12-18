@@ -1706,7 +1706,7 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.contextMaxWaitAria': 'أقصى مهلة انتظار بالثواني بعد تجاوز الحد الأقصى للضغط المسبق',
   'settings.contextPrecomputeOnlyBadge': 'يعمل في استراتيجية الضغط المسبق فقط',
   'settings.contextFreshKeepTitle': 'نسبة الحد الأدنى للجلسة الحديثة',
-  'settings.contextFreshKeepDesc': 'تُحفظ أحدث جولة مكتملة دائماً دون قيد؛ وإذا تجاوزت وحدها هذه النسبة يتوقف الرجوع للخلف، وإلا يستمر الرجوع حتى أول جولة تبلغ عندها نسبة الاحتفاظ التراكمية هذه القيمة على الأقل لتحديد حد الضغط',
+  'settings.contextFreshKeepDesc': 'يُحتفظ بأحدث جولة وفقاً لهذه النسبة؛ وإذا تجاوزت الجولة النشطة هذه النسبة تُقسَّم عند حدود الخطوات الآمنة مع الاحتفاظ دائماً بآخر خطوتين كاملتي الاقتران وتلخيص الخطوات الأقدم؛ وإلا يُستمر في الرجوع حتى أول جولة تبلغ عندها نسبة الاحتفاظ التراكمية هذا الحد على الأقل',
   'settings.contextFreshKeepAria': 'النسبة المئوية للحد الأدنى للجلسة الحديثة',
   'settings.contextPreviewTitle': 'معاينة القيم الفعالة حالياً',
   'settings.contextPreviewEffectiveBudget': 'بعد خصم احتياطي الإخراج {reserve} · الإدخال الفعلي {budget}',

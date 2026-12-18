@@ -1706,7 +1706,7 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.contextMaxWaitAria': '事前圧縮の最大水位超過後の最大待機タイムアウト時間（秒）',
   'settings.contextPrecomputeOnlyBadge': '事前圧縮ポリシー時のみ有効',
   'settings.contextFreshKeepTitle': '最新会話の最低保持割合',
-  'settings.contextFreshKeepDesc': '最新の完全ターンは無条件で保持します。最新ターン単独で設定値を超えている場合はそれ以上遡らず、下回る場合は累計保持割合が設定値以上となる最初のターンまで遡って圧縮境界とします',
+  'settings.contextFreshKeepDesc': '最新ターンはこの比率で保持します。現在のターン自体が設定値を超える場合は、ツール呼び出しのペアを壊さないステップ境界で分割し、最後の完全なペア 2 ステップを必ず保持してそれより前のステップを要約します。超えない場合は累計保持割合が設定値以上となる最初のターンまで遡ります',
   'settings.contextFreshKeepAria': '最新会話の最低保持割合パーセント',
   'settings.contextPreviewTitle': '適用パラメータのプレビュー',
   'settings.contextPreviewEffectiveBudget': '出力予約 {reserve} 控除後・有効入力 {budget}',

@@ -1720,7 +1720,7 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'settings.contextMaxWaitAria': 'Thời gian chờ tối đa (giây) sau khi vượt mức trần nén trước',
   'settings.contextPrecomputeOnlyBadge': 'Chỉ áp dụng cho chiến lược Nén trước',
   'settings.contextFreshKeepTitle': 'Tỷ lệ tối thiểu giữ hội thoại mới',
-  'settings.contextFreshKeepDesc': 'Lượt đầy đủ mới nhất luôn được giữ vô điều kiện; nếu bản thân lượt mới nhất đã vượt tỷ lệ này thì dừng lại, ngược lại tiếp tục lấy lùi về trước đến lượt đầu tiên đạt tỷ lệ giữ tích lũy ≥ mức đã đặt làm ranh giới nén',
+  'settings.contextFreshKeepDesc': 'Lượt mới nhất được giữ theo tỷ lệ này; nếu lượt hiện tại vượt quá mức đã đặt, nó sẽ được chia tại ranh giới bước an toàn (giữ cứng 2 bước ghép cặp hoàn chỉnh cuối cùng và tóm tắt các bước sớm hơn); nếu không, tiếp tục lấy lùi đến lượt đầu tiên đạt tỷ lệ giữ tích lũy ≥ mức đã đặt làm ranh giới nén',
   'settings.contextFreshKeepAria': 'Phần trăm tỷ lệ tối thiểu giữ hội thoại mới',
   'settings.contextPreviewTitle': 'Xem trước thông số hiệu lực',
   'settings.contextPreviewEffectiveBudget': 'Đã trừ {reserve} dự phòng đầu ra · đầu vào hiệu lực {budget}',

@@ -644,13 +644,9 @@ pub const AUTO_DRAIN_UTILIZATION: f32 = 0.88;
 const PROACTIVE_KEEP_TO_DRAIN_RATIO: f32 = 0.4;
 
 /// Fraction of the context window kept VERBATIM as recent turns when a drain
-/// summarizes old history — so a large-context model doesn't lose its recent
-/// working context to a terse summary (the "everything's gone, re-explain the
-/// task" complaint). Mirrors opencode's `preserve_recent_tokens` (~25% of usable,
-/// clamped). Keeping only the active turn (the old `keep=1` behavior) crushed
-/// ~all of a 1M-token session into a ≤16k summary; keeping ~25% turns a drain
-/// into a REDUCTION (e.g. 780k → ~266k) instead of a near-total wipe.
-const RECENT_KEEP_FRACTION: f32 = 0.25;
+/// summarizes old history. Default mirrors the `fresh_keep_ratio` config default
+/// (13%); callers that have the runtime config use `fresh_min(budget)` directly.
+const RECENT_KEEP_FRACTION: f64 = 0.13;
 /// Floor/ceiling on the verbatim-recent budget. MIN keeps the drain from being a
 /// no-op on tiny windows; MAX caps how much we retain on huge windows so a drain
 /// still meaningfully reduces context.
@@ -663,7 +659,7 @@ const MAX_RECENT_KEEP_TOKENS: usize = 256_000;
 /// (≥128k) the half-window cap never binds — the budget is `0.25 * window`.
 fn recent_keep_budget(ctx_window: u32) -> usize {
     let window = ctx_window as usize;
-    ((window as f32 * RECENT_KEEP_FRACTION) as usize)
+    ((window as f64 * RECENT_KEEP_FRACTION) as usize)
         .clamp(MIN_RECENT_KEEP_TOKENS, MAX_RECENT_KEEP_TOKENS)
         .min(window / 2)
 }
@@ -1279,14 +1275,23 @@ impl OverflowCompaction {
         archive: Option<&ArtifactStore>,
     ) -> (usize, Option<compaction_summary::GiantTurnSplitPlan>) {
         if !emergency && self.compaction_config.is_none() {
+            let fresh =
+                (rt.fresh_min(view.ctx_window) as usize).min((view.ctx_window as usize) / 2);
             let keep = if is_manual {
-                recent_keep_budget(view.ctx_window)
+                fresh
             } else {
-                self.keep_budget(view.ctx_window)
+                self.keep_budget(view.ctx_window).min(fresh)
             };
             let boundary = recent_keep_boundary(view.messages, keep, view.sacred_floor);
+            let active = complete_turn_starts(view.messages)
+                .last()
+                .copied()
+                .unwrap_or(view.sacred_floor)
+                .min(view.messages.len());
+            let active_tokens = compaction_summary::span_tokens(&view.messages[active..]);
             if boundary > view.sacred_floor
                 && span_has_non_anchor(&view.messages[view.sacred_floor..boundary])
+                && active_tokens <= keep
             {
                 return (boundary, None);
             }
@@ -1414,6 +1419,73 @@ impl OverflowCompaction {
             g.saved.clone()?
         };
 
+        // 换入时校验保留尾窗上限：超限时先对旧 step 工具输出存根（不改边界/不重摘要），
+        // 存根后仍超限或超过 swap_safe 才丢弃 sidecar 让常规步骤规划接管。
+        let tail_limit = rt_cfg.precompute_tail_limit(view.ctx_window) as usize;
+        let tail_tokens = compaction_summary::span_tokens(&view.messages[sc.drain_to..]);
+        let mut tail_rewrites: Vec<(usize, String)> = Vec::new();
+        if tail_tokens > tail_limit {
+            let stubs = self.stub_tail_old_steps(
+                view.messages,
+                sc.drain_to,
+                compaction_summary::GIANT_TURN_MIN_STEPS,
+                consume && self.archive.is_some(),
+            );
+            let mut projected_tail = tail_tokens;
+            for (idx, text) in &stubs {
+                if let Some(old_msg) = view.messages.get(*idx) {
+                    let old_tokens = old_msg.estimate_tokens_for_wire(true) as usize;
+                    let mut new_msg = old_msg.clone();
+                    new_msg.text = text.clone();
+                    let new_tokens = new_msg.estimate_tokens_for_wire(true) as usize;
+                    projected_tail = projected_tail
+                        .saturating_sub(old_tokens)
+                        .saturating_add(new_tokens);
+                }
+            }
+            let summary_est = Message::synthetic_user(&sc.summary).estimate_tokens() as usize;
+            let swap_safe = rt_cfg.swap_safe(view.ctx_window) as usize;
+            let can_rescue = !stubs.is_empty()
+                && projected_tail <= tail_limit
+                && (swap_safe == 0 || projected_tail.saturating_add(summary_est) < swap_safe);
+            if can_rescue {
+                tail_rewrites = stubs;
+            } else if consume {
+                tracing::warn!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "precompute_discarded",
+                    status = "discarded",
+                    reason = "tail_too_long",
+                    tail_tokens,
+                    tail_limit,
+                    projected_tail,
+                    artifact_id = sc.artifact_id.as_deref().unwrap_or("-"),
+                    "compaction precompute sidecar discarded"
+                );
+                compaction_precompute::purge_sidecar_and_unpin(
+                    self.precompute_path.as_deref(),
+                    sc.artifact_id.as_deref(),
+                    self.archive.as_deref(),
+                );
+                let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
+                g.held_discard_reason = Some("tail_too_long".to_string());
+                return None;
+            } else {
+                return None;
+            }
+        }
+        let mut rewrites = sc.intra_turn_rewrites.clone();
+        if !tail_rewrites.is_empty() {
+            let existing: HashSet<usize> = rewrites.iter().map(|(i, _)| *i).collect();
+            for (idx, text) in &tail_rewrites {
+                if !existing.contains(idx) {
+                    rewrites.push((*idx, text.clone()));
+                }
+            }
+            rewrites.sort_by_key(|(idx, _)| *idx);
+        }
+
         let final_summary = compaction_summary::append_runtime_work_sections_with_runtime(
             &sc.summary,
             self.session_id.as_deref(),
@@ -1450,6 +1522,9 @@ impl OverflowCompaction {
             used_tokens = view.used_tokens,
             ctx_window = view.ctx_window,
             drain_to = sc.drain_to,
+            tail_tokens,
+            tail_limit,
+            tail_stub_rewrites = tail_rewrites.len(),
             summary_mode = %metrics.summary_mode,
             cache_warm,
             summary_ms = sc.summary_ms,
@@ -1461,12 +1536,82 @@ impl OverflowCompaction {
             drain_from: view.sacred_floor,
             drain_to: sc.drain_to,
             summary: Some(final_summary),
-            rewrites: sc.intra_turn_rewrites,
+            rewrites,
             clear_images: Vec::new(),
             resume_note: None,
             metrics: Some(metrics),
             consumed_precompute: true,
         })
+    }
+
+    /// 对保留尾窗 `[drain_to..end)` 中除最后 `keep_full_steps` 个完整配对 step 之外的旧 step
+    /// 做工具输出头尾存根/脱脂；不移动 drain_to、不重写摘要。
+    fn stub_tail_old_steps(
+        &self,
+        msgs: &[Message],
+        drain_to: usize,
+        keep_full_steps: usize,
+        persist_artifacts: bool,
+    ) -> Vec<(usize, String)> {
+        if drain_to >= msgs.len() {
+            return Vec::new();
+        }
+        let points = compaction_summary::safe_step_split_points(msgs, drain_to, msgs.len());
+        let total = points.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let protect_pos = total.saturating_sub(keep_full_steps);
+        let Some(protect_start) = points.get(protect_pos).copied() else {
+            return Vec::new();
+        };
+        if protect_start <= drain_to {
+            return Vec::new();
+        }
+        let res = self.inner.plan_in_range(
+            msgs,
+            drain_to,
+            protect_start,
+            MIN_COLLAPSE_SIZE,
+            true,
+            false,
+            false,
+            persist_artifacts,
+        );
+        res.rewrites
+    }
+
+    /// 摘要/换入计划的保留尾巴若超过 fresh_target，则对尾窗内更早 step 的工具输出做存根。
+    fn apply_tail_stubs(
+        &self,
+        view: &CompactionView<'_>,
+        rt_cfg: &ContextCompactionRuntimeConfig,
+        plan: &mut CompactionPlan,
+    ) {
+        if plan.drain_to <= plan.drain_from || plan.drain_to >= view.messages.len() {
+            return;
+        }
+        let fresh = rt_cfg.fresh_min(view.ctx_window) as usize;
+        let tail_tokens = compaction_summary::span_tokens(&view.messages[plan.drain_to..]);
+        if tail_tokens <= fresh {
+            return;
+        }
+        let stubs = self.stub_tail_old_steps(
+            view.messages,
+            plan.drain_to,
+            compaction_summary::GIANT_TURN_MIN_STEPS,
+            self.archive.is_some(),
+        );
+        if stubs.is_empty() {
+            return;
+        }
+        let existing: HashSet<usize> = plan.rewrites.iter().map(|(i, _)| *i).collect();
+        for (idx, text) in stubs {
+            if idx >= plan.drain_to && !existing.contains(&idx) {
+                plan.rewrites.push((idx, text));
+            }
+        }
+        plan.rewrites.sort_by_key(|(idx, _)| *idx);
     }
 
     async fn summarize_for_view(
@@ -1736,7 +1881,7 @@ impl OverflowCompaction {
                     .unwrap_or_else(|e| e.into_inner())
                     .suppression
                     .suppression_label();
-                CompactionPlan {
+                let mut plan = CompactionPlan {
                     drain_from: floor,
                     drain_to,
                     summary: Some(summary_text),
@@ -1745,17 +1890,23 @@ impl OverflowCompaction {
                     resume_note: None,
                     metrics: Some(metrics),
                     consumed_precompute: false,
-                }
+                };
+                self.apply_tail_stubs(view, rt_cfg, &mut plan);
+                plan
             }
-            Ok(Err(compaction_summary::SummarizeFailure::NoProvider)) => CompactionPlan {
-                drain_from: floor,
-                drain_to,
-                summary: None,
-                rewrites: intra_rewrites,
-                clear_images: Vec::new(),
-                resume_note: None,
-                ..CompactionPlan::default()
-            },
+            Ok(Err(compaction_summary::SummarizeFailure::NoProvider)) => {
+                let mut plan = CompactionPlan {
+                    drain_from: floor,
+                    drain_to,
+                    summary: None,
+                    rewrites: intra_rewrites,
+                    clear_images: Vec::new(),
+                    resume_note: None,
+                    ..CompactionPlan::default()
+                };
+                self.apply_tail_stubs(view, rt_cfg, &mut plan);
+                plan
+            }
             Ok(Err(fail)) => {
                 // P1-2 / 抑制 / 失败回退：保持最近上下文并尽量做安全工具折叠（绝不盲目覆盖强保留）。
                 if matches!(fail, compaction_summary::SummarizeFailure::Cancelled) {
@@ -5634,14 +5785,14 @@ Dependencies verified.
 
     #[test]
     fn recent_keep_budget_scales_with_window_and_caps() {
-        assert_eq!(recent_keep_budget(1_000_000), 250_000, "1M → 25%");
-        assert_eq!(recent_keep_budget(128_000), 32_000, "128k → 25%");
+        assert_eq!(recent_keep_budget(1_000_000), 130_000, "1M → 13%");
+        assert_eq!(recent_keep_budget(128_000), 16_640, "128k → 13%");
         assert_eq!(
             recent_keep_budget(2_000_000),
             256_000,
             "huge window → MAX cap"
         );
-        // Tiny window: 0.25*8k=2k, MIN floors to 8k, half-window (4k) caps it back down.
+        // Tiny window: 0.13*8k=1k, MIN floors to 8k, half-window (4k) caps it back down.
         assert_eq!(
             recent_keep_budget(8_000),
             4_000,
@@ -5835,7 +5986,7 @@ Dependencies verified.
 
     #[tokio::test]
     async fn manual_compact_ignores_the_auto_threshold_keep_scaling() {
-        let chunk = |tag: &str| format!("{tag}: {}", "a".repeat(240_000));
+        let chunk = |tag: &str| format!("{tag}: {}", "a".repeat(80_000));
         let mut msgs = vec![Message::system("sys"), Message::user("initial")];
         for i in 1..=12 {
             msgs.push(Message::assistant(chunk(&format!("a{i}")), vec![]));
@@ -5861,7 +6012,7 @@ Dependencies verified.
             StubCompaction::default(),
             Some(Arc::new(StructuredCannedSummaryProvider)),
         )
-        .with_auto_drain_utilization(0.35);
+        .with_auto_drain_utilization(0.20);
         let default = OverflowCompaction::new(
             StubCompaction::default(),
             Some(Arc::new(StructuredCannedSummaryProvider)),
@@ -6725,6 +6876,78 @@ Dependencies verified.
     }
 
     #[test]
+    fn fresh_target_and_precompute_tail_limit_follow_ratio() {
+        let rt_cfg = ContextCompactionRuntimeConfig::default();
+        assert!((rt_cfg.fresh_keep_ratio - 0.13).abs() < 1e-6);
+        assert_eq!(rt_cfg.fresh_min(1_028_576), 133_714);
+        assert_eq!(rt_cfg.precompute_tail_limit(1_028_576), 200_571);
+    }
+
+    #[test]
+    fn active_turn_over_fresh_target_uses_step_split_below_half_mark() {
+        let rt_cfg = ContextCompactionRuntimeConfig::default();
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::user("old question"),
+            Message::assistant("old answer", vec![]),
+            Message::user("active turn"),
+        ];
+        for i in 1..=6 {
+            msgs.push(Message::assistant(
+                format!("step {i}"),
+                vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            msgs.push(Message::tool_result(
+                &format!("c{i}"),
+                &"X".repeat(16_000), // ~4K tokens/step
+                false,
+            ));
+        }
+        let floor = 2;
+        let (drain_to, giant) =
+            compaction_summary::resolve_drain_target(&msgs, floor, &rt_cfg, 100_000, false, None);
+        assert!(
+            giant.is_some(),
+            "active turn over fresh target must use tool-pair step split"
+        );
+        assert!(drain_to > floor && drain_to < msgs.len());
+        assert_ne!(msgs[drain_to].role, Role::Tool);
+    }
+
+    #[test]
+    fn stub_tail_old_steps_protects_last_two_paired_steps() {
+        let strat = OverflowCompaction::new(StubCompaction::default(), None);
+        let mut msgs = vec![Message::system("sys"), Message::user("active")];
+        for i in 1..=4 {
+            msgs.push(Message::assistant(
+                format!("step {i}"),
+                vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            msgs.push(Message::tool_result(
+                &format!("c{i}"),
+                &"Y".repeat(6_000),
+                false,
+            ));
+        }
+        let stubs =
+            strat.stub_tail_old_steps(&msgs, 2, compaction_summary::GIANT_TURN_MIN_STEPS, false);
+        let indices: Vec<usize> = stubs.iter().map(|(i, _)| *i).collect();
+        assert_eq!(
+            indices,
+            vec![3, 5],
+            "only the first two old steps are stubbed"
+        );
+    }
+
+    #[test]
     fn giant_turn_half_window_gate_and_ratio_step_split() {
         let rt_cfg = ContextCompactionRuntimeConfig::default();
         let mut msgs = vec![
@@ -6801,7 +7024,7 @@ Dependencies verified.
         ));
         msgs.push(Message::tool_result("b2", &"B".repeat(4_000), false));
 
-        // Step 3 (huge blocking tool output step ~25K tokens, must trigger P1.5 candidate slimming)
+        // Step 3 (huge blocking tool output step ~62.5K tokens, must trigger P1.5 candidate slimming)
         msgs.push(Message::assistant(
             "running large test suite",
             vec![ToolCall {
@@ -6810,7 +7033,7 @@ Dependencies verified.
                 arguments: "{}".into(),
             }],
         ));
-        msgs.push(Message::tool_result("b3", &"L".repeat(100_000), false));
+        msgs.push(Message::tool_result("b3", &"L".repeat(250_000), false));
 
         // Step 4 (final active step editing src/target.rs, ~2K tokens)
         msgs.push(Message::assistant(
@@ -6823,8 +7046,9 @@ Dependencies verified.
         ));
         msgs.push(Message::tool_result("e4", &"E".repeat(4_000), false));
 
-        // budget = 100_000 -> effective_keep = 25_000; Step 4(~2K) + raw Step 3(~25K) > 25K,
-        // so P1.5 slims Step 3 to artifact:// (~1.6K) and fits Step 3 + Step 4 (+ Step 2), leaving Step 1 drained.
+        // budget = 100_000, fresh_keep_ratio=0.13 -> effective_keep = 13_000, tail_ceiling = 45_000;
+        // the mandatory last 2 steps (Step 3 ~62.5K + Step 4 ~1K) exceed tail_ceiling, so P1.5 slims
+        // them to artifact:// stubs and greedy fill adds Step 2, leaving Step 1 drained.
         let split = compaction_summary::plan_giant_turn_step_split(
             &msgs,
             2,

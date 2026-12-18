@@ -1706,7 +1706,7 @@ export const fr: Record<keyof typeof en, string> = {
   'settings.contextMaxWaitAria': 'Délai d’attente maximal en secondes après dépassement du plafond de pré-compaction',
   'settings.contextPrecomputeOnlyBadge': 'Mode pré-compaction uniquement',
   'settings.contextFreshKeepTitle': 'Part minimale de session récente',
-  'settings.contextFreshKeepDesc': 'Le dernier tour complet est toujours conservé sans condition ; s’il dépasse déjà ce ratio, on ne remonte pas plus loin, sinon on remonte jusqu’au premier tour où la part cumulée atteint au moins ce ratio comme frontière de compaction',
+  'settings.contextFreshKeepDesc': 'Le dernier tour est conservé selon ce ratio ; si le tour actif le dépasse, il est découpé aux frontières d’étapes sûres pour les paires d’outils, les 2 dernières étapes complètes appariées étant toujours conservées et les étapes antérieures résumées ; sinon, on remonte jusqu’au premier tour dont la part cumulée atteint au moins ce ratio',
   'settings.contextFreshKeepAria': 'Pourcentage minimal de conservation de session récente',
   'settings.contextPreviewTitle': 'Aperçu des paramètres effectifs',
   'settings.contextPreviewEffectiveBudget': 'Hors réserve de sortie {reserve} · entrée utile {budget}',

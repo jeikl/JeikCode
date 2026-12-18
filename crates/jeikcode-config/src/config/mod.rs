@@ -92,7 +92,7 @@ pub struct CodingConfig {
     /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10，范围 `0~180`，仅 `precompute` 生效）。
     #[serde(default = "default_precompact_max_wait_secs")]
     pub precompact_max_wait_secs: u32,
-    /// 新鲜会话保底比例（默认 0.25，范围 `0.00～0.50` 且不高于 `max(0.10, compact_threshold - 0.10)`）。
+    /// 新鲜会话保底比例（默认 0.13，范围 `0.00～0.50` 且不高于 `max(0.10, compact_threshold - 0.10)`）。
     #[serde(default = "default_fresh_keep_ratio")]
     pub fresh_keep_ratio: f64,
     /// 多模态超限时的历史清理范围：`synthetic_only`（默认，只清理工具图）或 `all`（含用户图）。
@@ -537,7 +537,7 @@ pub const DEFAULT_PRECOMPACT_MAX_THRESHOLD: f64 = 0.95;
 pub const MAX_PRECOMPACT_MAX_THRESHOLD: f64 = 0.99;
 pub const DEFAULT_PRECOMPACT_MAX_WAIT_SECS: u32 = 10;
 pub const MAX_PRECOMPACT_MAX_WAIT_SECS: u32 = 180;
-pub const DEFAULT_FRESH_KEEP_RATIO: f64 = 0.25;
+pub const DEFAULT_FRESH_KEEP_RATIO: f64 = 0.13;
 pub const MAX_FRESH_KEEP_RATIO: f64 = 0.50;
 
 pub const DEFAULT_MAX_SINGLE_REQUEST_IMAGES: u32 = 10;

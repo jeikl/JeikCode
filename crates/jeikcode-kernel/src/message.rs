@@ -1969,7 +1969,7 @@ impl Default for ContextCompactionRuntimeConfig {
             precompact_lead_tokens: 0,
             precompact_max_threshold: 0.95,
             precompact_max_wait_secs: 10,
-            fresh_keep_ratio: 0.25,
+            fresh_keep_ratio: 0.13,
             image_clean_scope: ImageCleanScopeKind::SyntheticOnly,
             max_single_request_images: 10,
             max_history_images: 0,
@@ -2004,7 +2004,7 @@ impl ContextCompactionRuntimeConfig {
         let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
             round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
         } else {
-            0.25f32.min(max_fresh)
+            0.13f32.min(max_fresh)
         };
         let max_single_request_images = if self.max_single_request_images == 0 {
             10
@@ -2055,6 +2055,15 @@ impl ContextCompactionRuntimeConfig {
     /// 新鲜会话保底额度（tokens）：`floor(budget * fresh_keep_ratio)`。
     pub fn fresh_min(&self, budget: u32) -> u32 {
         ((budget as f64) * (self.fresh_keep_ratio as f64)).floor() as u32
+    }
+
+    /// 预压缩换入时允许保留的原文尾窗上限：
+    /// `max(fresh_min, min(floor(budget * 0.40), floor(fresh_min * 1.5)))`。
+    pub fn precompute_tail_limit(&self, budget: u32) -> u32 {
+        let fresh = self.fresh_min(budget);
+        let share = ((budget as f64) * 0.40).floor() as u32;
+        let growth = fresh.saturating_mul(3) / 2;
+        fresh.max(share.min(growth))
     }
 
     /// 半窗巨型单轮拆轮红线：`floor(min(budget * 0.50, watermark * 0.65))`。

@@ -1706,7 +1706,7 @@ export const es: Record<keyof typeof en, string> = {
   'settings.contextMaxWaitAria': 'Tiempo de espera máximo en segundos tras superar el umbral máximo de precompactación',
   'settings.contextPrecomputeOnlyBadge': 'Solo en estrategia Precompactación',
   'settings.contextFreshKeepTitle': 'Proporción mínima de sesión reciente',
-  'settings.contextFreshKeepDesc': 'El último turno completo se conserva siempre sin condiciones; si por sí solo ya supera este valor, se detiene la búsqueda hacia atrás; de lo contrario, se retrocede hasta el primer turno cuya proporción acumulada sea al menos este valor como límite de compactación',
+  'settings.contextFreshKeepDesc': 'El último turno se conserva según este ratio; si el turno activo lo supera, se divide en límites de paso seguros para el emparejamiento de herramientas, manteniendo siempre los últimos 2 pasos completos emparejados y resumiendo los pasos anteriores; si no, se retrocede hasta el primer turno cuyo ratio acumulado alcance al menos este valor',
   'settings.contextFreshKeepAria': 'Porcentaje mínimo de conservación de sesión reciente',
   'settings.contextPreviewTitle': 'Vista previa de parámetros efectivos',
   'settings.contextPreviewEffectiveBudget': 'Tras reserva de salida {reserve} · entrada útil {budget}',

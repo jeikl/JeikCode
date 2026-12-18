@@ -2859,7 +2859,7 @@ export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
   precompact_lead_tokens: 0,
   precompact_max_threshold: 0.95,
   precompact_max_wait_secs: 10,
-  fresh_keep_ratio: 0.25,
+  fresh_keep_ratio: 0.13,
   image_clean_scope: 'synthetic_only',
   max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
   max_history_images: DEFAULT_MAX_HISTORY_IMAGES,

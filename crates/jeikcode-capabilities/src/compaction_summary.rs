@@ -45,8 +45,8 @@ const CHUNK_MAX_DEPTH: u8 = 3;
 
 /// 巨型单轮步骤切分：尾窗按新鲜保底比例封顶 40%（确保单次至少腾出 60% 空间）。
 const GIANT_TURN_TAIL_CAP_RATIO: f32 = 0.40;
-/// 巨型单轮硬底线：仅硬保底最后 1 个完整工具配对步不断裂，其余全由 Token 预算弹性决定。
-const GIANT_TURN_MIN_STEPS: usize = 1;
+/// 巨型单轮硬底线：硬保底最后 2 个完整工具配对步不断裂，其余全由 Token 预算弹性决定。
+pub(super) const GIANT_TURN_MIN_STEPS: usize = 2;
 /// 巨型单轮尾窗倒装期间，允许局部轮内脱脂穿透阻塞大步骤的最大步数上限。
 const GIANT_TURN_MAX_SLIMMED_STEPS: usize = 2;
 /// `<active-edited-reads>` 单条活跃文件摘录上限与多文件总字符预算上限。
@@ -273,8 +273,8 @@ pub(super) fn plan_giant_turn_step_split(
     if !rt.is_precompute() || active_start >= msgs.len() {
         return None;
     }
-    let tail_cap = ((budget as f64) * (rt.fresh_keep_ratio.min(GIANT_TURN_TAIL_CAP_RATIO) as f64))
-        .floor() as usize;
+    let tail_cap = (rt.fresh_min(budget) as usize)
+        .min(((budget as f64) * (GIANT_TURN_TAIL_CAP_RATIO as f64)).floor() as usize);
     let tail_ceiling = rt.giant_turn_tail_ceiling(budget) as usize;
     plan_step_split_in_span(
         msgs,
@@ -311,8 +311,8 @@ pub(super) fn resolve_drain_target(
         rt.fresh_min(budget) as usize
     };
     let boundary = fresh_keep_boundary(msgs, fresh_min, tail_ceiling, floor);
-    let tail_cap = ((budget as f64) * (rt.fresh_keep_ratio.min(GIANT_TURN_TAIL_CAP_RATIO) as f64))
-        .floor() as usize;
+    let tail_cap =
+        fresh_min.min(((budget as f64) * (GIANT_TURN_TAIL_CAP_RATIO as f64)).floor() as usize);
 
     // 轨道 A：当前轮无前置旧轮可压、当前轮单独超半窗红线、或急诊模式下当前轮本身已撑爆尾窗硬顶。
     let active_tokens = span_tokens(&msgs[active_start..]);
@@ -323,7 +323,7 @@ pub(super) fn resolve_drain_target(
     } else {
         active_start <= floor
             || !span_has_non_anchor(&msgs[floor..active_start])
-            || active_tokens + 2_500 > rt.half_mark(budget) as usize
+            || active_tokens > fresh_min
     };
     if activate_current {
         let split_budget = if emergency { 0 } else { tail_cap };

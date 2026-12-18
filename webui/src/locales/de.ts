@@ -1706,7 +1706,7 @@ export const de: Record<keyof typeof en, string> = {
   'settings.contextMaxWaitAria': 'Maximale Wartezeit in Sekunden nach Überschreiten der Vorkomprimierungs-Obergrenze',
   'settings.contextPrecomputeOnlyBadge': 'Nur bei Vorkomprimierung aktiv',
   'settings.contextFreshKeepTitle': 'Mindestanteil frischer Sitzung',
-  'settings.contextFreshKeepDesc': 'Der neueste vollständige Zug bleibt immer bedingungslos erhalten; überschreitet er allein diesen Wert, wird nicht weiter zurückgegangen, andernfalls wird rückwärts bis zum ersten Zug gesammelt, bei dem der kumulierte Anteil mindestens diesem Wert entspricht',
+  'settings.contextFreshKeepDesc': 'Der neueste Zug wird nach diesem Anteil behalten; überschreitet der aktive Zug ihn selbst, wird er an sicheren Schrittgrenzen geteilt, wobei die letzten 2 vollständigen Werkzeugpaar-Schritte immer erhalten bleiben und frühere Schritte zusammengefasst werden; andernfalls wird rückwärts bis zum ersten Zug gesammelt, dessen kumulierter Anteil mindestens diesem Wert entspricht',
   'settings.contextFreshKeepAria': 'Prozentsatz des Mindestanteils frischer Sitzung',
   'settings.contextPreviewTitle': 'Vorschau wirksamer Parameter',
   'settings.contextPreviewEffectiveBudget': 'Abzgl. {reserve} Ausgabereserve · effektiver Eingang {budget}',

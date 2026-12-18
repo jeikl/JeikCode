@@ -1706,7 +1706,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.contextMaxWaitAria': '預壓縮最大壓縮水位超限後的最大等待逾時時間（秒）',
   'settings.contextPrecomputeOnlyBadge': '僅「預壓縮」策略生效',
   'settings.contextFreshKeepTitle': '新鮮會話保底比例',
-  'settings.contextFreshKeepDesc': '最新完整輪次會無條件保留；若最新輪次自身已超過設定值則不再往前取，未超過則繼續往前取，找到第一個累計保留比例 ≥ 設定值的完整輪次作為壓縮邊界以保留新鮮會話',
+  'settings.contextFreshKeepDesc': '最新完整輪次按此比例保留；若當前輪次本身超過設定值，會在不拆散工具呼叫配對的步驟邊界處切分，並硬保底最後 2 個完整配對步驟、摘要更早步驟；未超過則繼續往前取，找到第一個累計保留比例 ≥ 設定值的完整輪次作為壓縮邊界以保留新鮮會話',
   'settings.contextFreshKeepAria': '新鮮會話保底比例百分比',
   'settings.contextPreviewTitle': '目前生效參數預覽',
   'settings.contextPreviewEffectiveBudget': '已扣 {reserve} 安全輸出預留，有效輸入 {budget}',

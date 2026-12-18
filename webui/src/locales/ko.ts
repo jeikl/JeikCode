@@ -1706,7 +1706,7 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.contextMaxWaitAria': '사전 압축 최대 수위 초과 후 최대 대기 제한 시간(초)',
   'settings.contextPrecomputeOnlyBadge': '사전 압축 전략에서만 적용',
   'settings.contextFreshKeepTitle': '최신 세션 최소 보존 비율',
-  'settings.contextFreshKeepDesc': '최신 완전 턴은 무조건 보존합니다. 최신 턴 자체가 설정값을 넘으면 더 앞을 가져오지 않으며, 넘지 않으면 누적 보존 비율이 설정값 이상이 되는 첫 번째 턴까지 거슬러 올라가 압축 경계로 삼습니다',
+  'settings.contextFreshKeepDesc': '최신 턴은 이 비율로 보존합니다. 현재 턴 자체가 설정값을 초과하면 도구 호출 쌍을 깨지 않는 단계 경계에서 분할하고 마지막 완전한 쌍 2단계를 항상 보존하며 이전 단계는 요약합니다. 초과하지 않으면 누적 보존 비율이 설정값 이상이 되는 첫 번째 턴까지 거슬러 올라갑니다',
   'settings.contextFreshKeepAria': '최신 세션 최소 보존 비율 퍼센트',
   'settings.contextPreviewTitle': '적용 매개변수 미리보기',
   'settings.contextPreviewEffectiveBudget': '출력 여유 {reserve} 차감 · 유효 입력 {budget}',
