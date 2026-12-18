@@ -170,26 +170,25 @@ impl<W: Write + Send> RetainedRenderer<W> {
         if transient_rows > 0 {
             rows.extend_from_slice(&self.body_lines[display_total - transient_rows..display_total]);
         }
+        // Bottom-anchor the transcript in the body area: when a dock panel
+        // (todo / processes) collapses after a turn, body_height grows and
+        // the existing tail must hug the composer instead of leaving a blank
+        // gap between the last transcript row and the footer.
+        let painted = rows.len();
+        let row_offset = body_height.saturating_sub(painted);
         for (i, row) in rows.iter().enumerate() {
             let clipped = clip_cells_to_width(row, body_width);
-            self.screen.draw_row(i, 0, &clipped);
+            self.screen.draw_row(row_offset + i, 0, &clipped);
         }
-        // Clear any rows between the last painted body row and the body
-        // area boundary (body_height). When the footer shrinks (e.g. slash
-        // menu closes), body_height grows, but the number of body_lines
-        // may not fill the newly available space. Rows that were
-        // previously occupied by the taller footer (which contained CJK
-        // text from skill descriptions in the sub-mode menu) would retain
-        // stale content in `self.cells` — the next `render_diff` would
-        // compare that stale content against `prev_cells` (which has the
-        // same stale content from the older frame) and find no diff,
-        // leaving ghost CJK characters on screen.
-        let painted = rows.len();
-        if painted < body_height {
-            let blank_row = vec![Cell::blank(); w.min(body_width)];
-            for r in painted..body_height {
-                self.screen.draw_row(r, 0, &blank_row);
-            }
+        // Clear both the top padding (when the transcript is shorter than the
+        // body area) and any rows left over from a previously taller footer
+        // or a shrinking body projection.
+        let blank_row = vec![Cell::blank(); w.min(body_width)];
+        for r in 0..row_offset {
+            self.screen.draw_row(r, 0, &blank_row);
+        }
+        for r in (row_offset + painted)..body_height {
+            self.screen.draw_row(r, 0, &blank_row);
         }
     }
 
@@ -209,7 +208,11 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let footer_rows = self.current_footer_rows();
         let cap = h.saturating_sub(footer_rows);
         let visible_len = self.body_lines.len().saturating_sub(self.scrolled_off);
-        visible_len.min(cap) as u16
+        if visible_len == 0 {
+            0
+        } else {
+            cap as u16
+        }
     }
 
     /// 1-indexed row where the NEXT body emit would land. When the
@@ -266,6 +269,24 @@ impl<W: Write + Send> RetainedRenderer<W> {
         if cap == 0 {
             // Footer fills the entire viewport — no room for body.
             return;
+        }
+        let visible_before = self.body_lines.len().saturating_sub(self.scrolled_off);
+        if visible_before < cap && !self.force_physical_body_emit {
+            // The row fits in the bottom-anchored body area without native
+            // scrolling. Let the coalesced paint_frame re-anchor the whole
+            // transcript (and its top padding) in one diff.
+            self.body_screen_synced = false;
+            self.dirty = true;
+            return;
+        }
+        if !self.force_physical_body_emit && !self.body_screen_synced {
+            // An overflow LF scrolls whatever is physically on the terminal.
+            // Flush the bottom-anchored body projection first so the oldest
+            // visible content row — not a blank top padding row or an unpainted
+            // row — is promoted into native scrollback.
+            self.paint_frame();
+            self.flush_frame();
+            self.body_screen_synced = true;
         }
         // Live scrollback feed: when this push would put body_lines.len()
         // above the visible cap, the oldest currently-visible row must
@@ -466,6 +487,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 seq.push_str(&format!("\x1b[{};1H\x1b[K", row));
             }
             let _ = self.out.write_all(seq.as_bytes());
+            self.screen
+                .invalidate_rows_from(start.saturating_sub(1) as usize);
         }
         true
     }
@@ -546,6 +569,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[K"));
             }
             let _ = self.out.write_all(seq.as_bytes());
+            self.screen
+                .invalidate_rows_from(target.saturating_sub(1) as usize);
         }
         true
     }
@@ -779,6 +804,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     let _ = write!(seq, "\x1b[{};1H\x1b[K", row);
                 }
                 let _ = self.out.write_all(seq.as_bytes());
+                self.screen
+                    .invalidate_rows_from(start_row.saturating_sub(1) as usize);
             }
             // The CUP+EL above erased the inflight rows in place — the
             // committed rows should land in those exact slots. Without
@@ -848,7 +875,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
 
         let screen_w = self.screen.width() as usize;
         let screen_h = self.screen.height() as usize;
-        let n = self.body_lines.len().min(bottom);
+        let visible_len = self.body_lines.len().saturating_sub(self.scrolled_off);
+        let n = visible_len.min(bottom);
         if n == 0 {
             return;
         }
@@ -1256,6 +1284,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             bytes.extend_from_slice(cup.as_bytes());
         }
         let _ = self.out.write_all(&bytes);
+        self.body_screen_synced = true;
     }
 
     pub(super) fn build_prefixed_wrapped_rows(
@@ -1731,12 +1760,14 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let retained_rows: Vec<Vec<Cell>> = full_body[suffix_start..].to_vec();
 
         self.scrolled_off = 0;
+        self.force_physical_body_emit = true;
         for row in retained_rows {
             if self.next_body_emit_row() > 0 {
                 self.emit_body_line_inner(&row, 0);
             }
             self.body_lines.push(row);
         }
+        self.force_physical_body_emit = false;
 
         let visible_rows = self.body_lines.len().saturating_sub(self.scrolled_off);
         self.body_lines = full_body;

@@ -43,6 +43,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
             last_painted_footer_rows: 0,
             skip_body_scroll_count: 0,
             scrolled_off: 0,
+            force_physical_body_emit: false,
+            body_screen_synced: true,
             welcome_banner: None,
             welcome_tip_indices: None,
             welcome_line_count: 0,

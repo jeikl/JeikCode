@@ -782,6 +782,13 @@ pub struct RetainedRenderer<W: Write + Send> {
     /// region monotonically advance through `body_lines` regardless of
     /// tail mutations.
     scrolled_off: usize,
+    /// During bounded scrollback rebuilds we still need the legacy top-down
+    /// physical body emit so promoted rows land in native scrollback in order.
+    force_physical_body_emit: bool,
+    /// Whether the physical screen currently mirrors the retained body rows
+    /// (needed before an eager overflow LF when recent short pushes were only
+    /// queued for the coalesced cell-diff paint).
+    body_screen_synced: bool,
     /// Cached `(model, working_dir, chosen_pool_indices)` so resize rebuilds
     /// the SAME mascot + tips instead of re-rolling the random pick.
     welcome_banner: Option<(String, String, Vec<usize>)>,

@@ -271,6 +271,8 @@ pub enum Msg<'a> {
     ProviderPanelVisionNo,
     /// "Is this a reasoning / thinking model?"
     ProviderPanelFieldReasoningModel,
+    /// "Include reasoning history?" toggle label (shown for reasoning models).
+    ProviderPanelFieldReasoningHistory,
     /// "Reasoning effort" selector label (shown for reasoning models).
     ProviderPanelFieldReasoningEffort,
     /// Toggle label when reasoning_model is true.

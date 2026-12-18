@@ -249,6 +249,8 @@ enum ModelField {
     SupportsVision,
     /// Interactive: is this a reasoning model?
     ReasoningModel,
+    /// Interactive: echo reasoning history? (shown when `reasoning_model` is on).
+    ReasoningHistory,
     /// Interactive: thinking effort level (shown when `reasoning_model` is on).
     ReasoningEffort,
     MakeDefault,
@@ -259,6 +261,69 @@ enum ModelField {
 const REASONING_EFFORT_LEVELS: &[&str] = &[
     "", "off", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
+
+/// Pick the real effort level to preselect when the config leaves
+/// `reasoning_effort` unset (shown next to an "auto-recommended" note).
+fn recommended_reasoning_effort(model: &str, levels: Option<&[String]>) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    for level in ["max", "xhigh", "high", "medium", "low", "minimal", "off"] {
+        if lower.ends_with(&format!("-{level}"))
+            || lower.ends_with(&format!(":{level}"))
+            || lower.ends_with(&format!("({level})"))
+        {
+            return level.to_string();
+        }
+    }
+    if let Some(effort) = default_reasoning_effort_for(model) {
+        return effort;
+    }
+    let candidates: Vec<String> = levels
+        .filter(|levels| !levels.is_empty())
+        .map(|levels| levels.to_vec())
+        .unwrap_or_else(|| default_reasoning_levels_for(model));
+    for preferred in ["high", "medium", "low", "minimal", "xhigh", "max", "off"] {
+        if candidates
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case(preferred))
+        {
+            return preferred.to_string();
+        }
+    }
+    "high".to_string()
+}
+
+/// Whether the current account protocol / model auto-derives include-reasoning
+/// history (used as the "auto-recommended" default of the new toggle).
+fn recommended_reasoning_history(
+    config: &Config,
+    account_id: &str,
+    model: &str,
+    reasoning_model: bool,
+) -> bool {
+    use jeikcode_capabilities::provider::ReasoningPolicy;
+    let accounts = config.logical_accounts();
+    let Some(account) = accounts.get(account_id) else {
+        return false;
+    };
+    let preset = provider_preset::preset_or_compatible(&account.provider);
+    let protocol = preset.provider_type.wire();
+    let base_url = account
+        .base_url
+        .clone()
+        .or_else(|| preset.default_base_url.map(str::to_string))
+        .unwrap_or_default();
+    matches!(
+        ReasoningPolicy::resolve_for_protocol(
+            protocol,
+            Some(reasoning_model),
+            None,
+            None,
+            model,
+            &base_url,
+        ),
+        Ok(ReasoningPolicy::Include)
+    )
+}
 
 /// True iff adding a model to `account_id` should prompt for the provider's
 /// api_key: an account that has no explicit api_key yet. Filled once, stored
@@ -346,11 +411,15 @@ struct ModelForm {
     max_tokens_touched: bool,
     vision_touched: bool,
     reasoning_touched: bool,
+    reasoning_history_touched: bool,
+    reasoning_effort_touched: bool,
     /// Whether the model accepts image inputs (written as TOML `image_input`).
     supports_vision: bool,
     /// Whether the model is a reasoning model (written as TOML `reasoning_model`).
     reasoning_model: bool,
-    /// Chosen reasoning effort ("" = auto-recommended/default).
+    /// Whether to echo reasoning in history (`reasoning_history = include|exclude`).
+    reasoning_history: bool,
+    /// Chosen reasoning effort ("" / untouched = auto-recommended).
     reasoning_effort: String,
     make_default: bool,
     focus: ModelField,
@@ -395,10 +464,13 @@ impl ModelForm {
             max_tokens_touched: false,
             vision_touched: false,
             reasoning_touched: false,
+            reasoning_history_touched: false,
+            reasoning_effort_touched: false,
             // Opt-in: default off so pure-text models never send base64 by
             // accident. User Space-toggles on for multimodal gateways.
             supports_vision: false,
             reasoning_model: false,
+            reasoning_history: false,
             reasoning_effort: String::new(),
             make_default: true,
             focus: ModelField::Account,
@@ -443,8 +515,11 @@ impl ModelForm {
             max_tokens_touched: false,
             vision_touched: false,
             reasoning_touched: false,
+            reasoning_history_touched: m.reasoning_history.is_some(),
+            reasoning_effort_touched: m.reasoning_effort.is_some(),
             supports_vision,
             reasoning_model,
+            reasoning_history: m.reasoning_history.as_deref() == Some("include"),
             reasoning_effort: m.reasoning_effort.clone().unwrap_or_default(),
             make_default: config.effective_model_selection().as_deref() == Some(id),
             focus: ModelField::Model,
@@ -538,17 +613,42 @@ impl ModelForm {
         changed
     }
 
+    fn recommended_reasoning_effort(&self) -> String {
+        recommended_reasoning_effort(
+            &self.model,
+            self.capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.reasoning_levels.as_deref()),
+        )
+    }
+
+    fn effective_reasoning_effort(&self) -> String {
+        let value = self.reasoning_effort.trim();
+        if value.is_empty() || !self.reasoning_effort_touched {
+            self.recommended_reasoning_effort()
+        } else {
+            value.to_string()
+        }
+    }
+
     fn cycle_reasoning_effort(&mut self, forward: bool) {
-        let idx = REASONING_EFFORT_LEVELS
+        let levels: Vec<&str> = REASONING_EFFORT_LEVELS
             .iter()
-            .position(|level| *level == self.reasoning_effort)
+            .copied()
+            .filter(|level| !level.is_empty())
+            .collect();
+        let effective = self.effective_reasoning_effort();
+        let idx = levels
+            .iter()
+            .position(|level| *level == effective.as_str())
             .unwrap_or(0);
         let next = if forward {
-            (idx + 1) % REASONING_EFFORT_LEVELS.len()
+            (idx + 1) % levels.len()
         } else {
-            (idx + REASONING_EFFORT_LEVELS.len() - 1) % REASONING_EFFORT_LEVELS.len()
+            (idx + levels.len() - 1) % levels.len()
         };
-        self.reasoning_effort = REASONING_EFFORT_LEVELS[next].to_string();
+        self.reasoning_effort = levels[next].to_string();
+        self.reasoning_effort_touched = true;
     }
 
     fn capability_key(&self) -> String {
@@ -612,6 +712,9 @@ impl ModelForm {
             if let Some(reasoning) = capabilities.reasoning_model {
                 self.reasoning_model = reasoning;
             }
+        }
+        if !self.reasoning_effort_touched && !self.model.trim().is_empty() {
+            self.reasoning_effort = self.recommended_reasoning_effort();
         }
         if !self.fields().contains(&self.focus) {
             self.focus = ModelField::ReasoningModel;
@@ -769,6 +872,7 @@ impl ModelForm {
         v.push(ModelField::SupportsVision);
         v.push(ModelField::ReasoningModel);
         if self.reasoning_model {
+            v.push(ModelField::ReasoningHistory);
             v.push(ModelField::ReasoningEffort);
         }
         v.push(ModelField::MakeDefault);
@@ -922,6 +1026,7 @@ impl ProviderPanel {
                 | ModelField::MakeDefault
                 | ModelField::SupportsVision
                 | ModelField::ReasoningModel
+                | ModelField::ReasoningHistory
                 | ModelField::ReasoningEffort => {}
             },
             Mode::List => {
@@ -1394,10 +1499,9 @@ impl ProviderPanel {
             .ok()
             .filter(|max_tokens| *max_tokens > 0);
         let max_tokens_touched = form.max_tokens_touched;
-        let reasoning_effort_choice = {
-            let value = form.reasoning_effort.trim();
-            (!value.is_empty()).then(|| value.to_string())
-        };
+        let reasoning_effort_choice = form.effective_reasoning_effort();
+        let reasoning_history_touched = form.reasoning_history_touched;
+        let reasoning_history_value = form.reasoning_history;
         let recommended_reasoning_levels = form
             .capabilities
             .as_ref()
@@ -1411,7 +1515,6 @@ impl ProviderPanel {
         // gates never re-guess after save.
         let supports_vision = form.supports_vision;
         let reasoning_model = form.reasoning_model;
-        let persist_reasoning_history = form.edit_id.is_none() && reasoning_model;
         // VL tip: when image input is on, runtime skips VL and sends base64 to
         // this model. Capture whether a VL preprocessor is already configured so
         // the success notice can tell the user how to switch back.
@@ -1467,6 +1570,22 @@ impl ProviderPanel {
                     jeikcode_config::config::provider::default_context_window_for(wire)
                 });
 
+                let recommended_history = recommended_reasoning_history(
+                    persisted,
+                    &account_id,
+                    &model_name,
+                    reasoning_model,
+                );
+                let history_include = if reasoning_history_touched {
+                    reasoning_history_value
+                } else {
+                    recommended_history
+                };
+                let history_value = if history_include {
+                    "include"
+                } else {
+                    "exclude"
+                };
                 let selection_id = if let Some(id) = &edit_id {
                     // Edit in place — new-schema model or legacy provider.
                     let grok = model_name.to_ascii_lowercase().contains("grok");
@@ -1483,6 +1602,7 @@ impl ProviderPanel {
                         model.reasoning_model = Some(signed_thinking || reasoning_model);
                         if !(signed_thinking || reasoning_model) {
                             model.reasoning_effort = None;
+                            model.reasoning_history = None;
                         }
                         if signed_thinking || reasoning_model {
                             if model.reasoning_levels.as_ref().is_none_or(|l| l.is_empty()) {
@@ -1491,14 +1611,8 @@ impl ProviderPanel {
                                         || default_reasoning_levels_for(&model_name),
                                     ));
                             }
-                            if let Some(effort) = &reasoning_effort_choice {
-                                model.reasoning_effort = Some(effort.clone());
-                            } else if model.reasoning_effort.is_none() {
-                                model.reasoning_effort = default_reasoning_effort_for(&model_name);
-                            }
-                            if persist_reasoning_history {
-                                model.reasoning_history = Some("exclude".into());
-                            }
+                            model.reasoning_effort = Some(reasoning_effort_choice.clone());
+                            model.reasoning_history = Some(history_value.to_string());
                         }
                     } else if let Some(provider) = persisted.providers.get_mut(id) {
                         provider.model = model_name.clone();
@@ -1510,6 +1624,7 @@ impl ProviderPanel {
                         provider.reasoning_model = Some(signed_thinking || reasoning_model);
                         if !(signed_thinking || reasoning_model) {
                             provider.reasoning_effort = None;
+                            provider.reasoning_history = None;
                         }
                         if signed_thinking || reasoning_model {
                             if provider
@@ -1522,15 +1637,8 @@ impl ProviderPanel {
                                         || default_reasoning_levels_for(&model_name),
                                     ));
                             }
-                            if let Some(effort) = &reasoning_effort_choice {
-                                provider.reasoning_effort = Some(effort.clone());
-                            } else if provider.reasoning_effort.is_none() {
-                                provider.reasoning_effort =
-                                    default_reasoning_effort_for(&model_name);
-                            }
-                            if persist_reasoning_history {
-                                provider.reasoning_history = Some("exclude".into());
-                            }
+                            provider.reasoning_effort = Some(reasoning_effort_choice.clone());
+                            provider.reasoning_history = Some(history_value.to_string());
                         }
                     } else {
                         anyhow::bail!("model {id:?} changed; reopen /provider");
@@ -1559,15 +1667,9 @@ impl ProviderPanel {
                             capable_model: None,
                             thinking_type: None,
                             thinking_keep: None,
-                            reasoning_history: (signed_thinking || reasoning_model)
-                                .then(|| "exclude".to_string()),
-                            reasoning_effort: if persist_reasoning {
-                                reasoning_effort_choice
-                                    .clone()
-                                    .or_else(|| default_reasoning_effort_for(&model_name))
-                            } else {
-                                None
-                            },
+                            reasoning_history: persist_reasoning.then(|| history_value.to_string()),
+                            reasoning_effort: persist_reasoning
+                                .then(|| reasoning_effort_choice.clone()),
                             reasoning_levels: persist_reasoning.then(|| {
                                 recommended_reasoning_levels
                                     .clone()
@@ -1850,9 +1952,20 @@ impl Modal for ProviderPanel {
                 {
                     form.reasoning_model = !form.reasoning_model;
                     form.reasoning_touched = true;
-                    if !form.reasoning_model && form.focus == ModelField::ReasoningEffort {
+                    if !form.reasoning_model
+                        && matches!(
+                            form.focus,
+                            ModelField::ReasoningHistory | ModelField::ReasoningEffort
+                        )
+                    {
                         form.focus = ModelField::ReasoningModel;
                     }
+                }
+                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                    if form.focus == ModelField::ReasoningHistory =>
+                {
+                    form.reasoning_history = !form.reasoning_history;
+                    form.reasoning_history_touched = true;
                 }
                 KeyCode::Char(' ') if form.focus == ModelField::ReasoningEffort => {
                     form.cycle_reasoning_effort(true);
@@ -2482,15 +2595,43 @@ impl Modal for ProviderPanel {
                     form.focus == ModelField::ReasoningModel,
                 ));
                 if form.reasoning_model {
-                    let effort_label = if form.reasoning_effort.is_empty() {
-                        crate::i18n::t(crate::i18n::Msg::ProviderPanelDefaultValue).into_owned()
+                    let history_value = if form.reasoning_history_touched {
+                        form.reasoning_history
                     } else {
-                        form.reasoning_effort.clone()
+                        recommended_reasoning_history(
+                            &ctx.config,
+                            form.account_id(),
+                            &form.model,
+                            form.reasoning_model,
+                        )
+                    };
+                    let history_label = if history_value {
+                        crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionYes).into_owned()
+                    } else {
+                        crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionNo).into_owned()
+                    };
+                    let history = if form.reasoning_history_touched {
+                        history_label
+                    } else {
+                        format!("{}  ({})", history_label, capability_auto_label())
+                    };
+                    items.push(field_row(
+                        &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldReasoningHistory),
+                        history,
+                        form.focus == ModelField::ReasoningHistory,
+                    ));
+                    let effort_value = form.effective_reasoning_effort();
+                    let show_auto =
+                        form.reasoning_effort.trim().is_empty() || !form.reasoning_effort_touched;
+                    let auto_note = if show_auto {
+                        format!("  ({})", capability_auto_label())
+                    } else {
+                        String::new()
                     };
                     items.push(field_row(
                         &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldReasoningEffort),
                         format!(
-                            "‹ {effort_label} ›   ({})",
+                            "‹ {effort_value} ›{auto_note}   ({})",
                             crate::i18n::t(crate::i18n::Msg::ProviderPanelSwitchHint)
                         ),
                         form.focus == ModelField::ReasoningEffort,
@@ -2656,8 +2797,11 @@ mod tests {
             max_tokens_touched: false,
             vision_touched: false,
             reasoning_touched: false,
+            reasoning_history_touched: false,
+            reasoning_effort_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_history: false,
             reasoning_effort: String::new(),
             make_default: true,
             focus: ModelField::Account,
@@ -2716,8 +2860,11 @@ mod tests {
             max_tokens_touched: false,
             vision_touched: false,
             reasoning_touched: false,
+            reasoning_history_touched: false,
+            reasoning_effort_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_history: false,
             reasoning_effort: String::new(),
             make_default: true,
             focus: ModelField::Model,
@@ -2753,8 +2900,11 @@ mod tests {
             max_tokens_touched: false,
             vision_touched: false,
             reasoning_touched: false,
+            reasoning_history_touched: false,
+            reasoning_effort_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_history: false,
             reasoning_effort: String::new(),
             make_default: false,
             focus: ModelField::Model,
@@ -2794,8 +2944,11 @@ mod tests {
             max_tokens_touched: false,
             vision_touched: false,
             reasoning_touched: false,
+            reasoning_history_touched: false,
+            reasoning_effort_touched: false,
             supports_vision: false,
             reasoning_model: false,
+            reasoning_history: false,
             reasoning_effort: String::new(),
             make_default: false,
             focus: ModelField::Model,
@@ -3017,6 +3170,7 @@ mod tests {
         }))
         .unwrap();
         let mut form = ModelForm::new_add(&cfg, None).unwrap();
+        assert!(!form.fields().contains(&ModelField::ReasoningHistory));
         assert!(!form.fields().contains(&ModelField::ReasoningEffort));
         form.reasoning_model = true;
         let fields = form.fields();
@@ -3024,19 +3178,57 @@ mod tests {
             .iter()
             .position(|f| *f == ModelField::ReasoningModel)
             .expect("reasoning field");
-        assert_eq!(fields[pos + 1], ModelField::ReasoningEffort);
+        assert_eq!(fields[pos + 1], ModelField::ReasoningHistory);
+        assert_eq!(fields[pos + 2], ModelField::ReasoningEffort);
         assert_eq!(fields.last().copied(), Some(ModelField::MakeDefault));
-        assert_eq!(form.reasoning_effort, "");
-        form.cycle_reasoning_effort(true);
-        assert_eq!(form.reasoning_effort, "off");
-        form.cycle_reasoning_effort(false);
-        assert_eq!(form.reasoning_effort, "");
-        for expected in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        // Auto state shows a real recommended gear (high) rather than the
+        // literal "auto-recommended".
+        assert_eq!(form.effective_reasoning_effort(), "high");
+        assert!(!form.reasoning_effort_touched);
+        for expected in ["xhigh", "max", "off", "minimal", "low", "medium", "high"] {
             form.cycle_reasoning_effort(true);
             assert_eq!(form.reasoning_effort, expected);
+            assert!(form.reasoning_effort_touched);
         }
-        form.cycle_reasoning_effort(true);
-        assert_eq!(form.reasoning_effort, "");
+        form.cycle_reasoning_effort(false);
+        assert_eq!(form.reasoning_effort, "medium");
+    }
+
+    #[test]
+    fn recommended_reasoning_effort_uses_model_variant_and_levels() {
+        assert_eq!(
+            recommended_reasoning_effort("gemini-4-carbon-high", None),
+            "high"
+        );
+        assert_eq!(
+            recommended_reasoning_effort("deepseek/deepseek-v4.1-flash", None),
+            "high"
+        );
+        assert_eq!(
+            recommended_reasoning_effort(
+                "custom-model",
+                Some(&["low".to_string(), "medium".to_string()])
+            ),
+            "medium"
+        );
+    }
+
+    #[test]
+    fn recommended_reasoning_history_follows_protocol_auto_policy() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": {
+                "g": { "provider": "gemini", "api_key": "k" },
+                "o": { "provider": "openai", "api_key": "k" }
+            }
+        }))
+        .unwrap();
+        assert!(recommended_reasoning_history(
+            &cfg,
+            "g",
+            "gemini-2.5-pro",
+            true
+        ));
+        assert!(!recommended_reasoning_history(&cfg, "o", "gpt-4o", true));
     }
 
     #[test]

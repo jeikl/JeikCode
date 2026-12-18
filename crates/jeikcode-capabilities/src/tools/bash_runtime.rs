@@ -813,6 +813,48 @@ pub fn active_background_tasks_for_session(session_id: &str) -> Vec<ActiveBackgr
         .unwrap_or_default()
 }
 
+/// 解析当前进程中绑定到 `session_id` 的 `BashRuntimeState`（弱引用索引）。
+/// 供同一进程内 daemon/TUI 的 `/sessions/:id/tasks` 发现未进入 daemon
+/// 共享表的 runtime（例如 TUI 初始 CLI runtime）。
+pub fn session_runtime_state(session_id: &str) -> Option<Arc<BashRuntimeState>> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
+    let mut index = session_state_index()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    index.retain(|_, weak| weak.strong_count() > 0);
+    index.get(session_id).and_then(Weak::upgrade)
+}
+
+/// 在当前进程中按 `task_id` 查找绑定会话的 runtime 与活跃任务。
+pub fn find_session_runtime_owning_task(
+    task_id: &str,
+) -> Option<(String, Arc<BashRuntimeState>, Arc<LiveBash>)> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let states: Vec<(String, Arc<BashRuntimeState>)> = {
+        let mut index = session_state_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        index.retain(|_, weak| weak.strong_count() > 0);
+        index
+            .iter()
+            .filter_map(|(session_id, weak)| {
+                weak.upgrade().map(|state| (session_id.clone(), state))
+            })
+            .collect()
+    };
+    for (session_id, state) in states {
+        if let Some(live) = state.find_live_bash_by_task_id(target) {
+            return Some((session_id, state, live));
+        }
+    }
+    None
+}
+
 /// 级联终止指定会话登记的所有存活任务（供删会话/项目清理调用）。
 pub fn kill_by_session_id(session_id: &str) -> usize {
     with_bound_session_state(session_id, |state| state.kill_by_session_id(session_id)).unwrap_or(0)
@@ -1519,6 +1561,16 @@ mod tests {
         assert_eq!(prev2, 8);
         assert_eq!(total2, 9);
         assert_eq!(slice2, vec!["step 9"]);
+    }
+
+    #[test]
+    fn session_runtime_state_finds_bound_runtime_for_daemon_tasks_lookup() {
+        let state = Arc::new(BashRuntimeState::new());
+        state.bind_session("s-lookup-shared-runtime");
+        let found = session_runtime_state("s-lookup-shared-runtime")
+            .expect("bound runtime must be discoverable by session id");
+        assert!(Arc::ptr_eq(&state, &found));
+        assert!(session_runtime_state("s-lookup-missing").is_none());
     }
 
     #[test]

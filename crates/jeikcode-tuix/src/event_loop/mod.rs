@@ -8512,6 +8512,13 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         modal.draw(&app.buf, &app.state, &ctx, renderer);
                     }
                 }
+                if old_ids != new_ids {
+                    // TUI-owned foreground tasks promote/exit through the
+                    // process-local runtime; notify WebUI watchers to re-fetch
+                    // `/sessions/:id/tasks` even when no `/chat` projector saw
+                    // the transition.
+                    jeikcode_daemon::publish_tasks_changed(&ctx.current_session.id);
+                }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
                 if old_ids != new_ids || (idle && !new_ids.is_empty()) {
                     if idle {
@@ -8864,6 +8871,13 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     if let Some(modal) = app.active_modal.as_ref() {
                         modal.draw(&app.buf, &app.state, &ctx, renderer);
                     }
+                }
+                if old_ids != new_ids {
+                    // TUI-owned foreground tasks promote/exit through the
+                    // process-local runtime; notify WebUI watchers to re-fetch
+                    // `/sessions/:id/tasks` even when no `/chat` projector saw
+                    // the transition.
+                    jeikcode_daemon::publish_tasks_changed(&ctx.current_session.id);
                 }
                 let idle = matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none();
                 if old_ids != new_ids || (idle && !new_ids.is_empty()) {

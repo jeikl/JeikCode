@@ -140,6 +140,7 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
         Msg::ProviderPanelVisionYes,
         Msg::ProviderPanelVisionNo,
         Msg::ProviderPanelFieldReasoningModel,
+        Msg::ProviderPanelFieldReasoningHistory,
         Msg::ProviderPanelReasoningYes,
         Msg::ProviderPanelReasoningNo,
         Msg::ProviderPanelFieldMakeDefault,

@@ -5056,29 +5056,31 @@ fn retained_spinner_renders_as_body_row_flush_left() {
     r.flush_deferred();
     drain_into_vterm(&buf, &mut vterm);
 
-    // Append-only top-anchored: spinner is the only body row,
-    // sits at row 0; footer follows at rows 1..=4 (top_rule=1,
-    // middle=2, bot_rule=3, status=4).
-    let spinner_row = vterm.row_text(0);
+    // Bottom-anchored: spinner is the only body row, so it hugs the
+    // composer (the last row above the footer).
+    let spinner_row_idx = 24usize
+        .saturating_sub(r.current_footer_rows())
+        .saturating_sub(1);
+    let spinner_row = vterm.row_text(spinner_row_idx);
     assert!(
         spinner_row.contains("⠋") && spinner_row.contains("Thinking"),
-        "spinner not found on first body row (got {:?}):\n{}",
+        "spinner not found on bottom body row (got {:?}):\n{}",
         spinner_row,
         vterm.dump()
     );
     // Frame glyph at absolute col 0 — flush-left with body paragraphs.
     assert_eq!(
-        vterm.cell_at(0, 0).ch,
+        vterm.cell_at(spinner_row_idx, 0).ch,
         '⠋',
         "expected frame at col 0, found {:?}:\n{}",
-        vterm.cell_at(0, 0).ch,
+        vterm.cell_at(spinner_row_idx, 0).ch,
         vterm.dump()
     );
 
     // Footer no longer hosts the spinner — the top_rule row
     // (which USED to share a slot with the spinner) must be empty
     // of any spinner glyphs.
-    let top_rule_row = vterm.row_text(1);
+    let top_rule_row = vterm.row_text(spinner_row_idx + 1);
     assert!(
         !top_rule_row.contains("Thinking"),
         "footer row still carries spinner label: {:?}:\n{}",
@@ -7040,8 +7042,8 @@ fn footer_sticks_to_the_bottom_when_transcript_is_short() {
     let grid = vterm.dump();
     let footer_top = 24usize.saturating_sub(r.current_footer_rows());
     assert!(
-        vterm.row_text(0).contains("short reply"),
-        "body stays top-anchored:\n{grid}"
+        vterm.row_text(footer_top - 1).contains("short reply"),
+        "short body must stick to the bottom above the composer:\n{grid}"
     );
     assert!(
         vterm.row_text(footer_top + 1).contains("❯ hi"),
@@ -7051,10 +7053,10 @@ fn footer_sticks_to_the_bottom_when_transcript_is_short() {
         vterm.row_text(23).contains("~/project/jeikcode"),
         "status row must hug the bottom edge:\n{grid}"
     );
-    for row in 1..footer_top {
+    for row in 0..footer_top - 1 {
         assert!(
             vterm.row_text(row).trim().is_empty(),
-            "row {row} must be part of the blank gap above the docked composer:\n{grid}"
+            "row {row} must be part of the blank space above the bottom-anchored body:\n{grid}"
         );
     }
 }

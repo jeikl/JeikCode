@@ -7647,6 +7647,8 @@ mod todo_command_tests {
 
     #[test]
     fn reject_renders_cmd_custom_arg_required_error() {
+        let _g = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::En);
         // Trigger: user typed `/myreview` (Required) and pressed Enter
         // with no argument. Expected: exactly one UiLine::Error carrying
         // the CmdCustomArgRequired message, followed by a flush.

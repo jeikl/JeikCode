@@ -5841,7 +5841,7 @@ pub(crate) fn publish_global(event: GlobalWireEvent) {
 }
 
 /// 广播指定会话后台任务看板变更失效帧（仅传 session_id，禁止在 `/events` 中推送大段日志）。
-pub(crate) fn publish_tasks_changed(session_id: &str) {
+pub fn publish_tasks_changed(session_id: &str) {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return;
@@ -10028,15 +10028,21 @@ fn find_bash_runtime_for_session(
             .unwrap_or_else(|e| e.into_inner());
         guard.get(session_id).cloned()
     };
-    if local.is_some()
-        || Arc::ptr_eq(
-            &state.session_bash_runtimes,
-            kernel_runtime::shared_session_bash_runtimes(),
-        )
-    {
-        return local;
+    if let Some(runtime) = local {
+        return Some(runtime);
     }
-    kernel_runtime::peek_shared_bash_runtime(session_id)
+    if !Arc::ptr_eq(
+        &state.session_bash_runtimes,
+        kernel_runtime::shared_session_bash_runtimes(),
+    ) {
+        if let Some(runtime) = kernel_runtime::peek_shared_bash_runtime(session_id) {
+            return Some(runtime);
+        }
+    }
+    // Same-process fallback: a TUI-created runtime may not be in the daemon
+    // shared table (e.g. initial CLI runtime), but every bound BashRuntimeState
+    // is visible through the capabilities weak session index.
+    jeikcode_capabilities::tools::bash_runtime::session_runtime_state(session_id)
 }
 
 fn find_bash_runtime_owning_task(
@@ -10062,27 +10068,26 @@ fn find_bash_runtime_owning_task(
             return Some((sid, rt, live));
         }
     }
-    if Arc::ptr_eq(
+    if !Arc::ptr_eq(
         &state.session_bash_runtimes,
         kernel_runtime::shared_session_bash_runtimes(),
     ) {
-        return None;
-    }
-    let global_entries: Vec<(
-        String,
-        Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>,
-    )> = kernel_runtime::shared_session_bash_runtimes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(k, v)| (k.clone(), Arc::clone(v)))
-        .collect();
-    for (sid, rt) in global_entries {
-        if let Some(live) = rt.find_live_bash_by_task_id(task_id) {
-            return Some((sid, rt, live));
+        let global_entries: Vec<(
+            String,
+            Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>,
+        )> = kernel_runtime::shared_session_bash_runtimes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (sid, rt) in global_entries {
+            if let Some(live) = rt.find_live_bash_by_task_id(task_id) {
+                return Some((sid, rt, live));
+            }
         }
     }
-    None
+    jeikcode_capabilities::tools::bash_runtime::find_session_runtime_owning_task(task_id)
 }
 
 fn lookup_task_log_in_ledger(
@@ -40392,5 +40397,21 @@ mod adaptive_sentry_phase3_tests {
             result.is_ok(),
             "shared session_bash_runtimes lookup deadlocked within timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn session_task_lookup_falls_back_to_process_bound_bash_runtime() {
+        let home = tests::ScopedChatHome::new();
+        let state = tests::chat_test_state(&home);
+        let sid = "sess-tui-bound-runtime-fallback";
+        let bound = Arc::new(jeikcode_capabilities::tools::bash_runtime::BashRuntimeState::new());
+        bound.bind_session(sid);
+        assert!(
+            kernel_runtime::peek_shared_bash_runtime(sid).is_none(),
+            "test precondition: runtime is not in the daemon shared table"
+        );
+        let found = find_bash_runtime_for_session(&state, sid)
+            .expect("same-process bound runtime must be discovered via weak index");
+        assert!(Arc::ptr_eq(&bound, &found));
     }
 }

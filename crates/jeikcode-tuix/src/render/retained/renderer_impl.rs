@@ -496,6 +496,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                     Some(&i) => i,
                     None => return,
                 };
+                if row_idx < self.scrolled_off {
+                    return;
+                }
 
                 let muted = self.style_for(Role::ToolChild);
                 let new_row = self.build_group_child_row(&new_text, &muted);
@@ -1158,23 +1161,21 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         if n == 0 {
             return;
         }
-        // Append-only top-anchored: body_lines[i] sits at terminal
-        // row `i - (n - bottom) + 1` (1-indexed) where `bottom` is
-        // the visible body row count. When body hasn't overflowed
-        // (n <= bottom), every welcome line lives on-screen. When
-        // body has overflowed, welcome lines whose offset falls
-        // below the viewport top have scrolled past and aren't
-        // reachable for in-place refresh.
+        // Bottom-anchored body: visible row `i` sits `(n - 1 - i)` rows
+        // above the body bottom. Rows before `scrolled_off` already live in
+        // native scrollback and cannot be refreshed in place.
         let mut seq: Vec<u8> = Vec::with_capacity(self.welcome_line_count * 64);
         seq.extend_from_slice(b"\x1b7");
         let mut wrote = false;
-        let viewport_start = n.saturating_sub(bottom);
         for i in 0..self.welcome_line_count.min(n) {
-            if i < viewport_start {
-                // Welcome line has scrolled past the viewport top.
+            if i < self.scrolled_off {
                 continue;
             }
-            let abs = (i - viewport_start) + 1;
+            let offset_from_bottom = (n - 1).saturating_sub(i);
+            if offset_from_bottom >= bottom {
+                continue;
+            }
+            let abs = bottom - offset_from_bottom;
             use std::io::Write as _;
             let _ = write!(&mut seq, "\x1b[{};1H\x1b[K", abs);
             let bytes = serialize_row(&self.body_lines[i]);
@@ -1295,6 +1296,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         self.md_state.reset();
         self.user_input_tail_compacted = false;
         self.force_continuous_body_projection = false;
+        self.force_physical_body_emit = false;
+        self.body_screen_synced = true;
         self.last_painted_footer_rows = 0;
         // Drop the reflow log too: the body it described is gone, so a
         // later resize must not replay it. The `/resume` / `/clear`
@@ -1512,7 +1515,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         let bottom = self.body_bottom_row();
         if bottom > 0 {
             let tail: Vec<Vec<Cell>> = {
-                let n = self.body_lines.len().min(bottom as usize);
+                let visible_len = self.body_lines.len().saturating_sub(self.scrolled_off);
+                let n = visible_len.min(bottom as usize);
                 self.body_lines[self.body_lines.len() - n..]
                     .iter()
                     .cloned()
@@ -1598,6 +1602,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             let buf_display_w = crate::width::display_width(&self.input_buf);
             self.paint_frame();
             let mut bytes = self.screen.render_diff();
+            self.body_screen_synced = true;
             // Re-anchor cursor: `render_diff`'s trailing DECTCEM
             // (\x1b[?25h) may obscure the preceding CUP on terminals
             // like iTerm2 that treat the visibility toggle as a
