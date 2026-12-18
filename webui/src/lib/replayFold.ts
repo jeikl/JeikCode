@@ -186,7 +186,8 @@ export function acceptReplayFrame(
     event.type === 'model_request_started' ||
     event.type === 'model_first_token' ||
     event.type === 'model_perf_update' ||
-    event.type === 'tokens'
+    event.type === 'tokens' ||
+    event.type === 'context_breakdown'
   ) {
     return { paint: [event], placeUsers: [] };
   }

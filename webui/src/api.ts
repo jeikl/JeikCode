@@ -858,7 +858,20 @@ export type SSEEvent =
   | { type: 'model_request_started'; request_id: number }
   | { type: 'model_first_token'; request_id: number; message_id: string; ttft_ms: number }
   | { type: 'model_perf_update'; request_id: number; message_id: string; ttft_ms: number; tps: number }
-  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number; request_id?: number; message_id?: string; ttft_ms?: number; output_tps?: number }
+  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number; turn_id?: number; request_id?: number; message_id?: string; ttft_ms?: number; output_tps?: number }
+  | {
+      type: 'context_breakdown';
+      prompt: number;
+      system_prompt: number;
+      user_prompt: number;
+      tool_defs: number;
+      user_request: number;
+      model_output: number;
+      tool_result: number;
+      cold_summary: number;
+      other: number;
+      request_id?: number;
+    }
   | { type: 'permission_request'; session_id: string; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: unknown }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
@@ -2145,6 +2158,24 @@ export interface SessionTokenUsage {
   ctx_window?: number;
   ttft_ms?: number;
   output_tps?: number;
+  /** 本轮（最近一个用户提问）累计输出；旧 daemon 缺省。 */
+  turn_output?: number;
+  /** 本轮累计计费 Tokens（未命中缓存输入 + 输出）；旧 daemon 缺省。 */
+  turn_billable?: number;
+  /** 上述本轮累计值所属的 kernel turn id。 */
+  turn_id?: number;
+  /** 最近一次请求的输入构成（可选，mock / 新 daemon 可提供以在刷新后直接展示）。 */
+  context_breakdown?: {
+    prompt: number;
+    system_prompt: number;
+    user_prompt: number;
+    tool_defs: number;
+    user_request: number;
+    model_output: number;
+    tool_result: number;
+    cold_summary: number;
+    other: number;
+  };
 }
 
 // NOTE: `/sessions` caps at the 50 most-recent sessions ACROSS ALL projects.

@@ -95,6 +95,9 @@ import {
   estimateTextTokens,
   formatTokenMetric,
   promptTokensBeforeLastUser,
+  settleTokenUsage,
+  contextBreakdownFromWireFields,
+  type ContextBreakdown,
   type TokenUsage,
 } from '../lib/tokenEstimate';
 import { formatMsgTime, formatMsgTimeFull, precedingUserTs } from '../lib/messageTime';
@@ -1701,6 +1704,37 @@ export function Chat({
   const lastUserTokensRef = useRef(0);
   const [showTokenDetails, setShowTokenDetails] = useState(false);
   const tokenPopoverRef = useRef<HTMLDivElement>(null);
+  const [contextBreakdown, setContextBreakdown] = useState<ContextBreakdown | null>(null);
+  const contextBreakdownCacheRef = useRef<Map<string, ContextBreakdown>>(new Map());
+
+  const rememberContextBreakdown = (
+    sid: string | null | undefined,
+    breakdown: ContextBreakdown | null,
+  ) => {
+    if (sid) {
+      if (breakdown) contextBreakdownCacheRef.current.set(sid, breakdown);
+      else contextBreakdownCacheRef.current.delete(sid);
+    }
+    if (!sid || sid === (activeIdRef.current ?? sessionId)) {
+      setContextBreakdown(breakdown);
+    }
+  };
+
+  const contextBreakdownFromWire = (
+    event: Extract<SSEEvent, { type: 'context_breakdown' }>,
+  ): ContextBreakdown =>
+    contextBreakdownFromWireFields(event) ?? {
+      prompt: 0,
+      systemPrompt: 0,
+      userPrompt: 0,
+      toolDefs: 0,
+      userRequest: 0,
+      modelOutput: 0,
+      toolResult: 0,
+      coldSummary: 0,
+      other: 0,
+      requestId: event.request_id,
+    };
 
   // refs 是同步事实，state 只是渲染镜像；取消路径必须在同一帧读到最新值。
   const commitTokenUsage = (
@@ -1722,20 +1756,32 @@ export function Chat({
     reasoning?: number;
     tool?: number;
     body?: number;
+    turn_completion?: number;
+    turn_billable?: number;
   }) => {
     const resolved = resolveTokenCache(
       { prompt: usage.prompt, cached: usage.cached },
       tokenCacheRef.current,
     );
+    const prev = tokensRef.current;
+    const reasoning = usage.reasoning ?? prev?.reasoning ?? 0;
+    const tool = usage.tool ?? prev?.tool ?? 0;
     commitTokenUsage({
       prompt: usage.prompt,
       completion: usage.completion,
       total: usage.total,
       cached: resolved.cached,
       cached_estimated: resolved.cached_estimated,
-      reasoning: usage.reasoning ?? 0,
-      tool: usage.tool ?? 0,
-      body: usage.body ?? Math.max(0, usage.completion - (usage.reasoning ?? 0) - (usage.tool ?? 0)),
+      reasoning,
+      tool,
+      body: usage.body ?? prev?.body ?? Math.max(0, usage.completion - reasoning - tool),
+      turn_completion: usage.turn_completion ?? prev?.turn_completion ?? usage.completion,
+      turn_billable: usage.turn_billable ?? prev?.turn_billable ?? (usage.completion + Math.max(0, usage.prompt - resolved.cached)),
+      round_reasoning: prev?.round_reasoning ?? 0,
+      round_tool: prev?.round_tool ?? 0,
+      round_body: prev?.round_body ?? 0,
+      settled_request_id: prev?.settled_request_id ?? null,
+      turn_id: prev?.turn_id ?? null,
     }, resolved.nextState, true);
   };
 
@@ -1748,6 +1794,13 @@ export function Chat({
       reasoning?: number;
       tool?: number;
       body?: number;
+      turn_completion?: number;
+      turn_billable?: number;
+      round_reasoning?: number;
+      round_tool?: number;
+      round_body?: number;
+      settled_request_id?: number | null;
+      turn_id?: number | null;
     },
   ): TokenUsage => ({
     prompt: next.prompt,
@@ -1758,6 +1811,16 @@ export function Chat({
     reasoning: next.reasoning ?? prev?.reasoning ?? 0,
     tool: next.tool ?? prev?.tool ?? 0,
     body: next.body ?? prev?.body ?? 0,
+    turn_completion: next.turn_completion ?? prev?.turn_completion ?? 0,
+    turn_billable: next.turn_billable ?? prev?.turn_billable ?? 0,
+    round_reasoning: next.round_reasoning ?? prev?.round_reasoning ?? 0,
+    round_tool: next.round_tool ?? prev?.round_tool ?? 0,
+    round_body: next.round_body ?? prev?.round_body ?? 0,
+    settled_request_id:
+      next.settled_request_id !== undefined
+        ? next.settled_request_id
+        : (prev?.settled_request_id ?? null),
+    turn_id: next.turn_id !== undefined ? next.turn_id : (prev?.turn_id ?? null),
   });
 
   const applyLocalTokenDelta = (next: {
@@ -1767,6 +1830,13 @@ export function Chat({
     reasoning?: number;
     tool?: number;
     body?: number;
+    turn_completion?: number;
+    turn_billable?: number;
+    round_reasoning?: number;
+    round_tool?: number;
+    round_body?: number;
+    settled_request_id?: number | null;
+    turn_id?: number | null;
   }) => {
     const prev = tokensRef.current;
     const merged = mergeLocalTokens(prev, next);
@@ -1835,7 +1905,13 @@ export function Chat({
       total: prompt + completion,
       cached,
       cached_estimated: Boolean(usage.cached_estimated),
-      reasoning: 0,
+      ...(usage.turn_output != null
+        ? {
+            turn_completion: usage.turn_output,
+            ...(usage.turn_billable != null ? { turn_billable: usage.turn_billable } : {}),
+            ...(usage.turn_id != null ? { turn_id: usage.turn_id } : {}),
+          }
+        : { reasoning: 0 }),
     }, cacheState, true);
   };
 
@@ -1864,13 +1940,18 @@ export function Chat({
       lastPrompt: prompt,
       providerReportsCache: false,
     };
+    const base = (sid ? tokenUsageCacheRef.current.get(sid)?.tokens : tokensRef.current) ?? tokensRef.current;
     const tokensSnapshot: TokenUsage = {
+      ...(base ?? {}),
       prompt,
       completion: 0,
       total: prompt,
       cached: 0,
       cached_estimated: false,
-      reasoning: 0,
+      // 压缩只改写上下文占用：本轮累计输出/计费保持不变，当前小轮流式估算清零。
+      round_reasoning: 0,
+      round_tool: 0,
+      round_body: 0,
     };
     applyTokenUsage(tokensSnapshot, cacheState, false);
     if (sid) {
@@ -1887,6 +1968,7 @@ export function Chat({
         compacted: true,
       });
     }
+    rememberContextBreakdown(sid, null);
   };
 
   const beginTokenTurn = (sid: string | null | undefined, requestId: string): boolean => {
@@ -2025,8 +2107,12 @@ export function Chat({
     activeTokenTurnsRef.current.delete(sid);
     cancelledTokenSessionsRef.current.delete(sid);
     cancelledTokenOperationRef.current.delete(sid);
+    contextBreakdownCacheRef.current.delete(sid);
     modelPerfStore.clear(sid);
-    if (activeIdRef.current === sid) resetTokenTelemetry();
+    if (activeIdRef.current === sid) {
+      resetTokenTelemetry();
+      setContextBreakdown(null);
+    }
   };
 
   const applySessionTokens = (
@@ -2037,6 +2123,10 @@ export function Chat({
     if (!sid) {
       resetTokenTelemetry();
       return;
+    }
+    if (serverUsage?.context_breakdown) {
+      const parsedBreakdown = contextBreakdownFromWireFields(serverUsage.context_breakdown);
+      if (parsedBreakdown) rememberContextBreakdown(sid, parsedBreakdown);
     }
     const mem = tokenUsageCacheRef.current.get(sid);
     const running = sessionTokensRunning(sid);
@@ -2063,7 +2153,13 @@ export function Chat({
                 total: prompt + completion,
                 cached,
                 cached_estimated: Boolean(serverUsage!.cached_estimated),
-                reasoning: 0,
+                ...(serverUsage!.turn_output != null
+                  ? {
+                      turn_completion: serverUsage!.turn_output,
+                      ...(serverUsage!.turn_billable != null ? { turn_billable: serverUsage!.turn_billable } : {}),
+                      ...(serverUsage!.turn_id != null ? { turn_id: serverUsage!.turn_id } : {}),
+                    }
+                  : { reasoning: 0 }),
               },
               cacheState: {
                 lastPrompt: prompt,
@@ -5598,6 +5694,7 @@ export function Chat({
       // 切会话立刻清空旧会话的提问弹窗状态，防止 `onLiveReview` 瞬态把旧弹窗挂到新 sessionId 上。
       setUserInputReq(null);
       activeIdRef.current = sessionId;
+      setContextBreakdown(sessionId ? (contextBreakdownCacheRef.current.get(sessionId) ?? null) : null);
       canvasReadySessionIdRef.current = null;
       if (sessionId) {
         preMountStreamBufferRef.current.set(sessionId, []);
@@ -10130,25 +10227,44 @@ export function Chat({
                 }
               }
               const compactedCacheState = resetTokenCacheState(res.after_tokens);
-              commitTokenUsage({ prompt: res.after_tokens, completion: 0, total: res.after_tokens, cached: 0, cached_estimated: false }, compactedCacheState, false);
+              const prevCompactedTokens = tokensRef.current;
+              commitTokenUsage({
+                ...(prevCompactedTokens ?? {
+                  prompt: 0, completion: 0, total: 0, cached: 0, cached_estimated: false, reasoning: 0,
+                }),
+                prompt: res.after_tokens,
+                completion: 0,
+                total: res.after_tokens,
+                cached: 0,
+                cached_estimated: false,
+                round_reasoning: 0,
+                round_tool: 0,
+                round_body: 0,
+              }, compactedCacheState, false);
               // 压缩后的占用必须成为本会话的当前事实：内存快照 + 缓存都要落，
               // 否则刷新/切走再回来会被压缩前的旧 usage 覆盖。
               if (compactSid) {
                 const compactCacheState = { lastPrompt: res.after_tokens, providerReportsCache: false };
                 tokenUsageCacheRef.current.set(compactSid, {
                   tokens: {
+                    ...(prevCompactedTokens ?? {
+                      prompt: 0, completion: 0, total: 0, cached: 0, cached_estimated: false, reasoning: 0,
+                    }),
                     prompt: res.after_tokens,
                     completion: 0,
                     total: res.after_tokens,
                     cached: 0,
                     cached_estimated: false,
-                    reasoning: 0,
+                    round_reasoning: 0,
+                    round_tool: 0,
+                    round_body: 0,
                   },
                   cacheState: compactCacheState,
                   authoritative: false,
                   compacted: true,
                 });
                 tokenCacheRef.current = { ...compactCacheState };
+                rememberContextBreakdown(compactSid, null);
                 scheduleCanvasCacheSave();
               }
             } else {
@@ -10401,14 +10517,18 @@ export function Chat({
       clearStreamCursor(targetSid);
       setSessionCompacting(targetSid, false);
       const prompt = Math.max(0, event.tokens);
+      const prevSnap = tokenUsageCacheRef.current.get(targetSid);
       tokenUsageCacheRef.current.set(targetSid, {
         tokens: {
+          ...(prevSnap?.tokens ?? {}),
           prompt,
           completion: 0,
           total: prompt,
           cached: 0,
           cached_estimated: false,
-          reasoning: 0,
+          round_reasoning: 0,
+          round_tool: 0,
+          round_body: 0,
         },
         cacheState: {
           lastPrompt: prompt,
@@ -10417,6 +10537,7 @@ export function Chat({
         authoritative: false,
         compacted: true,
       });
+      rememberContextBreakdown(targetSid, null);
       return;
     }
     if (event.type === 'state') {
@@ -10577,6 +10698,31 @@ export function Chat({
         .find((turn) => outlineMatchesPrompt(turn, event.content, knownUserId));
       if (outlineHit && outlineHit.index < bgOffset) {
         return;
+      }
+      if (!userReplay) {
+        // 后台会话的新用户提问也开启新 turn：重置本轮累积输出/计费，只保留历史上下文占用。
+        const bgUserDelta = estimateTextTokens(userText);
+        const bgPrev = tokenUsageCacheRef.current.get(targetSid);
+        if (bgPrev) {
+          tokenUsageCacheRef.current.set(targetSid, {
+            ...bgPrev,
+            tokens: {
+              ...bgPrev.tokens,
+              prompt: (bgPrev.tokens.prompt ?? 0) + bgUserDelta,
+              total: (bgPrev.tokens.total ?? 0) + bgUserDelta,
+              reasoning: 0,
+              tool: 0,
+              body: 0,
+              turn_completion: 0,
+              turn_billable: 0,
+              round_reasoning: 0,
+              round_tool: 0,
+              round_body: 0,
+              settled_request_id: null,
+              turn_id: null,
+            },
+          });
+        }
       }
       let nextIndex = outlineHit?.index ?? (historyTotalBySessionRef.current.get(targetSid) ?? 0);
       if (outlineHit == null) {
@@ -10784,15 +10930,12 @@ export function Chat({
           { prompt: event.prompt, cached: event.cached },
           prevSnap?.cacheState ?? createTokenCacheState(),
         );
-        const nextTokens: TokenUsage = {
-          prompt: event.prompt,
-          completion: event.completion,
-          total: event.total,
-          cached: resolved.cached,
-          cached_estimated: resolved.cached_estimated,
-          reasoning: prevSnap?.tokens.reasoning ?? 0,
-        };
+        const nextTokens = settleTokenUsage(prevSnap?.tokens ?? null, event, resolved);
         recordAuthoritativeTokenBaseline(targetSid, nextTokens, resolved.nextState);
+        break;
+      }
+      case 'context_breakdown': {
+        rememberContextBreakdown(targetSid, contextBreakdownFromWire(event));
         break;
       }
       case 'done':
@@ -11178,15 +11321,22 @@ export function Chat({
         const userDelta = estimateTextTokens(userText);
         lastUserTokensRef.current = userDelta;
         beginTokenTurn(targetSidForUser, knownUserId ?? event.client_input_id ?? `remote:${userTs}`);
-        if (userDelta > 0) {
-          const prev = tokensRef.current;
+        const prevUserTokens = tokensRef.current;
+        if (prevUserTokens || userDelta > 0) {
           applyLocalTokenDelta({
-            prompt: (prev?.prompt ?? 0) + userDelta,
-            completion: prev?.completion ?? 0,
-            total: (prev?.total ?? 0) + userDelta,
+            prompt: (prevUserTokens?.prompt ?? 0) + userDelta,
+            completion: prevUserTokens?.completion ?? 0,
+            total: (prevUserTokens?.total ?? 0) + userDelta,
             reasoning: 0,
             tool: 0,
             body: 0,
+            turn_completion: 0,
+            turn_billable: 0,
+            round_reasoning: 0,
+            round_tool: 0,
+            round_body: 0,
+            settled_request_id: null,
+            turn_id: null,
           });
         }
         const turnIndex = nextTurnNavIndex();
@@ -11319,6 +11469,9 @@ export function Chat({
               completion: (prev?.completion ?? 0) + textDelta,
               total: (prev?.total ?? 0) + textDelta,
               body: (prev?.body ?? 0) + textDelta,
+              round_body: (prev?.round_body ?? 0) + textDelta,
+              turn_completion: (prev?.turn_completion ?? 0) + textDelta,
+              turn_billable: (prev?.turn_billable ?? 0) + textDelta,
             });
           }
         }
@@ -11346,6 +11499,9 @@ export function Chat({
               completion: (prev?.completion ?? 0) + rDelta,
               total: (prev?.total ?? 0) + rDelta,
               reasoning: (prev?.reasoning ?? 0) + rDelta,
+              round_reasoning: (prev?.round_reasoning ?? 0) + rDelta,
+              turn_completion: (prev?.turn_completion ?? 0) + rDelta,
+              turn_billable: (prev?.turn_billable ?? 0) + rDelta,
             });
           }
         }
@@ -11363,6 +11519,9 @@ export function Chat({
               completion: (prev?.completion ?? 0) + toolDelta,
               total: (prev?.total ?? 0) + toolDelta,
               tool: (prev?.tool ?? 0) + toolDelta,
+              round_tool: (prev?.round_tool ?? 0) + toolDelta,
+              turn_completion: (prev?.turn_completion ?? 0) + toolDelta,
+              turn_billable: (prev?.turn_billable ?? 0) + toolDelta,
             });
           }
         }
@@ -11484,8 +11643,8 @@ export function Chat({
       }
 
       case 'model_request_started': {
-        // 新一轮模型请求开始：输出统计重新按「工具 / 正文 / 思考」三桶从 0 累计，
-        // 避免上一轮 reasoning 与当前轮 authoritative completion 错位。回放帧不重置，防刷新丢桶。
+        // 新一轮模型请求开始：只重置「当前小轮」的流式输出估算，避免上一轮流式桶
+        // 与当前轮 authoritative completion 错位；本轮累积输出/计费保持不变。
         if (!isModelPerfReplayFrame(event as any)) {
           const prev = tokensRef.current;
           if (prev && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
@@ -11493,9 +11652,9 @@ export function Chat({
               prompt: prev.prompt,
               completion: 0,
               total: prev.prompt,
-              reasoning: 0,
-              tool: 0,
-              body: 0,
+              round_reasoning: 0,
+              round_tool: 0,
+              round_body: 0,
             });
           }
         }
@@ -11612,36 +11771,17 @@ export function Chat({
           { prompt: event.prompt, cached: event.cached },
           tokenCacheRef.current,
         );
-        const prev = tokensRef.current;
-        const prevReasoning = prev?.reasoning ?? 0;
-        const prevTool = prev?.tool ?? 0;
-        const prevBody = prev?.body ?? Math.max(0, (prev?.completion ?? 0) - prevReasoning - prevTool);
-        const bucketSum = prevReasoning + prevTool + prevBody;
-        let nextReasoning = prevReasoning;
-        let nextTool = prevTool;
-        let nextBody = prevBody;
-        if (bucketSum > 0 && event.completion > 0 && bucketSum !== event.completion) {
-          const scale = event.completion / bucketSum;
-          nextReasoning = Math.round(prevReasoning * scale);
-          nextTool = Math.round(prevTool * scale);
-          nextBody = Math.max(0, event.completion - nextReasoning - nextTool);
-        } else if (bucketSum === 0 && event.completion > 0) {
-          nextBody = event.completion;
-        }
-        const nextTokens: TokenUsage = {
-          prompt: event.prompt,
-          completion: event.completion,
-          total: event.total,
-          cached: resolved.cached,
-          cached_estimated: resolved.cached_estimated,
-          reasoning: nextReasoning,
-          tool: nextTool,
-          body: nextBody,
-        };
+        const nextTokens = settleTokenUsage(tokensRef.current, event, resolved);
         commitTokenUsage(nextTokens, resolved.nextState, true);
         if (targetSid) {
           recordAuthoritativeTokenBaseline(targetSid, nextTokens, resolved.nextState);
         }
+        break;
+      }
+
+      case 'context_breakdown': {
+        const sid = eventSessionId ?? activeIdRef.current ?? sessionId;
+        rememberContextBreakdown(sid, contextBreakdownFromWire(event));
         break;
       }
 
@@ -11735,13 +11875,22 @@ export function Chat({
         if (!cancelledTokenSessionsRef.current.has(doneSid ?? '') && event.tokens) {
           if (typeof event.tokens === 'number' && event.tokens > 0) {
             const prev = tokensRef.current;
-            commitTokenUsage({
-              prompt: prev?.prompt ?? 0,
-              completion: prev?.completion ?? event.tokens,
-              total: Math.max(prev?.total ?? 0, event.tokens),
-              cached: prev?.cached ?? 0,
-              reasoning: prev?.reasoning ?? 0,
-            }, undefined, false);
+            if (prev) {
+              commitTokenUsage({
+                ...prev,
+                total: Math.max(prev.total ?? 0, event.tokens),
+              }, undefined, false);
+            } else {
+              commitTokenUsage({
+                prompt: 0,
+                completion: event.tokens,
+                total: event.tokens,
+                cached: 0,
+                reasoning: 0,
+                turn_completion: event.tokens,
+                turn_billable: event.tokens,
+              }, undefined, false);
+            }
           } else if (typeof event.tokens === 'object') {
             const tok = event.tokens as any;
             if (typeof tok.total === 'number' && tok.total > 0) {
@@ -11751,7 +11900,7 @@ export function Chat({
                 completion: tok.completion ?? tok.output ?? 0,
                 total: tok.total,
                 cached: tok.cached ?? tok.cached_input,
-                reasoning: tok.reasoning ?? 0,
+                reasoning: typeof tok.reasoning === 'number' ? tok.reasoning : undefined,
               });
             }
           }
@@ -12768,15 +12917,22 @@ export function Chat({
     beginTokenTurn(turnOwnerSid, requestId);
     const userDelta = estimateTextTokens(text);
     lastUserTokensRef.current = userDelta;
-    if (userDelta > 0) {
-      const prev = tokensRef.current;
+    const prevUserTokens = tokensRef.current;
+    if (prevUserTokens || userDelta > 0) {
       applyLocalTokenDelta({
-        prompt: (prev?.prompt ?? 0) + userDelta,
-        completion: prev?.completion ?? 0,
-        total: (prev?.total ?? 0) + userDelta,
+        prompt: (prevUserTokens?.prompt ?? 0) + userDelta,
+        completion: prevUserTokens?.completion ?? 0,
+        total: (prevUserTokens?.total ?? 0) + userDelta,
         reasoning: 0,
         tool: 0,
         body: 0,
+        turn_completion: 0,
+        turn_billable: 0,
+        round_reasoning: 0,
+        round_tool: 0,
+        round_body: 0,
+        settled_request_id: null,
+        turn_id: null,
       });
     }
     const prevOperationId = turnOwnerSid
@@ -16283,6 +16439,9 @@ export function Chat({
                   reasoning,
                   tool,
                   body,
+                  turnOutput,
+                  turnBillable,
+                  turnBucketsKnown,
                   total,
                   limit: effectiveLimit,
                   pctOfLimit,
@@ -16294,10 +16453,10 @@ export function Chat({
                 const ringCircumference = 2 * Math.PI * 9;
                 const ringUsedDash = ring.usedRatio != null ? ring.usedRatio * ringCircumference : 0;
                 const ringCachedDash = ring.usedRatio != null ? ring.usedRatio * ring.cachedRatio * ringCircumference : 0;
-                const billable = completion + Math.max(0, prompt - cached);
+                const billable = turnBillable;
 
                 const promptStr = prompt.toLocaleString();
-                const completionStr = completion.toLocaleString();
+                const turnOutputStr = turnOutput.toLocaleString();
                 const cachedStr = cached.toLocaleString();
                 const reasoningStr = reasoning.toLocaleString();
                 const toolStr = tool.toLocaleString();
@@ -16305,6 +16464,24 @@ export function Chat({
                 const totalStr = total.toLocaleString();
                 const limitStr = effectiveLimit ? effectiveLimit.toLocaleString() : null;
                 const billableStr = billable.toLocaleString();
+                const breakdownTotal = contextBreakdown?.prompt ?? 0;
+                const breakdownRows = contextBreakdown && breakdownTotal > 0
+                  ? [
+                      { key: 'system', color: '#6b7280', label: t('tokens.breakdownSystemPrompt'), value: contextBreakdown.systemPrompt },
+                      { key: 'userPrompt', color: '#8b5cf6', label: t('tokens.breakdownUserPrompt'), value: contextBreakdown.userPrompt },
+                      { key: 'toolDefs', color: '#0ea5e9', label: t('tokens.breakdownToolDefs'), value: contextBreakdown.toolDefs },
+                      { key: 'userRequest', color: '#f59e0b', label: t('tokens.breakdownUserRequest'), value: contextBreakdown.userRequest },
+                      { key: 'modelOutput', color: '#10a37f', label: t('tokens.breakdownModelOutput'), value: contextBreakdown.modelOutput },
+                      { key: 'toolResult', color: '#3b82f6', label: t('tokens.breakdownToolResult'), value: contextBreakdown.toolResult },
+                      { key: 'coldOther', color: '#a8a29e', label: t('tokens.breakdownColdOther'), value: contextBreakdown.coldSummary + contextBreakdown.other },
+                    ]
+                  : [];
+                const breakdownPct = (value: number) => {
+                  if (breakdownTotal <= 0) return '0';
+                  const pct = (value / breakdownTotal) * 100;
+                  if (pct <= 0) return '0';
+                  return pct < 10 ? pct.toFixed(1) : String(Math.round(pct));
+                };
 
                 const tooltipLines: string[] = [
                   t('tokens.tooltipTitle'),
@@ -16312,17 +16489,16 @@ export function Chat({
                   `${t('tokens.inputLabel')}: ${promptStr}`,
                 ];
                 if (cached > 0) {
-                  if (isEstimated) {
-                    tooltipLines.push(`${t('tokens.estimatedCache')}: ${cachedStr} (${stepPct} ${t('tokens.estBadge')})`);
-                  } else {
-                    tooltipLines.push(`${t('tokens.onlineCacheHit')}: ${cachedStr} (${stepPct} ${t('tokens.hitBadge')})`);
-                  }
+                  tooltipLines.push(
+                    `${t('tokens.onlineCacheHit')}: ${cachedStr} (${stepPct})`,
+                    isEstimated ? t('tokens.cacheEstimatedHint') : t('tokens.cacheHitHint'),
+                  );
                 }
                 if (reasoning > 0) {
                   tooltipLines.push(t('tokens.reasoningTooltip', { n: reasoningStr }));
                 }
                 tooltipLines.push(
-                  `${t('tokens.outputLabel')}: ${completionStr}`,
+                  `${t('tokens.outputLabel')}: ${turnOutputStr}`,
                   t('tokens.totalTooltip', { total: totalStr }),
                 );
                 if (effectiveLimit) {
@@ -16351,7 +16527,7 @@ export function Chat({
                         setShowTokenDetails((v) => !v);
                       }}
                     >
-                      <span class="context-ring" aria-hidden="true">
+                      <span class={'context-ring' + (isEstimated && cached > 0 ? ' is-estimated' : '')} aria-hidden="true">
                         <svg class="context-ring-svg" viewBox="0 0 24 24" width="24" height="24">
                           <circle class="context-ring-track" cx="12" cy="12" r="9" />
                           {ring.usedRatio != null && ringUsedDash > 0 ? (
@@ -16467,18 +16643,29 @@ export function Chat({
                             <span class="token-popover-row-val">{promptStr}</span>
                           </div>
 
-                          {cached > 0 && (
-                            <div class="token-popover-row is-cached">
-                              <div class="token-popover-row-left">
-                                <span class="token-row-label">
-                                  {isEstimated ? t('tokens.estimatedCache') : t('tokens.onlineCacheHit')}
-                                </span>
+                          {breakdownRows.length > 0 && (
+                            <div class="token-popover-breakdown">
+                              <div class="token-breakdown-bar" aria-hidden="true">
+                                {breakdownRows.filter((row) => row.value > 0).map((row) => (
+                                  <span
+                                    key={row.key}
+                                    class="token-breakdown-seg"
+                                    style={{
+                                      width: `${(row.value / breakdownTotal) * 100}%`,
+                                      backgroundColor: row.color,
+                                    }}
+                                  />
+                                ))}
                               </div>
-                              <div class="token-popover-row-val-group">
-                                <span class="token-popover-row-val">{cachedStr}</span>
-                                <span class="token-popover-row-badge">
-                                  {stepPct} {isEstimated ? t('tokens.estBadge') : t('tokens.hitBadge')}
-                                </span>
+                              <div class="token-breakdown-list">
+                                {breakdownRows.map((row) => (
+                                  <div class="token-breakdown-row" key={row.key}>
+                                    <span class="token-breakdown-dot" style={{ backgroundColor: row.color }} />
+                                    <span class="token-breakdown-label">{row.label}</span>
+                                    <span class="token-breakdown-val">{row.value.toLocaleString()}</span>
+                                    <span class="token-breakdown-pct">{breakdownPct(row.value)}%</span>
+                                  </div>
+                                ))}
                               </div>
                             </div>
                           )}
@@ -16488,14 +16675,32 @@ export function Chat({
                               <span class="token-row-label">{t('tokens.outputLabel')}</span>
                             </div>
                             <div class="token-popover-row-val-group">
-                              <span class="token-popover-row-val">{completionStr}</span>
-                              {completion > 0 && (
+                              <span class="token-popover-row-val">{turnOutputStr}</span>
+                              {turnOutput > 0 && turnBucketsKnown && (
                                 <span class="token-popover-row-sub">
                                   {t('tokens.toolBodyReasoning', { tool: toolStr, body: bodyStr, reasoning: reasoningStr })}
                                 </span>
                               )}
                             </div>
                           </div>
+
+                          {cached > 0 && (
+                            <div
+                              class="token-popover-row is-cached"
+                              title={isEstimated ? t('tokens.cacheEstimatedHint') : t('tokens.cacheHitHint')}
+                            >
+                              <div class="token-popover-row-left">
+                                <span class="token-row-label">{t('tokens.onlineCacheHit')}</span>
+                              </div>
+                              <span
+                                class={'token-popover-row-val token-cache-val' + (isEstimated ? ' is-estimated' : ' is-hit')}
+                              >
+                                <span>{cachedStr}</span>
+                                <span class="token-cache-sep" aria-hidden="true" />
+                                <span>{stepPct}</span>
+                              </span>
+                            </div>
+                          )}
 
                           <div class="token-popover-row is-billable">
                             <div class="token-popover-row-left">

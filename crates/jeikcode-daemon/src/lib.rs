@@ -3513,6 +3513,15 @@ pub struct SessionTokenUsage {
     pub ttft_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tps: Option<f32>,
+    /// 本轮（最近一个已完成用户提问）跨所有模型请求累计的输出 tokens。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_output: Option<usize>,
+    /// 本轮累计计费 Tokens = 未命中缓存输入 + 输出（来自 TurnStat.model_usage 累计）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_billable: Option<usize>,
+    /// 上述本轮累计值所属的 kernel turn id（用于客户端判定新 turn 重置）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
 }
 
 fn estimate_prefix_cached_tokens(current_prompt: usize, previous_prompt: usize) -> usize {
@@ -3610,7 +3619,44 @@ fn footer_from_last_request(
         ctx_window,
         ttft_ms,
         output_tps,
+        turn_output: None,
+        turn_billable: None,
+        turn_id: None,
     }
+}
+
+/// Attach the last completed turn's cumulative output/billable totals from
+/// `TurnStat.model_usage` (summed over every model round in that turn).
+fn attach_turn_totals(
+    mut usage: SessionTokenUsage,
+    meta: &jeikcode_capabilities::session::SessionMeta,
+) -> SessionTokenUsage {
+    let Some(stat) = meta
+        .turn_stats
+        .iter()
+        .rev()
+        .find(|s| !s.model_usage.is_empty())
+    else {
+        return usage;
+    };
+    let mut output = 0u64;
+    let mut uncached_input = 0u64;
+    for item in &stat.model_usage {
+        output = output.saturating_add(item.tokens.output);
+        uncached_input = uncached_input.saturating_add(item.tokens.input);
+    }
+    let output = usize::try_from(output).unwrap_or(usize::MAX);
+    let uncached_input = usize::try_from(uncached_input).unwrap_or(usize::MAX);
+    if output > 0 {
+        usage.turn_output = Some(output);
+    }
+    if output > 0 || uncached_input > 0 {
+        usage.turn_billable = Some(output.saturating_add(uncached_input));
+    }
+    if stat.turn_id > 0 {
+        usage.turn_id = Some(stat.turn_id);
+    }
+    usage
 }
 
 struct LastAssistantRequestUsage {
@@ -3710,14 +3756,9 @@ pub(crate) fn session_token_usage_from_session(
     // 刚提交的压缩是比「最后一条助手消息的 usage」更新的上下文事实：后者仍是
     // 压缩前的 prompt 大小。新回合 / undo / 显式变更会清空该字段。
     if let Some(compacted) = meta.compacted_context_tokens.filter(|tokens| *tokens > 0) {
-        return Some(footer_from_last_request(
-            compacted as usize,
-            0,
-            0,
-            None,
-            false,
-            None,
-            None,
+        return Some(attach_turn_totals(
+            footer_from_last_request(compacted as usize, 0, 0, None, false, None, None),
+            meta,
         ));
     }
     if let Some(usage) = last_assistant_request_usage(&snapshot.messages) {
@@ -3730,22 +3771,29 @@ pub(crate) fn session_token_usage_from_session(
         } else {
             0
         };
-        return Some(footer_from_last_request(
-            usage.prompt,
-            usage.completion,
-            cached,
-            (usage.ctx_window > 0).then_some(usage.ctx_window),
-            cached_estimated,
-            usage.ttft_ms,
-            usage.output_tps,
+        return Some(attach_turn_totals(
+            footer_from_last_request(
+                usage.prompt,
+                usage.completion,
+                cached,
+                (usage.ctx_window > 0).then_some(usage.ctx_window),
+                cached_estimated,
+                usage.ttft_ms,
+                usage.output_tps,
+            ),
+            meta,
         ));
     }
     if let Some(usage) = session_token_usage_from_meta(meta) {
         return Some(usage);
     }
     // 首轮即取消（且无任何已完成轮次）：明确返回空基线，避免客户端从 partial 转录估算出假的 Tokens。
-    cancelled_footer_boundary(meta)
-        .map(|_| footer_from_last_request(0, 0, 0, None, false, None, None))
+    cancelled_footer_boundary(meta).map(|_| {
+        attach_turn_totals(
+            footer_from_last_request(0, 0, 0, None, false, None, None),
+            meta,
+        )
+    })
 }
 
 /// Occupancy fallback when the snapshot has no last-request `MessageMeta`.
@@ -3779,14 +3827,17 @@ pub(crate) fn session_token_usage_from_meta(
     }
 
     let ctx_window = (stat.ctx_window > 0).then_some(stat.ctx_window as usize);
-    Some(footer_from_last_request(
-        prompt,
-        completion,
-        cached,
-        ctx_window,
-        cached_estimated,
-        None,
-        None,
+    Some(attach_turn_totals(
+        footer_from_last_request(
+            prompt,
+            completion,
+            cached,
+            ctx_window,
+            cached_estimated,
+            None,
+            None,
+        ),
+        meta,
     ))
 }
 
@@ -16818,6 +16869,9 @@ pub enum ChatEvent {
         /// so clients can tell an explicit miss apart from absent telemetry.
         #[serde(default)]
         cached: usize,
+        /// Kernel turn identity this usage belongs to (0 = unknown/legacy).
+        #[serde(default)]
+        turn_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -16826,6 +16880,22 @@ pub enum ChatEvent {
         ttft_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tps: Option<f32>,
+    },
+    /// Per-bucket split of the accumulated prompt input for the just-finished
+    /// model request. Buckets are estimates aligned to `prompt` (their sum).
+    #[serde(rename = "context_breakdown")]
+    ContextBreakdown {
+        prompt: usize,
+        system_prompt: usize,
+        user_prompt: usize,
+        tool_defs: usize,
+        user_request: usize,
+        model_output: usize,
+        tool_result: usize,
+        cold_summary: usize,
+        other: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
     },
     /// Artifact started - detected code block or HTML
     #[serde(rename = "artifact_start")]
@@ -17161,6 +17231,9 @@ mod session_token_usage_tests {
                 ctx_window: Some(1_000_000),
                 ttft_ms: None,
                 output_tps: None,
+                turn_output: Some(18),
+                turn_billable: Some(6_033),
+                turn_id: Some(1),
             }
         );
     }
@@ -17248,6 +17321,9 @@ mod session_token_usage_tests {
                 ctx_window: Some(1_000_000),
                 ttft_ms: None,
                 output_tps: None,
+                turn_output: Some(1_311),
+                turn_billable: Some(3_648),
+                turn_id: Some(2),
             }
         );
         assert!(
@@ -17557,6 +17633,9 @@ mod session_token_usage_tests {
                 ctx_window: Some(1_000_000),
                 ttft_ms: Some(800),
                 output_tps: Some(42.5),
+                turn_output: Some(1_311),
+                turn_billable: Some(3_648),
+                turn_id: Some(1),
             }
         );
         assert_eq!(
@@ -18114,6 +18193,7 @@ mod chat_event_type_tests {
                 completion: 5,
                 total: 12,
                 cached: 2,
+                turn_id: 0,
                 request_id: Some(42),
                 message_id: None,
                 ttft_ms: Some(120),
@@ -19569,6 +19649,21 @@ impl ChatRuntimeProjector {
             CodingRuntimeEvent::Agent(event) => {
                 self.project_agent_with_switch(event, permission_session_id)
             }
+            CodingRuntimeEvent::ContextBreakdown {
+                request_id,
+                breakdown,
+            } => vec![ChatEvent::ContextBreakdown {
+                prompt: breakdown.prompt,
+                system_prompt: breakdown.system_prompt,
+                user_prompt: breakdown.user_prompt,
+                tool_defs: breakdown.tool_defs,
+                user_request: breakdown.user_request,
+                model_output: breakdown.model_output,
+                tool_result: breakdown.tool_result,
+                cold_summary: breakdown.cold_summary,
+                other: breakdown.other,
+                request_id: Some(request_id),
+            }],
             CodingRuntimeEvent::ModelSwitched {
                 provider,
                 model,
@@ -20378,6 +20473,7 @@ impl ChatRuntimeProjector {
                     completion,
                     total,
                     cached,
+                    turn_id: meta.turn_id,
                     request_id: Some(meta.request_id),
                     message_id: self.current_message_id.clone(),
                     ttft_ms: meta.ttft_ms,

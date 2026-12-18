@@ -226,6 +226,9 @@ pub struct CodingParts {
     pub approval: Arc<ApprovalMiddleware>,
     /// Lifecycle hooks in the CANONICAL ORDER (see [`assemble`]).
     hooks: Vec<Arc<dyn LifecycleHooks>>,
+    /// Captures the exact outgoing request composition at the kernel `on_request`
+    /// seam for the per-request input breakdown.
+    context_breakdown_hook: Option<Arc<crate::context::ContextBreakdownHook>>,
     /// The same session snapshot writer used by `SnapshotHook`, exposed through
     /// the kernel's manual-compaction checkpoint seam.
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
@@ -728,6 +731,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     let mut snapshot_hook_handle = None;
     let mut snapshot_persistence_status = None;
     let mut trace_hook_handle = None;
+    let context_breakdown_hook = Arc::new(crate::context::ContextBreakdownHook::new());
+    hooks.push(context_breakdown_hook.clone());
     // Env / project-instructions / git context — unconditional (v1 parity: always present).
     // Optional client system append (OpenAI/Anthropic compat) lands after AGENTS/glossary/db.
     hooks.push(Arc::new(
@@ -897,6 +902,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         _mcp_work_guard: mcp_work_guard,
         approval: Arc::new(ApprovalMiddleware::in_memory()),
         hooks,
+        context_breakdown_hook: Some(context_breakdown_hook),
         compaction_checkpoint,
         snapshot_hook: snapshot_hook_handle,
         snapshot_persistence_status,
@@ -1021,6 +1027,12 @@ impl CodingParts {
 
     pub(crate) fn snapshot_hook(&self) -> Option<Arc<SnapshotHook>> {
         self.snapshot_hook.clone()
+    }
+
+    pub(crate) fn context_breakdown_hook(
+        &self,
+    ) -> Option<Arc<crate::context::ContextBreakdownHook>> {
+        self.context_breakdown_hook.clone()
     }
 
     #[cfg(test)]

@@ -141,6 +141,14 @@ pub enum CodingRuntimeEvent {
     RewindCatalogRefreshed(Result<RewindCatalog, RuntimeError>),
     RewindFinished(Result<RewindResult, RuntimeError>),
     ContextStatsRefreshed(Result<RuntimeContextStats, RuntimeError>),
+    /// Per-bucket split of the exact prompt sent to the model for one request,
+    /// emitted right after the matching `AgentEvent::Usage`. Captured at the
+    /// kernel `on_request` seam so a round's streaming output never enters the
+    /// input buckets until the NEXT request.
+    ContextBreakdown {
+        request_id: u64,
+        breakdown: crate::context::ContextBreakdown,
+    },
     SnapshotRestoreFinished {
         correlation_id: u64,
         result: Result<Arc<SessionSnapshot>, RuntimeError>,
@@ -391,6 +399,7 @@ pub struct RuntimeContextStats {
     pub sent_tokens: usize,
     pub total_messages: usize,
     pub system_prompt: String,
+    pub breakdown: crate::context::ContextBreakdown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6221,9 +6230,28 @@ fn spawn_runtime_owner_with_optional_agent(
                                 observed_tokens = Some(meta.used_tokens as usize);
                                 turn_stats.turn_count = turn_stats.turn_count.saturating_add(1);
                                 turn_stats.last_usage = Some(meta.clone());
+                                let request_id = meta.request_id;
+                                let breakdown = resources
+                                    .as_ref()
+                                    .and_then(|runtime| runtime.parts.context_breakdown_hook())
+                                    .and_then(|hook| hook.latest())
+                                    .map(|estimate| {
+                                        crate::context::normalize_breakdown(
+                                            estimate,
+                                            meta.used_tokens as usize,
+                                        )
+                                    });
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
                                     AgentEvent::Usage(meta),
                                 ));
+                                if let Some(breakdown) = breakdown {
+                                    let _ = runtime_event_tx.send(
+                                        CodingRuntimeEvent::ContextBreakdown {
+                                            request_id,
+                                            breakdown,
+                                        },
+                                    );
+                                }
                             }
                             AgentEvent::Request { id, kind, payload } => {
                                 // Auto is a runtime-owned execution mode, so approval bypass
@@ -6845,11 +6873,32 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         },
                         Some(event @ AgentEvent::Usage(_)) => {
+                            let mut request_id = 0;
+                            let mut breakdown = None;
                             if let AgentEvent::Usage(meta) = &event {
                                 observed_tokens = Some(meta.used_tokens as usize);
+                                request_id = meta.request_id;
+                                breakdown = resources
+                                    .as_ref()
+                                    .and_then(|runtime| runtime.parts.context_breakdown_hook())
+                                    .and_then(|hook| hook.latest())
+                                    .map(|estimate| {
+                                        crate::context::normalize_breakdown(
+                                            estimate,
+                                            meta.used_tokens as usize,
+                                        )
+                                    });
                             }
                             if kernel_event_tx.send(event).is_err() {
                                 break;
+                            }
+                            if let Some(breakdown) = breakdown {
+                                let _ = runtime_event_tx.send(
+                                    CodingRuntimeEvent::ContextBreakdown {
+                                        request_id,
+                                        breakdown,
+                                    },
+                                );
                             }
                         }
                         Some(event) => {

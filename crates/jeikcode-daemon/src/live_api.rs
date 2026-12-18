@@ -2282,6 +2282,24 @@ pub(crate) enum LiveWireEvent {
         total: usize,
         #[serde(default)]
         cached: usize,
+        #[serde(default)]
+        turn_id: u64,
+    },
+    /// Per-bucket split of the accumulated prompt input for the just-finished
+    /// model request (estimates aligned to `prompt`).
+    #[serde(rename = "context_breakdown")]
+    ContextBreakdown {
+        prompt: usize,
+        system_prompt: usize,
+        user_prompt: usize,
+        tool_defs: usize,
+        user_request: usize,
+        model_output: usize,
+        tool_result: usize,
+        cold_summary: usize,
+        other: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
     },
     #[serde(rename = "state")]
     State {
@@ -2660,6 +2678,7 @@ impl NativeLiveWireProjector {
                     completion: meta.tokens.completion as usize,
                     total: (meta.tokens.prompt + meta.tokens.completion) as usize,
                     cached: meta.tokens.cached as usize,
+                    turn_id: meta.turn_id,
                 },
                 Kernel::Compacted {
                     bytes_before,
@@ -3020,6 +3039,21 @@ impl NativeLiveWireProjector {
                     message: format!("undo failed: {error}"),
                 }
             }
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::ContextBreakdown {
+                request_id,
+                breakdown,
+            }) => LiveWireEvent::ContextBreakdown {
+                prompt: breakdown.prompt,
+                system_prompt: breakdown.system_prompt,
+                user_prompt: breakdown.user_prompt,
+                tool_defs: breakdown.tool_defs,
+                user_request: breakdown.user_request,
+                model_output: breakdown.model_output,
+                tool_result: breakdown.tool_result,
+                cold_summary: breakdown.cold_summary,
+                other: breakdown.other,
+                request_id: Some(request_id),
+            },
             crate::live_hub::LiveViewEvent::Runtime(_) => return None,
         })
     }

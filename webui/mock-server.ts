@@ -126,6 +126,48 @@ type MockChatStream = {
 
 const mockChatStreams = new Map<string, MockChatStream>();
 
+type MockSessionTokenUsage = {
+  prompt: number;
+  completion: number;
+  total: number;
+  cached: number;
+  cached_estimated: boolean;
+  ctx_window: number;
+  turn_output: number;
+  turn_billable: number;
+  turn_id: number;
+  context_breakdown: Record<string, number>;
+};
+const mockSessionTokenUsage = new Map<string, MockSessionTokenUsage>();
+
+function recordMockTokenUsage(
+  sessionId: string,
+  args: {
+    prompt: number;
+    completion: number;
+    cached: number;
+    turnId: number;
+    breakdown: Record<string, number>;
+  },
+) {
+  const prev = mockSessionTokenUsage.get(sessionId);
+  const prevOutput = prev && prev.turn_id === args.turnId ? prev.turn_output : 0;
+  const prevBillable = prev && prev.turn_id === args.turnId ? prev.turn_billable : 0;
+  mockSessionTokenUsage.set(sessionId, {
+    prompt: args.prompt,
+    completion: args.completion,
+    total: args.prompt + args.completion,
+    cached: args.cached,
+    cached_estimated: false,
+    ctx_window: 1_000_000,
+    turn_output: prevOutput + args.completion,
+    turn_billable:
+      prevBillable + args.completion + Math.max(0, args.prompt - args.cached),
+    turn_id: args.turnId,
+    context_breakdown: args.breakdown,
+  });
+}
+
 function getMockChatStream(sessionId: string): MockChatStream {
   let stream = mockChatStreams.get(sessionId);
   if (!stream) {
@@ -1005,6 +1047,7 @@ function resolveGitBashPath(): string {
 
 export function mockApiPlugin(): Plugin {
   const mockTerminalStore = new Map<string, any>();
+  let mockTurnSeq = 0;
 
   async function getOrCreateTerminalSession(
     termId: string,
@@ -2633,6 +2676,32 @@ export function mockApiPlugin(): Plugin {
       .map((m, index) => (m.role === 'user' && !m.system_event ? { index, text: String(m.content || '').slice(0, 80) } : null))
       .filter((t): t is { index: number; text: string } => t != null)
       .map((t, i) => ({ ...t, ordinal: i + 1 }));
+    const storedUsage = mockSessionTokenUsage.get(s.id);
+    const fallbackUsage: MockSessionTokenUsage | null = all.length > 0
+      ? {
+          prompt: 1_869,
+          completion: 171,
+          total: 2_040,
+          cached: 1_728,
+          cached_estimated: true,
+          ctx_window: 1_000_000,
+          turn_output: 171,
+          turn_billable: 312,
+          turn_id: 1,
+          context_breakdown: {
+            prompt: 1_869,
+            system_prompt: 420,
+            user_prompt: 260,
+            tool_defs: 540,
+            user_request: 150,
+            model_output: 240,
+            tool_result: 199,
+            cold_summary: 60,
+            other: 0,
+          },
+        }
+      : null;
+    const tokenUsage = storedUsage ?? fallbackUsage;
     return {
       id: s.id,
       name: s.name,
@@ -2647,6 +2716,7 @@ export function mockApiPlugin(): Plugin {
       todos_revision: Array.isArray(s.todos) ? s.todos.length : 0,
       daemon_instance_id: 'mock_daemon_1',
       project_hash: s.project_hash,
+      ...(tokenUsage ? { token_usage: tokenUsage } : {}),
     };
   };
 
@@ -5247,12 +5317,131 @@ export function mockApiPlugin(): Plugin {
               }, delay);
               timers.push(timer);
             };
+            const turnId = ++mockTurnSeq;
+            const toolCallId = `mock-tool-${Date.now()}`;
+            const toolArgsObj = { path: 'webui/src/components/Chat.tsx' };
+            const toolArgs = JSON.stringify(toolArgsObj);
+            const toolOutput = '已读取 webui/src/components/Chat.tsx（mock）：\n- token-details-popover\n- token-popover-grid\n- token-popover-breakdown';
+            const estTokens = (text: string) => Math.max(1, Math.ceil(text.length / 3.5));
+            const reasoningSplit = Math.max(1, Math.floor(rChunks.length / 2));
+            const round1Reasoning = rChunks.slice(0, reasoningSplit).join('');
+            const round2Reasoning = rChunks.slice(reasoningSplit).join('');
+            // 第一小轮：思考 + 工具调用；第二小轮：思考 + 正文。
+            const round1Completion = estTokens(round1Reasoning) + estTokens(toolArgs);
+            const round2Completion = estTokens(round2Reasoning) + estTokens(finalReply);
+            const round1Prompt = 2_400;
+            const round2Prompt = 3_600;
+            const round1Breakdown = {
+              prompt: round1Prompt,
+              system_prompt: 720,
+              user_prompt: 380,
+              tool_defs: 860,
+              user_request: 440,
+              model_output: 0,
+              tool_result: 0,
+              cold_summary: 0,
+              other: 0,
+            };
+            const round2Breakdown = {
+              prompt: round2Prompt,
+              system_prompt: 720,
+              user_prompt: 380,
+              tool_defs: 860,
+              user_request: 440,
+              model_output: 320,
+              tool_result: 800,
+              cold_summary: 80,
+              other: 0,
+            };
+
             later(120, () => {
               publishMockChatEvent(sid, { type: 'model_request_started', request_id: 1 });
             });
-            let rIdx = 0;
-            const emitReasoning = () => {
-              if (rIdx >= rChunks.length) {
+            const emitRound1Reasoning = (i: number) => {
+              if (i >= reasoningSplit) {
+                publishMockChatEvent(sid, {
+                  type: 'tool_start',
+                  id: toolCallId,
+                  name: 'read_file',
+                  arguments: toolArgsObj,
+                  message_id: messageId,
+                });
+                later(320, () => {
+                  publishMockChatEvent(sid, {
+                    type: 'tool_result',
+                    id: toolCallId,
+                    name: 'read_file',
+                    output: toolOutput,
+                    success: true,
+                    duration_ms: 320,
+                  });
+                  // 第一小轮结算：输出只计入本轮累计，输入构成仍是本轮实际发出的 prompt。
+                  publishMockChatEvent(sid, {
+                    type: 'tokens',
+                    prompt: round1Prompt,
+                    completion: round1Completion,
+                    total: round1Prompt + round1Completion,
+                    cached: 1_200,
+                    turn_id: turnId,
+                    request_id: 1,
+                    message_id: messageId,
+                    ttft_ms: 420,
+                    output_tps: 48,
+                  });
+                  publishMockChatEvent(sid, {
+                    type: 'context_breakdown',
+                    ...round1Breakdown,
+                    request_id: 1,
+                  });
+                  recordMockTokenUsage(sid, {
+                    prompt: round1Prompt,
+                    completion: round1Completion,
+                    cached: 1_200,
+                    turnId,
+                    breakdown: round1Breakdown,
+                  });
+                  later(220, startRound2);
+                });
+                return;
+              }
+              const chunk = rChunks[i]!;
+              stream.reasoningRev += 1;
+              if (i === 0) {
+                publishMockChatEvent(sid, {
+                  type: 'model_first_token',
+                  request_id: 1,
+                  message_id: messageId,
+                  ttft_ms: 420,
+                });
+              }
+              publishMockChatEvent(sid, {
+                type: 'reasoning',
+                content: chunk,
+                message_id: messageId,
+                part_id: stream.reasoningPartId,
+                part_seq: 1,
+                part_rev: stream.reasoningRev,
+              });
+              later(160 + Math.floor(Math.random() * 100), () => emitRound1Reasoning(i + 1));
+            };
+            const startRound2 = () => {
+              publishMockChatEvent(sid, { type: 'model_request_started', request_id: 2 });
+              let rIdx = reasoningSplit;
+              const emitRound2Reasoning = () => {
+                if (rIdx < rChunks.length) {
+                  const chunk = rChunks[rIdx++]!;
+                  stream.reasoningRev += 1;
+                  publishMockChatEvent(sid, {
+                    type: 'reasoning',
+                    content: chunk,
+                    message_id: messageId,
+                    part_id: stream.reasoningPartId,
+                    part_seq: 1,
+                    part_rev: stream.reasoningRev,
+                  });
+                  later(110 + Math.floor(Math.random() * 80), emitRound2Reasoning);
+                  return;
+                }
                 let tIdx = 0;
                 let firstToken = true;
                 const emitText = () => {
@@ -5265,21 +5454,57 @@ export function mockApiPlugin(): Plugin {
                       reasoning: reasoningText,
                       created_at: endNow,
                       elapsed_ms: Date.now() - (stream.startedAt ?? Date.now()),
+                      tool_calls: [
+                        {
+                          id: toolCallId,
+                          name: 'read_file',
+                          arguments: toolArgs,
+                          output: toolOutput,
+                          status: 'done',
+                          duration_ms: 320,
+                        },
+                      ],
                     });
                     sess!.updated_at = endNow;
+                    // 第二小轮结算：prompt 已包含上一小轮模型输出与工具返回，
+                    // 本轮累计输出继续叠加（不覆盖第一小轮）。
+                    publishMockChatEvent(sid, {
+                      type: 'tokens',
+                      prompt: round2Prompt,
+                      completion: round2Completion,
+                      total: round2Prompt + round2Completion,
+                      cached: 3_100,
+                      turn_id: turnId,
+                      request_id: 2,
+                      message_id: messageId,
+                      ttft_ms: 360,
+                      output_tps: 62,
+                    });
+                    publishMockChatEvent(sid, {
+                      type: 'context_breakdown',
+                      ...round2Breakdown,
+                      request_id: 2,
+                    });
+                    recordMockTokenUsage(sid, {
+                      prompt: round2Prompt,
+                      completion: round2Completion,
+                      cached: 3_100,
+                      turnId,
+                      breakdown: round2Breakdown,
+                    });
                     runningChats.delete(sid);
                     finishMockChatTurn(sid, {
                       type: 'done',
                       session_id: sid,
                       tokens: {
-                        prompt: 2400,
-                        completion: Math.ceil(finalReply.length / 3.5),
-                        total: 2400 + Math.ceil(finalReply.length / 3.5),
-                        cached: 1200,
-                        request_id: 1,
+                        prompt: round2Prompt,
+                        completion: round2Completion,
+                        total: round2Prompt + round2Completion,
+                        cached: 3_100,
+                        request_id: 2,
                         message_id: messageId,
                       },
-                      tool_calls: null,
+                      tool_calls: 1,
                       operation_id: requestId,
                       message_id: messageId,
                       elapsed_ms: Date.now() - (stream.startedAt ?? Date.now()),
@@ -5290,9 +5515,9 @@ export function mockApiPlugin(): Plugin {
                     firstToken = false;
                     publishMockChatEvent(sid, {
                       type: 'model_first_token',
-                      request_id: 1,
+                      request_id: 2,
                       message_id: messageId,
-                      ttft_ms: 1800,
+                      ttft_ms: 360,
                     });
                   }
                   const chunk = tChunks[tIdx++]!;
@@ -5305,24 +5530,13 @@ export function mockApiPlugin(): Plugin {
                     part_seq: 2,
                     part_rev: stream.textRev,
                   });
-                  later(35 + Math.floor(Math.random() * 45), emitText);
+                  later(25 + Math.floor(Math.random() * 30), emitText);
                 };
                 emitText();
-                return;
-              }
-              const chunk = rChunks[rIdx++]!;
-              stream.reasoningRev += 1;
-              publishMockChatEvent(sid, {
-                type: 'reasoning',
-                content: chunk,
-                message_id: messageId,
-                part_id: stream.reasoningPartId,
-                part_seq: 1,
-                part_rev: stream.reasoningRev,
-              });
-              later(180 + Math.floor(Math.random() * 120), emitReasoning);
+              };
+              emitRound2Reasoning();
             };
-            later(400, emitReasoning);
+            later(400, () => emitRound1Reasoning(0));
           });
           return;
         }

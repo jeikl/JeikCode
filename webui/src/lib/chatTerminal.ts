@@ -1194,6 +1194,8 @@ export interface ComposerContextTokenLike {
   tool?: number;
   body?: number;
   total?: number;
+  turn_completion?: number;
+  turn_billable?: number;
 }
 
 export interface ComposerContextMeter {
@@ -1206,6 +1208,12 @@ export interface ComposerContextMeter {
   reasoning: number;
   tool: number;
   body: number;
+  /** 本轮（当前提问）累计输出；旧数据回退为最近一次请求的 completion。 */
+  turnOutput: number;
+  /** 本轮累计计费 Tokens；旧数据回退为单次请求口径。 */
+  turnBillable: number;
+  /** 三桶是否已知（刷新后仅有服务端单请求用量时为 false）。 */
+  turnBucketsKnown: boolean;
   total: number;
   limit: number | null;
   pctOfLimit: number | null;
@@ -1229,9 +1237,17 @@ export function buildComposerContextMeter(
   const completion = tokens?.completion ?? 0;
   const cached = tokens?.cached ?? 0;
   const isEstimated = Boolean(tokens?.cached_estimated);
+  const hasTurnTelemetry = tokens?.turn_completion != null;
+  const turnOutput = hasTurnTelemetry ? Math.max(0, tokens?.turn_completion ?? 0) : completion;
+  const turnBillable = tokens?.turn_billable != null
+    ? Math.max(0, tokens.turn_billable)
+    : completion + Math.max(0, prompt - cached);
   const reasoning = tokens?.reasoning ?? 0;
   const tool = tokens?.tool ?? 0;
-  const body = tokens?.body ?? Math.max(0, completion - reasoning - tool);
+  const body = tokens?.body ?? Math.max(0, (hasTurnTelemetry ? turnOutput : completion) - reasoning - tool);
+  const turnBucketsKnown = hasTurnTelemetry
+    ? tokens?.reasoning !== undefined || tokens?.tool !== undefined || tokens?.body !== undefined
+    : true;
   const total = tokens?.total ?? (prompt + completion);
   const limit = contextLimit != null && Number.isFinite(contextLimit) && contextLimit > 0
     ? contextLimit
@@ -1265,6 +1281,9 @@ export function buildComposerContextMeter(
     reasoning,
     tool,
     body,
+    turnOutput,
+    turnBillable,
+    turnBucketsKnown,
     total,
     limit,
     pctOfLimit,

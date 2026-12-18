@@ -5,13 +5,224 @@
 //! tool schemas, latest conversation snapshot, and last observed provider usage.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
+use async_trait::async_trait;
 use jeikcode_capabilities::compaction::is_compaction_anchor_text;
+use jeikcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use jeikcode_kernel::message::{Message, Role, SessionSnapshot, LEGACY_COLD_SUMMARY_ORIGIN};
+use jeikcode_kernel::provider::ChatOptions;
+use jeikcode_kernel::tool::ToolDef;
+use serde::{Deserialize, Serialize};
 
 use crate::config::CodingAgentConfig;
 use crate::parts::CodingParts;
 use crate::runtime::RuntimeContextStats;
+
+/// Estimated token split of the exact outgoing request, captured at the kernel's
+/// `on_request` seam (post-projection wire messages + frozen tool block).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestBreakdownEstimate {
+    pub system_prompt: usize,
+    pub user_prompt: usize,
+    pub tool_defs: usize,
+    pub user_request: usize,
+    pub model_output: usize,
+    pub tool_result: usize,
+    pub cold_summary: usize,
+}
+
+/// Per-bucket split of the accumulated prompt input. Buckets are estimates
+/// aligned to the authoritative provider prompt and always sum to `prompt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBreakdown {
+    pub prompt: usize,
+    pub system_prompt: usize,
+    pub user_prompt: usize,
+    pub tool_defs: usize,
+    pub user_request: usize,
+    pub model_output: usize,
+    pub tool_result: usize,
+    pub cold_summary: usize,
+    pub other: usize,
+}
+
+/// Captures the FINAL outgoing request composition immediately before each
+/// provider call. `on_request` is read-only and sees the exact post-projection
+/// wire messages, so the response being streamed is never counted as input —
+/// a round's output only joins the input buckets on the NEXT request.
+pub struct ContextBreakdownHook {
+    latest: Mutex<Option<RequestBreakdownEstimate>>,
+}
+
+impl Default for ContextBreakdownHook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContextBreakdownHook {
+    pub fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+        }
+    }
+
+    pub fn latest(&self) -> Option<RequestBreakdownEstimate> {
+        self.latest.lock().ok().and_then(|guard| *guard)
+    }
+}
+
+#[async_trait]
+impl LifecycleHooks for ContextBreakdownHook {
+    async fn on_request(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        _options: &ChatOptions,
+        _ctx: &TurnCtx,
+    ) {
+        let estimate = estimate_request_breakdown(messages, tools);
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = Some(estimate);
+        }
+    }
+}
+
+fn estimate_tool_defs_tokens(tools: &[ToolDef]) -> usize {
+    if tools.is_empty() {
+        return 0;
+    }
+    // Same wire heuristic as kernel `estimate_defs_tokens`.
+    let byte_count: usize = tools
+        .iter()
+        .map(|tool| {
+            tool.name.len() + tool.description.len() + tool.parameters.to_string().len() + 24
+        })
+        .sum();
+    (byte_count / 4).max(1)
+}
+
+fn estimate_messages_breakdown(
+    messages: &[&Message],
+    split_frozen_prefix: bool,
+) -> RequestBreakdownEstimate {
+    let mut out = RequestBreakdownEstimate::default();
+    let mut idx = 0;
+    while idx < messages.len() && messages[idx].role == Role::System {
+        out.system_prompt += messages[idx].estimate_tokens() as usize;
+        idx += 1;
+    }
+    if split_frozen_prefix {
+        // Frozen synthetic User prefix (memory / skills / MCP / user preferences /
+        // project instructions / custom prompts) — everything before the first
+        // real user request.
+        while idx < messages.len()
+            && messages[idx].role == Role::User
+            && messages[idx].synthetic
+            && !is_compaction_anchor_text(&messages[idx].text)
+        {
+            out.user_prompt += messages[idx].estimate_tokens() as usize;
+            idx += 1;
+        }
+    }
+    for message in &messages[idx..] {
+        let tokens = message.estimate_tokens() as usize;
+        match message.role {
+            Role::System => out.system_prompt += tokens,
+            Role::User if message.synthetic && is_compaction_anchor_text(&message.text) => {
+                out.cold_summary += tokens;
+            }
+            Role::User => out.user_request += tokens,
+            Role::Assistant => out.model_output += tokens,
+            Role::Tool => out.tool_result += tokens,
+        }
+    }
+    out
+}
+
+pub fn estimate_request_breakdown(
+    messages: &[Message],
+    tools: &[ToolDef],
+) -> RequestBreakdownEstimate {
+    let refs: Vec<&Message> = messages.iter().collect();
+    let mut estimate = estimate_messages_breakdown(&refs, true);
+    estimate.tool_defs = estimate_tool_defs_tokens(tools);
+    estimate
+}
+
+/// Normalize estimated buckets to the authoritative provider prompt so they
+/// always add up to `prompt_tokens` (the input number shown in the UI).
+pub fn normalize_breakdown(
+    raw: RequestBreakdownEstimate,
+    prompt_tokens: usize,
+) -> ContextBreakdown {
+    let raw_total = raw.system_prompt
+        + raw.user_prompt
+        + raw.tool_defs
+        + raw.user_request
+        + raw.model_output
+        + raw.tool_result
+        + raw.cold_summary;
+    if prompt_tokens == 0 {
+        return ContextBreakdown {
+            prompt: raw_total,
+            system_prompt: raw.system_prompt,
+            user_prompt: raw.user_prompt,
+            tool_defs: raw.tool_defs,
+            user_request: raw.user_request,
+            model_output: raw.model_output,
+            tool_result: raw.tool_result,
+            cold_summary: raw.cold_summary,
+            other: 0,
+        };
+    }
+    let fixed_raw = raw.system_prompt + raw.user_prompt + raw.tool_defs;
+    let (system_prompt, user_prompt, tool_defs) = if fixed_raw > prompt_tokens {
+        let system = prompt_tokens.saturating_mul(raw.system_prompt) / fixed_raw;
+        let user = prompt_tokens.saturating_mul(raw.user_prompt) / fixed_raw;
+        let tools = prompt_tokens.saturating_sub(system).saturating_sub(user);
+        (system, user, tools)
+    } else {
+        (raw.system_prompt, raw.user_prompt, raw.tool_defs)
+    };
+    let fixed = system_prompt + user_prompt + tool_defs;
+    let remaining = prompt_tokens.saturating_sub(fixed);
+    let cold_summary = raw.cold_summary.min(remaining);
+    let pool = remaining - cold_summary;
+    let conv_raw = raw.user_request + raw.model_output + raw.tool_result;
+    let (user_request, model_output, tool_result, other) = if pool == 0 {
+        (0, 0, 0, 0)
+    } else if conv_raw == 0 {
+        (0, 0, 0, pool)
+    } else {
+        let mut user_request = pool.saturating_mul(raw.user_request) / conv_raw;
+        let mut model_output = pool.saturating_mul(raw.model_output) / conv_raw;
+        let mut tool_result = pool.saturating_mul(raw.tool_result) / conv_raw;
+        let remainder = pool - (user_request + model_output + tool_result);
+        if remainder > 0 {
+            if raw.tool_result > 0 {
+                tool_result += remainder;
+            } else if raw.model_output > 0 {
+                model_output += remainder;
+            } else {
+                user_request += remainder;
+            }
+        }
+        (user_request, model_output, tool_result, 0)
+    };
+    ContextBreakdown {
+        prompt: prompt_tokens,
+        system_prompt,
+        user_prompt,
+        tool_defs,
+        user_request,
+        model_output,
+        tool_result,
+        cold_summary,
+        other,
+    }
+}
 
 pub(crate) fn current_parts_snapshot(parts: &CodingParts) -> Option<SessionSnapshot> {
     let binding = parts.session.as_ref()?;
@@ -110,6 +321,7 @@ where
         est_non_sys_tokens,
         total_messages,
         snapshot_used_tokens,
+        raw_breakdown,
     ) = if let Some(snapshot) = snapshot {
         let messages = &snapshot.messages;
         let wire: Vec<&Message> = messages
@@ -118,7 +330,7 @@ where
             .collect();
 
         let lead_system = wire.iter().take_while(|m| m.role == Role::System).count();
-        let (system_prompt, system_tokens, frozen_end) = if lead_system > 0 {
+        let (system_prompt, system_tokens, frozen_end, mut raw_breakdown) = if lead_system > 0 {
             let mut end = lead_system;
             // Include the v2 frozen synthetic user prefix (skills, MCP, memory,
             // preferences, project instructions) before the first real prompt or anchor.
@@ -134,7 +346,12 @@ where
                 .iter()
                 .map(|m| m.estimate_tokens() as usize)
                 .sum();
-            (prompt, tokens, end)
+            (
+                prompt,
+                tokens,
+                end,
+                estimate_messages_breakdown(&wire, true),
+            )
         } else {
             let blocks = baseline_blocks();
             let prompt = join_non_empty_blocks(blocks.iter().map(String::as_str));
@@ -142,8 +359,11 @@ where
                 .iter()
                 .map(|block| estimate_text_block_tokens(block))
                 .sum();
-            (prompt, tokens, 0)
+            let mut breakdown = estimate_messages_breakdown(&wire, false);
+            breakdown.system_prompt = tokens;
+            (prompt, tokens, 0, breakdown)
         };
+        raw_breakdown.tool_defs = tool_defs_tokens;
 
         let non_frozen = &wire[frozen_end..];
         let v2_cold_tokens: usize = non_frozen
@@ -187,6 +407,7 @@ where
             est_non_frozen_tokens,
             msg_count,
             snapshot_used,
+            raw_breakdown,
         )
     } else {
         let blocks = baseline_blocks();
@@ -195,7 +416,19 @@ where
             .iter()
             .map(|block| estimate_text_block_tokens(block))
             .sum();
-        (prompt, tokens, 0, 0, 0, 0)
+        (
+            prompt,
+            tokens,
+            0,
+            0,
+            0,
+            0,
+            RequestBreakdownEstimate {
+                system_prompt: tokens,
+                tool_defs: tool_defs_tokens,
+                ..RequestBreakdownEstimate::default()
+            },
+        )
     };
 
     let used_tokens = if observed_used_tokens > 0 {
@@ -239,6 +472,8 @@ where
         0.0
     };
 
+    let breakdown = normalize_breakdown(raw_breakdown, used_tokens as usize);
+
     RuntimeContextStats {
         context_window,
         used_tokens,
@@ -251,6 +486,7 @@ where
         sent_tokens,
         total_messages,
         system_prompt,
+        breakdown,
     }
 }
 
@@ -264,7 +500,7 @@ mod tests {
     };
     use jeikcode_kernel::stream::TokenUsage;
 
-    use super::compute_snapshot_context_stats;
+    use super::{compute_snapshot_context_stats, estimate_request_breakdown, normalize_breakdown};
 
     #[test]
     fn baseline_snapshot_reports_system_and_zero_messages() {
@@ -493,5 +729,53 @@ mod tests {
             "overhead must be scaled down so the buckets never exceed real usage"
         );
         assert_eq!(stats.cold_zone_tokens, 0);
+        assert_eq!(stats.breakdown.prompt, observed as usize);
+    }
+
+    #[test]
+    fn request_breakdown_classifies_frozen_user_prompt_and_aligns_to_prompt() {
+        let sys = Message::system("System persona");
+        let user_prompt = Message::synthetic_user(
+            "<user_preferences>\nPrefer concise answers.\n</user_preferences>",
+        );
+        let first_user = Message::user("Fix it");
+        let assistant = Message::assistant("Done", Vec::new());
+        let tool_result = Message::tool_result("call-1", "ok", false);
+        let messages = vec![sys, user_prompt, first_user, assistant, tool_result];
+        let tools = vec![jeikcode_kernel::tool::ToolDef {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let estimate = estimate_request_breakdown(&messages, &tools);
+        assert_eq!(
+            estimate.system_prompt,
+            messages[0].estimate_tokens() as usize
+        );
+        assert_eq!(estimate.user_prompt, messages[1].estimate_tokens() as usize);
+        assert_eq!(
+            estimate.user_request,
+            messages[2].estimate_tokens() as usize
+        );
+        assert_eq!(
+            estimate.model_output,
+            messages[3].estimate_tokens() as usize
+        );
+        assert_eq!(estimate.tool_result, messages[4].estimate_tokens() as usize);
+        assert!(estimate.tool_defs > 0);
+
+        let breakdown = normalize_breakdown(estimate, 1_000);
+        assert_eq!(breakdown.prompt, 1_000);
+        assert_eq!(
+            breakdown.system_prompt
+                + breakdown.user_prompt
+                + breakdown.tool_defs
+                + breakdown.user_request
+                + breakdown.model_output
+                + breakdown.tool_result
+                + breakdown.cold_summary
+                + breakdown.other,
+            1_000
+        );
     }
 }

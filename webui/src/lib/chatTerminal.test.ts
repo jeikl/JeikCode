@@ -56,6 +56,7 @@ import {
   mergeUnpersistedLocalNotices,
 } from './chatTerminal.ts';
 import { spliceAuthoritativeDiskTail } from './sessionProjection.ts';
+import { settleTokenUsage } from './tokenEstimate.ts';
 
 test('pending or local-only steer outline does not consume its queue card', () => {
   const pending = [{ id: 'steer-1', pending: true }];
@@ -911,6 +912,131 @@ test('composer context meter falls back to 0/limit before first turn', () => {
   assert.equal(active.pillLabel, '12k/1.0M');
   assert.equal(active.pctOfLimit, 1);
   assert.equal(active.ringCenterLabel, '50');
+});
+
+test('composer context meter separates context occupancy from turn-cumulative output', () => {
+  const fmt = (n: number | undefined | null) => String(n ?? 0);
+  const live = buildComposerContextMeter(
+    {
+      prompt: 1_000,
+      completion: 200,
+      total: 1_200,
+      cached: 800,
+      reasoning: 400,
+      tool: 100,
+      body: 300,
+      turn_completion: 800,
+      turn_billable: 1_000,
+    },
+    10_000,
+    fmt,
+  );
+  assert.equal(live.completion, 200, 'context occupancy still uses the latest request');
+  assert.equal(live.turnOutput, 800);
+  assert.equal(live.turnBillable, 1_000);
+  assert.equal(live.reasoning, 400);
+  assert.equal(live.tool, 100);
+  assert.equal(live.body, 300);
+  assert.equal(live.turnBucketsKnown, true);
+
+  const legacy = buildComposerContextMeter(
+    { prompt: 1_000, completion: 200, total: 1_200, cached: 800, reasoning: 50 },
+    10_000,
+    fmt,
+  );
+  assert.equal(legacy.turnOutput, 200);
+  assert.equal(legacy.turnBillable, 400);
+  assert.equal(legacy.body, 150);
+  assert.equal(legacy.turnBucketsKnown, true);
+
+  const restored = buildComposerContextMeter(
+    { prompt: 1_000, completion: 200, total: 1_200, cached: 800, turn_completion: 900, turn_billable: 1_100 },
+    10_000,
+    fmt,
+  );
+  assert.equal(restored.turnOutput, 900);
+  assert.equal(restored.turnBillable, 1_100);
+  assert.equal(restored.turnBucketsKnown, false);
+});
+
+test('settleTokenUsage accumulates output across rounds within one turn', () => {
+  const first = settleTokenUsage(
+    {
+      prompt: 1_000,
+      completion: 200,
+      total: 1_200,
+      cached: 900,
+      reasoning: 120,
+      tool: 0,
+      body: 80,
+      turn_completion: 200,
+      turn_billable: 200,
+      round_reasoning: 120,
+      round_tool: 0,
+      round_body: 80,
+      settled_request_id: null,
+    },
+    { prompt: 1_000, completion: 110, total: 1_110, request_id: 7 },
+    { cached: 900, cached_estimated: false },
+  );
+  assert.equal(first.turn_completion, 110);
+  assert.equal(first.turn_billable, 210);
+  assert.equal(first.reasoning, 66);
+  assert.equal(first.body, 44);
+  assert.equal(first.round_reasoning, 0);
+  assert.equal(first.settled_request_id, 7);
+
+  const streaming2 = {
+    ...first,
+    completion: 180,
+    total: 1_180,
+    reasoning: first.reasoning! + 70,
+    round_reasoning: 70,
+    body: first.body! + 110,
+    round_body: 110,
+    turn_completion: first.turn_completion! + 180,
+    turn_billable: first.turn_billable! + 180,
+  };
+  const second = settleTokenUsage(
+    streaming2,
+    { prompt: 1_500, completion: 230, total: 1_730, request_id: 8 },
+    { cached: 1_200, cached_estimated: false },
+  );
+  assert.equal(second.turn_completion, 340);
+  assert.equal(second.turn_billable, 740);
+  assert.equal(second.reasoning, 155);
+  assert.equal(second.body, 185);
+
+  // 回放同一 request_id 不得重复累计。
+  assert.equal(
+    settleTokenUsage(
+      second,
+      { prompt: 1_500, completion: 230, total: 1_730, request_id: 8 },
+      { cached: 1_200, cached_estimated: false },
+    ),
+    second,
+  );
+
+  // kernel turn_id 变化：即使客户端漏了 user 回放/重置，也重置本轮累计。
+  const switched = settleTokenUsage(
+    {
+      ...second,
+      reasoning: second.reasoning! + 20,
+      round_reasoning: 20,
+      body: second.body! + 50,
+      round_body: 50,
+      turn_completion: second.turn_completion! + 70,
+      turn_billable: second.turn_billable! + 70,
+      turn_id: 1,
+    },
+    { prompt: 1_600, completion: 90, total: 1_690, request_id: 9, turn_id: 2 },
+    { cached: 1_500, cached_estimated: false },
+  );
+  assert.equal(switched.turn_completion, 90);
+  assert.equal(switched.turn_billable, 190);
+  assert.equal(switched.reasoning, 26);
+  assert.equal(switched.body, 64);
+  assert.equal(switched.turn_id, 2);
 });
 
 test('clampCachedToPrompt never exceeds occupancy', () => {
