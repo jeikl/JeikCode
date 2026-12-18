@@ -2448,10 +2448,12 @@ mod tests {
 
     #[test]
     fn http_disconnect_guard_keeps_promoted_foreground_and_detached_alive_on_disconnect() {
-        use jeikcode_capabilities::tools::bash_runtime::{LiveBash, LiveTaskPhase};
+        use jeikcode_capabilities::tools::bash_runtime::{
+            new_terminal_channel, LiveBash, LiveTaskPhase,
+        };
         use jeikcode_kernel::tool::{ProgressSink, TaskKind};
         use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("job_fg.log");
@@ -2472,13 +2474,14 @@ mod tests {
                 last_reported_line: AtomicU64::new(0),
                 hard_limit_secs: 3600,
                 started_at_ms: 1_700_000_000_000,
-                user_stopped: AtomicBool::new(false),
+                stop_origin: AtomicU8::new(0),
                 timed_out: AtomicBool::new(false),
                 started_at: std::time::Instant::now(),
                 kill: CancellationToken::new(),
                 early_promote: CancellationToken::new(),
                 progress: ProgressSink::default(),
                 ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                terminal_tx: new_terminal_channel(),
             })
         };
         let job_fg = mk_live(

@@ -543,8 +543,8 @@ mod tests {
     #[test]
     #[cfg(feature = "tools")]
     fn reminder_state_is_runtime_scoped_for_active_tasks() {
-        use crate::tools::bash_runtime::{LiveBash, LiveTaskPhase};
-        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use crate::tools::bash_runtime::{new_terminal_channel, LiveBash, LiveTaskPhase};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
         let a = Arc::new(BashRuntimeState::new());
         let b = Arc::new(BashRuntimeState::new());
@@ -559,13 +559,14 @@ mod tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 3600,
             started_at_ms: 1_700_000_000_000,
-            user_stopped: AtomicBool::new(false),
+            stop_origin: AtomicU8::new(0),
             timed_out: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             kill: tokio_util::sync::CancellationToken::new(),
             early_promote: tokio_util::sync::CancellationToken::new(),
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
         });
         live_a.promote_to_background(
             jeikcode_kernel::tool::TaskKind::PromotedForeground,
@@ -590,9 +591,9 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "tools")]
     async fn turn_start_appends_back_process_even_with_existing_date_and_skips_synthetic_wakeup() {
-        use crate::tools::bash_runtime::{LiveBash, LiveTaskPhase};
+        use crate::tools::bash_runtime::{new_terminal_channel, LiveBash, LiveTaskPhase};
         use jeikcode_kernel::task_coordinator::{SystemEventKind, SystemEventMeta};
-        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
         let rt = Arc::new(BashRuntimeState::new());
         let live = Arc::new(LiveBash {
@@ -608,13 +609,14 @@ mod tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 3600,
             started_at_ms: 1_700_000_000_000,
-            user_stopped: AtomicBool::new(false),
+            stop_origin: AtomicU8::new(0),
             timed_out: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             kill: tokio_util::sync::CancellationToken::new(),
             early_promote: tokio_util::sync::CancellationToken::new(),
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
         });
         rt.register_live_bash(live);
         let hook = StatusReminderHook::with_runtime_state(rt);

@@ -1,5 +1,5 @@
 use crate::request::RequestCtx;
-use crate::tool::{Tool, ToolCall, ToolResult};
+use crate::tool::{Tool, ToolCall, ToolExecutionTiming, ToolResult};
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -57,6 +57,18 @@ pub trait ToolMiddleware: Send + Sync {
     /// means no real tool executed (stub / blocked / unknown-call result).
     async fn after(&self, _result: &mut ToolResult, _tool: Option<&dyn Tool>) -> AfterOutcome {
         AfterOutcome::Proceed
+    }
+
+    /// Same as [`after`](Self::after), plus the kernel-measured execution timing
+    /// captured when the tool future actually returned (not when the batch was
+    /// applied). Defaults to delegating to [`after`](Self::after).
+    async fn after_timed(
+        &self,
+        result: &mut ToolResult,
+        tool: Option<&dyn Tool>,
+        _timing: Option<ToolExecutionTiming>,
+    ) -> AfterOutcome {
+        self.after(result, tool).await
     }
 }
 

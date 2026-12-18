@@ -1422,6 +1422,7 @@ enum CallPlan {
 struct ExecutedCallResult {
     result: ToolResult,
     effective_cwd: Option<std::path::PathBuf>,
+    timing: Option<crate::tool::ToolExecutionTiming>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1555,6 +1556,8 @@ fn fan_out_coalesced_results(
                 leader_executed = leader.effective_cwd.is_some();
                 let mut cloned = leader.clone();
                 cloned.result.call_id = call.id.clone();
+                // 合流调用未独立执行，保留自身 inflight 计时口径，不复用 leader 的真实耗时。
+                cloned.timing = None;
                 if !cloned.result.is_error {
                     let leader_id = match &plans[*leader_idx] {
                         CallPlan::Execute {
@@ -7539,6 +7542,7 @@ impl RunningAgent {
                     results[i] = Some(ExecutedCallResult {
                         result: r.clone(),
                         effective_cwd: None,
+                        timing: None,
                     });
                 }
             }
@@ -7682,6 +7686,7 @@ impl RunningAgent {
                                 background_meta: None,
                             },
                             effective_cwd: None,
+                            timing: None,
                         });
                         wave_had_error = true;
                         continue;
@@ -7750,6 +7755,10 @@ impl RunningAgent {
                             },
                             requester: Some(self.rt.requester()),
                         };
+                        // Capture real execution start timing right before the tool runs so
+                        // observability records the tool's own cost, not the batch wait.
+                        let exec_started = std::time::Instant::now();
+                        let exec_started_at_ms = now_epoch_ms();
                         // Emit ToolStarted as THIS tool actually starts (inside the
                         // future, once it holds its lock) via `events.send` — NOT
                         // `self.rt.emit`, to avoid borrowing self across the await.
@@ -7781,6 +7790,11 @@ impl RunningAgent {
                             },
                         };
                         r.call_id = call.id.clone();
+                        let exec_timing = crate::tool::ToolExecutionTiming {
+                            started_at_ms: exec_started_at_ms,
+                            finished_at_ms: now_epoch_ms(),
+                            duration_ms: exec_started.elapsed().as_millis() as u64,
+                        };
                         // SETTLE FIRST, RESULT LATER: Phase ③ still applies every result
                         // in emission order (provider pairing / prefix-cache determinism),
                         // so a fast call in a batch with a slow sibling would keep its row
@@ -7795,6 +7809,7 @@ impl RunningAgent {
                             Some(ExecutedCallResult {
                                 result: r,
                                 effective_cwd: Some(effective_cwd),
+                                timing: Some(exec_timing),
                             }),
                         )
                     });
@@ -7910,6 +7925,7 @@ impl RunningAgent {
                 let Some(ExecutedCallResult {
                     mut result,
                     effective_cwd,
+                    timing,
                 }) = result_slot.take()
                 else {
                     continue; // Skip plan (no result to apply)
@@ -7922,8 +7938,9 @@ impl RunningAgent {
                     _ => None,
                 };
                 for mw in &self.middlewares {
-                    if let AfterOutcome::Block { reason } =
-                        mw.after(&mut result, executed_tool.as_deref()).await
+                    if let AfterOutcome::Block { reason } = mw
+                        .after_timed(&mut result, executed_tool.as_deref(), timing)
+                        .await
                     {
                         post_block.get_or_insert(reason);
                     }

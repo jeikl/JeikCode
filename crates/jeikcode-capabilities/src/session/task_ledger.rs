@@ -31,9 +31,13 @@ pub const MAX_PERSISTED_TASK_LOGS: usize = 64;
 pub enum CloseReason {
     UserStopTurn,
     ClientDisconnected,
-    DetachedExited { exit_code: Option<i32> },
+    DetachedExited {
+        exit_code: Option<i32>,
+    },
     HardTimeout,
     Killed,
+    /// Agent 通过 `task_ctl` 主动停止：回放时不生成系统事件/卡片。
+    AgentStopped,
     DaemonRestarted,
 }
 
@@ -396,9 +400,16 @@ pub fn format_closed_records_as_interrupt_events(
     records: &[ClosedTaskRecord],
     dropped_count: u32,
 ) -> Vec<InterruptEvent> {
-    let mut events = Vec::with_capacity(records.len());
-    for (idx, rec) in records.iter().enumerate() {
+    let included_total = records
+        .iter()
+        .filter(|rec| !matches!(rec.close_reason, CloseReason::AgentStopped))
+        .count();
+    let mut included_seen = 0usize;
+    let mut events = Vec::with_capacity(included_total);
+    for rec in records {
         let (event_kind, exit_code, status_label) = match &rec.close_reason {
+            // Agent 主动停止由 task_ctl 同步回执，恢复/回放时静默跳过，不弹卡也不注入模型。
+            CloseReason::AgentStopped => continue,
             CloseReason::DaemonRestarted => (
                 SystemEventKind::DaemonRestarted,
                 None,
@@ -432,6 +443,7 @@ pub fn format_closed_records_as_interrupt_events(
                 ),
             },
         };
+        included_seen += 1;
         let dur_str = format_duration_compact(rec.duration_secs);
         let log_display = if rec.log_path.trim().is_empty() {
             "-"
@@ -453,7 +465,7 @@ pub fn format_closed_records_as_interrupt_events(
                 summary.push('\n');
             }
         }
-        if idx + 1 == records.len() && dropped_count > 0 {
+        if included_seen == included_total && dropped_count > 0 {
             summary.push_str(&format!(
                 "\n- Note: {dropped_count} earlier closed background task entries exceeded the queue cap and were folded."
             ));
@@ -609,6 +621,36 @@ mod tests {
         let events = format_closed_records_as_interrupt_events(&ledger.pending_closure, 0);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_kind, SystemEventKind::DaemonRestarted);
+    }
+
+    #[test]
+    fn agent_stopped_closure_is_skipped_during_replay() {
+        let records = vec![
+            ClosedTaskRecord {
+                task_id: "job_agent_stop".into(),
+                kind: TaskKind::DetachedService,
+                command: "npm run dev".into(),
+                close_reason: CloseReason::AgentStopped,
+                duration_secs: 5,
+                log_path: "/tmp/a.log".into(),
+                incremental_tail: String::new(),
+                closed_at_ms: 100,
+            },
+            ClosedTaskRecord {
+                task_id: "job_user_stop".into(),
+                kind: TaskKind::DetachedService,
+                command: "npm run dev".into(),
+                close_reason: CloseReason::Killed,
+                duration_secs: 6,
+                log_path: "/tmp/a.log".into(),
+                incremental_tail: String::new(),
+                closed_at_ms: 101,
+            },
+        ];
+        let events = format_closed_records_as_interrupt_events(&records, 0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].task_id, "job_user_stop");
+        assert_eq!(events[0].event_kind, SystemEventKind::UserTerminated);
     }
 
     #[test]

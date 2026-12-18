@@ -6,9 +6,10 @@ use jeikcode_kernel::task_coordinator::{CancelScope, TaskCoordinator};
 use jeikcode_kernel::tool::{ProgressSink, TaskExitReason, TaskKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// One canonical, copy-pasteable recipe for stopping a background task by PID.
@@ -28,6 +29,40 @@ pub enum LiveTaskPhase {
     DrainingExit,
 }
 
+/// 停止请求来源：必须与自然退出、外部强杀严格区分，先占位者生效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StopOrigin {
+    Agent = 1,
+    User = 2,
+}
+
+impl StopOrigin {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Agent),
+            2 => Some(Self::User),
+            _ => None,
+        }
+    }
+}
+
+/// 后台任务真实收口结果（供 `task_ctl` 同步确认进程结束，不再依赖 round 边界事件）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskTerminalOutcome {
+    pub reason: TaskExitReason,
+    pub duration_secs: u64,
+}
+
+/// 构建 per-task 终态广播通道（无接收者时 `send_replace` 仍可写入，后续订阅者立即可见）。
+pub fn new_terminal_channel() -> watch::Sender<Option<TaskTerminalOutcome>> {
+    watch::channel(None::<TaskTerminalOutcome>).0
+}
+
 pub struct LiveBash {
     pub task_id: String,
     pub pid: u32,
@@ -39,7 +74,8 @@ pub struct LiveBash {
     pub last_reported_line: AtomicU64,
     pub hard_limit_secs: u64,
     pub started_at_ms: u64,
-    pub user_stopped: AtomicBool,
+    /// 0=未请求停止，1=AgentStop，2=UserStop；由首个停止请求原子占位。
+    pub stop_origin: AtomicU8,
     pub timed_out: AtomicBool,
     pub started_at: Instant,
     pub kill: CancellationToken,
@@ -47,9 +83,39 @@ pub struct LiveBash {
     pub early_promote: CancellationToken,
     pub progress: ProgressSink,
     pub ring_buffer: Arc<Mutex<VecDeque<String>>>,
+    /// 任务真实收口时写入终态；`task_ctl` 订阅该通道同步确认停止。
+    pub terminal_tx: watch::Sender<Option<TaskTerminalOutcome>>,
 }
 
 impl LiveBash {
+    /// 原子占位停止来源；已存在来源时保持先到者，避免 Agent 覆盖用户停止等竞态。
+    pub fn claim_stop_origin(&self, origin: StopOrigin) -> StopOrigin {
+        match self.stop_origin.compare_exchange(
+            0,
+            origin.as_u8(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => origin,
+            Err(existing) => StopOrigin::from_u8(existing).unwrap_or(origin),
+        }
+    }
+
+    pub fn stop_origin(&self) -> Option<StopOrigin> {
+        StopOrigin::from_u8(self.stop_origin.load(Ordering::SeqCst))
+    }
+
+    pub fn subscribe_terminal(&self) -> watch::Receiver<Option<TaskTerminalOutcome>> {
+        self.terminal_tx.subscribe()
+    }
+
+    pub fn publish_terminal(&self, reason: TaskExitReason, duration_secs: u64) {
+        let _ = self.terminal_tx.send_replace(Some(TaskTerminalOutcome {
+            reason,
+            duration_secs,
+        }));
+    }
+
     pub fn current_phase(&self) -> LiveTaskPhase {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -300,7 +366,7 @@ impl BashRuntimeState {
         let mut removed_ids = Vec::new();
         for entry in snapshot {
             if entry.session_id == session_id {
-                entry.user_stopped.store(true, Ordering::SeqCst);
+                entry.claim_stop_origin(StopOrigin::User);
                 entry.kill.cancel();
                 removed_ids.push(entry.task_id.clone());
                 count += 1;
@@ -421,19 +487,98 @@ impl BashRuntimeState {
 
     pub fn kill_by_task_id(&self, task_id: &str) -> Option<Arc<LiveBash>> {
         let entry = self.find_live_bash_by_task_id(task_id)?;
-        entry.user_stopped.store(true, Ordering::SeqCst);
-        entry.kill.cancel();
+        // 已进入 DrainingExit 说明进程已自然退出或已在收口，不能再把来源改写成 AgentStop。
+        if !matches!(entry.current_phase(), LiveTaskPhase::DrainingExit) {
+            entry.claim_stop_origin(StopOrigin::Agent);
+            entry.kill.cancel();
+        }
         Some(entry)
     }
 
     pub fn kill_by_pid(&self, pid: u32) -> bool {
         if let Some(e) = self.find_live_bash(pid) {
-            e.user_stopped.store(true, Ordering::SeqCst);
-            e.kill.cancel();
+            if !matches!(e.current_phase(), LiveTaskPhase::DrainingExit) {
+                e.claim_stop_origin(StopOrigin::User);
+                e.kill.cancel();
+            }
             true
         } else {
             false
         }
+    }
+
+    fn entry_is_alive(&self, entry: &LiveBash) -> bool {
+        #[cfg(windows)]
+        {
+            let job = self
+                .windows_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&entry.pid)
+                .and_then(Weak::upgrade);
+            if let Some(job) = job {
+                if let Some(active) = job.active_processes() {
+                    return active > 0;
+                }
+            }
+            return crate::process_utils::pid_is_alive(entry.pid);
+        }
+        #[cfg(unix)]
+        {
+            if entry.pid == 0 {
+                return false;
+            }
+            return crate::process_utils::pgroup_is_alive(entry.pid)
+                || crate::process_utils::pid_is_alive(entry.pid);
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            crate::process_utils::pid_is_alive(entry.pid)
+        }
+    }
+
+    /// 真实存活探针：优先按 Job Object / 进程组检查，避免把已退出但仍在排管道的任务误判为存活。
+    pub fn task_is_alive(&self, task_id: &str) -> bool {
+        self.find_live_bash_by_task_id(task_id)
+            .is_some_and(|entry| self.entry_is_alive(&entry))
+    }
+
+    /// 强制终止兜底：仅在确认仍存活时复用 Job Object / 进程组强杀，避免裸 PID 误杀。
+    pub fn force_kill_task(&self, task_id: &str) -> bool {
+        let Some(entry) = self.find_live_bash_by_task_id(task_id) else {
+            return false;
+        };
+        if !self.entry_is_alive(&entry) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let job = self
+                .windows_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&entry.pid)
+                .and_then(Weak::upgrade);
+            match job {
+                Some(job) => job.terminate(),
+                None if entry.pid != 0 => crate::process_utils::taskkill_tree(entry.pid),
+                None => {}
+            }
+        }
+        #[cfg(unix)]
+        {
+            if entry.pid != 0 {
+                unsafe {
+                    libc::killpg(entry.pid as i32, libc::SIGKILL);
+                    libc::kill(entry.pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = &entry;
+        }
+        true
     }
 
     /// 按作用域取消当前运行时下的活跃任务并同步联动 `TaskCoordinator`；
@@ -477,7 +622,7 @@ impl BashRuntimeState {
                 CancelScope::SingleTask(target_id) => entry.task_id == *target_id,
             };
             if matches_scope {
-                entry.user_stopped.store(true, Ordering::SeqCst);
+                entry.claim_stop_origin(StopOrigin::User);
                 entry.kill.cancel();
                 cancelled += 1;
             }
@@ -543,7 +688,7 @@ impl BashRuntimeState {
                 CancelScope::SingleTask(target_id) => entry.task_id == *target_id,
             };
             if matches_scope {
-                entry.user_stopped.store(true, Ordering::SeqCst);
+                entry.claim_stop_origin(StopOrigin::User);
                 entry.kill.cancel();
                 cancelled += 1;
             }
@@ -904,11 +1049,14 @@ pub fn classify_task_exit_parts(
     success: bool,
     code: Option<i32>,
     unix_signal: Option<i32>,
-    user_stopped: bool,
+    stop_origin: Option<StopOrigin>,
     timed_out: bool,
 ) -> TaskExitReason {
-    if user_stopped {
-        return TaskExitReason::InternalUserStop;
+    if let Some(origin) = stop_origin {
+        return match origin {
+            StopOrigin::Agent => TaskExitReason::AgentStop,
+            StopOrigin::User => TaskExitReason::InternalUserStop,
+        };
     }
     if timed_out {
         return TaskExitReason::HardTimeout;
@@ -942,7 +1090,7 @@ pub fn classify_task_exit_parts(
 /// 基于内部取消/超时标记与 OS `ExitStatus` 进行退出四象限判定。
 pub fn classify_task_exit(
     status: Option<&std::process::ExitStatus>,
-    user_stopped: bool,
+    stop_origin: Option<StopOrigin>,
     timed_out: bool,
 ) -> TaskExitReason {
     let success = status.is_some_and(std::process::ExitStatus::success);
@@ -954,7 +1102,7 @@ pub fn classify_task_exit(
     };
     #[cfg(not(unix))]
     let unix_signal = None;
-    classify_task_exit_parts(success, code, unix_signal, user_stopped, timed_out)
+    classify_task_exit_parts(success, code, unix_signal, stop_origin, timed_out)
 }
 
 #[cfg(test)]
@@ -984,13 +1132,14 @@ mod tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 3600,
             started_at_ms: 1_700_000_000_000,
-            user_stopped: AtomicBool::new(false),
+            stop_origin: AtomicU8::new(0),
             timed_out: AtomicBool::new(false),
             started_at: Instant::now(),
             kill: CancellationToken::new(),
             early_promote: CancellationToken::new(),
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
         })
     }
 
@@ -1098,8 +1247,8 @@ mod tests {
         assert!(fg.kill.is_cancelled());
         assert!(!prom.kill.is_cancelled());
         assert!(!bg.kill.is_cancelled());
-        assert!(fg.user_stopped.load(Ordering::SeqCst));
-        assert!(!prom.user_stopped.load(Ordering::SeqCst));
+        assert_eq!(fg.stop_origin(), Some(StopOrigin::User));
+        assert_eq!(prom.stop_origin(), None);
 
         assert_eq!(state.cancel_all_live_bash(), 3);
         assert!(prom.kill.is_cancelled());
@@ -1196,15 +1345,19 @@ mod tests {
     #[test]
     fn classify_task_exit_parts_covers_all_four_quadrants() {
         assert_eq!(
-            classify_task_exit_parts(false, Some(1), None, true, false),
+            classify_task_exit_parts(false, Some(1), None, Some(StopOrigin::User), false),
             TaskExitReason::InternalUserStop
         );
         assert_eq!(
-            classify_task_exit_parts(false, Some(1), None, false, true),
+            classify_task_exit_parts(false, Some(1), None, Some(StopOrigin::Agent), false),
+            TaskExitReason::AgentStop
+        );
+        assert_eq!(
+            classify_task_exit_parts(false, Some(1), None, None, true),
             TaskExitReason::HardTimeout
         );
         assert_eq!(
-            classify_task_exit_parts(false, None, Some(9), false, false),
+            classify_task_exit_parts(false, None, Some(9), None, false),
             TaskExitReason::ExternalKillOrSignal {
                 signal: Some(9),
                 code: None
@@ -1212,7 +1365,7 @@ mod tests {
         );
         let ctrl_c = 0xC000_013Au32 as i32;
         assert_eq!(
-            classify_task_exit_parts(false, Some(ctrl_c), None, false, false),
+            classify_task_exit_parts(false, Some(ctrl_c), None, None, false),
             TaskExitReason::ExternalKillOrSignal {
                 signal: None,
                 code: Some(ctrl_c)
@@ -1220,12 +1373,41 @@ mod tests {
         );
         // Windows 歧义退出码 1 保守归入 CommandErrorExit，不误报外部强杀
         assert_eq!(
-            classify_task_exit_parts(false, Some(1), None, false, false),
+            classify_task_exit_parts(false, Some(1), None, None, false),
             TaskExitReason::CommandErrorExit { code: 1 }
         );
         assert_eq!(
-            classify_task_exit_parts(true, Some(0), None, false, false),
+            classify_task_exit_parts(true, Some(0), None, None, false),
             TaskExitReason::NormalExit { code: 0 }
+        );
+    }
+
+    #[test]
+    fn stop_origin_first_claim_wins_and_terminal_broadcast_is_visible() {
+        let task = make_task(3001, "job_stop", "sleep 5", "s1", None);
+        assert_eq!(task.stop_origin(), None);
+        assert_eq!(task.claim_stop_origin(StopOrigin::Agent), StopOrigin::Agent);
+        assert_eq!(task.claim_stop_origin(StopOrigin::User), StopOrigin::Agent);
+        assert_eq!(task.stop_origin(), Some(StopOrigin::Agent));
+
+        let mut rx = task.subscribe_terminal();
+        assert_eq!(*rx.borrow(), None);
+        task.publish_terminal(TaskExitReason::AgentStop, 7);
+        assert_eq!(
+            *rx.borrow(),
+            Some(TaskTerminalOutcome {
+                reason: TaskExitReason::AgentStop,
+                duration_secs: 7,
+            })
+        );
+        // 晚订阅者也能读到已落定的终态
+        assert_eq!(
+            task.subscribe_terminal()
+                .borrow()
+                .clone()
+                .unwrap()
+                .duration_secs,
+            7
         );
     }
 

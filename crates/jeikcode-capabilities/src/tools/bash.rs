@@ -10,8 +10,8 @@
 
 use super::bash_log::BackgroundLogWriter;
 use super::bash_runtime::{
-    classify_task_exit, now_unix_ms, sample_process_vitals_ref, BashRuntimeState, LiveBash,
-    LiveTaskPhase,
+    classify_task_exit, new_terminal_channel, now_unix_ms, sample_process_vitals_ref,
+    BashRuntimeState, LiveBash, LiveTaskPhase, StopOrigin,
 };
 use super::{err, ok};
 use async_trait::async_trait;
@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -552,13 +552,14 @@ impl Tool for BashTool {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: max_timeout,
             started_at_ms,
-            user_stopped: AtomicBool::new(false),
+            stop_origin: AtomicU8::new(0),
             timed_out: AtomicBool::new(false),
             started_at: started,
             kill: tokio_util::sync::CancellationToken::new(),
             early_promote: tokio_util::sync::CancellationToken::new(),
             progress: progress.clone(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
         });
         runtime.register_live_bash(live.clone());
         #[cfg(windows)]
@@ -602,6 +603,7 @@ impl Tool for BashTool {
                         break;
                     }
                     _ = live.kill.cancelled() => {
+                        live.claim_stop_origin(StopOrigin::User);
                         live.mark_draining_exit();
                         #[cfg(windows)]
                         crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
@@ -889,7 +891,7 @@ impl Tool for BashTool {
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
-                    live.user_stopped.store(true, Ordering::SeqCst);
+                    live.claim_stop_origin(StopOrigin::User);
                     live.mark_draining_exit();
                     #[cfg(windows)]
                     crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
@@ -920,7 +922,7 @@ impl Tool for BashTool {
                     ));
                 }
                 _ = live.kill.cancelled() => {
-                    live.user_stopped.store(true, Ordering::SeqCst);
+                    live.claim_stop_origin(StopOrigin::User);
                     live.mark_draining_exit();
                     #[cfg(windows)]
                     crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
@@ -1392,6 +1394,10 @@ fn format_termination_stamp(
             "[jeikcode] 🛑 Process terminated by user (Terminated by User)\n\
              [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s | process tree reclaimed."
         ),
+        TaskExitReason::AgentStop => format!(
+            "[jeikcode] 🛑 Process stopped by agent (task_ctl)\n\
+             [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s | process tree reclaimed."
+        ),
         TaskExitReason::HardTimeout => format!(
             "[jeikcode] ⏰ Process stopped at configured max_timeout_secs hard limit\n\
              [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s | process tree reclaimed."
@@ -1553,7 +1559,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
 
         let reason = classify_task_exit(
             exit_status.as_ref(),
-            bg_live.user_stopped.load(Ordering::SeqCst),
+            bg_live.stop_origin(),
             bg_live.timed_out.load(Ordering::SeqCst),
         );
         let duration_secs = bg_live.started_at.elapsed().as_secs();
@@ -1576,56 +1582,106 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
         let live_wakeup = coord_opt
             .as_ref()
             .is_some_and(|c| c.can_deliver_live_interrupt());
-        #[cfg(feature = "session")]
-        if !live_wakeup {
-            if let Some((ref ledger_path, _)) = ledger_binding {
-                let exit_code = match &reason {
-                    TaskExitReason::NormalExit { code } => Some(*code),
-                    TaskExitReason::CommandErrorExit { code } => Some(*code),
-                    _ => None,
-                };
-                let close_reason = match &reason {
-                    TaskExitReason::InternalUserStop => crate::session::CloseReason::Killed,
-                    TaskExitReason::HardTimeout => crate::session::CloseReason::HardTimeout,
-                    _ => crate::session::CloseReason::DetachedExited { exit_code },
-                };
-                let closed_at_ms = u64::try_from(crate::session::now_ms().max(0)).unwrap_or(0);
-                let _ = crate::session::record_closed_task_at(
-                    ledger_path,
-                    crate::session::ClosedTaskRecord {
-                        task_id: bg_live.task_id.clone(),
-                        kind: task_kind,
-                        command: bg_live.command.clone(),
-                        close_reason,
+        let agent_stop = matches!(&reason, TaskExitReason::AgentStop);
+
+        if agent_stop {
+            // Agent 主动停止：`task_ctl` 已同步拿到终态，静默收口协调器，不投递中断、不弹卡。
+            #[cfg(feature = "session")]
+            if !live_wakeup {
+                if let Some((ref ledger_path, _)) = ledger_binding {
+                    record_closed_task_for_exit(
+                        ledger_path,
+                        &bg_live,
+                        task_kind,
+                        &reason,
                         duration_secs,
-                        log_path: log_path.clone().unwrap_or_default(),
-                        incremental_tail: tail_lines.join("\n"),
-                        closed_at_ms,
-                    },
-                );
+                        log_path.as_deref(),
+                        &tail_lines,
+                    );
+                }
             }
             if claimed_coord {
                 if let Some(ref coord) = coord_opt {
                     coord.finish_task_without_interrupt(&bg_live.task_id);
                 }
             }
-        }
-
-        if claimed_coord && live_wakeup {
-            if let Some(ref coord) = coord_opt {
-                let event = build_terminal_interrupt_event(
-                    &bg_live.task_id,
-                    task_kind,
-                    &bg_live.command,
-                    &reason,
-                    duration_secs,
-                    log_path,
-                    &tail_lines,
-                );
-                coord.push_interrupt_blocking_gate(event).await;
+            bg_live.publish_terminal(reason, duration_secs);
+        } else {
+            #[cfg(feature = "session")]
+            if !live_wakeup {
+                if let Some((ref ledger_path, _)) = ledger_binding {
+                    record_closed_task_for_exit(
+                        ledger_path,
+                        &bg_live,
+                        task_kind,
+                        &reason,
+                        duration_secs,
+                        log_path.as_deref(),
+                        &tail_lines,
+                    );
+                }
+            }
+            if !live_wakeup && claimed_coord {
+                if let Some(ref coord) = coord_opt {
+                    coord.finish_task_without_interrupt(&bg_live.task_id);
+                }
+            }
+            bg_live.publish_terminal(reason.clone(), duration_secs);
+            if claimed_coord && live_wakeup {
+                if let Some(ref coord) = coord_opt {
+                    if let Some(event) = build_terminal_interrupt_event(
+                        &bg_live.task_id,
+                        task_kind,
+                        &bg_live.command,
+                        &reason,
+                        duration_secs,
+                        log_path,
+                        &tail_lines,
+                    ) {
+                        coord.push_interrupt_blocking_gate(event).await;
+                    }
+                }
             }
         }
     });
+}
+
+#[cfg(feature = "session")]
+fn record_closed_task_for_exit(
+    ledger_path: &std::path::Path,
+    live: &LiveBash,
+    task_kind: TaskKind,
+    reason: &TaskExitReason,
+    duration_secs: u64,
+    log_path: Option<&str>,
+    tail_lines: &[String],
+) {
+    let exit_code = match reason {
+        TaskExitReason::NormalExit { code } | TaskExitReason::CommandErrorExit { code } => {
+            Some(*code)
+        }
+        _ => None,
+    };
+    let close_reason = match reason {
+        TaskExitReason::AgentStop => crate::session::CloseReason::AgentStopped,
+        TaskExitReason::InternalUserStop => crate::session::CloseReason::Killed,
+        TaskExitReason::HardTimeout => crate::session::CloseReason::HardTimeout,
+        _ => crate::session::CloseReason::DetachedExited { exit_code },
+    };
+    let closed_at_ms = u64::try_from(crate::session::now_ms().max(0)).unwrap_or(0);
+    let _ = crate::session::record_closed_task_at(
+        ledger_path,
+        crate::session::ClosedTaskRecord {
+            task_id: live.task_id.clone(),
+            kind: task_kind,
+            command: live.command.clone(),
+            close_reason,
+            duration_secs,
+            log_path: log_path.unwrap_or_default().to_string(),
+            incremental_tail: tail_lines.join("\n"),
+            closed_at_ms,
+        },
+    );
 }
 
 /// 将 `TaskExitReason` 与排空后的尾部日志构造为标准 `InterruptEvent`，供所有后台任务退出收口共用。
@@ -1637,7 +1693,7 @@ fn build_terminal_interrupt_event(
     duration_secs: u64,
     log_path: Option<String>,
     tail_lines: &[String],
-) -> jeikcode_kernel::task_coordinator::InterruptEvent {
+) -> Option<jeikcode_kernel::task_coordinator::InterruptEvent> {
     use jeikcode_kernel::task_coordinator::{
         format_duration_compact, InterruptEvent, SystemEventKind,
     };
@@ -1646,6 +1702,7 @@ fn build_terminal_interrupt_event(
     let log_display = log_path.as_deref().unwrap_or("-");
     let dur_display = format_duration_compact(duration_secs);
     let (event_kind, exit_code, error_snippet, summary_text) = match reason {
+        TaskExitReason::AgentStop => return None,
         TaskExitReason::NormalExit { code } => (
             SystemEventKind::TaskCompleted,
             Some(*code),
@@ -1724,7 +1781,7 @@ fn build_terminal_interrupt_event(
         }
     };
 
-    InterruptEvent {
+    Some(InterruptEvent {
         task_id: task_id.to_string(),
         kind,
         event_kind,
@@ -1736,7 +1793,7 @@ fn build_terminal_interrupt_event(
         error_snippet,
         progress_summary: None,
         is_terminal: true,
-    }
+    })
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -8518,6 +8575,52 @@ mod tests {
         assert!(r.content.contains("task_ctl"));
         assert!(runtime.kill_by_task_id(&meta.task_id).is_some());
         tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_stop_is_silent_without_coordinator_interrupt() {
+        let runtime = Arc::new(crate::tools::bash_runtime::BashRuntimeState::new());
+        let coord = Arc::new(jeikcode_kernel::task_coordinator::TaskCoordinator::new());
+        let (wake_tx, _wake_rx) = tokio::sync::mpsc::unbounded_channel();
+        coord.bind_wakeup_channel(wake_tx);
+        coord.set_turn_active(true);
+        runtime.attach_coordinator(Arc::clone(&coord));
+        let tool = BashTool::with_runtime_state(Arc::clone(&runtime));
+        let task_ctl =
+            crate::tools::bash_ctl::TaskCtlTool::with_runtime_state(Arc::clone(&runtime));
+        let d = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) {
+            "powershell -Command Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let started = tool
+            .execute(
+                &serde_json::json!({
+                    "command": cmd,
+                    "background": true,
+                    "settle_secs": 1
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.content);
+        let meta = started.background_meta.expect("background_meta");
+        let killed = task_ctl
+            .execute(
+                &serde_json::json!({ "action": "kill", "task_id": meta.task_id }).to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!killed.is_error, "{}", killed.content);
+        assert_eq!(killed.content, format!("Task [{}] stopped.", meta.task_id));
+        assert!(
+            !coord.has_pending_interrupts(),
+            "AgentStop must not enqueue a visible system-event interrupt"
+        );
+        assert!(!coord.has_running_promoted());
+        assert!(runtime.find_live_bash_by_task_id(&meta.task_id).is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -27,7 +27,7 @@ use jeikcode_kernel::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
 use jeikcode_kernel::provider::ChatOptions;
 use jeikcode_kernel::request::RequestCtx;
 use jeikcode_kernel::stream::TokenUsage;
-use jeikcode_kernel::tool::{Tool, ToolCall, ToolDef, ToolResult};
+use jeikcode_kernel::tool::{Tool, ToolCall, ToolDef, ToolExecutionTiming, ToolResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -993,7 +993,16 @@ impl ToolMiddleware for SessionTraceStartMiddleware {
 
 #[async_trait]
 impl ToolMiddleware for SessionTraceEndMiddleware {
-    async fn after(&self, result: &mut ToolResult, _tool: Option<&dyn Tool>) -> AfterOutcome {
+    async fn after(&self, result: &mut ToolResult, tool: Option<&dyn Tool>) -> AfterOutcome {
+        self.after_timed(result, tool, None).await
+    }
+
+    async fn after_timed(
+        &self,
+        result: &mut ToolResult,
+        _tool: Option<&dyn Tool>,
+        timing: Option<ToolExecutionTiming>,
+    ) -> AfterOutcome {
         let info = self
             .shared
             .inflight_tools
@@ -1003,12 +1012,20 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
         self.shared.touch_activity();
 
         let signals = crate::call_signals::take(&result.call_id);
-        let finished_at = now_ms().max(0) as u64;
         let Some(info) = info else {
             return AfterOutcome::Proceed;
         };
 
-        let duration_ms = info.started.elapsed().as_millis() as u64;
+        // 优先使用内核在工具 future 返回瞬间采集的真实起止时间，避免并行 batch
+        // 里快工具被慢兄弟拖到 Phase ③ 才结算而虚增耗时；无时为旧路径兜底。
+        let (started_at_ms, finished_at, duration_ms) = match timing {
+            Some(t) => (t.started_at_ms, t.finished_at_ms, t.duration_ms),
+            None => (
+                info.started_at_ms,
+                now_ms().max(0) as u64,
+                info.started.elapsed().as_millis() as u64,
+            ),
+        };
         let background_meta = result.background_meta.as_ref();
         let status = match background_meta.map(|m| m.kind) {
             Some(jeikcode_kernel::tool::TaskKind::PromotedForeground) => ToolMetricStatus::Promoted,
@@ -1022,7 +1039,7 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
             v: TOOL_METRIC_VERSION,
             call_id: result.call_id.clone(),
             name: info.name,
-            started_at: info.started_at_ms,
+            started_at: started_at_ms,
             finished_at: Some(finished_at),
             duration_ms: Some(duration_ms),
             switch_ms: info.switch_ms,
@@ -1734,5 +1751,48 @@ mod tests {
             switch_ms >= 25,
             "on_model_response 不得覆写上一段活动时间戳导致 switch_ms 塌缩（实际={switch_ms}ms）"
         );
+    }
+
+    #[tokio::test]
+    async fn end_middleware_prefers_kernel_execution_timing_over_apply_time() {
+        let (hook, mgr, _dir) = hook_with_tempdir("s-timing");
+        hook.shared.inflight_tools.lock().unwrap().insert(
+            "call-fast".into(),
+            InflightTool {
+                name: "task_ctl".into(),
+                started: Instant::now(),
+                started_at_ms: 10_000,
+                switch_ms: 5,
+                target_hint: None,
+                turn_id: Some(1),
+                round: Some(1),
+            },
+        );
+        let end = hook.end_middleware();
+        let mut result = ToolResult {
+            call_id: "call-fast".into(),
+            content: "Task [job_x] stopped.".into(),
+            is_error: false,
+            images: vec![],
+            exit_status: None,
+            background_meta: None,
+        };
+        let outcome = end
+            .after_timed(
+                &mut result,
+                None,
+                Some(ToolExecutionTiming {
+                    started_at_ms: 20_000,
+                    finished_at_ms: 20_075,
+                    duration_ms: 75,
+                }),
+            )
+            .await;
+        assert!(matches!(outcome, AfterOutcome::Proceed));
+        let metrics = mgr.read_tool_metrics("s-timing").unwrap();
+        let rec = metrics.get("call-fast").expect("persisted metric");
+        assert_eq!(rec.started_at, 20_000);
+        assert_eq!(rec.finished_at, Some(20_075));
+        assert_eq!(rec.duration_ms, Some(75));
     }
 }

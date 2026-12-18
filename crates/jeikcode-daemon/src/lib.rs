@@ -10257,7 +10257,7 @@ async fn get_session_task_log(
         let running = !matches!(
             live.current_phase(),
             jeikcode_capabilities::tools::bash_runtime::LiveTaskPhase::DrainingExit
-        ) && !live.user_stopped.load(std::sync::atomic::Ordering::Acquire);
+        ) && live.stop_origin().is_none();
         let disk_path = log_path.trim().to_string();
         if !disk_path.is_empty() && std::path::Path::new(&disk_path).is_file() {
             let disk_for_read = disk_path.clone();
@@ -20325,12 +20325,21 @@ impl ChatRuntimeProjector {
             }
             Agent::ToolFinished { call_id, is_error } => {
                 let finished_at = Self::now_ms();
+                let is_task_ctl = self
+                    .live_tools
+                    .get(&call_id)
+                    .is_some_and(|metric| metric.name == "task_ctl");
                 let duration_ms = self.live_tools.get_mut(&call_id).map(|metric| {
                     let duration = metric.started.elapsed().as_millis() as u64;
                     metric.finished_at_ms = Some(finished_at);
                     metric.duration_ms = Some(duration);
                     duration
                 });
+                if is_task_ctl {
+                    // task_ctl kill 的 AgentStop 走静默收口，不产生 VisibleSystemEvent；
+                    // 这里显式广播一次任务看板失效，让前端后台任务条及时消失。
+                    publish_tasks_changed(session_id);
+                }
                 // A tool returning is a real activity edge: the next tool's
                 // `switch` measures the agent's reaction after this completion.
                 self.last_activity_at_ms = finished_at;
@@ -39301,13 +39310,15 @@ mod adaptive_sentry_phase3_tests {
         upsert_running_task_at, DisplayIndexRow, DisplayRecord, PersistedRunningTask,
         PresentationFile, SessionMeta, ToolMetricRecord, ToolMetricStatus,
     };
-    use jeikcode_capabilities::tools::bash_runtime::{BashRuntimeState, LiveBash, LiveTaskPhase};
+    use jeikcode_capabilities::tools::bash_runtime::{
+        new_terminal_channel, BashRuntimeState, LiveBash, LiveTaskPhase, StopOrigin,
+    };
     use jeikcode_kernel::event::AgentEvent;
     use jeikcode_kernel::message::{Message as KernelMessage, SessionSnapshot};
     use jeikcode_kernel::task_coordinator::{SystemEventKind, SystemEventMeta, SystemEventTaskRef};
     use jeikcode_kernel::tool::{ProgressSink, TaskKind, ToolBackgroundMeta, ToolCall, ToolResult};
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
     fn sample_meta() -> SystemEventMeta {
         SystemEventMeta {
@@ -39608,13 +39619,14 @@ mod adaptive_sentry_phase3_tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 1800,
             started_at_ms: 1_762_600_000_000,
-            user_stopped: AtomicBool::new(false),
+            stop_origin: AtomicU8::new(0),
             timed_out: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             kill: tokio_util::sync::CancellationToken::new(),
             early_promote: tokio_util::sync::CancellationToken::new(),
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
         });
         rt.register_live_bash(live_fg.clone());
         state
@@ -39638,13 +39650,14 @@ mod adaptive_sentry_phase3_tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 3600,
             started_at_ms: 1_762_600_000_000,
-            user_stopped: AtomicBool::new(false),
+            stop_origin: AtomicU8::new(0),
             timed_out: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             kill: tokio_util::sync::CancellationToken::new(),
             early_promote: tokio_util::sync::CancellationToken::new(),
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
         });
         rt.register_live_bash(live_bg);
         assert!(has_running_detached_service_in(
@@ -39730,9 +39743,7 @@ mod adaptive_sentry_phase3_tests {
             .into_response();
         assert_eq!(kill_resp.status(), StatusCode::OK);
         assert!(live_fg.kill.is_cancelled());
-        assert!(live_fg
-            .user_stopped
-            .load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(live_fg.stop_origin(), Some(StopOrigin::User));
         let mut saw_tasks_changed = false;
         while let Ok(ev) = rx_global.try_recv() {
             if matches!(ev, GlobalWireEvent::TasksChanged { ref session_id } if session_id == sid) {

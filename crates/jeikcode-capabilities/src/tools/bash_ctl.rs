@@ -1,12 +1,13 @@
 //! `task_ctl` — model-facing lifecycle control for promoted & detached bash tasks.
 
-use super::bash_runtime::BashRuntimeState;
+use super::bash_runtime::{BashRuntimeState, TaskTerminalOutcome};
 use super::{err, ok};
 use async_trait::async_trait;
-use jeikcode_kernel::tool::{RiskLevel, TaskKind, Tool, ToolContext, ToolResult};
+use jeikcode_kernel::tool::{RiskLevel, TaskExitReason, TaskKind, Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Default)]
 pub struct TaskCtlTool {
@@ -46,7 +47,7 @@ impl Tool for TaskCtlTool {
     }
 
     fn description(&self) -> &str {
-        "Manage running background bash tasks: 'list' active tasks (only to look up unknown task_ids or check for leftover processes—do not call 'list' when you already have a task_id from promotion or already received an interrupt notification; inspect logs with `read`, continue other independent work, or reply briefly), or 'kill' a running task by task_id."
+        "Manage running background bash tasks: 'list' active tasks (only to look up unknown task_ids or check for leftover processes—do not call 'list' when you already have a task_id from promotion or already received an interrupt notification; inspect logs with `read`, continue other independent work, or reply briefly), or 'kill' a running task by task_id (waits briefly for confirmed stop and returns a minimal result)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -79,7 +80,7 @@ impl Tool for TaskCtlTool {
         true
     }
 
-    async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let runtime = self.runtime_state();
         let a: TaskCtlArgs = match serde_json::from_str(args) {
             Ok(a) => a,
@@ -101,7 +102,7 @@ impl Tool for TaskCtlTool {
                 else {
                     return err("task_ctl: 'task_id' is required for action='kill'.");
                 };
-                execute_kill(runtime.as_ref(), tid, a.reason.as_deref())
+                execute_kill(runtime.as_ref(), tid, a.reason.as_deref(), ctx).await
             }
             other => err(format!(
                 "task_ctl: unknown action `{other}`. Expected one of: list, kill."
@@ -138,47 +139,96 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
     ok(out.trim_end().to_string())
 }
 
-fn execute_kill(runtime: &BashRuntimeState, task_id: &str, reason: Option<&str>) -> ToolResult {
+/// 等待正常退出确认的窗口（实测停止耗时 ~0.1s；覆盖 monitor 的 500ms wait 起点）。
+const STOP_CONFIRM_WAIT: Duration = Duration::from_millis(1500);
+/// 超时触发内核级强杀后的额外确认窗口（覆盖 `drain_pipes` 2s 硬超时的尾部）。
+const FORCE_KILL_CONFIRM_WAIT: Duration = Duration::from_millis(1200);
+
+async fn execute_kill(
+    runtime: &BashRuntimeState,
+    task_id: &str,
+    _reason: Option<&str>,
+    ctx: &ToolContext,
+) -> ToolResult {
     let Some(entry) = runtime.kill_by_task_id(task_id) else {
         return err(format!(
             "task_ctl: no active task found with task_id `{task_id}`. Run task_ctl(action=\"list\") to inspect active tasks."
         ));
     };
-    let tail = entry.tail_logs(10).join("\n");
-    let log_path = entry.log_path().unwrap_or_default();
-    let reason_line = reason
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|r| format!("\nReason: {r}"))
-        .unwrap_or_default();
-    let tail_section = if tail.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nLatest captured tail:\n{tail}")
-    };
-    let read_hint = if log_path.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nInspect saved log with `read`: \
-             read(path=\"{log_path}\", offset=-50, limit=50) or \
-             read(path=\"{log_path}\", keyword=\"error\", upward=10, downward=20)."
-        )
-    };
+    let mut terminal_rx = entry.subscribe_terminal();
+    if let Some(outcome) = wait_for_terminal(&mut terminal_rx, STOP_CONFIRM_WAIT, &ctx.cancel).await
+    {
+        return ok(format_stopped(task_id, &outcome.reason));
+    }
+    // 超时兜底：仅当真实存活时才做 OS 级强杀，避免对已退出但仍在排管道的任务误操作。
+    if runtime.task_is_alive(task_id) {
+        runtime.force_kill_task(task_id);
+    }
+    if let Some(outcome) =
+        wait_for_terminal(&mut terminal_rx, FORCE_KILL_CONFIRM_WAIT, &ctx.cancel).await
+    {
+        return ok(format_stopped(task_id, &outcome.reason));
+    }
     ok(format!(
-        "Stop signal sent to task [{task_id}] (pid={}, command=`{}`).{reason_line}\nLog path: {log_path}{tail_section}{read_hint}",
-        entry.pid, entry.command
+        "Task [{task_id}] stop signal sent; exit not confirmed."
     ))
+}
+
+fn format_stopped(task_id: &str, reason: &TaskExitReason) -> String {
+    match reason {
+        TaskExitReason::AgentStop => format!("Task [{task_id}] stopped."),
+        TaskExitReason::InternalUserStop => format!("Task [{task_id}] stopped by user."),
+        TaskExitReason::NormalExit { code } => {
+            format!("Task [{task_id}] already exited (exit code {code}).")
+        }
+        TaskExitReason::CommandErrorExit { code } => {
+            format!("Task [{task_id}] already exited with error (exit code {code}).")
+        }
+        TaskExitReason::HardTimeout => {
+            format!("Task [{task_id}] already stopped (hard timeout).")
+        }
+        TaskExitReason::ExternalKillOrSignal { .. } => {
+            format!("Task [{task_id}] already terminated externally.")
+        }
+    }
+}
+
+async fn wait_for_terminal(
+    rx: &mut tokio::sync::watch::Receiver<Option<TaskTerminalOutcome>>,
+    wait: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<TaskTerminalOutcome> {
+    if let Some(outcome) = rx.borrow().clone() {
+        return Some(outcome);
+    }
+    let _ = tokio::time::timeout(wait, async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    if rx.borrow().is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    rx.borrow().clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::bash_runtime::{LiveBash, LiveTaskPhase};
+    use crate::tools::bash_runtime::{new_terminal_channel, LiveBash, LiveTaskPhase, StopOrigin};
     use jeikcode_kernel::tool::ProgressSink;
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
     use std::time::Instant;
     use tokio_util::sync::CancellationToken;
 
@@ -194,7 +244,8 @@ mod tests {
     fn seed_task(rt: &BashRuntimeState, task_id: &str, kind: TaskKind) -> Arc<LiveBash> {
         let task = Arc::new(LiveBash {
             task_id: task_id.into(),
-            pid: 4242,
+            // 测试用假任务不绑定真实 PID，避免强杀兜底误触宿主进程。
+            pid: 0,
             session_id: "sess-ctl".into(),
             command: "cargo test --workspace".into(),
             phase: std::sync::Mutex::new(LiveTaskPhase::Background(kind)),
@@ -203,13 +254,14 @@ mod tests {
             last_reported_line: AtomicU64::new(0),
             hard_limit_secs: 3600,
             started_at_ms: 1_700_000_000_000,
-            user_stopped: AtomicBool::new(false),
+            stop_origin: AtomicU8::new(0),
             timed_out: AtomicBool::new(false),
             started_at: Instant::now(),
             kill: CancellationToken::new(),
             early_promote: CancellationToken::new(),
             progress: ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
         });
         task.push_log_line("Compiling demo v0.1.0");
         rt.register_live_bash(Arc::clone(&task));
@@ -237,6 +289,11 @@ mod tests {
         assert!(legacy.is_error);
         assert!(legacy.content.contains("unknown action"));
 
+        let task_for_kill = Arc::clone(&task);
+        tokio::spawn(async move {
+            task_for_kill.kill.cancelled().await;
+            task_for_kill.publish_terminal(TaskExitReason::AgentStop, 1);
+        });
         let killed = tool
             .execute(
                 r#"{"action":"kill","task_id":"job_ctl1","reason":"infinite loop"}"#,
@@ -244,9 +301,46 @@ mod tests {
             )
             .await;
         assert!(!killed.is_error);
+        assert_eq!(killed.content, "Task [job_ctl1] stopped.");
         assert!(task.kill.is_cancelled());
-        assert!(task.user_stopped.load(Ordering::SeqCst));
-        assert!(killed.content.contains("keyword=\"error\""));
-        assert!(killed.content.contains("offset=-50"));
+        assert_eq!(task.stop_origin(), Some(StopOrigin::Agent));
+    }
+
+    #[tokio::test]
+    async fn task_ctl_kill_preserves_first_stop_origin() {
+        let rt = Arc::new(BashRuntimeState::new());
+        let task = seed_task(&rt, "job_ctl2", TaskKind::DetachedService);
+        let tool = TaskCtlTool::with_runtime_state(Arc::clone(&rt));
+        assert_eq!(task.claim_stop_origin(StopOrigin::User), StopOrigin::User);
+        let task_for_kill = Arc::clone(&task);
+        tokio::spawn(async move {
+            task_for_kill.kill.cancelled().await;
+            task_for_kill.publish_terminal(TaskExitReason::InternalUserStop, 2);
+        });
+        let killed = tool
+            .execute(r#"{"action":"kill","task_id":"job_ctl2"}"#, &dummy_ctx())
+            .await;
+        assert!(!killed.is_error);
+        assert_eq!(killed.content, "Task [job_ctl2] stopped by user.");
+        assert_eq!(task.stop_origin(), Some(StopOrigin::User));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_ctl_kill_reports_unconfirmed_after_bounded_wait() {
+        let rt = Arc::new(BashRuntimeState::new());
+        // 无 monitor 发布终态：验证超时返回不谎报已停止。
+        let _task = seed_task(&rt, "job_ctl_timeout", TaskKind::DetachedService);
+        let tool = TaskCtlTool::with_runtime_state(Arc::clone(&rt));
+        let killed = tool
+            .execute(
+                r#"{"action":"kill","task_id":"job_ctl_timeout"}"#,
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!killed.is_error);
+        assert_eq!(
+            killed.content,
+            "Task [job_ctl_timeout] stop signal sent; exit not confirmed."
+        );
     }
 }

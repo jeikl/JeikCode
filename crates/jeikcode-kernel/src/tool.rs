@@ -91,6 +91,14 @@ impl TaskKind {
     }
 }
 
+/// 一次真实工具执行的起止时间（内核在工具 future 返回瞬间采集，供中间件记录真实耗时）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolExecutionTiming {
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub duration_ms: u64,
+}
+
 /// 工具结果旁路元数据（写入事件、toolmetrics 与消息后台回执；绝不序列化进上游 LLM 请求体）。
 ///
 /// 消息侧（[`crate::message::Message::background`]）持久化一份结构化副本，供压缩折叠层
@@ -121,6 +129,8 @@ pub enum TaskExitReason {
         code: i32,
     },
     InternalUserStop,
+    /// 由 Agent 通过 `task_ctl` 主动停止（与用户手动停止严格区分）。
+    AgentStop,
     HardTimeout,
     ExternalKillOrSignal {
         signal: Option<i32>,
