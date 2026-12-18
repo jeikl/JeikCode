@@ -566,9 +566,9 @@ function renderProcessItems(
 }
 
 function computeLiveToolDiffStats(tool: ToolRow) {
-  // 折叠行右侧只给写入类工具显示 +N -M；只读 shell diff 不进入折叠行。
+  // 折叠行右侧只给成功的写入类工具显示 +N -M；只读 shell diff 与失败写工具不进入折叠行。
   return isWritingTool(tool.name, tool.args)
-    ? computeToolDiffStats(tool.name, tool.output, tool.args)
+    ? computeToolDiffStats(tool.name, tool.output, tool.args, tool.status)
     : null;
 }
 

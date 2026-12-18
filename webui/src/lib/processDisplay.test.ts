@@ -726,7 +726,8 @@ test('Key Details folds all system_events into process_group and splits at repli
   assert.equal(g0.summary.detachedCount, 0);
   assert.equal(turn.turnSummary?.promotedCount, 0);
   assert.equal(turn.turnSummary?.detachedCount, 0);
-  assert.equal(g0.summary.progressPulseCount, 1);
+  // job_1 completed after its pulse, so the pulse badge is consumed.
+  assert.equal(g0.summary.progressPulseCount, 0);
   assert.equal(g0.summary.systemEventCount, 1);
   assert.equal(g0.summary.completedEventCount, 1);
   assert.equal(g0.items.some((it) => it.kind === 'progress_pulse'), true);
@@ -921,8 +922,9 @@ test('Key Details merges consecutive same-task progress_pulse blocks and counts 
     assert.equal(pulseItems[1]?.pulseCount, 1);
     assert.equal(pulseItems[2]?.key, 'p5');
     assert.equal(pulseItems[2]?.pulseCount, 1);
-    assert.equal(group.summary.progressPulseCount, 5);
-    assert.equal(projected[1].turnSummary?.progressPulseCount, 5);
+    // svc_2 是 detached_service，不会产生进度脉冲（仅 promoted_foreground 计入）。
+    assert.equal(group.summary.progressPulseCount, 4);
+    assert.equal(projected[1].turnSummary?.progressPulseCount, 4);
   }
 });
 
@@ -1056,5 +1058,199 @@ test('Key Details classifies progress_pulse with trailing reasoning under events
     assert.equal(g.summary.reasoningCount, 1);
     assert.deepEqual(g.summary.rankedCategories, ['events']);
     assert.equal(g.summary.liveCategory, 'events');
+  }
+});
+
+test('summarizeProcessItems excludes failed and incomplete writes from diff totals', () => {
+  const okArgs = JSON.stringify({ file_path: 'a.ts', old_string: 'a', new_string: 'b\nc' });
+  const failArgs = JSON.stringify({ file_path: 'b.ts', old_string: 'x', new_string: 'y\nz\nw' });
+  const incompleteArgs = JSON.stringify({ file_path: 'c.ts', content: '1\n2\n3\n4' });
+  const summary = summarizeProcessItems([
+    {
+      kind: 'tool',
+      key: 'e1',
+      tool: { id: 'e1', name: 'edit', args: okArgs, output: '', status: 'done' },
+      origIdx: 1,
+    },
+    {
+      kind: 'tool',
+      key: 'e2',
+      tool: {
+        id: 'e2',
+        name: 'edit',
+        args: failArgs,
+        output: 'edit: hunk 1/1 failed. The file was NOT modified.',
+        status: 'error',
+      },
+      origIdx: 1,
+    },
+    {
+      kind: 'tool',
+      key: 'e3',
+      tool: { id: 'e3', name: 'write', args: incompleteArgs, output: 'failed', status: 'incomplete' },
+      origIdx: 1,
+    },
+  ]);
+  assert.equal(summary.additions, 2);
+  assert.equal(summary.deletions, 1);
+});
+
+test('progress pulse count decrements on terminal events and never goes negative', () => {
+  const pulse = (id: string, origIdx: number) => ({
+    msg: {
+      role: 'user' as const,
+      id,
+      systemEvent: {
+        kind: 'progress_pulse' as const,
+        tasks: [
+          {
+            task_id: 'job_1',
+            kind: 'promoted_foreground' as const,
+            command: 'cargo build',
+            duration_secs: 60,
+            progress_summary: 'building',
+          },
+        ],
+      },
+      parts: [{ kind: 'text' as const, text: 'building' }],
+    },
+    origIdx,
+  });
+  const terminal = (id: string, kind: 'task_completed' | 'task_failed', origIdx: number) => ({
+    msg: {
+      role: 'user' as const,
+      id,
+      systemEvent: {
+        kind,
+        tasks: [
+          {
+            task_id: 'job_1',
+            kind: 'promoted_foreground' as const,
+            command: 'cargo build',
+            duration_secs: 60,
+          },
+        ],
+      },
+      parts: [{ kind: 'text' as const, text: kind }],
+    },
+    origIdx,
+  });
+
+  const pulse2Msgs = [
+    { msg: { role: 'user' as const, id: 'u0', parts: [{ kind: 'text' as const, text: 'run' }] }, origIdx: 0 },
+    pulse('p1', 1),
+    pulse('p2', 2),
+    terminal('t1', 'task_completed', 3),
+    {
+      msg: assistantRecord('a1', [{ kind: 'text', text: 'done' }]),
+      origIdx: 4,
+    },
+  ];
+  const p2Turn = projectTimelineForKeyDetails(pulse2Msgs, {
+    busy: false,
+    lastNonSystemIdx: 4,
+  })[1];
+  assert.equal(p2Turn?.kind, 'assistant_turn');
+  if (p2Turn?.kind === 'assistant_turn') {
+    assert.equal(p2Turn.processGroups[0]?.summary.progressPulseCount, 1);
+    assert.equal(p2Turn.turnSummary?.progressPulseCount, 1);
+  }
+
+  const pulseFloorMsgs = [
+    { msg: { role: 'user' as const, id: 'u0', parts: [{ kind: 'text' as const, text: 'run' }] }, origIdx: 0 },
+    pulse('p1', 1),
+    terminal('t1', 'task_failed', 2),
+    terminal('t2', 'task_completed', 3),
+    {
+      msg: assistantRecord('a1', [{ kind: 'text', text: 'done' }]),
+      origIdx: 4,
+    },
+  ];
+  const floorTurn = projectTimelineForKeyDetails(pulseFloorMsgs, {
+    busy: false,
+    lastNonSystemIdx: 4,
+  })[1];
+  assert.equal(floorTurn?.kind, 'assistant_turn');
+  if (floorTurn?.kind === 'assistant_turn') {
+    assert.equal(floorTurn.processGroups[0]?.summary.progressPulseCount, 0);
+    assert.equal(floorTurn.turnSummary?.progressPulseCount, 0);
+  }
+});
+
+test('failed background task count is temporary and clears on a later matching bash success', () => {
+  const event = (
+    id: string,
+    kind: 'task_failed' | 'task_completed',
+    taskKind: 'promoted_foreground' | 'detached_service',
+    taskId: string,
+    origIdx: number,
+  ) => ({
+    msg: {
+      role: 'user' as const,
+      id,
+      systemEvent: {
+        kind,
+        tasks: [
+          {
+            task_id: taskId,
+            kind: taskKind,
+            command: 'cargo test',
+            duration_secs: 30,
+            ...(kind === 'task_failed' ? { exit_code: 1 } : {}),
+          },
+        ],
+      },
+      parts: [{ kind: 'text' as const, text: id }],
+    },
+    origIdx,
+  });
+  const bashSuccess = (id: string, origIdx: number) => ({
+    msg: assistantRecord(id, [
+      {
+        kind: 'tool',
+        tool: {
+          id: `${id}-tool`,
+          name: 'run_command',
+          args: '{"command":"echo ok"}',
+          status: 'done' as const,
+          output: 'ok',
+        },
+      },
+    ]),
+    origIdx,
+  });
+
+  const bothCanceled = [
+    { msg: { role: 'user' as const, id: 'u0', parts: [{ kind: 'text' as const, text: 'run' }] }, origIdx: 0 },
+    event('f_fg', 'task_failed', 'promoted_foreground', 'job_fg', 1),
+    event('f_bg', 'task_failed', 'detached_service', 'job_bg', 2),
+    bashSuccess('m_tool', 3),
+    event('done_bg', 'task_completed', 'detached_service', 'job_bg', 4),
+    { msg: assistantRecord('a1', [{ kind: 'text', text: 'ok' }]), origIdx: 5 },
+  ];
+  const turn = projectTimelineForKeyDetails(bothCanceled, {
+    busy: false,
+    lastNonSystemIdx: 5,
+  })[1];
+  assert.equal(turn?.kind, 'assistant_turn');
+  if (turn?.kind === 'assistant_turn') {
+    assert.equal(turn.processGroups[0]?.summary.failedEventCount, 0);
+    assert.equal(turn.turnSummary?.failedEventCount, 0);
+  }
+
+  // Foreground success must not clear a detached-service failure.
+  const kindMismatch = [
+    { msg: { role: 'user' as const, id: 'u0', parts: [{ kind: 'text' as const, text: 'run' }] }, origIdx: 0 },
+    event('f_bg', 'task_failed', 'detached_service', 'job_bg', 1),
+    bashSuccess('m_tool', 2),
+    { msg: assistantRecord('a1', [{ kind: 'text', text: 'ok' }]), origIdx: 3 },
+  ];
+  const mismatchTurn = projectTimelineForKeyDetails(kindMismatch, {
+    busy: false,
+    lastNonSystemIdx: 3,
+  })[1];
+  assert.equal(mismatchTurn?.kind, 'assistant_turn');
+  if (mismatchTurn?.kind === 'assistant_turn') {
+    assert.equal(mismatchTurn.processGroups[0]?.summary.failedEventCount, 1);
   }
 });

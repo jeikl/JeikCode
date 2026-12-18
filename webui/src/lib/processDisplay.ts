@@ -5,7 +5,7 @@
  * wire events, `origIdx` indices, or search/anchor identities.
  */
 
-import type { SystemEventKind, SystemEventMeta } from '../api.ts';
+import type { SystemEventKind, SystemEventMeta, TaskKind } from '../api.ts';
 import type { CanvasRecord } from './canvas/records.ts';
 import { textMatchesSearch, toolMatchesSearch } from './canvasSearch.ts';
 import { subtasksFromTaskArgs } from './subtasks.ts';
@@ -66,7 +66,7 @@ export interface ProcessGroupSummary {
   promotedCount: number;
   /** 本过程组内主动转入后台常驻的青绿卡工具数。 */
   detachedCount: number;
-  /** “关键细节”模式下收拢进过程组的进度巡检次数。 */
+  /** “关键细节”模式下尚未被进程终结扣减的进度巡检次数（≥ 0）。 */
   progressPulseCount: number;
   /** 收拢进过程组的非巡检类任务中断卡数量及语义计数。 */
   systemEventCount: number;
@@ -320,7 +320,8 @@ function extractToolLiveDetail(tool: ToolRow): string {
 }
 
 function shouldComputeDiffForTool(tool: ToolRow): boolean {
-  // 仅写入类工具计入折叠条汇总的 +N -M；只读 shell diff 不计入。
+  // 仅成功的写入类工具计入折叠条汇总的 +N -M；只读 shell diff 与失败/未完成的写工具不计入。
+  if (tool.status === 'error' || tool.status === 'incomplete') return false;
   return isWritingTool(tool.name, tool.args);
 }
 
@@ -371,6 +372,106 @@ function collectSettledTaskIds(
   }
 }
 
+function isBashToolName(name: string): boolean {
+  return name === 'run_command' || name === 'bash';
+}
+
+function eventTaskKind(task: { kind: TaskKind }): TaskKind {
+  return task.kind === 'detached_service' ? 'detached_service' : 'promoted_foreground';
+}
+
+/** 只有“在后台的前台任务”（promoted_foreground）会产生进度脉冲。 */
+function promotedTaskUnits(tasks: ReadonlyArray<{ kind: TaskKind }>): number {
+  return tasks.reduce(
+    (count, task) => count + (eventTaskKind(task) === 'promoted_foreground' ? 1 : 0),
+    0,
+  );
+}
+
+function localProgressPulseCount(items: ProcessItem[]): number {
+  let count = 0;
+  for (const item of items) {
+    if (item.kind === 'progress_pulse') {
+      const pulseUnits = promotedTaskUnits(item.systemEvent.tasks);
+      count += item.pulseCount * pulseUnits;
+    } else if (
+      item.kind === 'system_event' &&
+      SETTLED_BACKGROUND_EVENT_KINDS.has(item.systemEvent.kind)
+    ) {
+      count = Math.max(0, count - promotedTaskUnits(item.systemEvent.tasks));
+    }
+  }
+  return count;
+}
+
+function terminalPromotedUnits(items: ProcessItem[]): number {
+  let units = 0;
+  for (const item of items) {
+    if (
+      item.kind === 'system_event' &&
+      SETTLED_BACKGROUND_EVENT_KINDS.has(item.systemEvent.kind)
+    ) {
+      units += promotedTaskUnits(item.systemEvent.tasks);
+    }
+  }
+  return units;
+}
+
+/**
+ * Reconcile pulse and failed-event counters across process groups (reverse
+ * chronological): a terminal event consumes one earlier pulse (floor 0), and a
+ * later successful foreground/background bash consumes one earlier failed event
+ * of the same task kind (floor 0) without matching exact commands/task ids.
+ */
+function reconcileProcessCounters(groups: ProcessGroupBlock[]): void {
+  let laterTerminalUnits = 0;
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const group = groups[i]!;
+    const localPulse = localProgressPulseCount(group.items);
+    group.summary.progressPulseCount = Math.max(0, localPulse - laterTerminalUnits);
+    laterTerminalUnits += terminalPromotedUnits(group.items);
+  }
+
+  const laterSuccess: Record<TaskKind, number> = {
+    promoted_foreground: 0,
+    detached_service: 0,
+  };
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const group = groups[i]!;
+    let remainingFailures = 0;
+    let genericFailures = 0;
+    for (let j = group.items.length - 1; j >= 0; j--) {
+      const item = group.items[j]!;
+      if (item.kind === 'tool') {
+        if (item.tool.status === 'done' && isBashToolName(item.tool.name)) {
+          const kind: TaskKind =
+            item.tool.background_kind === 'detached_service'
+              ? 'detached_service'
+              : 'promoted_foreground';
+          laterSuccess[kind] += 1;
+        }
+        continue;
+      }
+      if (item.kind !== 'system_event') continue;
+      const meta = item.systemEvent;
+      if (meta.kind === 'task_completed') {
+        for (const task of meta.tasks) laterSuccess[eventTaskKind(task)] += 1;
+      } else if (meta.kind === 'task_failed' || meta.kind === 'hard_timeout') {
+        if (meta.tasks.length === 0) {
+          genericFailures += 1;
+        } else {
+          for (const task of meta.tasks) {
+            const kind = eventTaskKind(task);
+            if (laterSuccess[kind] > 0) laterSuccess[kind] -= 1;
+            else remainingFailures += 1;
+          }
+        }
+      }
+    }
+    group.summary.failedEventCount = remainingFailures + genericFailures;
+  }
+}
+
 export function summarizeProcessItems(
   items: ProcessItem[],
   opts?: {
@@ -392,6 +493,9 @@ export function summarizeProcessItems(
   let systemEventCount = 0;
   let completedEventCount = 0;
   let failedEventCount = 0;
+  let failedPromotedEventCount = 0;
+  let failedDetachedEventCount = 0;
+  let genericFailedEventCount = 0;
   let warningEventCount = 0;
   let stoppedEventCount = 0;
   let errorCount = 0;
@@ -422,8 +526,8 @@ export function summarizeProcessItems(
       continue;
     }
     if (item.kind === 'progress_pulse') {
-      const taskUnits = Math.max(1, item.systemEvent.tasks.length);
-      progressPulseCount += item.pulseCount * taskUnits;
+      const pulseUnits = promotedTaskUnits(item.systemEvent.tasks);
+      progressPulseCount += item.pulseCount * pulseUnits;
       const summary =
         item.systemEvent.tasks.find((t) => t.progress_summary)?.progress_summary ??
         latestReasoningSingleLine(item.text);
@@ -433,13 +537,34 @@ export function summarizeProcessItems(
     if (item.kind === 'system_event') {
       const taskUnits = Math.max(1, item.systemEvent.tasks.length);
       systemEventCount += 1;
+      if (SETTLED_BACKGROUND_EVENT_KINDS.has(item.systemEvent.kind)) {
+        progressPulseCount = Math.max(
+          0,
+          progressPulseCount - promotedTaskUnits(item.systemEvent.tasks),
+        );
+      }
       switch (item.systemEvent.kind) {
         case 'task_completed':
           completedEventCount += taskUnits;
+          for (const task of item.systemEvent.tasks) {
+            const kind = eventTaskKind(task);
+            if (kind === 'detached_service') {
+              failedDetachedEventCount = Math.max(0, failedDetachedEventCount - 1);
+            } else {
+              failedPromotedEventCount = Math.max(0, failedPromotedEventCount - 1);
+            }
+          }
           break;
         case 'task_failed':
         case 'hard_timeout':
-          failedEventCount += taskUnits;
+          if (item.systemEvent.tasks.length === 0) {
+            genericFailedEventCount += 1;
+          } else {
+            for (const task of item.systemEvent.tasks) {
+              if (eventTaskKind(task) === 'detached_service') failedDetachedEventCount += 1;
+              else failedPromotedEventCount += 1;
+            }
+          }
           break;
         case 'hard_timeout_warning':
         case 'daemon_restarted':
@@ -481,8 +606,20 @@ export function summarizeProcessItems(
       incompleteCount += 1;
     }
 
+    if (tool.status === 'done' && isBashToolName(tool.name)) {
+      const kind: TaskKind =
+        tool.background_kind === 'detached_service'
+          ? 'detached_service'
+          : 'promoted_foreground';
+      if (kind === 'detached_service') {
+        failedDetachedEventCount = Math.max(0, failedDetachedEventCount - 1);
+      } else {
+        failedPromotedEventCount = Math.max(0, failedPromotedEventCount - 1);
+      }
+    }
+
     if (shouldComputeDiffForTool(tool)) {
-      const diff = computeToolDiffStats(tool.name, tool.output, tool.args);
+      const diff = computeToolDiffStats(tool.name, tool.output, tool.args, tool.status);
       if (diff) {
         additions += diff.additions;
         deletions += diff.deletions;
@@ -523,6 +660,9 @@ export function summarizeProcessItems(
       liveDetail = extractToolLiveDetail(latestTool);
     }
   }
+
+  failedEventCount =
+    failedPromotedEventCount + failedDetachedEventCount + genericFailedEventCount;
 
   return {
     toolCount,
@@ -763,6 +903,7 @@ export function buildAssistantTurnSegment(
     (b): b is ProcessGroupBlock => b.kind === 'process_group',
   );
   clearRecoveredProcessGroupErrors(processGroups);
+  reconcileProcessCounters(processGroups);
   const allProcessItems = processGroups.flatMap((g) => g.items);
   const totalPulseCount = processGroups.reduce(
     (sum, g) => sum + g.summary.progressPulseCount,
@@ -776,6 +917,13 @@ export function buildAssistantTurnSegment(
           settledTaskIds: segmentSettledTaskIds,
         })
       : null;
+  if (turnSummary) {
+    turnSummary.progressPulseCount = totalPulseCount;
+    turnSummary.failedEventCount = processGroups.reduce(
+      (sum, g) => sum + g.summary.failedEventCount,
+      0,
+    );
+  }
   const hasSearchHitInProcess = processGroups.some((g) => g.hasSearchHit);
   const hasEmptyLivePlaceholder =
     opts.isLive &&
@@ -879,5 +1027,23 @@ export function projectTimelineForKeyDetails(
     pendingAssistants.push(entry);
   }
   flushAssistants();
+  // 跨回合收尾：后续回合里成功的 bash 同样回扣之前回合残留的脉冲/失败任务计数。
+  const allGroups = out.flatMap((item) =>
+    item.kind === 'assistant_turn' ? item.processGroups : [],
+  );
+  if (allGroups.length > 0) {
+    reconcileProcessCounters(allGroups);
+    for (const item of out) {
+      if (item.kind !== 'assistant_turn' || !item.turnSummary) continue;
+      item.turnSummary.progressPulseCount = item.processGroups.reduce(
+        (sum, g) => sum + g.summary.progressPulseCount,
+        0,
+      );
+      item.turnSummary.failedEventCount = item.processGroups.reduce(
+        (sum, g) => sum + g.summary.failedEventCount,
+        0,
+      );
+    }
+  }
   return out;
 }

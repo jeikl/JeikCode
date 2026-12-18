@@ -50,7 +50,9 @@ export function ToolGroupSummaryBar({
   // 关键过滤：只有真正执行了写/编辑/全局替换类工具或命令时，才计入“修改文件数”；git diff 等只读检查绝不计入已修改文件数！
   const writingTools = tools.filter((tool) => isWritingTool(tool.name, tool.args));
   const hasWritingTools = writingTools.length > 0;
-  const allDiffStats = writingTools.map((tool) => computeToolDiffStats(tool.name, tool.output, tool.args));
+  const allDiffStats = writingTools.map((tool) =>
+    computeToolDiffStats(tool.name, tool.output, tool.args, tool.status),
+  );
   const totalAdditions = allDiffStats.reduce((sum, s) => sum + (s?.additions ?? 0), 0);
   const totalDeletions = allDiffStats.reduce((sum, s) => sum + (s?.deletions ?? 0), 0);
   const hasDiffStats = totalAdditions > 0 || totalDeletions > 0;
@@ -268,7 +270,7 @@ export function ToolRowView({
   // 只读 shell diff（如 git diff/log）仅在展开后的差异面板里展示，不占折叠行。
   const shouldComputeDiff = isWritingTool(tool.name, tool.args);
   const diffStats = shouldComputeDiff
-    ? computeToolDiffStats(tool.name, tool.output, tool.args)
+    ? computeToolDiffStats(tool.name, tool.output, tool.args, tool.status)
     : null;
 
   // Default: collapsed! Only auto-expand if status is error/incomplete so problems are immediately visible.

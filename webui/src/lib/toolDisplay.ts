@@ -281,7 +281,13 @@ export function computeToolDiffStats(
   name: string,
   output?: string,
   args?: string,
+  status?: string,
 ): ToolDiffStats | null {
+  // 失败/未完成的写工具并未真正修改文件：不得计入折叠行 +N -M 与修改文件汇总。
+  // 展开行仍通过 resolveToolDiffPreview(..., status) 展示诊断/失败预览。
+  if (status === 'error' || status === 'incomplete') {
+    return null;
+  }
   const isShell = name === 'bash' || name === 'run_command';
   const diff = resolveToolDiffPreview(name, output, args);
   if (diff && diff.lines.length > 0) {
@@ -738,7 +744,10 @@ export function isWritingTool(name: string, args?: string): boolean {
 
 /** Collect aggregated diff metrics (total files changed, +N -M) across turn message parts. */
 export function collectTurnDiffSummary(
-  parts: Array<{ kind: string; tool?: { name: string; output?: string; args?: string; id?: string } }>,
+  parts: Array<{
+    kind: string;
+    tool?: { name: string; output?: string; args?: string; id?: string; status?: string };
+  }>,
 ): TurnDiffSummary | null {
   const toolParts = parts.filter((p) => p.kind === 'tool' && p.tool);
   if (toolParts.length === 0) return null;
@@ -754,7 +763,10 @@ export function collectTurnDiffSummary(
     if (!isWritingTool(tool.name, tool.args)) {
       continue;
     }
-    const stats = computeToolDiffStats(tool.name, tool.output, tool.args);
+    if (tool.status === 'error' || tool.status === 'incomplete') {
+      continue;
+    }
+    const stats = computeToolDiffStats(tool.name, tool.output, tool.args, tool.status);
     if (stats && (stats.additions > 0 || stats.deletions > 0)) {
       totalAdditions += stats.additions;
       totalDeletions += stats.deletions;

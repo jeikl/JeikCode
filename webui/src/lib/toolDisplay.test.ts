@@ -927,3 +927,61 @@ test('compactToolDisplay formats task_ctl action, task_id, and optional reason',
   );
 });
 
+test('failed or incomplete edit/write tools do not contribute folded diff stats', () => {
+  const editArgs = JSON.stringify({
+    file_path: 'a.ts',
+    old_string: 'a',
+    new_string: 'b\nc',
+  });
+  const editFail = 'edit_file: hunk 1/1 failed. The file was NOT modified.';
+  assert.equal(computeToolDiffStats('edit_file', editFail, editArgs, 'error'), null);
+  assert.equal(computeToolDiffStats('edit_file', editFail, editArgs, 'incomplete'), null);
+  assert.deepEqual(computeToolDiffStats('edit_file', '', editArgs, 'done'), {
+    additions: 2,
+    deletions: 1,
+  });
+
+  const writeArgs = JSON.stringify({ file_path: 'b.ts', content: '1\n2\n3' });
+  assert.equal(computeToolDiffStats('write_file', 'failed', writeArgs, 'error'), null);
+  assert.equal(computeToolDiffStats('write_file', 'failed', writeArgs, 'incomplete'), null);
+  assert.deepEqual(computeToolDiffStats('write_file', 'Wrote', writeArgs, 'done'), {
+    additions: 3,
+    deletions: 0,
+  });
+
+  // Expanded tool row still resolves the failed edit preview/diagnostic.
+  assert.ok(resolveToolDiffPreview('edit_file', editFail, editArgs, 'error'));
+});
+
+test('collectTurnDiffSummary excludes failed and incomplete writes', () => {
+  const okArgs = JSON.stringify({ file_path: 'a.ts', old_string: 'a', new_string: 'b\nc' });
+  const failArgs = JSON.stringify({ file_path: 'b.ts', old_string: 'x', new_string: 'y\nz\nw' });
+  const incompleteArgs = JSON.stringify({ file_path: 'c.ts', content: '1\n2\n3\n4' });
+  const summary = collectTurnDiffSummary([
+    { kind: 'tool', tool: { id: 'e1', name: 'edit_file', args: okArgs, output: '', status: 'done' } },
+    {
+      kind: 'tool',
+      tool: {
+        id: 'e2',
+        name: 'edit_file',
+        args: failArgs,
+        output: 'edit_file: hunk 1/1 failed. The file was NOT modified.',
+        status: 'error',
+      },
+    },
+    {
+      kind: 'tool',
+      tool: {
+        id: 'e3',
+        name: 'write_file',
+        args: incompleteArgs,
+        output: 'failed',
+        status: 'incomplete',
+      },
+    },
+  ]);
+  assert.equal(summary?.fileCount, 1);
+  assert.equal(summary?.additions, 2);
+  assert.equal(summary?.deletions, 1);
+});
+
