@@ -2390,9 +2390,11 @@ fn shell_tool_description(
     macro_rules! hang_suffix {
         () => {
             "\n\
-             This shell has no keyboard. Do not run interactive commands (e.g. `tail -f`, \
-             `journalctl -f`, `watch`, `ping` without `-c`); use one-shot flags \
-             (`--no-pager`, `-n`, `-c`, `--batch`) instead."
+             Without `pty=true` this shell has no keyboard: do not run interactive commands \
+             (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`); use one-shot flags \
+             (`--no-pager`, `-n`, `-c`, `--batch`). For interactive CLI programs, start with \
+             `run_mode=\"service\"` or `\"handoff\"` and `pty=true`, then drive via \
+             `task_ctl write_stdin/output/wait`."
         };
     }
     macro_rules! cmd_suffix {
