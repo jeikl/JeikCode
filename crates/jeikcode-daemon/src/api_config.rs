@@ -3373,6 +3373,7 @@ mod tests {
         assert!((initial.compact_threshold - 0.88).abs() < 1e-6);
         assert_eq!(initial.precompact_lead_tokens, 0);
         assert_eq!(initial.precompact_max_wait_secs, 10);
+        assert_eq!(initial.compaction_summary_timeout_secs, 600);
 
         let updated = ContextCompactionSettings {
             compaction_strategy: CompactionStrategyMode::Legacy,
@@ -3380,6 +3381,7 @@ mod tests {
             precompact_lead_tokens: 60_000,
             precompact_max_threshold: 0.92,
             precompact_max_wait_secs: 25,
+            compaction_summary_timeout_secs: 900,
             fresh_keep_ratio: 0.30,
             image_clean_scope: jeikcode_config::config::ImageCleanScopeMode::All,
             max_single_request_images: 20,
@@ -3401,6 +3403,7 @@ mod tests {
         );
         assert_eq!(rt.compaction_strategy, CompactionStrategyKind::Legacy);
         assert_eq!(rt.precompact_lead_tokens, 60_000);
+        assert_eq!(rt.compaction_summary_timeout_secs, 900);
         let shared = shared_context_compaction_config();
         let guard = shared.read().expect("shared lock");
         assert_eq!(guard.compaction_strategy, CompactionStrategyKind::Legacy);
