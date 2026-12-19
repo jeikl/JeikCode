@@ -272,8 +272,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.body_lines[row_idx] = row;
                 if !self.replaying {
                     if let Some(log_idx) = self.live_reasoning_log_idx {
-                        if let Some(UiLine::ReasoningHeader(prev)) =
-                            self.body_log.get_mut(log_idx)
+                        if let Some(UiLine::ReasoningHeader(prev)) = self.body_log.get_mut(log_idx)
                         {
                             *prev = title;
                         }
@@ -629,6 +628,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 success,
                 summary,
                 diff_stats,
+                expanded,
             } => {
                 self.mark_message(crate::render::MarkKind::ToolResult);
                 self.last_mark_was_assistant = false;
@@ -733,8 +733,20 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 } else {
                     "  ` "
                 };
-                let collapsed = crate::render::diff::collapse_tool_output(&body_str, 3, row_w * 3);
-                for (line_idx, phys) in collapsed.preview.split('\n').enumerate() {
+                let collapsed = if expanded {
+                    None
+                } else {
+                    Some(crate::render::diff::collapse_tool_output(
+                        &body_str,
+                        3,
+                        row_w * 3,
+                    ))
+                };
+                let preview = collapsed
+                    .as_ref()
+                    .map(|c| c.preview.as_str())
+                    .unwrap_or(body_str.as_str());
+                for (line_idx, phys) in preview.split('\n').enumerate() {
                     // First physical line of a failure body is the
                     // header. Wrapped continuation chunks of that same
                     // physical line stay header-styled (a long error
@@ -784,7 +796,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                         first_visual = false;
                     }
                 }
-                if collapsed.overflow {
+                if let Some(collapsed) = collapsed.as_ref().filter(|c| c.overflow) {
                     let mut row = Vec::new();
                     let expand_icon = if self.caps.unicode_symbols {
                         "  ▼ "

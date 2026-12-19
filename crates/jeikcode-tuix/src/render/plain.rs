@@ -342,6 +342,7 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                 success,
                 summary,
                 diff_stats,
+                expanded: _,
             } => {
                 self.drop_transient();
                 let icon = if self.caps.unicode_symbols {
@@ -742,6 +743,7 @@ mod tests {
             success: true,
             summary: "done".into(),
             diff_stats: None,
+            expanded: false,
         });
         r.flush();
         let s = String::from_utf8(buf).unwrap();
@@ -774,6 +776,7 @@ mod tests {
             success: false,
             summary: "boom".into(),
             diff_stats: None,
+            expanded: false,
         });
         r.render(UiLine::Error("kaboom".into()));
         r.flush();

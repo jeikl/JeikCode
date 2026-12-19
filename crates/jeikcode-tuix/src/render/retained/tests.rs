@@ -2290,6 +2290,103 @@ fn retained_local_run_inflight_survives_idle_input_prompt_with_caret() {
     );
 }
 
+/// A TUI-local command (`/init`) finishes with `expanded: true`: the live tail
+/// is discarded, the committed RunCommand header appears once, and every
+/// captured output line is kept in the transcript instead of being collapsed
+/// to the first 3 lines.
+#[test]
+fn retained_local_run_finished_renders_full_expanded_output() {
+    let (mut r, _buf) = new_capturing(80, 30);
+    let full = "Indexing code graph for E:\\code\\jeikcode ...\n  (--force: full re-parse)\nline 3\nline 4\nline 5\nline 6 complete";
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status: status_basic(),
+        attachments: Vec::new(),
+    });
+    r.render(UiLine::ToolCallInFlight {
+        id: crate::render::LOCAL_RUN_CALL_ID.into(),
+        name: "RunCommand".into(),
+        detail: "jeikcode init --force".into(),
+        hint: None,
+    });
+    r.render(UiLine::ToolCallLiveTail {
+        call_id: crate::render::LOCAL_RUN_CALL_ID.into(),
+        chunk: "line 4\nline 5\nline 6 complete\n".into(),
+    });
+    r.discard_local_run_output();
+    r.render(UiLine::ToolResult {
+        success: true,
+        summary: full.into(),
+        diff_stats: None,
+        expanded: true,
+    });
+    r.flush_deferred();
+
+    let rows: Vec<String> = r
+        .body_lines
+        .iter()
+        .map(|row| row.iter().filter(|c| c.width != 0).map(|c| c.ch).collect())
+        .collect();
+    let joined = rows.join("\n");
+    assert_eq!(
+        rows.iter().filter(|row| row.contains("RunCommand")).count(),
+        1,
+        "the inflight strip must commit into exactly one RunCommand header:\n{joined}"
+    );
+    for line in full.split('\n') {
+        assert!(
+            joined.contains(line),
+            "missing output line {line:?}:\n{joined}"
+        );
+    }
+    assert_eq!(
+        joined.matches("line 6 complete").count(),
+        1,
+        "live tail must not duplicate the full result:\n{joined}"
+    );
+    assert!(
+        !joined.contains("Click / Enter to expand"),
+        "expanded local-run result must not show the collapse hint:\n{joined}"
+    );
+    assert!(
+        !joined.contains('▼'),
+        "expanded local-run result must not show the overflow marker:\n{joined}"
+    );
+}
+
+#[test]
+fn retained_tool_result_collapses_long_output_by_default() {
+    let (mut r, _buf) = new_capturing(80, 24);
+    r.render(UiLine::ToolResult {
+        success: true,
+        summary: "one\ntwo\nthree\nfour\nfive\nsix".into(),
+        diff_stats: None,
+        expanded: false,
+    });
+    let joined: String = r
+        .body_lines
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|c| c.width != 0)
+                .map(|c| c.ch)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("one") && joined.contains("three"),
+        "{joined}"
+    );
+    assert!(
+        !joined.contains("four"),
+        "4th line must stay hidden in the default collapsed preview:\n{joined}"
+    );
+    assert!(joined.contains('▼'), "overflow marker missing:\n{joined}");
+}
+
 #[test]
 fn retained_inflight_fallback_rowcount_change_does_not_pop_real_content() {
     // Regression for the `lift_inflight_strip` re-entrancy: `render_inflight_tool`'s
@@ -4279,6 +4376,7 @@ fn retained_tool_result_renders_via_vterm() {
         success: true,
         summary: "3 files changed".into(),
         diff_stats: None,
+        expanded: false,
     });
     r.render(UiLine::InputPrompt {
         buf: String::new(),
@@ -4317,6 +4415,7 @@ fn retained_tool_result_summary_is_faint_in_dark_theme() {
         success: true,
         summary: "3 files changed".into(),
         diff_stats: None,
+        expanded: false,
     });
     r.render(UiLine::InputPrompt {
         buf: String::new(),
@@ -4457,6 +4556,7 @@ fn retained_tool_result_arrow_at_col_2() {
         success: true,
         summary: "3 files changed".into(),
         diff_stats: None,
+        expanded: false,
     });
     r.render(UiLine::InputPrompt {
         buf: String::new(),
@@ -4529,6 +4629,7 @@ fn retained_tool_result_arrow_aligns_for_every_tool_type() {
             success: true,
             summary: (*summary).into(),
             diff_stats: None,
+            expanded: false,
         });
         r.render(UiLine::InputPrompt {
             buf: String::new(),
@@ -4605,6 +4706,7 @@ fn retained_tool_result_failure_header_red_body_default() {
         success: false,
         summary: "old_string not found in foo.rs\n759| line content\n760| more code".into(),
         diff_stats: None,
+        expanded: false,
     });
     r.render(UiLine::InputPrompt {
         buf: String::new(),
@@ -4669,6 +4771,7 @@ fn retained_tool_result_wrap_continuation_has_no_arrow() {
         success: true,
         summary: long_summary.into(),
         diff_stats: None,
+        expanded: false,
     });
     r.render(UiLine::InputPrompt {
         buf: String::new(),
@@ -4767,6 +4870,7 @@ fn edit_result_renders_colored_stats_inline_without_summary_row() {
         success: true,
         summary: "Edited crates/example.rs".into(),
         diff_stats: Some((2, 1)),
+        expanded: false,
     });
     r.render(UiLine::EditDiffBlock(vec![
         DiffEntry {
@@ -9101,6 +9205,7 @@ fn retained_blank_line_between_tool_result_and_assistant() {
         success: true,
         summary: "sources: weather.com.cn".into(),
         diff_stats: None,
+        expanded: false,
     });
     r.render(UiLine::AssistantText("今天长沙的天气情况如下：\n".into()));
 
@@ -10441,6 +10546,7 @@ fn retained_single_edit_file_does_not_double_editfile() {
         success: true,
         summary: "Edited /path/numbers.txt (1 replacement)".into(),
         diff_stats: None,
+        expanded: false,
     });
     r.flush_deferred();
 
@@ -10559,6 +10665,7 @@ fn retained_approval_flow_does_not_double_editfile() {
         success: true,
         summary: "Edited /path/numbers.txt (1 replacement)".into(),
         diff_stats: None,
+        expanded: false,
     });
     r.flush_deferred();
 
@@ -12809,6 +12916,7 @@ fn tool_block_no_blank_between_consecutive_tool_calls() {
         success: true,
         summary: "file.txt".into(),
         diff_stats: None,
+        expanded: false,
     });
     // Second tool call — previous mark was a ToolResult, NOT assistant text
     r.render(UiLine::ToolCall {

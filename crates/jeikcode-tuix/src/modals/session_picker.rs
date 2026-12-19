@@ -963,6 +963,7 @@ pub(crate) fn replay_session(
                         success,
                         summary: summarise(&m.text),
                         diff_stats: None,
+                        expanded: false,
                     });
                 }
             }

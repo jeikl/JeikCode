@@ -140,6 +140,10 @@ pub enum UiLine {
         /// Optional edit statistics appended to the first summary row.
         /// Renderers color additions/removals with the active diff theme.
         diff_stats: Option<(usize, usize)>,
+        /// Render the complete `summary` body instead of collapsing it to a
+        /// 3-line preview. Used for TUI-local command results (e.g. `/init`)
+        /// whose output is not recorded anywhere else.
+        expanded: bool,
     },
     DiffLine {
         added: bool,

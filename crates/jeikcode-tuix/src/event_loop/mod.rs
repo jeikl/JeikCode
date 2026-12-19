@@ -11954,6 +11954,14 @@ fn handle_idle_key(
     if is_ctrl_letter(code, modifiers, 'c') && cancel_local_shell_if_running(ctx) {
         return Ok(());
     }
+    // Ctrl+O toggles verbose mode (real-time tool output + reasoning). The UI
+    // stays Idle during TUI-local commands such as `/init`, so handle the
+    // chord here too instead of dropping it in `Buffer::apply`.
+    if is_ctrl_letter(code, modifiers, 'o') {
+        toggle_verbose_mode(app, renderer);
+        redraw_idle_preserving_menu(app, ctx, renderer);
+        return Ok(());
+    }
     // GOAL ESCAPE HATCH (Idle). A `/goal` continuation is driven SERVER-SIDE,
     // so the TUI can legitimately sit in Idle while the agent keeps looping
     // rounds. From Idle, Esc/Ctrl+C otherwise just clear the input / arm exit —
@@ -13273,6 +13281,13 @@ fn redraw_idle_plain(buf: &Buffer, state: &UiState, ctx: &LoopCtx, renderer: &mu
 /// briefly re-opened it). Callers that intentionally dismiss the menu still
 /// call [`redraw_idle_plain`] directly.
 fn redraw_idle_preserving_menu(app: &App, ctx: &LoopCtx, renderer: &mut dyn Renderer) {
+    // An active modal owns the footer overlay. Background idle redraws (e.g.
+    // the runtime event that installs the `/init` success NoticeModal) used to
+    // paint the plain prompt here, wiping the modal before the 5ms paint ran.
+    if let Some(modal) = app.active_modal.as_ref() {
+        redraw_modal_guarded(&**modal, &app.buf, &app.state, ctx, renderer);
+        return;
+    }
     if let Some(items) = menu_for_display(&app.buf, ctx) {
         let selected = app.menu.selected.min(items.len().saturating_sub(1));
         redraw_with_menu(&app.buf, &items, selected, &app.state, ctx, renderer);
@@ -14494,6 +14509,46 @@ fn provider_transition_blocks_streaming_command(cmd: &str, pending: bool) -> boo
     pending && cmd == "bg"
 }
 
+/// Toggle Ctrl+O verbose mode (real-time tool output + reasoning visibility)
+/// and print the muted status confirmation. Shared by the Streaming and Idle
+/// handlers (`/init` keeps the UI in Idle while it streams).
+fn toggle_verbose_mode(app: &mut App, renderer: &mut dyn Renderer) {
+    app.state.toggle_tool_output();
+    if app.state.show_reasoning {
+        // Expand parity with WebUI's ReasoningBlock click: immediately
+        // backfill the reasoning accumulated so far instead of waiting for
+        // future deltas; subsequent chunks continue streaming below it.
+        if let Some(tail) = expand_reasoning_body_now(&mut app.state, &mut app.reasoning_buffer) {
+            renderer.render(UiLine::ReasoningText(tail));
+            renderer.flush();
+        }
+    } else {
+        // Drop any unflushed verbose chunk; toggling back on backfills it
+        // from `reasoning_accumulated` so it is neither lost nor duplicated.
+        app.reasoning_buffer.clear();
+    }
+    // Show feedback to the user about the current state
+    // Use muted style matching ToolResult's summary_style:
+    // light theme → SGR 90 (DarkGrey), dark theme → SGR 2 (faint)
+    let reset = "\x1b[0m";
+    let mute = if crate::highlight::theme::is_light_for_render() {
+        "\x1b[90m"
+    } else {
+        "\x1b[2m"
+    };
+    let status = if app.state.show_tool_output {
+        format!(
+            "{mute}  ○ Verbose mode enabled (tool output + reasoning visible) (Ctrl+o to hide){reset}\n"
+        )
+    } else {
+        format!(
+            "{mute}  ○ Verbose mode disabled (Ctrl+o to show tool output + reasoning){reset}\n"
+        )
+    };
+    renderer.render(UiLine::CommandOutput(status));
+    renderer.flush();
+}
+
 fn handle_streaming_key(
     app: &mut App,
     ctx: &mut LoopCtx,
@@ -14503,41 +14558,7 @@ fn handle_streaming_key(
 ) -> Result<()> {
     // Ctrl+O toggles verbose mode (real-time tool output + reasoning visibility)
     if is_ctrl_letter(code, modifiers, 'o') {
-        app.state.toggle_tool_output();
-        if app.state.show_reasoning {
-            // Expand parity with WebUI's ReasoningBlock click: immediately
-            // backfill the reasoning accumulated so far instead of waiting for
-            // future deltas; subsequent chunks continue streaming below it.
-            if let Some(tail) = expand_reasoning_body_now(&mut app.state, &mut app.reasoning_buffer)
-            {
-                renderer.render(UiLine::ReasoningText(tail));
-                renderer.flush();
-            }
-        } else {
-            // Drop any unflushed verbose chunk; toggling back on backfills it
-            // from `reasoning_accumulated` so it is neither lost nor duplicated.
-            app.reasoning_buffer.clear();
-        }
-        // Show feedback to the user about the current state
-        // Use muted style matching ToolResult's summary_style:
-        // light theme → SGR 90 (DarkGrey), dark theme → SGR 2 (faint)
-        let reset = "\x1b[0m";
-        let mute = if crate::highlight::theme::is_light_for_render() {
-            "\x1b[90m"
-        } else {
-            "\x1b[2m"
-        };
-        let status = if app.state.show_tool_output {
-            format!(
-                "{mute}  ○ Verbose mode enabled (tool output + reasoning visible) (Ctrl+o to hide){reset}\n"
-            )
-        } else {
-            format!(
-                "{mute}  ○ Verbose mode disabled (Ctrl+o to show tool output + reasoning){reset}\n"
-            )
-        };
-        renderer.render(UiLine::CommandOutput(status));
-        renderer.flush();
+        toggle_verbose_mode(app, renderer);
         draw_spinner_now(
             &mut app.state,
             &app.buf,
@@ -20219,14 +20240,15 @@ fn handle_runtime_event(
                 }
                 renderer.flush();
             } else {
-                // The full output lands in the final ToolResult block; drop the
-                // streamed live-tail snapshot so the committed transcript does
-                // not repeat the same lines twice.
+                // The full output lands in the final expanded ToolResult block;
+                // drop the streamed live-tail snapshot so the committed
+                // transcript does not repeat the same lines twice.
                 renderer.discard_local_run_output();
                 renderer.render(UiLine::ToolResult {
                     success,
                     summary,
                     diff_stats: None,
+                    expanded: true,
                 });
                 if success {
                     if ctx.is_plain_renderer {
@@ -22735,6 +22757,7 @@ fn handle_agent_event(
                         success,
                         summary,
                         diff_stats,
+                        expanded: false,
                     });
                     if let Some(entries) = diff_entries {
                         renderer.render(UiLine::EditDiffBlock(entries));
@@ -23146,6 +23169,7 @@ fn handle_agent_event(
                     success: false,
                     summary: "(cancelled)".into(),
                     diff_stats: None,
+                    expanded: false,
                 });
             }
             renderer.render(UiLine::TurnCancelled);
