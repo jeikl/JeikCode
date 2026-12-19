@@ -2753,12 +2753,19 @@ export function Chat({
         }
       }
     }
-    const effort = config.reasoning_effort ?? null;
-    const budget = config.thinking_budget ?? null;
+    // 无会话级覆盖（config 为 null）统一按「继承模型默认」表示（undefined），
+    // 与快照缺字段 / 落地页回退显示同口径，避免闪现或停在 Default。
+    const effort = config.reasoning_effort ?? undefined;
+    const budget = config.thinking_budget ?? undefined;
     const knownEffort = effortCacheRef.current.get(sid);
     if (!knownEffort || knownEffort.effort !== effort || knownEffort.budget !== budget) {
       effortCacheRef.current.set(sid, { effort, budget });
-      if (hash) updateSessionCacheMeta(hash, sid, { reasoningEffort: effort, thinkingBudget: budget });
+      if (hash) {
+        updateSessionCacheMeta(hash, sid, {
+          reasoningEffort: effort ?? null,
+          thinkingBudget: budget ?? null,
+        });
+      }
       if (isActive) {
         setSessionEffort(effort);
         setSessionBudget(budget);
@@ -3238,7 +3245,9 @@ export function Chat({
   const providerCacheRef = useRef(new Map<string, string>());
   const NEW_SESSION_MODE_KEY = '__new__';
   const modeCacheRef = useRef(new Map<string, ApprovalMode>());
-  const effortCacheRef = useRef(new Map<string, { effort: string | null; budget: number | null }>());
+  const effortCacheRef = useRef(
+    new Map<string, { effort: string | undefined; budget: number | undefined }>(),
+  );
   const [sessionEffort, setSessionEffort] = useState<string | null | undefined>(undefined);
   const [sessionBudget, setSessionBudget] = useState<number | null | undefined>(undefined);
   const sessionRequestParamsBySessionRef = useRef(
@@ -3312,14 +3321,21 @@ export function Chat({
     );
   }, [sessionId, modelCatalog]);
   const rememberSessionEffort = useCallback(
-    (sid: string | null, effort: string | null, budget: number | null) => {
-      setSessionEffort(effort);
-      setSessionBudget(budget);
+    (sid: string | null, effort: string | null | undefined, budget: number | null | undefined) => {
+      // 无会话级覆盖（服务端 null / 缺省）统一按「继承模型默认」表示（undefined）：
+      // 不再显示成显式 Default，而是回退到模型默认档位，与落地页回退显示保持一致。
+      const nextEffort = effort ?? undefined;
+      const nextBudget = budget ?? undefined;
+      setSessionEffort(nextEffort);
+      setSessionBudget(nextBudget);
       if (sid) {
-        effortCacheRef.current.set(sid, { effort, budget });
+        effortCacheRef.current.set(sid, { effort: nextEffort, budget: nextBudget });
         const hash = projectHashBySessionRef.current.get(sid) || viewedProjectHashRef.current;
         if (hash) {
-          updateSessionCacheMeta(hash, sid, { reasoningEffort: effort, thinkingBudget: budget });
+          updateSessionCacheMeta(hash, sid, {
+            reasoningEffort: nextEffort ?? null,
+            thinkingBudget: nextBudget ?? null,
+          });
         }
       }
     },
@@ -5848,12 +5864,16 @@ export function Chat({
             }
           }
           if (event.effort) {
-            const effort = event.effort.reasoning_effort ?? null;
-            const budget = event.effort.thinking_budget ?? null;
+            // 无覆盖（null）与缺字段同义：按「继承模型默认」处理（undefined），不落成显式 Default。
+            const effort = event.effort.reasoning_effort ?? undefined;
+            const budget = event.effort.thinking_budget ?? undefined;
             if (sid) {
               effortCacheRef.current.set(sid, { effort, budget });
               if (hash) {
-                updateSessionCacheMeta(hash, sid, { reasoningEffort: effort, thinkingBudget: budget });
+                updateSessionCacheMeta(hash, sid, {
+                  reasoningEffort: effort ?? null,
+                  thinkingBudget: budget ?? null,
+                });
               }
               if (isActive) {
                 setSessionEffort(effort);
@@ -13749,9 +13769,9 @@ export function Chat({
         }
         draftRequestOverridesRef.current = {};
       }
-      if (!turnOwnerSid && effectiveSid && sessionEffort !== undefined) {
+      if (!turnOwnerSid && effectiveSid && sessionEffort != null) {
         // 首轮提交已把草稿强度写入新会话 meta；同步写入会话缓存，避免视图快照到达前回退为 Default。
-        const budget = sessionBudget ?? null;
+        const budget = sessionBudget ?? undefined;
         effortCacheRef.current.set(effectiveSid, { effort: sessionEffort, budget });
         const hash =
           activeSession?.project_hash ||
@@ -13760,7 +13780,7 @@ export function Chat({
         if (hash) {
           updateSessionCacheMeta(hash, effectiveSid, {
             reasoningEffort: sessionEffort,
-            thinkingBudget: budget,
+            thinkingBudget: budget ?? null,
           });
         }
       }

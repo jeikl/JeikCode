@@ -124,9 +124,11 @@ pub struct SessionConfigView {
     pub provider: String,
     #[serde(default)]
     pub model: String,
-    #[serde(default)]
+    /// 会话级思考强度覆盖；缺省（None）表示继承模型默认值，与 SessionDetail 的
+    /// 「缺字段 = 继承 provider 默认」保持一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<u32>,
     #[serde(default)]
     pub approval_mode: String,

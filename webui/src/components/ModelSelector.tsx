@@ -783,9 +783,11 @@ export function ModelSelector({
     const prevEffort = effort;
     const prevBudget = activeBudget;
     const reqSeq = ++effortRequestSeqRef.current;
-    setEffortOverride(lvl);
+    // 「Default」= 清除会话级覆盖、跟随模型默认值：本地也不钉成 null，
+    // 让显示回退到模型默认档位（与落地页一致），避免无覆盖会话停在 Default。
+    setEffortOverride(lvl === null ? undefined : lvl);
     if (lvl === 'off' || lvl === null || clearBudget) {
-      setBudgetOverride(null);
+      setBudgetOverride(lvl === null ? undefined : null);
     } else if (budgetVal !== undefined) {
       setBudgetOverride(budgetVal);
     }
