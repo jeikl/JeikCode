@@ -109,6 +109,10 @@ docs/superpowers
 *.7z
 *.rar
 
+# Local promo media — generated videos/audio, never tracked
+assets/jeikcode-promo.mp4
+*.mp4
+
 # Local cross-compile toolchains (zig, wrappers) — machine-local only
 /tools/
 
