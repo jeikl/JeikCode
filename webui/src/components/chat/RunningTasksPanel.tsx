@@ -4,11 +4,13 @@ import type { TaskView } from '../../api';
 import { serverNowMs } from '../../lib/serverClock';
 import { formatTurnElapsed } from '../../lib/turnTimer';
 import { useT } from '../../settings';
+import { modalConfirm } from '../ConfirmDialog';
 
 /**
  * 底部运行中任务看板（与 SessionTodoPanel 在同一停靠带内 50% / 50% 水平并排）。
  * - 蓝点：20s 超时后由系统托管的前台任务，单行展示命令与 `已用时 / 上限分钟` 读秒进度。
  * - 青绿点：模型主动拉起的常驻后台服务，单行展示命令与单调运行时间。
+ * - 琥珀点：用户接管（handoff）任务，单行展示命令与运行时间。
  * - 点击整行即可在右侧预览区打开实时日志，无需额外日志按钮。
  */
 export function RunningTasksPanel({
@@ -62,6 +64,7 @@ export function RunningTasksPanel({
 
   const promotedTasks = tasks.filter((task) => task.kind === 'promoted_foreground');
   const detachedTasks = tasks.filter((task) => task.kind === 'detached_service');
+  const handoffTasks = tasks.filter((task) => task.kind === 'user_handoff');
   const fallbackLimitSecs = configuredMaxTimeoutSecs > 0 ? configuredMaxTimeoutSecs : 3600;
   const nextPulseRemainingMs =
     nextPulseAtMs != null ? Math.max(0, nextPulseAtMs - nowMs) : null;
@@ -75,8 +78,22 @@ export function RunningTasksPanel({
       : '';
 
   const renderTaskRow = (task: TaskView) => {
-    const isDetached = task.kind === 'detached_service';
-    const showPulseHourglass = !isDetached && nextPulseAtMs != null;
+    const kindClass =
+      task.kind === 'detached_service'
+        ? 'detached'
+        : task.kind === 'user_handoff'
+          ? 'handoff'
+          : 'promoted';
+    const kindLabel = t(
+      kindClass === 'detached'
+        ? 'systemEvent.kind.detachedService'
+        : kindClass === 'handoff'
+          ? 'systemEvent.kind.userHandoff'
+          : 'systemEvent.kind.promotedForeground',
+    );
+    const isPromoted = task.kind === 'promoted_foreground';
+    const isHandoff = task.kind === 'user_handoff';
+    const showPulseHourglass = isPromoted && nextPulseAtMs != null;
     const elapsedMs =
       task.started_at_ms > 0
         ? Math.max(task.uptime_secs * 1000, nowMs - task.started_at_ms)
@@ -98,7 +115,7 @@ export function RunningTasksPanel({
         tabIndex={0}
         class={
           'running-task-row is-clickable kind-' +
-          (isDetached ? 'detached' : 'promoted') +
+          kindClass +
           (highlighted ? ' is-task-highlighted' : '')
         }
         onClick={() => onOpenLog(task)}
@@ -108,11 +125,11 @@ export function RunningTasksPanel({
             onOpenLog(task);
           }
         }}
-        title={`${task.command} · ${t('tasks.viewLog')}`}
-        aria-label={`${task.command} · ${t('tasks.viewLog')}`}
+        title={`${task.command} · ${kindLabel} · ${t('tasks.viewLog')}`}
+        aria-label={`${task.command} · ${kindLabel} · ${t('tasks.viewLog')}`}
       >
         <span
-          class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
+          class={'task-kind-dot kind-' + kindClass}
           aria-hidden="true"
         />
         <code class="running-task-cmd notranslate" translate={false} dir="auto">
@@ -129,12 +146,12 @@ export function RunningTasksPanel({
             </span>
           )}
           <span class="running-task-clock notranslate" translate={false}>
-            {isDetached
-              ? elapsedLabel
-              : t('tasks.elapsedLimit', {
+            {isPromoted
+              ? t('tasks.elapsedLimit', {
                   elapsed: elapsedLabel,
                   mins: String(limitMins),
-                })}
+                })
+              : elapsedLabel}
           </span>
         </span>
         <button
@@ -143,13 +160,37 @@ export function RunningTasksPanel({
           disabled={killing}
           onClick={(e) => {
             e.stopPropagation();
+            if (isHandoff) {
+              void modalConfirm({
+                title: t('tasks.killHandoffTitle'),
+                body: t('tasks.killHandoffBody'),
+                confirmLabel: t('tasks.killHandoffConfirm'),
+                cancelLabel: t('tasks.killHandoffCancel'),
+                danger: true,
+              }).then((ok) => {
+                if (ok) onKill(task.task_id);
+              });
+              return;
+            }
             onKill(task.task_id);
           }}
           onKeyDown={(e) => {
             e.stopPropagation();
           }}
-          title={killing ? t('tasks.killing') : t('tasks.kill')}
-          aria-label={killing ? t('tasks.killing') : t('tasks.kill')}
+          title={
+            killing
+              ? t('tasks.killing')
+              : isHandoff
+                ? t('tasks.killHandoff')
+                : t('tasks.kill')
+          }
+          aria-label={
+            killing
+              ? t('tasks.killing')
+              : isHandoff
+                ? t('tasks.killHandoff')
+                : t('tasks.kill')
+          }
         >
           <Square size={11} />
         </button>
@@ -200,12 +241,23 @@ export function RunningTasksPanel({
               {detachedTasks.length}
             </span>
           )}
+          {handoffTasks.length > 0 && (
+            <span
+              class="running-tasks-count-pill kind-handoff"
+              title={t('systemEvent.kind.userHandoff')}
+              aria-label={t('systemEvent.kind.userHandoff')}
+            >
+              <span class="task-kind-dot kind-handoff" aria-hidden="true" />
+              {handoffTasks.length}
+            </span>
+          )}
         </span>
       </div>
       {!collapsed && (
         <div class="running-tasks-list">
           {promotedTasks.map(renderTaskRow)}
           {detachedTasks.map(renderTaskRow)}
+          {handoffTasks.map(renderTaskRow)}
         </div>
       )}
     </div>

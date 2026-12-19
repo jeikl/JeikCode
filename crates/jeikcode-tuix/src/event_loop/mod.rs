@@ -18261,9 +18261,11 @@ fn bg_task_badge_suffix(meta: &jeikcode_kernel::tool::ToolBackgroundMeta) -> Str
         jeikcode_kernel::tool::TaskKind::PromotedForeground => {
             crate::i18n::t(crate::i18n::Msg::BgTaskPromotedBadge { id: &meta.task_id }).into_owned()
         }
-        jeikcode_kernel::tool::TaskKind::DetachedService
-        | jeikcode_kernel::tool::TaskKind::UserHandoff => {
+        jeikcode_kernel::tool::TaskKind::DetachedService => {
             crate::i18n::t(crate::i18n::Msg::BgTaskDetachedBadge { id: &meta.task_id }).into_owned()
+        }
+        jeikcode_kernel::tool::TaskKind::UserHandoff => {
+            crate::i18n::t(crate::i18n::Msg::BgTaskHandoffBadge { id: &meta.task_id }).into_owned()
         }
     }
 }
@@ -18328,6 +18330,46 @@ fn truncate_task_command(command: &str, max_chars: usize) -> String {
     }
 }
 
+fn system_event_ownership_suffix(
+    task: &jeikcode_kernel::task_coordinator::SystemEventTaskRef,
+) -> String {
+    let mut suffix = String::new();
+    if let Some(owner) = task
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let label = if owner.eq_ignore_ascii_case("user") {
+            crate::i18n::t(crate::i18n::Msg::SystemEventOwnerUser)
+        } else if owner.eq_ignore_ascii_case("agent") {
+            crate::i18n::t(crate::i18n::Msg::SystemEventOwnerAgent)
+        } else {
+            std::borrow::Cow::Borrowed(owner)
+        };
+        suffix.push_str(" · ");
+        suffix.push_str(&label);
+    }
+    let reason = task
+        .reason_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            task.reason_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(detail) = reason {
+        suffix.push_str(" · ");
+        suffix.push_str(&crate::i18n::t(crate::i18n::Msg::SystemEventReason {
+            detail,
+        }));
+    }
+    suffix
+}
+
 /// 将强类型 `SystemEventMeta` 映射为 TUI 滚动历史中的结构化语义行（零文本猜测）。
 pub(crate) fn ui_lines_for_system_event(
     meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
@@ -18380,6 +18422,7 @@ pub(crate) fn ui_lines_for_system_event(
             if task.duration_secs > 0 {
                 line.push_str(&format!(" · {}", fmt_task_secs(task.duration_secs)));
             }
+            line.push_str(&system_event_ownership_suffix(task));
             out.push(UiLine::SystemEventCard {
                 text: line,
                 tone: SystemEventTone::Pulse,
@@ -18418,6 +18461,7 @@ pub(crate) fn ui_lines_for_system_event(
                 }
             }
         }
+        line.push_str(&system_event_ownership_suffix(task));
         out.push(UiLine::SystemEventCard { text: line, tone });
         return out;
     }
@@ -18438,6 +18482,7 @@ pub(crate) fn ui_lines_for_system_event(
         if let Some(code) = task.exit_code {
             line.push_str(&format!(" · exit {code}"));
         }
+        line.push_str(&system_event_ownership_suffix(task));
         out.push(UiLine::SystemEventCard {
             text: line,
             tone: SystemEventTone::Neutral,

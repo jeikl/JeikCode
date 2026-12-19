@@ -170,6 +170,7 @@ function ProcessSummaryBadges({
     summary.waitingApprovalCount > 0 ||
     summary.promotedCount > 0 ||
     summary.detachedCount > 0 ||
+    summary.handoffCount > 0 ||
     summary.progressPulseCount > 0 ||
     summary.systemEventCount > 0 ||
     summary.errorCount > 0 ||
@@ -211,6 +212,16 @@ function ProcessSummaryBadges({
         >
           <span class="task-kind-dot kind-detached" aria-hidden="true" />
           <span class="notranslate" translate={false}>{summary.detachedCount}</span>
+        </span>
+      )}
+      {summary.handoffCount > 0 && (
+        <span
+          class="tool-group-badge handoff"
+          title={t('process.handoffSummary', { count: summary.handoffCount })}
+          aria-label={t('process.handoffSummary', { count: summary.handoffCount })}
+        >
+          <span class="task-kind-dot kind-handoff" aria-hidden="true" />
+          <span class="notranslate" translate={false}>{summary.handoffCount}</span>
         </span>
       )}
       {summary.progressPulseCount > 0 && (

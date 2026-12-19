@@ -1177,9 +1177,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::PendingMessagesNotSent { count } =>
             format!("运行时已停止，{count} 条待处理消息未发送").into(),
         Msg::HintMultiLineInput =>
-            "  \u{24d8} 多行输入：在行尾加 `\\` 再按 Enter。\n    \
-            所有终端均可用。（Shift / Alt / Ctrl + Enter 在部分终端也支持，\n    \
-            取决于该终端的键盘协议 — 可以试试看。）\n\n"
+            "  \u{24d8} 换行输入：Ctrl+J、Shift/Ctrl+Enter、Alt+Enter全屏\n    \
+            粘贴图片：Alt+V\n\n"
                 .into(),
 
         // ── /bg（后台会话）──
@@ -1496,6 +1495,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::StatusBgTasksBadge { count } => format!("{count} 个后台任务").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[已转后台托管 {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[常驻后台 {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[已交给用户 {id}]").into(),
         Msg::SysEventTaskCompleted => "后台任务已完成".into(),
         Msg::SysEventTaskFailed => "后台任务执行失败".into(),
         Msg::SysEventUserTerminated => "任务已被手动终止".into(),
@@ -1510,11 +1510,18 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CmdDescProcess => "打开关键细节过程查看器".into(),
         Msg::TasksModalTitle => "进程列表".into(),
         Msg::TasksModalEmpty => "暂无运行中的后台任务".into(),
-        Msg::TasksModalHint => "↑/↓ 选择 · Enter 查看日志 · k 终止 · Esc 关闭".into(),
+        Msg::TasksModalHint => "↑/↓ 选择 · Enter 日志 · t 接管终端 · k 终止 · Esc 关闭".into(),
         Msg::TasksLogTitle { id } => format!("任务日志 · {id}").into(),
         Msg::TasksLogHint => "↑/↓ 滚动 · PgUp/PgDn 翻页 · Esc 返回".into(),
         Msg::TasksLogMissing => "日志文件不可用".into(),
+        Msg::TasksAttachTitle { id } => format!("任务接管 · {id}").into(),
+        Msg::TasksAttachHint => "Enter 发送 · Esc 返回（进程继续运行）".into(),
+        Msg::TasksAttachUnavailable => "仅用户接管的 PTY 任务支持终端输入".into(),
+        Msg::TasksAttachInputLabel => "输入".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 终止 {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("用户接管任务 {id}：再按一次 k 可终止（Agent 无法停止，用户可停止）").into()
+        }
         Msg::TasksKilled { id } => format!("已终止 {id}").into(),
         Msg::TasksKilling { id } => format!("已向 {id} 发送终止信号").into(),
         Msg::TasksKillFailed { id } => format!("终止 {id} 失败").into(),
@@ -1526,6 +1533,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::ProcessKindEvent => "任务事件".into(),
         Msg::TaskKindPromoted => "前台".into(),
         Msg::TaskKindDetached => "后台".into(),
+        Msg::TaskKindHandoff => "用户接管".into(),
+        Msg::SystemEventOwnerUser => "归属：用户".into(),
+        Msg::SystemEventOwnerAgent => "归属：Agent".into(),
+        Msg::SystemEventReason { detail } => format!("原因：{detail}").into(),
         Msg::CacheEstimateMarker => "预估".into(),
         Msg::CmdDescTokens => "上下文用量".into(),
         Msg::TokensModalTitle => "Token 与上下文用量".into(),

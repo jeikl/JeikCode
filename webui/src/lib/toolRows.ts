@@ -17,7 +17,7 @@ export interface ToolRow {
   id: string;
   name: string;
   args: string;
-  status: 'pending' | 'done' | 'error' | 'incomplete' | 'waiting_approval' | 'promoted' | 'detached';
+  status: 'pending' | 'done' | 'error' | 'incomplete' | 'waiting_approval' | 'promoted' | 'detached' | 'handoff';
   duration_ms?: number;
   /** Observability anchors (server epoch ms). Kept out of the model context and
    *  persisted per session so refresh/cold start rehydrates the same timers. */
@@ -111,13 +111,17 @@ function isTerminalToolStatus(status: ToolRow['status']): boolean {
     status === 'error' ||
     status === 'incomplete' ||
     status === 'promoted' ||
-    status === 'detached'
+    status === 'detached' ||
+    status === 'handoff'
   );
 }
 
-export function backgroundKindToToolStatus(kind?: TaskKind): 'promoted' | 'detached' | undefined {
+export function backgroundKindToToolStatus(
+  kind?: TaskKind,
+): 'promoted' | 'detached' | 'handoff' | undefined {
   if (kind === 'promoted_foreground') return 'promoted';
   if (kind === 'detached_service') return 'detached';
+  if (kind === 'user_handoff') return 'handoff';
   return undefined;
 }
 

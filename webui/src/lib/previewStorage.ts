@@ -21,8 +21,12 @@ export interface PendingPreviewTaskLogDetail {
   taskId: string;
   sessionId?: string;
   command?: string;
-  kind?: 'promoted_foreground' | 'detached_service';
+  kind?: 'promoted_foreground' | 'detached_service' | 'user_handoff';
   logPath?: string;
+  owner?: string;
+  reasonCode?: string;
+  reasonDetail?: string;
+  pty?: boolean;
 }
 
 export function getSavedPreviewCount(projectCwd?: string): number {

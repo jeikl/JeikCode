@@ -29014,3 +29014,142 @@ button.prompt-tag-chip.is-copyable.is-copied {
     max-width: 100%;
   }
 }
+
+/* User handoff task kind and ownership meta. */
+.task-kind-dot.kind-handoff {
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.24);
+}
+.running-task-row .task-kind-dot.kind-handoff {
+  box-shadow: 0 0 0 1.5px rgba(245, 158, 11, 0.26);
+}
+.system-event-card.is-single-line .task-kind-dot.kind-handoff,
+.system-event-command-bar .task-kind-dot.kind-handoff {
+  box-shadow: 0 0 0 1.5px rgba(245, 158, 11, 0.26);
+}
+.running-task-row.kind-handoff,
+.task-log-drawer-badge.kind-handoff {
+  border-color: rgba(245, 158, 11, 0.32);
+}
+.system-event-kind-pill,
+.task-log-drawer-kind {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--app-fold-fg-muted);
+  background: color-mix(in srgb, var(--app-secondary-background) 80%, transparent);
+}
+.system-event-kind-pill.kind-handoff,
+.task-log-drawer-kind.kind-handoff {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+:root[data-theme='dark'] .system-event-kind-pill.kind-handoff,
+:root[data-theme='dark'] .task-log-drawer-kind.kind-handoff {
+  color: #fbbf24;
+}
+.system-event-owner-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--app-fold-fg-muted);
+  background: rgba(127, 127, 127, 0.12);
+}
+.system-event-owner-pill.owner-user {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+:root[data-theme='dark'] .system-event-owner-pill.owner-user {
+  color: #fbbf24;
+}
+.system-event-reason-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 32%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--app-fold-fg-muted);
+}
+.task-log-drawer-ownership {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--app-fold-fg-muted);
+}
+.system-event-task-row.is-handoff,
+.running-task-row.kind-handoff {
+  min-width: 0;
+}
+@media (max-width: 768px) {
+  .system-event-reason-pill {
+    display: none;
+  }
+  .system-event-kind-pill {
+    max-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+.task-log-input-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.22)) 65%, transparent);
+  background: color-mix(in srgb, var(--app-secondary-background) 58%, transparent);
+}
+.task-log-input-field {
+  flex: 1 1 160px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.22)) 70%, transparent);
+  background: var(--app-primary-background);
+  color: var(--app-primary-foreground);
+  font-family: var(--app-fold-font-family);
+  font-size: 12px;
+  outline: none;
+}
+.task-log-input-field:focus {
+  border-color: #f59e0b;
+}
+.task-log-input-send {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+:root[data-theme='dark'] .task-log-input-send {
+  color: #fbbf24;
+}
+.task-log-input-send:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.task-log-input-error {
+  flex: 1 1 100%;
+  font-size: 11px;
+  color: #dc2626;
+}

@@ -327,6 +327,7 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("バックグラウンド {count} 件").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[バックグラウンド移行 {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[常駐サービス {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[ユーザーへ引継ぎ {id}]").into(),
         Msg::SysEventTaskCompleted => "バックグラウンドタスクが完了しました".into(),
         Msg::SysEventTaskFailed => "バックグラウンドタスクが失敗しました".into(),
         Msg::SysEventUserTerminated => "ユーザーがタスクを停止しました".into(),
@@ -341,11 +342,18 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "主要プロセスの詳細を開く".into(),
         Msg::TasksModalTitle => "プロセス一覧".into(),
         Msg::TasksModalEmpty => "実行中のバックグラウンドタスクはありません".into(),
-        Msg::TasksModalHint => "↑/↓ 選択 · Enter ログ · k 停止 · Esc 閉じる".into(),
+        Msg::TasksModalHint => "↑/↓ 選択 · Enter ログ · t 端末を引継ぐ · k 停止 · Esc 閉じる".into(),
         Msg::TasksLogTitle { id } => format!("タスクログ · {id}").into(),
         Msg::TasksLogHint => "↑/↓ スクロール · PgUp/PgDn ページ · Esc 戻る".into(),
         Msg::TasksLogMissing => "ログファイルを開けません".into(),
+        Msg::TasksAttachTitle { id } => format!("タスク引継ぎ · {id}").into(),
+        Msg::TasksAttachHint => "Enter 送信 · Esc 戻る（プロセスは継続実行）".into(),
+        Msg::TasksAttachUnavailable => "ユーザー引継ぎの PTY タスクのみ端末入力可能".into(),
+        Msg::TasksAttachInputLabel => "入力".into(),
         Msg::TasksKillHint { id } => format!("もう一度 k を押して {id} を停止").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("ユーザー引継ぎタスク {id}：もう一度 k を押して停止（エージェントは停止不可、ユーザーは停止可能）").into()
+        }
         Msg::TasksKilled { id } => format!("{id} を停止しました").into(),
         Msg::TasksKilling { id } => format!("{id} に停止シグナルを送信しました").into(),
         Msg::TasksKillFailed { id } => format!("{id} の停止に失敗しました").into(),
@@ -357,6 +365,10 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "タスクイベント".into(),
         Msg::TaskKindPromoted => "フォアグラウンド".into(),
         Msg::TaskKindDetached => "バックグラウンド".into(),
+        Msg::TaskKindHandoff => "ユーザー引継ぎ".into(),
+        Msg::SystemEventOwnerUser => "所有者：ユーザー".into(),
+        Msg::SystemEventOwnerAgent => "所有者：エージェント".into(),
+        Msg::SystemEventReason { detail } => format!("理由：{detail}").into(),
         Msg::CacheEstimateMarker => "推定".into(),
         Msg::CmdDescTokens => "コンテキスト使用量".into(),
         Msg::TokensModalTitle => "トークンとコンテキスト使用量".into(),
@@ -382,6 +394,9 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
             "デフォルトの設定アセット・プロンプト・設定項目をデフォルト値に再同期し、スキルとコマンドを再読み込みします。\nチャット履歴、セッション記録、プロジェクトのセッション記録、モデル設定は保持され、削除されません。\n確認後、画面をクリアしてウェルカムページに戻ります。続行しますか？".into(),
         Msg::SetupConfirmAccept => "リセットを確認".into(),
         Msg::SetupConfirmCancel => "キャンセル".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ 改行入力：Ctrl+J、Shift/Ctrl+Enter、Alt+Enter フルスクリーン\n    画像を貼り付け：Alt+V\n\n"
+                .into(),
         _ => super::en::en(msg),
     }
 }

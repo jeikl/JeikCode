@@ -326,6 +326,7 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("{count} مهام خلفية").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[منقولة للخلفية {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[خدمة دائمة {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[مسلّمة للمستخدم {id}]").into(),
         Msg::SysEventTaskCompleted => "اكتملت المهمة الخلفية".into(),
         Msg::SysEventTaskFailed => "فشلت المهمة الخلفية".into(),
         Msg::SysEventUserTerminated => "أوقف المستخدم المهمة يدوياً".into(),
@@ -340,11 +341,18 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "فتح عارض تفاصيل العملية".into(),
         Msg::TasksModalTitle => "قائمة العمليات".into(),
         Msg::TasksModalEmpty => "لا توجد مهام خلفية نشطة".into(),
-        Msg::TasksModalHint => "↑/↓ اختيار · Enter السجل · k إيقاف · Esc إغلاق".into(),
+        Msg::TasksModalHint => "↑/↓ اختيار · Enter السجل · t استلام الطرفية · k إيقاف · Esc إغلاق".into(),
         Msg::TasksLogTitle { id } => format!("سجل المهمة · {id}").into(),
         Msg::TasksLogHint => "↑/↓ تمرير · PgUp/PgDn صفحة · Esc رجوع".into(),
         Msg::TasksLogMissing => "ملف السجل غير متاح".into(),
+        Msg::TasksAttachTitle { id } => format!("استلام المهمة · {id}").into(),
+        Msg::TasksAttachHint => "Enter إرسال · Esc رجوع (العملية تستمر)".into(),
+        Msg::TasksAttachUnavailable => "إدخال الطرفية متاح فقط لمهام PTY الخاصة بالمستخدم".into(),
+        Msg::TasksAttachInputLabel => "الإدخال".into(),
         Msg::TasksKillHint { id } => format!("اضغط k مرة أخرى لإيقاف {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("مهمة المستخدم {id}: اضغط k مرة أخرى للإيقاف (الوكيل لا يستطيع، يمكنك ذلك)").into()
+        }
         Msg::TasksKilled { id } => format!("تم إيقاف {id}").into(),
         Msg::TasksKilling { id } => format!("تم إرسال إشارة الإيقاف إلى {id}").into(),
         Msg::TasksKillFailed { id } => format!("تعذر إيقاف {id}").into(),
@@ -356,6 +364,10 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "حدث مهمة".into(),
         Msg::TaskKindPromoted => "أمامي".into(),
         Msg::TaskKindDetached => "خلفي".into(),
+        Msg::TaskKindHandoff => "تسليم للمستخدم".into(),
+        Msg::SystemEventOwnerUser => "المالك: المستخدم".into(),
+        Msg::SystemEventOwnerAgent => "المالك: الوكيل".into(),
+        Msg::SystemEventReason { detail } => format!("السبب: {detail}").into(),
         Msg::CacheEstimateMarker => "تقدير".into(),
         Msg::CmdDescTokens => "استخدام السياق".into(),
         Msg::TokensModalTitle => "استخدام الرموز والسياق".into(),
@@ -381,6 +393,9 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             "ستتم إعادة مزامنة موارد الإعداد الافتراضية والمطالبات والإعدادات إلى القيم الافتراضية، وإعادة تحميل المهارات والأوامر.\nيتم الاحتفاظ بسجل المحادثات وسجلات الجلسات وجلسات المشروع وإعدادات النماذج، ولن يتم حذفها.\nبعد التأكيد سيتم مسح الشاشة والعودة إلى صفحة الترحيب. هل تريد المتابعة؟".into(),
         Msg::SetupConfirmAccept => "تأكيد إعادة التعيين".into(),
         Msg::SetupConfirmCancel => "إلغاء".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ سطر جديد: Ctrl+J، Shift/Ctrl+Enter، Alt+Enter ملء الشاشة\n    لصق صورة: Alt+V\n\n"
+                .into(),
         _ => super::en::en(msg),
     }
 }

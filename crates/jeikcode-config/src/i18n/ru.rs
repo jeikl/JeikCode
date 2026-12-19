@@ -331,6 +331,7 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("Фоновых задач: {count}").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[в фоне {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[фоновая служба {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[передано пользователю {id}]").into(),
         Msg::SysEventTaskCompleted => "Фоновая задача завершена".into(),
         Msg::SysEventTaskFailed => "Ошибка фоновой задачи".into(),
         Msg::SysEventUserTerminated => "Задача остановлена пользователем".into(),
@@ -345,11 +346,18 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "Открыть просмотр ключевых деталей процесса".into(),
         Msg::TasksModalTitle => "Процессы".into(),
         Msg::TasksModalEmpty => "Нет активных фоновых задач".into(),
-        Msg::TasksModalHint => "↑/↓ выбор · Enter журнал · k остановить · Esc закрыть".into(),
+        Msg::TasksModalHint => "↑/↓ выбор · Enter журнал · t захват терминала · k остановить · Esc закрыть".into(),
         Msg::TasksLogTitle { id } => format!("Журнал задачи · {id}").into(),
         Msg::TasksLogHint => "↑/↓ прокрутка · PgUp/PgDn страница · Esc назад".into(),
         Msg::TasksLogMissing => "Файл журнала недоступен".into(),
+        Msg::TasksAttachTitle { id } => format!("Приём задачи · {id}").into(),
+        Msg::TasksAttachHint => "Enter отправить · Esc назад (процесс продолжает работу)".into(),
+        Msg::TasksAttachUnavailable => "Ввод в терминал доступен только для PTY-задач пользователя".into(),
+        Msg::TasksAttachInputLabel => "Ввод".into(),
         Msg::TasksKillHint { id } => format!("Нажмите k ещё раз, чтобы остановить {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("Задача пользователя {id}: нажмите k ещё раз для остановки (агент не может, вы можете)").into()
+        }
         Msg::TasksKilled { id } => format!("Задача {id} остановлена").into(),
         Msg::TasksKilling { id } => format!("Сигнал остановки отправлен задаче {id}").into(),
         Msg::TasksKillFailed { id } => format!("Не удалось остановить {id}").into(),
@@ -361,6 +369,10 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "Событие задачи".into(),
         Msg::TaskKindPromoted => "передний план".into(),
         Msg::TaskKindDetached => "фон".into(),
+        Msg::TaskKindHandoff => "передача пользователю".into(),
+        Msg::SystemEventOwnerUser => "Владелец: пользователь".into(),
+        Msg::SystemEventOwnerAgent => "Владелец: агент".into(),
+        Msg::SystemEventReason { detail } => format!("Причина: {detail}").into(),
         Msg::CacheEstimateMarker => "оценка".into(),
         Msg::CmdDescTokens => "Использование контекста".into(),
         Msg::TokensModalTitle => "Использование токенов и контекста".into(),
@@ -386,6 +398,9 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
             "Ресурсы конфигурации по умолчанию, промпты и параметры будут повторно синхронизированы со значениями по умолчанию, а навыки и команды перезагружены.\nИстория чата, записи сессий, записи сессий проекта и настройки модели сохраняются и НЕ удаляются.\nПосле подтверждения экран очистится и откроется приветственная страница. Продолжить?".into(),
         Msg::SetupConfirmAccept => "Подтвердить сброс".into(),
         Msg::SetupConfirmCancel => "Отмена".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ Перенос строки: Ctrl+J, Shift/Ctrl+Enter, Alt+Enter полный экран\n    Вставить изображение: Alt+V\n\n"
+                .into(),
         _ => super::en::en(msg),
     }
 }

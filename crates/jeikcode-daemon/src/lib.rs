@@ -10705,6 +10705,7 @@ struct TaskView {
     log_path: String,
     hard_limit_secs: u64,
     started_at_ms: u64,
+    pty: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -11018,6 +11019,7 @@ async fn get_session_tasks(
                     log_path: t.log_path,
                     hard_limit_secs: t.hard_limit_secs,
                     started_at_ms: t.started_at_ms,
+                    pty: t.pty,
                 })
                 .collect()
         })
@@ -11046,6 +11048,7 @@ async fn get_session_tasks(
                     log_path: task.log_path.clone(),
                     hard_limit_secs: task.hard_limit_secs,
                     started_at_ms: task.started_at_ms,
+                    pty: task.pty,
                 })
                 .collect(),
             configured_max_timeout_secs,
@@ -11233,6 +11236,75 @@ async fn session_view_stream(
         axum::http::HeaderValue::from_static("no"),
     );
     resp
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskInputPayload {
+    #[serde(default)]
+    data: String,
+}
+
+/// POST /tasks/:id/input - send user input only to a user-owned (handoff) PTY task.
+async fn post_session_task_input(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Json(payload): Json<TaskInputPayload>,
+) -> impl IntoResponse {
+    let trimmed = task_id.trim().to_string();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "task_id is required" })),
+        )
+            .into_response();
+    }
+    if payload.data.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "input data is required" })),
+        )
+            .into_response();
+    }
+    let Some((session_id, _rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "task not found" })),
+        )
+            .into_response();
+    };
+    if live.background_kind() != Some(jeikcode_kernel::tool::TaskKind::UserHandoff) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "user input is only allowed for user_handoff tasks"
+            })),
+        )
+            .into_response();
+    }
+    let Some(pty) = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "task is not a PTY task"
+            })),
+        )
+            .into_response();
+    };
+    match pty.write_stdin(&payload.data) {
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "task_id": trimmed,
+            "session_id": session_id
+        }))
+        .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
 }
 
 /// POST /tasks/:id/kill - 终止单个活跃后台任务并广播 `tasks_changed` 失效信号。
@@ -31745,6 +31817,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/sessions/:id/tasks", get(get_session_tasks))
         .route("/sessions/:id/view", get(session_view_stream))
         .route("/tasks/:id/kill", post(kill_session_task))
+        .route("/tasks/:id/input", post(post_session_task_input))
         .route("/tasks/:id/log", get(get_session_task_log))
         .route(
             "/projects/:hash/sessions/:id/freshness",

@@ -2037,6 +2037,9 @@ pub enum Msg<'a> {
     BgTaskDetachedBadge {
         id: &'a str,
     },
+    BgTaskHandoffBadge {
+        id: &'a str,
+    },
     SysEventTaskCompleted,
     SysEventTaskFailed,
     SysEventUserTerminated,
@@ -2062,7 +2065,16 @@ pub enum Msg<'a> {
     },
     TasksLogHint,
     TasksLogMissing,
+    TasksAttachTitle {
+        id: &'a str,
+    },
+    TasksAttachHint,
+    TasksAttachUnavailable,
+    TasksAttachInputLabel,
     TasksKillHint {
+        id: &'a str,
+    },
+    TasksKillHandoffHint {
         id: &'a str,
     },
     TasksKilled {
@@ -2082,6 +2094,12 @@ pub enum Msg<'a> {
     ProcessKindEvent,
     TaskKindPromoted,
     TaskKindDetached,
+    TaskKindHandoff,
+    SystemEventOwnerUser,
+    SystemEventOwnerAgent,
+    SystemEventReason {
+        detail: &'a str,
+    },
     CacheEstimateMarker,
     CmdDescTokens,
     TokensModalTitle,

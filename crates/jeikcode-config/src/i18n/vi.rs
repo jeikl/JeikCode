@@ -1143,7 +1143,8 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::PendingMessagesNotSent { count } =>
             format!("{count} tin nhắn chờ chưa được gửi vì môi trường thực thi đã dừng").into(),
         Msg::HintMultiLineInput =>
-            "  ⓘ Nhập nhiều dòng: kết thúc dòng bằng `\\` rồi nhấn Enter.\n    Hoạt động trên mọi terminal. (Shift / Alt / Ctrl + Enter cũng có thể dùng\n    tùy giao thức bàn phím của terminal — hãy thử.)\n\n"
+            "  ⓘ Xuống dòng: Ctrl+J, Shift/Ctrl+Enter, Alt+Enter toàn màn hình\n    \
+            Dán ảnh: Alt+V\n\n"
                 .into(),
 
         Msg::BgHelp =>
@@ -1452,6 +1453,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::StatusBgTasksBadge { count } => format!("{count} tác vụ nền").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[chuyển nền {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[dịch vụ nền {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[giao người dùng {id}]").into(),
         Msg::SysEventTaskCompleted => "Tác vụ nền đã hoàn tất".into(),
         Msg::SysEventTaskFailed => "Tác vụ nền thất bại".into(),
         Msg::SysEventUserTerminated => "Tác vụ đã bị người dùng dừng".into(),
@@ -1466,11 +1468,20 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CmdDescProcess => "Mở trình xem chi tiết quá trình".into(),
         Msg::TasksModalTitle => "Danh sách tiến trình".into(),
         Msg::TasksModalEmpty => "Không có tác vụ nền đang chạy".into(),
-        Msg::TasksModalHint => "↑/↓ chọn · Enter nhật ký · k dừng · Esc đóng".into(),
+        Msg::TasksModalHint => "↑/↓ chọn · Enter nhật ký · t tiếp quản · k dừng · Esc đóng".into(),
         Msg::TasksLogTitle { id } => format!("Nhật ký tác vụ · {id}").into(),
         Msg::TasksLogHint => "↑/↓ cuộn · PgUp/PgDn trang · Esc quay lại".into(),
         Msg::TasksLogMissing => "Không đọc được tệp nhật ký".into(),
+        Msg::TasksAttachTitle { id } => format!("Tiếp quản tác vụ · {id}").into(),
+        Msg::TasksAttachHint => "Enter gửi · Esc quay lại (tiến trình vẫn chạy)".into(),
+        Msg::TasksAttachUnavailable => {
+            "Chỉ tác vụ PTY do người dùng tiếp quản mới nhận nhập liệu".into()
+        }
+        Msg::TasksAttachInputLabel => "Nhập".into(),
         Msg::TasksKillHint { id } => format!("Nhấn k lần nữa để dừng {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("Tác vụ người dùng tiếp quản {id}: nhấn k lần nữa để dừng (agent không thể dừng, bạn có thể)").into()
+        }
         Msg::TasksKilled { id } => format!("Đã dừng {id}").into(),
         Msg::TasksKilling { id } => format!("Đã gửi tín hiệu dừng tới {id}").into(),
         Msg::TasksKillFailed { id } => format!("Không dừng được {id}").into(),
@@ -1482,6 +1493,10 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::ProcessKindEvent => "Sự kiện tác vụ".into(),
         Msg::TaskKindPromoted => "nền trước".into(),
         Msg::TaskKindDetached => "nền sau".into(),
+        Msg::TaskKindHandoff => "người dùng tiếp quản".into(),
+        Msg::SystemEventOwnerUser => "Chủ sở hữu: người dùng".into(),
+        Msg::SystemEventOwnerAgent => "Chủ sở hữu: agent".into(),
+        Msg::SystemEventReason { detail } => format!("Lý do: {detail}").into(),
         Msg::CacheEstimateMarker => "ước tính".into(),
         Msg::CmdDescTokens => "Mức dùng ngữ cảnh".into(),
         Msg::TokensModalTitle => "Mức dùng token & ngữ cảnh".into(),

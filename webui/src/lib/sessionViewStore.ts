@@ -42,6 +42,7 @@ export interface TaskViewRow {
   log_path: string;
   hard_limit_secs: number;
   started_at_ms: number;
+  pty?: boolean;
 }
 
 export interface TasksView {

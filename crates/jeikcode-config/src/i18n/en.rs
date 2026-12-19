@@ -1205,9 +1205,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::PendingMessagesNotSent { count } =>
             format!("{count} pending message(s) were not sent because the runtime stopped").into(),
         Msg::HintMultiLineInput =>
-            "  \u{24d8} Multi-line input: end the line with `\\` then press Enter.\n    \
-            Works in every terminal. (Shift / Alt / Ctrl + Enter may also work\n    \
-            depending on the terminal's keyboard protocol — try them out.)\n\n"
+            "  \u{24d8} Newline input: Ctrl+J, Shift/Ctrl+Enter, Alt+Enter fullscreen\n    \
+            Paste image: Alt+V\n\n"
                 .into(),
 
         // ── /bg (background sessions) ──
@@ -1528,6 +1527,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::StatusBgTasksBadge { count } => format!("{count} bg tasks").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[promoted {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[detached {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[handed off {id}]").into(),
         Msg::SysEventTaskCompleted => "Background task completed".into(),
         Msg::SysEventTaskFailed => "Background task failed".into(),
         Msg::SysEventUserTerminated => "Task terminated by user".into(),
@@ -1542,11 +1542,20 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CmdDescProcess => "Open the key-details process inspector".into(),
         Msg::TasksModalTitle => "Processes".into(),
         Msg::TasksModalEmpty => "No active background tasks".into(),
-        Msg::TasksModalHint => "↑/↓ select · Enter log · k kill · Esc close".into(),
+        Msg::TasksModalHint => "↑/↓ select · Enter log · t attach · k kill · Esc close".into(),
         Msg::TasksLogTitle { id } => format!("Task log · {id}").into(),
         Msg::TasksLogHint => "↑/↓ scroll · PgUp/PgDn page · Esc back".into(),
         Msg::TasksLogMissing => "Log file unavailable".into(),
+        Msg::TasksAttachTitle { id } => format!("Task takeover · {id}").into(),
+        Msg::TasksAttachHint => "Enter send · Esc back (process keeps running)".into(),
+        Msg::TasksAttachUnavailable => {
+            "Terminal input is only available for user-handoff PTY tasks".into()
+        }
+        Msg::TasksAttachInputLabel => "Input".into(),
         Msg::TasksKillHint { id } => format!("Press k again to kill {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("User-owned handoff {id}: press k again to stop (agent cannot stop it; you can)").into()
+        }
         Msg::TasksKilled { id } => format!("Killed {id}").into(),
         Msg::TasksKilling { id } => format!("Stop signal sent to {id}").into(),
         Msg::TasksKillFailed { id } => format!("Failed to kill {id}").into(),
@@ -1558,6 +1567,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::ProcessKindEvent => "Task event".into(),
         Msg::TaskKindPromoted => "foreground".into(),
         Msg::TaskKindDetached => "background".into(),
+        Msg::TaskKindHandoff => "handoff".into(),
+        Msg::SystemEventOwnerUser => "owner: user".into(),
+        Msg::SystemEventOwnerAgent => "owner: agent".into(),
+        Msg::SystemEventReason { detail } => format!("reason: {detail}").into(),
         Msg::CacheEstimateMarker => "est".into(),
         Msg::CmdDescTokens => "Context usage".into(),
         Msg::TokensModalTitle => "Token & context usage".into(),

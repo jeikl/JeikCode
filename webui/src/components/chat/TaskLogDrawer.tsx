@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Check, Copy, ScrollText, X } from 'lucide-react';
-import { getSessionTaskLog, TaskLogCleanedError } from '../../api';
+import { getSessionTaskLog, sendSessionTaskInput, TaskLogCleanedError } from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { createTimelineFollow } from '../../lib/timelineFollow';
 import { useT } from '../../settings';
@@ -45,6 +45,10 @@ export function TaskLogPanelView({
   const [copied, setCopied] = useState(false);
   const [copyingAll, setCopyingAll] = useState(false);
   const [cmdCopied, setCmdCopied] = useState(false);
+  const [userInput, setUserInput] = useState('');
+  const [inputSending, setInputSending] = useState(false);
+  const [inputError, setInputError] = useState<string | null>(null);
+  const canSendUserInput = task.kind === 'user_handoff' && task.pty === true;
 
   const nextLineRef = useRef(0);
   const runningRef = useRef(false);
@@ -114,6 +118,9 @@ export function TaskLogPanelView({
     setCopied(false);
     setCopyingAll(false);
     setCmdCopied(false);
+    setUserInput('');
+    setInputSending(false);
+    setInputError(null);
     atBottomRef.current = true;
     followRef.current?.reset();
     nextLineRef.current = 0;
@@ -177,7 +184,25 @@ export function TaskLogPanelView({
     followRef.current?.changed();
   }, [lines, loading, errorMsg]);
 
-  const isDetached = task.kind === 'detached_service';
+  const kindClass =
+    task.kind === 'detached_service'
+      ? 'detached'
+      : task.kind === 'user_handoff'
+        ? 'handoff'
+        : 'promoted';
+  const kindLabel = t(
+    kindClass === 'detached'
+      ? 'systemEvent.kind.detachedService'
+      : kindClass === 'handoff'
+        ? 'systemEvent.kind.userHandoff'
+        : 'systemEvent.kind.promotedForeground',
+  );
+  const ownerLabel =
+    task.owner === 'user'
+      ? t('systemEvent.owner.user')
+      : task.owner === 'agent'
+        ? t('systemEvent.owner.agent')
+        : task.owner || '';
 
   const handleCopyAllLogs = () => {
     if (copyingAll) return;
@@ -257,15 +282,14 @@ export function TaskLogPanelView({
               <span class="task-log-drawer-title">{t('tasks.drawerTitle')}</span>
             </>
           )}
-          <span
-            class={'task-log-drawer-badge kind-' + (isDetached ? 'detached' : 'promoted')}
-          >
+          <span class={'task-log-drawer-badge kind-' + kindClass}>
             <span
-              class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
+              class={'task-kind-dot kind-' + kindClass}
               aria-hidden="true"
             />
             <span class="notranslate" translate={false}>{task.taskId}</span>
           </span>
+          <span class={'task-log-drawer-kind kind-' + kindClass}>{kindLabel}</span>
           <span class={'task-log-drawer-state' + (running ? ' is-live' : ' is-exited')}>
             {running ? t('tasks.drawerLive') : t('tasks.drawerExited')}
           </span>
@@ -314,6 +338,16 @@ export function TaskLogPanelView({
             </div>
           )}
           {logPath && <div class="task-log-drawer-path">{logPath}</div>}
+          {(ownerLabel || task.reasonDetail || task.reasonCode) && (
+            <div class="task-log-drawer-ownership">
+              {ownerLabel && <span class="system-event-owner-pill">{ownerLabel}</span>}
+              {task.reasonDetail && (
+                <span title={task.reasonDetail}>
+                  {t('systemEvent.reason', { detail: task.reasonDetail })}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       )}
       <div class="task-log-body-wrap">
@@ -351,6 +385,52 @@ export function TaskLogPanelView({
           }}
         />
       </div>
+      {canSendUserInput && (
+        <form
+          class="task-log-input-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const text = userInput;
+            if (!text.trim() || inputSending) return;
+            setInputSending(true);
+            setInputError(null);
+            void sendSessionTaskInput(task.taskId, text.endsWith('\n') ? text : `${text}\n`)
+              .then(() => {
+                setUserInput('');
+              })
+              .catch((err) => {
+                setInputError(
+                  err instanceof Error && err.message
+                    ? err.message
+                    : t('tasks.ptySendFailed'),
+                );
+              })
+              .finally(() => {
+                setInputSending(false);
+              });
+          }}
+        >
+          <input
+            type="text"
+            class="task-log-input-field notranslate"
+            translate={false}
+            dir="auto"
+            value={userInput}
+            disabled={inputSending || !running}
+            placeholder={t('tasks.ptyInputPlaceholder')}
+            aria-label={t('tasks.ptyInputPlaceholder')}
+            onInput={(e) => setUserInput((e.currentTarget as HTMLInputElement).value)}
+          />
+          <button
+            type="submit"
+            class="task-log-input-send"
+            disabled={inputSending || !running || !userInput.trim()}
+          >
+            {inputSending ? t('tasks.ptySending') : t('tasks.ptySend')}
+          </button>
+          {inputError && <div class="task-log-input-error">{inputError}</div>}
+        </form>
+      )}
     </div>
   );
 

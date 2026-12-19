@@ -331,6 +331,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("{count} Hintergrundaufgaben").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[ausgelagert {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[Dienst {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[an Benutzer übergeben {id}]").into(),
         Msg::SysEventTaskCompleted => "Hintergrundaufgabe abgeschlossen".into(),
         Msg::SysEventTaskFailed => "Hintergrundaufgabe fehlgeschlagen".into(),
         Msg::SysEventUserTerminated => "Aufgabe manuell beendet".into(),
@@ -345,11 +346,18 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "Prozess-Detailansicht öffnen".into(),
         Msg::TasksModalTitle => "Prozesse".into(),
         Msg::TasksModalEmpty => "Keine aktiven Hintergrundaufgaben".into(),
-        Msg::TasksModalHint => "↑/↓ auswählen · Enter Protokoll · k beenden · Esc schließen".into(),
+        Msg::TasksModalHint => "↑/↓ auswählen · Enter Protokoll · t Terminal übernehmen · k beenden · Esc schließen".into(),
         Msg::TasksLogTitle { id } => format!("Aufgabenprotokoll · {id}").into(),
         Msg::TasksLogHint => "↑/↓ scrollen · PgUp/PgDn blättern · Esc zurück".into(),
         Msg::TasksLogMissing => "Protokolldatei nicht verfügbar".into(),
+        Msg::TasksAttachTitle { id } => format!("Aufgabenübernahme · {id}").into(),
+        Msg::TasksAttachHint => "Enter senden · Esc zurück (Prozess läuft weiter)".into(),
+        Msg::TasksAttachUnavailable => "Terminale Eingabe ist nur für Benutzer-PTY-Aufgaben verfügbar".into(),
+        Msg::TasksAttachInputLabel => "Eingabe".into(),
         Msg::TasksKillHint { id } => format!("Erneut k drücken, um {id} zu beenden").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("Benutzeraufgabe {id}: erneut k drücken zum Stoppen (Agent kann nicht, du kannst)").into()
+        }
         Msg::TasksKilled { id } => format!("{id} beendet").into(),
         Msg::TasksKilling { id } => format!("Stoppsignal an {id} gesendet").into(),
         Msg::TasksKillFailed { id } => format!("{id} konnte nicht beendet werden").into(),
@@ -361,6 +369,10 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "Aufgabenereignis".into(),
         Msg::TaskKindPromoted => "Vordergrund".into(),
         Msg::TaskKindDetached => "Hintergrund".into(),
+        Msg::TaskKindHandoff => "Benutzerübergabe".into(),
+        Msg::SystemEventOwnerUser => "Eigentümer: Benutzer".into(),
+        Msg::SystemEventOwnerAgent => "Eigentümer: Agent".into(),
+        Msg::SystemEventReason { detail } => format!("Grund: {detail}").into(),
         Msg::CacheEstimateMarker => "gesch.".into(),
         Msg::CmdDescTokens => "Kontextnutzung".into(),
         Msg::TokensModalTitle => "Token- und Kontextnutzung".into(),
@@ -386,6 +398,9 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             "Standard-Konfigurationsressourcen, Prompts und Einstellungen werden auf die Standardwerte zurückgesetzt und Skills/Befehle neu geladen.\nChatverlauf, Sitzungsprotokolle, Projekt-Sitzungen und Modellkonfiguration bleiben erhalten und werden NICHT gelöscht.\nNach Bestätigung wird der Bildschirm geleert und zur Startseite zurückgekehrt. Fortfahren?".into(),
         Msg::SetupConfirmAccept => "Zurücksetzen bestätigen".into(),
         Msg::SetupConfirmCancel => "Abbrechen".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ Zeilenumbruch: Ctrl+J, Shift/Ctrl+Enter, Alt+Enter Vollbild\n    Bild einfügen: Alt+V\n\n"
+                .into(),
         _ => super::en::en(msg),
     }
 }

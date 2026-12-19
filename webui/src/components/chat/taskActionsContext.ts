@@ -8,6 +8,10 @@ export interface OpenTaskLogPayload {
   command?: string;
   kind?: TaskKind;
   logPath?: string;
+  owner?: string;
+  reasonCode?: string;
+  reasonDetail?: string;
+  pty?: boolean;
 }
 
 export interface TaskActionsContextValue {

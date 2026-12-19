@@ -190,7 +190,8 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
 
   const costMs = resolveToolCostMs(tool, nowMs);
   const switchMs = tool.switch_ms;
-  const isBgHandled = tool.status === 'promoted' || tool.status === 'detached';
+  const isBgHandled =
+    tool.status === 'promoted' || tool.status === 'detached' || tool.status === 'handoff';
   const showCost = costMs != null || isBgHandled || (tool.started_at != null && tool.status !== 'pending');
   if (!running && !waitingInteractive && !showCost) return null;
 
@@ -200,7 +201,9 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
       ? t('tool.statusPromoted')
       : tool.status === 'detached'
         ? t('tool.statusDetached')
-        : running
+        : tool.status === 'handoff'
+          ? t('tool.statusHandoff')
+          : running
           ? t('tool.running')
           : costMs == null
             ? '—'
@@ -221,7 +224,9 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
             ? 'promoted'
             : tool.status === 'detached'
               ? 'detached'
-              : running || tool.status === 'pending'
+              : tool.status === 'handoff'
+                ? 'handoff'
+                : running || tool.status === 'pending'
                 ? 'live'
                 : 'muted';
 
@@ -235,11 +240,16 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
       {tool.status === 'incomplete' && <span class="tool-status-mark" aria-hidden="true">!</span>}
       {tool.status === 'promoted' && <span class="task-kind-dot kind-promoted" aria-hidden="true" />}
       {tool.status === 'detached' && <span class="task-kind-dot kind-detached" aria-hidden="true" />}
+      {tool.status === 'handoff' && <span class="task-kind-dot kind-handoff" aria-hidden="true" />}
       <span class="tool-status-time-value">
         {waitingInteractive
           ? t('tool.waiting')
           : isBgHandled && costMs == null
-            ? (tool.status === 'detached' ? t('tool.statusDetached') : t('tool.statusPromoted'))
+            ? tool.status === 'detached'
+              ? t('tool.statusDetached')
+              : tool.status === 'handoff'
+                ? t('tool.statusHandoff')
+                : t('tool.statusPromoted')
             : settledSeconds}
       </span>
     </span>
@@ -351,7 +361,9 @@ export function ToolRowView({
       ? ' is-bg-promoted'
       : tool.status === 'detached'
         ? ' is-bg-detached'
-        : '';
+        : tool.status === 'handoff'
+          ? ' is-bg-handoff'
+          : '';
 
   return (
     <div class={'tool-body kind-' + category + bgToneClass + ' notranslate'} translate={false}>
@@ -359,7 +371,10 @@ export function ToolRowView({
         class="tool-header notranslate"
         translate={false}
         onClick={() => {
-          if (tool.task_id && (tool.status === 'promoted' || tool.status === 'detached')) {
+          if (
+            tool.task_id &&
+            (tool.status === 'promoted' || tool.status === 'detached' || tool.status === 'handoff')
+          ) {
             taskActions?.locateTaskInDock(tool.task_id);
           }
           if (!hasDetail) return;

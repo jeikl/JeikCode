@@ -79,6 +79,9 @@ pub struct TaskViewRow {
     pub log_path: String,
     pub hard_limit_secs: u64,
     pub started_at_ms: u64,
+    /// Whether this task is backed by a persistent PTY session.
+    #[serde(default)]
+    pub pty: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -718,6 +721,7 @@ pub fn publish_tasks_snapshot(session_id: &str) {
             log_path: t.log_path,
             hard_limit_secs: t.hard_limit_secs,
             started_at_ms: t.started_at_ms,
+            pty: t.pty,
         })
         .collect();
     let pulse = crate::tools::bash_runtime::session_runtime_state(session_id).and_then(|state| {
@@ -787,6 +791,7 @@ mod tests {
                     log_path: String::new(),
                     hard_limit_secs: 60,
                     started_at_ms: 1234,
+                    pty: false,
                 }],
                 configured_max_timeout_secs: 60,
                 next_pulse_at_ms: Some(9999),

@@ -328,6 +328,7 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("{count} tâches en arrière-plan").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[basculée {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[service {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[remise utilisateur {id}]").into(),
         Msg::SysEventTaskCompleted => "Tâche en arrière-plan terminée".into(),
         Msg::SysEventTaskFailed => "Échec de la tâche en arrière-plan".into(),
         Msg::SysEventUserTerminated => "Tâche arrêtée par l’utilisateur".into(),
@@ -342,11 +343,18 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "Ouvrir l'inspecteur des détails clés du processus".into(),
         Msg::TasksModalTitle => "Processus".into(),
         Msg::TasksModalEmpty => "Aucune tâche d'arrière-plan active".into(),
-        Msg::TasksModalHint => "↑/↓ sélectionner · Enter journal · k arrêter · Esc fermer".into(),
+        Msg::TasksModalHint => "↑/↓ sélectionner · Enter journal · t prendre le terminal · k arrêter · Esc fermer".into(),
         Msg::TasksLogTitle { id } => format!("Journal de tâche · {id}").into(),
         Msg::TasksLogHint => "↑/↓ défiler · PgUp/PgDn page · Esc retour".into(),
         Msg::TasksLogMissing => "Fichier journal indisponible".into(),
+        Msg::TasksAttachTitle { id } => format!("Prise en main · {id}").into(),
+        Msg::TasksAttachHint => "Enter envoyer · Esc retour (le processus continue)".into(),
+        Msg::TasksAttachUnavailable => "La saisie terminal est réservée aux tâches PTY remises à l’utilisateur".into(),
+        Msg::TasksAttachInputLabel => "Saisie".into(),
         Msg::TasksKillHint { id } => format!("Appuyez de nouveau sur k pour arrêter {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("Tâche utilisateur {id} : appuyez de nouveau sur k pour arrêter (l’agent ne peut pas, vous pouvez)").into()
+        }
         Msg::TasksKilled { id } => format!("{id} arrêtée").into(),
         Msg::TasksKilling { id } => format!("Signal d'arrêt envoyé à {id}").into(),
         Msg::TasksKillFailed { id } => format!("Échec de l'arrêt de {id}").into(),
@@ -358,6 +366,10 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "Événement de tâche".into(),
         Msg::TaskKindPromoted => "premier plan".into(),
         Msg::TaskKindDetached => "arrière-plan".into(),
+        Msg::TaskKindHandoff => "prise en main utilisateur".into(),
+        Msg::SystemEventOwnerUser => "Propriétaire : utilisateur".into(),
+        Msg::SystemEventOwnerAgent => "Propriétaire : agent".into(),
+        Msg::SystemEventReason { detail } => format!("Raison : {detail}").into(),
         Msg::CacheEstimateMarker => "est.".into(),
         Msg::CmdDescTokens => "Utilisation du contexte".into(),
         Msg::TokensModalTitle => "Utilisation des tokens et du contexte".into(),
@@ -383,6 +395,9 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
             "Les ressources de configuration par défaut, les prompts et les réglages seront resynchronisés aux valeurs par défaut, et les compétences/commandes rechargées.\nL'historique des chats, les enregistrements de session, les sessions du projet et la configuration des modèles sont conservés et NE seront PAS supprimés.\nAprès confirmation, l'écran est effacé et revient à la page d'accueil. Continuer ?".into(),
         Msg::SetupConfirmAccept => "Confirmer la réinitialisation".into(),
         Msg::SetupConfirmCancel => "Annuler".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ Saut de ligne : Ctrl+J, Shift/Ctrl+Enter, Alt+Enter plein écran\n    Coller une image : Alt+V\n\n"
+                .into(),
         _ => super::en::en(msg),
     }
 }

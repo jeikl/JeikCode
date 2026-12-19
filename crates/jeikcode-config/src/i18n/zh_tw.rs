@@ -339,6 +339,7 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("{count} 個背景任務").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[已轉背景託管 {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[常駐背景 {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[已交給使用者 {id}]").into(),
         Msg::SysEventTaskCompleted => "背景任務已完成".into(),
         Msg::SysEventTaskFailed => "背景任務執行失敗".into(),
         Msg::SysEventUserTerminated => "任務已被手動終止".into(),
@@ -353,11 +354,18 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "開啟關鍵細節過程檢視器".into(),
         Msg::TasksModalTitle => "進程列表".into(),
         Msg::TasksModalEmpty => "暫無執行中的背景任務".into(),
-        Msg::TasksModalHint => "↑/↓ 選擇 · Enter 查看日誌 · k 終止 · Esc 關閉".into(),
+        Msg::TasksModalHint => "↑/↓ 選擇 · Enter 日誌 · t 接管終端 · k 終止 · Esc 關閉".into(),
         Msg::TasksLogTitle { id } => format!("任務日誌 · {id}").into(),
         Msg::TasksLogHint => "↑/↓ 捲動 · PgUp/PgDn 翻頁 · Esc 返回".into(),
         Msg::TasksLogMissing => "日誌檔案不可用".into(),
+        Msg::TasksAttachTitle { id } => format!("任務接管 · {id}").into(),
+        Msg::TasksAttachHint => "Enter 傳送 · Esc 返回（程序繼續執行）".into(),
+        Msg::TasksAttachUnavailable => "僅使用者接管的 PTY 任務支援終端輸入".into(),
+        Msg::TasksAttachInputLabel => "輸入".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 終止 {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("使用者接管任務 {id}：再按一次 k 可終止（Agent 無法停止，使用者可停止）").into()
+        }
         Msg::TasksKilled { id } => format!("已終止 {id}").into(),
         Msg::TasksKilling { id } => format!("已向 {id} 傳送終止訊號").into(),
         Msg::TasksKillFailed { id } => format!("終止 {id} 失敗").into(),
@@ -368,7 +376,12 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindTool => "工具".into(),
         Msg::ProcessKindEvent => "任務事件".into(),
         Msg::TaskKindPromoted => "前景".into(),
-        Msg::TaskKindDetached => "背景".into(),        Msg::CacheEstimateMarker => "預估".into(),
+        Msg::TaskKindDetached => "背景".into(),
+        Msg::TaskKindHandoff => "使用者接管".into(),
+        Msg::SystemEventOwnerUser => "歸屬：使用者".into(),
+        Msg::SystemEventOwnerAgent => "歸屬：Agent".into(),
+        Msg::SystemEventReason { detail } => format!("原因：{detail}").into(),
+        Msg::CacheEstimateMarker => "預估".into(),
         Msg::CmdDescTokens => "上下文用量".into(),
         Msg::TokensModalTitle => "Token 與上下文用量".into(),
         Msg::TokensModalHint => "↑/↓ 捲動 · PgUp/PgDn 翻頁 · Esc 關閉".into(),
@@ -393,6 +406,9 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             "將把預設設定資產、提示詞與設定項重新同步為預設值，並重新載入技能與命令；\n聊天記錄、會話記錄、專案會話記錄、模型設定都會保留，不會刪除。\n確認後將清除畫面並回到歡迎頁。是否繼續？".into(),
         Msg::SetupConfirmAccept => "確認重設".into(),
         Msg::SetupConfirmCancel => "取消".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ 換行輸入：Ctrl+J、Shift/Ctrl+Enter、Alt+Enter全螢幕\n    貼上圖片：Alt+V\n\n"
+                .into(),
         _ => super::zh_cn::zh_cn(msg),
 
     }

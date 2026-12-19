@@ -740,7 +740,7 @@ export interface MessageNoticeInfo {
   status?: NoticeStatus;
 }
 
-export type TaskKind = 'promoted_foreground' | 'detached_service';
+export type TaskKind = 'promoted_foreground' | 'detached_service' | 'user_handoff';
 
 export type SystemEventKind =
   | 'task_completed'
@@ -780,6 +780,7 @@ export interface TaskView {
   log_path: string;
   hard_limit_secs: number;
   started_at_ms: number;
+  pty?: boolean;
 }
 
 export interface SessionTasksResponse {
@@ -6137,6 +6138,27 @@ export async function killSessionTask(taskId: string): Promise<TaskKillResponse>
   const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/kill`, {
     method: 'POST',
     headers: authHeaders(),
+  });
+  if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  return resp.json();
+}
+
+export interface TaskInputResponse {
+  ok: boolean;
+  task_id?: string;
+  session_id?: string;
+  error?: string;
+}
+
+/** Send user input to a user-owned (handoff) PTY task. */
+export async function sendSessionTaskInput(
+  taskId: string,
+  data: string,
+): Promise<TaskInputResponse> {
+  const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/input`, {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ data }),
   });
   if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
   return resp.json();

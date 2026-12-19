@@ -764,7 +764,21 @@ test('terminal events decrement blue/green counters across groups and simultaneo
       background_kind: 'detached_service' as const,
     },
   });
-  const taskRef = (taskId: string, kind: 'promoted_foreground' | 'detached_service') => ({
+  const handoffTool = (id: string, taskId: string) => ({
+    kind: 'tool' as const,
+    tool: {
+      id,
+      name: 'run_command',
+      args: `{"command":"${id}","run_mode":"handoff"}`,
+      status: 'handoff' as const,
+      task_id: taskId,
+      background_kind: 'user_handoff' as const,
+    },
+  });
+  const taskRef = (
+    taskId: string,
+    kind: 'promoted_foreground' | 'detached_service' | 'user_handoff',
+  ) => ({
     task_id: taskId,
     kind,
     command: taskId,
@@ -806,6 +820,8 @@ test('terminal events decrement blue/green counters across groups and simultaneo
         promotedTool('fg_live', 'job_fg_live'),
         detachedTool('bg_cancel', 'job_bg_cancel'),
         detachedTool('bg_live', 'job_bg_live'),
+        handoffTool('hd_done', 'job_hd_done'),
+        handoffTool('hd_live', 'job_hd_live'),
       ]),
       origIdx: 1,
     },
@@ -816,6 +832,9 @@ test('terminal events decrement blue/green counters across groups and simultaneo
     ]),
     // 重复到达同一终态事件必须幂等，不能把计数减成负数。
     eventMsg('ev_done_dup', 'task_completed', [taskRef('job_fg_done_1', 'promoted_foreground')]),
+    eventMsg('ev_hd_done', 'task_completed', [taskRef('job_hd_done', 'user_handoff')]),
+    // Handoff completion is idempotent too and must never decrement below zero.
+    eventMsg('ev_hd_done_dup', 'task_completed', [taskRef('job_hd_done', 'user_handoff')]),
     eventMsg('ev_fail', 'task_failed', [taskRef('job_fg_fail', 'promoted_foreground')]),
     eventMsg('ev_timeout', 'hard_timeout', [taskRef('job_fg_timeout', 'promoted_foreground')]),
     eventMsg('ev_user_stop', 'user_terminated', [
@@ -845,8 +864,10 @@ test('terminal events decrement blue/green counters across groups and simultaneo
   // 终态事件在后续分组到达，也必须回扣到最早启动后台任务的分组蓝/绿计数。
   assert.equal(turn.processGroups[0]?.summary.promotedCount, 1);
   assert.equal(turn.processGroups[0]?.summary.detachedCount, 1);
+  assert.equal(turn.processGroups[0]?.summary.handoffCount, 1);
   assert.equal(turn.turnSummary?.promotedCount, 1);
   assert.equal(turn.turnSummary?.detachedCount, 1);
+  assert.equal(turn.turnSummary?.handoffCount, 1);
 });
 
 test('Key Details merges consecutive same-task progress_pulse blocks and counts pulses accurately', () => {

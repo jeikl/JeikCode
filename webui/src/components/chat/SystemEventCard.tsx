@@ -22,6 +22,18 @@ import { showToast } from '../Toast';
 import { highlightText } from './highlight';
 import { useTaskActions } from './taskActionsContext';
 
+function taskKindClass(kind: SystemEventTaskRef['kind']): 'promoted' | 'detached' | 'handoff' {
+  if (kind === 'detached_service') return 'detached';
+  if (kind === 'user_handoff') return 'handoff';
+  return 'promoted';
+}
+
+function taskKindKey(kind: SystemEventTaskRef['kind']): MsgKey {
+  if (kind === 'detached_service') return 'systemEvent.kind.detachedService';
+  if (kind === 'user_handoff') return 'systemEvent.kind.userHandoff';
+  return 'systemEvent.kind.promotedForeground';
+}
+
 export type CardTone = 'green' | 'rose' | 'amber' | 'neutral' | 'sky';
 
 function headerKeyForKind(kind: SystemEventKind): MsgKey {
@@ -127,10 +139,16 @@ export function TaskCommandBar({
   const taskActions = useTaskActions();
   const [copied, setCopied] = useState(false);
 
-  const isDetached = task.kind === 'detached_service';
-  const kindLabel = t(
-    isDetached ? 'systemEvent.kind.detachedService' : 'systemEvent.kind.promotedForeground',
-  );
+  const kindClass = taskKindClass(task.kind);
+  const kindLabel = t(taskKindKey(task.kind));
+  const ownerLabel =
+    task.owner === 'user'
+      ? t('systemEvent.owner.user')
+      : task.owner === 'agent'
+        ? t('systemEvent.owner.agent')
+        : task.owner
+          ? task.owner
+          : '';
   const durStr = formatTurnElapsed(task.duration_secs * 1000);
   const canOpenLog = Boolean((task.log_path || task.task_id) && taskActions);
   const displayCommand = task.command.trim() || kindLabel;
@@ -143,6 +161,9 @@ export function TaskCommandBar({
       command: task.command,
       kind: task.kind,
       logPath: task.log_path,
+      owner: task.owner,
+      reasonCode: task.reason_code,
+      reasonDetail: task.reason_detail,
     });
   };
 
@@ -157,7 +178,14 @@ export function TaskCommandBar({
     }
     tooltipParts.push(head);
   }
-  if (task.reason_detail) tooltipParts.push(task.reason_detail);
+  if (ownerLabel) tooltipParts.push(ownerLabel);
+  if (task.reason_code && task.reason_detail) {
+    tooltipParts.push(`${task.reason_code}: ${task.reason_detail}`);
+  } else if (task.reason_detail) {
+    tooltipParts.push(task.reason_detail);
+  } else if (task.reason_code) {
+    tooltipParts.push(task.reason_code);
+  }
   if (task.command) tooltipParts.push(task.command);
   if (canOpenLog) tooltipParts.push(t('systemEvent.viewFullLog'));
 
@@ -208,15 +236,24 @@ export function TaskCommandBar({
         </span>
       )}
       {showKindDot && (
-        <span
-          class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
-          aria-hidden="true"
-          title={kindLabel}
-        />
+        <span class={'task-kind-dot kind-' + kindClass} aria-hidden="true" title={kindLabel} />
+      )}
+      {showMetaPills && (
+        <span class={'system-event-kind-pill kind-' + kindClass}>{kindLabel}</span>
       )}
       <code class="system-event-command-text notranslate" translate={false} dir="auto">
         {highlightText(displayCommand, search)}
       </code>
+      {showMetaPills && ownerLabel && (
+        <span class={'system-event-owner-pill owner-' + (task.owner || 'other')}>
+          {ownerLabel}
+        </span>
+      )}
+      {showMetaPills && task.reason_detail && (
+        <span class="system-event-reason-pill" title={task.reason_detail}>
+          {t('systemEvent.reason', { detail: task.reason_detail })}
+        </span>
+      )}
       {showMetaPills && tone === 'rose' && task.exit_code != null && task.exit_code !== 0 && (
         <span
           class="system-event-exit-pill is-err notranslate"
@@ -394,7 +431,7 @@ export function SystemEventCard({
           <div class="system-event-tasks">
             {meta.tasks.map((task, idx) => (
               <div
-                class={'system-event-task-row is-' + (task.kind === 'detached_service' ? 'detached' : 'promoted')}
+                class={'system-event-task-row is-' + taskKindClass(task.kind)}
                 key={`${task.task_id}:${idx}`}
               >
                 <TaskCommandBar

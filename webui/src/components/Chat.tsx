@@ -2667,7 +2667,9 @@ export function Chat({
     const now = typeof serverNowMs === 'function' ? serverNowMs() : Date.now();
     return view.items.map((row) => ({
       task_id: row.task_id,
-      kind: (row.kind === 'detached_service' ? 'detached_service' : 'promoted_foreground') as TaskView['kind'],
+      kind: (row.kind === 'detached_service' || row.kind === 'user_handoff'
+        ? row.kind
+        : 'promoted_foreground') as TaskView['kind'],
       pid: row.pid,
       command: row.command,
       uptime_secs:
@@ -2677,6 +2679,7 @@ export function Chat({
       log_path: row.log_path,
       hard_limit_secs: row.hard_limit_secs,
       started_at_ms: row.started_at_ms,
+      pty: row.pty ?? false,
     }));
   }
 
@@ -17573,6 +17576,7 @@ export function Chat({
                 command: task.command,
                 kind: task.kind,
                 logPath: task.log_path,
+                pty: task.pty,
               })
             }
             onKill={(taskId) => void handleKillSessionTask(taskId)}

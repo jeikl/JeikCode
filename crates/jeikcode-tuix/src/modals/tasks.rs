@@ -25,6 +25,17 @@ enum View {
         /// bottom; scrolling up pauses follow, End / PageDown-to-bottom resumes.
         follow: bool,
     },
+    Attach {
+        task_id: String,
+        command: String,
+        log_path: String,
+        lines: Vec<String>,
+        scroll: usize,
+        missing: bool,
+        follow: bool,
+        input: String,
+        status: Option<String>,
+    },
 }
 
 pub struct TasksModal {
@@ -124,35 +135,29 @@ impl TasksModal {
                             break;
                         }
                         let selected = idx == self.selected;
-                        let promoted = matches!(
-                            task.kind,
-                            jeikcode_kernel::tool::TaskKind::PromotedForeground
-                        );
+                        let (kind_label, kind_tone, kind_glyph) = match task.kind {
+                            jeikcode_kernel::tool::TaskKind::PromotedForeground => {
+                                (t(Msg::TaskKindPromoted), DiffPanelTone::Brand, "● ")
+                            }
+                            jeikcode_kernel::tool::TaskKind::DetachedService => {
+                                (t(Msg::TaskKindDetached), DiffPanelTone::Add, "◆ ")
+                            }
+                            jeikcode_kernel::tool::TaskKind::UserHandoff => {
+                                (t(Msg::TaskKindHandoff), DiffPanelTone::Warning, "◐ ")
+                            }
+                        };
                         let marker = if selected { "› " } else { "  " };
                         let tone = if selected {
                             DiffPanelTone::Highlight
                         } else {
                             DiffPanelTone::Default
                         };
-                        let kind_tone = if promoted {
-                            DiffPanelTone::Brand
-                        } else {
-                            DiffPanelTone::Add
-                        };
-                        let kind_label = if promoted {
-                            t(Msg::TaskKindPromoted)
-                        } else {
-                            t(Msg::TaskKindDetached)
-                        };
                         let dur = crate::render::fmt_dur(std::time::Duration::from_secs(
                             task.uptime_secs,
                         ));
                         let mut spans = vec![
                             DiffPanelSpan::new(marker.to_string(), tone).bold(),
-                            DiffPanelSpan::new(
-                                if promoted { "● " } else { "◆ " }.to_string(),
-                                kind_tone,
-                            ),
+                            DiffPanelSpan::new(kind_glyph.to_string(), kind_tone),
                             DiffPanelSpan::new(format!("{kind_label} "), kind_tone),
                             DiffPanelSpan::new(
                                 crate::width::truncate_with_ellipsis(
@@ -184,8 +189,13 @@ impl TasksModal {
                         )]));
                     }
                 }
+                let selected_kind = state.task_board.get(self.selected).map(|task| task.kind);
                 let footer = if let Some(id) = self.pending_kill.as_deref() {
-                    t(Msg::TasksKillHint { id }).into_owned()
+                    if selected_kind == Some(jeikcode_kernel::tool::TaskKind::UserHandoff) {
+                        t(Msg::TasksKillHandoffHint { id }).into_owned()
+                    } else {
+                        t(Msg::TasksKillHint { id }).into_owned()
+                    }
                 } else if let Some(status) = self.status.as_deref() {
                     format!("{status} · {}", t(Msg::TasksModalHint))
                 } else {
@@ -259,6 +269,84 @@ impl TasksModal {
                 }
                 (title, rows, t(Msg::TasksLogHint).into_owned())
             }
+            View::Attach {
+                task_id,
+                command,
+                log_path: _,
+                lines,
+                scroll,
+                missing,
+                follow,
+                input,
+                status,
+            } => {
+                let title = DiffPanelRow::new(vec![
+                    DiffPanelSpan::new(
+                        t(Msg::TasksAttachTitle {
+                            id: task_id.as_str(),
+                        }),
+                        DiffPanelTone::Warning,
+                    )
+                    .bold(),
+                    DiffPanelSpan::new(
+                        format!("  {}", crate::width::truncate_with_ellipsis(command, 60)),
+                        DiffPanelTone::Muted,
+                    ),
+                ]);
+                let mut rows = Vec::new();
+                if *missing {
+                    rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
+                        t(Msg::TasksLogMissing),
+                        DiffPanelTone::Warning,
+                    )]));
+                } else if lines.is_empty() {
+                    rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
+                        "—",
+                        DiffPanelTone::Muted,
+                    )]));
+                } else {
+                    let window = content_cap.saturating_sub(1).max(1);
+                    let max_scroll = lines.len().saturating_sub(window);
+                    if *follow {
+                        *scroll = max_scroll;
+                    } else {
+                        *scroll = (*scroll).min(max_scroll);
+                    }
+                    if *scroll > 0 {
+                        rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
+                            format!("↑ {scroll}"),
+                            DiffPanelTone::Muted,
+                        )]));
+                    }
+                    for (offset, line) in lines.iter().skip(*scroll).take(window).enumerate() {
+                        rows.push(DiffPanelRow::new(vec![
+                            DiffPanelSpan::new(
+                                format!("{:>5} ", *scroll + offset + 1),
+                                DiffPanelTone::Muted,
+                            ),
+                            DiffPanelSpan::new(line.clone(), DiffPanelTone::Default),
+                        ]));
+                    }
+                    let remaining = lines.len().saturating_sub(*scroll + window);
+                    if remaining > 0 && rows.len() < content_cap {
+                        rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
+                            format!("↓ {remaining}"),
+                            DiffPanelTone::Muted,
+                        )]));
+                    }
+                }
+                let mut footer = format!(
+                    "{}: {}_  {}",
+                    t(Msg::TasksAttachInputLabel),
+                    input,
+                    t(Msg::TasksAttachHint)
+                );
+                if let Some(status) = status.as_deref().filter(|s| !s.trim().is_empty()) {
+                    footer.push_str(" · ");
+                    footer.push_str(status);
+                }
+                (title, rows, footer)
+            }
         };
         renderer.render(UiLine::DiffPanel {
             title,
@@ -281,7 +369,7 @@ impl Modal for TasksModal {
         ctx: &mut LoopCtx,
         renderer: &mut dyn Renderer,
     ) -> Result<ModalAction> {
-        if matches!(code, KeyCode::Char('q')) {
+        if matches!(code, KeyCode::Char('q')) && !matches!(&self.view, View::Attach { .. }) {
             return Ok(Self::close(renderer));
         }
         // Pull the authoritative snapshot every time the user interacts so the
@@ -327,6 +415,29 @@ impl Modal for TasksModal {
                             self.status = None;
                         }
                     }
+                    KeyCode::Char('t') if len > 0 => {
+                        if let Some(task) = state.task_board.get(self.selected) {
+                            if task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff && task.pty
+                            {
+                                let (lines, missing) = Self::read_log_tail(&task.log_path);
+                                self.view = View::Attach {
+                                    task_id: task.task_id.clone(),
+                                    command: task.command.clone(),
+                                    log_path: task.log_path.clone(),
+                                    lines,
+                                    scroll: 0,
+                                    missing,
+                                    follow: true,
+                                    input: String::new(),
+                                    status: None,
+                                };
+                                self.pending_kill = None;
+                                self.status = None;
+                            } else {
+                                self.status = Some(t(Msg::TasksAttachUnavailable).into_owned());
+                            }
+                        }
+                    }
                     KeyCode::Char('k') if len > 0 => {
                         if let Some(task) = state.task_board.get(self.selected) {
                             let id = task.task_id.clone();
@@ -357,6 +468,88 @@ impl Modal for TasksModal {
                     }
                     KeyCode::Esc => return Ok(Self::close(renderer)),
                     _ => {}
+                }
+            }
+            View::Attach {
+                task_id,
+                command,
+                log_path,
+                lines,
+                mut scroll,
+                missing,
+                mut follow,
+                mut input,
+                mut status,
+            } => {
+                let content_cap = (Self::window_size().1 as usize).saturating_sub(4).max(1);
+                let page = content_cap.saturating_sub(1).max(1);
+                let max_scroll = lines.len().saturating_sub(page);
+                let mut back = false;
+                match code {
+                    KeyCode::Esc => {
+                        back = true;
+                    }
+                    KeyCode::Up => {
+                        scroll = scroll.saturating_sub(1);
+                        follow = false;
+                    }
+                    KeyCode::Down => {
+                        scroll = scroll.saturating_add(1).min(max_scroll);
+                        follow = scroll >= max_scroll;
+                    }
+                    KeyCode::PageUp => {
+                        scroll = scroll.saturating_sub(page);
+                        follow = false;
+                    }
+                    KeyCode::PageDown => {
+                        scroll = scroll.saturating_add(page).min(max_scroll);
+                        follow = scroll >= max_scroll;
+                    }
+                    KeyCode::Enter => {
+                        let mut data = input.clone();
+                        data.push('\n');
+                        match jeikcode_capabilities::tools::bash_runtime::write_user_stdin_for_task(
+                            &task_id, &data,
+                        ) {
+                            Ok(()) => {
+                                input.clear();
+                                status = None;
+                            }
+                            Err(error) => status = Some(error),
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Char(c) if _mods.contains(KeyModifiers::CONTROL) => {
+                        if c.eq_ignore_ascii_case(&'c') {
+                            match jeikcode_capabilities::tools::bash_runtime::write_user_stdin_for_task(
+                                &task_id, "\u{3}",
+                            ) {
+                                Ok(()) => status = Some("^C sent".to_string()),
+                                Err(error) => status = Some(error),
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                    }
+                    _ => {}
+                }
+                if back {
+                    self.view = View::List;
+                } else {
+                    self.view = View::Attach {
+                        task_id,
+                        command,
+                        log_path,
+                        lines,
+                        scroll,
+                        missing,
+                        follow,
+                        input,
+                        status,
+                    };
                 }
             }
             View::Log {
@@ -425,6 +618,27 @@ impl Modal for TasksModal {
         let mut copy = Self {
             view: match &self.view {
                 View::List => View::List,
+                View::Attach {
+                    task_id,
+                    command,
+                    log_path,
+                    lines,
+                    scroll,
+                    missing,
+                    follow,
+                    input,
+                    status,
+                } => View::Attach {
+                    task_id: task_id.clone(),
+                    command: command.clone(),
+                    log_path: log_path.clone(),
+                    lines: lines.clone(),
+                    scroll: *scroll,
+                    missing: *missing,
+                    follow: *follow,
+                    input: input.clone(),
+                    status: status.clone(),
+                },
                 View::Log {
                     task_id,
                     command,
@@ -475,6 +689,14 @@ impl Modal for TasksModal {
                 missing,
                 follow,
                 ..
+            }
+            | View::Attach {
+                log_path,
+                lines,
+                scroll,
+                missing,
+                follow,
+                ..
             } => {
                 if !*follow {
                     return false;
@@ -495,12 +717,15 @@ impl Modal for TasksModal {
 
     fn handle_paste(
         &mut self,
-        _text: &str,
+        text: &str,
         _buf: &mut Buffer,
         _state: &mut UiState,
         _ctx: &mut LoopCtx,
         _renderer: &mut dyn Renderer,
     ) -> Result<ModalAction> {
+        if let View::Attach { input, .. } = &mut self.view {
+            input.push_str(text);
+        }
         Ok(ModalAction::Continue)
     }
 

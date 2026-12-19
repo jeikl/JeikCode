@@ -66,6 +66,8 @@ export interface ProcessGroupSummary {
   promotedCount: number;
   /** 本过程组内主动转入后台常驻的青绿卡工具数。 */
   detachedCount: number;
+  /** 本过程组内移交给用户控制的 handoff 任务数。 */
+  handoffCount: number;
   /** “关键细节”模式下尚未被进程终结扣减的进度巡检次数（≥ 0）。 */
   progressPulseCount: number;
   /** 收拢进过程组的非巡检类任务中断卡数量及语义计数。 */
@@ -378,7 +380,7 @@ function isBashToolName(name: string): boolean {
 }
 
 function eventTaskKind(task: { kind: TaskKind }): TaskKind {
-  return task.kind === 'detached_service' ? 'detached_service' : 'promoted_foreground';
+  return task.kind;
 }
 
 /** 只有“在后台的前台任务”（promoted_foreground）会产生进度脉冲。 */
@@ -436,6 +438,7 @@ function reconcileProcessCounters(groups: ProcessGroupBlock[]): void {
   const laterSuccess: Record<TaskKind, number> = {
     promoted_foreground: 0,
     detached_service: 0,
+    user_handoff: 0,
   };
   for (let i = groups.length - 1; i >= 0; i--) {
     const group = groups[i]!;
@@ -445,10 +448,7 @@ function reconcileProcessCounters(groups: ProcessGroupBlock[]): void {
       const item = group.items[j]!;
       if (item.kind === 'tool') {
         if (item.tool.status === 'done' && isBashToolName(item.tool.name)) {
-          const kind: TaskKind =
-            item.tool.background_kind === 'detached_service'
-              ? 'detached_service'
-              : 'promoted_foreground';
+          const kind: TaskKind = item.tool.background_kind ?? 'promoted_foreground';
           laterSuccess[kind] += 1;
         }
         continue;
@@ -490,12 +490,14 @@ export function summarizeProcessItems(
   let waitingApprovalCount = 0;
   let promotedCount = 0;
   let detachedCount = 0;
+  let handoffCount = 0;
   let progressPulseCount = 0;
   let systemEventCount = 0;
   let completedEventCount = 0;
   let failedEventCount = 0;
   let failedPromotedEventCount = 0;
   let failedDetachedEventCount = 0;
+  let failedHandoffEventCount = 0;
   let genericFailedEventCount = 0;
   let warningEventCount = 0;
   let stoppedEventCount = 0;
@@ -551,6 +553,8 @@ export function summarizeProcessItems(
             const kind = eventTaskKind(task);
             if (kind === 'detached_service') {
               failedDetachedEventCount = Math.max(0, failedDetachedEventCount - 1);
+            } else if (kind === 'user_handoff') {
+              failedHandoffEventCount = Math.max(0, failedHandoffEventCount - 1);
             } else {
               failedPromotedEventCount = Math.max(0, failedPromotedEventCount - 1);
             }
@@ -562,7 +566,9 @@ export function summarizeProcessItems(
             genericFailedEventCount += 1;
           } else {
             for (const task of item.systemEvent.tasks) {
-              if (eventTaskKind(task) === 'detached_service') failedDetachedEventCount += 1;
+              const kind = eventTaskKind(task);
+              if (kind === 'detached_service') failedDetachedEventCount += 1;
+              else if (kind === 'user_handoff') failedHandoffEventCount += 1;
               else failedPromotedEventCount += 1;
             }
           }
@@ -597,6 +603,8 @@ export function summarizeProcessItems(
       if (!(tool.task_id && settledTaskIds.has(tool.task_id.trim()))) promotedCount += 1;
     } else if (tool.status === 'detached') {
       if (!(tool.task_id && settledTaskIds.has(tool.task_id.trim()))) detachedCount += 1;
+    } else if (tool.status === 'handoff') {
+      if (!(tool.task_id && settledTaskIds.has(tool.task_id.trim()))) handoffCount += 1;
     } else if (tool.status === 'error') {
       errorCount += 1;
     } else if (tool.status === 'done') {
@@ -608,12 +616,11 @@ export function summarizeProcessItems(
     }
 
     if (tool.status === 'done' && isBashToolName(tool.name)) {
-      const kind: TaskKind =
-        tool.background_kind === 'detached_service'
-          ? 'detached_service'
-          : 'promoted_foreground';
+      const kind: TaskKind = tool.background_kind ?? 'promoted_foreground';
       if (kind === 'detached_service') {
         failedDetachedEventCount = Math.max(0, failedDetachedEventCount - 1);
+      } else if (kind === 'user_handoff') {
+        failedHandoffEventCount = Math.max(0, failedHandoffEventCount - 1);
       } else {
         failedPromotedEventCount = Math.max(0, failedPromotedEventCount - 1);
       }
@@ -663,7 +670,10 @@ export function summarizeProcessItems(
   }
 
   failedEventCount =
-    failedPromotedEventCount + failedDetachedEventCount + genericFailedEventCount;
+    failedPromotedEventCount +
+    failedDetachedEventCount +
+    failedHandoffEventCount +
+    genericFailedEventCount;
 
   return {
     toolCount,
@@ -672,6 +682,7 @@ export function summarizeProcessItems(
     waitingApprovalCount,
     promotedCount,
     detachedCount,
+    handoffCount,
     progressPulseCount: opts?.pulseCountOverride ?? progressPulseCount,
     systemEventCount,
     completedEventCount,

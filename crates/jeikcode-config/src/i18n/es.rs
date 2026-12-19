@@ -328,6 +328,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("{count} tareas en segundo plano").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[promovida {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[servicio {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[entregada al usuario {id}]").into(),
         Msg::SysEventTaskCompleted => "Tarea en segundo plano completada".into(),
         Msg::SysEventTaskFailed => "La tarea en segundo plano falló".into(),
         Msg::SysEventUserTerminated => "Tarea detenida por el usuario".into(),
@@ -342,11 +343,18 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "Abrir el inspector de detalles clave del proceso".into(),
         Msg::TasksModalTitle => "Procesos".into(),
         Msg::TasksModalEmpty => "No hay tareas en segundo plano activas".into(),
-        Msg::TasksModalHint => "↑/↓ seleccionar · Enter registro · k detener · Esc cerrar".into(),
+        Msg::TasksModalHint => "↑/↓ seleccionar · Enter registro · t tomar terminal · k detener · Esc cerrar".into(),
         Msg::TasksLogTitle { id } => format!("Registro de tarea · {id}").into(),
         Msg::TasksLogHint => "↑/↓ desplazar · PgUp/PgDn página · Esc volver".into(),
         Msg::TasksLogMissing => "Archivo de registro no disponible".into(),
+        Msg::TasksAttachTitle { id } => format!("Toma de tarea · {id}").into(),
+        Msg::TasksAttachHint => "Enter enviar · Esc volver (el proceso sigue)".into(),
+        Msg::TasksAttachUnavailable => "La entrada de terminal solo está disponible para tareas PTY del usuario".into(),
+        Msg::TasksAttachInputLabel => "Entrada".into(),
         Msg::TasksKillHint { id } => format!("Pulsa k de nuevo para detener {id}").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("Tarea del usuario {id}: pulsa k de nuevo para detenerla (el agente no puede, tú sí)").into()
+        }
         Msg::TasksKilled { id } => format!("{id} detenida").into(),
         Msg::TasksKilling { id } => format!("Señal de parada enviada a {id}").into(),
         Msg::TasksKillFailed { id } => format!("No se pudo detener {id}").into(),
@@ -358,6 +366,10 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "Evento de tarea".into(),
         Msg::TaskKindPromoted => "primer plano".into(),
         Msg::TaskKindDetached => "segundo plano".into(),
+        Msg::TaskKindHandoff => "control del usuario".into(),
+        Msg::SystemEventOwnerUser => "Propietario: usuario".into(),
+        Msg::SystemEventOwnerAgent => "Propietario: agente".into(),
+        Msg::SystemEventReason { detail } => format!("Motivo: {detail}").into(),
         Msg::CacheEstimateMarker => "est.".into(),
         Msg::CmdDescTokens => "Uso del contexto".into(),
         Msg::TokensModalTitle => "Uso de tokens y contexto".into(),
@@ -383,6 +395,9 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
             "Los recursos de configuración predeterminados, prompts y ajustes se volverán a sincronizar con los valores predeterminados, y se recargarán habilidades y comandos.\nEl historial de chats, los registros de sesión, las sesiones del proyecto y la configuración del modelo se conservan y NO se eliminarán.\nTras confirmar, se limpiará la pantalla y volverás a la página de bienvenida. ¿Continuar?".into(),
         Msg::SetupConfirmAccept => "Confirmar restablecimiento".into(),
         Msg::SetupConfirmCancel => "Cancelar".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ Salto de línea: Ctrl+J, Shift/Ctrl+Enter, Alt+Enter pantalla completa\n    Pegar imagen: Alt+V\n\n"
+                .into(),
         _ => super::en::en(msg),
     }
 }

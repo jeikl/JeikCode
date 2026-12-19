@@ -324,6 +324,7 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StatusBgTasksBadge { count } => format!("백그라운드 작업 {count}개").into(),
         Msg::BgTaskPromotedBadge { id } => format!("[백그라운드 전환 {id}]").into(),
         Msg::BgTaskDetachedBadge { id } => format!("[상주 서비스 {id}]").into(),
+        Msg::BgTaskHandoffBadge { id } => format!("[사용자 인계 {id}]").into(),
         Msg::SysEventTaskCompleted => "백그라운드 작업 완료".into(),
         Msg::SysEventTaskFailed => "백그라운드 작업 실패".into(),
         Msg::SysEventUserTerminated => "사용자가 작업을 중지함".into(),
@@ -338,11 +339,18 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescProcess => "핵심 세부 과정 뷰어 열기".into(),
         Msg::TasksModalTitle => "프로세스 목록".into(),
         Msg::TasksModalEmpty => "실행 중인 백그라운드 작업이 없습니다".into(),
-        Msg::TasksModalHint => "↑/↓ 선택 · Enter 로그 · k 종료 · Esc 닫기".into(),
+        Msg::TasksModalHint => "↑/↓ 선택 · Enter 로그 · t 터미널 인계 · k 종료 · Esc 닫기".into(),
         Msg::TasksLogTitle { id } => format!("작업 로그 · {id}").into(),
         Msg::TasksLogHint => "↑/↓ 스크롤 · PgUp/PgDn 페이지 · Esc 뒤로".into(),
         Msg::TasksLogMissing => "로그 파일을 사용할 수 없습니다".into(),
+        Msg::TasksAttachTitle { id } => format!("작업 인계 · {id}").into(),
+        Msg::TasksAttachHint => "Enter 전송 · Esc 돌아가기 (프로세스 계속 실행)".into(),
+        Msg::TasksAttachUnavailable => "사용자 인계 PTY 작업만 터미널 입력 가능".into(),
+        Msg::TasksAttachInputLabel => "입력".into(),
         Msg::TasksKillHint { id } => format!("k를 한 번 더 눌러 {id} 종료").into(),
+        Msg::TasksKillHandoffHint { id } => {
+            format!("사용자 인계 작업 {id}: k를 한 번 더 눌러 중지 (에이전트는 중지 불가, 사용자는 가능)").into()
+        }
         Msg::TasksKilled { id } => format!("{id} 종료됨").into(),
         Msg::TasksKilling { id } => format!("{id}에 종료 신호를 보냈습니다").into(),
         Msg::TasksKillFailed { id } => format!("{id} 종료 실패").into(),
@@ -354,6 +362,10 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProcessKindEvent => "작업 이벤트".into(),
         Msg::TaskKindPromoted => "포그라운드".into(),
         Msg::TaskKindDetached => "백그라운드".into(),
+        Msg::TaskKindHandoff => "사용자 인계".into(),
+        Msg::SystemEventOwnerUser => "소유자: 사용자".into(),
+        Msg::SystemEventOwnerAgent => "소유자: 에이전트".into(),
+        Msg::SystemEventReason { detail } => format!("사유: {detail}").into(),
         Msg::CacheEstimateMarker => "추정".into(),
         Msg::CmdDescTokens => "컨텍스트 사용량".into(),
         Msg::TokensModalTitle => "토큰 및 컨텍스트 사용량".into(),
@@ -379,6 +391,9 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
             "기본 설정 자산, 프롬프트, 설정 항목을 기본값으로 다시 동기화하고 스킬과 명령을 다시 불러옵니다.\n채팅 기록, 세션 기록, 프로젝트 세션 기록, 모델 설정은 보존되며 삭제되지 않습니다.\n확인 후 화면을 지우고 환영 페이지로 돌아갑니다. 계속할까요?".into(),
         Msg::SetupConfirmAccept => "초기화 확인".into(),
         Msg::SetupConfirmCancel => "취소".into(),
+        Msg::HintMultiLineInput =>
+            "  ⓘ 줄바꿈 입력：Ctrl+J、Shift/Ctrl+Enter、Alt+Enter 전체 화면\n    이미지 붙여넣기：Alt+V\n\n"
+                .into(),
         _ => super::en::en(msg),
     }
 }

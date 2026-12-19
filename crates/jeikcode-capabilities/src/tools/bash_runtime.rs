@@ -534,6 +534,7 @@ impl BashRuntimeState {
                     log_path: e.log_path().unwrap_or_default(),
                     hard_limit_secs: e.hard_limit_secs,
                     started_at_ms: e.started_at_ms,
+                    pty: crate::tools::bash_pty::lookup(&e.task_id).is_some(),
                 })
             })
             .collect()
@@ -805,12 +806,42 @@ pub struct ActiveBackgroundTask {
     pub log_path: String,
     pub hard_limit_secs: u64,
     pub started_at_ms: u64,
+    /// True when the task is backed by a persistent PTY session (`bash_pty`).
+    #[serde(default)]
+    pub pty: bool,
 }
 
 /// 读取指定会话名下仍在后台运行的命令快照（按运行态隔离，供压缩 `<background-work>`、`<back_process>` 与看板共用）。
 pub fn active_background_tasks_for_session(session_id: &str) -> Vec<ActiveBackgroundTask> {
     with_bound_session_state(session_id, |state| state.active_background_tasks())
         .unwrap_or_default()
+}
+
+/// Write user input into a user-owned (`run_mode=handoff`) PTY task.
+/// Agent-owned services and non-PTY tasks reject user input.
+pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return Err("task_id is required".to_string());
+    }
+    if data.is_empty() {
+        return Err("input data must not be empty".to_string());
+    }
+    let Some((_session_id, _state, live)) = find_session_runtime_owning_task(target) else {
+        return Err(format!("task `{target}` not found or not running"));
+    };
+    match live.background_kind() {
+        Some(TaskKind::UserHandoff) => {}
+        Some(_) => {
+            return Err(format!(
+                "task `{target}` is agent-owned; user input is only allowed for user_handoff tasks"
+            ))
+        }
+        None => return Err(format!("task `{target}` is not in background")),
+    }
+    let pty = crate::tools::bash_pty::lookup(target)
+        .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
+    pty.write_stdin(data)
 }
 
 /// 解析当前进程中绑定到 `session_id` 的 `BashRuntimeState`（弱引用索引）。
