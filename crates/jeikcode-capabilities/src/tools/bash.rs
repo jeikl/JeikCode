@@ -250,7 +250,7 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": ["one_shot", "service", "handoff"],
                     "default": "one_shot",
-                    "description": "Lifetime and ownership intent. 'one_shot' (default): commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, is automatically moved to background after a while, then sends progress/completion notifications and can be waited/awakened. 'service': true long-lived, agent-owned background services only (dev/mock servers, watchers, workers, daemons); returns a task id, stays alive after this call, emits no progress pulses, is not waitable, and can be stopped with task_ctl kill. 'handoff': user-owned takeover for a program/installer that cannot be completed automatically through CLI/PTY/silent flags and requires the user's manual interaction or authorization (e.g. GUI installer wizard, UAC prompt, manual device confirmation), or when the user explicitly asks to take over; returns a task id, stays alive after this call, the user owns its lifecycle, agent task_ctl kill is refused, and completion-only wait plus output inspection are supported. Prefer automated one_shot/silent CLI installation when possible; do not use handoff for ordinary long commands, build/test tasks, or agent-managed services. Never use 'service' for builds or log-streaming commands."
+                    "description": "Lifetime and ownership intent. 'one_shot' (default): for commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, is automatically moved to background after a while, sends progress/completion notifications, and can be waited/awakened. 'service': ONLY for true long-lived, agent-owned services (dev/mock servers, watchers, workers, daemons); never for builds or log streaming; returns a task id, stays alive, emits no progress pulses, is not waitable, and can be stopped with task_ctl kill. 'handoff': ONLY when a program/installer cannot be completed automatically through CLI/PTY/silent flags and requires manual user interaction/authorization (e.g. GUI installer wizard, UAC prompt, manual device confirmation), or when the user explicitly asks to take over; returns a task id, stays alive, user owns lifecycle, agent task_ctl kill is refused, completion-only wait and output inspection supported."
                 },
                 "settle_secs": {
                     "type": "integer",
@@ -260,7 +260,7 @@ impl Tool for BashTool {
                 "pty": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Use a persistent PTY for interactive CLI programs (service: agent-owned; handoff: user-owned, only when the user must operate it). Requires run_mode=\"service\" or \"handoff\"; supports task_ctl write_stdin/output/wait."
+                    "description": "Persistent PTY for interactive CLI programs. Requires run_mode=\"service\" or \"handoff\"."
                 },
                 "summary": {
                     "type": "string",
@@ -2400,9 +2400,8 @@ fn shell_tool_description(
             "\n\
              Without `pty=true` this shell has no keyboard: do not run interactive commands \
              (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`); use one-shot flags \
-             (`--no-pager`, `-n`, `-c`, `--batch`). For interactive CLI programs, start with \
-             `pty=true` with `run_mode=\"service\"` (agent-owned) or `\"handoff\"` (user-owned, \
-             only when the user must operate it), then drive via `task_ctl write_stdin/output/wait`."
+             (`--no-pager`, `-n`, `-c`, `--batch`). For interactive CLI programs, use `pty=true` with \
+             `run_mode=\"service\"` or `\"handoff\"`, then drive via `task_ctl write_stdin/output/wait`."
         };
     }
     macro_rules! cmd_suffix {
