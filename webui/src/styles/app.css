@@ -13454,15 +13454,6 @@ html[data-keyboard-open] .chat-landing {
   background: #f8fafc;
   border-top-color: #e2e8f0;
 }
-:root[data-theme='light'] .model-card {
-  background: #ffffff;
-  border-color: #e2e8f0;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-:root[data-theme='light'] .model-card:hover {
-  border-color: #2563eb;
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.1);
-}
 
 .provider-group-url {
   font-size: 11.5px;
@@ -13522,6 +13513,27 @@ html[data-keyboard-open] .chat-landing {
   flex-shrink: 0;
 }
 
+/* 分组顺序固定后，用标签标出默认模型所在分组，避免需要靠“置顶”来定位 */
+.provider-group-default-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--app-brand);
+  background: color-mix(in srgb, var(--app-brand) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--app-brand) 28%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.provider-group-default-tag svg {
+  width: 11px;
+  height: 11px;
+}
+
 .provider-group-actions {
   display: flex;
   align-items: center;
@@ -13571,10 +13583,9 @@ html[data-keyboard-open] .chat-landing {
 }
 
 .provider-group-models {
-  padding: 12px 16px;
+  padding: 4px 8px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
   background: var(--app-primary-background);
   border-top: 1px solid var(--app-input-border);
 }
@@ -13590,114 +13601,125 @@ html[data-keyboard-open] .chat-landing {
   gap: 8px;
 }
 
-.model-card {
-  border: 1px solid color-mix(in srgb, var(--app-primary-foreground) 9%, transparent);
-  border-radius: 10px;
-  padding: 9px 12px;
-  background: color-mix(in srgb, var(--app-secondary-background) 82%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  position: relative;
-}
-
-.model-card:hover {
-  border-color: color-mix(in srgb, var(--app-brand) 45%, transparent);
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--app-primary-foreground) 7%, transparent);
-}
-
-.model-card.default {
-  border-color: color-mix(in srgb, var(--app-brand) 34%, transparent);
-  border-left: 3px solid var(--app-brand);
-  background: color-mix(in srgb, var(--app-brand) 6%, var(--app-secondary-background));
-}
-
-.model-card-head {
+/* 模型行：与设置行一致的单行结构 —— 名称 / ID 在左，能力标签与操作在右 */
+.model-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 6px 16px;
+  min-height: 40px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  transition: background-color 140ms ease;
 }
 
-.model-card-name-row {
+.model-row + .model-row {
+  border-top: 1px solid color-mix(in srgb, var(--app-menu-border, rgba(255, 255, 255, 0.08)), transparent 20%);
+}
+
+.model-row.is-selectable { cursor: pointer; }
+
+.model-row.is-selectable:hover {
+  background: var(--app-list-hover-background);
+}
+
+.model-row.default {
+  background: color-mix(in srgb, var(--app-brand) 7%, transparent);
+}
+
+.model-row-info {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
 }
 
-.model-card-name {
-  font-weight: 650;
+.model-row-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
   font-size: 13px;
   color: var(--app-primary-foreground);
   font-family: var(--app-monospace-font-family);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.005em;
 }
 
-.model-card-badge {
-  font-size: 10.5px;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--app-brand) 16%, transparent);
-  color: var(--app-brand);
-  font-weight: 600;
+.model-row-default-star {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  white-space: nowrap;
+  color: var(--app-brand);
+  flex-shrink: 0;
 }
 
-.model-card-id {
-  font-size: 11px;
+.model-row-default-star svg { width: 13px; height: 13px; }
+
+.model-row-id {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
   color: var(--app-secondary-foreground);
   font-family: var(--app-monospace-font-family);
   background: color-mix(in srgb, var(--app-primary-foreground) 5%, transparent);
   border: 1px solid color-mix(in srgb, var(--app-primary-foreground) 9%, transparent);
   padding: 1px 7px;
   border-radius: 999px;
-  white-space: nowrap;
 }
 
-.model-card-actions {
+.model-row-side {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
+  gap: 10px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
-.model-card-meta {
+.model-row-meta {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 12px;
   font-size: 11px;
   color: var(--app-secondary-foreground);
-  padding-top: 5px;
-  border-top: 1px solid color-mix(in srgb, var(--app-primary-foreground) 8%, transparent);
 }
 
-.model-card-meta-item {
+.model-row-meta-item {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: color-mix(in srgb, var(--app-primary-foreground) 4%, transparent);
-  padding: 1px 8px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--app-primary-foreground) 8%, transparent);
+  height: 16px;
+  line-height: 16px;
 }
 
-.model-card-meta-item .pk {
-  color: var(--app-secondary-foreground);
+.model-row-meta-item svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--app-text-muted);
+  stroke-width: 1.5;
 }
 
-.model-card-meta-item .pv {
+.model-row-meta-item .pv {
   color: var(--app-primary-foreground);
   font-weight: 500;
-  font-family: var(--app-monospace-font-family);
+  font-variant-numeric: tabular-nums;
+}
+
+.model-row-meta-item .pv.mono { color: var(--app-secondary-foreground); }
+
+.model-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 
 .model-config-empty {
@@ -13933,19 +13955,6 @@ html[data-keyboard-open] .chat-landing {
   padding-top: 2px;
 }
 
-/* 输入与输出栅格 */
-.add-model-io-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
-@media (max-width: 600px) {
-  .add-model-io-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
 .field-io-badge {
   display: inline-flex;
   align-items: center;
@@ -13969,123 +13978,516 @@ html[data-keyboard-open] .chat-landing {
   border: 1px solid color-mix(in srgb, #f59e0b 40%, transparent);
 }
 
-.max-tokens-control-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
+/* 「添加 / 编辑模型」弹窗：沿用系统设置的 ds-setting-row 单行结构与卡片分组，展开后各行依旧对齐 */
+.modal-card.provider-form-card {
+  width: min(620px, 96vw);
+  max-height: 88dvh;
+  border-radius: 16px;
 }
 
-.max-tokens-input {
-  width: 88px !important;
-  height: 34px !important;
-  padding: 0 10px !important;
-  font-size: 12.5px !important;
-  text-align: right !important;
-  border-radius: 8px !important;
+.provider-form-card .modal-header {
+  padding: 14px 20px;
+  background: color-mix(in srgb, var(--app-primary-foreground) 3%, transparent);
 }
 
-/* 现代高质感胶囊开关药丸 (Toggle Pills) */
-.add-model-pills-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 4px 0;
-}
-
-.capsule-toggle-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 12px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--app-primary-foreground) 4%, transparent);
-  border: 1px solid color-mix(in srgb, var(--app-primary-foreground) 12%, transparent);
-  color: var(--app-secondary-foreground);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
-  user-select: none;
-}
-
-.capsule-toggle-pill:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--app-primary-foreground) 8%, transparent);
-  color: var(--app-primary-foreground);
-  border-color: color-mix(in srgb, var(--app-primary-foreground) 22%, transparent);
-}
-
-.capsule-toggle-pill.active {
-  background: color-mix(in srgb, var(--app-brand) 16%, transparent);
-  border-color: color-mix(in srgb, var(--app-brand) 55%, transparent);
-  color: var(--app-brand);
+.provider-form-card .modal-header h3 {
+  font-size: 16px;
   font-weight: 600;
 }
 
-.capsule-toggle-pill:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+.provider-form-card .modal-body {
+  padding: 16px 20px;
+  gap: 12px;
 }
 
-.capsule-toggle-pill .pill-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--app-primary-foreground) 22%, transparent);
-  transition: background-color 0.2s ease;
-}
-
-.capsule-toggle-pill.active .pill-dot {
-  background: var(--app-success-foreground, #22c55e);
-}
-
-.capsule-toggle-pill .pill-icon {
-  font-size: 13px;
-}
-
-/* 思考模型专属胶囊卡片 */
-.add-model-reasoning-capsule-card {
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--app-brand) 6%, transparent);
-  border: 1px solid color-mix(in srgb, var(--app-brand) 26%, transparent);
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
+.provider-form-card .modal-footer {
+  padding: 12px 20px;
   gap: 10px;
-  animation: slideDownFade 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  background: color-mix(in srgb, var(--app-primary-foreground) 2%, transparent);
 }
 
-@keyframes slideDownFade {
-  from { opacity: 0; transform: translateY(-6px); }
-  to { opacity: 1; transform: translateY(0); }
+:root[data-theme='light'] .provider-form-card {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.05);
 }
 
-.reasoning-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid color-mix(in srgb, var(--app-primary-foreground) 8%, transparent);
-  padding-bottom: 6px;
+:root[data-theme='light'] .provider-form-card .modal-header {
+  background: #ffffff;
+  border-bottom-color: #e2e8f0;
 }
 
-.reasoning-card-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--app-primary-foreground);
-  letter-spacing: 0.3px;
+:root[data-theme='light'] .provider-form-card .modal-footer {
+  background: #f8fafc;
+  border-top-color: #e2e8f0;
 }
 
-.reasoning-card-content {
+.provider-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-.reasoning-effort-row {
+/* 分组卡片：与模型配置面板的卡片表面一致 */
+.provider-form-section {
+  padding: 10px 16px 2px;
+  border-radius: 12px;
+  border: 1px solid var(--app-menu-border, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--app-primary-foreground) 3%, transparent);
+}
+
+:root[data-theme='light'] .provider-form-section {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+.provider-form-section-title {
+  padding: 0 4px;
+  margin-bottom: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--app-secondary-foreground, #9ca3af);
+}
+
+/* 行：标题在左、控件在右；控件列定宽并右对齐，窗口变宽时各行控件仍然对齐 */
+.provider-form .ds-setting-row {
+  min-height: 42px;
+  padding: 6px 4px;
+  gap: 20px;
+}
+
+.provider-form .ds-setting-control {
+  flex: 0 0 auto;
+  width: 400px;
+  max-width: 100%;
+  min-width: 0;
+  justify-content: flex-end;
+}
+
+.provider-form .ds-setting-control > .custom-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.provider-form .ds-setting-control.provider-form-control-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.provider-form .menu-input,
+.provider-form .custom-select-trigger {
+  height: 32px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.provider-form .custom-select-value {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 数值输入框去掉浏览器原生上下箭头（桌面端 hover 会出现），与弹窗其它控件保持一致 */
+.provider-form input[type='number'] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.provider-form input[type='number']::-webkit-inner-spin-button,
+.provider-form input[type='number']::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.provider-form .custom-select-trigger:focus,
+.provider-form .menu-input:focus {
+  border-color: var(--app-brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-brand) 18%, transparent);
+}
+
+.provider-form .field-hint {
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+/* 模型 ID：输入 + 刷新 / 探活，候选下拉锚在输入行上 */
+.provider-form-combobox {
+  position: relative;
+}
+
+.provider-form-model-row {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* 下拉锚在输入框上：菜单宽度跟随输入框，而不是整行（含右侧按钮） */
+.provider-form-model-field {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.provider-form-model-input {
+  width: 100%;
+}
+
+.provider-form-icon-btn {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 8px;
+}
+
+.provider-form-probe-btn {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+.provider-form-model-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 120;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--app-menu-background);
+  border: 1px solid var(--app-input-active-border, var(--app-input-border));
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.provider-form-model-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-menu-foreground);
+  font-family: var(--app-monospace-font-family);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.provider-form-model-option:hover,
+.provider-form-model-option.active {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+}
+
+.provider-form-model-option-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.provider-form-model-option svg {
+  flex-shrink: 0;
+  color: var(--app-brand);
+}
+
+.provider-form-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  min-height: 16px;
+  /* 与上方输入框内的文字左对齐（.menu-input 左右内边距 10px） */
+  padding-left: 10px;
+}
+
+.provider-form-probe-status {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.provider-form-probe-status.ok {
+  color: var(--app-success-foreground, #16a34a);
+  background: color-mix(in srgb, var(--app-success-foreground, #16a34a) 12%, transparent);
+}
+
+.provider-form-probe-status.bad {
+  color: var(--app-error-foreground, #dc2626);
+  background: color-mix(in srgb, var(--app-error-foreground, #dc2626) 12%, transparent);
+}
+
+/* 输入 / 输出限制：预设下拉 + 自定义数值 */
+.provider-form-token-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.provider-form-token-input,
+.provider-form .context-window-input {
+  flex: 0 0 128px;
+  width: 128px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 思考参数：缩进挂在「思考模型」开关下，左侧竖线标出从属关系 */
+.provider-form .ds-setting-row.provider-form-subrow {
+  position: relative;
+  padding-left: 20px;
+}
+
+.provider-form .ds-setting-row.provider-form-subrow::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--app-brand) 40%, transparent);
+}
+
+.provider-form-effort-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.provider-form .ds-setting-row.provider-form-hint-row {
+  min-height: 36px;
+}
+
+.provider-form-hint-row .ds-setting-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.reasoning-levels-tag-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--app-brand) 42%, transparent);
+  background: color-mix(in srgb, var(--app-brand) 16%, transparent);
+  color: color-mix(in srgb, var(--app-brand) 68%, white);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.reasoning-levels-tag-btn:hover {
+  background: color-mix(in srgb, var(--app-brand) 24%, transparent);
+  border-color: var(--app-brand);
+}
+
+:root[data-theme='light'] .reasoning-levels-tag-btn {
+  background: #e8f0fe;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+
+:root[data-theme='light'] .reasoning-levels-tag-btn:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1e40af;
+}
+
+.provider-form .effort-budget-capsule-btn {
+  height: 26px;
+  padding: 0 9px;
+}
+
+.provider-form .effort-budget-capsule-btn.is-custom-value {
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  border-color: color-mix(in srgb, #f59e0b 42%, transparent);
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.provider-form .effort-budget-capsule-btn.is-custom-value:hover {
+  background: color-mix(in srgb, #f59e0b 24%, transparent);
+  border-color: color-mix(in srgb, #f59e0b 60%, transparent);
+  color: #fcd34d;
+}
+
+:root[data-theme='light'] .provider-form .effort-budget-capsule-btn.is-custom-value {
+  background: #fef3c7;
+  border-color: #fde68a;
+  color: #b45309;
+}
+
+:root[data-theme='light'] .provider-form .effort-budget-capsule-btn.is-custom-value:hover {
+  background: #fde68a;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+.reasoning-budget-editing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  border: 1px solid color-mix(in srgb, #f59e0b 42%, transparent);
+  color: #fbbf24;
+  cursor: text;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.reasoning-budget-editing:focus-within {
+  border-color: color-mix(in srgb, #f59e0b 70%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, #f59e0b 18%, transparent);
+}
+
+:root[data-theme='light'] .reasoning-budget-editing {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #b45309;
+  box-shadow: inset 0 0 0 1px #f59e0b;
+}
+
+:root[data-theme='light'] .reasoning-budget-editing:focus-within {
+  border-color: #f59e0b;
+}
+
+.reasoning-budget-inline-input {
+  width: 50px;
+  box-sizing: border-box;
+  border: 0;
+  border-bottom: 1.5px solid currentColor;
+  padding: 0 1px 1px;
+  background: transparent;
+  color: inherit;
+  caret-color: currentColor;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.reasoning-budget-inline-input::placeholder {
+  color: currentColor;
+  opacity: 0.45;
+}
+
+.reasoning-budget-inline-input::selection {
+  background: color-mix(in srgb, #f59e0b 38%, transparent);
+  color: inherit;
+}
+
+:root[data-theme='light'] .reasoning-budget-inline-input::selection {
+  background: #fde68a;
+  color: #78350f;
+}
+
+.reasoning-budget-unit {
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  opacity: 0.85;
+  user-select: none;
+}
+
+.reasoning-budget-value {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 页脚：左侧放「采用推荐设置」，右侧关闭 / 保存 */
+.provider-form-adopt-btn {
+  margin-right: auto;
+  gap: 6px;
+  color: var(--app-brand);
+}
+
+.provider-form-cancel-btn,
+.provider-form-save-btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+}
+
+/* 窄屏：默认保持单行（标题在左、控件在右，放不下才整行折行）；
+   需要整行宽度的行用 .provider-form-row-stack 改为标题在上、控件在下 */
+@media (max-width: 640px) {
+  .provider-form-card .modal-header {
+    padding: 12px 14px;
+  }
+  .provider-form-card .modal-body {
+    padding: 12px;
+  }
+  .provider-form-card .modal-footer {
+    padding: 10px 12px;
+  }
+  .provider-form-section {
+    padding: 8px 12px 2px;
+  }
+  .provider-form .ds-setting-row {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 8px 4px;
+  }
+  .provider-form .ds-setting-row .ds-setting-info {
+    flex: 0 0 auto;
+  }
+  .provider-form .ds-setting-row .ds-setting-control {
+    flex: 1 1 180px;
+    width: auto;
+    max-width: 100%;
+    min-width: 180px;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+  }
+  .provider-form .ds-setting-row.provider-form-row-stack {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .provider-form .ds-setting-row.provider-form-row-stack .ds-setting-control {
+    flex: 0 0 auto;
+    width: 100%;
+    min-width: 0;
+    justify-content: flex-start;
+  }
+  /* 「下拉 + 数值」组合必须留在同一行：下拉吃掉剩余宽度，数值框定宽 */
+  .provider-form-token-select {
+    flex: 1 1 0;
+  }
+  .provider-form-token-input,
+  .provider-form .context-window-input {
+    flex: 0 0 104px;
+    width: 104px;
+  }
+  .provider-form-hint-row .ds-setting-control {
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+  .provider-form .ds-setting-row.provider-form-subrow {
+    padding-left: 16px;
+  }
+  /* 窄屏输入框太短：候选下拉改回按整行宽度展开，避免模型 ID 被截断 */
+  .provider-form-model-field {
+    position: static;
+  }
 }
 
 .effort-budget-capsule-btn {
@@ -14181,53 +14583,7 @@ html[data-keyboard-open] .chat-landing {
   gap: 12px 18px;
   padding: 2px 0 4px;
 }
-.model-id-row {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-.model-id-input {
-  flex: 1 1 180px;
-  min-width: 0;
-  max-width: 100%;
-}
-.model-id-refresh {
-  flex-shrink: 0;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  font-size: 15px;
-  line-height: 1;
-  border-radius: 10px;
-}
-.model-id-probe {
-  flex-shrink: 0;
-  height: 34px;
-  padding: 0 12px;
-  font-size: 11.5px;
-  font-weight: 600;
-  border-radius: 10px;
-}
-.model-probe-status {
-  flex-shrink: 0;
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  padding: 2px 8px;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-.model-probe-status.ok {
-  color: var(--app-success-foreground, #16a34a);
-  background: color-mix(in srgb, var(--app-success-foreground, #16a34a) 12%, transparent);
-}
-.model-probe-status.bad {
-  color: var(--app-error-foreground, #dc2626);
-  background: color-mix(in srgb, var(--app-error-foreground, #dc2626) 12%, transparent);
-}
-
-/* 窄屏 / 移动端自适应：模型配置与表单收敛为单列、不溢出 */
+/* 窄屏 / 移动端自适应：模型配置收敛为单列、不溢出 */
 @media (max-width: 640px) {
   .model-config-overview-top { flex-direction: column; align-items: stretch; }
   .model-config-overview-actions { flex-wrap: wrap; }
@@ -14235,42 +14591,6 @@ html[data-keyboard-open] .chat-landing {
   .provider-group-header { padding: 8px 10px; }
   .provider-group-info { flex-wrap: wrap; gap: 6px; }
   .provider-group-url { max-width: 100%; }
-  .model-card { padding: 8px 10px; }
-  .model-card-head { gap: 6px; }
-  .add-model-pills-row { gap: 6px; }
-  .reasoning-effort-row { flex-wrap: wrap; }
-  .model-id-row { gap: 4px; }
-  .model-id-input { flex: 1 1 100%; }
-}
-.model-id-menu {
-  position: absolute;
-  top: calc(100% + 2px);
-  left: 0;
-  right: 0;
-  z-index: 120;
-  max-height: 220px;
-  overflow-y: auto;
-  background: var(--app-menu-background);
-  border: 1px solid var(--app-menu-border);
-  border-radius: var(--corner-radius-medium);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
-}
-.model-id-option {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 7px 10px;
-  border: 0;
-  background: transparent;
-  color: var(--app-menu-foreground);
-  font-size: 12px;
-  font-family: inherit;
-  cursor: pointer;
-}
-.model-id-option:hover,
-.model-id-option.active {
-  background: var(--app-list-hover-background);
-  color: var(--app-primary-foreground);
 }
 
 /* === Model Selector === */
@@ -16813,19 +17133,6 @@ html[data-keyboard-open] .chat-landing {
   .provider-group-actions .provider-group-btn {
     min-height: 34px;
     padding: 4px 10px;
-  }
-  .model-card {
-    padding: 10px 12px;
-    gap: 8px;
-  }
-  .model-card-head {
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .model-card-actions {
-    width: 100%;
-    justify-content: flex-end;
-    margin-top: 4px;
   }
 
   /* === System Settings Dialog Mobile Adaptation (Fix Screenshots 1, 2, 3) === */
@@ -26179,7 +26486,7 @@ select option {
 .provider-group-meta-actions { gap: 6px !important; }
 .provider-group-actions { gap: 2px !important; }
 .provider-group-icon-btn,
-.model-card-icon-btn {
+.model-row-icon-btn {
   width: 28px !important;
   height: 28px !important;
   display: inline-flex !important;
@@ -26194,92 +26501,21 @@ select option {
   flex-shrink: 0 !important;
 }
 .provider-group-icon-btn svg,
-.model-card-icon-btn svg { width: 14px !important; height: 14px !important; }
+.model-row-icon-btn svg { width: 14px !important; height: 14px !important; }
 .provider-group-icon-btn:hover,
-.model-card-icon-btn:hover { background: var(--app-list-hover-background) !important; color: var(--app-primary-foreground) !important; }
+.model-row-icon-btn:hover { background: var(--app-list-hover-background) !important; color: var(--app-primary-foreground) !important; }
 .provider-group-icon-btn.btn-accent,
-.model-card-icon-btn.btn-accent { color: var(--app-brand) !important; }
+.model-row-icon-btn.btn-accent { color: var(--app-brand) !important; }
 .provider-group-icon-btn.danger:hover,
-.model-card-icon-btn.danger:hover { color: var(--app-error-foreground) !important; background: color-mix(in srgb, var(--app-error-foreground) 10%, transparent) !important; }
+.model-row-icon-btn.danger:hover { color: var(--app-error-foreground) !important; background: color-mix(in srgb, var(--app-error-foreground) 10%, transparent) !important; }
 
-.provider-group-models { padding: 8px 10px !important; gap: 6px !important; }
-.model-card { padding: 8px 10px !important; gap: 4px !important; border-radius: 8px !important; }
-.model-card.is-selectable { cursor: pointer; }
-.model-card-head { gap: 6px !important; }
-.model-card-name-row { gap: 6px !important; }
-.model-card-name { font-size: 13px !important; font-weight: 600 !important; letter-spacing: -0.005em; }
-.model-card-default-star { display: inline-flex; align-items: center; color: var(--app-brand); flex-shrink: 0; }
-.model-card-default-star svg { width: 13px; height: 13px; }
-.model-card-id { font-size: 10.5px !important; color: var(--app-secondary-foreground) !important; max-width: 100% !important; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model-card-actions { gap: 2px !important; }
-.model-card-meta {
-  gap: 4px 12px !important;
-  margin-top: 5px !important;
-  padding-top: 5px !important;
-  border-top: 1px solid var(--app-border) !important;
-}
-.model-card-meta-item {
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 4px !important;
-  height: 16px !important;
-  line-height: 16px !important;
-  padding: 0 !important;
-  border: 0 !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  font-size: 11px !important;
-  color: var(--app-secondary-foreground) !important;
-}
-.model-card-meta-item svg { display: block; width: 12px; height: 12px; flex-shrink: 0; color: var(--app-text-muted); stroke-width: 1.5; }
-.model-card-meta-item .pv {
-  display: inline-block;
-  height: 16px;
-  font-family: inherit;
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  color: var(--app-primary-foreground);
-}
-.model-card-meta-item .pv.mono { color: var(--app-secondary-foreground); }
-
-/* Model cards: a fixed action column. Long names and aliases truncate on the
-   left instead of pushing the edit/delete/default controls onto another row. */
-.model-card-head {
-  display: grid !important;
-  grid-template-columns: minmax(0, 1fr) auto !important;
-  align-items: center !important;
-  gap: 8px !important;
-  flex-wrap: initial !important;
-}
-.model-card-name-row {
-  min-width: 0 !important;
-  overflow: hidden !important;
-  flex-wrap: nowrap !important;
-}
-.model-card-name {
-  flex: 0 1 auto !important;
-  min-width: 0 !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
-}
-.model-card-id {
-  flex: 0 1 auto !important;
-  min-width: 0 !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
-}
-.model-card-default-star { flex-shrink: 0 !important; }
-.model-card-actions {
-  width: auto !important;
-  margin-top: 0 !important;
-  justify-content: flex-end !important;
-  flex-wrap: nowrap !important;
-  flex: 0 0 auto !important;
-}
+.provider-group-models { padding: 4px 8px !important; }
+.model-row { min-height: 38px !important; padding: 5px 8px !important; }
+.model-row-name { font-size: 13px !important; font-weight: 600 !important; letter-spacing: -0.005em; }
+.model-row-default-star { display: inline-flex; align-items: center; color: var(--app-brand); flex-shrink: 0; }
+.model-row-default-star svg { width: 13px; height: 13px; }
+.model-row-id { font-size: 10.5px !important; color: var(--app-secondary-foreground) !important; }
+.model-row-meta { gap: 4px 12px !important; }
 
 @media (max-width: 640px) {
   .model-config-overview { padding: 10px 12px !important; }
@@ -26287,11 +26523,11 @@ select option {
   .model-config-overview-stats { gap: 5px 8px !important; }
   .provider-group-header { padding: 8px 10px !important; gap: 8px !important; }
   .provider-group-meta-actions { gap: 6px !important; }
-  .provider-group-icon-btn, .model-card-icon-btn { width: 30px !important; height: 30px !important; }
-  .provider-group-models { padding: 8px !important; }
-  .model-card { padding: 8px 9px !important; }
-  .model-card-meta { gap: 4px 10px !important; }
-  .model-card-id { max-width: 100% !important; }
+  .provider-group-icon-btn, .model-row-icon-btn { width: 30px !important; height: 30px !important; }
+  .provider-group-models { padding: 4px 6px !important; }
+  .model-row { flex-wrap: wrap; }
+  .model-row-side { margin-inline-start: auto; }
+  .model-row-meta { gap: 4px 10px !important; }
 }
 
 /* === Terminal CLI check (Desktop system settings) === */

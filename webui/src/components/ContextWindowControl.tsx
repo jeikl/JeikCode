@@ -25,7 +25,7 @@ function contextOptions(t: (key: any) => string) {
   return [
     ...CONTEXT_WINDOW_PRESETS.map((preset) => ({
       value: String(preset),
-      label: `${fmtContextWindow(preset)} tokens`,
+      label: `${fmtContextWindow(preset)} (${preset.toLocaleString()})`,
     })),
     { value: 'custom', label: t('settings.customTokens') },
   ];

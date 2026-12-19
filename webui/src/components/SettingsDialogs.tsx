@@ -3,7 +3,7 @@
 
 import { ComponentChildren } from 'preact';
 import { createPortal } from 'preact/compat';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import {
   getConfig,
   peekConfigCache,
@@ -31,11 +31,11 @@ import { languageOptions, Lang, MsgKey } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Select, type SelectOption } from './Select';
 import { ContextWindowControl, fmtContextWindow } from './ContextWindowControl';
-import { ReasoningHistoryControl } from './ReasoningHistoryControl';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { providerDisplayName } from '../lib/modelLabel';
 import { loadSettingsUiState, patchSettingsUiState } from '../lib/settingsUiState';
-import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
+import { sortModelsByLabel, sortProviderGroupsByAccountId } from '../lib/modelSort';
+import { sortReasoningLevels, STANDARD_REASONING_LEVELS } from '../lib/reasoningLevels';
 import {
   PROVIDER_TYPE_OPTIONS,
   normalizeGeminiBaseUrl,
@@ -47,6 +47,15 @@ import {
 /** 最大输出预算预设档位（计算机标准二进制 1024 进制）：32K / 64K / 128K / 256K / 384K / 512K + 自定义。
  * 该值作为各协议的 max_tokens / max budget 原样下发。 */
 const MAX_OUTPUT_PRESETS = [32768, 65536, 131072, 262144, 393216, 524288];
+
+const DEFAULT_THINKING_BUDGETS: Record<string, number> = {
+  minimal: 1024,
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 32768,
+  max: 65536,
+};
 
 function fmtMaxTokens(v: number): string {
   if (v <= 0) return String(v);
@@ -139,6 +148,31 @@ function HistoryGlyph() {
   );
 }
 
+function CheckGlyph() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3.4 8.6l3 3 6.2-6.8" />
+    </svg>
+  );
+}
+
+function SparkleGlyph() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M8 1.2l1.7 4.6 4.6 1.7-4.6 1.7L8 13.8 6.3 9.2 1.7 7.5l4.6-1.7z" />
+    </svg>
+  );
+}
+
+function RefreshGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M13.3 8a5.3 5.3 0 1 1-1.6-3.8" />
+      <path d="M13.5 1.9v2.9h-2.9" />
+    </svg>
+  );
+}
+
 /** Shared modal chrome for the settings dialogs. */
 function SettingsModal({
   title,
@@ -146,6 +180,8 @@ function SettingsModal({
   large,
   extraLarge,
   hideFooter,
+  cardClass,
+  footer,
   onClose,
   children,
 }: {
@@ -155,6 +191,10 @@ function SettingsModal({
   extraLarge?: boolean;
   // 弹窗自带底部操作（如「添加模型」的 关闭/添加）时隐藏这里的页脚关闭，避免重复。
   hideFooter?: boolean;
+  /** 额外的卡片级样式类（例如为模型表单定制更紧凑的宽度与主题色） */
+  cardClass?: string;
+  /** 自定义底部操作区（与标准 modal-footer 对齐） */
+  footer?: ComponentChildren;
   onClose: () => void;
   children: ComponentChildren;
 }) {
@@ -180,7 +220,7 @@ function SettingsModal({
       {...backdropDismiss}
       style={{ zIndex: 99999 }}
     >
-      <div class={'modal-card' + sizeClass} onClick={(e) => e.stopPropagation()}>
+      <div class={'modal-card' + sizeClass + (cardClass ? ' ' + cardClass : '')} onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
           <h3>{title}</h3>
           <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>
@@ -188,7 +228,9 @@ function SettingsModal({
           </button>
         </div>
         <div class="modal-body">{children}</div>
-        {!hideFooter && (
+        {footer ? (
+          <div class="modal-footer">{footer}</div>
+        ) : !hideFooter && (
           <div class="modal-footer">
             <button class="btn" onClick={onClose}>
               {t('settings.close')}
@@ -370,70 +412,102 @@ function AccountFormDialog({
     <SettingsModal
       title={isEdit ? t('settings.editAccount') : t('settings.addAccount')}
       large
-      hideFooter
+      cardClass="provider-form-card"
       onClose={onClose}
-    >
-      <div class="field-group add-model-form">
-        <div class="add-model-field">
-          <label class="add-model-label">{t('settings.accountName')}</label>
-          <input
-            class="menu-input"
-            type="text"
-            placeholder="openai / deepseek / gemini"
-            value={id}
-            onInput={(e) => setId((e.target as HTMLInputElement).value)}
-          />
-        </div>
-
-        <div class="add-model-field">
-          <label class="add-model-label">{t('settings.providerType')}</label>
-          <Select
-            value={type}
-            options={PROVIDER_TYPE_OPTIONS}
-            onChange={handleTypeChange}
-          />
-        </div>
-
-        <div class="add-model-field">
-          <label class="add-model-label">{t('settings.baseUrl')}</label>
-          <input
-            class="menu-input"
-            type="text"
-            placeholder={
-              normalizeProviderType(type) === 'gemini'
-                ? 'https://generativelanguage.googleapis.com/v1beta'
-                : 'https://api.openai.com/v1'
-            }
-            value={baseUrl}
-            onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
-            onBlur={normalizeCurrentGeminiUrl}
-          />
-        </div>
-
-        <div class="add-model-field">
-          <label class="add-model-label">{t('settings.apiKeyInput')}</label>
-          <input
-            class="menu-input"
-            type="password"
-            placeholder={isEdit ? t('settings.apiKeyKeep') : 'sk-…'}
-            value={apiKey}
-            onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
-          />
-        </div>
-
-        {error && <div class="modal-error">{error}</div>}
-
-        <div class="modal-footer" style={{ marginTop: '16px', padding: 0 }}>
-          <button class="btn" type="button" onClick={onClose} disabled={saving}>
+      footer={
+        <>
+          <button class="btn provider-form-cancel-btn" type="button" onClick={onClose} disabled={saving}>
             {t('settings.close')}
           </button>
-          <button class="btn btn-primary settings-save-shortcut-btn" type="button" onClick={handleSave} disabled={saving}>
+          <button
+            class="btn btn-primary settings-save-shortcut-btn provider-form-save-btn"
+            type="button"
+            onClick={handleSave}
+            disabled={saving}
+          >
             <span>{saving ? t('settings.saving') : t('settings.save')}</span>
             <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
               Ctrl + S
             </span>
           </button>
-        </div>
+        </>
+      }
+    >
+      {/* 与「添加 / 编辑模型」同一套行结构：标题在左、控件在右，窗口变宽时控件列仍然对齐 */}
+      <div class="provider-form">
+        <section class="provider-form-section">
+          <div class="ds-settings-list">
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.accountName')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <input
+                  class="menu-input"
+                  type="text"
+                  aria-label={t('settings.accountName')}
+                  placeholder="openai / deepseek / gemini"
+                  value={id}
+                  onInput={(e) => setId((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.providerType')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <Select
+                  portal
+                  ariaLabel={t('settings.providerType')}
+                  value={type}
+                  options={PROVIDER_TYPE_OPTIONS}
+                  onChange={handleTypeChange}
+                />
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.baseUrl')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <input
+                  class="menu-input"
+                  type="text"
+                  aria-label={t('settings.baseUrl')}
+                  placeholder={
+                    normalizeProviderType(type) === 'gemini'
+                      ? 'https://generativelanguage.googleapis.com/v1beta'
+                      : 'https://api.openai.com/v1'
+                  }
+                  value={baseUrl}
+                  onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+                  onBlur={normalizeCurrentGeminiUrl}
+                />
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.apiKeyInput')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <input
+                  class="menu-input"
+                  type="password"
+                  aria-label={t('settings.apiKeyInput')}
+                  placeholder={isEdit ? t('settings.apiKeyKeep') : 'sk-…'}
+                  value={apiKey}
+                  onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {error && <div class="modal-error">{error}</div>}
       </div>
     </SettingsModal>
   );
@@ -492,6 +566,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [evaluatorRole, setEvaluatorRole] = useState<string>('');
   const [roleSaving, setRoleSaving] = useState(false);
   const [roleSaved, setRoleSaved] = useState(false);
+  // 本面板自己触发的 config-reloaded 已在 reload() 里拿到最新快照，跳过自监听造成的重复拉取。
+  const selfNotifyRef = useRef(false);
 
   const loadAuxiliaryRoles = () => {
     getGeneralConfigSettings()
@@ -510,7 +586,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       .then((cfg) => {
         setConfig(cfg);
         if (notify) {
-          notifyConfigChange();
+          selfNotifyRef.current = true;
+          try {
+            notifyConfigChange();
+          } finally {
+            selfNotifyRef.current = false;
+          }
         }
       })
       .catch((e: unknown) => {
@@ -534,6 +615,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const refresh = () => {
+      if (selfNotifyRef.current) return;
       invalidateConfigCache();
       getConfig()
         .then((cfg) => {
@@ -561,6 +643,25 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     } finally {
       setRoleSaving(false);
     }
+  };
+
+  // 设为默认：先在本地翻转标记（即时反馈，且稳定排序保证列表不跳位），再落库并回读权威快照。
+  const activateModel = async (name: string) => {
+    setConfig((prev) => (prev
+      ? {
+          ...prev,
+          default_provider: name,
+          providers: prev.providers.map((p) => (
+            p.is_default === (p.name === name) ? p : { ...p, is_default: p.name === name }
+          )),
+        }
+      : prev));
+    try {
+      await setDefaultProvider(name);
+    } catch {
+      /* 失败时直接回读服务端快照，撤销乐观更新 */
+    }
+    void reload(true);
   };
 
   const toggleCollapse = (accId: string) => {
@@ -614,8 +715,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       groupMap.get(accId)!.models.push(p);
     }
 
-    // 排序：选中模型的提供商优先 → 最近活跃顺序 → 最近添加时间 → 名称字典序
-    return sortProviderGroups(Array.from(groupMap.values()), (m) => m.name);
+    // 稳定排序：只按名称。管理面板里“设为默认 / 最近使用”不能改变分组先后，否则每次激活都会整组跳位。
+    return sortProviderGroupsByAccountId(Array.from(groupMap.values()));
   }, [config]);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -803,6 +904,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
               {filteredAccountGroups.map(({ account, models }) => {
                 const isCollapsed = Boolean(collapsedAccounts[account.id]);
                 const tag = protocolTag(account.type);
+                const hasDefault = models.some((m) => m.is_default);
                 return (
                   <div key={account.id} class="provider-group">
                     <div
@@ -828,6 +930,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                         >
                           {models.length}
                         </span>
+                        {hasDefault && (
+                          <span class="provider-group-default-tag" title={t('settings.activeDefaultModel')}>
+                            <StarGlyph filled />
+                            <span>{t('settings.default')}</span>
+                          </span>
+                        )}
                       </div>
 
                       <div class="provider-group-meta-actions" onClick={(e) => e.stopPropagation()}>
@@ -873,44 +981,69 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                             <span>{t('settings.noModels')}</span>
                           </div>
                         ) : (
-                          sortModelsForDisplay(models, (m) => m.name, providerDisplayName)
+                          sortModelsByLabel(models, (m) => m.name, providerDisplayName)
                             .map((p) => {
                               const modelTitle = providerDisplayName(p);
                               return (
                               <div
                                 key={p.name}
-                                class={`model-card ${p.is_default ? 'default' : ''}${p.is_default ? '' : ' is-selectable'}`}
+                                class={'model-row' + (p.is_default ? ' default' : ' is-selectable')}
                                 title={p.is_default ? undefined : t('settings.setAsDefault')}
-                                onClick={async (e) => {
+                                onClick={(e) => {
                                   if (p.is_default) return;
                                   if ((e.target as HTMLElement).closest('button')) return;
                                   const selection = window.getSelection?.();
                                   if (selection && selection.toString().trim()) return;
-                                  await setDefaultProvider(p.name);
-                                  reload(true);
+                                  void activateModel(p.name);
                                 }}
                               >
-                                <div class="model-card-head">
-                                  <div class="model-card-name-row">
-                                    <span class="model-card-name">{modelTitle}</span>
-                                    {p.is_default && (
-                                      <span class="model-card-default-star" title={t('settings.default')}>
-                                        <StarGlyph filled />
-                                      </span>
-                                    )}
-                                    {p.model && p.model !== modelTitle && (
-                                      <span class="model-card-id" title={p.model}>{p.model}</span>
-                                    )}
-                                  </div>
-                                  <div class="model-card-actions" onClick={(e) => e.stopPropagation()}>
+                                <div class="model-row-info">
+                                  <span class="model-row-name">{modelTitle}</span>
+                                  {p.is_default && (
+                                    <span class="model-row-default-star" title={t('settings.default')}>
+                                      <StarGlyph filled />
+                                    </span>
+                                  )}
+                                  {p.model && p.model !== modelTitle && (
+                                    <span class="model-row-id" title={p.model}>{p.model}</span>
+                                  )}
+                                </div>
+                                <div class="model-row-side">
+                                  {(p.context_window || p.supports_vision || p.reasoning_model || p.reasoning_history) && (
+                                    <div class="model-row-meta">
+                                      {p.context_window && (
+                                        <span class="model-row-meta-item" title={t('settings.contextWindow')}>
+                                          <ContextGlyph />
+                                          <span class="pv">{fmtContextWindow(p.context_window)}</span>
+                                        </span>
+                                      )}
+                                      {p.supports_vision && (
+                                        <span class="model-row-meta-item" title={t('settings.supportsVision')}>
+                                          <ImageGlyph />
+                                        </span>
+                                      )}
+                                      {p.reasoning_model && (
+                                        <span class="model-row-meta-item" title={t('settings.reasoningModel')}>
+                                          <ReasoningGlyph />
+                                          {p.reasoning_effort && (
+                                            <span class="pv mono">{p.reasoning_effort}</span>
+                                          )}
+                                        </span>
+                                      )}
+                                      {p.reasoning_history && (
+                                        <span class="model-row-meta-item" title={t('settings.reasoningHistory')}>
+                                          <HistoryGlyph />
+                                          <span class="pv mono">{p.reasoning_history}</span>
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                  <div class="model-row-actions" onClick={(e) => e.stopPropagation()}>
                                     {!p.is_default && (
                                       <button
-                                        class="model-card-icon-btn btn-accent"
+                                        class="model-row-icon-btn btn-accent"
                                         type="button"
-                                        onClick={async () => {
-                                          await setDefaultProvider(p.name);
-                                          reload(true);
-                                        }}
+                                        onClick={() => void activateModel(p.name)}
                                         title={t('settings.setAsDefault')}
                                         aria-label={t('settings.setAsDefault')}
                                       >
@@ -918,7 +1051,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                       </button>
                                     )}
                                     <button
-                                      class="model-card-icon-btn"
+                                      class="model-row-icon-btn"
                                       type="button"
                                       onClick={() => setEditModelTarget(p)}
                                       title={t('settings.edit')}
@@ -927,7 +1060,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                       <PencilGlyph />
                                     </button>
                                     <button
-                                      class="model-card-icon-btn danger"
+                                      class="model-row-icon-btn danger"
                                       type="button"
                                       onClick={() => setDeleteModelTarget(p)}
                                       title={t('settings.delete')}
@@ -937,36 +1070,6 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                     </button>
                                   </div>
                                 </div>
-
-                                {(p.context_window || p.supports_vision || p.reasoning_model || p.reasoning_history) && (
-                                  <div class="model-card-meta">
-                                    {p.context_window && (
-                                      <span class="model-card-meta-item" title={t('settings.contextWindow')}>
-                                        <ContextGlyph />
-                                        <span class="pv">{fmtContextWindow(p.context_window)}</span>
-                                      </span>
-                                    )}
-                                    {p.supports_vision && (
-                                      <span class="model-card-meta-item" title={t('settings.supportsVision')}>
-                                        <ImageGlyph />
-                                      </span>
-                                    )}
-                                    {p.reasoning_model && (
-                                      <span class="model-card-meta-item" title={t('settings.reasoningModel')}>
-                                        <ReasoningGlyph />
-                                        {p.reasoning_effort && (
-                                          <span class="pv mono">{p.reasoning_effort}</span>
-                                        )}
-                                      </span>
-                                    )}
-                                    {p.reasoning_history && (
-                                      <span class="model-card-meta-item" title={t('settings.reasoningHistory')}>
-                                        <HistoryGlyph />
-                                        <span class="pv mono">{p.reasoning_history}</span>
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
                               </div>
                             );
                             })
@@ -1150,7 +1253,20 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
  * 协议 / Base URL / API Key 只在提供商账号阶段配置；这里只选账号，并填写
  * 模型别名、模型 ID（可从上游刷新）、上下文与思考类设置。
  */
-const STANDARD_REASONING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+function cleanReasoningLevels(raw: string[] | null | undefined): string[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const level = item.trim().toLowerCase();
+    if (level && !seen.has(level)) {
+      seen.add(level);
+      list.push(level);
+    }
+  }
+  return list.length > 0 ? sortReasoningLevels(list) : null;
+}
 
 function ProviderFormDialog({
   editing,
@@ -1167,6 +1283,9 @@ function ProviderFormDialog({
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
+  const formId = useId();
+  const aliasInputId = `${formId}-alias`;
+  const modelInputId = `${formId}-model`;
 
   const initialAccount =
     editing?.account ||
@@ -1187,12 +1306,23 @@ function ProviderFormDialog({
   const [supportsVision, setSupportsVision] = useState(Boolean(editing?.supports_vision));
   const [reasoningModel, setReasoningModel] = useState(Boolean(editing?.reasoning_model));
   const [reasoningEffort, setReasoningEffort] = useState(editing?.reasoning_effort ?? '');
+  const [useFullReasoningLevels, setUseFullReasoningLevels] = useState(false);
   const [budgetEnabled, setBudgetEnabled] = useState(
     Boolean(editing?.thinking_budget && editing.thinking_budget > 0),
   );
   const [thinkingBudget, setThinkingBudget] = useState<number | ''>(
     editing?.thinking_budget ?? '',
   );
+  const [budgetEditing, setBudgetEditing] = useState(false);
+  const [budgetDraft, setBudgetDraft] = useState(() =>
+    editing?.thinking_budget ? String(editing.thinking_budget) : '',
+  );
+  const budgetInputRef = useRef<HTMLInputElement | null>(null);
+  const budgetEditPrevRef = useRef<{ enabled: boolean; value: number | '' }>({
+    enabled: false,
+    value: '',
+  });
+  const budgetCancelRef = useRef(false);
   const [reasoningHistory, setReasoningHistory] = useState(
     editing?.reasoning_history ?? 'exclude',
   );
@@ -1216,31 +1346,33 @@ function ProviderFormDialog({
   });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
 
-  // 推荐档位到达后即时替换下拉选项（不写入配置，保存时才落库）；
-  // 无推荐且无已配置档位时回退为全量标准档位（仅展示，不落库）。
-  const persistedReasoningLevels = useMemo(() => {
-    const clean = (raw: string[] | null | undefined): string[] | null => {
-      if (!Array.isArray(raw) || raw.length === 0) return null;
-      const seen = new Set<string>();
-      const list: string[] = [];
-      for (const item of raw) {
-        const level = item.trim().toLowerCase();
-        if (level && !seen.has(level)) {
-          seen.add(level);
-          list.push(level);
-        }
-      }
-      return list.length > 0 ? list : null;
-    };
-    const recommended = clean(capabilities?.reasoning_levels);
-    if (recommended) return recommended;
-    if (isEdit && model.trim() === editing?.model.trim()) {
-      return clean(editing?.reasoning_levels);
-    }
-    return null;
-  }, [capabilities?.reasoning_levels, editing?.model, editing?.reasoning_levels, isEdit, model]);
+  useEffect(() => {
+    if (!budgetEditing) return;
+    const input = budgetInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, [budgetEditing]);
 
-  const effectiveReasoningLevels = persistedReasoningLevels ?? STANDARD_REASONING_LEVELS;
+  // 推荐档位到达后即时替换下拉选项（按全局档位权重排序，不写入配置，保存时才落库）；
+  // 默认展示云端推荐档位，也可在卡片内切换为软件内置全量档位；无推荐时回退已配置档位或全量档位。
+  const recommendedReasoningLevels = useMemo(
+    () => cleanReasoningLevels(capabilities?.reasoning_levels),
+    [capabilities?.reasoning_levels],
+  );
+  const configuredReasoningLevels = useMemo(
+    () => (isEdit && model.trim() === editing?.model.trim()
+      ? cleanReasoningLevels(editing?.reasoning_levels)
+      : null),
+    [isEdit, editing?.model, editing?.reasoning_levels, model],
+  );
+  useEffect(() => {
+    setUseFullReasoningLevels(false);
+  }, [capabilities?.reasoning_levels, model]);
+  const effectiveReasoningLevels = useMemo(() => {
+    if (useFullReasoningLevels) return STANDARD_REASONING_LEVELS;
+    return recommendedReasoningLevels ?? configuredReasoningLevels ?? STANDARD_REASONING_LEVELS;
+  }, [recommendedReasoningLevels, configuredReasoningLevels, useFullReasoningLevels]);
 
   const reasoningEffortOptions = useMemo<SelectOption<string>[]>(() => {
     const options: SelectOption<string>[] = [
@@ -1451,6 +1583,52 @@ function ProviderFormDialog({
     void queryCapabilities(id);
   };
 
+  const startBudgetEdit = () => {
+    if (reasoningEffort === 'off') return;
+    const prevValue = typeof thinkingBudget === 'number' && thinkingBudget > 0 ? thinkingBudget : '';
+    budgetEditPrevRef.current = { enabled: budgetEnabled, value: prevValue };
+    budgetCancelRef.current = false;
+    const initial = budgetEnabled && prevValue !== ''
+      ? prevValue
+      : (DEFAULT_THINKING_BUDGETS[reasoningEffort] || 16384);
+    setBudgetEnabled(true);
+    setThinkingBudget(initial);
+    setBudgetDraft(String(initial));
+    setBudgetEditing(true);
+  };
+
+  const commitBudgetEdit = () => {
+    if (budgetCancelRef.current) {
+      budgetCancelRef.current = false;
+      return;
+    }
+    const digits = budgetDraft.replace(/[^\d]/g, '');
+    const parsed = digits ? parseInt(digits, 10) : NaN;
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const normalized = Math.max(1024, parsed);
+      setThinkingBudget(normalized);
+      setBudgetDraft(String(normalized));
+      setBudgetEnabled(true);
+    } else {
+      const prev = budgetEditPrevRef.current;
+      const restoreValue = typeof prev.value === 'number' && prev.value > 0 ? prev.value : '';
+      setBudgetEnabled(prev.enabled && restoreValue !== '');
+      setThinkingBudget(restoreValue);
+      setBudgetDraft(restoreValue === '' ? '' : String(restoreValue));
+    }
+    setBudgetEditing(false);
+  };
+
+  const cancelBudgetEdit = () => {
+    budgetCancelRef.current = true;
+    const prev = budgetEditPrevRef.current;
+    const restoreValue = typeof prev.value === 'number' && prev.value > 0 ? prev.value : '';
+    setBudgetEnabled(prev.enabled && restoreValue !== '');
+    setThinkingBudget(restoreValue);
+    setBudgetDraft(restoreValue === '' ? '' : String(restoreValue));
+    setBudgetEditing(false);
+  };
+
   const handleSave = async () => {
     const newName = nameInput.trim();
     if (!selectedAccount) {
@@ -1473,11 +1651,20 @@ function ProviderFormDialog({
         ? (recommended?.reasoning_model ?? reasoningModel)
         : reasoningModel;
     const isOff = reasoningEffort === 'off';
+    const draftDigits = budgetDraft.replace(/[^\d]/g, '');
+    const draftParsed = draftDigits ? parseInt(draftDigits, 10) : NaN;
+    const effectiveBudget = budgetEditing && Number.isFinite(draftParsed) && draftParsed > 0
+      ? Math.max(1024, draftParsed)
+      : thinkingBudget;
     const advanced = {
       supports_vision: finalSupportsVision,
       reasoning_model: finalReasoningModel,
       reasoning_effort: finalReasoningModel && reasoningEffort ? reasoningEffort : null,
-      reasoning_levels: finalReasoningModel ? persistedReasoningLevels : null,
+      reasoning_levels: finalReasoningModel
+        ? (recommendedReasoningLevels
+            ? (useFullReasoningLevels ? [...STANDARD_REASONING_LEVELS] : recommendedReasoningLevels)
+            : configuredReasoningLevels)
+        : null,
       reasoning_history: finalReasoningModel
         ? (isEdit && !touchedRef.current.reasoningHistory && !editing?.reasoning_history
             ? null
@@ -1491,8 +1678,8 @@ function ProviderFormDialog({
       thinking_type: isOff ? 'disabled' : (isEdit ? null : undefined),
       thinking_budget: isOff
         ? 0
-        : (finalReasoningModel && budgetEnabled && thinkingBudget !== ''
-            ? Math.max(1024, Number(thinkingBudget))
+        : (finalReasoningModel && budgetEnabled && effectiveBudget !== ''
+            ? Math.max(1024, Number(effectiveBudget))
             : null),
     };
     const resolvedContextWindow =
@@ -1565,355 +1752,39 @@ function ProviderFormDialog({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // 上游/本地推荐可用时才展示「采用推荐设置」：它会一次性覆盖上下文、输出与能力开关。
+  const hasRecommendations = Boolean(
+    capabilities && (
+      capabilities.context_window != null
+      || capabilities.max_output_tokens != null
+      || capabilities.supports_vision != null
+      || capabilities.reasoning_model != null
+    ),
+  );
+
   return (
     <SettingsModal
       title={isEdit ? t('settings.editModel') : t('settings.addModel')}
       large
-      hideFooter
+      cardClass="provider-form-card"
       onClose={onClose}
-    >
-      <div class="field-group add-model-form">
-        <div class="add-model-field">
-          <label class="add-model-label">{t('settings.accountSelect')}</label>
-          {accounts.length === 0 ? (
-            <span class="field-hint">{t('settings.needAccountFirst')}</span>
-          ) : (
-            <>
-              <Select
-                value={account}
-                options={accountOptions}
-                onChange={(v) => {
-                  setAccount(v);
-                  setCandidates([]);
-                  capabilityMemoRef.current.clear();
-                  setCapabilities(null);
-                  setFetchStatus(null);
-                  setProbeResult(null);
-                  if (model.trim()) {
-                    void queryCapabilities(model, { accountId: v, force: true });
-                  }
-                }}
-              />
-              <span class="field-hint">{t('settings.inheritAccountCreds')}</span>
-            </>
-          )}
-        </div>
-
-        <div class="add-model-field">
-          <label class="add-model-label">{t('settings.providerName')}</label>
-          <input
-            class="menu-input"
-            type="text"
-            placeholder="my-deepseek"
-            value={nameInput}
-            onInput={(e) => setNameInput((e.target as HTMLInputElement).value)}
-          />
-        </div>
-
-        <div class="add-model-field" ref={modelWrapRef}>
-          <label class="add-model-label">{t('settings.modelId')}</label>
-          <div class="model-id-row">
-            <input
-              class="menu-input model-id-input"
-              type="text"
-              placeholder={t('settings.modelIdPlaceholder')}
-              value={model}
-              onFocus={() => setModelMenuOpen(true)}
-              onInput={(e) => {
-                setModel((e.target as HTMLInputElement).value);
-                setModelMenuOpen(true);
-                setProbeResult(null);
-                capabilityRequestRef.current += 1;
-                setCapabilities(null);
-              }}
-              onBlur={() => {
-                if (model.trim()) void queryCapabilities(model);
-              }}
-              onKeyDown={(e) => {
-                if (!modelMenuOpen || filtered.length === 0) return;
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setHighlight((h) => Math.min(h + 1, filtered.length - 1));
-                } else if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setHighlight((h) => Math.max(h - 1, 0));
-                } else if (e.key === 'Enter' && filtered[highlight]) {
-                  e.preventDefault();
-                  pickModel(filtered[highlight]!.id);
-                } else if (e.key === 'Escape') {
-                  setModelMenuOpen(false);
-                }
-              }}
-            />
+      footer={
+        <>
+          {hasRecommendations && (
             <button
               type="button"
-              class="btn model-id-refresh"
-              disabled={fetching || !selectedAccount}
-              title={t('settings.upstreamRefresh')}
-              onClick={() => void refreshUpstream()}
+              class="btn btn-ghost provider-form-adopt-btn"
+              onClick={adoptRecommendations}
             >
-              {fetching ? '…' : '↻'}
-            </button>
-            <button
-              type="button"
-              class="btn model-id-probe"
-              disabled={probing || !selectedAccount || !model.trim()}
-              title={t('settings.probeHint')}
-              onClick={() => void runProbe()}
-            >
-              {probing ? '…' : t('settings.probe')}
-            </button>
-            {probeResult && (
-              <span
-                class={'model-probe-status ' + (probeResult.ok ? 'ok' : 'bad')}
-                title={probeResult.error || ''}
-              >
-                {probeResult.ok ? `OK · ${probeResult.latencyMs} ms` : t('settings.probeFailedShort')}
-              </span>
-            )}
-          </div>
-          {fetchStatus && <span class="field-hint">{fetchStatus}</span>}
-          {modelMenuOpen && filtered.length > 0 && (
-            <div class="model-id-menu" role="listbox">
-              {filtered.slice(0, 80).map((entry, i) => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  class={'model-id-option' + (i === highlight ? ' active' : '')}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    pickModel(entry.id);
-                  }}
-                  onMouseEnter={() => setHighlight(i)}
-                >
-                  {entry.id}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* 输入与输出控制区（均支持标准计算机 K/M 预设档位与自由自定义输入） */}
-        <div class="add-model-io-grid">
-          <div class="add-model-field">
-            <label class="add-model-label">
-              {t('settings.contextWindowInput')}
-            </label>
-            <div class="max-tokens-control-row">
-              <ContextWindowControl
-                value={contextWindow}
-                onChange={(value) => {
-                  touchedRef.current.contextWindow = true;
-                  setContextWindow(value);
-                }}
-              />
-            </div>
-          </div>
-
-          <div class="add-model-field">
-            <label class="add-model-label">
-              {t('settings.maxTokensOutput')}
-            </label>
-            <div class="max-tokens-control-row">
-              <div style={{ flex: 1 }}>
-                <Select
-                  value={
-                    maxTokens === ''
-                      ? 'custom'
-                      : MAX_OUTPUT_PRESETS.includes(Number(maxTokens))
-                        ? String(maxTokens)
-                        : 'custom'
-                  }
-                  options={[
-                    ...MAX_OUTPUT_PRESETS.map((v) => ({
-                      value: String(v),
-                      label: fmtMaxTokens(v),
-                    })),
-                    { value: 'custom', label: t('settings.customTokens') },
-                  ]}
-                  onChange={(v) => {
-                    touchedRef.current.maxTokens = true;
-                    if (v === 'custom') {
-                      if (maxTokens === '' || MAX_OUTPUT_PRESETS.includes(Number(maxTokens))) {
-                        setMaxTokens(65536);
-                      }
-                    } else {
-                      setMaxTokens(Number(v));
-                    }
-                  }}
-                />
-              </div>
-              <input
-                type="number"
-                class="menu-input max-tokens-input"
-                min="1"
-                step="1"
-                placeholder="Tokens"
-                value={maxTokens}
-                onInput={(e) => {
-                  touchedRef.current.maxTokens = true;
-                  const val = parseInt((e.target as HTMLInputElement).value, 10);
-                  setMaxTokens(isNaN(val) || val <= 0 ? '' : val);
-                }}
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* 现代高质感胶囊开关药丸 (Toggle Pills) */}
-        <div class="add-model-pills-row">
-          <button
-            type="button"
-            class={'capsule-toggle-pill' + (setDefault ? ' active' : '')}
-            disabled={editing?.is_default}
-            onClick={() => !editing?.is_default && setSetDefault((v) => !v)}
-          >
-            <span class="pill-dot" />
-            <span class="pill-icon">⭐</span>
-            <span class="pill-text">{t('settings.setAsDefault')}</span>
-          </button>
-
-          <button
-            type="button"
-            class={'capsule-toggle-pill' + (supportsVision ? ' active' : '')}
-            onClick={() => {
-              touchedRef.current.supportsVision = true;
-              setSupportsVision((v) => !v);
-            }}
-          >
-            <span class="pill-dot" />
-            <span class="pill-text">{t('settings.supportsVision')}</span>
-          </button>
-
-          <button
-            type="button"
-            class={'capsule-toggle-pill' + (reasoningModel ? ' active' : '')}
-            onClick={() => {
-              touchedRef.current.reasoningModel = true;
-              const next = !reasoningModel;
-              setReasoningModel(next);
-              if (next && !touchedRef.current.reasoningHistory) {
-                setReasoningHistory('exclude');
-              }
-            }}
-          >
-            <span class="pill-dot" />
-            <span class="pill-text">{t('settings.reasoningModel')}</span>
-          </button>
-
-          {capabilities && (
-            capabilities.context_window != null
-            || capabilities.max_output_tokens != null
-            || capabilities.supports_vision != null
-            || capabilities.reasoning_model != null
-          ) && (
-            <button type="button" class="capsule-toggle-pill" onClick={adoptRecommendations}>
-              {t('settings.adoptRecommendations')}
+              <SparkleGlyph />
+              <span>{t('settings.adoptRecommendations')}</span>
             </button>
           )}
-        </div>
-
-        {/* 思考模型专属胶囊卡片 */}
-        {reasoningModel && (
-          <div class="add-model-reasoning-capsule-card">
-            <div class="reasoning-card-header">
-              <span class="reasoning-card-title">{t('settings.reasoningParamsTitle')}</span>
-            </div>
-            <div class="reasoning-card-content">
-              <div class="add-model-field">
-                <label class="add-model-label">{t('settings.reasoningEffort')}</label>
-                <div class="reasoning-effort-row">
-                  <div style={{ flex: 1 }}>
-                    <Select
-                      value={reasoningEffort}
-                      options={reasoningEffortOptions}
-                      onChange={(v) => {
-                        setReasoningEffort(v);
-                        if (v === 'off') {
-                          setBudgetEnabled(false);
-                          setThinkingBudget('');
-                        } else if (budgetEnabled) {
-                          const defaults: Record<string, number> = {
-                            minimal: 1024,
-                            low: 2048,
-                            medium: 8192,
-                            high: 16384,
-                            xhigh: 32768,
-                            max: 65536,
-                          };
-                          if (defaults[v]) setThinkingBudget(defaults[v]);
-                        }
-                      }}
-                    />
-                  </div>
-                  {reasoningEffort && reasoningEffort !== 'off' && (
-                    <button
-                      type="button"
-                      class={'effort-budget-capsule-btn' + (budgetEnabled ? ' active' : '')}
-                      onClick={() => {
-                        const next = !budgetEnabled;
-                        setBudgetEnabled(next);
-                        if (next) {
-                          const defaults: Record<string, number> = {
-                            minimal: 1024,
-                            low: 2048,
-                            medium: 8192,
-                            high: 16384,
-                            xhigh: 32768,
-                            max: 65536,
-                          };
-                          setThinkingBudget(thinkingBudget || defaults[reasoningEffort] || 16384);
-                        } else {
-                          setThinkingBudget('');
-                        }
-                      }}
-                    >
-                      <span class="budget-btn-check">{budgetEnabled ? '✓' : '+'}</span>
-                      <span>{t('settings.customBudget')}</span>
-                    </button>
-                  )}
-                  {budgetEnabled && reasoningEffort !== 'off' && (
-                    <input
-                      type="number"
-                      class="menu-input reasoning-budget-input"
-                      min="1024"
-                      step="1024"
-                      placeholder="Tokens"
-                      value={thinkingBudget}
-                      onInput={(e) => {
-                        const val = parseInt((e.target as HTMLInputElement).value, 10);
-                        setThinkingBudget(isNaN(val) ? '' : val);
-                      }}
-                    />
-                  )}
-                </div>
-              </div>
-
-              <div class="add-model-field">
-                <label class="add-model-label">{t('settings.reasoningHistory')}</label>
-                <ReasoningHistoryControl
-                  value={reasoningHistory === 'include' ? 'include' : 'exclude'}
-                  onChange={(value) => {
-                    setReasoningHistory(value);
-                    touchedRef.current.reasoningHistory = true;
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {error && (
-          <div class="modal-error">
-            {(isEdit ? t('settings.updateFailed') : t('settings.addFailed'))}: {error}
-          </div>
-        )}
-        <div class="modal-footer" style={{ marginTop: '20px', padding: 0 }}>
-          <button class="btn btn-capsule-secondary" type="button" onClick={onClose} disabled={saving}>
+          <button class="btn provider-form-cancel-btn" type="button" onClick={onClose} disabled={saving}>
             {t('settings.close')}
           </button>
           <button
-            class="btn btn-primary btn-capsule-primary settings-save-shortcut-btn"
+            class="btn btn-primary settings-save-shortcut-btn provider-form-save-btn"
             type="button"
             disabled={saving || accounts.length === 0}
             onClick={() => void handleSave()}
@@ -1931,7 +1802,445 @@ function ProviderFormDialog({
               Ctrl + S
             </span>
           </button>
-        </div>
+        </>
+      }
+    >
+      <div class="provider-form">
+        {/* 基础信息：沿用系统设置的 ds-setting-row 单行结构（标题在左、控件在右），展开后也不变形 */}
+        <section class="provider-form-section">
+          <div class="provider-form-section-title">{t('settings.modelFormBasics')}</div>
+          <div class="ds-settings-list">
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.accountSelect')}</span>
+              </div>
+              <div class="ds-setting-control" title={t('settings.inheritAccountCreds')}>
+                {accounts.length === 0 ? (
+                  <span class="field-hint">{t('settings.needAccountFirst')}</span>
+                ) : (
+                  <Select
+                    portal
+                    ariaLabel={t('settings.accountSelect')}
+                    value={account}
+                    options={accountOptions}
+                    onChange={(v) => {
+                      setAccount(v);
+                      setCandidates([]);
+                      capabilityMemoRef.current.clear();
+                      setCapabilities(null);
+                      setFetchStatus(null);
+                      setProbeResult(null);
+                      if (model.trim()) {
+                        void queryCapabilities(model, { accountId: v, force: true });
+                      }
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.providerName')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <input
+                  id={aliasInputId}
+                  class="menu-input"
+                  type="text"
+                  aria-label={t('settings.providerName')}
+                  placeholder="my-deepseek"
+                  value={nameInput}
+                  onInput={(e) => setNameInput((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            </div>
+
+            <div class="ds-setting-row provider-form-row-stack">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.modelId')}</span>
+              </div>
+              <div class="ds-setting-control provider-form-control-stack">
+                {/* 候选下拉锚在输入框上：宽度跟随输入框，展开时覆盖下方内容，不把后面的行顶走 */}
+                <div class="provider-form-combobox" ref={modelWrapRef}>
+                  <div class="provider-form-model-row">
+                    <div class="provider-form-model-field">
+                      <input
+                        id={modelInputId}
+                        class="menu-input provider-form-model-input"
+                        type="text"
+                        aria-label={t('settings.modelId')}
+                        placeholder={t('settings.modelIdPlaceholder')}
+                        value={model}
+                        onFocus={() => setModelMenuOpen(true)}
+                        onInput={(e) => {
+                          setModel((e.target as HTMLInputElement).value);
+                          setModelMenuOpen(true);
+                          setProbeResult(null);
+                          capabilityRequestRef.current += 1;
+                          setCapabilities(null);
+                        }}
+                        onBlur={() => {
+                          if (model.trim()) void queryCapabilities(model);
+                        }}
+                        onKeyDown={(e) => {
+                          if (!modelMenuOpen || filtered.length === 0) return;
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setHighlight((h) => Math.min(h + 1, filtered.length - 1));
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setHighlight((h) => Math.max(h - 1, 0));
+                          } else if (e.key === 'Enter' && filtered[highlight]) {
+                            e.preventDefault();
+                            pickModel(filtered[highlight]!.id);
+                          } else if (e.key === 'Escape') {
+                            setModelMenuOpen(false);
+                          }
+                        }}
+                      />
+                      {modelMenuOpen && filtered.length > 0 && (
+                        <div class="provider-form-model-menu" role="listbox" aria-label={t('settings.modelId')}>
+                          {filtered.slice(0, 80).map((entry, i) => (
+                            <button
+                              key={entry.id}
+                              type="button"
+                              role="option"
+                              aria-selected={entry.id === model}
+                              class={'provider-form-model-option' + (i === highlight ? ' active' : '')}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                pickModel(entry.id);
+                              }}
+                              onMouseEnter={() => setHighlight(i)}
+                            >
+                              <span class="provider-form-model-option-id">{entry.id}</span>
+                              {entry.id === model && <CheckGlyph />}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      class="btn provider-form-icon-btn"
+                      disabled={fetching || !selectedAccount}
+                      title={t('settings.upstreamRefresh')}
+                      aria-label={t('settings.upstreamRefresh')}
+                      onClick={() => void refreshUpstream()}
+                    >
+                      {fetching ? '…' : <RefreshGlyph />}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn provider-form-probe-btn"
+                      disabled={probing || !selectedAccount || !model.trim()}
+                      title={t('settings.probeHint')}
+                      onClick={() => void runProbe()}
+                    >
+                      {probing ? '…' : t('settings.probe')}
+                    </button>
+                  </div>
+                </div>
+                {(fetchStatus || probeResult) && (
+                  <div class="provider-form-status">
+                    {fetchStatus && <span class="field-hint">{fetchStatus}</span>}
+                    {probeResult && (
+                      <span
+                        class={'provider-form-probe-status ' + (probeResult.ok ? 'ok' : 'bad')}
+                        title={probeResult.error || ''}
+                      >
+                        {probeResult.ok ? `OK  ${probeResult.latencyMs} ms` : t('settings.probeFailedShort')}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 输入与输出限制（均支持标准计算机 K/M 预设档位与自由自定义输入） */}
+            <div class="ds-setting-row provider-form-row-stack">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.contextWindowInput')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <ContextWindowControl
+                  value={contextWindow}
+                  onChange={(value) => {
+                    touchedRef.current.contextWindow = true;
+                    setContextWindow(value);
+                  }}
+                />
+              </div>
+            </div>
+
+            <div class="ds-setting-row provider-form-row-stack">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.maxTokensOutput')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <div class="provider-form-token-select">
+                  <Select
+                    portal
+                    ariaLabel={t('settings.maxTokensOutput')}
+                    value={
+                      maxTokens === ''
+                        ? 'custom'
+                        : MAX_OUTPUT_PRESETS.includes(Number(maxTokens))
+                          ? String(maxTokens)
+                          : 'custom'
+                    }
+                    options={[
+                      ...MAX_OUTPUT_PRESETS.map((v) => ({
+                        value: String(v),
+                        label: fmtMaxTokens(v),
+                      })),
+                      { value: 'custom', label: t('settings.customTokens') },
+                    ]}
+                    onChange={(v) => {
+                      touchedRef.current.maxTokens = true;
+                      if (v === 'custom') {
+                        if (maxTokens === '' || MAX_OUTPUT_PRESETS.includes(Number(maxTokens))) {
+                          setMaxTokens(65536);
+                        }
+                      } else {
+                        setMaxTokens(Number(v));
+                      }
+                    }}
+                  />
+                </div>
+                <input
+                  type="number"
+                  class="menu-input provider-form-token-input"
+                  aria-label={t('settings.customTokens')}
+                  min="1"
+                  step="1"
+                  placeholder="Tokens"
+                  value={maxTokens}
+                  onInput={(e) => {
+                    touchedRef.current.maxTokens = true;
+                    const val = parseInt((e.target as HTMLInputElement).value, 10);
+                    setMaxTokens(isNaN(val) || val <= 0 ? '' : val);
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 能力与思考：布尔项统一用系统设置的 ds-switch，思考参数缩进挂在「思考模型」下 */}
+        <section class="provider-form-section">
+          <div class="provider-form-section-title">{t('settings.modelFormCapabilities')}</div>
+          <div class="ds-settings-list">
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.setAsDefault')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <label class="ds-switch">
+                  <input
+                    type="checkbox"
+                    class="ds-switch-input"
+                    aria-label={t('settings.setAsDefault')}
+                    checked={setDefault}
+                    disabled={editing?.is_default}
+                    onChange={(e) => setSetDefault((e.target as HTMLInputElement).checked)}
+                  />
+                  <span class="ds-switch-track" aria-hidden="true">
+                    <span class="ds-switch-thumb" />
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.supportsVision')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <label class="ds-switch">
+                  <input
+                    type="checkbox"
+                    class="ds-switch-input"
+                    aria-label={t('settings.supportsVision')}
+                    checked={supportsVision}
+                    onChange={(e) => {
+                      touchedRef.current.supportsVision = true;
+                      setSupportsVision((e.target as HTMLInputElement).checked);
+                    }}
+                  />
+                  <span class="ds-switch-track" aria-hidden="true">
+                    <span class="ds-switch-thumb" />
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.reasoningModel')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <label class="ds-switch">
+                  <input
+                    type="checkbox"
+                    class="ds-switch-input"
+                    aria-label={t('settings.reasoningModel')}
+                    checked={reasoningModel}
+                    onChange={(e) => {
+                      touchedRef.current.reasoningModel = true;
+                      const next = (e.target as HTMLInputElement).checked;
+                      setReasoningModel(next);
+                      if (next && !touchedRef.current.reasoningHistory) {
+                        setReasoningHistory('exclude');
+                      }
+                    }}
+                  />
+                  <span class="ds-switch-track" aria-hidden="true">
+                    <span class="ds-switch-thumb" />
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {reasoningModel && (
+              <>
+                <div class="ds-setting-row provider-form-subrow">
+                  <div class="ds-setting-info">
+                    <span class="ds-setting-title">{t('settings.reasoningEffort')}</span>
+                  </div>
+                  <div class="ds-setting-control">
+                    <div class="provider-form-effort-select">
+                      <Select
+                        portal
+                        ariaLabel={t('settings.reasoningEffort')}
+                        value={reasoningEffort}
+                        options={reasoningEffortOptions}
+                        onChange={(v) => {
+                          setReasoningEffort(v);
+                          if (v === 'off') {
+                            setBudgetEnabled(false);
+                            setThinkingBudget('');
+                            setBudgetDraft('');
+                            setBudgetEditing(false);
+                          } else if (budgetEnabled) {
+                            const nextBudget = DEFAULT_THINKING_BUDGETS[v] || 16384;
+                            setThinkingBudget(nextBudget);
+                            setBudgetDraft(String(nextBudget));
+                            setBudgetEditing(false);
+                          }
+                        }}
+                      />
+                    </div>
+                    {reasoningEffort && reasoningEffort !== 'off' && (
+                      budgetEditing ? (
+                        <span class="reasoning-budget-editing">
+                          <input
+                            ref={budgetInputRef}
+                            type="text"
+                            inputMode="numeric"
+                            class="reasoning-budget-inline-input"
+                            aria-label={t('settings.customBudget')}
+                            placeholder="16384"
+                            value={budgetDraft}
+                            onInput={(e) =>
+                              setBudgetDraft(
+                                (e.target as HTMLInputElement).value.replace(/[^\d]/g, '').slice(0, 7),
+                              )
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                commitBudgetEdit();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                cancelBudgetEdit();
+                              }
+                            }}
+                            onBlur={commitBudgetEdit}
+                          />
+                          <span class="reasoning-budget-unit" aria-hidden="true">tokens</span>
+                        </span>
+                      ) : budgetEnabled && typeof thinkingBudget === 'number' && thinkingBudget > 0 ? (
+                        <button
+                          type="button"
+                          class="effort-budget-capsule-btn is-custom-value"
+                          onClick={startBudgetEdit}
+                          title={t('settings.customBudget')}
+                        >
+                          <span class="budget-btn-check">✓</span>
+                          <span class="reasoning-budget-value">{thinkingBudget.toLocaleString()}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          class="effort-budget-capsule-btn"
+                          onClick={startBudgetEdit}
+                        >
+                          <span class="budget-btn-check">+</span>
+                          <span>{t('settings.customBudget')}</span>
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                <div class="ds-setting-row provider-form-subrow">
+                  <div class="ds-setting-info">
+                    <span class="ds-setting-title">{t('settings.historyInclude')}</span>
+                  </div>
+                  <div class="ds-setting-control">
+                    <label class="ds-switch">
+                      <input
+                        type="checkbox"
+                        class="ds-switch-input"
+                        aria-label={t('settings.historyInclude')}
+                        checked={reasoningHistory === 'include'}
+                        onChange={(e) => {
+                          setReasoningHistory((e.target as HTMLInputElement).checked ? 'include' : 'exclude');
+                          touchedRef.current.reasoningHistory = true;
+                        }}
+                      />
+                      <span class="ds-switch-track" aria-hidden="true">
+                        <span class="ds-switch-thumb" />
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                {recommendedReasoningLevels && (
+                  <div class="ds-setting-row provider-form-subrow provider-form-hint-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-desc">
+                        {useFullReasoningLevels
+                          ? t('settings.reasoningLevelsBuiltinHint')
+                          : t('settings.reasoningLevelsRecommendedHint')}
+                      </span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <button
+                        type="button"
+                        class="reasoning-levels-tag-btn"
+                        onClick={() => setUseFullReasoningLevels((v) => !v)}
+                      >
+                        {useFullReasoningLevels
+                          ? t('settings.useRecommendedReasoningLevels')
+                          : t('settings.useFullReasoningLevels')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+
+        {error && (
+          <div class="modal-error">
+            {(isEdit ? t('settings.updateFailed') : t('settings.addFailed'))}: {error}
+          </div>
+        )}
       </div>
     </SettingsModal>
   );

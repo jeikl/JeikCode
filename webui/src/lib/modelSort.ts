@@ -63,6 +63,38 @@ export function sortModelsForDisplay<T extends ActivitySortable>(
   });
 }
 
+/**
+ * 管理面板专用的稳定排序：只按名称，忽略默认标记与活跃时间。
+ * 模型配置面板里的「设为默认 / 最近使用」不能改变分组与模型的先后，
+ * 否则每次激活都会让整组跳到顶部、原来的分组被挤出视野。
+ */
+export function compareLabelOrder(aLabel: string, bLabel: string): number {
+  return (
+    aLabel.localeCompare(bLabel, undefined, { numeric: true, sensitivity: 'base' })
+    || aLabel.localeCompare(bLabel)
+  );
+}
+
+/** 对单个提供商内部的模型做稳定排序：展示名优先，同名时按配置键兜底。 */
+export function sortModelsByLabel<T>(
+  models: readonly T[],
+  getKey: (m: T) => string,
+  getLabel: (m: T) => string,
+): T[] {
+  return [...models].sort((a, b) => {
+    const byLabel = compareLabelOrder(getLabel(a), getLabel(b));
+    return byLabel !== 0 ? byLabel : compareLabelOrder(getKey(a), getKey(b));
+  });
+}
+
+/** 对提供商分组做稳定排序：只按账号 id，与默认模型和活跃时间无关。 */
+export function sortProviderGroupsByAccountId<
+  A extends ActivitySortable & { id: string },
+  M extends ActivitySortable,
+>(groups: readonly ProviderAccountGroup<A, M>[]): ProviderAccountGroup<A, M>[] {
+  return [...groups].sort((a, b) => compareLabelOrder(a.account.id, b.account.id));
+}
+
 /** 对提供商分组列表排序：选中模型的提供商优先 → 最近活跃 → 最近添加 → 名称字母序。 */
 export function sortProviderGroups<
   A extends ActivitySortable & { id: string },
