@@ -753,6 +753,8 @@ async fn dispatch_schedule_task_inner(
         session_title: Some(session_title),
         is_scheduled: true,
         session_request_params: Default::default(),
+        reasoning_effort: None,
+        thinking_budget: None,
     };
 
     let admitted = admit_chat_turn(state, chat_req, ChatAdmissionMode::RejectIfBusy, None)

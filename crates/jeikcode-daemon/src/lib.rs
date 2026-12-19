@@ -18061,6 +18061,12 @@ pub struct ChatRequest {
     /// 落地页新建会话首轮携带的临时请求参数覆盖（随新建会话一并写入 `<id>.request.json`）
     #[serde(default)]
     pub session_request_params: std::collections::HashMap<String, SessionRequestParamSeed>,
+    /// 落地页新建会话首轮携带的思考强度覆盖（仅对新会话落盘为会话级 meta）
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// 落地页新建会话首轮携带的思考预算（配合 `reasoning_effort` 落盘为会话级 meta）
+    #[serde(default)]
+    pub thinking_budget: Option<u32>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -23093,6 +23099,20 @@ fn promote_first_turn_default_model(provider_name: &str) {
     }
 }
 
+/// 归一化落地页首条消息携带的思考强度，与 `live_reasoning_effort` 的会话级语义一致。
+fn normalize_new_session_draft_effort(
+    effort: Option<&str>,
+    budget: Option<u32>,
+) -> (Option<String>, Option<u32>) {
+    let raw = effort.map(str::trim).filter(|value| !value.is_empty());
+    let lower = raw.map(|value| value.to_ascii_lowercase());
+    match lower.as_deref() {
+        Some("default") | None => (None, None),
+        Some("off") | Some("none") => (Some("off".to_string()), None),
+        Some(_) => (raw.map(str::to_string), budget),
+    }
+}
+
 pub(crate) async fn process_chat_request(
     req: ChatRequest,
     event_tx: mpsc::UnboundedSender<ChatEvent>,
@@ -23212,6 +23232,15 @@ pub(crate) async fn process_chat_request(
     active_chats
         .bind_session(&operation_id, &session_id)
         .await?;
+    if is_new_session && (req.reasoning_effort.is_some() || req.thinking_budget.is_some()) {
+        // 落地页尚无 session id：首轮提交把选中的思考强度写入草稿槽，
+        // 随 `publish_chat_session_assignment` 落盘为新会话 meta，避免发完消息后回退默认。
+        let (effort, budget) = normalize_new_session_draft_effort(
+            req.reasoning_effort.as_deref(),
+            req.thinking_budget,
+        );
+        crate::native_live::set_session_draft_effort(session_id.clone(), effort, budget);
+    }
     let initial_preferred = if is_new_session {
         crate::native_live::take_session_draft_provider(&session_id)
             .or_else(|| Some(provider_name.clone()))
@@ -34015,6 +34044,56 @@ mod tests {
     }
 
     #[test]
+    fn new_chat_assignment_persists_first_prompt_draft_effort() {
+        let home = ScopedChatHome::new();
+        let working_dir = home._dir.path().join("project");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let session_id = "44444444-4444-4444-8444-444444444444";
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+
+        let (effort, budget) = normalize_new_session_draft_effort(Some("max"), Some(16384));
+        crate::native_live::set_session_draft_effort(session_id.to_string(), effort, budget);
+        publish_chat_session_assignment(
+            &working_dir,
+            session_id,
+            true,
+            &event_tx,
+            None,
+            Some("123"),
+            None,
+            Some(crate::approval_mode::ApprovalMode::Build),
+            false,
+        )
+        .unwrap();
+
+        let meta = NativeSessionManager::for_project(&working_dir)
+            .read_meta(session_id)
+            .unwrap();
+        assert_eq!(meta.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(meta.thinking_budget, Some(16384));
+    }
+
+    #[test]
+    fn first_prompt_draft_effort_normalizes_off_and_default() {
+        assert_eq!(
+            normalize_new_session_draft_effort(Some("max"), Some(4096)),
+            (Some("max".to_string()), Some(4096))
+        );
+        assert_eq!(
+            normalize_new_session_draft_effort(Some("off"), Some(4096)),
+            (Some("off".to_string()), None)
+        );
+        assert_eq!(
+            normalize_new_session_draft_effort(Some("default"), Some(4096)),
+            (None, None)
+        );
+        assert_eq!(
+            normalize_new_session_draft_effort(None, Some(4096)),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn new_chat_assignment_seeds_provisional_title_when_no_title_given() {
         let home = ScopedChatHome::new();
         let working_dir = home._dir.path().join("project");
@@ -34643,6 +34722,8 @@ mod tests {
             session_title: None,
             is_scheduled: false,
             session_request_params: Default::default(),
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         let first = chat_stream(
@@ -34698,6 +34779,8 @@ mod tests {
                 session_title: None,
                 is_scheduled: false,
                 session_request_params: Default::default(),
+                reasoning_effort: None,
+                thinking_budget: None,
             }),
         )
         .await
@@ -35587,6 +35670,8 @@ mod tests {
                 session_title: None,
                 is_scheduled: false,
                 session_request_params: Default::default(),
+                reasoning_effort: None,
+                thinking_budget: None,
             },
             event_tx,
             admission.cancellation,
@@ -37076,6 +37161,8 @@ mod tests {
                 session_title: None,
                 is_scheduled: false,
                 session_request_params: Default::default(),
+                reasoning_effort: None,
+                thinking_budget: None,
             },
             event_tx,
             admission.cancellation,

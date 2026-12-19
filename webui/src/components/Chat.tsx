@@ -89,6 +89,7 @@ import { pullSession } from '../lib/sessionPull';
 import { InlineBubbleEditor } from './InlineBubbleEditor';
 import {
   applyDraftSessionRequestPatch,
+  buildChatPromptEffortSeed,
   buildChatPromptSessionRequestSeed,
   buildDraftSessionRequestParamsMap,
   type DraftSessionRequestOverrides,
@@ -13686,6 +13687,10 @@ export function Chat({
       const draftRequestSeed = rawDraftRequestOverrides
         ? buildChatPromptSessionRequestSeed(rawDraftRequestOverrides)
         : undefined;
+      // 落地页尚无 session id：思考强度/预算随首条消息带给后端，落盘为新会话 meta。
+      const draftEffortSeed = !turnOwnerSid
+        ? buildChatPromptEffortSeed(sessionEffort, sessionBudget)
+        : undefined;
       const body = {
         message: text,
         ...(opts?.contextReferences?.length ? { context_references: opts.contextReferences } : {}),
@@ -13696,6 +13701,12 @@ export function Chat({
         ...(images.length ? { images } : {}),
         approval_mode: approvalMode,
         ...(draftRequestSeed ? { session_request_params: draftRequestSeed } : {}),
+        ...(draftEffortSeed?.reasoning_effort
+          ? { reasoning_effort: draftEffortSeed.reasoning_effort }
+          : {}),
+        ...(draftEffortSeed?.thinking_budget
+          ? { thinking_budget: draftEffortSeed.thinking_budget }
+          : {}),
       };
 
       const ack = await postChatPrompt(body, controller.signal);
@@ -13712,6 +13723,21 @@ export function Chat({
           }
         }
         draftRequestOverridesRef.current = {};
+      }
+      if (!turnOwnerSid && effectiveSid && sessionEffort !== undefined) {
+        // 首轮提交已把草稿强度写入新会话 meta；同步写入会话缓存，避免视图快照到达前回退为 Default。
+        const budget = sessionBudget ?? null;
+        effortCacheRef.current.set(effectiveSid, { effort: sessionEffort, budget });
+        const hash =
+          activeSession?.project_hash ||
+          projectHashBySessionRef.current.get(effectiveSid) ||
+          viewedProjectHashRef.current;
+        if (hash) {
+          updateSessionCacheMeta(hash, effectiveSid, {
+            reasoningEffort: sessionEffort,
+            thinkingBudget: budget,
+          });
+        }
       }
       if (effectiveSid && effectiveSid !== turnOwnerSid) {
         rollbackBoundPerf = modelPerfStore.beginTurn(effectiveSid);
@@ -17078,6 +17104,7 @@ export function Chat({
             sessionId={sessionId ?? activeIdRef.current}
             sessionEffort={sessionEffort}
             sessionBudget={sessionBudget}
+            localDraftEffort={!sessionId && !activeIdRef.current}
             sessionRequestParams={sessionRequestParams}
             onSessionRequestParamsChange={changeSessionRequestParams}
             onEffortChange={(effort, budget) =>

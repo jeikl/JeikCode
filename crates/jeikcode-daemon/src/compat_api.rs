@@ -1025,6 +1025,8 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         session_title: Some(session_key_raw.clone()),
         is_scheduled: false,
         session_request_params: Default::default(),
+        reasoning_effort: None,
+        thinking_budget: None,
     };
 
     let occupancy = format!("compat-user:{session_key_raw}");

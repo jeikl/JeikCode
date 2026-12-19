@@ -1095,6 +1095,10 @@ export interface StreamChatBody {
   images?: ImageData[];
   approval_mode?: ApprovalMode;
   session_request_params?: Record<string, SessionRequestParamSeed>;
+  /** 落地页新建会话首轮携带的思考强度（仅写入新会话 meta，不改写 provider 全局默认）。 */
+  reasoning_effort?: string | null;
+  /** 落地页新建会话首轮携带的思考预算（配合 reasoning_effort 使用）。 */
+  thinking_budget?: number | null;
 }
 
 export interface PromptAck {

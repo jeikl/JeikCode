@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyDraftSessionRequestPatch,
+  buildChatPromptEffortSeed,
   buildChatPromptSessionRequestSeed,
   buildDraftSessionRequestParamsMap,
   resolveDraftSessionRequestParams,
@@ -69,6 +70,17 @@ test('draft session request params apply sparse overrides, clear cleanly, and se
 
   drafts = applyDraftSessionRequestPatch(drafts, modelA, { clear_context_window: true });
   assert.equal(drafts['group/auto1'], undefined);
+});
+
+test('draft chat effort seed carries explicit effort/budget and omits inherit default', () => {
+  assert.equal(buildChatPromptEffortSeed(undefined, undefined), undefined);
+  assert.equal(buildChatPromptEffortSeed(null, null), undefined);
+  assert.deepEqual(buildChatPromptEffortSeed('max', null), { reasoning_effort: 'max' });
+  assert.deepEqual(buildChatPromptEffortSeed('high', 16384), {
+    reasoning_effort: 'high',
+    thinking_budget: 16384,
+  });
+  assert.deepEqual(buildChatPromptEffortSeed('off', null), { reasoning_effort: 'off' });
 });
 
 test('draft override drops automatically when configured wire model id changes', () => {

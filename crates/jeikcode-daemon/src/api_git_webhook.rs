@@ -556,6 +556,8 @@ pub(crate) async fn execute_git_workflow(
         )),
         is_scheduled: false,
         session_request_params: Default::default(),
+        reasoning_effort: None,
+        thinking_budget: None,
     };
 
     // 6. Shared admission: same identity, input-log and display rows as /chat.

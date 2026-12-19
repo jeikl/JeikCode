@@ -112,6 +112,7 @@ export function ModelSelector({
   sessionId,
   sessionEffort,
   sessionBudget,
+  localDraftEffort = false,
   onEffortChange,
   sessionRequestParams,
   onSessionRequestParamsChange,
@@ -129,6 +130,8 @@ export function ModelSelector({
   sessionEffort?: string | null;
   /** This session's own thinking budget; `undefined` inherits the provider default. */
   sessionBudget?: number | null;
+  /** 落地页草稿会话尚无 session id：仅本地暂存强度/预算，随首条消息提交并写入新会话 meta，不修改 provider 全局默认。 */
+  localDraftEffort?: boolean;
   /** Mirror a local effort choice into the per-session cache (survives view switches). */
   onEffortChange?: (effort: string | null, budget: number | null) => void;
   /** Complete effective request params for this session, keyed by provider selection. */
@@ -794,7 +797,7 @@ export function ModelSelector({
       lvl === 'off' || lvl === null || clearBudget ? null : (budgetVal ?? activeBudget ?? null),
     );
 
-    if (current) {
+    if (current && !localDraftEffort) {
       void postLiveReasoningEffort(
         lvl,
         current.provider,

@@ -84,6 +84,30 @@ export function buildDraftSessionRequestParamsMap(
   return out;
 }
 
+export interface ChatPromptEffortSeed {
+  reasoning_effort?: string;
+  thinking_budget?: number;
+}
+
+/**
+ * 序列化落地页首条消息附带的思考强度/预算；未显式选择时返回 `undefined`。
+ * 后端仅对新会话写入 meta，避免覆盖 provider 全局默认。
+ */
+export function buildChatPromptEffortSeed(
+  effort: string | null | undefined,
+  budget: number | null | undefined,
+): ChatPromptEffortSeed | undefined {
+  const seed: ChatPromptEffortSeed = {};
+  const trimmed = typeof effort === 'string' ? effort.trim() : '';
+  if (trimmed) {
+    seed.reasoning_effort = trimmed;
+  }
+  if (typeof budget === 'number' && Number.isFinite(budget) && budget > 0) {
+    seed.thinking_budget = Math.floor(budget);
+  }
+  return Object.keys(seed).length > 0 ? seed : undefined;
+}
+
 /**
  * 序列化首次发送消息时附带给后端的落地页临时请求参数；无显式覆盖时返回 `undefined`。
  */
