@@ -1082,9 +1082,26 @@ pub async fn compact_snapshot_with_context(
         .metrics
         .as_ref()
         .and_then(|metrics| metrics.fold_reason);
+    let history_before_est =
+        jeikcode_kernel::message::estimate_history_tokens(&conversation.messages) as usize;
     let mutation = snapshot_mutation(&conversation, &plan);
     let report = conversation.apply_plan(plan, floor);
-    let mut outcome = CompactionOutcome::from_kernel(
+    let history_after_est = conversation
+        .compaction_baseline_tokens
+        .map(|tokens| tokens as usize)
+        .unwrap_or_else(|| {
+            jeikcode_kernel::message::estimate_history_tokens(&conversation.messages) as usize
+        });
+    let estimated_tokens_after = report.committed.then(|| {
+        jeikcode_kernel::message::estimate_post_compaction_prompt_tokens(
+            used_tokens as usize,
+            history_before_est,
+            history_after_est,
+            report.bytes_before,
+            report.bytes_after,
+        )
+    });
+    let mut outcome = CompactionOutcome::from_kernel_with_after(
         trigger,
         report.epoch_after,
         report.removed,
@@ -1092,6 +1109,7 @@ pub async fn compact_snapshot_with_context(
         report.bytes_after,
         report.committed,
         Some(used_tokens as usize).filter(|tokens| *tokens > 0),
+        estimated_tokens_after,
     );
     outcome.fold_reason = fold_reason;
     let mutation = if report.committed {
@@ -1140,11 +1158,36 @@ impl CompactionOutcome {
         committed: bool,
         observed_tokens_before: Option<usize>,
     ) -> Self {
+        Self::from_kernel_with_after(
+            trigger,
+            epoch,
+            removed_messages,
+            bytes_before,
+            bytes_after,
+            committed,
+            observed_tokens_before,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_kernel_with_after(
+        trigger: CompactTrigger,
+        epoch: u64,
+        removed_messages: usize,
+        bytes_before: usize,
+        bytes_after: usize,
+        committed: bool,
+        observed_tokens_before: Option<usize>,
+        estimated_tokens_after: Option<usize>,
+    ) -> Self {
         let estimated_tokens_before = observed_tokens_before
             .filter(|tokens| *tokens > 0)
             .unwrap_or(bytes_before / 4);
-        let estimated_tokens_after =
-            estimate_after_tokens(estimated_tokens_before, bytes_before, bytes_after);
+        let estimated_tokens_after = estimated_tokens_after.unwrap_or_else(|| {
+            estimate_after_tokens(estimated_tokens_before, bytes_before, bytes_after)
+        });
 
         Self {
             trigger,
@@ -8289,12 +8332,13 @@ fn handle_compaction_event(
             removed,
             bytes_before,
             bytes_after,
+            estimated_tokens_after,
             committed,
             snapshot,
             metrics,
         } => {
             compactions.finished(&trigger);
-            let mut outcome = CompactionOutcome::from_kernel(
+            let mut outcome = CompactionOutcome::from_kernel_with_after(
                 trigger,
                 epoch,
                 removed,
@@ -8302,6 +8346,7 @@ fn handle_compaction_event(
                 bytes_after,
                 committed,
                 *observed_tokens,
+                estimated_tokens_after,
             );
             outcome.fold_reason = metrics.and_then(|metrics| metrics.fold_reason);
             outcome.committed_snapshot = snapshot.map(Arc::new);
@@ -8906,6 +8951,7 @@ pub fn noop_agent_handle() -> AgentHandle {
                         removed: 0,
                         bytes_before: 0,
                         bytes_after: 0,
+                        estimated_tokens_after: None,
                         committed: false,
                         snapshot: None,
                         metrics: None,
@@ -11135,6 +11181,7 @@ mod tests {
                                     removed: 2,
                                     bytes_before: 100,
                                     bytes_after: 50,
+                                    estimated_tokens_after: None,
                                     committed: true,
                                     snapshot: compacted_snapshot.take(),
                                     metrics: None,
@@ -11285,6 +11332,7 @@ mod tests {
                 removed: 4,
                 bytes_before: 400,
                 bytes_after: 100,
+                estimated_tokens_after: None,
                 committed: true,
                 snapshot: Some(committed_snapshot.clone()),
                 metrics: None,
@@ -15969,6 +16017,7 @@ anchored summary
                 removed: 4,
                 bytes_before: 400,
                 bytes_after: 100,
+                estimated_tokens_after: None,
                 committed: true,
                 snapshot: Some(SessionSnapshot::new(vec![])),
                 metrics: None,

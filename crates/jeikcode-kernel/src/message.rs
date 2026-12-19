@@ -905,6 +905,35 @@ pub fn estimate_history_tokens(messages: &[Message]) -> u32 {
         .fold(0u32, |acc, t| acc.saturating_add(t))
 }
 
+/// Estimate the prompt size right after compaction while preserving the fixed
+/// non-history prompt overhead (tool definitions / provider scaffolding):
+/// `fixed = measured_prompt_before - estimated_history_before`,
+/// `after = fixed + estimated_history_after`.
+///
+/// Falls back to byte-ratio scaling when no provider-measured prompt or history
+/// baseline is available.
+pub fn estimate_post_compaction_prompt_tokens(
+    measured_prompt_before: usize,
+    history_before_est: usize,
+    history_after_est: usize,
+    bytes_before: usize,
+    bytes_after: usize,
+) -> usize {
+    if measured_prompt_before > 0 && history_before_est > 0 {
+        let fixed = measured_prompt_before.saturating_sub(history_before_est);
+        return fixed.saturating_add(history_after_est);
+    }
+    let before = if measured_prompt_before > 0 {
+        measured_prompt_before
+    } else {
+        bytes_before / 4
+    };
+    if bytes_before == 0 {
+        return measured_prompt_before;
+    }
+    ((before as u128 * bytes_after as u128) / bytes_before as u128) as usize
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub messages: Vec<Message>,
@@ -3993,5 +4022,28 @@ mod tests {
         assert_eq!(win2, 262_000);
         assert_eq!(total2, expected_full);
         assert!(total2 < 180_000);
+    }
+}
+
+#[cfg(test)]
+mod post_compaction_estimate_tests {
+    use super::estimate_post_compaction_prompt_tokens;
+
+    #[test]
+    fn preserves_fixed_non_history_overhead() {
+        // measured 100k, history estimate before/after 80k/20k => fixed 20k
+        // corrected post-compaction prompt = 20k fixed + 20k history = 40k.
+        assert_eq!(
+            estimate_post_compaction_prompt_tokens(100_000, 80_000, 20_000, 400_000, 80_000),
+            40_000
+        );
+    }
+
+    #[test]
+    fn falls_back_to_byte_ratio_without_anchor() {
+        assert_eq!(
+            estimate_post_compaction_prompt_tokens(0, 0, 0, 40_000, 20_000),
+            5_000
+        );
     }
 }

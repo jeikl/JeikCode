@@ -2692,6 +2692,7 @@ impl RunningAgent {
                 .unwrap_or(ctx_window)
         };
         let wire_messages = convo.model_history();
+        let history_before_est = crate::message::estimate_history_tokens(&convo.messages) as usize;
         let tool_defs = self.tools.defs();
         let effective_options = pinned
             .chat_options
@@ -2822,12 +2823,19 @@ impl RunningAgent {
             } else {
                 (report.bytes_before / 4).max(1)
             };
-            let est_after = if report.bytes_before > 0 {
-                ((est_before as f64) * (report.bytes_after as f64 / report.bytes_before as f64))
-                    .round() as usize
-            } else {
-                0
-            };
+            let history_after_est = convo
+                .compaction_baseline_tokens
+                .map(|tokens| tokens as usize)
+                .unwrap_or_else(|| {
+                    crate::message::estimate_history_tokens(&convo.messages) as usize
+                });
+            let est_after = crate::message::estimate_post_compaction_prompt_tokens(
+                used_tokens as usize,
+                history_before_est,
+                history_after_est,
+                report.bytes_before,
+                report.bytes_after,
+            );
             let event_id = format!("compact:epoch:{}", report.epoch_after);
             let fold_reason = plan_metrics.as_ref().and_then(|m| m.fold_reason);
             let notice = SystemNotice {
@@ -2851,12 +2859,30 @@ impl RunningAgent {
             self.hooks.post_compaction(&report, &notice, ctx).await;
             post_compact_notice = Some(notice);
         }
+        let compacted_prompt_tokens = if report.committed {
+            let history_after_est = convo
+                .compaction_baseline_tokens
+                .map(|tokens| tokens as usize)
+                .unwrap_or_else(|| {
+                    crate::message::estimate_history_tokens(&convo.messages) as usize
+                });
+            Some(crate::message::estimate_post_compaction_prompt_tokens(
+                used_tokens as usize,
+                history_before_est,
+                history_after_est,
+                report.bytes_before,
+                report.bytes_after,
+            ))
+        } else {
+            None
+        };
         self.rt.emit(AgentEvent::Compacted {
             trigger: trigger_for_event,
             epoch: report.epoch_after,
             removed: report.removed,
             bytes_before: report.bytes_before,
             bytes_after: report.bytes_after,
+            estimated_tokens_after: compacted_prompt_tokens,
             committed: report.committed,
             snapshot,
             metrics: plan_metrics,

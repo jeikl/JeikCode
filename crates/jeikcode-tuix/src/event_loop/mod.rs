@@ -18350,23 +18350,6 @@ fn system_event_ownership_suffix(
         suffix.push_str(" · ");
         suffix.push_str(&label);
     }
-    let reason = task
-        .reason_detail
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            task.reason_code
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    if let Some(detail) = reason {
-        suffix.push_str(" · ");
-        suffix.push_str(&crate::i18n::t(crate::i18n::Msg::SystemEventReason {
-            detail,
-        }));
-    }
     suffix
 }
 

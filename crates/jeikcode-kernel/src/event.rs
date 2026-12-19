@@ -497,6 +497,11 @@ pub enum AgentEvent {
         removed: usize,
         bytes_before: usize,
         bytes_after: usize,
+        /// Prompt size after compaction preserving the fixed non-history
+        /// (tool-definition/provider) overhead. Present when measured/computed
+        /// on commit; runtime drivers use it for the instantaneous footer gauge.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_tokens_after: Option<usize>,
         committed: bool,
         /// Exact post-compaction working set. Present for a committed manual
         /// compaction so driver-owned session mirrors can persist the same bytes
