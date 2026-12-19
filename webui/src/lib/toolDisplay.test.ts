@@ -762,6 +762,24 @@ test('isWritingTool identifies filesystem mutations and filters out git diff rea
   assert.equal(isWritingTool('bash', JSON.stringify({ command: 'git checkout -- src/a.rs' })), true);
 });
 
+test('read-only git redirects and cached diffstat do not leak folded write stats', () => {
+  assert.equal(
+    isWritingTool('bash', JSON.stringify({ command: 'git show HEAD:src/a.rs > F:/temp/a.rs' })),
+    false,
+  );
+  assert.equal(
+    isWritingTool('bash', JSON.stringify({ command: 'git apply --cached F:/temp/a.patch' })),
+    false,
+  );
+  const compound = JSON.stringify({
+    command:
+      'git show HEAD:src/a.rs > F:/temp/a.rs && diff -u a.rs b.rs > F:/temp/a.patch; git apply --cached F:/temp/a.patch && git diff --cached --stat',
+  });
+  const output = ' 1 file changed, 27334 insertions(+), 27368 deletions(-)';
+  assert.equal(computeToolDiffStats('bash', output, compound), null);
+  assert.equal(computeToolDiffStats('bash', output, JSON.stringify({ command: 'git apply patch.diff' }), undefined)?.additions, 27334);
+});
+
 test('git commit/status diffstat output stays in expanded block without folded-row stats', () => {
   const commitOutput = [
     '[beta cb461447] fix(compaction): disable warm-chat tier-1 pre-folding',

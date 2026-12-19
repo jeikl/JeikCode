@@ -1031,6 +1031,38 @@ test('folded process summary ignores git commit/read-only diffstat output', () =
   assert.equal(turn.turnSummary?.toolCount, 2);
 });
 
+test('folded process summary ignores read-only git show/diff --stat chained with temp writes', () => {
+  const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '暂存补丁' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        {
+          kind: 'tool',
+          tool: {
+            id: 'g1',
+            name: 'bash',
+            args: JSON.stringify({
+              command:
+                'git show HEAD:src/a.rs > F:/temp/a.rs && diff -u a.rs b.rs > F:/temp/a.patch; git apply --cached F:/temp/a.patch && git diff --cached --stat',
+            }),
+            status: 'done',
+            output: ' 1 file changed, 27334 insertions(+), 27368 deletions(-)',
+          },
+        },
+      ]),
+      origIdx: 1,
+    },
+  ];
+  const projected = projectTimelineForKeyDetails(msgs, { busy: false, lastNonSystemIdx: 1 });
+  const turn = projected[1];
+  assert.equal(turn?.kind, 'assistant_turn');
+  if (turn?.kind !== 'assistant_turn') return;
+  assert.equal(turn.processGroups[0]?.summary.additions, 0);
+  assert.equal(turn.processGroups[0]?.summary.deletions, 0);
+  assert.equal(turn.turnSummary?.additions, 0);
+  assert.equal(turn.turnSummary?.deletions, 0);
+});
+
 test('folded process summary ignores git commit diffstat when command removes a temp file', () => {
   const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
     { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '提交并清理临时文件' }] }, origIdx: 0 },

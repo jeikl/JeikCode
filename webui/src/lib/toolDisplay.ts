@@ -313,6 +313,9 @@ export function computeToolDiffStats(
     return null;
   }
   const isShell = name === 'bash' || name === 'run_command';
+  // 只读 Git 检查（diff/show/log/status）经常和写操作拼在同一命令里，
+  // 其 diffstat 输出必须一直留在展开面板，不能污染折叠行统计。
+  if (isShell && shellCommandHasReadOnlyGitInspection(args)) return null;
   const diff = resolveToolDiffPreview(name, output, args);
   if (diff && diff.lines.length > 0) {
     let additions = 0;
@@ -657,7 +660,13 @@ function gitCommandWritesFiles(rest: string[]): boolean {
     }
     const sub = w.toLowerCase();
     const args = rest.slice(i + 1);
-    if (sub === 'apply' || sub === 'restore' || sub === 'mv' || sub === 'rm') return true;
+    if (sub === 'apply') {
+      // Index-only / inspection apply does not modify the working tree.
+      return !args.some((a) =>
+        ['--cached', '--stat', '--numstat', '--check', '--summary'].includes(a),
+      );
+    }
+    if (sub === 'restore' || sub === 'mv' || sub === 'rm') return true;
     if (sub === 'checkout') return args.includes('--');
     return false;
   }
@@ -665,16 +674,41 @@ function gitCommandWritesFiles(rest: string[]): boolean {
 }
 
 function shellSegmentWritesFiles(segment: ShellAuditSegment): boolean {
+  const { command, rest } = shellSegmentCommand(segment);
+  if (command === 'git') {
+    const parsed = gitSegmentSubcommand(rest);
+    // 只读 Git 检查即使把输出重定向到临时文件，也不是工作区内容修改。
+    if (parsed && READ_ONLY_GIT_SUBCOMMANDS.has(parsed.sub)) return false;
+    return gitCommandWritesFiles(rest);
+  }
+  if (command === 'diff') return false;
   if (segment.writesFile) return true;
-  const words = stripShellPrefixes(segment.words);
-  if (words.length === 0) return false;
-  const command = words[0]!.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-  const rest = words.slice(1);
-  if (command === 'git') return gitCommandWritesFiles(rest);
+  if (!command) return false;
   if (command === 'sed') {
     return rest.some((w) => /^-[a-zA-Z]*i/.test(w) || w === '--in-place' || w.startsWith('--in-place='));
   }
   return SHELL_WRITING_COMMANDS.has(command);
+}
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(['diff', 'show', 'log', 'status', 'blame', 'grep']);
+
+function shellSegmentCommand(segment: ShellAuditSegment): { command: string; rest: string[] } {
+  const words = stripShellPrefixes(segment.words);
+  if (words.length === 0) return { command: '', rest: [] };
+  const command = words[0]!.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  return { command, rest: words.slice(1) };
+}
+
+function shellCommandHasReadOnlyGitInspection(args?: string): boolean {
+  if (!args) return false;
+  const cmd = jsonShellCommand(args).trim();
+  if (!cmd) return false;
+  return parseShellAuditSegments(cmd).some((segment) => {
+    const { command, rest } = shellSegmentCommand(segment);
+    if (command !== 'git') return false;
+    const parsed = gitSegmentSubcommand(rest);
+    return parsed !== null && READ_ONLY_GIT_SUBCOMMANDS.has(parsed.sub);
+  });
 }
 
 function gitSegmentSubcommand(rest: string[]): { sub: string; args: string[] } | null {
@@ -708,17 +742,14 @@ function gitSegmentSubcommand(rest: string[]): { sub: string; args: string[] } |
  * Keeps `git commit/add/status/diff/log/show` and temp cleanup out of folded stats.
  */
 function shellSegmentWritesContent(segment: ShellAuditSegment): boolean {
-  if (segment.writesFile) return true;
-  const words = stripShellPrefixes(segment.words);
-  if (words.length === 0) return false;
-  const command = words[0]!.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-  const rest = words.slice(1);
+  const { command, rest } = shellSegmentCommand(segment);
   if (command === 'git') {
     const parsed = gitSegmentSubcommand(rest);
     if (!parsed) return false;
+    if (READ_ONLY_GIT_SUBCOMMANDS.has(parsed.sub)) return false;
     if (parsed.sub === 'apply') {
       return !parsed.args.some((a) =>
-        ['--stat', '--numstat', '--check', '--summary'].includes(a),
+        ['--stat', '--numstat', '--check', '--summary', '--cached'].includes(a),
       );
     }
     return (
@@ -728,6 +759,9 @@ function shellSegmentWritesContent(segment: ShellAuditSegment): boolean {
       (parsed.sub === 'checkout' && parsed.args.includes('--'))
     );
   }
+  if (command === 'diff') return false;
+  if (segment.writesFile) return true;
+  if (!command) return false;
   if (command === 'sed') {
     return rest.some((w) => /^-[a-zA-Z]*i/.test(w) || w === '--in-place' || w.startsWith('--in-place='));
   }
