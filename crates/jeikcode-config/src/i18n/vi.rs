@@ -1475,7 +1475,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::TasksAttachTitle { id } => format!("Tiếp quản tác vụ · {id}").into(),
         Msg::TasksAttachHint => "Enter gửi · Esc quay lại (tiến trình vẫn chạy)".into(),
         Msg::TasksAttachUnavailable => {
-            "Chỉ tác vụ PTY do người dùng tiếp quản mới nhận nhập liệu".into()
+            "Chỉ tác vụ PTY đang chạy mới nhận nhập liệu".into()
         }
         Msg::TasksAttachInputLabel => "Nhập".into(),
         Msg::TasksKillHint { id } => format!("Nhấn k lần nữa để dừng {id}").into(),

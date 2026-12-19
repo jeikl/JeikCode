@@ -1825,7 +1825,7 @@ export const ja: Record<keyof typeof en, string> = {
   'tasks.killHandoffBody': 'このタスクはユーザーに引き継がれており、エージェントは停止できません。続行するとプロセスを終了します。',
   'tasks.killHandoffConfirm': 'タスクを停止',
   'tasks.killHandoffCancel': 'タスクを保持',
-  'tasks.ptyInputPlaceholder': 'ユーザー引継ぎ PTY への入力...',
+  'tasks.ptyInputPlaceholder': 'この PTY への入力...',
   'tasks.ptySend': '送信',
   'tasks.ptySending': '送信中...',
   'tasks.ptySendFailed': '送信失敗',

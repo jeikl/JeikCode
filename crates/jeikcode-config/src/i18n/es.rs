@@ -349,7 +349,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksLogMissing => "Archivo de registro no disponible".into(),
         Msg::TasksAttachTitle { id } => format!("Toma de tarea · {id}").into(),
         Msg::TasksAttachHint => "Enter enviar · Esc volver (el proceso sigue)".into(),
-        Msg::TasksAttachUnavailable => "La entrada de terminal solo está disponible para tareas PTY del usuario".into(),
+        Msg::TasksAttachUnavailable => "La entrada de terminal solo está disponible para tareas PTY en ejecución".into(),
         Msg::TasksAttachInputLabel => "Entrada".into(),
         Msg::TasksKillHint { id } => format!("Pulsa k de nuevo para detener {id}").into(),
         Msg::TasksKillHandoffHint { id } => {

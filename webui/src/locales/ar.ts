@@ -1825,7 +1825,7 @@ export const ar: Record<keyof typeof en, string> = {
   'tasks.killHandoffBody': 'تم تسليم هذه المهمة للمستخدم؛ لا يستطيع الوكيل إيقافها. المتابعة ستُنهي العملية.',
   'tasks.killHandoffConfirm': 'إيقاف المهمة',
   'tasks.killHandoffCancel': 'الإبقاء على المهمة',
-  'tasks.ptyInputPlaceholder': 'اكتب إدخالاً لـ PTY الخاص بالمستخدم...',
+  'tasks.ptyInputPlaceholder': 'اكتب إدخالاً لـ PTY هذا...',
   'tasks.ptySend': 'إرسال',
   'tasks.ptySending': 'جارٍ الإرسال...',
   'tasks.ptySendFailed': 'فشل الإرسال',

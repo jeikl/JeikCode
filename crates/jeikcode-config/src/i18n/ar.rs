@@ -347,7 +347,7 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksLogMissing => "ملف السجل غير متاح".into(),
         Msg::TasksAttachTitle { id } => format!("استلام المهمة · {id}").into(),
         Msg::TasksAttachHint => "Enter إرسال · Esc رجوع (العملية تستمر)".into(),
-        Msg::TasksAttachUnavailable => "إدخال الطرفية متاح فقط لمهام PTY الخاصة بالمستخدم".into(),
+        Msg::TasksAttachUnavailable => "إدخال الطرفية متاح فقط لمهام PTY قيد التشغيل".into(),
         Msg::TasksAttachInputLabel => "الإدخال".into(),
         Msg::TasksKillHint { id } => format!("اضغط k مرة أخرى لإيقاف {id}").into(),
         Msg::TasksKillHandoffHint { id } => {

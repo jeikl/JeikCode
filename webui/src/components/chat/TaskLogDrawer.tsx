@@ -48,7 +48,7 @@ export function TaskLogPanelView({
   const [userInput, setUserInput] = useState('');
   const [inputSending, setInputSending] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
-  const canSendUserInput = task.kind === 'user_handoff' && task.pty === true;
+  const canSendUserInput = task.pty === true;
 
   const nextLineRef = useRef(0);
   const runningRef = useRef(false);

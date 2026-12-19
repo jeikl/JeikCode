@@ -360,7 +360,7 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksLogMissing => "日誌檔案不可用".into(),
         Msg::TasksAttachTitle { id } => format!("任務接管 · {id}").into(),
         Msg::TasksAttachHint => "Enter 傳送 · Esc 返回（程序繼續執行）".into(),
-        Msg::TasksAttachUnavailable => "僅使用者接管的 PTY 任務支援終端輸入".into(),
+        Msg::TasksAttachUnavailable => "僅執行中的 PTY 任務支援終端輸入".into(),
         Msg::TasksAttachInputLabel => "輸入".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 終止 {id}").into(),
         Msg::TasksKillHandoffHint { id } => {

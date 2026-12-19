@@ -1825,7 +1825,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'tasks.killHandoffBody': '此任務已交給使用者接管（handoff），Agent 無法停止；繼續將終止此程序。',
   'tasks.killHandoffConfirm': '停止任務',
   'tasks.killHandoffCancel': '保留任務',
-  'tasks.ptyInputPlaceholder': '輸入要傳送到此使用者接管 PTY 的內容...',
+  'tasks.ptyInputPlaceholder': '輸入要傳送到此 PTY 的內容...',
   'tasks.ptySend': '傳送',
   'tasks.ptySending': '傳送中...',
   'tasks.ptySendFailed': '傳送失敗',

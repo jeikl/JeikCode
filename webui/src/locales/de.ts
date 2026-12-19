@@ -1825,7 +1825,7 @@ export const de: Record<keyof typeof en, string> = {
   'tasks.killHandoffBody': 'Diese Aufgabe wurde an den Benutzer übergeben; der Agent kann sie nicht stoppen. Fortfahren beendet den Prozess.',
   'tasks.killHandoffConfirm': 'Aufgabe stoppen',
   'tasks.killHandoffCancel': 'Aufgabe behalten',
-  'tasks.ptyInputPlaceholder': 'Eingabe für das Benutzer-PTY...',
+  'tasks.ptyInputPlaceholder': 'Eingabe für dieses PTY...',
   'tasks.ptySend': 'Senden',
   'tasks.ptySending': 'Wird gesendet...',
   'tasks.ptySendFailed': 'Senden fehlgeschlagen',

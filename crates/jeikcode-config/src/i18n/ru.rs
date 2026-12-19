@@ -352,7 +352,7 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksLogMissing => "Файл журнала недоступен".into(),
         Msg::TasksAttachTitle { id } => format!("Приём задачи · {id}").into(),
         Msg::TasksAttachHint => "Enter отправить · Esc назад (процесс продолжает работу)".into(),
-        Msg::TasksAttachUnavailable => "Ввод в терминал доступен только для PTY-задач пользователя".into(),
+        Msg::TasksAttachUnavailable => "Ввод в терминал доступен только для запущенных PTY-задач".into(),
         Msg::TasksAttachInputLabel => "Ввод".into(),
         Msg::TasksKillHint { id } => format!("Нажмите k ещё раз, чтобы остановить {id}").into(),
         Msg::TasksKillHandoffHint { id } => {

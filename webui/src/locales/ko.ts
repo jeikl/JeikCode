@@ -1825,7 +1825,7 @@ export const ko: Record<keyof typeof en, string> = {
   'tasks.killHandoffBody': '이 작업은 사용자에게 인계되어 에이전트가 중지할 수 없습니다. 계속하면 프로세스가 종료됩니다.',
   'tasks.killHandoffConfirm': '작업 중지',
   'tasks.killHandoffCancel': '작업 유지',
-  'tasks.ptyInputPlaceholder': '사용자 인계 PTY에 보낼 입력...',
+  'tasks.ptyInputPlaceholder': '이 PTY에 보낼 입력...',
   'tasks.ptySend': '전송',
   'tasks.ptySending': '전송 중...',
   'tasks.ptySendFailed': '전송 실패',

@@ -417,8 +417,7 @@ impl Modal for TasksModal {
                     }
                     KeyCode::Char('t') if len > 0 => {
                         if let Some(task) = state.task_board.get(self.selected) {
-                            if task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff && task.pty
-                            {
+                            if task.pty {
                                 let (lines, missing) = Self::read_log_tail(&task.log_path);
                                 self.view = View::Attach {
                                     task_id: task.task_id.clone(),

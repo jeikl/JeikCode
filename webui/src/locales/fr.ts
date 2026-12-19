@@ -1825,7 +1825,7 @@ export const fr: Record<keyof typeof en, string> = {
   'tasks.killHandoffBody': 'Cette tâche a été remise à l’utilisateur ; l’agent ne peut pas l’arrêter. Continuer terminera le processus.',
   'tasks.killHandoffConfirm': 'Arrêter la tâche',
   'tasks.killHandoffCancel': 'Conserver la tâche',
-  'tasks.ptyInputPlaceholder': 'Saisissez une entrée pour le PTY utilisateur...',
+  'tasks.ptyInputPlaceholder': 'Saisissez une entrée pour ce PTY...',
   'tasks.ptySend': 'Envoyer',
   'tasks.ptySending': 'Envoi...',
   'tasks.ptySendFailed': 'Échec de l’envoi',

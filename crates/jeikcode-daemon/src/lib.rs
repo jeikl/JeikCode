@@ -11244,7 +11244,7 @@ struct TaskInputPayload {
     data: String,
 }
 
-/// POST /tasks/:id/input - send user input only to a user-owned (handoff) PTY task.
+/// POST /tasks/:id/input - send user input to any live persistent PTY task.
 async fn post_session_task_input(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
@@ -11272,12 +11272,12 @@ async fn post_session_task_input(
         )
             .into_response();
     };
-    if live.background_kind() != Some(jeikcode_kernel::tool::TaskKind::UserHandoff) {
+    if live.background_kind().is_none() {
         return (
-            StatusCode::FORBIDDEN,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "user input is only allowed for user_handoff tasks"
+                "error": "task is not in background"
             })),
         )
             .into_response();

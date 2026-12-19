@@ -1825,7 +1825,7 @@ export const ru: Record<keyof typeof en, string> = {
   'tasks.killHandoffBody': 'Эта задача передана пользователю; агент не может её остановить. Продолжение завершит процесс.',
   'tasks.killHandoffConfirm': 'Остановить задачу',
   'tasks.killHandoffCancel': 'Оставить задачу',
-  'tasks.ptyInputPlaceholder': 'Введите данные для PTY пользователя...',
+  'tasks.ptyInputPlaceholder': 'Введите данные для этого PTY...',
   'tasks.ptySend': 'Отправить',
   'tasks.ptySending': 'Отправка...',
   'tasks.ptySendFailed': 'Ошибка отправки',

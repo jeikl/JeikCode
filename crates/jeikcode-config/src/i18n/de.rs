@@ -352,7 +352,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksLogMissing => "Protokolldatei nicht verfügbar".into(),
         Msg::TasksAttachTitle { id } => format!("Aufgabenübernahme · {id}").into(),
         Msg::TasksAttachHint => "Enter senden · Esc zurück (Prozess läuft weiter)".into(),
-        Msg::TasksAttachUnavailable => "Terminale Eingabe ist nur für Benutzer-PTY-Aufgaben verfügbar".into(),
+        Msg::TasksAttachUnavailable => "Terminale Eingabe ist nur für laufende PTY-Aufgaben verfügbar".into(),
         Msg::TasksAttachInputLabel => "Eingabe".into(),
         Msg::TasksKillHint { id } => format!("Erneut k drücken, um {id} zu beenden").into(),
         Msg::TasksKillHandoffHint { id } => {

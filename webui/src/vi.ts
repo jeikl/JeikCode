@@ -1839,7 +1839,7 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'tasks.killHandoffBody': 'Tác vụ này đã được giao cho người dùng tiếp quản; agent không thể dừng. Tiếp tục sẽ kết thúc tiến trình.',
   'tasks.killHandoffConfirm': 'Dừng tác vụ',
   'tasks.killHandoffCancel': 'Giữ tác vụ',
-  'tasks.ptyInputPlaceholder': 'Nhập dữ liệu gửi tới PTY do người dùng tiếp quản...',
+  'tasks.ptyInputPlaceholder': 'Nhập dữ liệu gửi tới PTY này...',
   'tasks.ptySend': 'Gửi',
   'tasks.ptySending': 'Đang gửi...',
   'tasks.ptySendFailed': 'Gửi thất bại',

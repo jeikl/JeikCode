@@ -817,8 +817,8 @@ pub fn active_background_tasks_for_session(session_id: &str) -> Vec<ActiveBackgr
         .unwrap_or_default()
 }
 
-/// Write user input into a user-owned (`run_mode=handoff`) PTY task.
-/// Agent-owned services and non-PTY tasks reject user input.
+/// Write user input into a live persistent PTY task (service or handoff).
+/// Non-PTY tasks reject user input.
 pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String> {
     let target = task_id.trim();
     if target.is_empty() {
@@ -830,14 +830,8 @@ pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String
     let Some((_session_id, _state, live)) = find_session_runtime_owning_task(target) else {
         return Err(format!("task `{target}` not found or not running"));
     };
-    match live.background_kind() {
-        Some(TaskKind::UserHandoff) => {}
-        Some(_) => {
-            return Err(format!(
-                "task `{target}` is agent-owned; user input is only allowed for user_handoff tasks"
-            ))
-        }
-        None => return Err(format!("task `{target}` is not in background")),
+    if live.background_kind().is_none() {
+        return Err(format!("task `{target}` is not in background"));
     }
     let pty = crate::tools::bash_pty::lookup(target)
         .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;

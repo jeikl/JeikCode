@@ -1549,7 +1549,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::TasksAttachTitle { id } => format!("Task takeover · {id}").into(),
         Msg::TasksAttachHint => "Enter send · Esc back (process keeps running)".into(),
         Msg::TasksAttachUnavailable => {
-            "Terminal input is only available for user-handoff PTY tasks".into()
+            "Terminal input is available only for running PTY tasks".into()
         }
         Msg::TasksAttachInputLabel => "Input".into(),
         Msg::TasksKillHint { id } => format!("Press k again to kill {id}").into(),

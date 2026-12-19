@@ -345,7 +345,7 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksLogMissing => "로그 파일을 사용할 수 없습니다".into(),
         Msg::TasksAttachTitle { id } => format!("작업 인계 · {id}").into(),
         Msg::TasksAttachHint => "Enter 전송 · Esc 돌아가기 (프로세스 계속 실행)".into(),
-        Msg::TasksAttachUnavailable => "사용자 인계 PTY 작업만 터미널 입력 가능".into(),
+        Msg::TasksAttachUnavailable => "터미널 입력은 실행 중인 PTY 작업에서만 사용할 수 있습니다".into(),
         Msg::TasksAttachInputLabel => "입력".into(),
         Msg::TasksKillHint { id } => format!("k를 한 번 더 눌러 {id} 종료").into(),
         Msg::TasksKillHandoffHint { id } => {

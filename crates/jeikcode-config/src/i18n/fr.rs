@@ -349,7 +349,7 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksLogMissing => "Fichier journal indisponible".into(),
         Msg::TasksAttachTitle { id } => format!("Prise en main · {id}").into(),
         Msg::TasksAttachHint => "Enter envoyer · Esc retour (le processus continue)".into(),
-        Msg::TasksAttachUnavailable => "La saisie terminal est réservée aux tâches PTY remises à l’utilisateur".into(),
+        Msg::TasksAttachUnavailable => "La saisie terminal est disponible uniquement pour les tâches PTY en cours".into(),
         Msg::TasksAttachInputLabel => "Saisie".into(),
         Msg::TasksKillHint { id } => format!("Appuyez de nouveau sur k pour arrêter {id}").into(),
         Msg::TasksKillHandoffHint { id } => {
