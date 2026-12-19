@@ -3739,6 +3739,7 @@ mod tests {
             hard_limit_secs: 1800,
             started_at_ms: 0,
             pty: false,
+            input_owner: None,
         };
         let mut st = UiState::new();
         st.apply_task_snapshot(vec![
