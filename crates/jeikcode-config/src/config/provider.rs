@@ -1150,10 +1150,7 @@ output_per_million = 0
     #[test]
     fn any_grok_model_gets_four_thinking_gears() {
         for name in ["grok-4.6", "grok-4.5", "x-ai/grok-4", "GROK-beta"] {
-            assert_eq!(
-                default_reasoning_levels_for(name),
-                full_reasoning_levels()
-            );
+            assert_eq!(default_reasoning_levels_for(name), full_reasoning_levels());
             assert_eq!(default_reasoning_effort_for(name).as_deref(), Some("high"));
         }
         let cfg = ProviderConfig {
