@@ -9341,17 +9341,24 @@ export function Chat({
 
     // 2. 将转向消息作为真实普通用户消息发送并追加到会话中，并在其后紧跟新的 assistant 占位
     const foldIntoMessageList = (prev: Message[]): Message[] => {
-      let next = prev.slice();
+      // 幂等折叠：`steered` 帧与全局 `steer_folded` 广播会先后到达；第二次折叠
+      // 若没有任何行变化必须返回原数组，避免触发多余的整表 replace / 滚动交换事务。
+      let next = prev;
+      const ensureCopy = () => {
+        if (next === prev) next = prev.slice();
+        return next;
+      };
       // A pending-input bubble (admitted but not folded) is replaced by the
       // persisted steer row; never leave both on the canvas.
       const pendingIds = new Set<string>();
       for (const inputId of clientInputIds ?? []) if (inputId) pendingIds.add(inputId);
       for (const s of steeredInputs) if (s.messageId) pendingIds.add(s.messageId);
       if (pendingIds.size > 0) {
-        next = next.filter(
+        const filtered = next.filter(
           (message) =>
             !(message.role === 'user' && message.pendingInput && message.id && pendingIds.has(message.id)),
         );
+        if (filtered.length !== next.length) next = filtered;
       }
       const now = Date.now();
       // 回放 / 跨流广播补回的转向：只在「锚点之后没有任何助手内容」时才插回中间。
@@ -9398,28 +9405,42 @@ export function Chat({
           // 乐观气泡已存在（本地发送时已画）：清 pending 标记 + 采纳落盘身份，
           // 让后续刷新/切换/回放按 id 收敛，而非回退文本启发。
           const storedId = s.messageId;
+          // 唯一性守卫：同一个落盘 id 绝不贴到第二条消息上。
+          const adoptStoredId = !!storedId && !next.some((other) => other.id === storedId);
           let anchorIndex: number | undefined;
-          next = next.map((m) => {
+          let patchedAny = false;
+          const patchedRows = next.map((m) => {
             const isMatch =
               !!steerId && m.role === 'user' && (m.id === steerId || m.clientInputId === steerId);
             if (isMatch) {
               anchorIndex = m.sourceIndex;
+              const nextImages = m.images && m.images.length > 0 ? m.images : resolvedImages;
+              const idChanged = adoptStoredId && m.id !== storedId;
+              const needsPatch =
+                m.isSteer !== true ||
+                m.pendingSteerId !== undefined ||
+                idChanged ||
+                nextImages !== m.images;
+              if (!needsPatch) return m;
+              patchedAny = true;
               const patched: Message = {
                 ...m,
-                images: m.images && m.images.length > 0 ? m.images : resolvedImages,
+                images: nextImages,
                 // 回声可能先于 `steered` 到达并由普通 user 路径创建；fold 回执必须
                 // 补上转向身份，否则卡片样式与后续合并都会把它当普通提问。
                 isSteer: true,
                 pendingSteerId: undefined,
               };
-              // 唯一性守卫：同一个落盘 id 绝不贴到第二条消息上。
-              if (storedId && !next.some((other) => other.id === storedId)) {
-                patched.id = storedId;
-              }
+              if (idChanged && storedId) patched.id = storedId;
               return patched;
             }
-            return m.pendingSteerId ? { ...m, pendingSteerId: undefined } : m;
+            if (m.pendingSteerId !== undefined) {
+              patchedAny = true;
+              return { ...m, pendingSteerId: undefined };
+            }
+            return m;
           });
+          if (patchedAny) next = patchedRows;
           // 气泡在画布上不等于右栏有它：刷新/回放补齐的画布行也要补大纲。
           if (sid && anchorIndex != null) {
             rememberTurnOutline(
@@ -9493,37 +9514,41 @@ export function Chat({
         // Working is transient UI; no empty assistant row is persisted or
         // inserted. The first text/tool frame opens the real assistant row.
         if (insertion >= 0) {
-          next.splice(insertion, 0, userRow);
+          ensureCopy().splice(insertion, 0, userRow);
           insertion += 1;
         } else {
-          const tail = next[next.length - 1];
+          const list = ensureCopy();
+          const tail = list[list.length - 1];
           if (tail && tail.role === 'assistant' && (!tail.parts || tail.parts.length === 0)) {
-            next.pop();
+            list.pop();
           }
-          next.push(userRow);
+          list.push(userRow);
         }
       }
       return next;
     };
 
     if (isCurrentView) {
-      const next = foldIntoMessageList(messagesRef.current);
-      const follow = timelineFollowRef.current;
-      follow?.beginSwap();
-      setMessages({ type: 'replace', rows: next });
-      follow?.endSwap();
-      const normalizedNext = messagesRef.current;
-      if (sid) {
-        messageCacheRef.current.set(sid, normalizedNext);
-        const ph = activeSession?.project_hash || projectHashBySessionRef.current.get(sid) || viewedProjectHashRef.current || '';
-        if (ph) {
-          const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(sid) ?? []);
-          commitCanvasCache(ph, sid, {
-            messages: normalizedNext,
-            todos: activeTodosRef.current,
-            turns: currentOutline,
-            tokenUsage: cachedTokenUsageFor(sid),
-          });
+      const prevRows = messagesRef.current;
+      const next = foldIntoMessageList(prevRows);
+      if (next !== prevRows) {
+        const follow = timelineFollowRef.current;
+        follow?.beginSwap();
+        setMessages({ type: 'replace', rows: next });
+        follow?.endSwap();
+        const normalizedNext = messagesRef.current;
+        if (sid) {
+          messageCacheRef.current.set(sid, normalizedNext);
+          const ph = activeSession?.project_hash || projectHashBySessionRef.current.get(sid) || viewedProjectHashRef.current || '';
+          if (ph) {
+            const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(sid) ?? []);
+            commitCanvasCache(ph, sid, {
+              messages: normalizedNext,
+              todos: activeTodosRef.current,
+              turns: currentOutline,
+              tokenUsage: cachedTokenUsageFor(sid),
+            });
+          }
         }
       }
     } else if (sid) {

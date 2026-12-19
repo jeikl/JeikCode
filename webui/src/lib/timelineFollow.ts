@@ -380,7 +380,12 @@ export function createTimelineFollow(
 
   const restoreAnchor = (target: ScrollAnchor) => {
     if (!target || !element || !hasBox()) return;
-    if (state !== 'reading' && target.atBottom) {
+    // A swap that began while pinned must keep the reader pinned even if the
+    // DOM growth landed after the capture snapshot (streaming text, or a
+    // duplicate steer fold before the next animation frame). Trust the LIVE
+    // follow state instead of the stale `target.atBottom` flag, otherwise the
+    // anchor fallback scrolls back to the previous assistant tail.
+    if (state !== 'reading') {
       write(true);
       return;
     }

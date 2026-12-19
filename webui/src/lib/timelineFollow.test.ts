@@ -656,3 +656,38 @@ test('canvas swap keeps the reader pinned when the viewport was at the bottom', 
     assert.equal(s.element.scrollTop, 1800);
   } finally { s.cleanup(); }
 });
+
+test('duplicate steer fold swap stays pinned instead of restoring a stale non-bottom anchor', () => {
+  const s = setup();
+  try {
+    s.attach(); s.flush();
+    // First fold inserts the steer row while the viewport is pinned.
+    s.follow.beginSwap();
+    s.element.scrollHeight = 1200;
+    s.follow.endSwap();
+    s.follow.changed();
+    // A second fold (global `steer_folded` replay) arrives before the next
+    // animation frame: the DOM is already taller than the last scrollTop, so
+    // a fresh capture would wrongly treat the swap as "not at bottom".
+    s.follow.beginSwap();
+    s.follow.endSwap();
+    s.flush();
+    assert.equal(s.following.current, true);
+    assert.equal(s.element.scrollTop, 1000);
+  } finally { s.cleanup(); }
+});
+
+test('swap captured during streaming growth keeps following the live tail', () => {
+  const s = setup();
+  try {
+    s.attach(); s.flush();
+    // Streaming content grew while following, before the next follow frame ran.
+    s.element.scrollHeight = 1300;
+    s.follow.beginSwap();
+    s.element.scrollHeight = 1400;
+    s.follow.endSwap();
+    s.flush();
+    assert.equal(s.following.current, true);
+    assert.equal(s.element.scrollTop, 1200);
+  } finally { s.cleanup(); }
+});
