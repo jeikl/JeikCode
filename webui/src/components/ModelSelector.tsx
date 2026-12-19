@@ -17,6 +17,7 @@ import { MsgKey } from '../i18n';
 import { modelAliasLabel } from '../lib/modelLabel';
 import { resolveModelSelection } from '../lib/modelSelection';
 import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
+import { sortReasoningLevels, STANDARD_REASONING_LEVELS } from '../lib/reasoningLevels';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { getPageZoom } from '../lib/pageZoom';
 import { showToast } from './Toast';
@@ -78,8 +79,6 @@ function HighlightText({ text, query }: { text: string; query: string }) {
     </span>
   );
 }
-
-const STANDARD_REASONING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 /** 各思考等级的默认预算数值（单位 Tokens）。 */
 const DEFAULT_EFFORT_BUDGETS: Record<string, number> = {
@@ -732,7 +731,7 @@ export function ModelSelector({
           levels.push(normalized);
         }
       }
-      if (levels.length > 0) return levels;
+      if (levels.length > 0) return sortReasoningLevels(levels);
     }
     return STANDARD_REASONING_LEVELS;
   }, [current?.reasoning_levels]);

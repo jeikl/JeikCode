@@ -2924,6 +2924,7 @@ export function mockApiPlugin(): Plugin {
           pathname === '/config' ||
           pathname.startsWith('/config/') ||
           pathname === '/models' ||
+          pathname.startsWith('/providers') ||
           pathname === '/skills';
 
         if (!isApi) {
@@ -3042,7 +3043,7 @@ export function mockApiPlugin(): Plugin {
                 max_tokens: 65536,
                 effort_applicable: true,
                 reasoning_effort: 'high',
-                reasoning_levels: ['off', 'low', 'medium', 'high'],
+                reasoning_levels: ['high', 'low', 'off', 'medium'],
                 is_default: true,
               },
               {
@@ -3055,7 +3056,7 @@ export function mockApiPlugin(): Plugin {
                 max_tokens: 64000,
                 effort_applicable: true,
                 reasoning_effort: 'medium',
-                reasoning_levels: ['low', 'medium', 'high'],
+                reasoning_levels: ['high', 'low', 'medium'],
                 is_default: false,
               },
               {
@@ -3082,7 +3083,7 @@ export function mockApiPlugin(): Plugin {
                 max_tokens: 65536,
                 effort_applicable: true,
                 reasoning_effort: 'max',
-                reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+                reasoning_levels: ['max', 'high', 'low', 'xhigh', 'medium'],
                 is_default: false,
               },
             ],
@@ -3112,7 +3113,9 @@ export function mockApiPlugin(): Plugin {
                 context_window: 1000000,
                 max_tokens: 65536,
                 supports_vision: true,
+                reasoning_model: true,
                 reasoning_effort: 'high',
+                reasoning_levels: ['high', 'low', 'off', 'medium'],
                 reasoning_history: 'include',
                 account: 'google-default',
                 skip_tls_verify: false,
@@ -3128,7 +3131,10 @@ export function mockApiPlugin(): Plugin {
                 context_window: 200000,
                 max_tokens: 64000,
                 supports_vision: true,
+                reasoning_model: true,
                 reasoning_effort: 'medium',
+                reasoning_levels: ['high', 'low', 'medium'],
+                reasoning_history: 'include',
                 account: 'anthropic-primary',
                 skip_tls_verify: false,
                 is_default: false,
@@ -3142,7 +3148,9 @@ export function mockApiPlugin(): Plugin {
                 context_window: 200000,
                 max_tokens: 100000,
                 supports_vision: false,
+                reasoning_model: true,
                 reasoning_effort: 'high',
+                reasoning_levels: ['low', 'medium', 'high'],
                 account: 'openai-default',
                 skip_tls_verify: false,
                 is_default: false,
@@ -3158,7 +3166,10 @@ export function mockApiPlugin(): Plugin {
                 context_window: 1000000,
                 max_tokens: 65536,
                 supports_vision: true,
+                reasoning_model: true,
                 reasoning_effort: 'max',
+                reasoning_levels: ['max', 'high', 'low', 'xhigh', 'medium'],
+                reasoning_history: 'include',
                 account: 'openai-default',
                 skip_tls_verify: false,
                 is_default: false,
@@ -3203,7 +3214,7 @@ export function mockApiPlugin(): Plugin {
               max_tokens: 65536,
               effort_applicable: true,
               reasoning_effort: 'high',
-              reasoning_levels: ['off', 'low', 'medium', 'high'],
+              reasoning_levels: ['high', 'low', 'off', 'medium'],
               is_default: true,
             },
             {
@@ -3216,7 +3227,7 @@ export function mockApiPlugin(): Plugin {
               max_tokens: 64000,
               effort_applicable: true,
               reasoning_effort: 'medium',
-              reasoning_levels: ['low', 'medium', 'high'],
+              reasoning_levels: ['high', 'low', 'medium'],
               is_default: false,
             },
             {
@@ -3243,10 +3254,90 @@ export function mockApiPlugin(): Plugin {
               max_tokens: 65536,
               effort_applicable: true,
               reasoning_effort: 'max',
-              reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+              reasoning_levels: ['max', 'high', 'low', 'xhigh', 'medium'],
               is_default: false,
             },
           ]);
+        }
+
+        // Provider model capabilities, upstream model list and CRUD (model config dialog preview).
+        if (pathname === '/providers/model-capabilities' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            const modelId = String(body?.model || '').toLowerCase();
+            const isDeepSeek = modelId.includes('deepseek');
+            const isGemini = modelId.includes('gemini');
+            const isClaude = modelId.includes('claude');
+            const isOpenAiReasoning = modelId.includes('o3') || modelId.includes('o1') || modelId.includes('gpt-5');
+            const hasReasoning = isDeepSeek || isGemini || isClaude || isOpenAiReasoning;
+            // Intentionally unsorted: the WebUI must restore the global ladder order.
+            const recommendedLevels = isDeepSeek
+              ? ['max', 'high', 'low', 'xhigh', 'medium']
+              : isGemini
+                ? ['high', 'low', 'off', 'medium']
+                : hasReasoning
+                  ? ['high', 'low', 'medium']
+                  : null;
+            sendJson({
+              context_window: isDeepSeek ? 1000000 : 200000,
+              max_output_tokens: isDeepSeek ? 65536 : 64000,
+              supports_vision: isDeepSeek || isGemini || isClaude,
+              reasoning_model: hasReasoning,
+              reasoning_levels: recommendedLevels,
+              context_window_source: 'vendor_list',
+              max_output_tokens_source: 'vendor_list',
+              supports_vision_source: 'vendor_list',
+              reasoning_model_source: hasReasoning ? 'vendor_list' : 'unknown',
+              reasoning_levels_source: recommendedLevels ? 'vendor_list' : 'unknown',
+            });
+          });
+          return;
+        }
+        if (pathname === '/providers/upstream-models' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            if (body?.probe) {
+              sendJson({ ok: true, latency_ms: 128 });
+              return;
+            }
+            sendJson({
+              entries: [
+                { id: 'deepseek-v4.1-flash-0820-preview', name: 'deepseek-v4.1-flash-0820-preview' },
+                { id: 'gemini-2.5-pro', name: 'gemini-2.5-pro' },
+                { id: 'claude-3-7-sonnet-20250219', name: 'claude-3-7-sonnet-20250219' },
+                { id: 'o3-mini', name: 'o3-mini' },
+              ],
+            });
+          });
+          return;
+        }
+        if (pathname === '/providers' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            sendJson({
+              name: body?.name || 'mock-model',
+              model: body?.model || 'mock-model',
+              type: body?.type || 'openai',
+              account: body?.account || 'openai-default',
+              ...body,
+            });
+          });
+          return;
+        }
+        if (/^\/providers\/[^/]+\/default$/.test(pathname) && req.method === 'POST') {
+          sendJson({ ok: true });
+          return;
+        }
+        const mockProviderPatch = /^\/providers\/([^/]+)$/.exec(pathname);
+        if (mockProviderPatch && req.method === 'PATCH') {
+          const currentName = decodeURIComponent(mockProviderPatch[1]);
+          void readJsonBody(req).then((body) => {
+            sendJson({
+              name: body?.name || currentName,
+              model: body?.model || currentName,
+              type: body?.type || 'openai',
+              account: body?.account || 'openai-default',
+              ...body,
+            });
+          });
+          return;
         }
 
         // Skills
