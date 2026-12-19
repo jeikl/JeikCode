@@ -416,7 +416,6 @@ fn bind_spawned_foreground(
     ctx.runtime = endpoint.native;
     ctx.foreground_runtime_id = runtime_id;
     ctx.current_session = session;
-    ctx.live_binding = None;
     state.on_turn_complete();
     state.on_session_replaced();
     crate::event_loop::refresh_task_board(state, ctx);
@@ -466,7 +465,6 @@ fn adopt_session_as_view(
         ctx.current_session = outcome.resumed_session;
         apply_resumed_runtime_state(state, outcome.resumed_state);
         schedule_resumed_runtime_replay(&mut ctx.foreground_replay_events, outcome.replay_events);
-        ctx.live_binding = None;
         ctx.pending_runtime_request_id = None;
         sync_session_runtime_registry(ctx, state);
         restart_foreground_view_bridge(ctx);
@@ -605,14 +603,12 @@ fn schedule_resumed_runtime_replay(
 
 /// Publish live runners into the L2 registry (OpenCode model: registry is
 /// authoritative for activity; the TUI only owns ViewBinding + local endpoints).
-/// Keep the foreground session's remote view-event bridge alive when the TUI
-/// is not hub-bound. Hub-bound TUIs already receive view events through
-/// `live_observation_task`, so this task must be stopped then to avoid echoes.
+/// The foreground view bridge subscribes to the session registry feed so WebUI
+/// input/steer/request events reach the TUI without a single LiveViewHub binding.
 pub(crate) fn restart_foreground_view_bridge(ctx: &mut LoopCtx) {
     stop_foreground_view_bridge(ctx);
-    if ctx.live_binding.is_some() || ctx.runtime.is_shared_observer() {
-        // Hub-bound TUIs receive view events through live_observation_task;
-        // shared observers receive them through attach_observer_runtime's
+    if ctx.runtime.is_shared_observer() {
+        // Shared observers receive view events through attach_observer_runtime's
         // replay+live registry task.
         return;
     }
@@ -829,7 +825,7 @@ mod bg_live_guard_tests {
     use std::path::PathBuf;
 
     use super::{
-        apply_resumed_runtime_state, command_output_should_mirror, detach_live_binding_with,
+        apply_resumed_runtime_state, command_output_should_mirror,
         ensure_bg_foreground_switch_allowed, finalize_background_submission,
         foreground_turn_replay_events, schedule_resumed_runtime_replay,
     };
@@ -917,27 +913,6 @@ mod bg_live_guard_tests {
                 RuntimeEventPayload::Ui(crate::event_loop::ui_event::UiEvent::TextDelta(answer)),
             ] if user == "question" && answer == "partial answer"
         ));
-    }
-
-    #[test]
-    fn failed_live_unbind_preserves_the_local_guard_binding() {
-        let original = jeikcode_daemon::live_hub::LiveBinding {
-            id: 7,
-            runtime_instance_id: "runtime-1".into(),
-            generation: 3,
-            session_id: "session".into(),
-            working_dir: PathBuf::from("/project"),
-            provider: "provider".into(),
-            provider_fingerprint: "fingerprint".into(),
-        };
-        let mut binding = Some(original.clone());
-
-        let result = detach_live_binding_with(&mut binding, |_| {
-            Err(jeikcode_daemon::live_hub::HubError::ActiveTurn)
-        });
-
-        assert!(result.is_err());
-        assert_eq!(binding, Some(original));
     }
 
     #[test]
@@ -1155,188 +1130,34 @@ pub(crate) fn attach_live_runtime(
     mode: AgentMode,
     renderer: &mut dyn Renderer,
 ) -> Result<(), String> {
-    // `/webui` is allowed in any state (including mid-turn). If we are already
-    // attached, just reopen/reuse the server instead of trying to replace the
-    // active hub binding (which would fail with `ActiveTurn`).
-    if ctx.live_binding.is_some() {
+    if ctx.webui_attached {
         jeikcode_daemon::live_set_mode(mode);
         renderer.render(UiLine::CommandOutput(t(Msg::SessionShared).into_owned()));
         return Ok(());
     }
-    // The running TUI resolves `default_model` before the legacy
-    // `default_provider`, with a catalog fallback when both raw fields are
-    // empty. Reuse that exact selection for the live binding. In particular,
-    // first login can leave `default_provider == ""` while the runtime already
-    // runs the newly published CodingPlan model.
     let provider_selection = live_provider_selection(&ctx.config)?;
     let provider_fingerprint =
         jeikcode_daemon::native_live::provider_fingerprint(&ctx.config, &provider_selection)?;
     let session_id = ctx.current_session.id.to_string();
-    // Ensure the L2 registry already tracks this TUI runtime before reading
-    // its in-turn journal (for a mid-turn `/webui` attach).
-    {
-        let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-        let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
-        if let Some(handle) = ctx.runtime.active_handle_for_registry() {
-            let _ = reg.bind_handle(
-                &session_id,
-                handle,
-                Some(ctx.foreground_runtime_id.as_u64()),
-            );
-        }
-    }
-    let (initial_replay, turn_active) =
-        jeikcode_daemon::native_live::embedded_replay_from_registry(&session_id);
-    let binding = if turn_active {
-        // Base snapshot = the last completed conversation (registry/disk). The
-        // in-flight turn is reconstructed from the registry journal replay, so
-        // using the TUI's live `current_session` snapshot here could duplicate
-        // partial turn messages that were already synced mid-turn.
-        let snapshot =
-            jeikcode_daemon::native_live::registry_session_snapshot(&ctx.working_dir, &session_id)
-                .unwrap_or_else(|_| jeikcode_kernel::message::SessionSnapshot::new(Vec::new()));
-        jeikcode_daemon::native_live::register_embedded_runtime_with_replay(
-            session_id.clone(),
-            ctx.working_dir.clone(),
-            provider_selection,
-            provider_fingerprint,
-            snapshot,
-            std::sync::Arc::new(ctx.runtime.clone()),
-            initial_replay,
-            turn_active,
-        )
-        .map_err(|error| format!("共享当前 runtime 失败：{error:?}"))?
-    } else {
-        let snapshot = ctx.current_session.to_conversation_snapshot();
-        jeikcode_daemon::native_live::register_embedded_runtime(
-            session_id.clone(),
-            ctx.working_dir.clone(),
-            provider_selection,
-            provider_fingerprint,
-            snapshot,
-            std::sync::Arc::new(ctx.runtime.clone()),
-        )
-        .map_err(|error| format!("共享当前 runtime 失败：{error:?}"))?
-    };
-    // `/webui` must publish the unique handle before any WebUI `/chat` or
-    // `/live/provider` runs. Waiting for a later runtime event used to miss
-    // the bind, and the next send then collided with this lease.
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
     if let Some(handle) = ctx.runtime.active_handle_for_registry() {
-        let session_id = ctx.current_session.id.clone();
-        let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-        let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
         let _ = reg.bind_handle(
             &session_id,
             handle,
             Some(ctx.foreground_runtime_id.as_u64()),
         );
     }
-    // The runtime binding owns execution; the process-level mode seeds the first
-    // live snapshot before any ModeChanged event exists.
+    jeikcode_daemon::native_live::register_registry_embedded_session(
+        session_id,
+        ctx.working_dir.clone(),
+        Some(provider_fingerprint),
+    );
     jeikcode_daemon::live_set_mode(mode);
-    ctx.live_binding = Some(binding);
-    stop_foreground_view_bridge(ctx);
-    let mut remote_commands = jeikcode_daemon::native_live::register_remote_command_sink();
-    let runtime_id = ctx.foreground_runtime_id;
-    let event_tx = ctx.runtime_event_tx.clone();
-    tokio::spawn(async move {
-        while let Some(command) = remote_commands.recv().await {
-            if event_tx
-                .send(super::bg_runtime::RuntimeEvent {
-                    runtime_id,
-                    event: super::bg_runtime::RuntimeEventPayload::Ui(
-                        super::ui_event::UiEvent::RemoteSlashCommand(command),
-                    ),
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    // 取消旧 observation 转发任务，避免多次 /app 连接后转发重复
-    if let Some(old_task) = ctx.live_observation_task.take() {
-        old_task.abort();
-    }
-    if let Ok(live_join) = jeikcode_daemon::native_live::join() {
-        let mut receiver = live_join.receiver;
-        let event_tx = ctx.runtime_event_tx.clone();
-        let runtime_id = ctx.foreground_runtime_id;
-        ctx.live_observation_task = Some(tokio::spawn(async move {
-            while let Ok(observation) = receiver.recv().await {
-                let Some(event) = project_live_view_event(observation.event) else {
-                    continue;
-                };
-                if event_tx
-                    .send(super::bg_runtime::RuntimeEvent {
-                        runtime_id,
-                        event: super::bg_runtime::RuntimeEventPayload::Ui(event),
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-    }
+    ctx.webui_attached = true;
+    restart_foreground_view_bridge(ctx);
     renderer.render(UiLine::CommandOutput(t(Msg::SessionShared).into_owned()));
     Ok(())
-}
-
-fn project_live_view_event(
-    event: jeikcode_daemon::live_hub::LiveViewEvent,
-) -> Option<super::ui_event::UiEvent> {
-    match event {
-        jeikcode_daemon::live_hub::LiveViewEvent::InputAccepted { input, .. } => {
-            // Re-attach `[Image #N]` markers dropped by the text-only echo: a webui
-            // submit keeps images separate (`input.images`) with no inline markers.
-            let echo = super::echo_text_with_image_markers(input.text, input.images.len());
-            Some(super::ui_event::UiEvent::UserEcho(echo))
-        }
-        jeikcode_daemon::live_hub::LiveViewEvent::RequestResolved { request_id, kind } => {
-            Some(super::ui_event::UiEvent::SharedRequestResolved { request_id, kind })
-        }
-        jeikcode_daemon::live_hub::LiveViewEvent::SteerPending {
-            text,
-            display_text,
-            images,
-            ..
-        } => Some(super::ui_event::UiEvent::SteerPending {
-            text,
-            display_text,
-            images,
-        }),
-        jeikcode_daemon::live_hub::LiveViewEvent::SteerCancelled {
-            text, display_text, ..
-        } => Some(super::ui_event::UiEvent::SteerCancelled { text, display_text }),
-        _ => None,
-    }
-}
-
-fn detach_live_runtime(ctx: &mut LoopCtx) -> Result<bool, String> {
-    // 取消 observation 转发任务
-    if let Some(task) = ctx.live_observation_task.take() {
-        task.abort();
-    }
-    let detached = detach_live_binding_with(&mut ctx.live_binding, |binding| {
-        jeikcode_daemon::native_live::unregister_embedded_runtime(binding)
-    })?;
-    restart_foreground_view_bridge(ctx);
-    Ok(detached)
-}
-
-fn detach_live_binding_with(
-    binding: &mut Option<jeikcode_daemon::live_hub::LiveBinding>,
-    unregister: impl FnOnce(
-        &jeikcode_daemon::live_hub::LiveBinding,
-    ) -> Result<(), jeikcode_daemon::live_hub::HubError>,
-) -> Result<bool, String> {
-    let Some(current) = binding.as_ref() else {
-        return Ok(false);
-    };
-    unregister(current).map_err(|error| format!("停止共享当前 runtime 失败：{error:?}"))?;
-    *binding = None;
-    Ok(true)
 }
 
 /// 捕获 `CommandOutput` / `Error`，同步模式下经 live hub 广播给其他视图。
@@ -1404,13 +1225,13 @@ impl Renderer for CaptureRenderer<'_> {
 const MIRROR_EXCLUDED: &[&str] = &["app", "webui"];
 
 fn command_output_should_mirror(
-    live_binding: bool,
+    webui_attached: bool,
     phase: crate::state::UiPhase,
     cmd: &str,
 ) -> bool {
     let local_footer_report = matches!(phase, crate::state::UiPhase::Streaming)
         && matches!(cmd.to_ascii_lowercase().as_str(), "cost");
-    live_binding
+    webui_attached
         && !local_footer_report
         && !MIRROR_EXCLUDED.contains(&cmd.to_ascii_lowercase().as_str())
 }
@@ -1440,21 +1261,17 @@ pub(crate) fn submit_agent_turn(ctx: &LoopCtx, state: &mut UiState, text: String
 }
 
 fn submit_agent_text(ctx: &LoopCtx, text: String) -> bool {
-    if ctx.live_binding.is_some() {
-        jeikcode_daemon::native_live::submit(jeikcode_coding::UserInput::from(text)).is_ok()
-    } else {
-        let input = jeikcode_coding::UserInput::from(text);
-        let echo = input.clone();
-        let record_echo = !super::runtime_phase_busy(ctx);
-        let ok = ctx
-            .runtime
-            .dispatch(jeikcode_coding::DriverCommand::Submit(input))
-            .is_ok();
-        if ok && record_echo {
-            super::record_local_input_in_registry(ctx, &echo);
-        }
-        ok
+    let input = jeikcode_coding::UserInput::from(text);
+    let echo = input.clone();
+    let record_echo = !super::runtime_phase_busy(ctx);
+    let ok = ctx
+        .runtime
+        .dispatch(jeikcode_coding::DriverCommand::Submit(input))
+        .is_ok();
+    if ok && record_echo {
+        super::record_local_input_in_registry(ctx, &echo);
     }
+    ok
 }
 
 pub(super) fn execute_slash_command(
@@ -1470,7 +1287,7 @@ pub(super) fn execute_slash_command(
     // conversation output. Do not broadcast them to phone/WebUI merely because
     // live sync is attached. A command initiated by the remote client still
     // uses `run_remote_command` and gets its explicitly requested response.
-    let mirror = command_output_should_mirror(ctx.live_binding.is_some(), state.phase, cmd);
+    let mirror = command_output_should_mirror(ctx.webui_attached, state.phase, cmd);
     if !mirror {
         return execute_slash_command_impl(
             cmd,
@@ -1489,15 +1306,11 @@ pub(super) fn execute_slash_command(
     let result =
         execute_slash_command_impl(cmd, arg, state, ctx, &mut cap, active_modal, setup_pending);
     if !cap.captured.is_empty() {
-        if let Err(error) = jeikcode_daemon::native_live::publish_command_output(format!(
-            "/{}\n{}",
-            cmd.trim_start_matches('/'),
-            cap.captured
-        )) {
-            cap.inner
-                .render(UiLine::Error(format!("斜杠命令输出同步失败：{error:?}")));
-            cap.inner.flush();
-        }
+        jeikcode_daemon::native_live::publish_command_output_for_session(
+            &ctx.current_session.id,
+            &ctx.working_dir,
+            format!("/{}\n{}", cmd.trim_start_matches('/'), cap.captured),
+        );
     }
     result
 }
@@ -6741,26 +6554,6 @@ mod tests {
         assert_eq!(inner.end_replay, 1);
         assert_eq!(inner.caps, vec![Some(321)]);
         assert_eq!(inner.suppress, vec![true, false]);
-    }
-
-    #[test]
-    fn live_request_resolution_projects_to_correlated_tui_event() {
-        let event =
-            project_live_view_event(jeikcode_daemon::live_hub::LiveViewEvent::RequestResolved {
-                request_id: 42,
-                kind: jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
-                    .into(),
-            })
-            .expect("request terminal must reach the TUI");
-
-        assert!(matches!(
-            event,
-            crate::event_loop::ui_event::UiEvent::SharedRequestResolved {
-                request_id: 42,
-                ref kind,
-            } if kind
-                == jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
-        ));
     }
 
     fn new_schema_config(default_model: Option<&str>) -> Config {

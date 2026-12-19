@@ -346,11 +346,6 @@ fn reveal_live_locked(state: &mut SidebarFile) -> bool {
             live_hashes.insert(hash_path(&entry.working_dir));
         }
     }
-    if crate::native_live::live_running_session_id().is_some() {
-        if let Ok(binding) = crate::native_live::binding() {
-            live_hashes.insert(hash_path(&binding.working_dir));
-        }
-    }
     let purging = in_flight_purges()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

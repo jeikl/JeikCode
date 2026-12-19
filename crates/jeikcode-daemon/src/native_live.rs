@@ -12,6 +12,8 @@ use crate::live_hub::{HubError, LiveBinding, LiveJoin, LiveRuntimeControl, LiveV
 
 static HUB: OnceLock<Arc<LiveViewHub>> = OnceLock::new();
 static EMBEDDED_BINDING: StdMutex<Option<LiveBinding>> = StdMutex::new(None);
+static EMBEDDED_SESSION_ID: StdMutex<Option<String>> = StdMutex::new(None);
+static EMBEDDED_WORKING_DIR: StdMutex<Option<PathBuf>> = StdMutex::new(None);
 static HEADLESS: OnceLock<Mutex<Option<HeadlessRuntime>>> = OnceLock::new();
 static REMOTE_COMMAND: StdMutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> =
     StdMutex::new(None);
@@ -53,7 +55,57 @@ pub fn live_execution_session_id() -> Option<String> {
 /// `live_running_session_id`, otherwise session-owned resources falsely appear
 /// disconnected between turns.
 pub fn live_view_session_id() -> Option<String> {
-    hub().binding().ok().map(|binding| binding.session_id)
+    hub()
+        .binding()
+        .ok()
+        .map(|binding| binding.session_id)
+        .or_else(|| {
+            EMBEDDED_SESSION_ID
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+        })
+}
+
+/// Registry-only embedded TUI session announcement: no LiveViewHub binding is
+/// acquired. The daemon learns the TUI working dir/session for project init,
+/// MCP status and provider-fingerprint comparisons while execution stays in the
+/// TUI-owned CodingRuntime published in SessionRuntimeRegistry.
+pub fn register_registry_embedded_session(
+    session_id: String,
+    working_dir: PathBuf,
+    provider_fingerprint: Option<String>,
+) {
+    *EMBEDDED_SESSION_ID
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(session_id.clone());
+    *EMBEDDED_WORKING_DIR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(working_dir.clone());
+    crate::live_set_working_dir(working_dir.clone());
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(session_id.clone(), working_dir);
+    if let Some(fingerprint) = provider_fingerprint {
+        reg.set_provider_fingerprint(&session_id, Some(fingerprint));
+    }
+}
+
+pub(crate) fn embedded_working_dir() -> Option<PathBuf> {
+    EMBEDDED_WORKING_DIR
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| embedded_binding().map(|binding| binding.working_dir))
+}
+
+/// Publish slash-command output into the session registry view journal without
+/// requiring a single LiveViewHub foreground binding.
+pub fn publish_command_output_for_session(session_id: &str, working_dir: &Path, text: String) {
+    publish_view_event_for_session(
+        session_id,
+        working_dir,
+        jeikcode_coding::session_runtime_registry::SessionViewEvent::CommandOutput(text),
+    );
 }
 
 fn headless() -> &'static Mutex<Option<HeadlessRuntime>> {
@@ -1167,9 +1219,14 @@ pub(crate) async fn release_idle_registry_runtime_for_mutation(
         return Err(HubError::ActiveTurn);
     }
     if !hub_owns {
-        if let Some(handle) = reg.handle(&key) {
-            let _ = handle.shutdown().await;
-            let _ = reg.force_remove(&key);
+        let embedded_owned = reg
+            .lookup(&key)
+            .is_some_and(|entry| entry.runtime_id.is_some());
+        if !embedded_owned {
+            if let Some(handle) = reg.handle(&key) {
+                let _ = handle.shutdown().await;
+                let _ = reg.force_remove(&key);
+            }
         }
     }
     Ok(())
@@ -1198,12 +1255,28 @@ pub(crate) async fn refresh_hub_snapshot_after_mutation(session_id: &str) -> Res
     }
     let key = session_id.to_string();
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-    if let Some(handle) = reg.handle(&key) {
+    if let Some(entry) = reg.lookup(&key) {
         if reg.activity(&key).as_ref().is_some_and(|a| a.is_busy()) {
             return Err(HubError::ActiveTurn);
         }
-        let _ = handle.shutdown().await;
-        let _ = reg.force_remove(&key);
+        if let Some(handle) = reg.handle(&key) {
+            if entry.runtime_id.is_some() {
+                // Embedded TUI foreground runtime: keep it alive and restore the
+                // mutated disk snapshot instead of shutting down the user's view.
+                if let Ok(snapshot) = load_snapshot(&entry.working_dir, session_id) {
+                    if let Err(error) = handle.restore_snapshot(snapshot).await {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = ?error,
+                            "failed to restore mutated snapshot into embedded runtime"
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let _ = handle.shutdown().await;
+            let _ = reg.force_remove(&key);
+        }
     }
     Ok(())
 }

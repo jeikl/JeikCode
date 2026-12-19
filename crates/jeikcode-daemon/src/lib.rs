@@ -8108,7 +8108,7 @@ fn init_project_state(override_dir: Option<PathBuf>) -> ProjectState {
     // process launched). Prefer it so the webui footer + session list seed from the TUI's
     // project instead of the process cwd. `/cd` keeps `state.project` current afterward via
     // `live_set_working_dir`, so the read path (GET /project) stays authoritative.
-    let embedded_dir = crate::native_live::embedded_binding().map(|binding| binding.working_dir);
+    let embedded_dir = crate::native_live::embedded_working_dir();
     let path = normalize_working_dir_case(resolve_initial_working_dir(
         embedded_dir.or(override_dir),
         config_default,
@@ -10003,8 +10003,12 @@ fn catalog_entry_with_project(
 fn active_catalog_location(
     entries: &[jeikcode_capabilities::session::CatalogEntry],
 ) -> Option<jeikcode_capabilities::session::CatalogLocation> {
-    let binding = crate::native_live::binding().ok()?;
-    resolve_active_catalog_location(entries, &binding.session_id, &binding.working_dir)
+    if let Ok(binding) = crate::native_live::binding() {
+        return resolve_active_catalog_location(entries, &binding.session_id, &binding.working_dir);
+    }
+    let session_id = crate::native_live::live_view_session_id()?;
+    let working_dir = crate::native_live::embedded_working_dir()?;
+    resolve_active_catalog_location(entries, &session_id, &working_dir)
 }
 
 fn resolve_active_catalog_location(

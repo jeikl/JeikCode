@@ -91,22 +91,18 @@ pub(crate) fn runtime_phase_busy(ctx: &LoopCtx) -> bool {
 }
 
 fn submit_foreground_runtime(ctx: &LoopCtx, input: jeikcode_coding::UserInput) -> bool {
-    if ctx.live_binding.is_some() {
-        jeikcode_daemon::native_live::submit(input).is_ok()
-    } else {
-        // Only a new-turn submit is a user-echo input; in-turn submits are
-        // steers and fold via the kernel's authoritative `Steered` event.
-        let record_echo = !runtime_phase_busy(ctx);
-        let echo = input.clone();
-        let ok = ctx
-            .runtime
-            .dispatch(jeikcode_coding::DriverCommand::Submit(input))
-            .is_ok();
-        if ok && record_echo {
-            record_local_input_in_registry(ctx, &echo);
-        }
-        ok
+    // Only a new-turn submit is a user-echo input; in-turn submits are
+    // steers and fold via the kernel's authoritative `Steered` event.
+    let record_echo = !runtime_phase_busy(ctx);
+    let echo = input.clone();
+    let ok = ctx
+        .runtime
+        .dispatch(jeikcode_coding::DriverCommand::Submit(input))
+        .is_ok();
+    if ok && record_echo {
+        record_local_input_in_registry(ctx, &echo);
     }
+    ok
 }
 
 /// Record a TUI-local submission as a registry `InputAccepted` view event.
@@ -3203,58 +3199,6 @@ impl From<CodingRuntimeHandle> for RuntimeControl {
     }
 }
 
-impl jeikcode_daemon::live_hub::LiveRuntimeControl for RuntimeControl {
-    fn status(&self) -> jeikcode_coding::RuntimeStatus {
-        match self {
-            Self::Ready(ready) => ready.handle.status(),
-            Self::Deferred(deferred) => match &*deferred.state.borrow() {
-                jeikcode_coding::DeferredRuntimeState::Starting => jeikcode_coding::RuntimeStatus {
-                    generation: 0,
-                    phase: jeikcode_coding::RuntimePhase::Reconfiguring,
-                },
-                jeikcode_coding::DeferredRuntimeState::Ready(handle) => handle.status(),
-                jeikcode_coding::DeferredRuntimeState::Failed(_) => {
-                    jeikcode_coding::RuntimeStatus {
-                        generation: 0,
-                        phase: jeikcode_coding::RuntimePhase::Failed,
-                    }
-                }
-            },
-        }
-    }
-
-    fn dispatch(
-        &self,
-        command: jeikcode_coding::DriverCommand,
-    ) -> Result<(), jeikcode_coding::RuntimeUnavailable> {
-        RuntimeControl::dispatch(self, command)
-    }
-
-    fn handle(&self) -> Option<CodingRuntimeHandle> {
-        match self {
-            Self::Ready(ready) => Some(ready.handle.clone()),
-            Self::Deferred(deferred) => match &*deferred.state.borrow() {
-                jeikcode_coding::DeferredRuntimeState::Ready(handle) => Some(handle.clone()),
-                jeikcode_coding::DeferredRuntimeState::Starting
-                | jeikcode_coding::DeferredRuntimeState::Failed(_) => None,
-            },
-        }
-    }
-
-    fn runtime_instance_id(&self) -> Option<String> {
-        match self {
-            Self::Ready(ready) => Some(ready.handle.instance_id().to_string()),
-            Self::Deferred(deferred) => match &*deferred.state.borrow() {
-                jeikcode_coding::DeferredRuntimeState::Ready(handle) => {
-                    Some(handle.instance_id().to_string())
-                }
-                jeikcode_coding::DeferredRuntimeState::Starting
-                | jeikcode_coding::DeferredRuntimeState::Failed(_) => None,
-            },
-        }
-    }
-}
-
 /// A newly spawned runtime endpoint and its single-consumer ordered event stream.
 pub struct SpawnedRuntime {
     pub endpoint: RuntimeEndpoint,
@@ -3813,11 +3757,8 @@ pub struct LoopCtx {
     /// only — never from `build_status` / keystroke redraws (large screenshots
     /// make `get_image` freeze the TUI for seconds).
     pub clipboard_check: std::sync::Arc<std::sync::Mutex<ClipboardCheckState>>,
-    /// Bound live-view identity when web/app views share the foreground runtime.
-    pub live_binding: Option<jeikcode_daemon::live_hub::LiveBinding>,
-    /// 实时观察转发任务（将 hub 的 InputAccepted 转发为 UserEcho 给 TUI 事件循环）。
-    /// 每次 /app 连接时重新创建，旧任务自动取消，避免重复转发导致消息重复。
-    pub live_observation_task: Option<tokio::task::JoinHandle<()>>,
+    /// `/webui` 已把当前 foreground runtime 发布到 session registry。
+    pub webui_attached: bool,
     /// `/app` 拉起的 relay-client 子进程。`kill_on_drop(true)`，所以 TUI 退出或
     /// `/app stop` 时随之清理，不留僵尸进程。None=未开启 App 远程访问。
     pub app_relay_child: Option<tokio::process::Child>,
@@ -8220,12 +8161,6 @@ fn cancel_local_shell_if_running(ctx: &mut LoopCtx) -> bool {
 /// Cancel the bound Coding Runtime and any local `!cmd` shell.
 fn cancel_active_turn(ctx: &mut LoopCtx) -> bool {
     let _ = cancel_local_shell_if_running(ctx);
-    if ctx.live_binding.is_some() && jeikcode_daemon::native_live::cancel().is_ok() {
-        return true;
-    }
-    // Hub cancel() only knows about turns submitted through the hub. A turn
-    // started by WebUI `/chat` on the same unique runtime still lives on this
-    // handle, so fall back to cancelling the shared handle directly.
     ctx.runtime
         .dispatch(jeikcode_coding::DriverCommand::Cancel)
         .is_ok()
@@ -8873,7 +8808,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             redraw_idle_preserving_menu(&app, &ctx, renderer);
                         } else if provider_transition_blocks_queue_drain(
                             provider_transition_pending(&ctx),
-                            ctx.live_binding.is_some(),
+                            ctx.webui_attached,
                             ctx.runtime.ui_availability(),
                         ) {
                             // Not a safe drain boundary yet: a provider switch is
@@ -9235,7 +9170,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             redraw_idle_preserving_menu(&app, &ctx, renderer);
                         } else if provider_transition_blocks_queue_drain(
                             provider_transition_pending(&ctx),
-                            ctx.live_binding.is_some(),
+                            ctx.webui_attached,
                             ctx.runtime.ui_availability(),
                         ) {
                             // Not a safe drain boundary yet: a provider switch is
@@ -12847,7 +12782,7 @@ fn handle_idle_key(
                 ) {
                     renderer.render(UiLine::Warning(limit_msg));
                 }
-                if ctx.live_binding.is_none() {
+                {
                     // Echo the EXACT text the agent receives (`expanded`): the
                     // full pasted body with `[Pasted #N …]` placeholders expanded
                     // and typed image paths already rewritten to `[Image #N]`
@@ -12888,11 +12823,8 @@ fn handle_idle_key(
                     }
                     let availability = ctx.runtime.ui_availability();
                     let unavailable_reason = ctx.runtime.provider_unavailable_reason();
-                    if hold_submit_until_ready(
-                        ctx.live_binding.is_some(),
-                        availability,
-                        unavailable_reason,
-                    ) {
+                    if hold_submit_until_ready(ctx.webui_attached, availability, unavailable_reason)
+                    {
                         // New session whose provider is still recovering auth
                         // (AwaitingProvider) or still starting (daemon deferred).
                         // The message was already echoed above; hold it in the
@@ -15036,7 +14968,7 @@ fn handle_streaming_key(
                     }
                 }
                 _ => {
-                    if ctx.live_binding.is_none() {
+                    {
                         // A real type-ahead queue owns its acknowledgement in
                         // transcript history immediately. SteerNow deliberately
                         // skips this path: its footer remains authoritative until
@@ -15134,12 +15066,9 @@ fn dismiss_orphan_capturing_modal(app: &mut App, ctx: &LoopCtx, renderer: &mut d
 }
 
 fn pause_active_goal(ctx: &LoopCtx) -> bool {
-    let command = jeikcode_coding::DriverCommand::PauseGoal;
-    if ctx.live_binding.is_some() {
-        jeikcode_daemon::native_live::dispatch(command).is_ok()
-    } else {
-        ctx.runtime.dispatch(command).is_ok()
-    }
+    ctx.runtime
+        .dispatch(jeikcode_coding::DriverCommand::PauseGoal)
+        .is_ok()
 }
 
 /// Deliver a tool-approval decision to the pending request on the same runtime.
@@ -15165,10 +15094,10 @@ fn deliver_approval(ctx: &mut LoopCtx, choice: ApprovalChoice) {
     if let Some(id) = ctx.pending_runtime_request_id.take() {
         crate::tuix_trace!(
             "APV",
-            "stage=response_send_begin request_id={} choice={:?} live_binding={}",
+            "stage=response_send_begin request_id={} choice={:?} webui_attached={}",
             id,
             choice,
-            ctx.live_binding.is_some()
+            ctx.webui_attached
         );
         use jeikcode_capabilities::tools::ApprovalResponse;
         let response = match choice {
@@ -15177,23 +15106,15 @@ fn deliver_approval(ctx: &mut LoopCtx, choice: ApprovalChoice) {
             ApprovalChoice::Deny => ApprovalResponse::deny(),
         };
         let value = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
-        if ctx.live_binding.is_some() {
-            if let Err(error) = jeikcode_daemon::native_live::respond(id, value) {
-                crate::tuix_trace!("LIVE", "approval response failed: {error:?}");
+        match ctx
+            .runtime
+            .dispatch(jeikcode_coding::DriverCommand::Respond { id, value })
+        {
+            Ok(()) => {
+                publish_local_request_resolved(ctx, id, jeikcode_capabilities::tools::APPROVAL_KIND)
             }
-        } else {
-            match ctx
-                .runtime
-                .dispatch(jeikcode_coding::DriverCommand::Respond { id, value })
-            {
-                Ok(()) => publish_local_request_resolved(
-                    ctx,
-                    id,
-                    jeikcode_capabilities::tools::APPROVAL_KIND,
-                ),
-                Err(error) => {
-                    crate::tuix_trace!("LIVE", "approval response failed: {error:?}");
-                }
+            Err(error) => {
+                crate::tuix_trace!("LIVE", "approval response failed: {error:?}");
             }
         }
         crate::tuix_trace!("APV", "stage=response_send_end request_id={}", id);
@@ -15216,23 +15137,17 @@ fn deliver_user_input(
     if ctx.pending_runtime_request_id == Some(id) {
         ctx.pending_runtime_request_id = None;
     }
-    if ctx.live_binding.is_some() {
-        if let Err(error) = jeikcode_daemon::native_live::respond(id, value) {
+    match ctx
+        .runtime
+        .dispatch(jeikcode_coding::DriverCommand::Respond { id, value })
+    {
+        Ok(()) => publish_local_request_resolved(
+            ctx,
+            id,
+            jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND,
+        ),
+        Err(error) => {
             crate::tuix_trace!("LIVE", "user-input response failed: {error:?}");
-        }
-    } else {
-        match ctx
-            .runtime
-            .dispatch(jeikcode_coding::DriverCommand::Respond { id, value })
-        {
-            Ok(()) => publish_local_request_resolved(
-                ctx,
-                id,
-                jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND,
-            ),
-            Err(error) => {
-                crate::tuix_trace!("LIVE", "user-input response failed: {error:?}");
-            }
         }
     }
 }
@@ -15243,25 +15158,19 @@ fn deliver_user_input_null(ctx: &mut LoopCtx, id: u64) {
     if ctx.pending_runtime_request_id == Some(id) {
         ctx.pending_runtime_request_id = None;
     }
-    if ctx.live_binding.is_some() {
-        if let Err(error) = jeikcode_daemon::native_live::respond(id, serde_json::Value::Null) {
+    match ctx
+        .runtime
+        .dispatch(jeikcode_coding::DriverCommand::Respond {
+            id,
+            value: serde_json::Value::Null,
+        }) {
+        Ok(()) => publish_local_request_resolved(
+            ctx,
+            id,
+            jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND,
+        ),
+        Err(error) => {
             crate::tuix_trace!("LIVE", "null user-input response failed: {error:?}");
-        }
-    } else {
-        match ctx
-            .runtime
-            .dispatch(jeikcode_coding::DriverCommand::Respond {
-                id,
-                value: serde_json::Value::Null,
-            }) {
-            Ok(()) => publish_local_request_resolved(
-                ctx,
-                id,
-                jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND,
-            ),
-            Err(error) => {
-                crate::tuix_trace!("LIVE", "null user-input response failed: {error:?}");
-            }
         }
     }
 }
@@ -16596,11 +16505,7 @@ fn deliver_user_input_batch(
     if ctx.pending_runtime_request_id == Some(id) {
         ctx.pending_runtime_request_id = None;
     }
-    if ctx.live_binding.is_some() {
-        if let Err(error) = jeikcode_daemon::native_live::respond(id, value) {
-            crate::tuix_trace!("LIVE", "user-input batch response failed: {error:?}");
-        }
-    } else if let Err(error) = ctx
+    if let Err(error) = ctx
         .runtime
         .dispatch(jeikcode_coding::DriverCommand::Respond { id, value })
     {
@@ -20261,37 +20166,14 @@ fn publish_live_runtime_event(
     ctx: &LoopCtx,
     event: &bg_runtime::RuntimeEventPayload,
 ) -> Result<(), String> {
-    // Observers consume the registry/hub fan-out. Re-publishing the same
-    // observation (especially after `/webui` binds the unique runtime) feeds
+    // Observers consume the registry fan-out. Re-publishing the same
+    // observation (especially after `/webui` exposes the unique runtime) feeds
     // it back into the journal and tight-loops identical text/tool rows.
     if ctx.runtime.is_shared_observer() {
         return Ok(());
     }
-    let Some(binding) = &ctx.live_binding else {
-        // No hub binding — still fan out so WebUI/--host can follow via registry.
-        publish_registry_runtime_event(ctx, ctx.foreground_runtime_id, event);
-        return Ok(());
-    };
-    let result = match event {
-        bg_runtime::RuntimeEventPayload::SequencedNative(envelope) => {
-            // native_live::publish dual-writes the L2 registry.
-            jeikcode_daemon::native_live::publish(binding, envelope.clone())
-        }
-        // Driver-correlated completion is consumed only by this TUI. Publishing
-        // it as an unsequenced live event would advance the hub sequence outside
-        // CodingRuntime's authoritative event stream.
-        bg_runtime::RuntimeEventPayload::Native(CodingRuntimeEvent::SessionResumeFinished(_)) => {
-            return Ok(());
-        }
-        bg_runtime::RuntimeEventPayload::Native(event) => {
-            jeikcode_daemon::native_live::publish_unsequenced(binding, event.clone())
-        }
-        _ => return Ok(()),
-    };
-    match result {
-        Ok(()) | Err(jeikcode_daemon::live_hub::HubError::StaleEvent) => Ok(()),
-        Err(error) => Err(format!("Live event synchronization failed: {error:?}")),
-    }
+    publish_registry_runtime_event(ctx, ctx.foreground_runtime_id, event);
+    Ok(())
 }
 
 fn publish_registry_runtime_event(
@@ -20456,19 +20338,8 @@ fn commit_live_capability_projection(
     {
         return Err("capability reload returned an unexpected session identity".into());
     }
-    let Some(binding) = ctx.live_binding.clone() else {
-        return Ok(());
-    };
-    let snapshot = ctx.current_session.to_conversation_snapshot();
-    ctx.live_binding = Some(
-        jeikcode_daemon::native_live::commit_runtime_snapshot(
-            &binding,
-            ctx.current_session.id.to_string(),
-            ctx.working_dir.clone(),
-            snapshot,
-        )
-        .map_err(|error| format!("Failed to update live capability snapshot: {error:?}"))?,
-    );
+    // Registry-backed runtimes own their own snapshot lifecycle; only the
+    // identity guard is needed here.
     Ok(())
 }
 
@@ -20511,20 +20382,6 @@ fn commit_native_session_changed(
 ) -> Result<(), String> {
     let session_id = session.id.clone();
     let working_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir);
-    let next_live_binding = if let Some(binding) = ctx.live_binding.clone() {
-        let snapshot = session.to_conversation_snapshot();
-        Some(
-            jeikcode_daemon::native_live::replace_snapshot(
-                &binding,
-                session_id.clone(),
-                working_dir.clone(),
-                snapshot,
-            )
-            .map_err(|error| format!("Failed to update live session snapshot: {error:?}"))?,
-        )
-    } else {
-        None
-    };
 
     commit_working_dir_projection(ctx, working_dir);
     ctx.current_session_id = Some(session_id.clone());
@@ -20547,12 +20404,8 @@ fn commit_native_session_changed(
     ctx.current_session = session;
     ctx.bg_manager
         .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
-    if let Some(binding) = next_live_binding {
-        ctx.live_binding = Some(binding);
-        commands::stop_foreground_view_bridge(ctx);
-    } else {
-        commands::restart_foreground_view_bridge(ctx);
-    }
+    commands::sync_session_runtime_registry(ctx, state);
+    commands::restart_foreground_view_bridge(ctx);
 
     renderer.begin_sync();
     renderer.reset();
@@ -23153,27 +23006,21 @@ fn handle_agent_event(
                     renderer.render(UiLine::CommandOutput(format!("（手机端执行 {display}）")));
                     renderer.render(UiLine::CommandOutput(txt.clone()));
                     renderer.flush();
-                    if let Err(error) = jeikcode_daemon::native_live::publish_command_output(
+                    jeikcode_daemon::native_live::publish_command_output_for_session(
+                        &ctx.current_session.id,
+                        &ctx.working_dir,
                         format!("{display}\n{txt}"),
-                    ) {
-                        renderer.render(UiLine::Error(format!(
-                            "Remote command output synchronization failed: {error:?}"
-                        )));
-                        renderer.flush();
-                    }
+                    );
                 }
                 None => {
-                    if let Err(error) =
-                        jeikcode_daemon::native_live::publish_command_output(format!(
+                    jeikcode_daemon::native_live::publish_command_output_for_session(
+                        &ctx.current_session.id,
+                        &ctx.working_dir,
+                        format!(
                             "{display}\n  该命令需要在桌面端执行（手机端仅支持 \
                              /status /cost /whoami /diff）"
-                        ))
-                    {
-                        renderer.render(UiLine::Error(format!(
-                            "Remote command rejection synchronization failed: {error:?}"
-                        )));
-                        renderer.flush();
-                    }
+                        ),
+                    );
                 }
             }
         }
