@@ -5530,6 +5530,20 @@ body {
   min-height: 22px;
   padding: 1px 4px 1px 2px;
 }
+.wait-group-toggle .process-group-icon {
+  color: #0284c7;
+  opacity: 1;
+}
+.wait-group-toggle:hover .process-group-icon,
+.wait-group-block.is-open > .wait-group-toggle .process-group-icon {
+  color: #0284c7;
+  opacity: 1;
+}
+:root[data-theme='dark'] .wait-group-toggle .process-group-icon,
+:root[data-theme='dark'] .wait-group-toggle:hover .process-group-icon,
+:root[data-theme='dark'] .wait-group-block.is-open > .wait-group-toggle .process-group-icon {
+  color: #38bdf8;
+}
 
 .wait-group-label {
   font-family: var(--app-fold-font-family);
