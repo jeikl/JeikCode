@@ -29091,14 +29091,25 @@ button.prompt-tag-chip.is-copyable.is-copied {
   font-size: 10px;
   color: var(--app-fold-fg-muted);
 }
-.task-log-drawer-ownership {
-  display: flex;
+.task-log-drawer-owner {
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 4px;
-  font-size: 11px;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
   color: var(--app-fold-fg-muted);
+  background: rgba(127, 127, 127, 0.12);
+}
+.task-log-drawer-owner.owner-user {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+:root[data-theme='dark'] .task-log-drawer-owner.owner-user {
+  color: #fbbf24;
 }
 .system-event-task-row.is-handoff,
 .running-task-row.kind-handoff {

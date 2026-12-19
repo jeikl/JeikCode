@@ -249,11 +249,6 @@ export function TaskCommandBar({
           {ownerLabel}
         </span>
       )}
-      {showMetaPills && task.reason_detail && (
-        <span class="system-event-reason-pill" title={task.reason_detail}>
-          {t('systemEvent.reason', { detail: task.reason_detail })}
-        </span>
-      )}
       {showMetaPills && tone === 'rose' && task.exit_code != null && task.exit_code !== 0 && (
         <span
           class="system-event-exit-pill is-err notranslate"

@@ -271,12 +271,15 @@ export function TaskLogPanelView({
         ? 'systemEvent.kind.userHandoff'
         : 'systemEvent.kind.promotedForeground',
   );
-  const ownerLabel =
-    task.owner === 'user'
-      ? t('systemEvent.owner.user')
-      : task.owner === 'agent'
-        ? t('systemEvent.owner.agent')
-        : task.owner || '';
+  const effectiveOwner: 'agent' | 'user' =
+    task.owner === 'user' || task.owner === 'agent'
+      ? task.owner
+      : task.kind === 'user_handoff'
+        ? 'user'
+        : 'agent';
+  const ownerLabel = t(
+    effectiveOwner === 'user' ? 'systemEvent.owner.user' : 'systemEvent.owner.agent',
+  );
 
   const handleCopyAllLogs = () => {
     if (copyingAll) return;
@@ -364,6 +367,7 @@ export function TaskLogPanelView({
             <span class="notranslate" translate={false}>{task.taskId}</span>
           </span>
           <span class={'task-log-drawer-kind kind-' + kindClass}>{kindLabel}</span>
+          <span class={'task-log-drawer-owner owner-' + effectiveOwner}>{ownerLabel}</span>
           <span class={'task-log-drawer-state' + (running ? ' is-live' : ' is-exited')}>
             {running ? t('tasks.drawerLive') : t('tasks.drawerExited')}
           </span>
@@ -412,16 +416,6 @@ export function TaskLogPanelView({
             </div>
           )}
           {logPath && <div class="task-log-drawer-path">{logPath}</div>}
-          {(ownerLabel || task.reasonDetail || task.reasonCode) && (
-            <div class="task-log-drawer-ownership">
-              {ownerLabel && <span class="system-event-owner-pill">{ownerLabel}</span>}
-              {task.reasonDetail && (
-                <span title={task.reasonDetail}>
-                  {t('systemEvent.reason', { detail: task.reasonDetail })}
-                </span>
-              )}
-            </div>
-          )}
         </div>
       )}
       <div class="task-log-body-wrap">
