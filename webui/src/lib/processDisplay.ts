@@ -337,6 +337,7 @@ function systemEventMatchesSearch(
         textMatchesSearch(t.command, searchTrim) ||
         textMatchesSearch(t.task_id, searchTrim) ||
         (t.progress_summary ? textMatchesSearch(t.progress_summary, searchTrim) : false) ||
+        (t.reason_detail ? textMatchesSearch(t.reason_detail, searchTrim) : false) ||
         (t.error_snippet ? textMatchesSearch(t.error_snippet, searchTrim) : false),
     )
   );

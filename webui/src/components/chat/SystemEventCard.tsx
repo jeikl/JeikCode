@@ -157,6 +157,7 @@ export function TaskCommandBar({
     }
     tooltipParts.push(head);
   }
+  if (task.reason_detail) tooltipParts.push(task.reason_detail);
   if (task.command) tooltipParts.push(task.command);
   if (canOpenLog) tooltipParts.push(t('systemEvent.viewFullLog'));
 

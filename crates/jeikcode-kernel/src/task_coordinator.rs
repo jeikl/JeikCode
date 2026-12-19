@@ -105,6 +105,14 @@ pub struct SystemEventTaskRef {
     pub error_snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_summary: Option<String>,
+    /// Generic ownership: "agent" or "user" (external program handoff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Generic reason code (e.g. external_program_terminated/user_terminated_process).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_detail: Option<String>,
 }
 
 /// 挂在 `Message` / `DisplayRecord` / `AgentEvent::VisibleSystemEvent` 上的强类型事件元数据。
@@ -793,6 +801,24 @@ impl TaskCoordinator {
                 log_path: ev.log_path.clone(),
                 error_snippet: ev.error_snippet.clone(),
                 progress_summary: ev.progress_summary.clone(),
+                owner: Some(match ev.kind {
+                    TaskKind::UserHandoff => "user".to_string(),
+                    _ => "agent".to_string(),
+                }),
+                reason_code: Some(
+                    match ev.event_kind {
+                        SystemEventKind::TaskCompleted => "external_program_exited",
+                        SystemEventKind::TaskFailed => "external_program_failed",
+                        SystemEventKind::ExternalKilled => "external_program_terminated",
+                        SystemEventKind::UserTerminated => "user_terminated_process",
+                        SystemEventKind::HardTimeout => "hard_timeout",
+                        SystemEventKind::DaemonRestarted => "daemon_restarted",
+                        SystemEventKind::HardTimeoutWarning => "hard_timeout_warning",
+                        SystemEventKind::ProgressPulse => "progress_pulse",
+                    }
+                    .to_string(),
+                ),
+                reason_detail: ev.summary_text.clone().into(),
             })
             .collect();
         let meta = SystemEventMeta {

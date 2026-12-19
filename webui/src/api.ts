@@ -761,6 +761,9 @@ export interface SystemEventTaskRef {
   log_path?: string;
   error_snippet?: string;
   progress_summary?: string;
+  owner?: 'agent' | 'user' | string;
+  reason_code?: string;
+  reason_detail?: string;
 }
 
 export interface SystemEventMeta {
