@@ -18394,7 +18394,10 @@ fn system_event_header_title_for(
     use jeikcode_kernel::tool::TaskKind;
     if meta.kind == SystemEventKind::ProgressPulse
         && !meta.tasks.is_empty()
-        && meta.tasks.iter().all(|task| task.kind == TaskKind::UserHandoff)
+        && meta
+            .tasks
+            .iter()
+            .all(|task| task.kind == TaskKind::UserHandoff)
     {
         return crate::i18n::t(crate::i18n::Msg::SysEventTaskUpdate).into_owned();
     }
@@ -18776,7 +18779,10 @@ mod tui_semantic_display_tests {
                     "handoff update title missing: {text}"
                 );
                 assert!(text.contains("job_hd_update"), "{text}");
-                assert!(!text.contains("×3"), "handoff updates are not periodic pulses: {text}");
+                assert!(
+                    !text.contains("×3"),
+                    "handoff updates are not periodic pulses: {text}"
+                );
             }
             other => panic!("expected system card, got {other:?}"),
         }

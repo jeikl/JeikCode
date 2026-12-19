@@ -180,13 +180,12 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
         } else {
             "agent"
         };
-        let waitable = if matches!(t.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff)
-            || t.pty
-        {
-            "yes"
-        } else {
-            "no"
-        };
+        let waitable =
+            if matches!(t.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff) || t.pty {
+                "yes"
+            } else {
+                "no"
+            };
         out.push_str(&format!(
             "- task_id={} kind={} owner={} waitable={} pid={} uptime_secs={} hard_limit_secs={} log_path=\"{}\"{} command=`{}`\n",
             t.task_id,
@@ -301,11 +300,7 @@ async fn execute_write_stdin(
     ok(render_pty_slice(task_id, &session, slice))
 }
 
-async fn execute_output(
-    task_id: &str,
-    since: Option<u64>,
-    max_bytes: Option<usize>,
-) -> ToolResult {
+async fn execute_output(task_id: &str, since: Option<u64>, max_bytes: Option<usize>) -> ToolResult {
     let session = match pty_task_or_error(task_id) {
         Ok(session) => session,
         Err(result) => return result,
@@ -507,10 +502,7 @@ mod tests {
         assert!(schema["properties"].get("yield_time_ms").is_none());
 
         let with_timeout = tool
-            .execute(
-                r#"{"action":"list","yield_time_ms":30000}"#,
-                &dummy_ctx(),
-            )
+            .execute(r#"{"action":"list","yield_time_ms":30000}"#, &dummy_ctx())
             .await;
         assert!(with_timeout.is_error);
         assert!(with_timeout.content.contains("invalid arguments"));

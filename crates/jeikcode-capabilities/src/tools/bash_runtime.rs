@@ -691,10 +691,7 @@ impl BashRuntimeState {
                 .len()
                 .saturating_sub(PTY_INPUT_PREVIEW_MAX_EVENTS);
             if start > 0 {
-                summary.push_str(&format!(
-                    "    - ... {} earlier input(s) omitted\n",
-                    start
-                ));
+                summary.push_str(&format!("    - ... {} earlier input(s) omitted\n", start));
             }
             for event in &input_events[start..] {
                 let source = match event.source {
@@ -727,8 +724,7 @@ impl BashRuntimeState {
             } else {
                 prev_output
             };
-            let slice = session
-                .output_since(Some(excerpt_start), PTY_OUTPUT_EXCERPT_BYTES);
+            let slice = session.output_since(Some(excerpt_start), PTY_OUTPUT_EXCERPT_BYTES);
             let truncated_note = if out_delta > PTY_OUTPUT_EXCERPT_BYTES as u64 {
                 format!(
                     "; showing latest {PTY_OUTPUT_EXCERPT_BYTES} bytes, use task_ctl(action=\"output\", since={prev_output}) for the full range"
@@ -746,10 +742,7 @@ impl BashRuntimeState {
                 let lines: Vec<&str> = trimmed.lines().collect();
                 let line_start = lines.len().saturating_sub(12);
                 if line_start > 0 {
-                    summary.push_str(&format!(
-                        "    ... {} earlier line(s) omitted\n",
-                        line_start
-                    ));
+                    summary.push_str(&format!("    ... {} earlier line(s) omitted\n", line_start));
                 }
                 for line in &lines[line_start..] {
                     let clean = line.trim_end_matches('\r');

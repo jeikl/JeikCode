@@ -7499,9 +7499,8 @@ fn format_pulse_progress_summary(
             total_lines
         )
     };
-    let mut summary = format!(
-        "- Task [{task_id}] | PID {pid} | Elapsed {elapsed_str} | Log: `{log_display}`\n"
-    );
+    let mut summary =
+        format!("- Task [{task_id}] | PID {pid} | Elapsed {elapsed_str} | Log: `{log_display}`\n");
     if let Some(v) = vitals {
         summary.push_str(&format!("  - Process Vitals: {}\n", format_vitals_line(v)));
     }
@@ -7560,16 +7559,8 @@ mod pulse_summary_tests {
     #[test]
     fn pulse_snapshot_reports_only_incremental_count() {
         let tail = vec!["new line".to_string()];
-        let (progress, summary) = format_pulse_progress_summary(
-            "job_a",
-            120,
-            42,
-            None,
-            100,
-            105,
-            &tail,
-            None,
-        );
+        let (progress, summary) =
+            format_pulse_progress_summary("job_a", 120, 42, None, 100, 105, &tail, None);
         assert!(progress.contains("5 new log lines"), "{progress}");
         assert!(summary.contains("5 new lines"), "{summary}");
         assert!(summary.contains("new line"), "{summary}");
@@ -7745,8 +7736,8 @@ async fn sample_progress_pulse_events(
                 .and_then(|l| l.log_path())
                 .or_else(|| t.log_path.clone());
             let vitals = bash_rt.sample_pulse_vitals(&t.task_id).await;
-            let pty_summary = jeikcode_capabilities::tools::bash_pty::lookup(&t.task_id)
-                .and_then(|_| {
+            let pty_summary =
+                jeikcode_capabilities::tools::bash_pty::lookup(&t.task_id).and_then(|_| {
                     let vitals_line = vitals.as_ref().map(format_vitals_line);
                     bash_rt.sample_pty_progress_summary(
                         &t.task_id,

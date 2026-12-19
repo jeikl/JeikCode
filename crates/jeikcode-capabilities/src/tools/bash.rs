@@ -967,9 +967,7 @@ impl Tool for BashTool {
                      --------------------------------------------------------------------------------"
                 )
             };
-            let mut result = ok(format!(
-                "{initial_output}{template}{cancelled_note}"
-            ));
+            let mut result = ok(format!("{initial_output}{template}{cancelled_note}"));
             result.background_meta = Some(ToolBackgroundMeta {
                 kind: spawn_kind,
                 task_id,
@@ -2015,11 +2013,8 @@ async fn launch_pty_background(
         )
     };
     let budgets = crate::tools::output_artifact::adaptive_tool_output_budgets(context_window);
-    let sanitized = crate::tools::output_sanitizer::streamline_tool_output(
-        initial_output.trim(),
-        false,
-        None,
-    );
+    let sanitized =
+        crate::tools::output_sanitizer::streamline_tool_output(initial_output.trim(), false, None);
     let body_budget = budgets
         .terminal_fold_bytes
         .saturating_sub(template.len().saturating_add(1024));
@@ -2071,9 +2066,10 @@ fn spawn_pty_monitor(
             if is_handoff {
                 let new_events = session.input_events_since(seen_input_seq);
                 let current_seq = session.input_seq();
-                if new_events.iter().any(|event| {
-                    event.source == crate::tools::bash_pty::PtyInputSource::User
-                }) {
+                if new_events
+                    .iter()
+                    .any(|event| event.source == crate::tools::bash_pty::PtyInputSource::User)
+                {
                     seen_input_seq = current_seq;
                     handoff_pending_since = Some(Instant::now());
                     handoff_output_changed_at = Instant::now();
@@ -7911,7 +7907,8 @@ mod tests {
         let res = tool.execute(&args, &ctx).await;
         assert!(!res.is_error, "pty service failed: {:?}", res.content);
         assert!(
-            res.content.contains("[Process running in background (PTY)]"),
+            res.content
+                .contains("[Process running in background (PTY)]"),
             "content: {:?}",
             res.content
         );
@@ -7924,7 +7921,11 @@ mod tests {
             .to_string();
         let wait_tool = crate::tools::wait::WaitTool::with_runtime_state(Arc::clone(&runtime));
         let slept = wait_tool.execute("{}", &ctx).await;
-        assert!(!slept.is_error, "wait must accept PTY tasks: {}", slept.content);
+        assert!(
+            !slept.is_error,
+            "wait must accept PTY tasks: {}",
+            slept.content
+        );
         let pty_pulse = runtime
             .sample_pty_progress_summary(
                 &task_id,
@@ -8161,11 +8162,7 @@ mod tests {
             }
         }
         assert!(w1_out.contains("Hello, Alice!"), "w1={:?}", w1_out);
-        assert!(
-            w1_out.contains("Continue? [y/N]"),
-            "w1={:?}",
-            w1_out
-        );
+        assert!(w1_out.contains("Continue? [y/N]"), "w1={:?}", w1_out);
 
         let w2 = ctl
             .execute(

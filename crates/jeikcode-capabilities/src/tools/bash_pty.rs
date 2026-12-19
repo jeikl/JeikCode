@@ -413,11 +413,7 @@ impl PtySession {
         self.write_stdin_with_source(data, PtyInputSource::Agent)
     }
 
-    fn write_stdin_with_source(
-        &self,
-        data: &str,
-        source: PtyInputSource,
-    ) -> Result<(), String> {
+    fn write_stdin_with_source(&self, data: &str, source: PtyInputSource) -> Result<(), String> {
         if data.is_empty() {
             return Err("write_stdin: `data` must not be empty".to_string());
         }
@@ -443,10 +439,14 @@ impl PtySession {
         let bytes = formatted.len() as u64;
         match source {
             PtyInputSource::Agent => {
-                self.inner.agent_input_bytes.fetch_add(bytes, Ordering::SeqCst);
+                self.inner
+                    .agent_input_bytes
+                    .fetch_add(bytes, Ordering::SeqCst);
             }
             PtyInputSource::User => {
-                self.inner.user_input_bytes.fetch_add(bytes, Ordering::SeqCst);
+                self.inner
+                    .user_input_bytes
+                    .fetch_add(bytes, Ordering::SeqCst);
             }
         }
         let seq = self.inner.input_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -904,10 +904,7 @@ mod tests {
             ""
         ));
         assert!(looks_sensitive_input("export TOKEN=abc123", ""));
-        assert!(looks_sensitive_input(
-            "sk-1234567890abcdefghijklmnop",
-            ""
-        ));
+        assert!(looks_sensitive_input("sk-1234567890abcdefghijklmnop", ""));
         assert!(looks_sensitive_input("y\r", "Enter verification code:"));
         assert!(!looks_sensitive_input("yes\r", "Proceed? [y/N]"));
     }

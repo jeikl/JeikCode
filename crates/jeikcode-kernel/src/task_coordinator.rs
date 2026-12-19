@@ -187,7 +187,10 @@ fn is_pulse_task(task: &TrackedTaskEntry) -> bool {
 }
 
 fn is_waitable_task(task: &TrackedTaskEntry) -> bool {
-    matches!(task.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff) || task.pty
+    matches!(
+        task.kind,
+        TaskKind::PromotedForeground | TaskKind::UserHandoff
+    ) || task.pty
 }
 
 struct CoordState {
@@ -845,9 +848,7 @@ impl TaskCoordinator {
 
         match dominant_kind {
             SystemEventKind::ProgressPulse => {
-                let handoff_only = events
-                    .iter()
-                    .all(|ev| ev.kind == TaskKind::UserHandoff);
+                let handoff_only = events.iter().all(|ev| ev.kind == TaskKind::UserHandoff);
                 if handoff_only {
                     body.push_str("[System Notice: Background Task Update]\n\n");
                 } else {
