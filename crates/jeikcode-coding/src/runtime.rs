@@ -3702,69 +3702,131 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                     }
                 }
-                _ = task_wakeup_rx.recv(), if native_protocol && held_turn.is_some() => {
+                _ = task_wakeup_rx.recv(), if native_protocol => {
                     if let Some(coord) = resources
                         .as_ref()
                         .map(|runtime| Arc::clone(&runtime.parts.task_coordinator))
                     {
-                        if coord.has_draining_exit_tasks() || coord.has_running_waitable() {
-                            for _ in 0..3 {
-                                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                                if !coord.has_draining_exit_tasks() {
-                                    break;
+                        if held_turn.is_some() {
+                            if coord.has_draining_exit_tasks() || coord.has_running_waitable() {
+                                for _ in 0..3 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                    if !coord.has_draining_exit_tasks() {
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        while task_wakeup_rx.try_recv().is_ok() {}
-                        let drained = coord.clear_held_turn_and_drain();
-                        if let Some(cmd) = build_system_events_command(
-                            &drained,
-                            active_turn_root_message_id.clone(),
-                        ) {
-                            if send_agent_command(&agent, cmd) {
-                                held_turn.clear(&runtime_event_tx);
-                                terminal_reason = None;
-                                turn_stats = RuntimeTurnStats::default();
-                            } else {
-                                agent_available = false;
-                                if let Some((turn_id, _held_reason, snapshot, stats)) =
+                            while task_wakeup_rx.try_recv().is_ok() {}
+                            let drained = coord.clear_held_turn_and_drain();
+                            if let Some(cmd) = build_system_events_command(
+                                &drained,
+                                active_turn_root_message_id.clone(),
+                            ) {
+                                if send_agent_command(&agent, cmd) {
+                                    held_turn.clear(&runtime_event_tx);
+                                    terminal_reason = None;
+                                    turn_stats = RuntimeTurnStats::default();
+                                } else {
+                                    agent_available = false;
+                                    if let Some((turn_id, _held_reason, snapshot, stats)) =
+                                        held_turn.take(&runtime_event_tx)
+                                    {
+                                        active_turn = None;
+                                        active_turn_root_message_id = None;
+                                        let _ = runtime_event_tx.send(
+                                            CodingRuntimeEvent::TurnFinished(
+                                                TurnCompletion::Completed {
+                                                    turn_id,
+                                                    reason: StopReason::ProviderError,
+                                                    snapshot,
+                                                    stats,
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    controls.state.store(
+                                        runtime_phase_state(generation, RuntimePhase::Failed),
+                                        Ordering::Release,
+                                    );
+                                }
+                            } else if !coord.has_running_waitable() && goal.is_none() {
+                                if let Some((turn_id, reason, snapshot, stats)) =
                                     held_turn.take(&runtime_event_tx)
                                 {
                                     active_turn = None;
                                     active_turn_root_message_id = None;
-                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
-                                        TurnCompletion::Completed {
-                                            turn_id,
-                                            reason: StopReason::ProviderError,
-                                            snapshot,
-                                            stats,
-                                        },
-                                    ));
+                                    let _ = runtime_event_tx.send(
+                                        CodingRuntimeEvent::TurnFinished(
+                                            TurnCompletion::Completed {
+                                                turn_id,
+                                                reason,
+                                                snapshot,
+                                                stats,
+                                            },
+                                        ),
+                                    );
+                                    controls.state.store(
+                                        runtime_phase_state(generation, RuntimePhase::Ready),
+                                        Ordering::Release,
+                                    );
                                 }
-                                controls.state.store(
-                                    runtime_phase_state(generation, RuntimePhase::Failed),
-                                    Ordering::Release,
-                                );
                             }
-                        } else if !coord.has_running_waitable() && goal.is_none() {
-                            if let Some((turn_id, reason, snapshot, stats)) =
-                                held_turn.take(&runtime_event_tx)
-                            {
-                                active_turn = None;
-                                active_turn_root_message_id = None;
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
-                                    TurnCompletion::Completed {
-                                        turn_id,
-                                        reason,
-                                        snapshot,
-                                        stats,
-                                    },
-                                ));
-                                controls.state.store(
-                                    runtime_phase_state(generation, RuntimePhase::Ready),
-                                    Ordering::Release,
-                                );
+                        } else if active_turn.is_none() {
+                            // Idle session wakeup: handoff user-input updates and offline
+                            // background task events start a synthetic system-event turn.
+                            if coord.has_draining_exit_tasks() {
+                                for _ in 0..3 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                    if !coord.has_draining_exit_tasks() {
+                                        break;
+                                    }
+                                }
                             }
+                            while task_wakeup_rx.try_recv().is_ok() {}
+                            let drained = coord.drain_pending_interrupts();
+                            if !drained.is_empty() {
+                                if active_turn_root_message_id.is_none() {
+                                    active_turn_root_message_id = latest_snapshot.as_ref().and_then(|snapshot| {
+                                        snapshot
+                                            .messages
+                                            .iter()
+                                            .rev()
+                                            .filter(|m| {
+                                                matches!(m.role, Role::User)
+                                                    && !m.synthetic
+                                                    && m.system_event.is_none()
+                                            })
+                                            .find_map(|m| m.id.clone())
+                                    });
+                                }
+                                if let Some(cmd) = build_system_events_command(
+                                    &drained,
+                                    active_turn_root_message_id.clone(),
+                                ) {
+                                    next_turn_id = next_turn_id.wrapping_add(1);
+                                    let wake_turn_id = next_turn_id;
+                                    if send_agent_command(&agent, cmd) {
+                                        active_turn = Some(wake_turn_id);
+                                        turn_stats = RuntimeTurnStats::default();
+                                        terminal_reason = None;
+                                        controls.state.store(
+                                            runtime_phase_state(generation, RuntimePhase::InTurn),
+                                            Ordering::Release,
+                                        );
+                                    } else {
+                                        agent_available = false;
+                                        active_turn = None;
+                                        controls.state.store(
+                                            runtime_phase_state(generation, RuntimePhase::Failed),
+                                            Ordering::Release,
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            // Events already queued for an active turn are drained by the
+                            // kernel at the next model boundary; just coalesce wakeups.
+                            while task_wakeup_rx.try_recv().is_ok() {}
                         }
                     }
                 }
@@ -16270,6 +16332,62 @@ anchored summary
             Ok(CompactionCompletion::Completed(ref outcome)) if outcome.committed
         ));
 
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_session_wakes_for_handoff_user_input_update() {
+        let (handle, mut kernel_commands, _kernel_events, _runtime_events, coord, _adapter) =
+            sentry_test_runtime().await;
+        let mut entry = tracked_entry(
+            "job_hd_idle",
+            jeikcode_kernel::tool::TaskKind::UserHandoff,
+        );
+        entry.pty = true;
+        coord.register_task(entry);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let make = || InterruptEvent {
+            task_id: "job_hd_idle".into(),
+            kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
+            pty: true,
+            event_kind: SystemEventKind::ProgressPulse,
+            command: "node installer.js".into(),
+            exit_code: None,
+            duration_secs: 3,
+            log_path: None,
+            summary_text: "- Task [job_hd_idle] | PTY | user input".into(),
+            error_snippet: None,
+            progress_summary: Some("Task [job_hd_idle] PTY user input".into()),
+            is_terminal: false,
+        };
+        // A periodic pulse must not wake an idle turn.
+        coord.push_interrupts_for_active_turn(vec![make()]).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), kernel_commands.recv())
+                .await
+                .is_err(),
+            "idle session must ignore periodic active-turn pulses"
+        );
+        // Event-driven handoff update wakes an idle session into a synthetic turn.
+        coord.push_handoff_update(vec![make()]).await;
+        let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), kernel_commands.recv())
+            .await
+            .expect("handoff update must wake idle runtime")
+            .expect("wakeup command");
+        match cmd {
+            AgentCommand::SendSyntheticMessage {
+                system_event: Some(meta),
+                ..
+            } => {
+                assert_eq!(meta.kind, SystemEventKind::ProgressPulse);
+                assert_eq!(meta.tasks[0].task_id, "job_hd_idle");
+            }
+            AgentCommand::SendSystemEvents { events, .. } => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].system_event.tasks[0].task_id, "job_hd_idle");
+            }
+            other => panic!("unexpected idle wake command: {other:?}"),
+        }
         handle.shutdown().await.unwrap();
     }
 

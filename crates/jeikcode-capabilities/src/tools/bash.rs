@@ -2111,7 +2111,7 @@ fn spawn_pty_monitor(
                                     progress_summary: Some(progress_summary),
                                     is_terminal: false,
                                 };
-                                coord.push_interrupts_for_active_turn(vec![event]).await;
+                                coord.push_handoff_update(vec![event]).await;
                             }
                         }
                         handoff_pending_since = None;

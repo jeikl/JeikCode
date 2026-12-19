@@ -18449,6 +18449,9 @@ fn truncate_task_command(command: &str, max_chars: usize) -> String {
 fn system_event_ownership_suffix(
     task: &jeikcode_kernel::task_coordinator::SystemEventTaskRef,
 ) -> String {
+    if task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff {
+        return String::new();
+    }
     let mut suffix = String::new();
     if let Some(owner) = task
         .owner

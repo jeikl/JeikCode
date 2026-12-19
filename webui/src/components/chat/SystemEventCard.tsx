@@ -142,13 +142,15 @@ export function TaskCommandBar({
   const kindClass = taskKindClass(task.kind);
   const kindLabel = t(taskKindKey(task.kind));
   const ownerLabel =
-    task.owner === 'user'
-      ? t('systemEvent.owner.user')
-      : task.owner === 'agent'
-        ? t('systemEvent.owner.agent')
-        : task.owner
-          ? task.owner
-          : '';
+    task.kind === 'user_handoff'
+      ? ''
+      : task.owner === 'user'
+        ? t('systemEvent.owner.user')
+        : task.owner === 'agent'
+          ? t('systemEvent.owner.agent')
+          : task.owner
+            ? task.owner
+            : '';
   const durStr = formatTurnElapsed(task.duration_secs * 1000);
   const canOpenLog = Boolean((task.log_path || task.task_id) && taskActions);
   const displayCommand = task.command.trim() || kindLabel;

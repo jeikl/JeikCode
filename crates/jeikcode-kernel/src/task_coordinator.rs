@@ -363,7 +363,7 @@ impl TaskCoordinator {
         events: Vec<InterruptEvent>,
         expected_held_epoch: Option<u64>,
     ) {
-        self.push_interrupt_batch_inner(events, expected_held_epoch, false, false)
+        self.push_interrupt_batch_inner(events, expected_held_epoch, false, false, false)
             .await;
     }
 
@@ -374,14 +374,22 @@ impl TaskCoordinator {
         events: Vec<InterruptEvent>,
         expected_held_epoch: u64,
     ) {
-        self.push_interrupt_batch_inner(events, Some(expected_held_epoch), true, false)
+        self.push_interrupt_batch_inner(events, Some(expected_held_epoch), true, false, false)
             .await;
     }
 
     /// 用户在活跃回合内主动发起转向（`Steer` / `UrgentSteer`）且恰好沙漏到期时，将已生成的 `ProgressPulse`
     /// 直接压入邮箱顶部（豁免 `waiting_in_held_turn` 限制），确保模型在下轮优先看到脉冲再看到转向消息。
     pub async fn push_interrupts_for_active_turn(&self, events: Vec<InterruptEvent>) {
-        self.push_interrupt_batch_inner(events, None, false, true)
+        self.push_interrupt_batch_inner(events, None, false, true, false)
+            .await;
+    }
+
+    /// Event-driven user-owned handoff update (user input settled/output changed).
+    /// Unlike periodic progress pulses, this must be accepted even when the
+    /// session is idle, waking the runtime into a synthetic system-event turn.
+    pub async fn push_handoff_update(&self, events: Vec<InterruptEvent>) {
+        self.push_interrupt_batch_inner(events, None, false, true, true)
             .await;
     }
 
@@ -391,6 +399,7 @@ impl TaskCoordinator {
         expected_held_epoch: Option<u64>,
         advance_pulse_on_commit: bool,
         allow_active_turn_pulse: bool,
+        allow_idle_pulse: bool,
     ) {
         if events.is_empty() {
             return;
@@ -406,7 +415,9 @@ impl TaskCoordinator {
                     let mut pushed_pulses = 0usize;
                     for event in events {
                         if event.event_kind == SystemEventKind::ProgressPulse {
-                            let epoch_valid = if allow_active_turn_pulse {
+                            let epoch_valid = if allow_idle_pulse {
+                                true
+                            } else if allow_active_turn_pulse {
                                 g.turn_active || g.waiting_in_held_turn
                             } else {
                                 g.waiting_in_held_turn
@@ -443,12 +454,21 @@ impl TaskCoordinator {
                         g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
                     }
                     let (wake, tx) = if pushed > 0 {
-                        let wake = std::mem::replace(&mut g.waiting_in_held_turn, false);
-                        if wake {
+                        let held_wake = std::mem::replace(&mut g.waiting_in_held_turn, false);
+                        if held_wake {
                             g.held_epoch = g.held_epoch.wrapping_add(1);
                         }
-                        let tx = if wake { g.wakeup_tx.clone() } else { None };
-                        (wake, tx)
+                        // An idle native session (no active turn, no held turn) still needs a
+                        // wake so terminal/handoff-update events become a visible system-event
+                        // turn. Active turns drain pending interrupts at the next model boundary.
+                        let idle_wake = !held_wake && !g.turn_active;
+                        let should_wake = held_wake || idle_wake;
+                        let tx = if should_wake {
+                            g.wakeup_tx.clone()
+                        } else {
+                            None
+                        };
+                        (should_wake, tx)
                     } else {
                         (false, None)
                     };
@@ -1035,6 +1055,43 @@ mod tests {
             pty,
             ..sample_entry(id, kind)
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_update_wakes_idle_runtime_but_periodic_pulse_does_not() {
+        let coord = TaskCoordinator::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        coord.bind_wakeup_channel(tx);
+        coord.register_task(sample_entry_with_pty(
+            "job_hd_idle",
+            TaskKind::UserHandoff,
+            true,
+        ));
+        let mk = || InterruptEvent {
+            task_id: "job_hd_idle".into(),
+            kind: TaskKind::UserHandoff,
+            pty: true,
+            event_kind: SystemEventKind::ProgressPulse,
+            command: "node installer.js".into(),
+            exit_code: None,
+            duration_secs: 1,
+            log_path: None,
+            summary_text: "- Task [job_hd_idle] | PTY | update".into(),
+            error_snippet: None,
+            progress_summary: Some("Task [job_hd_idle] PTY update".into()),
+            is_terminal: false,
+        };
+
+        // Periodic/active-turn pulse must stay rejected while the session is idle.
+        coord.push_interrupts_for_active_turn(vec![mk()]).await;
+        assert!(!coord.has_pending_interrupts());
+        assert!(rx.try_recv().is_err());
+
+        // Event-driven handoff update is accepted while idle and wakes the runtime.
+        coord.push_handoff_update(vec![mk()]).await;
+        assert!(coord.has_pending_interrupts());
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(coord.drain_pending_interrupts().len(), 1);
     }
 
     #[test]

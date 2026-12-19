@@ -367,7 +367,9 @@ export function TaskLogPanelView({
             <span class="notranslate" translate={false}>{task.taskId}</span>
           </span>
           <span class={'task-log-drawer-kind kind-' + kindClass}>{kindLabel}</span>
-          <span class={'task-log-drawer-owner owner-' + effectiveOwner}>{ownerLabel}</span>
+          {task.kind !== 'user_handoff' && (
+            <span class={'task-log-drawer-owner owner-' + effectiveOwner}>{ownerLabel}</span>
+          )}
           <span class={'task-log-drawer-state' + (running ? ' is-live' : ' is-exited')}>
             {running ? t('tasks.drawerLive') : t('tasks.drawerExited')}
           </span>
