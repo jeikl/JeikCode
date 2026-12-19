@@ -117,6 +117,30 @@ export function shellCwdFromArgsObject(args: Record<string, unknown>): string {
   return pickAliasedString(args, SHELL_CWD_ALIAS_KEYS);
 }
 
+/** Compact lifecycle parameters shown beside the Bash summary. */
+export function shellModeParamsFromArgsObject(args: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  if (args.pty === true) out.push('pty=true');
+  const runMode = typeof args.run_mode === 'string' ? args.run_mode.trim() : '';
+  if (runMode) out.push(`run_mode=${runMode}`);
+  const shell = typeof args.shell === 'string' ? args.shell.trim() : '';
+  if (shell && shell !== 'default') out.push(`shell=${shell}`);
+  const settle = args.settle_secs;
+  if (
+    typeof settle === 'number' &&
+    Number.isFinite(settle) &&
+    (runMode === 'service' || runMode === 'handoff')
+  ) {
+    out.push(`settle_secs=${settle}`);
+  }
+  return out;
+}
+
+export function jsonShellModeParams(argsJson: string): string[] {
+  const obj = parseJsonObject(argsJson);
+  return obj ? shellModeParamsFromArgsObject(obj) : [];
+}
+
 function parseJsonObject(argsJson: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(argsJson) as unknown;
@@ -1689,9 +1713,17 @@ export function compactToolDisplay(
       description.push({ text: ' ', tone: 'punct' });
       description.push({ text: summary, tone: 'summary' });
     }
-    const command = shellCommandFromArgsObject(args);
-    if (command.trim()) {
-      params.push({ text: firstLine(command), tone: 'command' });
+    const modeParams = shellModeParamsFromArgsObject(args);
+    if (modeParams.length) {
+      modeParams.forEach((text, index) => {
+        if (index) params.push({ text: ' ', tone: 'punct' });
+        params.push({ text, tone: 'meta' });
+      });
+    } else {
+      const command = shellCommandFromArgsObject(args);
+      if (command.trim()) {
+        params.push({ text: firstLine(command), tone: 'command' });
+      }
     }
     return { description, params };
   }

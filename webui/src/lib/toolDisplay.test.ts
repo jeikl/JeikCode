@@ -180,6 +180,31 @@ test('bash summary is the description; command is the key parameter', () => {
   assert.deepEqual(noSummary.params, [{ text: 'git status', tone: 'command' }]);
 });
 
+test('bash compact display shows lifecycle params beside the summary', () => {
+  const display = compactToolDisplay(
+    'bash',
+    JSON.stringify({
+      summary: '查一下文件',
+      command: 'ls -la',
+      run_mode: 'handoff',
+      pty: true,
+      settle_secs: 3,
+    }),
+  );
+  assert.deepEqual(display.description, [
+    { text: 'Bash', tone: 'name' },
+    { text: ' ', tone: 'punct' },
+    { text: '查一下文件', tone: 'summary' },
+  ]);
+  assert.deepEqual(display.params, [
+    { text: 'pty=true', tone: 'meta' },
+    { text: ' ', tone: 'punct' },
+    { text: 'run_mode=handoff', tone: 'meta' },
+    { text: ' ', tone: 'punct' },
+    { text: 'settle_secs=3', tone: 'meta' },
+  ]);
+});
+
 test('MCP display uses the real server/tool and task uses its first label', () => {
   const mcp = compactToolDisplay(
     'mcp__brave-search__brave_web_search',

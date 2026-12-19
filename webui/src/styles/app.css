@@ -28964,3 +28964,53 @@ button.prompt-tag-chip.is-copyable.is-copied {
   align-items: center;
   color: var(--app-fold-tool-name);
 }
+
+/* Bash terminal summary row: description on the left, lifecycle params beside it. */
+.tool-terminal-cmd-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.tool-terminal-cmd-row .tool-terminal-cmd {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-terminal-params {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--app-fold-font-family);
+  font-size: 11px;
+  color: var(--app-fold-fg-muted);
+}
+.tool-terminal-params .tool-tone-meta {
+  color: var(--app-fold-fg-muted);
+  font-weight: 400;
+}
+@media (max-width: 768px) {
+  .tool-body.kind-terminal .tool-header .tool-name {
+    flex: 1 1 0 !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+  .tool-body.kind-terminal .tool-header .tool-key-param {
+    flex: 0 1 38% !important;
+    min-width: 0 !important;
+    max-width: 38% !important;
+  }
+  .tool-terminal-cmd-row {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .tool-terminal-params {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+}

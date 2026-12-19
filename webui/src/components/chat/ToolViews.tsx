@@ -13,6 +13,7 @@ import {
   isWritingTool,
   jsonArgString,
   jsonShellCommand,
+  jsonShellModeParams,
   jsonShellSummary,
   prettyToolText,
   resolveToolDiffPreview,
@@ -618,6 +619,7 @@ export function ToolTerminalBody({
   const live = tool.status === 'pending';
   const cmd = jsonShellCommand(tool.args) || tool.args;
   const summary = jsonShellSummary(tool.args).trim();
+  const modeParams = jsonShellModeParams(tool.args);
   const [copied, setCopied] = useState(false);
   const terminalOut = useMemo(() => formatTerminalOutput(tool.output), [tool.output]);
 
@@ -637,7 +639,23 @@ export function ToolTerminalBody({
 
   return (
     <div class={'tool-terminal' + (live ? ' is-live' : '')}>
-      {summary && <div class="tool-terminal-cmd">{highlightText(summary, search ?? '')}</div>}
+      {(summary || modeParams.length > 0) && (
+        <div class="tool-terminal-cmd-row">
+          {summary && (
+            <div class="tool-terminal-cmd">{highlightText(summary, search ?? '')}</div>
+          )}
+          {modeParams.length > 0 && (
+            <span class="tool-terminal-params notranslate" translate={false}>
+              {modeParams.map((param, index) => (
+                <span key={index} class="tool-tone-meta">
+                  {index > 0 ? ' ' : ''}
+                  {highlightText(param, search ?? '')}
+                </span>
+              ))}
+            </span>
+          )}
+        </div>
+      )}
       {cmd && <div class="tool-terminal-cmd">$ {highlightText(cmd, search ?? '')}</div>}
       {terminalOut && !hideOutput ? (
         <div class="code-block-wrapper tool-code-block">
