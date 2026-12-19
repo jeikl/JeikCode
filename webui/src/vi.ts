@@ -1772,7 +1772,7 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'settings.procBashWakeupLadderTitle': 'Thang đánh thức tiến trình Bash',
   'settings.procBashWakeupLadderDesc': 'Chuyển nền → kiểm tra giữ kết nối đầu tiên → giới hạn kiểm tra tiếp theo, tính bằng giây; phải thỏa 1 ≤ bậc1 ≤ bậc2 ≤ bậc3 ≤ 270.',
   'settings.procBashPtyPulseIntervalTitle': 'Khoảng thời gian kiểm tra terminal tương tác',
-  'settings.procBashPtyPulseIntervalDesc': 'Khoảng kiểm tra định kỳ cho tác vụ terminal tương tác do agent điều khiển (giây, mặc định 30, phạm vi 5–270). PTY handoff do người dùng quản lý không được kiểm tra định kỳ.',
+  'settings.procBashPtyPulseIntervalDesc': 'Khoảng kiểm tra định kỳ cho tác vụ terminal tương tác do agent điều khiển (giây, mặc định 30, phạm vi 5–270).',
   'settings.procMcpIdleTtlTitle': 'Thu hồi MCP theo phiên khi rảnh',
   'settings.procMcpIdleTtlHint': 'Thu hồi tiến trình MCP cấp phiên như Playwright sau khi không hoạt động; đặt 0 để tắt.',
   'settings.procMcpIdleTtlDesc': 'Các MCP chế độ Session sẽ tự động được thu hồi khi nhàn rỗi quá giá trị đã đặt',

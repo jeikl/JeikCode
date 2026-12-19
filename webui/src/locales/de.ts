@@ -1758,7 +1758,7 @@ export const de: Record<keyof typeof en, string> = {
   'settings.procBashWakeupLadderTitle': 'Aufwachstaffel für Bash-Prozesse',
   'settings.procBashWakeupLadderDesc': 'Vordergrund→Hintergrund → erster Aktivitätscheck → Obergrenze weiterer Checks in Sekunden; muss 1 ≤ Stufe1 ≤ Stufe2 ≤ Stufe3 ≤ 270 erfüllen.',
   'settings.procBashPtyPulseIntervalTitle': 'Prüfintervall für interaktive Terminals',
-  'settings.procBashPtyPulseIntervalDesc': 'Periodisches Prüfintervall für vom Agenten gesteuerte interaktive Terminalaufgaben in Sekunden (Standard 30, Bereich 5–270). Benutzer-Handoff-PTYs werden nicht periodisch geprüft.',
+  'settings.procBashPtyPulseIntervalDesc': 'Periodisches Prüfintervall für vom Agenten gesteuerte interaktive Terminalaufgaben in Sekunden (Standard 30, Bereich 5–270).',
   'settings.procMcpIdleTtlTitle': 'Freigabe inaktiver Sitzungs-MCPs',
   'settings.procMcpIdleTtlHint': 'Gibt ungenutzte sitzungsgebundene MCP-Prozesse wie Playwright nach Inaktivität frei; 0 deaktiviert dies.',
   'settings.procMcpIdleTtlDesc': 'MCP-Server im Session-Modus werden nach Ablauf dieser Zeit automatisch freigegeben',

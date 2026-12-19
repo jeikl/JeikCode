@@ -1758,7 +1758,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.procBashWakeupLadderTitle': 'Bash 程序喚醒階梯',
   'settings.procBashWakeupLadderDesc': '前景指令轉背景 → 首次保活巡檢 → 後續巡檢上限，單位秒；需滿足 1 ≤ 階梯1 ≤ 階梯2 ≤ 階梯3 ≤ 270。',
   'settings.procBashPtyPulseIntervalTitle': '互動終端巡視間隔',
-  'settings.procBashPtyPulseIntervalDesc': 'Agent 執行的終端輸入類工具輪詢間隔（秒，預設 30，範圍 5–270）。使用者接管的 handoff PTY 不參與週期巡視。',
+  'settings.procBashPtyPulseIntervalDesc': 'Agent 執行的終端輸入類工具輪詢間隔（秒，預設 30，範圍 5–270）。',
   'settings.procMcpIdleTtlTitle': '工作階段級 MCP 閒置回收',
   'settings.procMcpIdleTtlHint': '距離上次工具呼叫超過設定秒數且無執行中請求時自動回收；設為 0 停用。',
   'settings.procMcpIdleTtlDesc': '模式為 Session 的 MCP 超過設定值會自動回收',
