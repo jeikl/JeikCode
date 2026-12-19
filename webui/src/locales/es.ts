@@ -1758,7 +1758,7 @@ export const es: Record<keyof typeof en, string> = {
   'settings.procBashWakeupLadderTitle': 'Escalera de activación del proceso Bash',
   'settings.procBashWakeupLadderDesc': 'Paso a segundo plano → primera comprobación de actividad → límite de comprobaciones posteriores, en segundos; debe cumplir 1 ≤ nivel1 ≤ nivel2 ≤ nivel3 ≤ 270.',
   'settings.procBashPtyPulseIntervalTitle': 'Intervalo de comprobación de terminal interactivo',
-  'settings.procBashPtyPulseIntervalDesc': 'Intervalo de comprobación periódica de tareas de terminal interactivo controladas por el agente, en segundos (predeterminado 30, rango 5–270).',
+  'settings.procBashPtyPulseIntervalDesc': 'Intervalo de comprobación periódica de tareas de terminal interactivo controladas por el agente.',
   'settings.procMcpIdleTtlTitle': 'Liberación de MCP de sesión inactivos',
   'settings.procMcpIdleTtlHint': 'Libera procesos MCP de sesión inactivos como Playwright tras un periodo sin uso; usa 0 para desactivar.',
   'settings.procMcpIdleTtlDesc': 'Los servidores MCP en modo Session se liberan automáticamente tras superar este tiempo',

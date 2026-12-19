@@ -1758,7 +1758,7 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.procBashWakeupLadderTitle': 'سلّم تنبيه عملية Bash',
   'settings.procBashWakeupLadderDesc': 'الانتقال للخلفية → أول فحص للبقاء → حد الفحوص اللاحقة، بالثواني؛ يجب أن يتحقق 1 ≤ الدرجة1 ≤ الدرجة2 ≤ الدرجة3 ≤ 270.',
   'settings.procBashPtyPulseIntervalTitle': 'فاصل فحص الطرفية التفاعلية',
-  'settings.procBashPtyPulseIntervalDesc': 'فاصل الفحص الدوري لمهام الطرفية التفاعلية التي يديرها الوكيل بالثواني (الافتراضي 30، النطاق 5–270).',
+  'settings.procBashPtyPulseIntervalDesc': 'فاصل الفحص الدوري لمهام الطرفية التفاعلية التي يديرها الوكيل.',
   'settings.procMcpIdleTtlTitle': 'استعادة عمليات MCP الخاملة للجلسة',
   'settings.procMcpIdleTtlHint': 'يوقف عمليات MCP الخاملة المرتبطة بالجلسة مثل Playwright بعد فترة خمول؛ اضبطه على 0 للتعطيل.',
   'settings.procMcpIdleTtlDesc': 'تتم استعادة خوادم MCP في وضع Session تلقائياً عند تجاوز هذه المدة',

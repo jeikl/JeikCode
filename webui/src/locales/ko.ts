@@ -1758,7 +1758,7 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.procBashWakeupLadderTitle': 'Bash 프로세스 깨우기 단계',
   'settings.procBashWakeupLadderDesc': '포그라운드→백그라운드 전환 → 첫 연결 유지 점검 → 이후 점검 상한, 초 단위; 1 ≤ 단계1 ≤ 단계2 ≤ 단계3 ≤ 270을 충족해야 합니다.',
   'settings.procBashPtyPulseIntervalTitle': '대화형 터미널 점검 간격',
-  'settings.procBashPtyPulseIntervalDesc': '에이전트가 제어하는 대화형 터미널 작업의 주기 점검 간격(초, 기본 30, 범위 5–270).',
+  'settings.procBashPtyPulseIntervalDesc': '에이전트가 제어하는 대화형 터미널 작업의 주기 점검 간격.',
   'settings.procMcpIdleTtlTitle': '세션형 MCP 유휴 회수',
   'settings.procMcpIdleTtlHint': 'Playwright 같은 세션형 MCP 프로세스가 비활성 상태일 때 회수합니다(0으로 비활성).',
   'settings.procMcpIdleTtlDesc': 'Session 모드의 MCP는 설정 시간을 초과하면 자동으로 회수됩니다',

@@ -1758,7 +1758,7 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.procBashWakeupLadderTitle': 'Лестница пробуждения процесса Bash',
   'settings.procBashWakeupLadderDesc': 'Перевод из фона → первая проверка активности → верхний интервал проверок, в секундах; должно выполняться 1 ≤ ступень1 ≤ ступень2 ≤ ступень3 ≤ 270.',
   'settings.procBashPtyPulseIntervalTitle': 'Интервал проверки интерактивного терминала',
-  'settings.procBashPtyPulseIntervalDesc': 'Интервал периодической проверки интерактивных терминальных задач под управлением агента в секундах (по умолчанию 30, диапазон 5–270).',
+  'settings.procBashPtyPulseIntervalDesc': 'Интервал периодической проверки интерактивных терминальных задач под управлением агента.',
   'settings.procMcpIdleTtlTitle': 'Освобождение неактивных сессионных MCP',
   'settings.procMcpIdleTtlHint': 'Останавливает простаивающие сессионные процессы MCP вроде Playwright после простоя; 0 отключает.',
   'settings.procMcpIdleTtlDesc': 'MCP в режиме Session автоматически освобождаются при превышении заданного времени',

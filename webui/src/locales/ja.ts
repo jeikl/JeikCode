@@ -1758,7 +1758,7 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.procBashWakeupLadderTitle': 'Bash プロセス起床ラダー',
   'settings.procBashWakeupLadderDesc': 'フォアグラウンドからバックグラウンドへの移行 → 初回保活確認 → 以降の確認上限（秒）；1 ≤ ステップ1 ≤ ステップ2 ≤ ステップ3 ≤ 270 を満たす必要があります。',
   'settings.procBashPtyPulseIntervalTitle': '対話端末チェック間隔',
-  'settings.procBashPtyPulseIntervalDesc': 'エージェントが操作する対話型端末タスクの定期チェック間隔（秒、既定 30、範囲 5–270）。',
+  'settings.procBashPtyPulseIntervalDesc': 'エージェントが操作する対話型端末タスクの定期チェック間隔。',
   'settings.procMcpIdleTtlTitle': 'セッション MCP アイドル回収',
   'settings.procMcpIdleTtlHint': 'Playwright などセッション型 MCP の無通信回収時間（0 で無効化）',
   'settings.procMcpIdleTtlDesc': 'Session モードの MCP は設定時間を超えると自動的に回収されます',
