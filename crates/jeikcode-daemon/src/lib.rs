@@ -208,6 +208,7 @@ pub(crate) struct ProviderInfo {
     pub thinking_keep: Option<String>,
     pub reasoning_history: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub reasoning_levels: Option<Vec<String>>,
     pub skip_tls_verify: bool,
     pub ephemeral: bool,
     pub pricing: Option<jeikcode_config::config::provider::ProviderPricing>,
@@ -17242,7 +17243,8 @@ pub struct ModelInfo {
     /// `null` (the model's own default). Lets the webui reflect the active
     /// effort in the selector.
     pub reasoning_effort: Option<String>,
-    /// Available reasoning effort levels for this model (e.g. `["low", "medium", "high", "xhigh"]`).
+    /// Explicitly configured reasoning effort levels for this model (e.g. `["low", "medium", "high", "xhigh"]`).
+    /// Empty when unset; the UI falls back to its full standard ladder.
     pub reasoning_levels: Vec<String>,
     /// Explicit reasoning-model capability, when configured or inferred.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -17297,7 +17299,16 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                     p.reasoning_levels.as_deref(),
                 ),
                 reasoning_effort: p.reasoning_effort.clone(),
-                reasoning_levels: p.effective_reasoning_levels(),
+                reasoning_levels: p
+                    .reasoning_levels
+                    .clone()
+                    .filter(|levels| !levels.is_empty())
+                    .or_else(|| {
+                        jeikcode_capabilities::provider::resolve_model_capabilities(&p.model, None)
+                            .reasoning_levels
+                            .filter(|levels| !levels.is_empty())
+                    })
+                    .unwrap_or_default(),
                 reasoning_model: Some(p.is_reasoning_model()),
                 reasoning_history: p.reasoning_history.clone(),
                 context_window: Some(p.context_window).filter(|w| *w > 0),

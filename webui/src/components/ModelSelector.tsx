@@ -79,6 +79,8 @@ function HighlightText({ text, query }: { text: string; query: string }) {
   );
 }
 
+const STANDARD_REASONING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
 /** 各思考等级的默认预算数值（单位 Tokens）。 */
 const DEFAULT_EFFORT_BUDGETS: Record<string, number> = {
   minimal: 1024,
@@ -714,16 +716,22 @@ export function ModelSelector({
     focused?.scrollIntoView({ block: 'nearest' });
   }, [kbIndex, open, isComposer, narrow]);
 
-  // 思考强度标准候选阶梯：默认、off、minimal、low、medium、high、xhigh、max
-  const STANDARD_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  // 优先使用模型配置中持久化的推荐档位；无持久化档位时回退到全量标准阶梯。
   const currentLevels = useMemo(() => {
-    const set = new Set(STANDARD_LEVELS);
-    if (current?.reasoning_levels && Array.isArray(current.reasoning_levels)) {
-      for (const lvl of current.reasoning_levels) {
-        if (lvl) set.add(lvl.toLowerCase());
+    const configured = current?.reasoning_levels;
+    if (Array.isArray(configured) && configured.length > 0) {
+      const seen = new Set<string>();
+      const levels: string[] = [];
+      for (const lvl of configured) {
+        const normalized = lvl?.trim().toLowerCase();
+        if (normalized && !seen.has(normalized)) {
+          seen.add(normalized);
+          levels.push(normalized);
+        }
       }
+      if (levels.length > 0) return levels;
     }
-    return Array.from(set);
+    return STANDARD_REASONING_LEVELS;
   }, [current?.reasoning_levels]);
 
   const effortOptions = useMemo(() => {

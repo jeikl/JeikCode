@@ -43,6 +43,7 @@ pub(crate) struct CreateProviderRequest {
     pub thinking_keep: Option<String>,
     pub reasoning_history: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub reasoning_levels: Option<Vec<String>>,
     pub thinking_enabled: Option<bool>,
     pub thinking_budget: Option<u32>,
     pub pricing: Option<ProviderPricing>,
@@ -95,6 +96,8 @@ pub(crate) struct PatchProviderRequest {
     pub reasoning_history: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub reasoning_levels: Option<Option<Vec<String>>>,
     pub skip_tls_verify: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub pricing: Option<Option<ProviderPricing>>,
@@ -116,6 +119,18 @@ where
     D: serde::Deserializer<'de>,
 {
     serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn normalize_reasoning_levels(levels: Option<Vec<String>>) -> Option<Vec<String>> {
+    let levels = levels?;
+    let mut normalized = Vec::new();
+    for level in levels {
+        let level = level.trim().to_ascii_lowercase();
+        if !level.is_empty() && !normalized.contains(&level) {
+            normalized.push(level);
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 /// POST /provider-accounts / PUT /provider-accounts/:id
@@ -278,7 +293,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                 thinking_keep: req.thinking_keep.clone(),
                 reasoning_history: req.reasoning_history.clone(),
                 reasoning_effort: req.reasoning_effort.clone(),
-                reasoning_levels: None,
+                reasoning_levels: normalize_reasoning_levels(req.reasoning_levels.clone()),
                 thinking_enabled: req.thinking_enabled,
                 thinking_budget: req.thinking_budget,
                 compat: Default::default(),
@@ -344,7 +359,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         thinking_keep: req.thinking_keep,
         reasoning_history: req.reasoning_history,
         reasoning_effort: req.reasoning_effort,
-        reasoning_levels: None,
+        reasoning_levels: normalize_reasoning_levels(req.reasoning_levels),
         thinking_enabled: req.thinking_enabled,
         thinking_budget: req.thinking_budget,
         skip_tls_verify: req.skip_tls_verify,
@@ -563,6 +578,9 @@ pub(crate) async fn patch_provider(
             if let Some(value) = req.reasoning_effort {
                 existing.reasoning_effort = value;
             }
+            if let Some(value) = req.reasoning_levels {
+                existing.reasoning_levels = normalize_reasoning_levels(value);
+            }
             if let Some(value) = req.skip_tls_verify {
                 existing.skip_tls_verify = value;
             }
@@ -662,6 +680,9 @@ pub(crate) async fn patch_provider(
             }
             if let Some(value) = req.reasoning_effort {
                 existing_model.reasoning_effort = value;
+            }
+            if let Some(value) = req.reasoning_levels {
+                existing_model.reasoning_levels = normalize_reasoning_levels(value);
             }
             if req.clear_pricing {
                 existing_model.pricing = None;
@@ -832,6 +853,7 @@ pub(crate) async fn patch_provider(
             thinking_keep: None,
             reasoning_history: None,
             reasoning_effort: None,
+            reasoning_levels: None,
             skip_tls_verify: acc.skip_tls_verify,
             ephemeral: acc.ephemeral,
             pricing: None,
@@ -2835,6 +2857,7 @@ mod tests {
             thinking_keep: None,
             reasoning_history: Some(Some("include".into())),
             reasoning_effort: Some(Some("max".into())),
+            reasoning_levels: None,
             skip_tls_verify: Some(false),
             pricing: None,
             clear_pricing: false,

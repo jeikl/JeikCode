@@ -256,12 +256,6 @@ enum ModelField {
     MakeDefault,
 }
 
-/// Reasoning-effort ladder matching the WebUI model dialog. Empty string means
-/// "auto-recommended" (let the provider/model default decide).
-const REASONING_EFFORT_LEVELS: &[&str] = &[
-    "", "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
-
 /// Pick the real effort level to preselect when the config leaves
 /// `reasoning_effort` unset (shown next to an "auto-recommended" note).
 fn recommended_reasoning_effort(model: &str, levels: Option<&[String]>) -> String {
@@ -421,6 +415,9 @@ struct ModelForm {
     reasoning_history: bool,
     /// Chosen reasoning effort ("" / untouched = auto-recommended).
     reasoning_effort: String,
+    /// Existing configured `reasoning_levels` (edit mode); takes precedence over
+    /// capability recommendations and the full standard fallback.
+    reasoning_levels: Option<Vec<String>>,
     make_default: bool,
     focus: ModelField,
     /// When set, this is an edit of an existing model id (account locked).
@@ -472,6 +469,7 @@ impl ModelForm {
             reasoning_model: false,
             reasoning_history: false,
             reasoning_effort: String::new(),
+            reasoning_levels: None,
             make_default: true,
             focus: ModelField::Account,
             edit_id: None,
@@ -521,6 +519,7 @@ impl ModelForm {
             reasoning_model,
             reasoning_history: m.reasoning_history.as_deref() == Some("include"),
             reasoning_effort: m.reasoning_effort.clone().unwrap_or_default(),
+            reasoning_levels: m.reasoning_levels.clone(),
             make_default: config.effective_model_selection().as_deref() == Some(id),
             focus: ModelField::Model,
             edit_id: Some(id.to_string()),
@@ -631,23 +630,43 @@ impl ModelForm {
         }
     }
 
+    /// Levels shown/cycled for the current model: configured list first, then
+    /// the model capability recommendation, and only then the full fallback.
+    fn available_reasoning_levels(&self) -> Vec<String> {
+        if let Some(configured) = self
+            .reasoning_levels
+            .as_ref()
+            .filter(|levels| !levels.is_empty())
+        {
+            return configured.clone();
+        }
+        if let Some(recommended) = self
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.reasoning_levels.as_ref())
+            .filter(|levels| !levels.is_empty())
+        {
+            return recommended.clone();
+        }
+        default_reasoning_levels_for(&self.model)
+    }
+
     fn cycle_reasoning_effort(&mut self, forward: bool) {
-        let levels: Vec<&str> = REASONING_EFFORT_LEVELS
-            .iter()
-            .copied()
-            .filter(|level| !level.is_empty())
-            .collect();
+        let levels = self.available_reasoning_levels();
+        if levels.is_empty() {
+            return;
+        }
         let effective = self.effective_reasoning_effort();
         let idx = levels
             .iter()
-            .position(|level| *level == effective.as_str())
+            .position(|level| level.eq_ignore_ascii_case(&effective))
             .unwrap_or(0);
         let next = if forward {
             (idx + 1) % levels.len()
         } else {
             (idx + levels.len() - 1) % levels.len()
         };
-        self.reasoning_effort = levels[next].to_string();
+        self.reasoning_effort = levels[next].clone();
         self.reasoning_effort_touched = true;
     }
 
@@ -1606,10 +1625,7 @@ impl ProviderPanel {
                         }
                         if signed_thinking || reasoning_model {
                             if model.reasoning_levels.as_ref().is_none_or(|l| l.is_empty()) {
-                                model.reasoning_levels =
-                                    Some(recommended_reasoning_levels.clone().unwrap_or_else(
-                                        || default_reasoning_levels_for(&model_name),
-                                    ));
+                                model.reasoning_levels = recommended_reasoning_levels.clone();
                             }
                             model.reasoning_effort = Some(reasoning_effort_choice.clone());
                             model.reasoning_history = Some(history_value.to_string());
@@ -1632,10 +1648,7 @@ impl ProviderPanel {
                                 .as_ref()
                                 .is_none_or(|l| l.is_empty())
                             {
-                                provider.reasoning_levels =
-                                    Some(recommended_reasoning_levels.clone().unwrap_or_else(
-                                        || default_reasoning_levels_for(&model_name),
-                                    ));
+                                provider.reasoning_levels = recommended_reasoning_levels.clone();
                             }
                             provider.reasoning_effort = Some(reasoning_effort_choice.clone());
                             provider.reasoning_history = Some(history_value.to_string());
@@ -1670,11 +1683,11 @@ impl ProviderPanel {
                             reasoning_history: persist_reasoning.then(|| history_value.to_string()),
                             reasoning_effort: persist_reasoning
                                 .then(|| reasoning_effort_choice.clone()),
-                            reasoning_levels: persist_reasoning.then(|| {
-                                recommended_reasoning_levels
-                                    .clone()
-                                    .unwrap_or_else(|| default_reasoning_levels_for(&model_name))
-                            }),
+                            reasoning_levels: if persist_reasoning {
+                                recommended_reasoning_levels.clone()
+                            } else {
+                                None
+                            },
                             thinking_enabled: None,
                             thinking_budget: None,
                             compat: Default::default(),
@@ -2803,6 +2816,7 @@ mod tests {
             reasoning_model: false,
             reasoning_history: false,
             reasoning_effort: String::new(),
+            reasoning_levels: None,
             make_default: true,
             focus: ModelField::Account,
             edit_id: None,
@@ -2866,6 +2880,7 @@ mod tests {
             reasoning_model: false,
             reasoning_history: false,
             reasoning_effort: String::new(),
+            reasoning_levels: None,
             make_default: true,
             focus: ModelField::Model,
             edit_id: None,
@@ -2906,6 +2921,7 @@ mod tests {
             reasoning_model: false,
             reasoning_history: false,
             reasoning_effort: String::new(),
+            reasoning_levels: None,
             make_default: false,
             focus: ModelField::Model,
             edit_id: None,
@@ -2950,6 +2966,7 @@ mod tests {
             reasoning_model: false,
             reasoning_history: false,
             reasoning_effort: String::new(),
+            reasoning_levels: None,
             make_default: false,
             focus: ModelField::Model,
             edit_id: None,

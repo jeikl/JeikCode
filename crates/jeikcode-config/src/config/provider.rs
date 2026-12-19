@@ -347,42 +347,29 @@ pub fn resolve_is_reasoning_model(explicit: Option<bool>, model: &str, base_url:
         || u.contains("mimo")
 }
 
+/// Full standard reasoning-effort ladder used only when neither configuration
+/// nor a model capability recommendation provides a supported level list.
+pub fn full_reasoning_levels() -> Vec<String> {
+    vec![
+        "off".into(),
+        "minimal".into(),
+        "low".into(),
+        "medium".into(),
+        "high".into(),
+        "xhigh".into(),
+        "max".into(),
+    ]
+}
+
 /// Cycle list for Ctrl+T / `/effort` when `reasoning_levels` is unset.
 ///
-/// Any Grok model gets the four official gears (`low/medium/high/xhigh`).
-/// DeepSeek V4-style models get `max` as the top gear. Everything else uses
-/// the three-step `low/medium/high` ladder.
+/// The caller is expected to resolve model capability recommendations first;
+/// this only provides the full standard fallback ladder.
 ///
 /// `reasoning_effort` (the current wire value) is a **separate** field: set
 /// either one and the UI still shows the control; this list is what gets cycled.
-pub fn default_reasoning_levels_for(model: &str) -> Vec<String> {
-    let m = model.to_ascii_lowercase();
-    if m.contains("grok") {
-        vec![
-            "off".into(),
-            "low".into(),
-            "medium".into(),
-            "high".into(),
-            "xhigh".into(),
-        ]
-    } else if m.contains("deepseek") || m.contains("v4") {
-        vec![
-            "off".into(),
-            "low".into(),
-            "medium".into(),
-            "high".into(),
-            "max".into(),
-        ]
-    } else {
-        vec![
-            "off".into(),
-            "low".into(),
-            "medium".into(),
-            "high".into(),
-            "xhigh".into(),
-            "max".into(),
-        ]
-    }
+pub fn default_reasoning_levels_for(_model: &str) -> Vec<String> {
+    full_reasoning_levels()
 }
 
 /// Suggested current gear when adding a model that has no `reasoning_effort` yet.
@@ -1165,7 +1152,7 @@ output_per_million = 0
         for name in ["grok-4.6", "grok-4.5", "x-ai/grok-4", "GROK-beta"] {
             assert_eq!(
                 default_reasoning_levels_for(name),
-                vec!["off", "low", "medium", "high", "xhigh"]
+                full_reasoning_levels()
             );
             assert_eq!(default_reasoning_effort_for(name).as_deref(), Some("high"));
         }
@@ -1193,10 +1180,7 @@ output_per_million = 0
             reasoning_model: None,
             compat: Default::default(),
         };
-        assert_eq!(
-            cfg.effective_reasoning_levels(),
-            vec!["off", "low", "medium", "high", "xhigh"]
-        );
+        assert_eq!(cfg.effective_reasoning_levels(), full_reasoning_levels());
     }
 
     #[test]

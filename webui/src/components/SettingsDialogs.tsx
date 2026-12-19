@@ -27,7 +27,7 @@ import {
   UpstreamModel,
 } from '../api';
 import { useSettings, Theme } from '../settings';
-import { languageOptions, Lang } from '../i18n';
+import { languageOptions, Lang, MsgKey } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Select, type SelectOption } from './Select';
 import { ContextWindowControl, fmtContextWindow } from './ContextWindowControl';
@@ -1150,6 +1150,8 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
  * 协议 / Base URL / API Key 只在提供商账号阶段配置；这里只选账号，并填写
  * 模型别名、模型 ID（可从上游刷新）、上下文与思考类设置。
  */
+const STANDARD_REASONING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
 function ProviderFormDialog({
   editing,
   defaultAccount,
@@ -1165,17 +1167,6 @@ function ProviderFormDialog({
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
-
-  const reasoningEffortOptions = [
-    { value: '', label: t('settings.effortDefault') },
-    { value: 'off', label: t('effort.off') },
-    { value: 'minimal', label: t('effort.minimal') },
-    { value: 'low', label: t('effort.low') },
-    { value: 'medium', label: t('effort.medium') },
-    { value: 'high', label: t('effort.high') },
-    { value: 'xhigh', label: t('effort.xhigh') },
-    { value: 'max', label: t('effort.max') },
-  ];
 
   const initialAccount =
     editing?.account ||
@@ -1224,6 +1215,58 @@ function ProviderFormDialog({
     reasoningHistory: false,
   });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+
+  // 推荐档位到达后即时替换下拉选项（不写入配置，保存时才落库）；
+  // 无推荐且无已配置档位时回退为全量标准档位（仅展示，不落库）。
+  const persistedReasoningLevels = useMemo(() => {
+    const clean = (raw: string[] | null | undefined): string[] | null => {
+      if (!Array.isArray(raw) || raw.length === 0) return null;
+      const seen = new Set<string>();
+      const list: string[] = [];
+      for (const item of raw) {
+        const level = item.trim().toLowerCase();
+        if (level && !seen.has(level)) {
+          seen.add(level);
+          list.push(level);
+        }
+      }
+      return list.length > 0 ? list : null;
+    };
+    const recommended = clean(capabilities?.reasoning_levels);
+    if (recommended) return recommended;
+    if (isEdit && model.trim() === editing?.model.trim()) {
+      return clean(editing?.reasoning_levels);
+    }
+    return null;
+  }, [capabilities?.reasoning_levels, editing?.model, editing?.reasoning_levels, isEdit, model]);
+
+  const effectiveReasoningLevels = persistedReasoningLevels ?? STANDARD_REASONING_LEVELS;
+
+  const reasoningEffortOptions = useMemo<SelectOption<string>[]>(() => {
+    const options: SelectOption<string>[] = [
+      { value: '', label: t('settings.effortDefault') },
+    ];
+    for (const level of effectiveReasoningLevels) {
+      const key = `effort.${level}` as MsgKey;
+      let label = level;
+      try {
+        const translated = t(key);
+        if (translated && translated !== key) label = translated;
+      } catch {
+        label = level;
+      }
+      options.push({ value: level, label });
+    }
+    return options;
+  }, [effectiveReasoningLevels, t]);
+
+  useEffect(() => {
+    if (!reasoningEffort) return;
+    if (!effectiveReasoningLevels.includes(reasoningEffort.toLowerCase())) {
+      setReasoningEffort('');
+    }
+  }, [effectiveReasoningLevels, reasoningEffort]);
+
   // 探活：用当前账号 key/url 按协议发一次极小「Hi」，展示 OK+延迟 / Failed。
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<{
@@ -1314,6 +1357,14 @@ function ProviderFormDialog({
       return null;
     }
   };
+
+  useEffect(() => {
+    if (isEdit && model.trim() && selectedAccount) {
+      void queryCapabilities(model, { accountId: selectedAccount.id });
+    }
+    // 编辑已有模型时打开弹窗即拉取本地推荐，便于下拉框直接展示推荐档位。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const adoptRecommendations = () => {
     if (!capabilities) return;
@@ -1426,6 +1477,7 @@ function ProviderFormDialog({
       supports_vision: finalSupportsVision,
       reasoning_model: finalReasoningModel,
       reasoning_effort: finalReasoningModel && reasoningEffort ? reasoningEffort : null,
+      reasoning_levels: finalReasoningModel ? persistedReasoningLevels : null,
       reasoning_history: finalReasoningModel
         ? (isEdit && !touchedRef.current.reasoningHistory && !editing?.reasoning_history
             ? null

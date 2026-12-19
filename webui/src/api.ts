@@ -2550,6 +2550,7 @@ export interface ProviderInfo {
   thinking_keep?: string | null;
   reasoning_history?: string | null;
   reasoning_effort?: string | null;
+  reasoning_levels?: string[] | null;
   skip_tls_verify?: boolean;
   supports_vision?: boolean | null;
   reasoning_model?: boolean | null;
@@ -3964,6 +3965,7 @@ export interface CreateProviderBody {
   supports_vision?: boolean;
   reasoning_model?: boolean;
   reasoning_effort?: string | null;
+  reasoning_levels?: string[] | null;
   reasoning_history?: string | null;
   thinking_enabled?: boolean | null;
   thinking_type?: string | null;
@@ -4000,6 +4002,7 @@ export interface UpdateProviderBody {
   supports_vision?: boolean | null;
   reasoning_model?: boolean | null;
   reasoning_effort?: string | null;
+  reasoning_levels?: string[] | null;
   reasoning_history?: string | null;
   thinking_enabled?: boolean | null;
   thinking_type?: string | null;

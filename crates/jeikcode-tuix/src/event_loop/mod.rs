@@ -26807,12 +26807,23 @@ fn sync_reasoning_effort_from_provider(ctx: &mut LoopCtx) {
 }
 
 /// Retrieve the active/configured reasoning effort levels for the current model/provider.
+/// Priority: persisted config value → local capability recommendation → full fallback.
 pub(crate) fn effective_reasoning_levels_for_provider(ctx: &LoopCtx) -> Vec<String> {
     let selection = ctx.config.effective_model_selection().unwrap_or_default();
-    if let Some(p) = ctx.config.provider_config_for_selection(&selection) {
-        return p.effective_reasoning_levels();
+    let (model, configured) = match ctx.config.provider_config_for_selection(&selection) {
+        Some(p) => (p.model.clone(), p.reasoning_levels.clone()),
+        None => (ctx.model_name.clone(), None),
+    };
+    if let Some(levels) = configured.filter(|levels| !levels.is_empty()) {
+        return levels;
     }
-    jeikcode_config::config::provider::default_reasoning_levels_for(&ctx.model_name)
+    if let Some(levels) = jeikcode_capabilities::provider::resolve_model_capabilities(&model, None)
+        .reasoning_levels
+        .filter(|levels| !levels.is_empty())
+    {
+        return levels;
+    }
+    jeikcode_config::config::provider::full_reasoning_levels()
 }
 
 /// Persist the current reasoning_effort to config.toml
