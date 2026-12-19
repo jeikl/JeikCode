@@ -250,7 +250,7 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": ["one_shot", "service", "handoff"],
                     "default": "one_shot",
-                    "description": "Lifetime and ownership intent. 'one_shot' (default): for commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, is automatically moved to background after a while, sends progress/completion notifications, and can be waited/awakened. 'service': ONLY for true long-lived, agent-owned services (dev/mock servers, watchers, workers, daemons); never for builds or log streaming; returns a task id, stays alive, and can be stopped with task_ctl kill. 'handoff': ONLY when a program/installer cannot be completed automatically through CLI/PTY/silent flags and requires manual user interaction/authorization (e.g. GUI installer wizard, UAC prompt, manual device confirmation), or when the user explicitly asks to take over; returns a task id, stays alive, user owns lifecycle, agent task_ctl kill is refused, output inspection supported."
+                    "description": "Lifetime and ownership intent. 'one_shot' (default): normal command, runs in the foreground; the system automatically moves long-running commands to the background and periodically sends progress/completion notifications. 'service': ONLY for true long-lived, agent-owned services (dev/mock servers, watchers, workers, daemons); not for builds or log streams. 'handoff': ONLY when a program cannot be completed automatically through CLI/PTY/silent flags and requires manual user interaction/authorization (e.g. GUI installer wizard, UAC prompt, device confirmation), or the user explicitly asks to take over."
                 },
                 "settle_secs": {
                     "type": "integer",
@@ -2556,18 +2556,21 @@ fn shell_tool_description(
     // macro (not a `const`) because `concat!` only splices literals.
     macro_rules! base {
         () => {
-            "Run a shell command. Use `;` only when the next command must run even if the previous failed. \
+            "Run a shell command. \
+             Prefer dedicated tools for file operations: `read` (also lists directories), `grep`, `glob`, `edit`, `write`; \
+             use this tool only when a dedicated tool cannot cover the task. \
+             For independent steps, issue parallel tool calls. \
              Long output is auto-folded to a head/tail preview with a recoverable artifact:// handle; \
-             never use head/tail/sed just to shorten a complete read."
+             do not pipe it through `head`/`tail`/`sed` just to shorten it."
         };
     }
     macro_rules! hang_suffix {
         () => {
             "\n\
              Without `pty=true` this shell has no keyboard: do not run interactive commands \
-             (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`); use one-shot flags \
-             (`--no-pager`, `-n`, `-c`, `--batch`). For interactive CLI programs, use `pty=true` with \
-             `run_mode=\"service\"` or `\"handoff\"`, then drive via `task_ctl write_stdin/output`."
+             (`tail -f`, `watch`, `ping` without `-c`); prefer non-interactive flags \
+             (e.g. `--no-pager`, `-n`). For interactive CLI programs, use `pty=true` with \
+             `run_mode=\"service\"` or `\"handoff\"`."
         };
     }
     macro_rules! cmd_suffix {
@@ -8417,8 +8420,8 @@ mod tests {
             "schema must advertise shell scope: {desc}"
         );
         assert!(
-            !desc.contains("Prefer dedicated tools for files"),
-            "removed redundant dedicated-tools steering clause: {desc}"
+            desc.contains("Prefer dedicated tools for file operations"),
+            "schema must steer file operations to dedicated tools: {desc}"
         );
         assert!(
             !desc.contains("read_file"),
@@ -9044,7 +9047,7 @@ mod tests {
     // (`pwsh -Command`, `cmd //c`, `dir`) and mishandles spaced paths
     // (`if exist "C:\Program Files"` wrongly reported as not existing). The
     // description must (a) pin a single shell, (b) demand quoting spaced paths,
-    // and (c) steer file ops to the native read_file/grep/glob tools.
+    // and (c) steer file ops to the native read/grep/glob tools.
     #[test]
     fn windows_description_discourages_shell_mixing_and_steers_to_native_tools() {
         let win = shell_tool_description(true, false, false);
@@ -9099,10 +9102,11 @@ mod tests {
             lc.contains("forward slash") || lc.contains("/c/") || lc.contains("c:/"),
             "must steer to forward-slash / POSIX paths: {d}"
         );
-        // Base shell scope still present; redundant dedicated-tools clause removed.
+        // Base shell scope and dedicated-tools steering still present.
         assert!(
-            d.contains("Run a shell command") && !d.contains("Prefer dedicated tools for files"),
-            "base scope retained: {d}"
+            d.contains("Run a shell command")
+                && d.contains("Prefer dedicated tools for file operations"),
+            "base scope and dedicated-tools steering retained: {d}"
         );
         // Must steer output-discard to /dev/null, NOT `nul`: under Git Bash `> nul`
         // creates a stray, undeletable file (we also rewrite it defensively).
@@ -9166,18 +9170,16 @@ mod tests {
             "unix desc must advertise shell scope: {unix}"
         );
         assert!(
-            !unix.contains("Prefer dedicated tools for files"),
-            "unix desc must omit removed dedicated-tools clause: {unix}"
+            unix.contains("Prefer dedicated tools for file operations"),
+            "unix desc must steer file operations to dedicated tools: {unix}"
         );
         assert!(
             !unix.contains("read_file"),
             "unix desc must not advertise purged/legacy tool names: {unix}"
         );
         assert!(
-            unix.contains(
-                "Use `;` only when the next command must run even if the previous failed"
-            ),
-            "unix desc must explain `;` sequencing: {unix}"
+            unix.contains("For independent steps, issue parallel tool calls"),
+            "unix desc must steer independent steps to parallel tool calls: {unix}"
         );
         assert!(
             !unix.contains("cmd.exe"),
