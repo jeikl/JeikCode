@@ -624,6 +624,25 @@ mod tests {
     }
 
     #[test]
+    fn user_handoff_kind_survives_daemon_restart_reconcile() {
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("sess-handoff.tasks.json");
+        let mut task = sample_running("job_handoff", "boot-1", "");
+        task.kind = TaskKind::UserHandoff;
+        upsert_running_task_at(&ledger_path, task).unwrap();
+        assert_eq!(
+            reconcile_daemon_restart_at(&ledger_path, "boot-2").unwrap(),
+            1
+        );
+        let ledger = read_task_ledger_at(&ledger_path).unwrap();
+        assert_eq!(ledger.pending_closure.len(), 1);
+        assert_eq!(ledger.pending_closure[0].kind, TaskKind::UserHandoff);
+        let events = format_closed_records_as_interrupt_events(&ledger.pending_closure, 0);
+        assert_eq!(events[0].kind, TaskKind::UserHandoff);
+        assert_eq!(events[0].event_kind, SystemEventKind::DaemonRestarted);
+    }
+
+    #[test]
     fn agent_stopped_closure_is_skipped_during_replay() {
         let records = vec![
             ClosedTaskRecord {

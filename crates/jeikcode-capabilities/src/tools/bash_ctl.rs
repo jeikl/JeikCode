@@ -281,6 +281,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_ctl_refuses_killing_user_handoff_task() {
+        let rt = Arc::new(BashRuntimeState::new());
+        let task = seed_task(&rt, "job_handoff", TaskKind::UserHandoff);
+        let tool = TaskCtlTool::with_runtime_state(Arc::clone(&rt));
+        let killed = tool
+            .execute(r#"{"action":"kill","task_id":"job_handoff"}"#, &dummy_ctx())
+            .await;
+        assert!(killed.is_error, "agent kill must be refused");
+        assert!(killed.content.contains("owned by the user"));
+        assert!(!task.kill.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn task_ctl_list_and_kill_roundtrip() {
         let rt = Arc::new(BashRuntimeState::new());
         let task = seed_task(&rt, "job_ctl1", TaskKind::PromotedForeground);
