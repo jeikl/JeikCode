@@ -122,16 +122,10 @@ fn command_name_or_alias_has_prefix(name: &str, prefix_lower: &str) -> bool {
     name.starts_with(prefix_lower) || aliases_for(name).any(|a| a.starts_with(prefix_lower))
 }
 
-/// Slash-menu display label for a command: `session (new)` when it has
-/// aliases, else just the name. The renderer uses this so an alias shows as one
-/// annotated row; the stored item name stays canonical for insert/dispatch.
+/// Slash-menu display label for a command: just the canonical name. Aliases
+/// remain resolvable on input/search but are no longer shown in parentheses.
 pub fn command_display_name(canonical: &str) -> String {
-    let joined = aliases_for(canonical).collect::<Vec<_>>().join(", ");
-    if joined.is_empty() {
-        canonical.to_string()
-    } else {
-        format!("{canonical} ({joined})")
-    }
+    canonical.to_string()
 }
 
 /// Curated order for the bare `/` palette. Keeps the first screen focused on
@@ -457,15 +451,12 @@ mod tests {
     }
 
     #[test]
-    fn display_name_annotates_aliased_commands_only() {
-        assert_eq!(
-            command_display_name("sessions"),
-            "sessions (resume, continue)"
-        );
-        assert_eq!(command_display_name("quit"), "quit (exit)");
+    fn display_name_shows_canonical_command_only() {
+        assert_eq!(command_display_name("sessions"), "sessions");
+        assert_eq!(command_display_name("quit"), "quit");
+        assert_eq!(command_display_name("modelsadd"), "modelsadd");
         assert_eq!(command_display_name("new"), "new");
         assert_eq!(command_display_name("clear"), "clear");
-        // Commands without aliases render as their bare name.
         assert_eq!(command_display_name("model"), "model");
     }
 
