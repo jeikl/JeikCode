@@ -5488,7 +5488,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             .zip(match &input.prepare.session {
                                 crate::SessionMode::Resume(id)
                                 | crate::SessionMode::ExternalSnapshot { id, .. }
-                                | crate::SessionMode::Draft { id } => Some(id),
+                                | crate::SessionMode::Draft { id, .. } => Some(id),
                                 crate::SessionMode::Fresh | crate::SessionMode::Disabled => None,
                             })
                             .is_some_and(|(current, target)| current.id == *target);
@@ -8065,7 +8065,7 @@ fn matching_session_lease(
     let target_id = match target {
         crate::SessionMode::Resume(id)
         | crate::SessionMode::ExternalSnapshot { id, .. }
-        | crate::SessionMode::Draft { id } => id,
+        | crate::SessionMode::Draft { id, .. } => id,
         crate::SessionMode::Fresh | crate::SessionMode::Disabled => return None,
     };
     parts

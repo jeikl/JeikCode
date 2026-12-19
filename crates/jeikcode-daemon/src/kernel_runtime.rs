@@ -219,7 +219,7 @@ async fn start_native_runtime_with_session_bootstrap(
     };
     let reuse_bash_runtime = match &session {
         SessionMode::Resume(id)
-        | SessionMode::Draft { id }
+        | SessionMode::Draft { id, .. }
         | SessionMode::ExternalSnapshot { id, .. } => Some(get_or_create_shared_bash_runtime(id)),
         SessionMode::Fresh | SessionMode::Disabled => None,
     };
@@ -321,7 +321,14 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
                 || manager.legacy_path(&id).ok().is_some_and(|p| p.exists());
             if snapshot.messages.is_empty() && !has_existing {
                 // TUI/WebUI `/new` draft: do not write an empty catalog row.
-                SessionMode::Draft { id }
+                // 草稿槽中的思考档位随 Draft 模式带入 staged meta，首轮落盘即持久化。
+                let (reasoning_effort, thinking_budget) =
+                    crate::native_live::get_session_draft_effort(&id).unwrap_or((None, None));
+                SessionMode::Draft {
+                    id,
+                    reasoning_effort,
+                    thinking_budget,
+                }
             } else {
                 SessionMode::ExternalSnapshot { id, snapshot }
             }
@@ -334,7 +341,10 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
         )
         .await;
         let (runtime, _) = match runtime {
-            Ok(runtime) => runtime,
+            Ok(runtime) => {
+                let _ = crate::native_live::take_session_draft_effort(&session_id);
+                runtime
+            }
             Err(error)
                 if matches!(
                     error,

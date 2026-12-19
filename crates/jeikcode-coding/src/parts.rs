@@ -65,7 +65,16 @@ pub enum SessionMode {
     Fresh,
     /// Same as [`Fresh`] but reuse a pre-assigned id (WebUI/TUI `/new` draft).
     /// Staged until first Submit — no empty catalog row.
-    Draft { id: String },
+    ///
+    /// `reasoning_effort` / `thinking_budget` carry the session-level thinking
+    /// override chosen while the session was still a draft (kept in the daemon's
+    /// draft slot) so the first catalog commit writes it into `SessionMeta`
+    /// instead of dropping back to the provider default.
+    Draft {
+        id: String,
+        reasoning_effort: Option<String>,
+        thinking_budget: Option<u32>,
+    },
     /// Resume the given session id from its complete native aggregate. `prepare`
     /// errors unless metadata, snapshot, and presentation are all present and the
     /// metadata owner is `Native`; compatibility callers must import first.
@@ -617,13 +626,21 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 staged_fresh: stage_fresh.then_some(meta),
             })
         }
-        SessionMode::Draft { id } => {
+        SessionMode::Draft {
+            id,
+            reasoning_effort,
+            thinking_budget,
+        } => {
             let manager = Arc::new(SessionManager::for_project(&cfg.working_dir));
             let lease = session_lease(&manager, id, reuse_lease.as_ref())?;
             let now = jeikcode_capabilities::session::now_ms();
             let mut meta = SessionMeta::new(id, cfg.working_dir.to_string_lossy().as_ref(), now);
             meta.owner = StorageOwner::Native;
             apply_pinned_session_display_name(&mut meta, cfg.session_display_name.as_deref());
+            // 首轮落盘前选好的思考档位/预算随草稿模式进入 staged meta，
+            // 避免首次 Submit 写 meta 时丢失并回退到模型默认值。
+            meta.reasoning_effort = reasoning_effort.clone();
+            meta.thinking_budget = *thinking_budget;
             // Drafts are always staged — never catalog-visible until first Submit.
             Some(SessionBinding {
                 id: id.clone(),
@@ -3131,6 +3148,8 @@ mod tests {
         let mut opts = io_free_opts();
         opts.session = SessionMode::Draft {
             id: "draft-alice".into(),
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         let mut parts =
@@ -3146,6 +3165,47 @@ mod tests {
         assert_eq!(meta.name, "alice_a");
         assert!(meta.user_renamed);
         assert_eq!(meta.message_count, 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    async fn draft_first_submit_persists_pre_submit_effort_override() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let cfg = CodingAgentConfig::new("k", "http://localhost", "m", project.path());
+        let mut opts = io_free_opts();
+        opts.session = SessionMode::Draft {
+            id: "draft-effort".into(),
+            reasoning_effort: Some("max".into()),
+            thinking_budget: Some(16384),
+        };
+
+        let mut parts =
+            prepare_with_plugin_hooks_reusing_lease(&cfg, opts, Vec::new(), None, true, None)
+                .await
+                .unwrap();
+        // 草稿仍未落盘，不应有空的 catalog 行。
+        assert!(parts
+            .session
+            .as_ref()
+            .unwrap()
+            .manager
+            .read_meta("draft-effort")
+            .is_err());
+
+        parts
+            .publish_staged_session_with_first_input(Some("你好"))
+            .unwrap();
+        let meta = parts
+            .session
+            .as_ref()
+            .unwrap()
+            .manager
+            .read_meta("draft-effort")
+            .unwrap();
+        assert_eq!(meta.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(meta.thinking_budget, Some(16384));
     }
 
     #[tokio::test]

@@ -657,26 +657,45 @@ pub async fn ensure_registry_runner(
         Some(&session_id),
     );
 
-    let session_mode = if let Ok(snapshot) = load_snapshot(&working_dir, &session_id) {
-        let _ = take_session_draft(&session_id);
-        let _ = take_session_draft_provider(&session_id);
-        let _ = take_session_draft_effort(&session_id);
-        jeikcode_coding::SessionMode::ExternalSnapshot {
-            id: session_id.clone(),
-            snapshot,
-        }
-    } else {
-        // Keep the draft registration until catalog persist. Taking it here
-        // made `/live` fall back to the hub's empty view-only snapshot after
-        // the first Submit, wiping the WebUI canvas on reconnect.
-        jeikcode_coding::SessionMode::Draft {
-            id: session_id.clone(),
-        }
-    };
+    let (session_mode, consumes_draft_effort) =
+        if let Ok(snapshot) = load_snapshot(&working_dir, &session_id) {
+            let _ = take_session_draft(&session_id);
+            let _ = take_session_draft_provider(&session_id);
+            let _ = take_session_draft_effort(&session_id);
+            (
+                jeikcode_coding::SessionMode::ExternalSnapshot {
+                    id: session_id.clone(),
+                    snapshot,
+                },
+                true,
+            )
+        } else {
+            // Keep the draft registration until catalog persist. Taking it here
+            // made `/live` fall back to the hub's empty view-only snapshot after
+            // the first Submit, wiping the WebUI canvas on reconnect.
+            // 首轮落盘前选好的思考档位暂存在草稿槽中：随 Draft 模式带入 staged meta，
+            // 首次提交写 meta 时即可持久化，而不是回退到模型默认值。
+            let (reasoning_effort, thinking_budget) =
+                get_session_draft_effort(&session_id).unwrap_or((None, None));
+            (
+                jeikcode_coding::SessionMode::Draft {
+                    id: session_id.clone(),
+                    reasoning_effort,
+                    thinking_budget,
+                },
+                false,
+            )
+        };
 
     let (runtime, _) =
         match crate::start_native_runtime_with_session(runtime_config, session_mode).await {
-            Ok(runtime) => runtime,
+            Ok(runtime) => {
+                if !consumes_draft_effort {
+                    // 已随 staged meta 接管，清理草稿槽避免残留。
+                    let _ = take_session_draft_effort(&session_id);
+                }
+                runtime
+            }
             Err(error) if runtime_start_is_session_in_use(&error) => {
                 if wait_for_existing_runner_handle(&session_id).await.is_some() {
                     return Ok(());
