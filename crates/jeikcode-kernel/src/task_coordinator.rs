@@ -1251,7 +1251,11 @@ mod tests {
 
         coord.backdate_pulse_activity_for_test(Duration::from_secs(121));
         let due = coord.due_pulse_tasks_for_sleep(epoch);
-        assert_eq!(due.len(), 1, "promoted foreground still uses its 120s ladder");
+        assert_eq!(
+            due.len(),
+            1,
+            "promoted foreground still uses its 120s ladder"
+        );
         assert_eq!(due[0].task_id, "job_reg");
         let _ = coord.clear_held_turn_and_drain();
 

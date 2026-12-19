@@ -14541,9 +14541,7 @@ fn toggle_verbose_mode(app: &mut App, renderer: &mut dyn Renderer) {
             "{mute}  ○ Verbose mode enabled (tool output + reasoning visible) (Ctrl+o to hide){reset}\n"
         )
     } else {
-        format!(
-            "{mute}  ○ Verbose mode disabled (Ctrl+o to show tool output + reasoning){reset}\n"
-        )
+        format!("{mute}  ○ Verbose mode disabled (Ctrl+o to show tool output + reasoning){reset}\n")
     };
     renderer.render(UiLine::CommandOutput(status));
     renderer.flush();
