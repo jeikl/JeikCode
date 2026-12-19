@@ -1843,6 +1843,11 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'tasks.ptySend': 'Gửi',
   'tasks.ptySending': 'Đang gửi...',
   'tasks.ptySendFailed': 'Gửi thất bại',
+  'tasks.ptyAiControl': 'AI đang điều khiển',
+  'tasks.ptyTakeOver': 'Tiếp quản nhập liệu',
+  'tasks.ptyTakingOver': 'Đang tiếp quản...',
+  'tasks.ptyTakeoverFailed': 'Không thể tiếp quản nhập liệu',
+  'tasks.ptyInputLocked': 'AI đang điều khiển PTY này; hãy tiếp quản nhập liệu trước',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Xung tiếp theo sau {time}',

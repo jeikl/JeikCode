@@ -177,6 +177,8 @@ struct SessionInner {
     exit_tx: tokio::sync::watch::Sender<PtyExitState>,
     exit_rx: tokio::sync::watch::Receiver<PtyExitState>,
     closed: AtomicBool,
+    /// True after the user explicitly takes input control of an agent-owned PTY.
+    user_input_takeover: AtomicBool,
 }
 
 pub struct PtySession {
@@ -225,6 +227,27 @@ impl PtySession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .slice_since(since, max_bytes)
+    }
+
+    pub fn user_input_takeover(&self) -> bool {
+        self.inner.user_input_takeover.load(Ordering::SeqCst)
+    }
+
+    pub fn set_user_input_takeover(&self, taken: bool) {
+        self.inner
+            .user_input_takeover
+            .store(taken, Ordering::SeqCst);
+    }
+
+    /// Agent-side PTY input; paused while the user holds explicit input takeover.
+    pub fn write_stdin_agent(&self, data: &str) -> Result<(), String> {
+        if self.user_input_takeover() {
+            return Err(
+                "write_stdin: user has taken over input for this PTY; agent input is paused"
+                    .to_string(),
+            );
+        }
+        self.write_stdin(data)
     }
 
     pub fn write_stdin(&self, data: &str) -> Result<(), String> {
@@ -460,6 +483,7 @@ pub fn spawn_pty_builder(
         exit_tx,
         exit_rx,
         closed: AtomicBool::new(false),
+        user_input_takeover: AtomicBool::new(false),
     });
     let session = Arc::new(PtySession {
         inner: Arc::clone(&inner),

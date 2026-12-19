@@ -12,6 +12,7 @@ export interface OpenTaskLogPayload {
   reasonCode?: string;
   reasonDetail?: string;
   pty?: boolean;
+  inputOwner?: 'agent' | 'user';
 }
 
 export interface TaskActionsContextValue {

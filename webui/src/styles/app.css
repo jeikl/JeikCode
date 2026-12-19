@@ -29116,32 +29116,41 @@ button.prompt-tag-chip.is-copyable.is-copied {
 }
 .task-log-input-bar {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 10px 12px;
   border-top: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.22)) 65%, transparent);
   background: color-mix(in srgb, var(--app-secondary-background) 58%, transparent);
 }
 .task-log-input-field {
-  flex: 1 1 160px;
+  flex: 1 1 180px;
   min-width: 0;
-  padding: 5px 8px;
-  border-radius: 6px;
+  min-height: 36px;
+  max-height: 120px;
+  line-height: 1.45;
+  padding: 7px 10px;
+  border-radius: 7px;
   border: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.22)) 70%, transparent);
   background: var(--app-primary-background);
   color: var(--app-primary-foreground);
   font-family: var(--app-fold-font-family);
-  font-size: 12px;
+  font-size: 13px;
+  resize: none;
+  overflow-y: auto;
+  box-sizing: border-box;
   outline: none;
+  caret-color: #f59e0b;
 }
 .task-log-input-field:focus {
   border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.14);
 }
 .task-log-input-send {
   flex-shrink: 0;
-  padding: 5px 10px;
-  border-radius: 6px;
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 7px;
   border: 1px solid rgba(245, 158, 11, 0.36);
   background: rgba(245, 158, 11, 0.14);
   color: #b45309;
@@ -29160,4 +29169,43 @@ button.prompt-tag-chip.is-copyable.is-copied {
   flex: 1 1 100%;
   font-size: 11px;
   color: #dc2626;
+}
+.task-log-input-locked {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.22)) 65%, transparent);
+  background: color-mix(in srgb, var(--app-secondary-background) 58%, transparent);
+}
+.task-log-input-lock-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b45309;
+}
+:root[data-theme='dark'] .task-log-input-lock-status {
+  color: #fbbf24;
+}
+.task-log-input-takeover {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+:root[data-theme='dark'] .task-log-input-takeover {
+  color: #fbbf24;
+}
+.task-log-input-takeover:disabled {
+  opacity: 0.5;
+  cursor: default;
 }

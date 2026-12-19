@@ -35,6 +35,9 @@ enum View {
         follow: bool,
         input: String,
         status: Option<String>,
+        /// Service PTY: detaching with an empty draft hands input back to AI;
+        /// a non-empty draft keeps user takeover and is restored on re-attach.
+        release_to_agent: bool,
     },
 }
 
@@ -44,6 +47,7 @@ pub struct TasksModal {
     pending_kill: Option<String>,
     status: Option<String>,
     last_list_ids: Vec<String>,
+    attach_draft: Option<(String, String)>,
 }
 
 impl TasksModal {
@@ -54,6 +58,7 @@ impl TasksModal {
             pending_kill: None,
             status: None,
             last_list_ids: Vec::new(),
+            attach_draft: None,
         }
     }
 
@@ -279,6 +284,7 @@ impl TasksModal {
                 follow,
                 input,
                 status,
+                release_to_agent: _,
             } => {
                 let title = DiffPanelRow::new(vec![
                     DiffPanelSpan::new(
@@ -418,20 +424,43 @@ impl Modal for TasksModal {
                     KeyCode::Char('t') if len > 0 => {
                         if let Some(task) = state.task_board.get(self.selected) {
                             if task.pty {
-                                let (lines, missing) = Self::read_log_tail(&task.log_path);
-                                self.view = View::Attach {
-                                    task_id: task.task_id.clone(),
-                                    command: task.command.clone(),
-                                    log_path: task.log_path.clone(),
-                                    lines,
-                                    scroll: 0,
-                                    missing,
-                                    follow: true,
-                                    input: String::new(),
-                                    status: None,
-                                };
-                                self.pending_kill = None;
-                                self.status = None;
+                                let is_handoff =
+                                    task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff;
+                                let already_user =
+                                    is_handoff || task.input_owner.as_deref() == Some("user");
+                                let mut unlocked = true;
+                                if !already_user {
+                                    if let Err(error) = jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_task(
+                                        &task.task_id,
+                                        true,
+                                    ) {
+                                        self.status = Some(error);
+                                        unlocked = false;
+                                    }
+                                }
+                                if unlocked {
+                                    let input = self
+                                        .attach_draft
+                                        .as_ref()
+                                        .filter(|(id, _)| id == &task.task_id)
+                                        .map(|(_, draft)| draft.clone())
+                                        .unwrap_or_default();
+                                    let (lines, missing) = Self::read_log_tail(&task.log_path);
+                                    self.view = View::Attach {
+                                        task_id: task.task_id.clone(),
+                                        command: task.command.clone(),
+                                        log_path: task.log_path.clone(),
+                                        lines,
+                                        scroll: 0,
+                                        missing,
+                                        follow: true,
+                                        input,
+                                        status: None,
+                                        release_to_agent: !is_handoff,
+                                    };
+                                    self.pending_kill = None;
+                                    self.status = None;
+                                }
                             } else {
                                 self.status = Some(t(Msg::TasksAttachUnavailable).into_owned());
                             }
@@ -479,6 +508,7 @@ impl Modal for TasksModal {
                 mut follow,
                 mut input,
                 mut status,
+                release_to_agent,
             } => {
                 let content_cap = (Self::window_size().1 as usize).saturating_sub(4).max(1);
                 let page = content_cap.saturating_sub(1).max(1);
@@ -536,6 +566,22 @@ impl Modal for TasksModal {
                     _ => {}
                 }
                 if back {
+                    if release_to_agent {
+                        if input.trim().is_empty() {
+                            let _ = jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_task(
+                                &task_id, false,
+                            );
+                            if self
+                                .attach_draft
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &task_id)
+                            {
+                                self.attach_draft = None;
+                            }
+                        } else {
+                            self.attach_draft = Some((task_id.clone(), input.clone()));
+                        }
+                    }
                     self.view = View::List;
                 } else {
                     self.view = View::Attach {
@@ -548,6 +594,7 @@ impl Modal for TasksModal {
                         follow,
                         input,
                         status,
+                        release_to_agent,
                     };
                 }
             }
@@ -627,6 +674,7 @@ impl Modal for TasksModal {
                     follow,
                     input,
                     status,
+                    release_to_agent,
                 } => View::Attach {
                     task_id: task_id.clone(),
                     command: command.clone(),
@@ -637,6 +685,7 @@ impl Modal for TasksModal {
                     follow: *follow,
                     input: input.clone(),
                     status: status.clone(),
+                    release_to_agent: *release_to_agent,
                 },
                 View::Log {
                     task_id,
@@ -660,6 +709,7 @@ impl Modal for TasksModal {
             pending_kill: self.pending_kill.clone(),
             status: self.status.clone(),
             last_list_ids: self.last_list_ids.clone(),
+            attach_draft: self.attach_draft.clone(),
         };
         copy.redraw(state, renderer);
     }

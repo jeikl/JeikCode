@@ -1829,6 +1829,11 @@ export const ar: Record<keyof typeof en, string> = {
   'tasks.ptySend': 'إرسال',
   'tasks.ptySending': 'جارٍ الإرسال...',
   'tasks.ptySendFailed': 'فشل الإرسال',
+  'tasks.ptyAiControl': 'الوكيل يتحكم',
+  'tasks.ptyTakeOver': 'استلام الإدخال',
+  'tasks.ptyTakingOver': 'جارٍ الاستلام...',
+  'tasks.ptyTakeoverFailed': 'فشل استلام الإدخال',
+  'tasks.ptyInputLocked': 'الوكيل يتحكم في PTY هذا؛ استلم الإدخال أولاً',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'النبضة التالية بعد {time}',

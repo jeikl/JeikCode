@@ -1917,6 +1917,11 @@ const zh = {
   'tasks.ptySend': '发送',
   'tasks.ptySending': '发送中...',
   'tasks.ptySendFailed': '发送失败',
+  'tasks.ptyAiControl': 'AI 接管中',
+  'tasks.ptyTakeOver': '接管输入',
+  'tasks.ptyTakingOver': '接管中...',
+  'tasks.ptyTakeoverFailed': '接管输入失败',
+  'tasks.ptyInputLocked': 'AI 正在接管此 PTY，请先点击“接管输入”',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '下次脉冲 {time}',
@@ -3845,6 +3850,11 @@ Please prioritize the user's comment intent and identity. If review is not requi
   'tasks.ptySend': 'Send',
   'tasks.ptySending': 'Sending...',
   'tasks.ptySendFailed': 'Send failed',
+  'tasks.ptyAiControl': 'AI in control',
+  'tasks.ptyTakeOver': 'Take input',
+  'tasks.ptyTakingOver': 'Taking input...',
+  'tasks.ptyTakeoverFailed': 'Failed to take input control',
+  'tasks.ptyInputLocked': 'AI is controlling this PTY; take over input first',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Next pulse in {time}',

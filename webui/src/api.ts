@@ -781,6 +781,7 @@ export interface TaskView {
   hard_limit_secs: number;
   started_at_ms: number;
   pty?: boolean;
+  input_owner?: 'agent' | 'user';
 }
 
 export interface SessionTasksResponse {
@@ -801,6 +802,7 @@ export interface TaskLogResponse {
   total_lines: number;
   next_after_line: number;
   running: boolean;
+  input_owner?: 'agent' | 'user';
 }
 
 export interface TaskKillResponse {
@@ -6150,6 +6152,14 @@ export interface TaskInputResponse {
   error?: string;
 }
 
+export interface TaskInputOwnerResponse {
+  ok: boolean;
+  task_id?: string;
+  session_id?: string;
+  input_owner?: 'agent' | 'user';
+  error?: string;
+}
+
 /** Send user input to a user-owned (handoff) PTY task. */
 export async function sendSessionTaskInput(
   taskId: string,
@@ -6159,6 +6169,20 @@ export async function sendSessionTaskInput(
     method: 'POST',
     headers: { ...authHeaders(), 'Content-Type': 'application/json' },
     body: JSON.stringify({ data }),
+  });
+  if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  return resp.json();
+}
+
+/** Transfer PTY input control between the agent and the user. */
+export async function setSessionTaskInputOwner(
+  taskId: string,
+  owner: 'agent' | 'user',
+): Promise<TaskInputOwnerResponse> {
+  const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/input-owner`, {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner }),
   });
   if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
   return resp.json();

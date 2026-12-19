@@ -324,7 +324,7 @@ async fn execute_write_stdin(
         Err(result) => return result,
     };
     let start = since.unwrap_or_else(|| session.output_end_offset());
-    if let Err(error) = session.write_stdin(data) {
+    if let Err(error) = session.write_stdin_agent(data) {
         return err(format!("task_ctl: {error}"));
     }
     let wait_ms = yield_time_ms.unwrap_or(250).min(30_000);

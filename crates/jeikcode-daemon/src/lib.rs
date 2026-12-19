@@ -10706,6 +10706,7 @@ struct TaskView {
     hard_limit_secs: u64,
     started_at_ms: u64,
     pty: bool,
+    input_owner: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -10738,6 +10739,8 @@ struct TaskLogResponse {
     total_lines: u64,
     next_after_line: u64,
     running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_owner: Option<String>,
 }
 
 fn find_bash_runtime_for_session(
@@ -11020,6 +11023,7 @@ async fn get_session_tasks(
                     hard_limit_secs: t.hard_limit_secs,
                     started_at_ms: t.started_at_ms,
                     pty: t.pty,
+                    input_owner: t.input_owner,
                 })
                 .collect()
         })
@@ -11049,6 +11053,7 @@ async fn get_session_tasks(
                     hard_limit_secs: task.hard_limit_secs,
                     started_at_ms: task.started_at_ms,
                     pty: task.pty,
+                    input_owner: task.input_owner.clone(),
                 })
                 .collect(),
             configured_max_timeout_secs,
@@ -11292,6 +11297,19 @@ async fn post_session_task_input(
         )
             .into_response();
     };
+    let input_allowed = live.background_kind()
+        == Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
+        || pty.user_input_takeover();
+    if !input_allowed {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "input_locked_by_agent"
+            })),
+        )
+            .into_response();
+    }
     match pty.write_stdin(&payload.data) {
         Ok(()) => Json(serde_json::json!({
             "ok": true,
@@ -11305,6 +11323,81 @@ async fn post_session_task_input(
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskInputOwnerPayload {
+    #[serde(default)]
+    owner: String,
+}
+
+/// POST /tasks/:id/input-owner - user takes PTY input from AI or returns it.
+async fn post_session_task_input_owner(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Json(payload): Json<TaskInputOwnerPayload>,
+) -> impl IntoResponse {
+    let trimmed = task_id.trim().to_string();
+    let owner = payload.owner.trim().to_ascii_lowercase();
+    if owner != "user" && owner != "agent" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "owner must be user or agent"
+            })),
+        )
+            .into_response();
+    }
+    let Some((session_id, _rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "task not found" })),
+        )
+            .into_response();
+    };
+    let Some(pty) = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "task is not a PTY task"
+            })),
+        )
+            .into_response();
+    };
+    let kind = live.background_kind();
+    if kind == Some(jeikcode_kernel::tool::TaskKind::UserHandoff) && owner == "agent" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "user_handoff_input_is_user_owned"
+            })),
+        )
+            .into_response();
+    }
+    if kind != Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
+        && kind != Some(jeikcode_kernel::tool::TaskKind::DetachedService)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "only persistent PTY tasks support input takeover"
+            })),
+        )
+            .into_response();
+    }
+    pty.set_user_input_takeover(owner == "user");
+    publish_tasks_changed(&session_id);
+    Json(serde_json::json!({
+        "ok": true,
+        "task_id": trimmed,
+        "session_id": session_id,
+        "input_owner": owner,
+    }))
+    .into_response()
 }
 
 /// POST /tasks/:id/kill - 终止单个活跃后台任务并广播 `tasks_changed` 失效信号。
@@ -11363,6 +11456,15 @@ async fn get_session_task_log(
             live.current_phase(),
             jeikcode_capabilities::tools::bash_runtime::LiveTaskPhase::DrainingExit
         ) && live.stop_origin().is_none();
+        let input_owner = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed).map(|pty| {
+            if live.background_kind() == Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
+                || pty.user_input_takeover()
+            {
+                "user".to_string()
+            } else {
+                "agent".to_string()
+            }
+        });
         let disk_path = log_path.trim().to_string();
         if !disk_path.is_empty() && std::path::Path::new(&disk_path).is_file() {
             let disk_for_read = disk_path.clone();
@@ -11383,6 +11485,7 @@ async fn get_session_task_log(
                 total_lines,
                 next_after_line,
                 running,
+                input_owner,
             })
             .into_response();
         }
@@ -11417,6 +11520,7 @@ async fn get_session_task_log(
             total_lines,
             next_after_line,
             running,
+            input_owner,
         })
         .into_response();
     }
@@ -11471,6 +11575,7 @@ async fn get_session_task_log(
         total_lines,
         next_after_line,
         running: false,
+        input_owner: None,
     })
     .into_response()
 }
@@ -31818,6 +31923,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/sessions/:id/view", get(session_view_stream))
         .route("/tasks/:id/kill", post(kill_session_task))
         .route("/tasks/:id/input", post(post_session_task_input))
+        .route(
+            "/tasks/:id/input-owner",
+            post(post_session_task_input_owner),
+        )
         .route("/tasks/:id/log", get(get_session_task_log))
         .route(
             "/projects/:hash/sessions/:id/freshness",

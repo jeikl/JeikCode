@@ -82,6 +82,9 @@ pub struct TaskViewRow {
     /// Whether this task is backed by a persistent PTY session.
     #[serde(default)]
     pub pty: bool,
+    /// Effective PTY input owner (`user` / `agent`) while the PTY is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_owner: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -722,6 +725,7 @@ pub fn publish_tasks_snapshot(session_id: &str) {
             hard_limit_secs: t.hard_limit_secs,
             started_at_ms: t.started_at_ms,
             pty: t.pty,
+            input_owner: t.input_owner,
         })
         .collect();
     let pulse = crate::tools::bash_runtime::session_runtime_state(session_id).and_then(|state| {
@@ -792,6 +796,7 @@ mod tests {
                     hard_limit_secs: 60,
                     started_at_ms: 1234,
                     pty: false,
+                    input_owner: None,
                 }],
                 configured_max_timeout_secs: 60,
                 next_pulse_at_ms: Some(9999),

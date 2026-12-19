@@ -2680,6 +2680,7 @@ export function Chat({
       hard_limit_secs: row.hard_limit_secs,
       started_at_ms: row.started_at_ms,
       pty: row.pty ?? false,
+      input_owner: row.input_owner,
     }));
   }
 
@@ -17577,6 +17578,7 @@ export function Chat({
                 kind: task.kind,
                 logPath: task.log_path,
                 pty: task.pty,
+                inputOwner: task.input_owner,
               })
             }
             onKill={(taskId) => void handleKillSessionTask(taskId)}

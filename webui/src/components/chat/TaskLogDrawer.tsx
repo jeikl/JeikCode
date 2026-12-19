@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Check, Copy, ScrollText, X } from 'lucide-react';
-import { getSessionTaskLog, sendSessionTaskInput, TaskLogCleanedError } from '../../api';
+import { Check, Copy, Lock, ScrollText, X } from 'lucide-react';
+import {
+  getSessionTaskLog,
+  sendSessionTaskInput,
+  setSessionTaskInputOwner,
+  TaskLogCleanedError,
+} from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { createTimelineFollow } from '../../lib/timelineFollow';
 import { useT } from '../../settings';
@@ -47,20 +52,84 @@ export function TaskLogPanelView({
   const [cmdCopied, setCmdCopied] = useState(false);
   const [userInput, setUserInput] = useState('');
   const [inputSending, setInputSending] = useState(false);
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
-  const canSendUserInput = task.pty === true;
+  const [inputOwner, setInputOwner] = useState<'agent' | 'user'>(
+    task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'),
+  );
+  const canSendUserInput = task.pty === true && running && inputOwner === 'user';
+  const lockedByAgent = task.pty === true && running && inputOwner === 'agent';
 
   const nextLineRef = useRef(0);
   const runningRef = useRef(false);
   const linesRef = useRef<string[]>([]);
   const totalLinesRef = useRef(0);
   const scrollerRef = useRef<HTMLPreElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const atBottomRef = useRef(true);
   const followRef = useRef<ReturnType<typeof createTimelineFollow> | null>(null);
   const pointerSelectingRef = useRef(false);
 
   linesRef.current = lines;
   totalLinesRef.current = totalLines;
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 36), 120)}px`;
+  }, [userInput, canSendUserInput]);
+
+  useEffect(() => {
+    if (inputOwner === 'user' && running && task.pty === true) {
+      const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
+      return () => window.clearTimeout(focusTimer);
+    }
+  }, [inputOwner, running, task.pty]);
+
+  const takeOverInput = () => {
+    if (takeoverBusy) return;
+    setTakeoverBusy(true);
+    setInputError(null);
+    void setSessionTaskInputOwner(task.taskId, 'user')
+      .then(() => setInputOwner('user'))
+      .catch(() => setInputError(t('tasks.ptyTakeoverFailed')))
+      .finally(() => setTakeoverBusy(false));
+  };
+
+  const releaseInputOnEmptyBlur = () => {
+    if (task.kind === 'user_handoff' || inputOwner !== 'user' || !running) return;
+    if (userInput.trim().length > 0 || inputSending) return;
+    void setSessionTaskInputOwner(task.taskId, 'agent')
+      .then(() => {
+        setInputOwner('agent');
+        setInputError(null);
+      })
+      .catch(() => {});
+  };
+
+  const submitUserInput = () => {
+    const text = userInput;
+    if (!text.trim() || inputSending || !running) return;
+    setInputSending(true);
+    setInputError(null);
+    void sendSessionTaskInput(task.taskId, text.endsWith('\n') ? text : `${text}\n`)
+      .then(() => {
+        setUserInput('');
+        window.setTimeout(() => inputRef.current?.focus(), 0);
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : '';
+        setInputError(
+          message.includes('input_locked_by_agent')
+            ? t('tasks.ptyInputLocked')
+            : message || t('tasks.ptySendFailed'),
+        );
+      })
+      .finally(() => {
+        setInputSending(false);
+      });
+  };
 
   const hasSelectionInsideScroller = () => {
     const el = scrollerRef.current;
@@ -120,7 +189,9 @@ export function TaskLogPanelView({
     setCmdCopied(false);
     setUserInput('');
     setInputSending(false);
+    setTakeoverBusy(false);
     setInputError(null);
+    setInputOwner(task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'));
     atBottomRef.current = true;
     followRef.current?.reset();
     nextLineRef.current = 0;
@@ -142,6 +213,9 @@ export function TaskLogPanelView({
         }
         setTotalLines((prev) => (prev !== res.total_lines ? res.total_lines : prev));
         setRunning((prev) => (prev !== res.running ? res.running : prev));
+        if (res.input_owner === 'agent' || res.input_owner === 'user') {
+          setInputOwner((prev) => (prev !== res.input_owner ? res.input_owner! : prev));
+        }
         runningRef.current = res.running;
         if (res.lines.length > 0) {
           const cleanedLines = res.lines.map(cleanTaskLogLine);
@@ -385,33 +459,34 @@ export function TaskLogPanelView({
           }}
         />
       </div>
+      {lockedByAgent && (
+        <div class="task-log-input-locked">
+          <span class="task-log-input-lock-status">
+            <Lock size={12} strokeWidth={2.2} aria-hidden="true" />
+            {t('tasks.ptyAiControl')}
+          </span>
+          <button
+            type="button"
+            class="task-log-input-takeover"
+            disabled={takeoverBusy}
+            onClick={takeOverInput}
+          >
+            {takeoverBusy ? t('tasks.ptyTakingOver') : t('tasks.ptyTakeOver')}
+          </button>
+          {inputError && <div class="task-log-input-error">{inputError}</div>}
+        </div>
+      )}
       {canSendUserInput && (
         <form
           class="task-log-input-bar"
           onSubmit={(e) => {
             e.preventDefault();
-            const text = userInput;
-            if (!text.trim() || inputSending) return;
-            setInputSending(true);
-            setInputError(null);
-            void sendSessionTaskInput(task.taskId, text.endsWith('\n') ? text : `${text}\n`)
-              .then(() => {
-                setUserInput('');
-              })
-              .catch((err) => {
-                setInputError(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : t('tasks.ptySendFailed'),
-                );
-              })
-              .finally(() => {
-                setInputSending(false);
-              });
+            submitUserInput();
           }}
         >
-          <input
-            type="text"
+          <textarea
+            ref={inputRef}
+            rows={1}
             class="task-log-input-field notranslate"
             translate={false}
             dir="auto"
@@ -419,7 +494,16 @@ export function TaskLogPanelView({
             disabled={inputSending || !running}
             placeholder={t('tasks.ptyInputPlaceholder')}
             aria-label={t('tasks.ptyInputPlaceholder')}
-            onInput={(e) => setUserInput((e.currentTarget as HTMLInputElement).value)}
+            onInput={(e) =>
+              setUserInput((e.currentTarget as HTMLTextAreaElement).value)
+            }
+            onBlur={releaseInputOnEmptyBlur}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                e.preventDefault();
+                submitUserInput();
+              }
+            }}
           />
           <button
             type="submit"

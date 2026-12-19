@@ -525,6 +525,7 @@ impl BashRuntimeState {
             .into_iter()
             .filter_map(|e| {
                 let kind = e.background_kind()?;
+                let pty = crate::tools::bash_pty::lookup(&e.task_id);
                 Some(ActiveBackgroundTask {
                     task_id: e.task_id.clone(),
                     kind,
@@ -534,7 +535,14 @@ impl BashRuntimeState {
                     log_path: e.log_path().unwrap_or_default(),
                     hard_limit_secs: e.hard_limit_secs,
                     started_at_ms: e.started_at_ms,
-                    pty: crate::tools::bash_pty::lookup(&e.task_id).is_some(),
+                    pty: pty.is_some(),
+                    input_owner: pty.map(|session| {
+                        if kind == TaskKind::UserHandoff || session.user_input_takeover() {
+                            "user".to_string()
+                        } else {
+                            "agent".to_string()
+                        }
+                    }),
                 })
             })
             .collect()
@@ -809,6 +817,10 @@ pub struct ActiveBackgroundTask {
     /// True when the task is backed by a persistent PTY session (`bash_pty`).
     #[serde(default)]
     pub pty: bool,
+    /// Effective PTY input owner: `agent` by default for service PTYs, `user` for
+    /// user_handoff or after explicit user takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_owner: Option<String>,
 }
 
 /// 读取指定会话名下仍在后台运行的命令快照（按运行态隔离，供压缩 `<background-work>`、`<back_process>` 与看板共用）。
@@ -830,12 +842,51 @@ pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String
     let Some((_session_id, _state, live)) = find_session_runtime_owning_task(target) else {
         return Err(format!("task `{target}` not found or not running"));
     };
-    if live.background_kind().is_none() {
-        return Err(format!("task `{target}` is not in background"));
-    }
+    let kind = live
+        .background_kind()
+        .ok_or_else(|| format!("task `{target}` is not in background"))?;
     let pty = crate::tools::bash_pty::lookup(target)
         .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
+    let can_input = kind == TaskKind::UserHandoff || pty.user_input_takeover();
+    if !can_input {
+        return Err(format!(
+            "task `{target}` is controlled by AI; take over input before sending"
+        ));
+    }
     pty.write_stdin(data)
+}
+
+/// Toggle user input takeover for a live PTY task (service) or keep a handoff
+/// task user-owned. Returns the resulting input owner (`user`/`agent`).
+pub fn set_user_input_takeover_for_task(
+    task_id: &str,
+    user_owned: bool,
+) -> Result<&'static str, String> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return Err("task_id is required".to_string());
+    }
+    let Some((_session_id, _state, live)) = find_session_runtime_owning_task(target) else {
+        return Err(format!("task `{target}` not found or not running"));
+    };
+    let kind = live
+        .background_kind()
+        .ok_or_else(|| format!("task `{target}` is not in background"))?;
+    let pty = crate::tools::bash_pty::lookup(target)
+        .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
+    if kind == TaskKind::UserHandoff {
+        if !user_owned {
+            return Err(
+                "user_handoff input is user-owned and cannot be returned to AI".to_string(),
+            );
+        }
+        return Ok("user");
+    }
+    if kind != TaskKind::DetachedService {
+        return Err("only service PTY tasks can toggle user input takeover".to_string());
+    }
+    pty.set_user_input_takeover(user_owned);
+    Ok(if user_owned { "user" } else { "agent" })
 }
 
 /// 解析当前进程中绑定到 `session_id` 的 `BashRuntimeState`（弱引用索引）。

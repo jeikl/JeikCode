@@ -1829,6 +1829,11 @@ export const de: Record<keyof typeof en, string> = {
   'tasks.ptySend': 'Senden',
   'tasks.ptySending': 'Wird gesendet...',
   'tasks.ptySendFailed': 'Senden fehlgeschlagen',
+  'tasks.ptyAiControl': 'KI steuert',
+  'tasks.ptyTakeOver': 'Eingabe übernehmen',
+  'tasks.ptyTakingOver': 'Übernahme...',
+  'tasks.ptyTakeoverFailed': 'Übernahme der Eingabe fehlgeschlagen',
+  'tasks.ptyInputLocked': 'Die KI steuert dieses PTY; übernimm zuerst die Eingabe',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Nächster Puls in {time}',

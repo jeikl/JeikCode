@@ -27,6 +27,7 @@ export interface PendingPreviewTaskLogDetail {
   reasonCode?: string;
   reasonDetail?: string;
   pty?: boolean;
+  inputOwner?: 'agent' | 'user';
 }
 
 export function getSavedPreviewCount(projectCwd?: string): number {

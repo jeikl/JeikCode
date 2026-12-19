@@ -43,6 +43,7 @@ export interface TaskViewRow {
   hard_limit_secs: number;
   started_at_ms: number;
   pty?: boolean;
+  input_owner?: 'agent' | 'user';
 }
 
 export interface TasksView {

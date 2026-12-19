@@ -1829,6 +1829,11 @@ export const fr: Record<keyof typeof en, string> = {
   'tasks.ptySend': 'Envoyer',
   'tasks.ptySending': 'Envoi...',
   'tasks.ptySendFailed': 'Échec de l’envoi',
+  'tasks.ptyAiControl': 'Contrôlé par l’IA',
+  'tasks.ptyTakeOver': 'Prendre la saisie',
+  'tasks.ptyTakingOver': 'Prise de saisie...',
+  'tasks.ptyTakeoverFailed': 'Échec de la prise de saisie',
+  'tasks.ptyInputLocked': 'L’IA contrôle ce PTY ; prenez d’abord la saisie',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Prochain pulse dans {time}',
