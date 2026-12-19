@@ -745,6 +745,7 @@ impl Tool for BashTool {
                         }
                         #[cfg(target_os = "windows")]
                         if let Some(job) = job_guard.as_ref() {
+                            job.terminate_background_helpers();
                             job.disarm_kill_on_close();
                         }
                         live.mark_draining_exit();
@@ -1116,6 +1117,7 @@ impl Tool for BashTool {
                     }
                     #[cfg(target_os = "windows")]
                     if let Some(job) = job_guard.as_ref() {
+                        job.terminate_background_helpers();
                         job.disarm_kill_on_close();
                     }
                     live.mark_draining_exit();
@@ -1610,30 +1612,58 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                 status = bg_child.wait() => {
                     #[cfg(not(target_os = "windows"))]
                     bg_child.mark_terminated();
-                    // Track the whole process tree: the direct shell exiting does not finish
-                    // a background/handoff task while descendants are still alive.
+                    let task_kind = bg_live
+                        .background_kind()
+                        .unwrap_or(TaskKind::PromotedForeground);
                     #[cfg(windows)]
                     if let Some(job) = _keep_job.as_ref() {
-                        while job.active_processes().unwrap_or(0) > 0 {
-                            if bg_live.kill.is_cancelled() {
+                        if matches!(task_kind, TaskKind::PromotedForeground) {
+                            // one_shot shell finished: remaining job members are orphan
+                            // helpers (e.g. MSVC vctip.exe) or abandoned descendants.
+                            // Do not let them keep the task falsely running; reclaim them
+                            // before the job guard drops so no orphan survives.
+                            if job.active_processes().unwrap_or(0) > 0 {
                                 job.terminate();
-                                break;
                             }
-                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        } else {
+                            // service/handoff: keep tracking real workload descendants,
+                            // but ignore/reclaim non-workload build/console helpers.
+                            loop {
+                                if job.only_background_helpers_remain() {
+                                    job.terminate();
+                                    break;
+                                }
+                                if job.active_processes().unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                if bg_live.kill.is_cancelled() {
+                                    job.terminate();
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            }
                         }
                     }
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = args.child_pid {
-                        loop {
-                            let alive = unsafe { killpg(pgid as i32, 0) } == 0;
-                            if !alive {
-                                break;
-                            }
-                            if bg_live.kill.is_cancelled() {
+                        if matches!(task_kind, TaskKind::PromotedForeground) {
+                            // one_shot shell finished: reap any remaining process-group
+                            // descendants instead of leaving an orphaned tree behind.
+                            if crate::process_utils::pgroup_is_alive(pgid) {
                                 unsafe { killpg(pgid as i32, SIGKILL) };
-                                break;
                             }
-                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        } else {
+                            loop {
+                                let alive = unsafe { killpg(pgid as i32, 0) } == 0;
+                                if !alive {
+                                    break;
+                                }
+                                if bg_live.kill.is_cancelled() {
+                                    unsafe { killpg(pgid as i32, SIGKILL) };
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            }
                         }
                     }
                     break status.ok();
@@ -2836,6 +2866,15 @@ fn render_background_pid_block(
 /// `$VAR` path expansion uses (`pathutil::resolve_path`), so a shell child and a
 /// `read`/`grep`/`glob`/`edit` call can no longer disagree about `$TMPDIR`/`$DESKTOP`.
 fn apply_shell_env(cmd: &mut tokio::process::Command) {
+    // Prevent toolchains from spawning resident telemetry helpers that inherit
+    // the Bash Job and outlive the command (MSVC link/cl spawns `vctip.exe` for
+    // up to ~15 minutes; `mspdbsrv.exe` / dotnet/vcpkg have similar helpers).
+    // VSCMD_SKIP_SENDTELEMETRY is read directly by cl/link/VsDevCmd (also used by
+    // LibreOffice/Chromium CI). These are child-only env vars.
+    cmd.env("VSCMD_SKIP_SENDTELEMETRY", "1");
+    cmd.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
+    cmd.env("VCPKG_DISABLE_METRICS", "1");
+    cmd.env("POWERSHELL_TELEMETRY_OPTOUT", "1");
     for name in ["TMPDIR", "TMP", "TEMP", "DESKTOP"] {
         let Some(dir) = crate::special_dirs::lookup(name) else {
             continue;
@@ -7042,6 +7081,7 @@ pub async fn run_shell(
     if matches!(exit, ShellExit::Exited { .. }) {
         #[cfg(target_os = "windows")]
         if let Some(job) = job_guard.as_ref() {
+            job.terminate_background_helpers();
             job.disarm_kill_on_close();
         }
     }

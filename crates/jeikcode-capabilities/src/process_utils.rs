@@ -241,6 +241,69 @@ impl JobHandle {
         Some((cpu, io))
     }
 
+    /// Enumerate live process IDs currently assigned to this Job.
+    pub fn process_ids(&self) -> Vec<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        if self.0.is_null() {
+            return Vec::new();
+        }
+        const CAPACITY: usize = 512;
+        let header = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        let total = header + CAPACITY.saturating_sub(1) * std::mem::size_of::<usize>();
+        // Allocate in usize words so the buffer satisfies the struct's alignment.
+        let words = total.div_ceil(std::mem::size_of::<usize>());
+        let mut storage = vec![0usize; words];
+        let storage_bytes = storage.len() * std::mem::size_of::<usize>();
+        let mut ret = 0u32;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectBasicProcessIdList,
+                storage.as_mut_ptr() as *mut core::ffi::c_void,
+                storage_bytes as u32,
+                &mut ret,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let count = unsafe {
+            (*(storage.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST)).NumberOfProcessIdsInList
+                as usize
+        }
+        .min(CAPACITY);
+        let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let base = storage.as_ptr() as *const u8;
+        (0..count)
+            .filter_map(|i| {
+                let pid = unsafe {
+                    base.add(offset + i * std::mem::size_of::<usize>())
+                        .cast::<usize>()
+                        .read_unaligned()
+                } as u32;
+                (pid > 0).then_some(pid)
+            })
+            .collect()
+    }
+
+    /// Kill only known build/console helper processes in this Job (telemetry,
+    /// debug-symbol servers, console hosts) while preserving real user descendants.
+    pub fn terminate_background_helpers(&self) {
+        for pid in self.process_ids() {
+            if is_background_helper_process(pid) {
+                terminate_process_by_pid(pid);
+            }
+        }
+    }
+
+    /// True when every remaining job member is a non-workload helper process.
+    pub fn only_background_helpers_remain(&self) -> bool {
+        let ids = self.process_ids();
+        !ids.is_empty() && ids.iter().all(|pid| is_background_helper_process(*pid))
+    }
+
     /// 查询作业对象内当前仍在运行的活动进程数量。
     pub fn active_processes(&self) -> Option<u32> {
         use windows_sys::Win32::System::JobObjects::{
@@ -263,6 +326,69 @@ impl JobHandle {
         }
         Some(info.ActiveProcesses)
     }
+}
+
+/// Process basenames spawned by compilers/toolchains (or Windows console
+/// infrastructure) that are not the user's workload. They may outlive the
+/// command shell inside a Windows Job (e.g. MSVC `vctip.exe` telemetry or
+/// `mspdbsrv.exe`) and must not keep a background task marked running or
+/// survive as an orphan after normal command exit.
+pub fn is_background_helper_image_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "vctip.exe" | "mspdbsrv.exe" | "conhost.exe" | "openconsole.exe"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn process_image_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buffer[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(|s| s.to_string())
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_background_helper_process(pid: u32) -> bool {
+    process_image_name(pid).is_some_and(|name| is_background_helper_image_name(&name))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_background_helper_process(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn terminate_process_by_pid(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    unsafe { CloseHandle(handle) };
+    ok != 0
 }
 
 /// 操作系统级单进程存活探针（仅供日志 LRU 免疫与重启残留核验）。
@@ -1795,6 +1921,49 @@ pub(crate) fn apply_utf8_locale_env_sync(cmd: &mut std::process::Command) {
                 cmd.env_remove(key);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod background_helper_tests {
+    use super::*;
+
+    #[test]
+    fn helper_image_names_are_not_workloads() {
+        assert!(is_background_helper_image_name("vctip.exe"));
+        assert!(is_background_helper_image_name("VCTIP.EXE"));
+        assert!(is_background_helper_image_name("mspdbsrv.exe"));
+        assert!(is_background_helper_image_name("conhost.exe"));
+        assert!(is_background_helper_image_name("OpenConsole.exe"));
+        assert!(!is_background_helper_image_name("cargo.exe"));
+        assert!(!is_background_helper_image_name("rustc.exe"));
+        assert!(!is_background_helper_image_name("bash.exe"));
+        assert!(!is_background_helper_image_name("python.exe"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn job_process_ids_expose_live_descendant_and_helper_filter_keeps_workloads() {
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 > nul"]);
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn cmd");
+        let pid = child.id().expect("child pid");
+        let job = assign_child_to_kill_on_close_job(&child).expect("assign job");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let ids = job.process_ids();
+        assert!(
+            ids.contains(&pid),
+            "job pids should contain child {pid}: {ids:?}"
+        );
+        assert!(
+            !job.only_background_helpers_remain(),
+            "cmd/ping is real workload, not a helper: {ids:?}"
+        );
+        job.terminate();
+        drop(job);
+        let _ = child.wait().await;
     }
 }
 
