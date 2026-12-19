@@ -2687,6 +2687,8 @@ export interface RemoteAccessStatus {
   next_host?: string | null;
   /** `desktop` | `systemd` | `procd` | `launchd` | `windows-logon` | `foreground` */
   launch_mode?: string;
+  /** Temporary WebUI window (TUI `/webui`): settings are preview-only and cannot be saved. */
+  ephemeral?: boolean;
 }
 
 async function readRemoteAccessResponse(resp: Response, fallbackLabel: string): Promise<RemoteAccessStatus> {

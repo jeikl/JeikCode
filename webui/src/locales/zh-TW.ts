@@ -947,6 +947,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': '讀取檔案 {path} 失敗：{detail}',
   'remote.tlsErrPemInvalid': '憑證或私鑰 PEM 無效：{detail}',
   'remote.tlsErrAcmeRequest': 'ACME 請求異常：{detail}',
+  'remote.ephemeralNotice': '目前是臨時 WebUI 視窗，設定僅可預覽、無法儲存；要常駐請啟動後端服務。',
   'remote.tlsErrNeedSelfSigned': '尚未產生區域網路自簽憑證，請點擊「套用」產生。',
   'remote.tlsErrMissingSelfSignedKey': '找不到區域網路自簽私鑰檔案。',
   'remote.tlsErrNoDomainConfigured': '尚未設定自有網域。',

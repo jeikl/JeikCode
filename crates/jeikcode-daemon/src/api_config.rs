@@ -389,6 +389,9 @@ pub(crate) struct RemoteAccessStatus {
     /// How this process was started: `desktop` / `systemd` / `procd` /
     /// `launchd` / `windows-logon` / `foreground`. Restarts follow this mode.
     launch_mode: &'static str,
+    /// Temporary WebUI window (TUI `/webui`): settings are preview-only and
+    /// cannot be saved over the persistent desktop remote-access config.
+    ephemeral: bool,
 }
 
 pub(crate) fn build_remote_status(
@@ -467,9 +470,14 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
         url,
         urls,
         firewall: None,
-        next_port: saved_listen_port().filter(|saved| *saved != port),
+        next_port: if state.ephemeral_remote_state {
+            None
+        } else {
+            saved_listen_port().filter(|saved| *saved != port)
+        },
         next_host: None,
         launch_mode: jeikcode_updater::detect_launch_mode().as_str(),
+        ephemeral: state.ephemeral_remote_state,
     }
 }
 
@@ -1316,6 +1324,13 @@ pub(crate) async fn post_remote_access(
     State(state): State<AppState>,
     Json(body): Json<RemoteAccessBody>,
 ) -> impl IntoResponse {
+    if state.ephemeral_remote_state {
+        return json_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "temporary WebUI window: settings are preview-only; start the backend service to save remote-access settings",
+        )
+        .into_response();
+    }
     // Remote-access is a privilege expansion: it must never turn a loopback/no-token
     // daemon into a network-reachable/no-token daemon. Explicit `serve --no-token`
     // startup semantics remain unchanged; this only constrains the runtime expansion API.
@@ -1644,6 +1659,13 @@ pub(crate) async fn post_remote_tls_cancel(
 pub(crate) async fn post_remote_tls_retry(
     State(state): State<crate::AppState>,
 ) -> impl IntoResponse {
+    if state.ephemeral_remote_state {
+        return json_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "temporary WebUI window: settings are preview-only; start the backend service to issue certificates",
+        )
+        .into_response();
+    }
     let (bind_host, bind_port) = {
         let extra = state.extra_remote.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(bind) = extra.as_ref() {
@@ -2877,6 +2899,46 @@ mod tests {
             .expect("same-port failure returned");
         assert!(state.extra_remote.lock().unwrap().is_none());
         assert!(!state.is_token_enforced());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_webui_reports_preview_only_and_rejects_saves() {
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        use axum::Json;
+
+        let home = crate::tests::ScopedChatHome::new();
+        let mut state = crate::tests::chat_test_state(&home);
+        state.ephemeral_remote_state = true;
+        state.webui_tokens.register("temp-token");
+        state.webui_tokens.set_display("temp-token");
+
+        let status = remote_status(&state, None);
+        assert!(status.ephemeral, "ephemeral flag must reach the WebUI");
+        assert!(
+            status.next_port.is_none(),
+            "temporary window must not surface the persisted launch port"
+        );
+        assert_eq!(status.token.as_deref(), Some("temp-token"));
+
+        let response = post_remote_access(
+            State(state.clone()),
+            Json(RemoteAccessBody {
+                host: "0.0.0.0".into(),
+                port: 13457,
+                token: "saved-token".into(),
+                apply_launch: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            !webui_listen_pref_path().exists(),
+            "temporary WebUI must not write webui-listen.json"
+        );
+        assert_eq!(state.webui_tokens.display().as_deref(), Some("temp-token"));
     }
 
     #[tokio::test]

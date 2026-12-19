@@ -674,6 +674,7 @@ export const vi: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': 'Không thể đọc tệp {path}: {detail}',
   'remote.tlsErrPemInvalid': 'Chứng chỉ hoặc khóa PEM không hợp lệ: {detail}',
   'remote.tlsErrAcmeRequest': 'Lỗi yêu cầu ACME: {detail}',
+  'remote.ephemeralNotice': 'Đây là cửa sổ WebUI tạm thời: cài đặt chỉ để xem trước và không thể lưu. Hãy khởi động dịch vụ nền để chạy thường trú.',
   'remote.tlsErrNeedSelfSigned': 'Chưa tạo chứng chỉ tự ký LAN; nhấn Áp dụng để tạo.',
   'remote.tlsErrMissingSelfSignedKey': 'Không tìm thấy tệp khóa riêng tự ký LAN.',
   'remote.tlsErrNoDomainConfigured': 'Chưa cấu hình tên miền riêng.',

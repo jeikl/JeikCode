@@ -547,6 +547,7 @@ async fn run_serve_mode(
         app_user_id: None,
         startup_footer: Some(startup_footer.clone()),
         yolo,
+        ephemeral_remote_state: false,
     }));
 
     // Wait for foreground server task to exit (e.g. on Ctrl+C or fatal error)
@@ -2154,6 +2155,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                     app_user_id: None,
                     startup_footer: None,
                     yolo: false,
+                    ephemeral_remote_state: false,
                 })
                 .await;
                 if let Err(e) = res {

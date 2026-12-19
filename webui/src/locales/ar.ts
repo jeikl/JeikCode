@@ -947,6 +947,7 @@ export const ar: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': 'تعذر قراءة الملف {path}: {detail}',
   'remote.tlsErrPemInvalid': 'شهادة أو مفتاح PEM غير صالح: {detail}',
   'remote.tlsErrAcmeRequest': 'خطأ في طلب ACME: {detail}',
+  'remote.ephemeralNotice': 'هذه نافذة WebUI مؤقتة: الإعدادات للمعاينة فقط ولا يمكن حفظها. لتشغيله بشكل دائم، ابدأ خدمة الخلفية.',
   'remote.tlsErrNeedSelfSigned': 'لم تُنشأ شهادة LAN ذاتية التوقيع بعد؛ انقر على «تطبيق» لإنشائها.',
   'remote.tlsErrMissingSelfSignedKey': 'تعذر العثور على ملف المفتاح الخاص لشهادة LAN.',
   'remote.tlsErrNoDomainConfigured': 'لم يُعدّ أي نطاق بعد.',

@@ -18935,6 +18935,9 @@ html[data-keyboard-open] .chat-landing {
   border-radius: 6px;
   user-select: text;
 }
+.remote-access-ephemeral-note {
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
 .remote-access-links-section {
   display: flex;
   flex-direction: column;

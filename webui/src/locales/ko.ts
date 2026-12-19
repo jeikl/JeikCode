@@ -947,6 +947,7 @@ export const ko: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': '파일 {path} 읽기 실패: {detail}',
   'remote.tlsErrPemInvalid': '잘못된 인증서 또는 개인 키 PEM: {detail}',
   'remote.tlsErrAcmeRequest': 'ACME 요청 오류: {detail}',
+  'remote.ephemeralNotice': '현재는 임시 WebUI 창이므로 설정은 미리보기만 가능하고 저장할 수 없습니다. 상시 실행하려면 백엔드 서비스를 시작하세요.',
   'remote.tlsErrNeedSelfSigned': 'LAN 자체 서명 인증서가 아직 생성되지 않았습니다. 적용을 클릭하여 생성하세요.',
   'remote.tlsErrMissingSelfSignedKey': 'LAN 자체 서명 개인 키 파일을 찾을 수 없습니다.',
   'remote.tlsErrNoDomainConfigured': '도메인이 아직 구성되지 않았습니다.',

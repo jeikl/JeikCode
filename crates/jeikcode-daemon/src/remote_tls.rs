@@ -596,6 +596,17 @@ impl RemoteTlsManager {
         Self::default()
     }
 
+    /// In-memory-only manager for temporary in-process servers (TUI `/webui`):
+    /// starts from the default plain-HTTP state and never loads or persists
+    /// `certs/state.json`, so a temporary link cannot overwrite the desktop's
+    /// persistent remote-control HTTPS configuration.
+    pub fn ephemeral() -> Self {
+        Self {
+            state: Mutex::new(PersistedRemoteTlsState::default()),
+            active_job: Mutex::new(None),
+        }
+    }
+
     /// 守护进程启动时同步加载持久化状态，并在启用 HTTPS 时预加载已有证书。
     pub fn hydrate_on_startup(&self, live_tls: &crate::tls_server::LiveTlsState) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2510,6 +2521,33 @@ mod tests {
         assert_eq!(mgr.protocol(), RemoteAccessProtocol::Https);
         assert!(live_tls.is_https_enabled());
         assert!(live_tls.active_server_config().is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn ephemeral_manager_does_not_load_or_touch_persisted_tls_state() {
+        let _home = crate::tests::ScopedChatHome::new();
+        let persisted = PersistedRemoteTlsState {
+            protocol: RemoteAccessProtocol::Https,
+            mode: RemoteTlsMode::SelfSigned,
+            ready: true,
+            hosts: vec!["192.168.5.100".to_string()],
+            ..Default::default()
+        };
+        save_persisted_state(&persisted).expect("save state");
+        let before = std::fs::read_to_string(state_file_path()).expect("read state");
+
+        let live_tls = crate::tls_server::LiveTlsState::new();
+        let mgr = RemoteTlsManager::ephemeral();
+        mgr.hydrate_on_startup(&live_tls);
+
+        assert_eq!(mgr.protocol(), RemoteAccessProtocol::Http);
+        assert!(!live_tls.is_https_enabled());
+        assert_eq!(
+            std::fs::read_to_string(state_file_path()).expect("read state"),
+            before,
+            "ephemeral manager must not rewrite the persisted TLS state"
+        );
     }
 
     #[test]

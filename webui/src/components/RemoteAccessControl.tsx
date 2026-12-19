@@ -95,6 +95,7 @@ export function RemoteAccessControl() {
   const [focusedIndex, setFocusedIndex] = useState(0);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [active, setActive] = useState(false);
+  const [ephemeral, setEphemeral] = useState(false);
   const [, setSavedPort] = useState(0);
   const [showRestartModal, setShowRestartModal] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -128,6 +129,7 @@ export function RemoteAccessControl() {
     const livePort = String(status.port || ((typeof window !== 'undefined' && window.location.port) ? window.location.port : 13457));
     const pending = status.next_port && status.next_port !== status.port ? status.next_port : 0;
     setActive(status.active);
+    setEphemeral(!!status.ephemeral);
     const resolvedHost = (status.next_host && status.next_host.trim()) || status.host || '127.0.0.1';
     setHost(resolvedHost);
     setListenHost(status.host || '127.0.0.1');
@@ -278,6 +280,7 @@ export function RemoteAccessControl() {
   }
 
   async function apply(shouldRestart: boolean = false): Promise<boolean> {
+    if (ephemeral) return false;
     revision.current += 1;
     const seen = revision.current;
     if (applyingRef.current) return false;
@@ -365,6 +368,7 @@ export function RemoteAccessControl() {
   }
 
   function handleApplyClick() {
+    if (ephemeral) return;
     if (accessMode === 'https' && !httpsCertReady) {
       dismissedLogJobRef.current = null;
       void apply(false);
@@ -616,6 +620,11 @@ export function RemoteAccessControl() {
         </div>
 
         <div class="modal-body remote-access-modal-body">
+          {ephemeral && (
+            <div class="remote-access-note remote-access-ephemeral-note" role="note">
+              {t('remote.ephemeralNotice')}
+            </div>
+          )}
           <div class="remote-access-row">
             <span class="remote-access-label-col">{t('remote.accessMode')}</span>
             <div class="remote-access-segmented" role="group" aria-label={t('remote.accessMode')}>
@@ -877,7 +886,13 @@ export function RemoteAccessControl() {
               {copied ? t('remote.copied') : t('remote.copy')}
             </button>
           )}
-          <button type="button" class="btn btn-primary" disabled={applying} onClick={handleApplyClick}>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={applying || ephemeral}
+            title={ephemeral ? t('remote.ephemeralNotice') : undefined}
+            onClick={handleApplyClick}
+          >
             {t('remote.apply')}
           </button>
         </div>

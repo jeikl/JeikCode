@@ -177,6 +177,7 @@ async fn main() {
         app_user_id: None,
         startup_footer: None,
         yolo: false,
+        ephemeral_remote_state: false,
     })
     .await
     {

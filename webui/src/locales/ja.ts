@@ -947,6 +947,7 @@ export const ja: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': 'ファイル {path} の読み取りに失敗しました: {detail}',
   'remote.tlsErrPemInvalid': '証明書または秘密鍵の PEM が無効です: {detail}',
   'remote.tlsErrAcmeRequest': 'ACME リクエストエラー: {detail}',
+  'remote.ephemeralNotice': '現在は一時的な WebUI ウィンドウのため、設定はプレビューのみで保存できません。常駐させるにはバックエンドサービスを起動してください。',
   'remote.tlsErrNeedSelfSigned': 'LAN 自己署名証明書がまだ生成されていません。「適用」をクリックして生成してください。',
   'remote.tlsErrMissingSelfSignedKey': 'LAN 自己署名秘密鍵ファイルが見つかりません。',
   'remote.tlsErrNoDomainConfigured': 'ドメインがまだ設定されていません。',

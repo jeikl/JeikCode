@@ -947,6 +947,7 @@ export const de: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': 'Datei {path} konnte nicht gelesen werden: {detail}',
   'remote.tlsErrPemInvalid': 'Ungültiges Zertifikat-/Schlüssel-PEM: {detail}',
   'remote.tlsErrAcmeRequest': 'ACME-Anfragefehler: {detail}',
+  'remote.ephemeralNotice': 'Dies ist ein temporäres WebUI-Fenster: Einstellungen dienen nur der Vorschau und können nicht gespeichert werden. Starte den Backend-Dienst für einen dauerhaften Betrieb.',
   'remote.tlsErrNeedSelfSigned': 'Selbstsigniertes LAN-Zertifikat wurde noch nicht erstellt; zum Erstellen auf „Anwenden“ klicken.',
   'remote.tlsErrMissingSelfSignedKey': 'Datei mit selbstsigniertem privatem LAN-Schlüssel nicht gefunden.',
   'remote.tlsErrNoDomainConfigured': 'Noch keine Domain konfiguriert.',

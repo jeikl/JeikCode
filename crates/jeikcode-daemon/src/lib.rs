@@ -7946,6 +7946,9 @@ pub struct AppState {
     pub live_tls: Arc<tls_server::LiveTlsState>,
     /// 远程访问证书申请、持久化状态与恢复管理器。
     pub remote_tls: Arc<remote_tls::RemoteTlsManager>,
+    /// Temporary in-process server (TUI `/webui`): remote-access settings are
+    /// preview-only and must never be saved over the persistent desktop config.
+    pub ephemeral_remote_state: bool,
     /// 按 `session_id` 索引的跨回合活跃 `BashRuntimeState` 注册表（供后台任务看板与停机收口共用）。
     pub(crate) session_bash_runtimes: kernel_runtime::SharedSessionBashRuntimes,
 }
@@ -30213,19 +30216,20 @@ async fn bind_scanning_ports(
     Option<tokio::net::TcpListener>,
     u16,
 )> {
-    if reclaim_stale && start_port > 0 {
-        // 桌面端启动时，若存在之前脱离桌面壳托管的孤儿子进程，先行回收，
-        // 避免新启动的桌面端因旧孤儿进程霸占端口而被迫将端口 +1 顺延覆盖用户配置。
+    // 仅桌面端启动时（桌面壳注入 `JEIKCODE_DESKTOP=1`）回收上次脱离桌面壳托管
+    // 的孤儿子进程，避免新启动的桌面端因旧孤儿进程霸占端口而被迫将端口 +1 顺延
+    // 覆盖用户配置。TUI `/webui` 的临时实例等非桌面启动绝不回收、不关闭正在占用
+    // 起始端口的 JeikCode 实例：直接按下面的循环顺延到下一个可用端口。
+    let desktop_launch =
+        reclaim_stale && start_port > 0 && std::env::var_os("JEIKCODE_DESKTOP").is_some();
+    if desktop_launch {
         // 回收判定基于桌面壳写入的托管标记与宿主 PID，绝不按安装路径判断。
-        if std::env::var_os("JEIKCODE_DESKTOP").is_some() {
-            // 全机进程枚举是阻塞操作，放入 blocking 线程池，避免饿死 Tokio worker。
-            let reclaimed =
-                tokio::task::spawn_blocking(api_config::reclaim_orphaned_desktop_children)
-                    .await
-                    .unwrap_or(0);
-            if reclaimed > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
+        // 全机进程枚举是阻塞操作，放入 blocking 线程池，避免饿死 Tokio worker。
+        let reclaimed = tokio::task::spawn_blocking(api_config::reclaim_orphaned_desktop_children)
+            .await
+            .unwrap_or(0);
+        if reclaimed > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         let _ = try_terminate_stale_daemon_on_port(start_port).await;
     }
@@ -30426,19 +30430,38 @@ fn startup_webui_token(
 /// 支持动态端口），再把已绑定的 listener 交给后台 `run_server`。浏览器随即打开，
 /// 页面靠 SPA 自带 loading 态在 server bootstrap 完成前过渡。
 pub async fn ensure_server_and_open(host: &str, port: u16, session_id: Option<&str>) -> String {
-    ensure_webui(host, port, true, None, session_id).await
+    // TUI `/webui` is a temporary in-process link bound to this process's
+    // lifetime: it must not overwrite the persistent desktop remote-control
+    // config (`webui-listen.json` / `certs/state.json`).
+    ensure_webui_inner(host, port, true, None, session_id, false).await
 }
 
 /// 同 [`ensure_server_and_open`]。`open_browser` 为 false 时不调用系统浏览器，
 /// 仍把带 token 的地址写进返回串，供桌面壳自己打开。
 /// `session_id` 写入 `?session=`，让 TUI `/webui` 打开的页面就是当前会话。
-/// 不再接受 sync 开关：浏览器与 TUI 共用这一条会话链路。
+///
+/// 用于 `jeikcode webui` / 桌面端这类会被记住的长期实例；TUI `/webui`
+/// 临时链接请走 [`ensure_server_and_open`]。
 pub async fn ensure_webui(
     host: &str,
     port: u16,
     open_browser: bool,
     fixed_token: Option<&str>,
     session_id: Option<&str>,
+) -> String {
+    ensure_webui_inner(host, port, open_browser, fixed_token, session_id, true).await
+}
+
+/// `persist_listen_pref == false` 时启动一个完全临时的进程内实例：
+/// - 不写 `webui-listen.json`（不覆盖桌面端持久化的 host/port/token）；
+/// - 不加载/回写 `certs/state.json`（不覆盖持久化的 HTTP/HTTPS 远程配置）。
+async fn ensure_webui_inner(
+    host: &str,
+    port: u16,
+    open_browser: bool,
+    fixed_token: Option<&str>,
+    session_id: Option<&str>,
+    persist_listen_pref: bool,
 ) -> String {
     crate::logging::init_process_file_logging("jeikcode-daemon.log", "jeikcode-daemon");
     // 1) 短临界区判定能否复用仍在运行的 server（std Mutex guard 不可跨 .await）。
@@ -30483,6 +30506,8 @@ pub async fn ensure_webui(
             app_user_id: None,
             startup_footer: None,
             yolo: false,
+            // 临时链接（TUI `/webui`）不读也不写持久化的 HTTP/HTTPS 远程配置。
+            ephemeral_remote_state: !persist_listen_pref,
         };
         let task = tokio::spawn(async move {
             if let Err(e) = run_server(opts).await {
@@ -30507,11 +30532,14 @@ pub async fn ensure_webui(
     };
     // 开局启动绑定成功后（特别是因端口冲突自动累加到了 actual_port），同步写回配置，
     // 确保 webui-listen.json 里的端口与实际绑定的端口一致，界面输入框不会残留冲突前的旧端口。
-    let _ = api_config::save_webui_listen_pref(
-        Some(bound_host.clone()),
-        actual_port,
-        Some(token.clone()),
-    );
+    // 仅长期实例（`jeikcode webui` / 桌面端）写回；TUI `/webui` 的临时链接不覆盖持久化配置。
+    if persist_listen_pref {
+        let _ = api_config::save_webui_listen_pref(
+            Some(bound_host.clone()),
+            actual_port,
+            Some(token.clone()),
+        );
+    }
     // 选择自动打开浏览器用的本机地址：
     // - 回环（127.0.0.1/localhost/::1）或通配（0.0.0.0/::）绑定时，回环都在监听集合内，用 127.0.0.1；
     // - 绑定到具体非回环地址（如 Tailscale 100.x）时，socket 只监听那一个地址，127.0.0.1 不在
@@ -30708,6 +30736,7 @@ pub async fn ensure_app_server(
         app_user_id: user_id,
         startup_footer: None,
         yolo: false,
+        ephemeral_remote_state: false,
     };
     let task = tokio::spawn(async move {
         if let Err(e) = run_server(opts).await {
@@ -31726,6 +31755,11 @@ pub struct ServerOpts {
     /// (never block the stream on a WebUI/TUI modal).
     /// Intended for API automation (`jeikcode serve --yolo`).
     pub yolo: bool,
+    /// Temporary in-process server (TUI `/webui`): start `remote_tls` from
+    /// default plain-HTTP state and never load/persist `certs/state.json`, so
+    /// a temporary link cannot overwrite the desktop's persistent HTTP/HTTPS
+    /// remote-control configuration.
+    pub ephemeral_remote_state: bool,
 }
 
 /// Build and run the axum server until a shutdown signal is received.
@@ -31755,6 +31789,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         app_user_id,
         startup_footer,
         yolo,
+        ephemeral_remote_state,
     } = opts;
     if yolo {
         // Global live approval mode → Auto so /live and /chat default the same.
@@ -31848,10 +31883,17 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         http_router: Arc::new(std::sync::OnceLock::new()),
         extra_remote: Arc::new(std::sync::Mutex::new(None)),
         live_tls: Arc::new(tls_server::LiveTlsState::new()),
-        remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
+        remote_tls: Arc::new(if ephemeral_remote_state {
+            remote_tls::RemoteTlsManager::ephemeral()
+        } else {
+            remote_tls::RemoteTlsManager::new()
+        }),
+        ephemeral_remote_state,
         session_bash_runtimes: session_bash_runtimes.clone(),
     };
-    state.remote_tls.hydrate_on_startup(&state.live_tls);
+    if !ephemeral_remote_state {
+        state.remote_tls.hydrate_on_startup(&state.live_tls);
+    }
 
     // Crash recovery before accepting traffic: no active turn survives a daemon
     // restart, so orphaned steering/steer queue cards must be reconciled here,
@@ -33331,6 +33373,7 @@ mod tests {
             extra_remote: Arc::new(std::sync::Mutex::new(None)),
             live_tls: Arc::new(tls_server::LiveTlsState::new()),
             remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
+            ephemeral_remote_state: false,
             session_bash_runtimes: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -37642,6 +37685,62 @@ mod tests {
         assert!(secondary.is_none());
         drop(listener);
         drop(occupied);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn bind_scanning_without_desktop_env_does_not_terminate_jeikcode_occupant() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // TUI `/webui` and plain CLI launches must never shut down another
+        // running JeikCode server on the start port: occupied → scan up.
+        let prev_desktop = std::env::var_os("JEIKCODE_DESKTOP");
+        std::env::remove_var("JEIKCODE_DESKTOP");
+
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = occupied.local_addr().unwrap().port();
+        let shutdown_hits = Arc::new(AtomicUsize::new(0));
+        let hits = shutdown_hits.clone();
+        let fake_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = occupied.accept().await else {
+                    break;
+                };
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /shutdown") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = r#"{"status":"ok","service":"jeikcode-daemon"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (listener, _secondary, port) = bind_scanning("127.0.0.1", busy, 50).await.unwrap();
+        assert_ne!(port, busy, "occupied port must be skipped");
+        assert!(port > busy);
+        assert_eq!(
+            shutdown_hits.load(Ordering::SeqCst),
+            0,
+            "non-desktop bind scanning must not shut down the JeikCode occupant"
+        );
+        drop(listener);
+        fake_server.abort();
+        match prev_desktop {
+            Some(v) => std::env::set_var("JEIKCODE_DESKTOP", v),
+            None => std::env::remove_var("JEIKCODE_DESKTOP"),
+        }
     }
 
     #[tokio::test]

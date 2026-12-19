@@ -947,6 +947,7 @@ export const ru: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': 'Не удалось прочитать файл {path}: {detail}',
   'remote.tlsErrPemInvalid': 'Недействительный PEM сертификата или ключа: {detail}',
   'remote.tlsErrAcmeRequest': 'Ошибка запроса ACME: {detail}',
+  'remote.ephemeralNotice': 'Это временное окно WebUI: настройки доступны только для просмотра и не могут быть сохранены. Для постоянной работы запустите фоновую службу.',
   'remote.tlsErrNeedSelfSigned': 'Самоподписанный сертификат LAN ещё не создан; нажмите «Применить» для создания.',
   'remote.tlsErrMissingSelfSignedKey': 'Файл закрытого ключа LAN не найден.',
   'remote.tlsErrNoDomainConfigured': 'Домен ещё не настроен.',

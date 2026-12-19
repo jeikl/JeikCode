@@ -947,6 +947,7 @@ export const fr: Record<keyof typeof en, string> = {
   'remote.tlsErrReadFile': 'Impossible de lire le fichier {path} : {detail}',
   'remote.tlsErrPemInvalid': 'Certificat ou clé PEM invalide : {detail}',
   'remote.tlsErrAcmeRequest': 'Erreur de requête ACME : {detail}',
+  'remote.ephemeralNotice': 'Cette fenêtre WebUI est temporaire : les paramètres sont uniquement en aperçu et ne peuvent pas être enregistrés. Lancez le service backend pour un fonctionnement permanent.',
   'remote.tlsErrNeedSelfSigned': 'Le certificat auto-signé LAN n\'a pas encore été généré ; cliquez sur Appliquer pour le créer.',
   'remote.tlsErrMissingSelfSignedKey': 'Fichier de clé privée auto-signée LAN introuvable.',
   'remote.tlsErrNoDomainConfigured': 'Aucun domaine configuré pour le moment.',
