@@ -353,9 +353,6 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "La entrada de terminal solo está disponible para tareas PTY en ejecución".into(),
         Msg::TasksAttachInputLabel => "Entrada".into(),
         Msg::TasksKillHint { id } => format!("Pulsa k de nuevo para detener {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("Tarea del usuario {id}: pulsa k de nuevo para detenerla (el agente no puede, tú sí)").into()
-        }
         Msg::TasksKilled { id } => format!("{id} detenida").into(),
         Msg::TasksKilling { id } => format!("Señal de parada enviada a {id}").into(),
         Msg::TasksKillFailed { id } => format!("No se pudo detener {id}").into(),

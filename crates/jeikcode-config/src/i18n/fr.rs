@@ -353,9 +353,6 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "La saisie terminal est disponible uniquement pour les tâches PTY en cours".into(),
         Msg::TasksAttachInputLabel => "Saisie".into(),
         Msg::TasksKillHint { id } => format!("Appuyez de nouveau sur k pour arrêter {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("Tâche utilisateur {id} : appuyez de nouveau sur k pour arrêter (l’agent ne peut pas, vous pouvez)").into()
-        }
         Msg::TasksKilled { id } => format!("{id} arrêtée").into(),
         Msg::TasksKilling { id } => format!("Signal d'arrêt envoyé à {id}").into(),
         Msg::TasksKillFailed { id } => format!("Échec de l'arrêt de {id}").into(),

@@ -1480,9 +1480,6 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         }
         Msg::TasksAttachInputLabel => "Nhập".into(),
         Msg::TasksKillHint { id } => format!("Nhấn k lần nữa để dừng {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("Tác vụ người dùng tiếp quản {id}: nhấn k lần nữa để dừng (agent không thể dừng, bạn có thể)").into()
-        }
         Msg::TasksKilled { id } => format!("Đã dừng {id}").into(),
         Msg::TasksKilling { id } => format!("Đã gửi tín hiệu dừng tới {id}").into(),
         Msg::TasksKillFailed { id } => format!("Không dừng được {id}").into(),

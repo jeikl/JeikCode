@@ -2075,9 +2075,6 @@ pub enum Msg<'a> {
     TasksKillHint {
         id: &'a str,
     },
-    TasksKillHandoffHint {
-        id: &'a str,
-    },
     TasksKilled {
         id: &'a str,
     },

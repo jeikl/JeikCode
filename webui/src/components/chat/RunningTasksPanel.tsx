@@ -4,7 +4,6 @@ import type { TaskView } from '../../api';
 import { serverNowMs } from '../../lib/serverClock';
 import { formatTurnElapsed } from '../../lib/turnTimer';
 import { useT } from '../../settings';
-import { modalConfirm } from '../ConfirmDialog';
 
 /**
  * 底部运行中任务看板（与 SessionTodoPanel 在同一停靠带内 50% / 50% 水平并排）。
@@ -165,37 +164,13 @@ export function RunningTasksPanel({
           disabled={killing}
           onClick={(e) => {
             e.stopPropagation();
-            if (isHandoff) {
-              void modalConfirm({
-                title: t('tasks.killHandoffTitle'),
-                body: t('tasks.killHandoffBody'),
-                confirmLabel: t('tasks.killHandoffConfirm'),
-                cancelLabel: t('tasks.killHandoffCancel'),
-                danger: true,
-              }).then((ok) => {
-                if (ok) onKill(task.task_id);
-              });
-              return;
-            }
             onKill(task.task_id);
           }}
           onKeyDown={(e) => {
             e.stopPropagation();
           }}
-          title={
-            killing
-              ? t('tasks.killing')
-              : isHandoff
-                ? t('tasks.killHandoff')
-                : t('tasks.kill')
-          }
-          aria-label={
-            killing
-              ? t('tasks.killing')
-              : isHandoff
-                ? t('tasks.killHandoff')
-                : t('tasks.kill')
-          }
+          title={killing ? t('tasks.killing') : t('tasks.kill')}
+          aria-label={killing ? t('tasks.killing') : t('tasks.kill')}
         >
           <Square size={11} />
         </button>

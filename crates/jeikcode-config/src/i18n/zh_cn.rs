@@ -1520,9 +1520,6 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::TasksAttachUnavailable => "仅运行中的 PTY 任务支持终端输入".into(),
         Msg::TasksAttachInputLabel => "输入".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 终止 {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("用户接管任务 {id}：再按一次 k 可终止（Agent 无法停止，用户可停止）").into()
-        }
         Msg::TasksKilled { id } => format!("已终止 {id}").into(),
         Msg::TasksKilling { id } => format!("已向 {id} 发送终止信号").into(),
         Msg::TasksKillFailed { id } => format!("终止 {id} 失败").into(),

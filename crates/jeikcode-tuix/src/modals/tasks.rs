@@ -197,13 +197,8 @@ impl TasksModal {
                         )]));
                     }
                 }
-                let selected_kind = state.task_board.get(self.selected).map(|task| task.kind);
                 let footer = if let Some(id) = self.pending_kill.as_deref() {
-                    if selected_kind == Some(jeikcode_kernel::tool::TaskKind::UserHandoff) {
-                        t(Msg::TasksKillHandoffHint { id }).into_owned()
-                    } else {
-                        t(Msg::TasksKillHint { id }).into_owned()
-                    }
+                    t(Msg::TasksKillHint { id }).into_owned()
                 } else if let Some(status) = self.status.as_deref() {
                     format!("{status} · {}", t(Msg::TasksModalHint))
                 } else {

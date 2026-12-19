@@ -349,9 +349,6 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "터미널 입력은 실행 중인 PTY 작업에서만 사용할 수 있습니다".into(),
         Msg::TasksAttachInputLabel => "입력".into(),
         Msg::TasksKillHint { id } => format!("k를 한 번 더 눌러 {id} 종료").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("사용자 인계 작업 {id}: k를 한 번 더 눌러 중지 (에이전트는 중지 불가, 사용자는 가능)").into()
-        }
         Msg::TasksKilled { id } => format!("{id} 종료됨").into(),
         Msg::TasksKilling { id } => format!("{id}에 종료 신호를 보냈습니다").into(),
         Msg::TasksKillFailed { id } => format!("{id} 종료 실패").into(),

@@ -356,9 +356,6 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "Ввод в терминал доступен только для запущенных PTY-задач".into(),
         Msg::TasksAttachInputLabel => "Ввод".into(),
         Msg::TasksKillHint { id } => format!("Нажмите k ещё раз, чтобы остановить {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("Задача пользователя {id}: нажмите k ещё раз для остановки (агент не может, вы можете)").into()
-        }
         Msg::TasksKilled { id } => format!("Задача {id} остановлена").into(),
         Msg::TasksKilling { id } => format!("Сигнал остановки отправлен задаче {id}").into(),
         Msg::TasksKillFailed { id } => format!("Не удалось остановить {id}").into(),

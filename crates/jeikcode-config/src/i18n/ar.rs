@@ -351,9 +351,6 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "إدخال الطرفية متاح فقط لمهام PTY قيد التشغيل".into(),
         Msg::TasksAttachInputLabel => "الإدخال".into(),
         Msg::TasksKillHint { id } => format!("اضغط k مرة أخرى لإيقاف {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("مهمة المستخدم {id}: اضغط k مرة أخرى للإيقاف (الوكيل لا يستطيع، يمكنك ذلك)").into()
-        }
         Msg::TasksKilled { id } => format!("تم إيقاف {id}").into(),
         Msg::TasksKilling { id } => format!("تم إرسال إشارة الإيقاف إلى {id}").into(),
         Msg::TasksKillFailed { id } => format!("تعذر إيقاف {id}").into(),

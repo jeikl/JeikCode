@@ -356,9 +356,6 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "Terminale Eingabe ist nur für laufende PTY-Aufgaben verfügbar".into(),
         Msg::TasksAttachInputLabel => "Eingabe".into(),
         Msg::TasksKillHint { id } => format!("Erneut k drücken, um {id} zu beenden").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("Benutzeraufgabe {id}: erneut k drücken zum Stoppen (Agent kann nicht, du kannst)").into()
-        }
         Msg::TasksKilled { id } => format!("{id} beendet").into(),
         Msg::TasksKilling { id } => format!("Stoppsignal an {id} gesendet").into(),
         Msg::TasksKillFailed { id } => format!("{id} konnte nicht beendet werden").into(),

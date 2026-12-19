@@ -352,9 +352,6 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "端末入力は実行中の PTY タスクでのみ利用可能です".into(),
         Msg::TasksAttachInputLabel => "入力".into(),
         Msg::TasksKillHint { id } => format!("もう一度 k を押して {id} を停止").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("ユーザー引継ぎタスク {id}：もう一度 k を押して停止（エージェントは停止不可、ユーザーは停止可能）").into()
-        }
         Msg::TasksKilled { id } => format!("{id} を停止しました").into(),
         Msg::TasksKilling { id } => format!("{id} に停止シグナルを送信しました").into(),
         Msg::TasksKillFailed { id } => format!("{id} の停止に失敗しました").into(),

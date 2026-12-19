@@ -364,9 +364,6 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "僅執行中的 PTY 任務支援終端輸入".into(),
         Msg::TasksAttachInputLabel => "輸入".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 終止 {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("使用者接管任務 {id}：再按一次 k 可終止（Agent 無法停止，使用者可停止）").into()
-        }
         Msg::TasksKilled { id } => format!("已終止 {id}").into(),
         Msg::TasksKilling { id } => format!("已向 {id} 傳送終止訊號").into(),
         Msg::TasksKillFailed { id } => format!("終止 {id} 失敗").into(),

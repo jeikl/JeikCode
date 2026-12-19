@@ -1554,9 +1554,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         }
         Msg::TasksAttachInputLabel => "Input".into(),
         Msg::TasksKillHint { id } => format!("Press k again to kill {id}").into(),
-        Msg::TasksKillHandoffHint { id } => {
-            format!("User-owned handoff {id}: press k again to stop (agent cannot stop it; you can)").into()
-        }
         Msg::TasksKilled { id } => format!("Killed {id}").into(),
         Msg::TasksKilling { id } => format!("Stop signal sent to {id}").into(),
         Msg::TasksKillFailed { id } => format!("Failed to kill {id}").into(),
