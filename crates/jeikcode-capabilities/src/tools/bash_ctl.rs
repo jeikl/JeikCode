@@ -198,10 +198,22 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
         } else {
             ""
         };
+        let owner = if t.kind == TaskKind::UserHandoff {
+            "user"
+        } else {
+            "agent"
+        };
+        let waitable = if matches!(t.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff) {
+            "yes"
+        } else {
+            "no"
+        };
         out.push_str(&format!(
-            "- task_id={} kind={} pid={} uptime_secs={} hard_limit_secs={} log_path=\"{}\"{} command=`{}`\n",
+            "- task_id={} kind={} owner={} waitable={} pid={} uptime_secs={} hard_limit_secs={} log_path=\"{}\"{} command=`{}`\n",
             t.task_id,
             format_kind_label(t.kind),
+            owner,
+            waitable,
             t.pid,
             t.uptime_secs,
             t.hard_limit_secs,
@@ -485,6 +497,8 @@ mod tests {
         assert!(!listed.is_error);
         assert!(listed.content.contains("job_ctl1"));
         assert!(listed.content.contains("promoted_foreground"));
+        assert!(listed.content.contains("owner=agent"));
+        assert!(listed.content.contains("waitable=yes"));
 
         // confirm_promote 已移除，旧参数应返回明确错误
         let legacy = tool

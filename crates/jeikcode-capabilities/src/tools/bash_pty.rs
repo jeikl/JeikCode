@@ -576,7 +576,10 @@ mod tests {
         assert!(out.data.contains("hello-pty"), "output={:?}", out.data);
         let again = session.output_since(Some(out.cursor), 8192);
         assert!(again.data.is_empty());
+        // Output remains queryable after exit until retention cleanup removes it.
+        assert!(lookup(&id).is_some());
         remove(&id);
+        assert!(lookup(&id).is_none());
     }
 
     #[tokio::test]

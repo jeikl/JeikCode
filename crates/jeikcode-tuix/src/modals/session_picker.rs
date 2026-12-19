@@ -2090,6 +2090,9 @@ mod tests {
                 log_path: None,
                 error_snippet: None,
                 progress_summary: None,
+                owner: Some("agent".into()),
+                reason_code: None,
+                reason_detail: None,
             }],
         });
         assert!(!is_real_user_message(&sys));

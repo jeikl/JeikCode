@@ -8984,6 +8984,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn merge_interrupts_into_user_context_keeps_multiple_handoff_blocks() {
+        use jeikcode_kernel::task_coordinator::{InterruptEvent, SystemEventKind};
+        let events = vec![
+            InterruptEvent {
+                task_id: "job_h_ok".into(),
+                kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
+                event_kind: SystemEventKind::TaskCompleted,
+                command: "installer-a".into(),
+                exit_code: Some(0),
+                duration_secs: 2,
+                log_path: None,
+                summary_text: String::new(),
+                error_snippet: None,
+                progress_summary: None,
+                is_terminal: true,
+            },
+            InterruptEvent {
+                task_id: "job_h_fail".into(),
+                kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
+                event_kind: SystemEventKind::TaskFailed,
+                command: "installer-b".into(),
+                exit_code: Some(1),
+                duration_secs: 3,
+                log_path: None,
+                summary_text: String::new(),
+                error_snippet: None,
+                progress_summary: None,
+                is_terminal: true,
+            },
+        ];
+        let mut merged = Some("existing user context".to_string());
+        let mut meta = None;
+        let mut extra = Vec::new();
+        merge_interrupts_into_user_context(&events, &mut merged, &mut meta, &mut extra);
+        let merged = merged.expect("merged context");
+        let mut all_text = merged.clone();
+        for event in &extra {
+            all_text.push_str(&event.text);
+        }
+        assert!(merged.contains("existing user context"));
+        assert!(all_text.contains("job_h_ok"), "{all_text}");
+        assert!(all_text.contains("job_h_fail"), "{all_text}");
+        assert_eq!(extra.len(), 1, "two different terminal kinds => two blocks");
+        let first = meta.expect("first system meta");
+        assert!(first
+            .tasks
+            .iter()
+            .all(|t| t.owner.as_deref() == Some("user")));
+        assert!(extra[0]
+            .system_event
+            .tasks
+            .iter()
+            .all(|t| t.owner.as_deref() == Some("user")));
+    }
+
     fn quota_window(call_limit: i64) -> crate::rate_limit::RateLimitWindow {
         crate::rate_limit::RateLimitWindow {
             window_size_seconds: 18_000,

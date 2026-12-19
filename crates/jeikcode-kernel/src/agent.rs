@@ -12991,6 +12991,9 @@ mod phase2_scheduler_kernel_tests {
                 log_path: Some("/tmp/job_k1.log".into()),
                 error_snippet: None,
                 progress_summary: None,
+                owner: Some("agent".into()),
+                reason_code: None,
+                reason_detail: None,
             }],
         }
     }
@@ -13324,6 +13327,9 @@ mod phase2_scheduler_kernel_tests {
                         log_path: None,
                         error_snippet: None,
                         progress_summary: None,
+                        owner: Some("agent".into()),
+                        reason_code: None,
+                        reason_detail: None,
                     }],
                 },
             }

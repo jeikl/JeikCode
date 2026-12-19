@@ -1346,6 +1346,23 @@ mod tests {
     }
 
     #[test]
+    fn user_origin_single_task_cancel_still_stops_user_handoff() {
+        let state = BashRuntimeState::new();
+        let handoff = make_task(
+            2101,
+            "job_handoff",
+            "installer.exe",
+            "s1",
+            Some(TaskKind::UserHandoff),
+        );
+        state.register_live_bash(Arc::clone(&handoff));
+        let cancelled = state.cancel_tasks(CancelScope::SingleTask("job_handoff".into()));
+        assert_eq!(cancelled, 1);
+        assert!(handoff.kill.is_cancelled());
+        assert_eq!(handoff.stop_origin(), Some(StopOrigin::User));
+    }
+
+    #[test]
     fn cancel_tasks_turn_foreground_kills_unpromoted_only_and_keeps_promoted_and_detached() {
         let state = BashRuntimeState::new();
         let fg = make_task(2001, "job_fg", "sleep 5", "s1", None);

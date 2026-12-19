@@ -643,6 +643,47 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_user_handoff_closures_replay_as_multiple_blocks() {
+        let records = vec![
+            ClosedTaskRecord {
+                task_id: "job_handoff_ok".into(),
+                kind: TaskKind::UserHandoff,
+                command: "installer-a".into(),
+                close_reason: CloseReason::DetachedExited { exit_code: Some(0) },
+                duration_secs: 12,
+                log_path: "a.log".into(),
+                incremental_tail: String::new(),
+                closed_at_ms: 100,
+            },
+            ClosedTaskRecord {
+                task_id: "job_handoff_fail".into(),
+                kind: TaskKind::UserHandoff,
+                command: "installer-b".into(),
+                close_reason: CloseReason::DetachedExited { exit_code: Some(2) },
+                duration_secs: 7,
+                log_path: "b.log".into(),
+                incremental_tail: "error line".into(),
+                closed_at_ms: 101,
+            },
+        ];
+        let events = format_closed_records_as_interrupt_events(&records, 0);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.kind == TaskKind::UserHandoff));
+        let blocks =
+            jeikcode_kernel::task_coordinator::TaskCoordinator::format_interrupt_messages(&events);
+        assert_eq!(
+            blocks.len(),
+            2,
+            "different terminal reasons keep separate blocks"
+        );
+        assert!(blocks.iter().all(|(_, meta)| {
+            meta.tasks
+                .iter()
+                .all(|t| t.owner.as_deref() == Some("user"))
+        }));
+    }
+
+    #[test]
     fn agent_stopped_closure_is_skipped_during_replay() {
         let records = vec![
             ClosedTaskRecord {

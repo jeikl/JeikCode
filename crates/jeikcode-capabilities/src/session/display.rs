@@ -4240,6 +4240,9 @@ mod tests {
                 log_path: Some("/tmp/job_bp.log".into()),
                 error_snippet: None,
                 progress_summary: None,
+                owner: Some("agent".into()),
+                reason_code: None,
+                reason_detail: None,
             }],
         };
 

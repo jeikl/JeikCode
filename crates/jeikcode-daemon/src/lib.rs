@@ -41268,6 +41268,9 @@ mod adaptive_sentry_phase3_tests {
                 log_path: None,
                 error_snippet: None,
                 progress_summary: None,
+                owner: Some("agent".into()),
+                reason_code: None,
+                reason_detail: None,
             }],
         }
     }
