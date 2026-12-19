@@ -4879,6 +4879,18 @@ pub(crate) async fn live_provider(
     crate::provider_activity::record_model_used(switched_account.as_deref(), &requested_provider);
     let working_dir = { state.project.read().await.working_dir.clone() };
     let requested_session_id = parse_session_id(req.session_id);
+    if requested_session_id.is_none() {
+        // New-session landing page has no session_id yet: keep the selection
+        // local to the client and let `process_chat_request` promote it to the
+        // global default when the first message is actually sent. Never write
+        // config.toml or reload an unrelated bound runtime at selection time.
+        return Json(serde_json::json!({
+            "ok": true,
+            "deferred": false,
+            "active_turn": false,
+            "queued": false,
+        }));
+    }
     let session_wd = requested_session_id
         .as_deref()
         .and_then(|sid| crate::resolve_session_by_id(sid).ok().flatten())
@@ -4898,25 +4910,17 @@ pub(crate) async fn live_provider(
     };
 
     let persist_selection = || {
-        if let Some(session_id) = requested_session_id.as_deref() {
-            if session_is_established(&session_wd, session_id) {
-                persist_session_preferred_model(&session_wd, session_id, &requested_provider);
-                crate::publish_session_upsert(&session_wd, session_id);
-            } else {
-                crate::native_live::set_session_draft_provider(
-                    session_id.to_string(),
-                    requested_provider.clone(),
-                );
-            }
+        let Some(session_id) = requested_session_id.as_deref() else {
+            return;
+        };
+        if session_is_established(&session_wd, session_id) {
+            persist_session_preferred_model(&session_wd, session_id, &requested_provider);
+            crate::publish_session_upsert(&session_wd, session_id);
         } else {
-            let _ = jeikcode_config::ConfigStore::default_store().update(|cfg| {
-                if cfg.selection_exists(&requested_provider) {
-                    cfg.default_model = Some(requested_provider.clone());
-                    cfg.default_provider = requested_provider.clone();
-                }
-                Ok(())
-            });
-            crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+            crate::native_live::set_session_draft_provider(
+                session_id.to_string(),
+                requested_provider.clone(),
+            );
         }
     };
 
@@ -7198,6 +7202,53 @@ mod tests {
         live_set_global_mode_enabled(false, Some(ApprovalMode::Build));
         init_agent_mode_from_desktop_settings();
         assert_eq!(live_current_approval_mode(), ApprovalMode::Build);
+    }
+
+    #[tokio::test]
+    async fn live_provider_without_session_id_keeps_global_default_until_first_turn() {
+        let home = crate::tests::ScopedChatHome::new();
+        std::fs::write(
+            home.path().join("config.toml"),
+            r#"default_model = "model-a"
+default_provider = "model-a"
+
+[providers.model-a]
+type = "openai"
+api_key = "k"
+base_url = "https://example.test/v1"
+model = "m-a"
+
+[providers.model-b]
+type = "openai"
+api_key = "k"
+base_url = "https://example.test/v1"
+model = "m-b"
+"#,
+        )
+        .unwrap();
+
+        let before = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        assert_eq!(before.default_provider, "model-a");
+
+        let state = crate::tests::chat_test_state(&home);
+        let _ = live_provider(
+            axum::extract::State(state),
+            axum::Json(LiveProviderReq {
+                provider: "model-b".into(),
+                session_id: None,
+            }),
+        )
+        .await;
+
+        let after = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        assert_eq!(after.default_model.as_deref(), Some("model-a"));
+        assert_eq!(after.default_provider, "model-a");
     }
 
     #[tokio::test]

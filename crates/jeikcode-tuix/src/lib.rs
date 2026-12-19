@@ -786,6 +786,7 @@ pub async fn run(
         authority_session_interactive: None,
         authority_interactive_request_id: None,
         pending_provider_reload: None,
+        pending_first_turn_default_model: None,
         pending_provider_projection: None,
         // Reconcile authentication against the runtime after startup. Keeping
         // this unobserved closes the race where auth.toml changes while the

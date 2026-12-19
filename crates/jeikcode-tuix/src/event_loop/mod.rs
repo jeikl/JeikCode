@@ -90,7 +90,7 @@ pub(crate) fn runtime_phase_busy(ctx: &LoopCtx) -> bool {
         })
 }
 
-fn submit_foreground_runtime(ctx: &LoopCtx, input: jeikcode_coding::UserInput) -> bool {
+fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInput) -> bool {
     // Only a new-turn submit is a user-echo input; in-turn submits are
     // steers and fold via the kernel's authoritative `Steered` event.
     let record_echo = !runtime_phase_busy(ctx);
@@ -99,8 +99,14 @@ fn submit_foreground_runtime(ctx: &LoopCtx, input: jeikcode_coding::UserInput) -
         .runtime
         .dispatch(jeikcode_coding::DriverCommand::Submit(input))
         .is_ok();
-    if ok && record_echo {
-        record_local_input_in_registry(ctx, &echo);
+    if ok {
+        if record_echo {
+            record_local_input_in_registry(ctx, &echo);
+        }
+        // WebUI parity: the first message of a new/empty session applies the
+        // model selected for it as the global default immediately, regardless
+        // of whether the turn later succeeds or fails.
+        promote_pending_first_turn_default_model(ctx);
     }
     ok
 }
@@ -3539,6 +3545,10 @@ pub(crate) struct PendingProviderReload {
     language_change_notice: LanguageChangeNotice,
     manual_reload_announce: bool,
     selection_mode_after_success: Option<crate::ProviderSelectionMode>,
+    /// New-session model switch: once this reload succeeds, arm this provider so
+    /// the first dispatched message of the empty session promotes it to the global
+    /// default. Dropped with the pending reload if it fails or rolls back.
+    arm_pending_first_turn_default_model: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3576,6 +3586,10 @@ pub struct LoopCtx {
     pub(crate) authority_session_interactive: Option<(String, String, u64)>,
     pub(crate) authority_interactive_request_id: Option<(String, u64)>,
     pub(crate) pending_provider_reload: Option<PendingProviderReload>,
+    /// Model selected in the current new/empty session before its first message is sent.
+    /// Mirrors WebUI: the switch only affects this runtime immediately; sending the first
+    /// message promotes it to the global default (regardless of turn success/failure).
+    pub(crate) pending_first_turn_default_model: Option<String>,
     pub(crate) pending_provider_projection: Option<ProviderProjectionObservation>,
     pub(crate) observed_auth: Option<AuthObservation>,
     pub(crate) pending_provider_deactivation: bool,
@@ -8838,7 +8852,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         ) {
                             crate::tuix_trace!("QUE", "pop_front remaining={}", app.message_queue.len());
                             if submit_foreground_runtime(
-                                &ctx,
+                                &mut ctx,
                                 runtime_user_input(queued.text, queued.images),
                             ) {
                                 app.state.on_submit();
@@ -9211,7 +9225,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         ) {
                             crate::tuix_trace!("QUE", "pop_front remaining={}", app.message_queue.len());
                             if submit_foreground_runtime(
-                                &ctx,
+                                &mut ctx,
                                 runtime_user_input(queued.text, queued.images),
                             ) {
                                 app.state.on_submit();
@@ -10661,6 +10675,7 @@ fn reconcile_persisted_config(
         language_change_notice: LanguageChangeNotice::None,
         manual_reload_announce,
         selection_mode_after_success: None,
+        arm_pending_first_turn_default_model: None,
     });
     Ok(PersistedConfigReload::Queued)
 }
@@ -10776,6 +10791,7 @@ fn poll_external_auth(ctx: &mut LoopCtx) -> bool {
                     language_change_notice: LanguageChangeNotice::None,
                     manual_reload_announce: false,
                     selection_mode_after_success: None,
+                    arm_pending_first_turn_default_model: None,
                 });
             }
             Err(error) => {
@@ -13898,6 +13914,7 @@ fn stage_committed_config_reload(
                 language_change_notice: LanguageChangeNotice::None,
                 manual_reload_announce: false,
                 selection_mode_after_success: None,
+                arm_pending_first_turn_default_model: None,
             },
         );
         let suffix = rollback
@@ -13922,6 +13939,7 @@ fn stage_committed_config_reload(
         language_change_notice,
         manual_reload_announce: false,
         selection_mode_after_success: None,
+        arm_pending_first_turn_default_model: None,
     });
     true
 }
@@ -14046,6 +14064,15 @@ pub(crate) fn select_provider_and_reload(
     provider_name: &str,
     renderer: &mut dyn Renderer,
 ) -> bool {
+    select_provider_and_reload_with_promotion(ctx, provider_name, renderer, None)
+}
+
+fn select_provider_and_reload_with_promotion(
+    ctx: &mut LoopCtx,
+    provider_name: &str,
+    renderer: &mut dyn Renderer,
+    arm_pending_first_turn_default_model: Option<String>,
+) -> bool {
     if provider_transition_pending(ctx) {
         return false;
     }
@@ -14091,25 +14118,70 @@ pub(crate) fn select_provider_and_reload(
         language_change_notice: LanguageChangeNotice::None,
         manual_reload_announce: false,
         selection_mode_after_success: Some(crate::ProviderSelectionMode::Pinned),
+        arm_pending_first_turn_default_model,
     });
     true
 }
 
-/// Existing sessions keep their model locally. An empty/new session also
-/// updates the shared config default used by sessions created afterwards.
+/// Existing sessions keep their model locally. A new/empty session records
+/// the selection on its runtime only; the first dispatched message promotes
+/// it to the shared config default (success and failure alike, matching WebUI).
 pub(crate) fn apply_session_model_switch(
     ctx: &mut LoopCtx,
     provider_name: &str,
     renderer: &mut dyn Renderer,
 ) -> bool {
     if ctx.current_session.messages.is_empty() {
-        set_default_provider_and_reload(ctx, provider_name, renderer)
+        // New/empty session: mirror WebUI — only switch this runtime now and
+        // keep the global default untouched until the first message is sent.
+        let is_ephemeral = ctx
+            .config
+            .providers
+            .get(provider_name)
+            .map(|provider| provider.ephemeral)
+            .unwrap_or(false);
+        let arm_promotion = (!is_ephemeral).then(|| provider_name.to_string());
+        select_provider_and_reload_with_promotion(ctx, provider_name, renderer, arm_promotion)
     } else {
         let _ = jeikcode_capabilities::session::SessionManager::for_project(&ctx.working_dir)
             .update_meta(&ctx.current_session.id, |meta| {
                 meta.preferred_model = Some(provider_name.to_string());
             });
         select_provider_and_reload(ctx, provider_name, renderer)
+    }
+}
+
+/// Persist the pending new-session model selection as the global default.
+/// Called when the first message of a new/empty session has been dispatched, so
+/// success and failure both count (matching WebUI's `process_chat_request`).
+pub(crate) fn promote_pending_first_turn_default_model(ctx: &mut LoopCtx) {
+    let Some(provider_name) = ctx.pending_first_turn_default_model.take() else {
+        return;
+    };
+    if ctx.config.resolve_model(Some(&provider_name)).is_err() {
+        return;
+    }
+    let store = ctx.config_store.clone();
+    match store.update(|config| {
+        if config.resolve_model(Some(&provider_name)).is_err() {
+            anyhow::bail!("provider {provider_name:?} is no longer available");
+        }
+        config.default_model = Some(provider_name.clone());
+        if config.providers.contains_key(&provider_name) {
+            config.default_provider = provider_name.clone();
+        }
+        Ok(())
+    }) {
+        Ok(commit) => {
+            ctx.observed_config_revision = Some(commit.snapshot.revision);
+            ctx.config.default_model = Some(provider_name.clone());
+            if ctx.config.providers.contains_key(&provider_name) {
+                ctx.config.default_provider = provider_name;
+            }
+        }
+        Err(error) => {
+            eprintln!("[model] failed to promote new-session default: {error}");
+        }
     }
 }
 
@@ -14219,6 +14291,7 @@ pub(crate) fn set_default_provider_and_reload(
                 language_change_notice: LanguageChangeNotice::None,
                 manual_reload_announce: false,
                 selection_mode_after_success: None,
+                arm_pending_first_turn_default_model: None,
             },
         );
         let suffix = rollback
@@ -14250,6 +14323,7 @@ pub(crate) fn set_default_provider_and_reload(
         language_change_notice: LanguageChangeNotice::None,
         manual_reload_announce: false,
         selection_mode_after_success: Some(crate::ProviderSelectionMode::Pinned),
+        arm_pending_first_turn_default_model: None,
     });
     true
 }
@@ -19936,6 +20010,7 @@ fn handle_runtime_event(
                         language_change_notice,
                         manual_reload_announce,
                         selection_mode_after_success,
+                        arm_pending_first_turn_default_model,
                         ..
                     } = pending;
                     let previous_language = ctx.config.language;
@@ -19951,6 +20026,9 @@ fn handle_runtime_event(
                     }
                     if let Some(mode) = selection_mode_after_success {
                         ctx.provider_selection_mode = mode;
+                    }
+                    if let Some(model) = arm_pending_first_turn_default_model {
+                        ctx.pending_first_turn_default_model = Some(model);
                     }
                     apply_provider_projection(
                         ctx,
@@ -20548,6 +20626,7 @@ fn commit_native_session_changed(
     sync_todo_titles(state);
     state.approval_panel = None;
     ctx.current_session = session;
+    ctx.pending_first_turn_default_model = None;
     ctx.bg_manager
         .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
     commands::sync_session_runtime_registry(ctx, state);

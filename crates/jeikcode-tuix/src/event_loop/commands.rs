@@ -417,6 +417,7 @@ fn bind_spawned_foreground(
     ctx.runtime = endpoint.native;
     ctx.foreground_runtime_id = runtime_id;
     ctx.current_session = session;
+    ctx.pending_first_turn_default_model = None;
     state.on_turn_complete();
     state.on_session_replaced();
     crate::event_loop::refresh_task_board(state, ctx);
@@ -449,6 +450,7 @@ fn adopt_session_as_view(
         crate::tuix_trace!("FOC", "stage=session_switch_noop reason=already_selected");
         return Ok(());
     }
+    ctx.pending_first_turn_default_model = None;
     sync_bg_foreground(ctx);
     if ctx.bg_manager.slot_for_session_id(&session.id).is_some() {
         let outcome = ctx
@@ -740,6 +742,7 @@ pub(crate) fn apply_resume_outcome(
     ctx.runtime = endpoint.native;
     ctx.foreground_runtime_id = outcome.resumed_runtime_id;
     ctx.current_session = outcome.resumed_session;
+    ctx.pending_first_turn_default_model = None;
     apply_resumed_runtime_state(state, outcome.resumed_state);
     crate::modals::session_picker::replay_session(renderer, state, &ctx.current_session, true);
     schedule_resumed_runtime_replay(&mut ctx.foreground_replay_events, outcome.replay_events);
@@ -1241,7 +1244,7 @@ fn command_output_should_mirror(
 /// 模板）到当前生效的对话引擎。
 ///
 /// 已绑定时经 live hub 投递到同一个 Coding Runtime，否则直接投递本地 runtime。
-pub(crate) fn submit_agent_turn(ctx: &LoopCtx, state: &mut UiState, text: String) {
+pub(crate) fn submit_agent_turn(ctx: &mut LoopCtx, state: &mut UiState, text: String) {
     if ctx
         .config
         .default_model
@@ -1261,7 +1264,7 @@ pub(crate) fn submit_agent_turn(ctx: &LoopCtx, state: &mut UiState, text: String
     }
 }
 
-fn submit_agent_text(ctx: &LoopCtx, text: String) -> bool {
+fn submit_agent_text(ctx: &mut LoopCtx, text: String) -> bool {
     let input = jeikcode_coding::UserInput::from(text);
     let echo = input.clone();
     let record_echo = !super::runtime_phase_busy(ctx);
@@ -1269,8 +1272,11 @@ fn submit_agent_text(ctx: &LoopCtx, text: String) -> bool {
         .runtime
         .dispatch(jeikcode_coding::DriverCommand::Submit(input))
         .is_ok();
-    if ok && record_echo {
-        super::record_local_input_in_registry(ctx, &echo);
+    if ok {
+        if record_echo {
+            super::record_local_input_in_registry(ctx, &echo);
+        }
+        super::promote_pending_first_turn_default_model(ctx);
     }
     ok
 }

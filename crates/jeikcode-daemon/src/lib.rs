@@ -23075,6 +23075,24 @@ mod admission_identity_tests {
 ///
 /// Observability-only sidecar: nothing here is ever read back into the model
 /// Process a chat request and stream events
+/// Promote the model selected for a new/empty session to the global default once its
+/// first message has been admitted. Success and failure both apply — this replaces the
+/// old first-TTFT-only promotion, which skipped providers that errored before streaming.
+fn promote_first_turn_default_model(provider_name: &str) {
+    let updated = jeikcode_config::ConfigStore::default_store()
+        .update(|cfg| {
+            if cfg.selection_exists(provider_name) {
+                cfg.default_model = Some(provider_name.to_string());
+                cfg.default_provider = provider_name.to_string();
+            }
+            Ok(())
+        })
+        .is_ok();
+    if updated {
+        publish_global(GlobalWireEvent::ConfigReloaded);
+    }
+}
+
 pub(crate) async fn process_chat_request(
     req: ChatRequest,
     event_tx: mpsc::UnboundedSender<ChatEvent>,
@@ -23106,7 +23124,16 @@ pub(crate) async fn process_chat_request(
 
     // Determine the unified model selection. CodingPlan/new-schema selections live in
     // `[models.*]`, not the retired per-model `[providers.*]` projection.
-    let (provider_name, provider_config) = resolve_chat_provider(&config, req.provider)?;
+    // A draft/empty session may have a session-scoped provider picked via
+    // `/chat/provider`; use it when the request itself omits `provider`.
+    let requested_provider = req.provider.clone().or_else(|| {
+        req.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+            .and_then(crate::native_live::get_session_draft_provider)
+    });
+    let (provider_name, provider_config) = resolve_chat_provider(&config, requested_provider)?;
     let chat_account = config
         .logical_models()
         .get(&provider_name)
@@ -23203,6 +23230,12 @@ pub(crate) async fn process_chat_request(
         Some(approval_mode),
         req.is_scheduled,
     )?;
+    if is_first_turn_for_default && !req.is_scheduled {
+        // First message admitted: promote the selected model to the global default
+        // immediately — the promotion must not depend on the turn succeeding
+        // (provider/model errors and other early failures still count as sent).
+        promote_first_turn_default_model(&provider_name);
+    }
     if !is_new_session {
         if req.is_scheduled {
             let trimmed_title = req
@@ -23531,8 +23564,6 @@ pub(crate) async fn process_chat_request(
     };
     // 模型切换旁路账本复用同一会话存储管理器；工具指标由 SessionTraceHook 在统一底座落盘。
     let switch_metrics_manager = NativeSessionManager::for_project(&working_dir);
-    let mut first_ttft_promoted = false;
-    let effective_provider_for_default = provider_name.clone();
     let opening_client_input_id = active_chats
         .admitted_user_message(&operation_id)
         .await
@@ -23540,26 +23571,6 @@ pub(crate) async fn process_chat_request(
 
     while let Some(event) = runtime_event_rx.recv().await {
         for mut chat_event in projector.project_runtime(event, &perm_session_key) {
-            if !first_ttft_promoted && is_first_turn_for_default && !req.is_scheduled {
-                if matches!(
-                    chat_event,
-                    ChatEvent::TextDelta { .. }
-                        | ChatEvent::ReasoningDelta { .. }
-                        | ChatEvent::ToolCallStarted { .. }
-                        | ChatEvent::ToolBatchStarted { .. }
-                ) {
-                    first_ttft_promoted = true;
-                    let target_prov = effective_provider_for_default.clone();
-                    let _ = jeikcode_config::ConfigStore::default_store().update(|cfg| {
-                        if cfg.selection_exists(&target_prov) {
-                            cfg.default_model = Some(target_prov.clone());
-                            cfg.default_provider = target_prov.clone();
-                        }
-                        Ok(())
-                    });
-                    publish_global(GlobalWireEvent::ConfigReloaded);
-                }
-            }
             // Echo the recorded client correlation ids on a steer fold, so the
             // WebUI can reconcile an in-flight steer (id → persisted message).
             if let ChatEvent::Steered {
@@ -33918,6 +33929,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn first_turn_promotion_updates_global_default_for_any_valid_selection() {
+        let home = ScopedChatHome::new();
+        let mut config = Config::with_default_provider("main");
+        config.providers.insert(
+            "main".into(),
+            test_provider("m1", "http://127.0.0.1:9/v1".into()),
+        );
+        config.providers.insert(
+            "other".into(),
+            test_provider("m2", "http://127.0.0.1:9/v1".into()),
+        );
+        config.save(&Config::default_path()).unwrap();
+
+        promote_first_turn_default_model("other");
+        let saved = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        assert_eq!(saved.default_model.as_deref(), Some("other"));
+        assert_eq!(saved.default_provider, "other");
+
+        // Unknown selections never corrupt the saved default.
+        promote_first_turn_default_model("missing");
+        let saved = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        assert_eq!(saved.default_model.as_deref(), Some("other"));
+        let _ = home;
     }
 
     #[test]
