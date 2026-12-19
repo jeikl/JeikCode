@@ -40,6 +40,7 @@ pub mod artifact_watchdog;
 pub mod bash;
 pub mod bash_ctl;
 pub mod bash_log;
+pub mod bash_pty;
 pub mod bash_runtime;
 pub mod bash_workspace_gate;
 pub mod edit;

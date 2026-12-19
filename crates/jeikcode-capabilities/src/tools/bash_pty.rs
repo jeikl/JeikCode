@@ -1,0 +1,623 @@
+//! Persistent PTY sessions for Bash `run_mode=service|handoff` tasks.
+//!
+//! Reuses the same `portable-pty` backend as the daemon terminal (ConPTY on
+//! Windows, POSIX pty on Unix). A session keeps the master/reader/writer alive
+//! after the initial Bash tool call returns so `task_ctl` can incrementally
+//! read output and send input (`write_stdin`).
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+
+const OUTPUT_MAX_BYTES: usize = 512 * 1024;
+const OUTPUT_KEEP_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyExitState {
+    Running,
+    Exited { code: Option<i32> },
+}
+
+#[derive(Clone, Debug)]
+pub struct PtyOutputSlice {
+    pub data: String,
+    pub cursor: u64,
+    pub start_offset: u64,
+    pub reset: bool,
+}
+
+#[derive(Debug, Default)]
+struct OutputBuffer {
+    text: String,
+    end_offset: u64,
+}
+
+impl OutputBuffer {
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.text.push_str(text);
+        self.end_offset = self.end_offset.saturating_add(text.len() as u64);
+        self.trim_if_needed();
+    }
+
+    fn trim_if_needed(&mut self) {
+        if self.text.len() > OUTPUT_MAX_BYTES {
+            let mut cut = self.text.len() - OUTPUT_KEEP_BYTES;
+            while cut < self.text.len() && !self.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text.drain(..cut);
+        }
+    }
+
+    fn start_offset(&self) -> u64 {
+        self.end_offset.saturating_sub(self.text.len() as u64)
+    }
+
+    fn slice_since(&self, since: Option<u64>, max_bytes: usize) -> PtyOutputSlice {
+        let start_offset = self.start_offset();
+        let requested = since.unwrap_or(start_offset);
+        let reset = requested < start_offset;
+        let mut rel = if reset {
+            0usize
+        } else {
+            (requested - start_offset) as usize
+        };
+        if rel > self.text.len() {
+            rel = self.text.len();
+        }
+        while rel < self.text.len() && !self.text.is_char_boundary(rel) {
+            rel += 1;
+        }
+        let max_bytes = max_bytes.max(1);
+        let mut end = (rel + max_bytes).min(self.text.len());
+        while end < self.text.len() && !self.text.is_char_boundary(end) {
+            end += 1;
+        }
+        let data = self.text[rel..end].to_string();
+        PtyOutputSlice {
+            data,
+            cursor: start_offset + end as u64,
+            start_offset,
+            reset,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AnsiCleaner {
+    state: u8,
+    last_cr: bool,
+}
+
+impl AnsiCleaner {
+    fn clean(&mut self, input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match self.state {
+                0 => match ch {
+                    '\x1b' => self.state = 1,
+                    '\r' => self.last_cr = true,
+                    '\n' => {
+                        self.last_cr = false;
+                        out.push('\n');
+                    }
+                    '\t' => {
+                        if self.last_cr {
+                            out.push('\n');
+                            self.last_cr = false;
+                        }
+                        out.push('\t');
+                    }
+                    c if !c.is_control() => {
+                        if self.last_cr {
+                            out.push('\n');
+                            self.last_cr = false;
+                        }
+                        out.push(c);
+                    }
+                    _ => {}
+                },
+                1 => {
+                    self.state = match ch {
+                        '[' => 2,
+                        ']' => 3,
+                        '(' | ')' => 4,
+                        _ => 0,
+                    }
+                }
+                2 => {
+                    if ('@'..='~').contains(&ch) {
+                        self.state = 0;
+                    }
+                }
+                3 => {
+                    if ch == '\x07' {
+                        self.state = 0;
+                    } else if ch == '\x1b' {
+                        self.state = 5;
+                    }
+                }
+                4 => self.state = 0,
+                5 => {
+                    self.state = if ch == '\\' { 0 } else { 3 };
+                }
+                _ => self.state = 0,
+            }
+        }
+        out
+    }
+}
+
+fn utf8_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) => match err.error_len() {
+            Some(len) => err.valid_up_to() + len,
+            None => err.valid_up_to(),
+        },
+    }
+}
+
+struct SessionInner {
+    task_id: String,
+    pid: Option<u32>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    output: Mutex<OutputBuffer>,
+    output_notify: tokio::sync::Notify,
+    exit_tx: tokio::sync::watch::Sender<PtyExitState>,
+    exit_rx: tokio::sync::watch::Receiver<PtyExitState>,
+    closed: AtomicBool,
+}
+
+pub struct PtySession {
+    inner: Arc<SessionInner>,
+}
+
+pub struct PtySpawnSpec {
+    pub task_id: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub envs: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl PtySession {
+    pub fn task_id(&self) -> &str {
+        &self.inner.task_id
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.pid
+    }
+
+    pub fn exit_state(&self) -> PtyExitState {
+        *self.inner.exit_rx.borrow()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+            || !matches!(self.exit_state(), PtyExitState::Running)
+    }
+
+    pub fn output_end_offset(&self) -> u64 {
+        self.inner
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end_offset
+    }
+
+    pub fn output_since(&self, since: Option<u64>, max_bytes: usize) -> PtyOutputSlice {
+        self.inner
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slice_since(since, max_bytes)
+    }
+
+    pub fn write_stdin(&self, data: &str) -> Result<(), String> {
+        if data.is_empty() {
+            return Err("write_stdin: `data` must not be empty".to_string());
+        }
+        if !matches!(self.exit_state(), PtyExitState::Running) {
+            return Err("write_stdin: PTY process has already exited".to_string());
+        }
+        let formatted = data.replace("\r\n", "\r").replace('\n', "\r");
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = writer.as_mut() else {
+            return Err("write_stdin: PTY writer is closed".to_string());
+        };
+        writer
+            .write_all(formatted.as_bytes())
+            .and_then(|_| writer.flush())
+            .map_err(|e| format!("write_stdin: write failed: {e}"))
+    }
+
+    /// Wait until output grows beyond `from_end` or the process exits (bounded).
+    pub async fn wait_for_update(&self, from_end: u64, timeout_ms: u64) -> bool {
+        if timeout_ms == 0 {
+            return self.output_end_offset() > from_end
+                || !matches!(self.exit_state(), PtyExitState::Running);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            loop {
+                let notified = self.inner.output_notify.notified();
+                if self.output_end_offset() > from_end
+                    || !matches!(self.exit_state(), PtyExitState::Running)
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        self.output_end_offset() > from_end || !matches!(self.exit_state(), PtyExitState::Running)
+    }
+
+    pub async fn wait_for_exit(&self, timeout_ms: u64) -> PtyExitState {
+        if !matches!(self.exit_state(), PtyExitState::Running) || timeout_ms == 0 {
+            return self.exit_state();
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            loop {
+                let notified = self.inner.output_notify.notified();
+                if !matches!(self.exit_state(), PtyExitState::Running) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        self.exit_state()
+    }
+
+    pub fn kill(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        if let Some(killer) = self
+            .inner
+            .killer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            let _ = killer.kill();
+        }
+        if let Some(pid) = self.inner.pid {
+            kill_pty_process_tree(pid);
+        }
+        self.inner
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.inner
+            .master
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+fn kill_pty_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::process_utils::suppress_console_window_sync(&mut cmd);
+        let _ = cmd.status();
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn killpg(pgid: i32, sig: i32) -> i32;
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            if killpg(pid as i32, 9) != 0 {
+                let _ = kill(pid as i32, 9);
+            }
+        }
+    }
+}
+
+fn sessions() -> &'static Mutex<HashMap<String, Arc<PtySession>>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<PtySession>>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn lookup(task_id: &str) -> Option<Arc<PtySession>> {
+    sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(task_id)
+        .cloned()
+}
+
+pub fn remove(task_id: &str) {
+    sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(task_id);
+}
+
+pub fn kill_task(task_id: &str) -> bool {
+    if let Some(session) = lookup(task_id) {
+        session.kill();
+        true
+    } else {
+        false
+    }
+}
+
+pub fn builder_from_tokio_command(
+    cmd: &tokio::process::Command,
+    fallback_cwd: &Path,
+) -> CommandBuilder {
+    let std_cmd = cmd.as_std();
+    let mut builder = CommandBuilder::new(std_cmd.get_program());
+    for arg in std_cmd.get_args() {
+        builder.arg(arg);
+    }
+    if let Some(cwd) = std_cmd.get_current_dir() {
+        builder.cwd(cwd);
+    } else {
+        builder.cwd(fallback_cwd);
+    }
+    for (key, value) in std_cmd.get_envs() {
+        if let Some(value) = value {
+            builder.env(key, value);
+        } else {
+            builder.env_remove(key);
+        }
+    }
+    builder.env("TERM", "xterm-256color");
+    builder.env("COLORTERM", "truecolor");
+    builder
+}
+
+fn pty_size(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        cols: cols.clamp(2, 500),
+        rows: rows.clamp(1, 200),
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+pub fn spawn_pty(spec: PtySpawnSpec) -> Result<Arc<PtySession>, String> {
+    let mut cmd = CommandBuilder::new(&spec.program);
+    for arg in &spec.args {
+        cmd.arg(arg);
+    }
+    if !spec.cwd.as_os_str().is_empty() {
+        cmd.cwd(&spec.cwd);
+    }
+    for (key, value) in &spec.envs {
+        cmd.env(key, value);
+    }
+    spawn_pty_builder(spec.task_id, cmd, &spec.cwd, spec.cols, spec.rows)
+}
+
+pub fn spawn_pty_builder(
+    task_id: String,
+    mut cmd: CommandBuilder,
+    cwd: &Path,
+    cols: u16,
+    rows: u16,
+) -> Result<Arc<PtySession>, String> {
+    if !cwd.as_os_str().is_empty() {
+        cmd.cwd(cwd);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(pty_size(
+            if cols == 0 { 120 } else { cols },
+            if rows == 0 { 30 } else { rows },
+        ))
+        .map_err(|e| format!("pty open failed: {e}"))?;
+
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("pty reader failed: {e}"))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| format!("pty writer failed: {e}"))?;
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("pty spawn failed: {e}"))?;
+    let master = pair.master;
+    let pid = child.process_id();
+    let killer = child.clone_killer();
+    let (exit_tx, exit_rx) = tokio::sync::watch::channel(PtyExitState::Running);
+    let inner = Arc::new(SessionInner {
+        task_id: task_id.clone(),
+        pid,
+        writer: Mutex::new(Some(writer)),
+        master: Mutex::new(Some(master)),
+        killer: Mutex::new(Some(killer)),
+        output: Mutex::new(OutputBuffer::default()),
+        output_notify: tokio::sync::Notify::new(),
+        exit_tx,
+        exit_rx,
+        closed: AtomicBool::new(false),
+    });
+    let session = Arc::new(PtySession {
+        inner: Arc::clone(&inner),
+    });
+
+    // Reader thread: decode UTF-8 chunks, strip ANSI, append to ring buffer.
+    let reader_inner = Arc::clone(&inner);
+    let _ = std::thread::Builder::new()
+        .name(format!("jeik-pty-{}", task_id))
+        .spawn(move || {
+            let mut reader = reader;
+            let mut buf = [0u8; 8192];
+            let mut pending: Vec<u8> = Vec::new();
+            let mut cleaner = AnsiCleaner::default();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        let split = utf8_prefix_len(&pending);
+                        if split == 0 {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&pending[..split]).into_owned();
+                        pending.drain(..split);
+                        // ConPTY asks for cursor position; answer directly on the PTY.
+                        #[cfg(windows)]
+                        if text.contains("\x1b[6n") || text.contains("\x1b[?6n") {
+                            if let Some(w) = reader_inner
+                                .writer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_mut()
+                            {
+                                let _ = w.write_all(b"\x1b[1;1R");
+                                let _ = w.flush();
+                            }
+                        }
+                        let text = text.replace("\x1b[6n", "").replace("\x1b[?6n", "");
+                        let cleaned = cleaner.clean(&text);
+                        if !cleaned.is_empty() {
+                            reader_inner
+                                .output
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(&cleaned);
+                            reader_inner.output_notify.notify_waiters();
+                        }
+                    }
+                }
+            }
+            reader_inner.closed.store(true, Ordering::SeqCst);
+            reader_inner.output_notify.notify_waiters();
+        });
+
+    // Waiter thread: publish exit state when the child terminates.
+    let waiter_inner = Arc::clone(&inner);
+    let _ = std::thread::Builder::new()
+        .name(format!("jeik-pty-wait-{}", task_id))
+        .spawn(move || {
+            let code = match child.wait() {
+                Ok(status) => Some(status.exit_code() as i32),
+                Err(_) => None,
+            };
+            waiter_inner.closed.store(true, Ordering::SeqCst);
+            let _ = waiter_inner.exit_tx.send(PtyExitState::Exited { code });
+            waiter_inner.output_notify.notify_waiters();
+        });
+
+    sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(task_id, Arc::clone(&session));
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn echo_spec(task_id: &str) -> PtySpawnSpec {
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe".to_string(),
+            vec![
+                "/D".to_string(),
+                "/C".to_string(),
+                "echo hello-pty".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = (
+            "sh".to_string(),
+            vec!["-c".to_string(), "printf hello-pty".to_string()],
+        );
+        PtySpawnSpec {
+            task_id: task_id.to_string(),
+            program,
+            args,
+            envs: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cols: 80,
+            rows: 24,
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_output_cursor_and_exit_are_observable() {
+        let id = format!("pty_test_{}", uuid::Uuid::new_v4().simple());
+        let session = spawn_pty(echo_spec(&id)).expect("spawn pty");
+        let state = session.wait_for_exit(5000).await;
+        assert!(matches!(state, PtyExitState::Exited { .. }), "{state:?}");
+        let out = session.output_since(None, 8192);
+        assert!(out.data.contains("hello-pty"), "output={:?}", out.data);
+        let again = session.output_since(Some(out.cursor), 8192);
+        assert!(again.data.is_empty());
+        remove(&id);
+    }
+
+    #[tokio::test]
+    async fn pty_write_stdin_roundtrips_interactive_input() {
+        let id = format!("pty_io_{}", uuid::Uuid::new_v4().simple());
+        #[cfg(windows)]
+        let spec = PtySpawnSpec {
+            task_id: id.clone(),
+            program: "cmd.exe".to_string(),
+            args: vec!["/Q".to_string()],
+            envs: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cols: 80,
+            rows: 24,
+        };
+        #[cfg(not(windows))]
+        let spec = PtySpawnSpec {
+            task_id: id.clone(),
+            program: "sh".to_string(),
+            args: Vec::new(),
+            envs: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cols: 80,
+            rows: 24,
+        };
+        let session = spawn_pty(spec).expect("spawn pty");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        session
+            .write_stdin("echo pty-input-ok\nexit\n")
+            .expect("write stdin");
+        let state = session.wait_for_exit(5000).await;
+        assert!(matches!(state, PtyExitState::Exited { .. }), "{state:?}");
+        let out = session.output_since(None, 65536);
+        assert!(out.data.contains("pty-input-ok"), "output={:?}", out.data);
+        remove(&id);
+    }
+
+    #[tokio::test]
+    async fn ansi_cleaner_strips_csi_and_handles_osc() {
+        let mut c = AnsiCleaner::default();
+        let cleaned = c.clean("\x1b[31mred\x1b[0m \x1b]0;title\x07ok");
+        assert_eq!(cleaned, "red ok");
+    }
+}

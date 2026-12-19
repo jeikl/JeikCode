@@ -32,6 +32,8 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "process", "io-util"] }
 # CancellationToken cũng được MCP dùng; không dựa vào tools hoặc feature unification.
 tokio-util = "0.7"
+# 持久 PTY 交互会话（与 daemon terminal 共用同一 portable-pty 后端；tools 特性开启时生效）。
+portable-pty = { version = "0.9", optional = true }
 # `provider` capability deps (HTTP + SSE). Optional so a downstream embedder that
 # only wants other capabilities does not pull in the TLS/HTTP stack.
 # `rustls-tls` (webpki base) — an INFALLIBLE base so `.build()` never hard-fails
@@ -147,7 +149,7 @@ default = ["provider", "tools"]
 provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:bytes", "dep:async-stream", "dep:httpdate", "dep:jeikcode-auth", "dep:jeikcode-config", "dep:getrandom", "dep:fs2", "dep:hyper", "dep:url", "tokio/net"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
-tools = ["dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:uuid", "dep:image", "dep:jeikcode-config", "dep:fs2", "tokio/fs", "tokio/process", "tokio/io-util"]
+tools = ["dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:uuid", "dep:image", "dep:jeikcode-config", "dep:fs2", "dep:portable-pty", "tokio/fs", "tokio/process", "tokio/io-util"]
 # Network tools (web_fetch / web_search). Opt-in on top of `tools` — pulls the HTTP stack
 # (reqwest + url + tokio/net for SSRF DNS checks). NOT in default: a tools-only embedder
 # that wants no network egress skips it.

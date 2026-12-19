@@ -38,6 +38,14 @@ struct TaskCtlArgs {
     task_id: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default)]
+    yield_time_ms: Option<u64>,
 }
 
 #[async_trait]
@@ -47,7 +55,7 @@ impl Tool for TaskCtlTool {
     }
 
     fn description(&self) -> &str {
-        "Manage running background bash tasks: 'list' active tasks (only to look up unknown task_ids or check for leftover processes), or 'kill' a running task by task_id."
+        "Manage running background bash tasks: 'list' active tasks, 'kill' an agent-owned task, or interact with persistent PTY tasks via 'write_stdin', 'output', and 'wait'."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -56,16 +64,32 @@ impl Tool for TaskCtlTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "kill"],
-                    "description": "'list' active tasks, or 'kill' by task_id."
+                    "enum": ["list", "kill", "write_stdin", "output", "wait"],
+                    "description": "'list', 'kill', 'write_stdin' (PTY input), 'output' (incremental PTY output), or 'wait' (PTY output/exit)."
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "Target task ID (e.g. job_xxxxxxxx). Required for 'kill'."
+                    "description": "Target task ID (e.g. job_xxxxxxxx). Required except for 'list'."
                 },
                 "reason": {
                     "type": "string",
                     "description": "Optional reason for killing."
+                },
+                "data": {
+                    "type": "string",
+                    "description": "Text to send to a persistent PTY task; newline is translated to Enter (\\r)."
+                },
+                "since": {
+                    "type": "integer",
+                    "description": "Output byte cursor from a previous task_ctl response; omit to start from the current end for write_stdin/wait."
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Maximum bytes of PTY output to return (default 65536)."
+                },
+                "yield_time_ms": {
+                    "type": "integer",
+                    "description": "Wait up to this many milliseconds for new PTY output or exit before returning."
                 }
             },
             "required": ["action"]
@@ -104,8 +128,51 @@ impl Tool for TaskCtlTool {
                 };
                 execute_kill(runtime.as_ref(), tid, a.reason.as_deref(), ctx).await
             }
+            "write_stdin" => {
+                let Some(tid) = a
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return err("task_ctl: 'task_id' is required for action='write_stdin'.");
+                };
+                let Some(data) = a.data.as_deref() else {
+                    return err("task_ctl: 'data' is required for action='write_stdin'.");
+                };
+                execute_write_stdin(
+                    tid,
+                    data,
+                    a.since,
+                    a.max_bytes,
+                    a.yield_time_ms,
+                )
+                .await
+            }
+            "output" => {
+                let Some(tid) = a
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return err("task_ctl: 'task_id' is required for action='output'.");
+                };
+                execute_output(tid, a.since, a.max_bytes, a.yield_time_ms).await
+            }
+            "wait" => {
+                let Some(tid) = a
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return err("task_ctl: 'task_id' is required for action='wait'.");
+                };
+                execute_wait(tid, a.since, a.max_bytes, a.yield_time_ms).await
+            }
             other => err(format!(
-                "task_ctl: unknown action `{other}`. Expected one of: list, kill."
+                "task_ctl: unknown action `{other}`. Expected one of: list, kill, write_stdin, output, wait."
             )),
         }
     }
@@ -126,14 +193,20 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
     }
     let mut out = format!("Active background tasks ({}):\n", tasks.len());
     for t in tasks {
+        let pty = if crate::tools::bash_pty::lookup(&t.task_id).is_some() {
+            " pty=true"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "- task_id={} kind={} pid={} uptime_secs={} hard_limit_secs={} log_path=\"{}\" command=`{}`\n",
+            "- task_id={} kind={} pid={} uptime_secs={} hard_limit_secs={} log_path=\"{}\"{} command=`{}`\n",
             t.task_id,
             format_kind_label(t.kind),
             t.pid,
             t.uptime_secs,
             t.hard_limit_secs,
             t.log_path,
+            pty,
             t.command
         ));
     }
@@ -182,6 +255,115 @@ async fn execute_kill(
     ok(format!(
         "Task [{task_id}] stop signal sent; exit not confirmed."
     ))
+}
+
+fn pty_task_or_error(task_id: &str) -> Result<Arc<crate::tools::bash_pty::PtySession>, ToolResult> {
+    crate::tools::bash_pty::lookup(task_id).ok_or_else(|| {
+        err(format!(
+            "task_ctl: task `{task_id}` is not a persistent PTY task. Only tasks started with pty=true support write_stdin/output/wait."
+        ))
+    })
+}
+
+fn render_pty_slice(
+    task_id: &str,
+    session: &crate::tools::bash_pty::PtySession,
+    slice: crate::tools::bash_pty::PtyOutputSlice,
+) -> String {
+    let status = match session.exit_state() {
+        crate::tools::bash_pty::PtyExitState::Running => "running".to_string(),
+        crate::tools::bash_pty::PtyExitState::Exited { code: Some(code) } => {
+            format!("exited (exit code {code})")
+        }
+        crate::tools::bash_pty::PtyExitState::Exited { code: None } => {
+            "exited (exit code unknown)".to_string()
+        }
+    };
+    let mut out = format!(
+        "Task [{task_id}] status={status} cursor={} start={} reset={}\n",
+        slice.cursor, slice.start_offset, slice.reset
+    );
+    if slice.data.is_empty() {
+        out.push_str("(no new output)");
+    } else {
+        out.push_str("Output:\n");
+        out.push_str(&slice.data);
+    }
+    out
+}
+
+async fn execute_write_stdin(
+    task_id: &str,
+    data: &str,
+    since: Option<u64>,
+    max_bytes: Option<usize>,
+    yield_time_ms: Option<u64>,
+) -> ToolResult {
+    let session = match pty_task_or_error(task_id) {
+        Ok(session) => session,
+        Err(result) => return result,
+    };
+    let start = since.unwrap_or_else(|| session.output_end_offset());
+    if let Err(error) = session.write_stdin(data) {
+        return err(format!("task_ctl: {error}"));
+    }
+    let wait_ms = yield_time_ms.unwrap_or(250).min(30_000);
+    if wait_ms > 0 {
+        session.wait_for_update(start, wait_ms).await;
+    }
+    let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
+    ok(render_pty_slice(task_id, &session, slice))
+}
+
+async fn execute_output(
+    task_id: &str,
+    since: Option<u64>,
+    max_bytes: Option<usize>,
+    yield_time_ms: Option<u64>,
+) -> ToolResult {
+    let session = match pty_task_or_error(task_id) {
+        Ok(session) => session,
+        Err(result) => return result,
+    };
+    let start = since.unwrap_or(session.output_since(None, 0).start_offset);
+    let wait_ms = yield_time_ms.unwrap_or(0).min(30_000);
+    if wait_ms > 0 && session.output_end_offset() <= start {
+        session.wait_for_update(start, wait_ms).await;
+    }
+    let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
+    ok(render_pty_slice(task_id, &session, slice))
+}
+
+async fn execute_wait(
+    task_id: &str,
+    since: Option<u64>,
+    max_bytes: Option<usize>,
+    yield_time_ms: Option<u64>,
+) -> ToolResult {
+    let session = match pty_task_or_error(task_id) {
+        Ok(session) => session,
+        Err(result) => return result,
+    };
+    let start = since.unwrap_or_else(|| session.output_end_offset());
+    let wait_ms = yield_time_ms.unwrap_or(5_000).min(60_000);
+    let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        if !matches!(
+            session.exit_state(),
+            crate::tools::bash_pty::PtyExitState::Running
+        ) || session.output_end_offset() > start
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let step = remaining.as_millis().min(200) as u64;
+        session.wait_for_update(start, step.max(1)).await;
+    }
+    let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
+    ok(render_pty_slice(task_id, &session, slice))
 }
 
 fn format_stopped(task_id: &str, reason: &TaskExitReason) -> String {

@@ -148,6 +148,9 @@ struct Args {
     background: Option<bool>,
     #[serde(default = "default_settle_secs")]
     settle_secs: Option<u64>,
+    /// Opt into a persistent PTY session (requires run_mode="service" or "handoff").
+    #[serde(default)]
+    pty: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -252,7 +255,12 @@ impl Tool for BashTool {
                 "settle_secs": {
                     "type": "integer",
                     "default": 3,
-                    "description": "Startup observation window in seconds, used only with run_mode=\"service\" (default 3)."
+                    "description": "Startup observation window in seconds, used only with run_mode=\"service\" or \"handoff\" (default 3)."
+                },
+                "pty": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Run the service/handoff command in a persistent PTY so interactive CLI programs work and task_ctl can send write_stdin / read incremental output / wait. Requires run_mode=\"service\" or \"handoff\"."
                 },
                 "summary": {
                     "type": "string",
@@ -455,6 +463,39 @@ impl Tool for BashTool {
             Ok(c) => c,
             Err(reason) => return annotate(err(reason)),
         };
+        if a.pty {
+            if !is_service {
+                return annotate(err(
+                    "bash: pty=true requires run_mode=\"service\" or \"handoff\".".to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            crate::process_utils::apply_utf8_locale_env(&mut cmd);
+            crate::process_utils::apply_enriched_path_env(&mut cmd);
+            #[cfg(windows)]
+            {
+                cmd.env("PYTHONUTF8", "1");
+                cmd.env("PYTHONIOENCODING", "utf-8");
+            }
+            cmd.current_dir(&effective_cwd);
+            let builder =
+                build_pty_command_builder(&effective_command, a.shell, &effective_cwd, &cmd);
+            let session_id = runtime.session_id().unwrap_or_else(|| {
+                std::env::var("JEIKCODE_SESSION_ID").unwrap_or_else(|_| "default".to_string())
+            });
+            let result = launch_pty_background(
+                Arc::clone(&runtime),
+                session_id,
+                spawn_kind,
+                effective_command.clone(),
+                effective_cwd.clone(),
+                a.settle_secs.unwrap_or(3),
+                builder,
+                ctx,
+            )
+            .await;
+            return annotate(result);
+        }
         #[cfg(unix)]
         crate::process_utils::apply_utf8_locale_env(&mut cmd);
         crate::process_utils::apply_enriched_path_env(&mut cmd);
@@ -1730,6 +1771,324 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                 }
             }
         }
+    });
+}
+
+fn build_pty_command_builder(
+    effective_command: &str,
+    shell_mode: ShellMode,
+    cwd: &std::path::Path,
+    prepared: &tokio::process::Command,
+) -> portable_pty::CommandBuilder {
+    #[cfg(windows)]
+    {
+        if shell_mode == ShellMode::Powershell {
+            let mut b = portable_pty::CommandBuilder::new("powershell.exe");
+            b.args(["-NoLogo", "-NoProfile", "-Command", effective_command]);
+            b.cwd(cwd);
+            b.env("TERM", "xterm-256color");
+            b.env("COLORTERM", "truecolor");
+            return b;
+        }
+        if shell_mode == ShellMode::Cmd || detect_windows_bash().is_none() {
+            let mut b = portable_pty::CommandBuilder::new("cmd.exe");
+            b.args(["/D", "/C", effective_command]);
+            b.cwd(cwd);
+            b.env("TERM", "xterm-256color");
+            b.env("COLORTERM", "truecolor");
+            return b;
+        }
+    }
+    #[cfg(not(windows))]
+    if shell_mode == ShellMode::Powershell {
+        let mut b = portable_pty::CommandBuilder::new("pwsh");
+        b.args(["-NoLogo", "-NoProfile", "-Command", effective_command]);
+        b.cwd(cwd);
+        b.env("TERM", "xterm-256color");
+        b.env("COLORTERM", "truecolor");
+        return b;
+    }
+    let mut b = crate::tools::bash_pty::builder_from_tokio_command(prepared, cwd);
+    b.cwd(cwd);
+    b
+}
+
+async fn launch_pty_background(
+    runtime: Arc<BashRuntimeState>,
+    session_id: String,
+    task_kind: TaskKind,
+    command: String,
+    cwd: std::path::PathBuf,
+    settle_secs: u64,
+    builder: portable_pty::CommandBuilder,
+    ctx: &ToolContext,
+) -> ToolResult {
+    let task_id = format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let started = Instant::now();
+    let started_at_ms = now_unix_ms();
+    let session =
+        match crate::tools::bash_pty::spawn_pty_builder(task_id.clone(), builder, &cwd, 120, 30) {
+            Ok(session) => session,
+            Err(error) => return err(format!("bash: PTY spawn failed: {error}")),
+        };
+    let pid = session.pid().unwrap_or(0);
+    let live = Arc::new(LiveBash {
+        task_id: task_id.clone(),
+        pid,
+        session_id: session_id.clone(),
+        command: command.clone(),
+        phase: Mutex::new(LiveTaskPhase::Background(task_kind)),
+        log_path: RwLock::new(None),
+        total_lines_emitted: AtomicU64::new(0),
+        last_reported_line: AtomicU64::new(0),
+        hard_limit_secs: 0,
+        started_at_ms,
+        stop_origin: AtomicU8::new(0),
+        timed_out: AtomicBool::new(false),
+        started_at: started,
+        kill: tokio_util::sync::CancellationToken::new(),
+        early_promote: tokio_util::sync::CancellationToken::new(),
+        progress: ctx.progress.clone(),
+        ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
+        terminal_tx: new_terminal_channel(),
+        stdout_log_pending: std::sync::Mutex::new(String::new()),
+        stderr_log_pending: std::sync::Mutex::new(String::new()),
+    });
+    runtime.register_live_bash(Arc::clone(&live));
+    let bg_writer = tokio::time::timeout(
+        Duration::from_secs(1),
+        BackgroundLogWriter::create(&session_id, pid, ""),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok());
+    let log_path_display = bg_writer
+        .as_ref()
+        .map(|w| w.path_display())
+        .unwrap_or_else(|| format!("jeikcode-back-{session_id}-{pid}.log"));
+    live.promote_to_background(task_kind, &log_path_display);
+
+    let coord_opt = runtime.coordinator();
+    let _gate = coord_opt.as_ref().map(|c| c.enter_promotion_gate());
+    if let Some(ref coord) = coord_opt {
+        coord.register_task(jeikcode_kernel::task_coordinator::TrackedTaskEntry {
+            task_id: task_id.clone(),
+            kind: task_kind,
+            state: jeikcode_kernel::task_coordinator::LiveState::Running,
+            command: command.clone(),
+            pid,
+            log_path: Some(log_path_display.clone()),
+            hard_limit_secs: 0,
+            started_at_ms,
+            started_at: started,
+            warning_sent: false,
+            kill: live.kill.clone(),
+        });
+    }
+    drop(_gate);
+    #[cfg(feature = "session")]
+    if let Some((ledger_path, boot_id)) = runtime.task_ledger_binding() {
+        let _ = crate::session::upsert_running_task_at(
+            &ledger_path,
+            crate::session::PersistedRunningTask {
+                daemon_boot_id: boot_id,
+                task_id: task_id.clone(),
+                kind: task_kind,
+                command: command.clone(),
+                pid,
+                log_path: log_path_display.clone(),
+                started_at_ms,
+                hard_limit_secs: 0,
+            },
+        );
+    }
+
+    spawn_pty_monitor(
+        Arc::clone(&session),
+        Arc::clone(&live),
+        Arc::clone(&runtime),
+        bg_writer,
+    );
+
+    let settle = Duration::from_secs(settle_secs.min(10));
+    let deadline = Instant::now() + settle;
+    while Instant::now() < deadline && !session.is_closed() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let initial_output = session.output_since(None, 65536).data;
+    let (label, guidance) = if task_kind == TaskKind::UserHandoff {
+        (
+            "External program handed off to user (run_mode=handoff, pty=true).",
+            format!(
+                "[Note: This PTY is user-owned (`UserHandoff`); agent `task_ctl kill` is disabled. User can interact with it; use task_ctl(action=\"output\", task_id=\"{task_id}\") to observe incremental output, and task_ctl(action=\"wait\", task_id=\"{task_id}\") to wait for updates/exit.]"
+            ),
+        )
+    } else {
+        (
+            "PTY service started (run_mode=service, pty=true).",
+            format!(
+                "[Note: Persistent PTY task `{task_id}`. Use task_ctl(action=\"write_stdin\", task_id=\"{task_id}\", data=\"...\n\") to send input, task_ctl(action=\"output\", task_id=\"{task_id}\", since=<cursor>) for incremental output, or task_ctl(action=\"wait\", task_id=\"{task_id}\") to wait for exit/updates.]"
+            ),
+        )
+    };
+    let mut result = ok(format!(
+        "{label}\nTask ID: {task_id}\nPID: {pid}\nCommand: `{command}`\nLog path: {log_path_display}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}\n\n{guidance}"
+    ));
+    result.background_meta = Some(ToolBackgroundMeta {
+        kind: task_kind,
+        task_id,
+        pid: Some(pid),
+        log_path: Some(log_path_display),
+        command: Some(command),
+    });
+    result
+}
+
+fn spawn_pty_monitor(
+    session: Arc<crate::tools::bash_pty::PtySession>,
+    live: Arc<LiveBash>,
+    runtime: Arc<BashRuntimeState>,
+    mut bg_writer: Option<BackgroundLogWriter>,
+) {
+    tokio::spawn(async move {
+        let mut cursor = 0u64;
+        loop {
+            if live.kill.is_cancelled() {
+                session.kill();
+            }
+            let slice = session.output_since(Some(cursor), 65536);
+            if !slice.data.is_empty() {
+                cursor = slice.cursor;
+                if let Some(writer) = bg_writer.as_mut() {
+                    let _ = writer.append(&slice.data).await;
+                }
+                live.push_log_chunk(LogStream::Stdout, &slice.data);
+            }
+            if matches!(
+                session.exit_state(),
+                crate::tools::bash_pty::PtyExitState::Exited { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let slice = session.output_since(Some(cursor), 512 * 1024);
+            if slice.data.is_empty() {
+                break;
+            }
+            cursor = slice.cursor;
+            if let Some(writer) = bg_writer.as_mut() {
+                let _ = writer.append(&slice.data).await;
+            }
+            live.push_log_chunk(LogStream::Stdout, &slice.data);
+        }
+
+        let exit_code = match session.exit_state() {
+            crate::tools::bash_pty::PtyExitState::Exited { code } => code,
+            crate::tools::bash_pty::PtyExitState::Running => None,
+        };
+        let reason = match live.stop_origin() {
+            Some(StopOrigin::Agent) => TaskExitReason::AgentStop,
+            Some(StopOrigin::User) => TaskExitReason::InternalUserStop,
+            None => match exit_code {
+                Some(0) => TaskExitReason::NormalExit { code: 0 },
+                Some(code) => TaskExitReason::CommandErrorExit { code },
+                None => TaskExitReason::ExternalKillOrSignal {
+                    signal: None,
+                    code: None,
+                },
+            },
+        };
+        let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);
+        let coord_opt = runtime.coordinator();
+        let claimed_coord = coord_opt
+            .as_ref()
+            .is_some_and(|c| c.claim_task_exit(&live.task_id));
+        live.mark_draining_exit();
+        let duration_secs = live.started_at.elapsed().as_secs();
+        if let Some(writer) = bg_writer.as_mut() {
+            let stamp =
+                format_termination_stamp(&reason, duration_secs, writer.total_lines_emitted());
+            let _ = writer.stamp_termination(&stamp).await;
+        }
+        let log_path = live.log_path();
+        let (_, _, tail_lines) = live.delta_tail_since_last_report(5);
+        runtime.unregister_live_bash(live.pid);
+        #[cfg(feature = "session")]
+        let ledger_binding = runtime.task_ledger_binding();
+        #[cfg(feature = "session")]
+        if let Some((ref ledger_path, _)) = ledger_binding {
+            let _ = crate::session::remove_running_task_at(ledger_path, &live.task_id);
+        }
+        let live_wakeup = coord_opt
+            .as_ref()
+            .is_some_and(|c| c.can_deliver_live_interrupt());
+        let agent_stop = matches!(reason, TaskExitReason::AgentStop);
+        if agent_stop {
+            #[cfg(feature = "session")]
+            if !live_wakeup {
+                if let Some((ref ledger_path, _)) = ledger_binding {
+                    record_closed_task_for_exit(
+                        ledger_path,
+                        &live,
+                        task_kind,
+                        &reason,
+                        duration_secs,
+                        log_path.as_deref(),
+                        &tail_lines,
+                    );
+                }
+            }
+            if claimed_coord {
+                if let Some(ref coord) = coord_opt {
+                    coord.finish_task_without_interrupt(&live.task_id);
+                }
+            }
+            live.publish_terminal(reason, duration_secs);
+        } else {
+            #[cfg(feature = "session")]
+            if !live_wakeup {
+                if let Some((ref ledger_path, _)) = ledger_binding {
+                    record_closed_task_for_exit(
+                        ledger_path,
+                        &live,
+                        task_kind,
+                        &reason,
+                        duration_secs,
+                        log_path.as_deref(),
+                        &tail_lines,
+                    );
+                }
+            }
+            if !live_wakeup && claimed_coord {
+                if let Some(ref coord) = coord_opt {
+                    coord.finish_task_without_interrupt(&live.task_id);
+                }
+            }
+            live.publish_terminal(reason.clone(), duration_secs);
+            if claimed_coord && live_wakeup {
+                if let Some(ref coord) = coord_opt {
+                    if let Some(event) = build_terminal_interrupt_event(
+                        &live.task_id,
+                        task_kind,
+                        &live.command,
+                        &reason,
+                        duration_secs,
+                        log_path,
+                        &tail_lines,
+                    ) {
+                        coord.push_interrupt_blocking_gate(event).await;
+                    }
+                }
+            }
+        }
+        let cleanup_task_id = live.task_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            crate::tools::bash_pty::remove(&cleanup_task_id);
+        });
     });
 }
 
@@ -7334,6 +7693,75 @@ mod tests {
             "error was: {:?}",
             res.content
         );
+    }
+
+    #[tokio::test]
+    async fn run_command_pty_service_exposes_incremental_output() {
+        use crate::tools::bash_ctl::TaskCtlTool;
+        use crate::tools::bash_runtime::BashRuntimeState;
+        let runtime = Arc::new(BashRuntimeState::new());
+        let tool = BashTool::with_runtime_state(Arc::clone(&runtime));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        let args = serde_json::json!({
+            "command": "echo pty-integration-ok",
+            "run_mode": "service",
+            "pty": true,
+            "settle_secs": 1
+        })
+        .to_string();
+        let res = tool.execute(&args, &ctx).await;
+        assert!(!res.is_error, "pty service failed: {:?}", res.content);
+        assert!(
+            res.content.contains("PTY service started")
+                || res.content.contains("External program handed off"),
+            "content: {:?}",
+            res.content
+        );
+        let task_id = res
+            .content
+            .lines()
+            .find_map(|line| line.strip_prefix("Task ID: "))
+            .map(str::trim)
+            .expect("task id")
+            .to_string();
+        let ctl = TaskCtlTool::with_runtime_state(Arc::clone(&runtime));
+        let mut combined = String::new();
+        for _ in 0..10 {
+            let out = ctl
+                .execute(
+                    &serde_json::json!({
+                        "action": "output",
+                        "task_id": task_id,
+                        "since": 0,
+                        "yield_time_ms": 100
+                    })
+                    .to_string(),
+                    &ctx,
+                )
+                .await;
+            assert!(!out.is_error, "task_ctl output failed: {:?}", out.content);
+            if !combined.contains("pty-integration-ok") {
+                combined.push_str(&out.content);
+            }
+            if combined.contains("pty-integration-ok") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            combined.contains("pty-integration-ok") || res.content.contains("pty-integration-ok"),
+            "pty output not observable: initial={:?} ctl={:?}",
+            res.content,
+            combined
+        );
+        let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
+        crate::tools::bash_pty::remove(&task_id);
     }
 
     #[tokio::test]
