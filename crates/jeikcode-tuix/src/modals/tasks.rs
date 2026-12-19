@@ -144,6 +144,9 @@ impl TasksModal {
                             jeikcode_kernel::tool::TaskKind::PromotedForeground => {
                                 (t(Msg::TaskKindPromoted), DiffPanelTone::Brand, "● ")
                             }
+                            jeikcode_kernel::tool::TaskKind::DetachedService if task.pty => {
+                                (std::borrow::Cow::Borrowed("PTY"), DiffPanelTone::Add, "◆ ")
+                            }
                             jeikcode_kernel::tool::TaskKind::DetachedService => {
                                 (t(Msg::TaskKindDetached), DiffPanelTone::Add, "◆ ")
                             }

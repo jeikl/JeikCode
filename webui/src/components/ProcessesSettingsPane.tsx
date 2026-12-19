@@ -28,6 +28,8 @@ function cloneRuntime(src: RuntimeSettingsConfig): RuntimeSettingsConfig {
     bash: {
       ...src.bash,
       wakeup_ladder_secs: [...(src.bash.wakeup_ladder_secs ?? DEFAULT_RUNTIME_SETTINGS.bash.wakeup_ladder_secs)] as [number, number, number],
+      pty_pulse_interval_secs:
+        src.bash.pty_pulse_interval_secs ?? DEFAULT_RUNTIME_SETTINGS.bash.pty_pulse_interval_secs,
     },
     tool_timeouts: { ...src.tool_timeouts },
     mcp_session_idle_ttl_secs: src.mcp_session_idle_ttl_secs,
@@ -41,6 +43,7 @@ function cloneRuntime(src: RuntimeSettingsConfig): RuntimeSettingsConfig {
 function runtimeEqual(a: RuntimeSettingsConfig, b: RuntimeSettingsConfig): boolean {
   if (
     a.bash.max_timeout_secs !== b.bash.max_timeout_secs ||
+    a.bash.pty_pulse_interval_secs !== b.bash.pty_pulse_interval_secs ||
     a.bash.wakeup_ladder_secs.length !== b.bash.wakeup_ladder_secs.length ||
     a.bash.wakeup_ladder_secs.some((v, i) => v !== b.bash.wakeup_ladder_secs[i]) ||
     a.tool_timeouts.web_request_secs !== b.tool_timeouts.web_request_secs ||
@@ -737,6 +740,30 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
               </span>
             ))}
           </div>
+        </div>
+
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.procBashPtyPulseIntervalTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.procBashPtyPulseIntervalDesc')}</span>
+          </div>
+          <SettingsNumberInput
+            value={draft.bash.pty_pulse_interval_secs}
+            min={5}
+            max={270}
+            unit="s"
+            widthClass="cfg-num-w-md"
+            ariaLabel={t('settings.procBashPtyPulseIntervalTitle')}
+            onCommit={(v) =>
+              setDraft((prev) => ({
+                ...prev,
+                bash: {
+                  ...prev.bash,
+                  pty_pulse_interval_secs: Math.min(270, Math.max(5, Math.round(v))),
+                },
+              }))
+            }
+          />
         </div>
 
         {(

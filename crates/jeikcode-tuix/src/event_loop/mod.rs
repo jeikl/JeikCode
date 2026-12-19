@@ -18384,6 +18384,7 @@ fn system_event_tone(
             SystemEventTone::Stopped
         }
         SystemEventKind::ProgressPulse => SystemEventTone::Pulse,
+        SystemEventKind::TaskUpdate => SystemEventTone::Pulse,
     }
 }
 
@@ -18392,7 +18393,7 @@ fn system_event_header_title_for(
 ) -> String {
     use jeikcode_kernel::task_coordinator::SystemEventKind;
     use jeikcode_kernel::tool::TaskKind;
-    if meta.kind == SystemEventKind::ProgressPulse
+    if (meta.kind == SystemEventKind::TaskUpdate || meta.kind == SystemEventKind::ProgressPulse)
         && !meta.tasks.is_empty()
         && meta
             .tasks
@@ -18415,6 +18416,7 @@ fn system_event_header_title(kind: jeikcode_kernel::task_coordinator::SystemEven
         SystemEventKind::HardTimeoutWarning => crate::i18n::Msg::SysEventHardTimeoutWarning,
         SystemEventKind::DaemonRestarted => crate::i18n::Msg::SysEventDaemonRestarted,
         SystemEventKind::ProgressPulse => crate::i18n::Msg::SysEventProgressPulse,
+        SystemEventKind::TaskUpdate => crate::i18n::Msg::SysEventTaskUpdate,
     };
     crate::i18n::t(msg).into_owned()
 }
@@ -18427,6 +18429,7 @@ fn system_event_glyph(kind: jeikcode_kernel::task_coordinator::SystemEventKind) 
         SystemEventKind::HardTimeoutWarning | SystemEventKind::DaemonRestarted => "!",
         SystemEventKind::UserTerminated | SystemEventKind::ExternalKilled => "■",
         SystemEventKind::ProgressPulse => "↻",
+        SystemEventKind::TaskUpdate => "↻",
     }
 }
 
@@ -18446,10 +18449,22 @@ fn truncate_task_command(command: &str, max_chars: usize) -> String {
     }
 }
 
+fn task_event_kind_suffix(task: &jeikcode_kernel::task_coordinator::SystemEventTaskRef) -> String {
+    let mut suffix = system_event_ownership_suffix(task);
+    if task.pty {
+        if suffix.is_empty() {
+            suffix.push_str(" · PTY");
+        } else {
+            suffix.push_str(" · PTY");
+        }
+    }
+    suffix
+}
+
 fn system_event_ownership_suffix(
     task: &jeikcode_kernel::task_coordinator::SystemEventTaskRef,
 ) -> String {
-    if task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff {
+    if !task.pty || task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff {
         return String::new();
     }
     let mut suffix = String::new();
@@ -18502,12 +18517,28 @@ pub(crate) fn ui_lines_for_system_event(
         };
         return vec![UiLine::SystemEventCard { text, tone }];
     }
-    if meta.kind == SystemEventKind::ProgressPulse {
-        let is_handoff_update = !meta.tasks.is_empty()
+    if matches!(
+        meta.kind,
+        SystemEventKind::ProgressPulse | SystemEventKind::TaskUpdate
+    ) {
+        let is_task_update = meta.kind == SystemEventKind::TaskUpdate;
+        let is_handoff_update = is_task_update
+            || (!meta.tasks.is_empty()
+                && meta
+                    .tasks
+                    .iter()
+                    .all(|task| task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff));
+        let card_tone = if is_task_update
+            && !meta.tasks.is_empty()
             && meta
                 .tasks
                 .iter()
-                .all(|task| task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff);
+                .all(|task| task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff)
+        {
+            SystemEventTone::Warning
+        } else {
+            SystemEventTone::Pulse
+        };
         let mut out = Vec::new();
         for task in &meta.tasks {
             let count = pulse_counts
@@ -18520,21 +18551,16 @@ pub(crate) fn ui_lines_for_system_event(
             } else {
                 format!("{glyph} {title} · {} · {cmd}", task.task_id)
             };
-            if !is_handoff_update {
+            if !is_handoff_update && !is_task_update {
                 line.push_str(&format!(" · ×{count}"));
             }
-            // `progress_summary` is the model-facing "Task [id] `cmd` running …"
-            // sentence: it repeats the id/command already shown on this row and
-            // truncating it to 56 chars leaves only that duplicate, wrapping
-            // into a confusing second line. Keep the structured duration on the
-            // card instead, matching the WebUI TaskCommandBar.
             if task.duration_secs > 0 {
                 line.push_str(&format!(" · {}", fmt_task_secs(task.duration_secs)));
             }
-            line.push_str(&system_event_ownership_suffix(task));
+            line.push_str(&task_event_kind_suffix(task));
             out.push(UiLine::SystemEventCard {
                 text: line,
-                tone: SystemEventTone::Pulse,
+                tone: card_tone,
             });
         }
         return out;
@@ -23215,7 +23241,7 @@ fn handle_agent_event(
                 for task in &system_event.tasks {
                     *state.pulse_counts.entry(task.task_id.clone()).or_default() += 1;
                 }
-            } else {
+            } else if system_event.kind != SystemEventKind::TaskUpdate {
                 for task in &system_event.tasks {
                     state.pulse_counts.remove(&task.task_id);
                 }

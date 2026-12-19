@@ -260,16 +260,20 @@ export function TaskLogPanelView({
 
   const kindClass =
     task.kind === 'detached_service'
-      ? 'detached'
+      ? task.pty === true
+        ? 'agent-pty'
+        : 'detached'
       : task.kind === 'user_handoff'
         ? 'handoff'
         : 'promoted';
   const kindLabel = t(
-    kindClass === 'detached'
-      ? 'systemEvent.kind.detachedService'
-      : kindClass === 'handoff'
-        ? 'systemEvent.kind.userHandoff'
-        : 'systemEvent.kind.promotedForeground',
+    kindClass === 'agent-pty'
+      ? 'systemEvent.kind.agentPty'
+      : kindClass === 'detached'
+        ? 'systemEvent.kind.detachedService'
+        : kindClass === 'handoff'
+          ? 'systemEvent.kind.userHandoff'
+          : 'systemEvent.kind.promotedForeground',
   );
   const effectiveOwner: 'agent' | 'user' =
     task.owner === 'user' || task.owner === 'agent'
@@ -367,7 +371,7 @@ export function TaskLogPanelView({
             <span class="notranslate" translate={false}>{task.taskId}</span>
           </span>
           <span class={'task-log-drawer-kind kind-' + kindClass}>{kindLabel}</span>
-          {task.kind !== 'user_handoff' && (
+          {task.kind !== 'user_handoff' && task.pty === true && (
             <span class={'task-log-drawer-owner owner-' + effectiveOwner}>{ownerLabel}</span>
           )}
           <span class={'task-log-drawer-state' + (running ? ' is-live' : ' is-exited')}>

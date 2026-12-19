@@ -360,12 +360,27 @@ pub struct BashToolConfig {
     /// Bash 进程唤醒阶梯（秒）：`[前台转后台阈值, 首次保活巡检间隔, 后续巡检封顶间隔]`。
     /// 必须满足 `1 <= 阶梯1 <= 阶梯2 <= 阶梯3 <= 270`，封顶低于主流 Provider 300s Prompt Cache TTL。
     pub wakeup_ladder_secs: [u64; 3],
+    /// 交互终端巡视间隔（秒）：agent 驱动的 PTY 任务的周期巡检间隔。
+    /// 5..=270，默认 30；不影响 promoted foreground 的 `wakeup_ladder_secs`。
+    pub pty_pulse_interval_secs: u64,
 }
 
 /// Bash 进程唤醒阶梯最大允许秒数（低于 300s Prompt Cache TTL，留 30s 余量）。
 pub const BASH_WAKEUP_LADDER_MAX_SECS: u64 = 270;
 /// 默认唤醒阶梯：20s 转后台 → 120s 首检 → 240s 封顶。
 pub const DEFAULT_BASH_WAKEUP_LADDER_SECS: [u64; 3] = [20, 120, 240];
+/// 交互终端（agent-owned PTY）周期巡视间隔范围与默认值。
+pub const BASH_PTY_PULSE_INTERVAL_MIN_SECS: u64 = 5;
+pub const BASH_PTY_PULSE_INTERVAL_MAX_SECS: u64 = BASH_WAKEUP_LADDER_MAX_SECS;
+pub const DEFAULT_BASH_PTY_PULSE_INTERVAL_SECS: u64 = 30;
+
+/// 归一化交互终端巡视间隔：默认 30s，范围 5..=270s。
+pub fn normalize_bash_pty_pulse_interval_secs(secs: u64) -> u64 {
+    secs.clamp(
+        BASH_PTY_PULSE_INTERVAL_MIN_SECS,
+        BASH_PTY_PULSE_INTERVAL_MAX_SECS,
+    )
+}
 
 /// 归一化 Bash 唤醒阶梯：钳位到 1..=270 并强制非递减 `s1 <= s2 <= s3`。
 pub fn normalize_bash_wakeup_ladder_secs(ladder: [u64; 3]) -> [u64; 3] {
@@ -388,6 +403,11 @@ impl BashToolConfig {
     pub fn normalized_wakeup_ladder(&self) -> [u64; 3] {
         normalize_bash_wakeup_ladder_secs(self.wakeup_ladder_secs)
     }
+
+    /// 返回校验并归一化后的交互终端巡视间隔。
+    pub fn normalized_pty_pulse_interval_secs(&self) -> u64 {
+        normalize_bash_pty_pulse_interval_secs(self.pty_pulse_interval_secs)
+    }
 }
 
 impl Default for BashToolConfig {
@@ -395,6 +415,7 @@ impl Default for BashToolConfig {
         Self {
             max_timeout_secs: 3600,
             wakeup_ladder_secs: DEFAULT_BASH_WAKEUP_LADDER_SECS,
+            pty_pulse_interval_secs: DEFAULT_BASH_PTY_PULSE_INTERVAL_SECS,
         }
     }
 }
@@ -3680,6 +3701,10 @@ context_window = 131072
         let defaulted: Config = toml::from_str("").unwrap();
         assert_eq!(defaulted.tools.bash.max_timeout_secs, 3600);
         assert_eq!(defaulted.tools.bash.wakeup_ladder_secs, [20, 120, 240]);
+        assert_eq!(defaulted.tools.bash.pty_pulse_interval_secs, 30);
+        assert_eq!(normalize_bash_pty_pulse_interval_secs(1), 5);
+        assert_eq!(normalize_bash_pty_pulse_interval_secs(999), 270);
+        assert_eq!(normalize_bash_pty_pulse_interval_secs(45), 45);
         assert_eq!(
             normalize_bash_wakeup_ladder_secs([300, 10, 0]),
             [270, 270, 270]

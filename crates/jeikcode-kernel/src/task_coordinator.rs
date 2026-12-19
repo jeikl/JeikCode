@@ -52,6 +52,8 @@ pub enum SystemEventKind {
     HardTimeoutWarning,
     DaemonRestarted,
     ProgressPulse,
+    /// Event-driven non-terminal update (handoff user input settled / agent PTY change).
+    TaskUpdate,
 }
 
 impl SystemEventKind {
@@ -64,6 +66,7 @@ impl SystemEventKind {
     pub const fn wire_event_type(self) -> &'static str {
         match self {
             Self::ProgressPulse => "background_task_progress",
+            Self::TaskUpdate => "background_task_update",
             Self::HardTimeoutWarning => "hard_timeout_warning",
             Self::TaskCompleted
             | Self::TaskFailed
@@ -78,7 +81,7 @@ impl SystemEventKind {
     pub const fn wire_priority(self) -> &'static str {
         match self {
             Self::HardTimeoutWarning => "urgent",
-            Self::ProgressPulse => "normal",
+            Self::ProgressPulse | Self::TaskUpdate => "normal",
             Self::TaskCompleted
             | Self::TaskFailed
             | Self::UserTerminated
@@ -181,9 +184,24 @@ pub struct TrackedTaskEntry {
     pub kill: CancellationToken,
 }
 
-fn is_pulse_task(task: &TrackedTaskEntry) -> bool {
+fn is_regular_pulse_task(task: &TrackedTaskEntry) -> bool {
     matches!(task.kind, TaskKind::PromotedForeground)
-        || (task.pty && task.kind != TaskKind::UserHandoff)
+}
+
+fn is_pty_pulse_task(task: &TrackedTaskEntry) -> bool {
+    task.pty && task.kind != TaskKind::UserHandoff
+}
+
+fn is_pulse_task(task: &TrackedTaskEntry) -> bool {
+    is_regular_pulse_task(task) || is_pty_pulse_task(task)
+}
+
+const DEFAULT_PTY_PULSE_INTERVAL_SECS: u64 = 30;
+const MIN_PTY_PULSE_INTERVAL_SECS: u64 = 5;
+const MAX_PTY_PULSE_INTERVAL_SECS: u64 = 270;
+
+fn normalize_pty_pulse_interval_secs(secs: u64) -> u64 {
+    secs.clamp(MIN_PTY_PULSE_INTERVAL_SECS, MAX_PTY_PULSE_INTERVAL_SECS)
 }
 
 fn is_waitable_task(task: &TrackedTaskEntry) -> bool {
@@ -191,6 +209,79 @@ fn is_waitable_task(task: &TrackedTaskEntry) -> bool {
         task.kind,
         TaskKind::PromotedForeground | TaskKind::UserHandoff
     ) || task.pty
+}
+
+fn merge_task_update_summary(existing: &str, incoming: &str) -> String {
+    const MERGED_MAX_BYTES: usize = 12_000;
+    if existing.trim().is_empty() {
+        return incoming.to_string();
+    }
+    if incoming.trim().is_empty() {
+        return existing.to_string();
+    }
+    let combined = format!("{}\n{}", existing.trim_end(), incoming.trim_start());
+    if combined.len() <= MERGED_MAX_BYTES {
+        return combined;
+    }
+    let mut cut = incoming.len().min(MERGED_MAX_BYTES);
+    while cut > 0 && !incoming.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "[earlier update omitted to fit context budget]\n{}",
+        &incoming[..cut]
+    )
+}
+
+fn current_pulse_deadline(state: &CoordState) -> Option<(Instant, u64)> {
+    let mut best: Option<(Instant, u64)> = None;
+    if state
+        .tasks
+        .values()
+        .any(|t| is_regular_pulse_task(t) && matches!(t.state, LiveState::Running))
+    {
+        let deadline = state.last_api_activity_at + Duration::from_secs(state.pulse_step_secs);
+        best = Some((deadline, state.pulse_step_secs));
+    }
+    if state
+        .tasks
+        .values()
+        .any(|t| is_pty_pulse_task(t) && matches!(t.state, LiveState::Running))
+    {
+        let deadline = state.last_pty_pulse_at + Duration::from_secs(state.pty_pulse_interval_secs);
+        if best.map_or(true, |(existing, _)| deadline < existing) {
+            best = Some((deadline, state.pty_pulse_interval_secs));
+        }
+    }
+    best
+}
+
+fn due_pulse_tasks_locked(state: &CoordState, now: Instant) -> Vec<TrackedTaskEntry> {
+    let has_regular = state
+        .tasks
+        .values()
+        .any(|t| is_regular_pulse_task(t) && matches!(t.state, LiveState::Running));
+    let has_pty = state
+        .tasks
+        .values()
+        .any(|t| is_pty_pulse_task(t) && matches!(t.state, LiveState::Running));
+    let regular_due = has_regular
+        && now >= state.last_api_activity_at + Duration::from_secs(state.pulse_step_secs);
+    let pty_due = has_pty
+        && now >= state.last_pty_pulse_at + Duration::from_secs(state.pty_pulse_interval_secs);
+    if !regular_due && !pty_due {
+        return Vec::new();
+    }
+    state
+        .tasks
+        .values()
+        .filter(|t| {
+            matches!(t.state, LiveState::Running)
+                && !t.kill.is_cancelled()
+                && ((regular_due && is_regular_pulse_task(t)) || (pty_due && is_pty_pulse_task(t)))
+        })
+        .cloned()
+        .collect()
 }
 
 struct CoordState {
@@ -203,6 +294,8 @@ struct CoordState {
     pulse_step_secs: u64,
     pulse_ladder_secs: [u64; 3],
     last_api_activity_at: Instant,
+    pty_pulse_interval_secs: u64,
+    last_pty_pulse_at: Instant,
 }
 
 /// RAII 提升门闸守卫：构造时点亮 `promoting_active`，析构时熄灯并唤醒阻塞中的中断投递。
@@ -246,6 +339,8 @@ impl TaskCoordinator {
                 pulse_step_secs: DEFAULT_WAKEUP_LADDER_SECS[1],
                 pulse_ladder_secs: DEFAULT_WAKEUP_LADDER_SECS,
                 last_api_activity_at: Instant::now(),
+                pty_pulse_interval_secs: DEFAULT_PTY_PULSE_INTERVAL_SECS,
+                last_pty_pulse_at: Instant::now(),
             }),
             promoting_active: AtomicUsize::new(0),
             barrier_notify: Notify::new(),
@@ -318,16 +413,32 @@ impl TaskCoordinator {
         self.scheduler_notify.notify_one();
     }
 
+    /// 更新交互终端（agent-owned PTY）巡视间隔（秒，归一化 5..=270）。
+    pub fn set_pty_pulse_interval_secs(&self, secs: u64) {
+        let normalized = normalize_pty_pulse_interval_secs(secs);
+        {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            g.pty_pulse_interval_secs = normalized;
+        }
+        self.scheduler_notify.notify_one();
+    }
+
     /// 注册后台任务（升级阈值或 `background: true` 常驻）；当新增首个升级后台任务时复位首检脉冲步长。
     pub fn register_task(&self, entry: TrackedTaskEntry) {
         {
             let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let had_pulse = g.tasks.values().any(is_pulse_task);
-            let is_pulse = is_pulse_task(&entry);
+            let had_regular = g.tasks.values().any(is_regular_pulse_task);
+            let had_pty = g.tasks.values().any(is_pty_pulse_task);
+            let is_regular = is_regular_pulse_task(&entry);
+            let is_pty = is_pty_pulse_task(&entry);
             g.tasks.insert(entry.task_id.clone(), entry);
-            if is_pulse && !had_pulse {
+            let now = Instant::now();
+            if is_regular && !had_regular {
                 g.pulse_step_secs = g.pulse_ladder_secs[1];
-                g.last_api_activity_at = Instant::now();
+                g.last_api_activity_at = now;
+            }
+            if is_pty && !had_pty {
+                g.last_pty_pulse_at = now;
             }
         }
         self.scheduler_notify.notify_one();
@@ -385,12 +496,16 @@ impl TaskCoordinator {
             .await;
     }
 
-    /// Event-driven user-owned handoff update (user input settled/output changed).
-    /// Unlike periodic progress pulses, this must be accepted even when the
-    /// session is idle, waking the runtime into a synthetic system-event turn.
-    pub async fn push_handoff_update(&self, events: Vec<InterruptEvent>) {
+    /// Event-driven non-terminal task update (handoff user input settled /
+    /// agent PTY change). Accepted even while idle; wakes a synthetic turn.
+    pub async fn push_task_update(&self, events: Vec<InterruptEvent>) {
         self.push_interrupt_batch_inner(events, None, false, true, true)
             .await;
+    }
+
+    /// Backward-compatible alias for handoff-specific callers.
+    pub async fn push_handoff_update(&self, events: Vec<InterruptEvent>) {
+        self.push_task_update(events).await;
     }
 
     async fn push_interrupt_batch_inner(
@@ -404,6 +519,15 @@ impl TaskCoordinator {
         if events.is_empty() {
             return;
         }
+        let batch_has_regular_pulse = events.iter().any(|event| {
+            event.event_kind == SystemEventKind::ProgressPulse
+                && matches!(event.kind, TaskKind::PromotedForeground)
+        });
+        let batch_has_pty_pulse = events.iter().any(|event| {
+            event.event_kind == SystemEventKind::ProgressPulse
+                && event.pty
+                && event.kind != TaskKind::UserHandoff
+        });
         let (pushed_any, should_wake, wakeup_tx) = loop {
             let notified = self.barrier_notify.notified();
             tokio::pin!(notified);
@@ -413,7 +537,7 @@ impl TaskCoordinator {
                 if self.promoting_active.load(Ordering::Acquire) == 0 {
                     let mut pushed = 0usize;
                     let mut pushed_pulses = 0usize;
-                    for event in events {
+                    for mut event in events {
                         if event.event_kind == SystemEventKind::ProgressPulse {
                             let epoch_valid = if allow_idle_pulse {
                                 true
@@ -440,6 +564,34 @@ impl TaskCoordinator {
                                 continue;
                             }
                         }
+                        if event.event_kind == SystemEventKind::TaskUpdate {
+                            let task_running = matches!(
+                                g.tasks.get(&event.task_id),
+                                Some(entry) if matches!(entry.state, LiveState::Running)
+                            );
+                            if !task_running {
+                                continue;
+                            }
+                            if let Some(existing) = g.events.iter_mut().rev().find(|ev| {
+                                ev.event_kind == SystemEventKind::TaskUpdate
+                                    && ev.task_id == event.task_id
+                            }) {
+                                existing.summary_text = merge_task_update_summary(
+                                    &existing.summary_text,
+                                    &event.summary_text,
+                                );
+                                if event.progress_summary.is_some() {
+                                    existing.progress_summary = event.progress_summary;
+                                }
+                                existing.duration_secs = event.duration_secs;
+                                if event.log_path.is_some() {
+                                    existing.log_path = event.log_path;
+                                }
+                                existing.exit_code = event.exit_code;
+                                pushed += 1;
+                                continue;
+                            }
+                        }
                         if event.is_terminal {
                             g.tasks.remove(&event.task_id);
                         }
@@ -447,10 +599,16 @@ impl TaskCoordinator {
                         pushed += 1;
                     }
                     if advance_pulse_on_commit && pushed_pulses > 0 {
-                        g.last_api_activity_at = Instant::now();
-                        g.pulse_step_secs = g.pulse_ladder_secs[2];
+                        let now = Instant::now();
+                        if batch_has_regular_pulse {
+                            g.last_api_activity_at = now;
+                            g.pulse_step_secs = g.pulse_ladder_secs[2];
+                        }
+                        if batch_has_pty_pulse {
+                            g.last_pty_pulse_at = now;
+                        }
                     }
-                    if pushed > 0 && !g.tasks.values().any(is_pulse_task) {
+                    if pushed > 0 && !g.tasks.values().any(is_regular_pulse_task) {
                         g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
                     }
                     let (wake, tx) = if pushed > 0 {
@@ -492,7 +650,7 @@ impl TaskCoordinator {
         {
             let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
             g.tasks.remove(task_id);
-            if !g.tasks.values().any(is_pulse_task) {
+            if !g.tasks.values().any(is_regular_pulse_task) {
                 g.pulse_step_secs = g.pulse_ladder_secs[1];
             }
         }
@@ -628,53 +786,27 @@ impl TaskCoordinator {
         self.scheduler_notify.notify_one();
     }
 
-    /// 计算下次 `ProgressPulse` 保底检查截至时刻（仅当存在 Running 态的脉冲监控任务时激活）。
+    /// 计算最早到期的脉冲检查时刻（promoted foreground 与 agent-owned PTY 使用独立时钟）。
     pub fn next_pulse_deadline(&self) -> Option<Instant> {
         let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let has_running_pulse = g
-            .tasks
-            .values()
-            .any(|t| is_pulse_task(t) && matches!(t.state, LiveState::Running));
-        if has_running_pulse {
-            Some(g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs))
-        } else {
-            None
-        }
+        current_pulse_deadline(&g).map(|(deadline, _)| deadline)
     }
 
-    /// 仅当当前真实处于 `held_turn` 休眠态且有活跃 `PromotedForeground` 时返回下次脉冲触发时刻，
+    /// 仅当当前真实处于 `held_turn` 休眠态且有活跃监控任务时返回下次脉冲触发时刻，
     /// 避免非休眠或已停止会话上的调度循环空转或误投脉冲。
     pub fn next_sleep_pulse_deadline(&self) -> Option<Instant> {
         let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
         if !g.waiting_in_held_turn {
             return None;
         }
-        let has_running_pulse = g
-            .tasks
-            .values()
-            .any(|t| is_pulse_task(t) && matches!(t.state, LiveState::Running));
-        if has_running_pulse {
-            Some(g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs))
-        } else {
-            None
-        }
+        current_pulse_deadline(&g).map(|(deadline, _)| deadline)
     }
 
-    /// 返回下次保底脉冲的剩余时间与当前梯度步长（秒），供任务面板沙漏展示。
+    /// 返回下次保底脉冲的剩余时间与对应步长（秒），供任务面板沙漏展示。
     pub fn next_pulse_countdown(&self) -> Option<(Duration, u64)> {
         let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let has_running_pulse = g
-            .tasks
-            .values()
-            .any(|t| is_pulse_task(t) && matches!(t.state, LiveState::Running));
-        if !has_running_pulse {
-            return None;
-        }
-        let deadline = g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs);
-        Some((
-            deadline.saturating_duration_since(Instant::now()),
-            g.pulse_step_secs,
-        ))
+        let (deadline, step) = current_pulse_deadline(&g)?;
+        Some((deadline.saturating_duration_since(Instant::now()), step))
     }
 
     /// 检查当前邮箱里是否已有一条等待消费的 `ProgressPulse`。
@@ -691,21 +823,7 @@ impl TaskCoordinator {
         if !g.waiting_in_held_turn || g.held_epoch != expected_held_epoch {
             return Vec::new();
         }
-        let now = Instant::now();
-        let running_promoted: Vec<TrackedTaskEntry> = g
-            .tasks
-            .values()
-            .filter(|t| {
-                is_pulse_task(t) && matches!(t.state, LiveState::Running) && !t.kill.is_cancelled()
-            })
-            .cloned()
-            .collect();
-        if running_promoted.is_empty()
-            || now < g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs)
-        {
-            return Vec::new();
-        }
-        running_promoted
+        due_pulse_tasks_locked(&g, Instant::now())
     }
 
     /// 在用户消息/转向边界检查沙漏是否已到期：若到期则原子推进梯度时钟并认领待采样任务列表，
@@ -714,24 +832,18 @@ impl TaskCoordinator {
         let tasks = {
             let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            let running_promoted: Vec<TrackedTaskEntry> = g
-                .tasks
-                .values()
-                .filter(|t| {
-                    is_pulse_task(t)
-                        && matches!(t.state, LiveState::Running)
-                        && !t.kill.is_cancelled()
-                })
-                .cloned()
-                .collect();
-            if running_promoted.is_empty()
-                || now < g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs)
-            {
+            let due = due_pulse_tasks_locked(&g, now);
+            if due.is_empty() {
                 return Vec::new();
             }
-            g.last_api_activity_at = now;
-            g.pulse_step_secs = g.pulse_ladder_secs[2];
-            running_promoted
+            if due.iter().any(is_regular_pulse_task) {
+                g.last_api_activity_at = now;
+                g.pulse_step_secs = g.pulse_ladder_secs[2];
+            }
+            if due.iter().any(is_pty_pulse_task) {
+                g.last_pty_pulse_at = now;
+            }
+            due
         };
         self.scheduler_notify.notify_one();
         tasks
@@ -741,7 +853,9 @@ impl TaskCoordinator {
     pub fn advance_pulse_after_emit(&self) {
         {
             let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            g.last_api_activity_at = Instant::now();
+            let now = Instant::now();
+            g.last_api_activity_at = now;
+            g.last_pty_pulse_at = now;
             g.pulse_step_secs = g.pulse_ladder_secs[2];
         }
         self.scheduler_notify.notify_one();
@@ -752,6 +866,14 @@ impl TaskCoordinator {
         let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(past) = Instant::now().checked_sub(ago) {
             g.last_api_activity_at = past;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn backdate_pty_pulse_activity_for_test(&self, ago: Duration) {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(past) = Instant::now().checked_sub(ago) {
+            g.last_pty_pulse_at = past;
         }
     }
 
@@ -848,6 +970,7 @@ impl TaskCoordinator {
                         SystemEventKind::DaemonRestarted => "daemon_restarted",
                         SystemEventKind::HardTimeoutWarning => "hard_timeout_warning",
                         SystemEventKind::ProgressPulse => "progress_pulse",
+                        SystemEventKind::TaskUpdate => "background_task_update",
                     }
                     .to_string(),
                 ),
@@ -868,12 +991,7 @@ impl TaskCoordinator {
 
         match dominant_kind {
             SystemEventKind::ProgressPulse => {
-                let handoff_only = events.iter().all(|ev| ev.kind == TaskKind::UserHandoff);
-                if handoff_only {
-                    body.push_str("[System Notice: Background Task Update]\n\n");
-                } else {
-                    body.push_str("[System Notice: Background Task Progress Check]\n\n");
-                }
+                body.push_str("[System Notice: Background Task Progress Check]\n\n");
                 for ev in events {
                     if !ev.summary_text.trim().is_empty() {
                         body.push_str(ev.summary_text.trim());
@@ -886,15 +1004,27 @@ impl TaskCoordinator {
                         ));
                     }
                 }
-                if handoff_only {
-                    body.push_str(
-                        "[Scheduling Discipline]: Continue independent work, or call `wait` when ready to suspend until the next user input or process exit. Do not poll with `sleep`, repeated `read`, or `task_ctl(action=\"list\")`.",
-                    );
-                } else {
-                    body.push_str(
-                        "[Scheduling Discipline]: Continue independent work, or call `wait` when ready until the next system notification; do not poll with `sleep`, repeated `read`, or `task_ctl(action=\"list\")`. Read logs only when incremental output is insufficient to judge correctness.",
-                    );
+                body.push_str(
+                    "[Scheduling Discipline]: Continue other independent work if you have any; when no other work remains, call `wait` to suspend and wait. Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.",
+                );
+            }
+            SystemEventKind::TaskUpdate => {
+                body.push_str("[System Notice: Background Task Update]\n\n");
+                for ev in events {
+                    if !ev.summary_text.trim().is_empty() {
+                        body.push_str(ev.summary_text.trim());
+                        body.push_str("\n\n");
+                    } else {
+                        body.push_str(&format!(
+                            "- Task [{}] updated ({})\n",
+                            ev.task_id,
+                            format_duration_compact(ev.duration_secs)
+                        ));
+                    }
                 }
+                body.push_str(
+                    "[Scheduling Discipline]: Continue other independent work if you have any; when no other work remains, call `wait` to suspend and wait. Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.",
+                );
             }
             SystemEventKind::HardTimeoutWarning => {
                 body.push_str("[System Warning: Background Task Approaching Hard Timeout]\n\n");
@@ -984,7 +1114,7 @@ impl TaskCoordinator {
 }
 
 fn event_kind_rank(kind: SystemEventKind) -> u8 {
-    // 优先级：用户手动中止 > 硬超时 > 外部强杀 > 服务重启 > 临界预警 > 失败 > 完成 > 巡检
+    // 优先级：用户手动中止 > 硬超时 > 外部强杀 > 服务重启 > 临界预警 > 失败 > 完成 > 巡检/更新
     match kind {
         SystemEventKind::UserTerminated => 8,
         SystemEventKind::HardTimeout => 7,
@@ -993,7 +1123,7 @@ fn event_kind_rank(kind: SystemEventKind) -> u8 {
         SystemEventKind::HardTimeoutWarning => 4,
         SystemEventKind::TaskFailed => 3,
         SystemEventKind::TaskCompleted => 2,
-        SystemEventKind::ProgressPulse => 1,
+        SystemEventKind::ProgressPulse | SystemEventKind::TaskUpdate => 1,
     }
 }
 
@@ -1067,11 +1197,11 @@ mod tests {
             TaskKind::UserHandoff,
             true,
         ));
-        let mk = || InterruptEvent {
+        let mk = |event_kind| InterruptEvent {
             task_id: "job_hd_idle".into(),
             kind: TaskKind::UserHandoff,
             pty: true,
-            event_kind: SystemEventKind::ProgressPulse,
+            event_kind,
             command: "node installer.js".into(),
             exit_code: None,
             duration_secs: 1,
@@ -1083,15 +1213,68 @@ mod tests {
         };
 
         // Periodic/active-turn pulse must stay rejected while the session is idle.
-        coord.push_interrupts_for_active_turn(vec![mk()]).await;
+        coord
+            .push_interrupts_for_active_turn(vec![mk(SystemEventKind::ProgressPulse)])
+            .await;
         assert!(!coord.has_pending_interrupts());
         assert!(rx.try_recv().is_err());
 
-        // Event-driven handoff update is accepted while idle and wakes the runtime.
-        coord.push_handoff_update(vec![mk()]).await;
+        // Event-driven task update is accepted while idle and wakes the runtime.
+        coord
+            .push_task_update(vec![mk(SystemEventKind::TaskUpdate)])
+            .await;
         assert!(coord.has_pending_interrupts());
         assert!(rx.try_recv().is_ok());
         assert_eq!(coord.drain_pending_interrupts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pty_interval_does_not_accelerate_promoted_pulse_and_task_updates_merge() {
+        let coord = TaskCoordinator::new();
+        coord.set_pty_pulse_interval_secs(30);
+        coord.register_task(sample_entry("job_reg", TaskKind::PromotedForeground));
+        coord.register_task(sample_entry_with_pty(
+            "job_pty",
+            TaskKind::DetachedService,
+            true,
+        ));
+        assert!(coord.try_enter_held_turn().is_ok());
+        let epoch = coord.current_held_epoch().unwrap();
+
+        coord.backdate_pty_pulse_activity_for_test(Duration::from_secs(31));
+        let due = coord.due_pulse_tasks_for_sleep(epoch);
+        assert_eq!(due.len(), 1, "only PTY should be due after 30s");
+        assert_eq!(due[0].task_id, "job_pty");
+        let claimed = coord.claim_due_pulse_tasks();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].task_id, "job_pty");
+
+        coord.backdate_pulse_activity_for_test(Duration::from_secs(121));
+        let due = coord.due_pulse_tasks_for_sleep(epoch);
+        assert_eq!(due.len(), 1, "promoted foreground still uses its 120s ladder");
+        assert_eq!(due[0].task_id, "job_reg");
+        let _ = coord.clear_held_turn_and_drain();
+
+        let mk_update = |suffix: &str| InterruptEvent {
+            task_id: "job_pty".into(),
+            kind: TaskKind::DetachedService,
+            pty: true,
+            event_kind: SystemEventKind::TaskUpdate,
+            command: "python app.py".into(),
+            exit_code: None,
+            duration_secs: 2,
+            log_path: None,
+            summary_text: format!("- Task [job_pty] | PTY | update {suffix}"),
+            error_snippet: None,
+            progress_summary: Some(format!("Task [job_pty] update {suffix}")),
+            is_terminal: false,
+        };
+        coord.push_task_update(vec![mk_update("one")]).await;
+        coord.push_task_update(vec![mk_update("two")]).await;
+        let drained = coord.drain_pending_interrupts();
+        assert_eq!(drained.len(), 1, "same-task TaskUpdates merge in mailbox");
+        assert!(drained[0].summary_text.contains("update one"));
+        assert!(drained[0].summary_text.contains("update two"));
     }
 
     #[test]
@@ -1105,7 +1288,7 @@ mod tests {
         assert!(coord.has_running_waitable());
         assert!(coord.try_enter_held_turn().is_ok());
         assert!(coord.next_pulse_deadline().is_some());
-        coord.backdate_pulse_activity_for_test(Duration::from_secs(300));
+        coord.backdate_pty_pulse_activity_for_test(Duration::from_secs(300));
         let epoch = coord.current_held_epoch().unwrap();
         let due = coord.due_pulse_tasks_for_sleep(epoch);
         assert_eq!(due.len(), 1);

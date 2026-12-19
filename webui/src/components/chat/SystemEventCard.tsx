@@ -22,14 +22,18 @@ import { showToast } from '../Toast';
 import { highlightText } from './highlight';
 import { useTaskActions } from './taskActionsContext';
 
-function taskKindClass(kind: SystemEventTaskRef['kind']): 'promoted' | 'detached' | 'handoff' {
-  if (kind === 'detached_service') return 'detached';
-  if (kind === 'user_handoff') return 'handoff';
+function taskKindClass(
+  task: Pick<SystemEventTaskRef, 'kind' | 'pty'>,
+): 'promoted' | 'detached' | 'handoff' | 'agent-pty' {
+  if (task.kind === 'detached_service') return task.pty ? 'agent-pty' : 'detached';
+  if (task.kind === 'user_handoff') return 'handoff';
   return 'promoted';
 }
 
-function taskKindKey(kind: SystemEventTaskRef['kind']): MsgKey {
-  if (kind === 'detached_service') return 'systemEvent.kind.detachedService';
+function taskKindKey(kind: SystemEventTaskRef['kind'], pty?: boolean): MsgKey {
+  if (kind === 'detached_service') {
+    return pty ? 'systemEvent.kind.agentPty' : 'systemEvent.kind.detachedService';
+  }
   if (kind === 'user_handoff') return 'systemEvent.kind.userHandoff';
   return 'systemEvent.kind.promotedForeground';
 }
@@ -54,6 +58,8 @@ function headerKeyForKind(kind: SystemEventKind): MsgKey {
       return 'systemEvent.header.daemonRestarted';
     case 'progress_pulse':
       return 'systemEvent.header.progressPulse';
+    case 'task_update':
+      return 'systemEvent.header.taskUpdate';
   }
 }
 
@@ -73,6 +79,10 @@ function resolveCardTone(meta: SystemEventMeta): CardTone {
       return 'neutral';
     case 'progress_pulse':
       return 'sky';
+    case 'task_update':
+      return meta.tasks.length > 0 && meta.tasks.every((task) => task.kind === 'user_handoff')
+        ? 'amber'
+        : 'sky';
   }
 }
 
@@ -92,6 +102,7 @@ function CardIcon({ kind }: { kind: SystemEventKind }): JSX.Element {
     case 'daemon_restarted':
       return <RotateCcw size={13.5} strokeWidth={2.05} />;
     case 'progress_pulse':
+    case 'task_update':
       return <Activity size={13.5} strokeWidth={2.05} />;
   }
 }
@@ -139,10 +150,10 @@ export function TaskCommandBar({
   const taskActions = useTaskActions();
   const [copied, setCopied] = useState(false);
 
-  const kindClass = taskKindClass(task.kind);
-  const kindLabel = t(taskKindKey(task.kind));
+  const kindClass = taskKindClass(task);
+  const kindLabel = t(taskKindKey(task.kind, task.pty));
   const ownerLabel =
-    task.kind === 'user_handoff'
+    task.kind === 'user_handoff' || task.pty !== true
       ? ''
       : task.owner === 'user'
         ? t('systemEvent.owner.user')
@@ -348,13 +359,7 @@ export function SystemEventCard({
   }, [isPulse, hasSearchMatch]);
 
   const tone = resolveCardTone(meta);
-  const isHandoffUpdate =
-    meta.kind === 'progress_pulse' &&
-    meta.tasks.length > 0 &&
-    meta.tasks.every((task) => task.kind === 'user_handoff');
-  const titleText = t(
-    isHandoffUpdate ? 'systemEvent.header.taskUpdate' : headerKeyForKind(meta.kind),
-  );
+  const titleText = t(headerKeyForKind(meta.kind));
   const cardLabel = t('systemEvent.header.notification');
   const rawBodyText = stripSystemEventWrapper(
     msg.parts
@@ -362,7 +367,10 @@ export function SystemEventCard({
       .join('\n'),
   );
   const singleTask = meta.tasks.length === 1 ? meta.tasks[0]! : null;
-  const showKindDot = meta.kind === 'progress_pulse' || meta.kind === 'hard_timeout_warning';
+  const showKindDot =
+    meta.kind === 'progress_pulse' ||
+    meta.kind === 'task_update' ||
+    meta.kind === 'hard_timeout_warning';
 
   if (singleTask) {
     return (
@@ -434,7 +442,7 @@ export function SystemEventCard({
           <div class="system-event-tasks">
             {meta.tasks.map((task, idx) => (
               <div
-                class={'system-event-task-row is-' + taskKindClass(task.kind)}
+                class={'system-event-task-row is-' + taskKindClass(task)}
                 key={`${task.task_id}:${idx}`}
               >
                 <TaskCommandBar

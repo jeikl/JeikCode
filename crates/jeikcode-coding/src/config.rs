@@ -274,6 +274,8 @@ pub struct CodingAgentConfig {
     pub http_policy: jeikcode_capabilities::http_pool::ProviderHttpPolicy,
     /// Bash 进程唤醒阶梯（秒），来自 `[tools.bash] wakeup_ladder_secs`。
     pub bash_wakeup_ladder_secs: [u64; 3],
+    /// 交互终端巡视间隔（秒），来自 `[tools.bash] pty_pulse_interval_secs`。
+    pub bash_pty_pulse_interval_secs: u64,
 }
 
 impl CodingAgentConfig {
@@ -288,6 +290,7 @@ impl CodingAgentConfig {
         self.subagent_config = Some(Arc::new(cfg.clone()));
         self.tool_output_no_fold_tools = cfg.tools.tool_output.no_fold_tools.clone();
         self.bash_wakeup_ladder_secs = cfg.tools.bash.normalized_wakeup_ladder();
+        self.bash_pty_pulse_interval_secs = cfg.tools.bash.normalized_pty_pulse_interval_secs();
         self.web_search_provider = Some(cfg.web_search.provider.clone());
         self.web_search_api_key = cfg.web_search.api_key.clone();
     }
@@ -370,6 +373,8 @@ pub struct CodingRuntimeConfig {
     pub http_policy: jeikcode_capabilities::http_pool::ProviderHttpPolicy,
     /// Bash 进程唤醒阶梯（秒），来自 `[tools.bash] wakeup_ladder_secs`。
     pub bash_wakeup_ladder_secs: [u64; 3],
+    /// 交互终端巡视间隔（秒），来自 `[tools.bash] pty_pulse_interval_secs`。
+    pub bash_pty_pulse_interval_secs: u64,
 }
 
 impl CodingRuntimeConfig {
@@ -470,6 +475,7 @@ impl CodingRuntimeConfig {
             shared_mcp_registry: None,
             http_policy: Default::default(),
             bash_wakeup_ladder_secs: config.tools.bash.normalized_wakeup_ladder(),
+            bash_pty_pulse_interval_secs: config.tools.bash.normalized_pty_pulse_interval_secs(),
         }
     }
 
@@ -525,6 +531,7 @@ impl CodingRuntimeConfig {
         config.web_search_api_key = self.web_search_api_key.clone();
         config.http_policy = self.http_policy.clone();
         config.bash_wakeup_ladder_secs = self.bash_wakeup_ladder_secs;
+        config.bash_pty_pulse_interval_secs = self.bash_pty_pulse_interval_secs;
         config
     }
 }
@@ -923,6 +930,8 @@ impl CodingAgentConfig {
             tool_output_no_fold_tools: Vec::new(),
             http_policy: Default::default(),
             bash_wakeup_ladder_secs: jeikcode_config::config::DEFAULT_BASH_WAKEUP_LADDER_SECS,
+            bash_pty_pulse_interval_secs:
+                jeikcode_config::config::DEFAULT_BASH_PTY_PULSE_INTERVAL_SECS,
         }
     }
 }

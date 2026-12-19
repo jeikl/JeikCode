@@ -16339,18 +16339,15 @@ anchored summary
     async fn idle_session_wakes_for_handoff_user_input_update() {
         let (handle, mut kernel_commands, _kernel_events, _runtime_events, coord, _adapter) =
             sentry_test_runtime().await;
-        let mut entry = tracked_entry(
-            "job_hd_idle",
-            jeikcode_kernel::tool::TaskKind::UserHandoff,
-        );
+        let mut entry = tracked_entry("job_hd_idle", jeikcode_kernel::tool::TaskKind::UserHandoff);
         entry.pty = true;
         coord.register_task(entry);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let make = || InterruptEvent {
+        let make = |event_kind| InterruptEvent {
             task_id: "job_hd_idle".into(),
             kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
             pty: true,
-            event_kind: SystemEventKind::ProgressPulse,
+            event_kind,
             command: "node installer.js".into(),
             exit_code: None,
             duration_secs: 3,
@@ -16361,15 +16358,19 @@ anchored summary
             is_terminal: false,
         };
         // A periodic pulse must not wake an idle turn.
-        coord.push_interrupts_for_active_turn(vec![make()]).await;
+        coord
+            .push_interrupts_for_active_turn(vec![make(SystemEventKind::ProgressPulse)])
+            .await;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(80), kernel_commands.recv())
                 .await
                 .is_err(),
             "idle session must ignore periodic active-turn pulses"
         );
-        // Event-driven handoff update wakes an idle session into a synthetic turn.
-        coord.push_handoff_update(vec![make()]).await;
+        // Event-driven task update wakes an idle session into a synthetic turn.
+        coord
+            .push_task_update(vec![make(SystemEventKind::TaskUpdate)])
+            .await;
         let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), kernel_commands.recv())
             .await
             .expect("handoff update must wake idle runtime")
@@ -16379,7 +16380,7 @@ anchored summary
                 system_event: Some(meta),
                 ..
             } => {
-                assert_eq!(meta.kind, SystemEventKind::ProgressPulse);
+                assert_eq!(meta.kind, SystemEventKind::TaskUpdate);
                 assert_eq!(meta.tasks[0].task_id, "job_hd_idle");
             }
             AgentCommand::SendSystemEvents { events, .. } => {

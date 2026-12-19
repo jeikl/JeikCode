@@ -657,7 +657,6 @@ impl BashRuntimeState {
         let takeover = session.user_input_takeover();
         let user_owned = kind == TaskKind::UserHandoff || takeover;
         let owner = if user_owned { "user" } else { "agent" };
-        let takeover_text = if user_owned { "yes" } else { "no" };
         let output_end = session.output_end_offset();
         let input_seq = session.input_seq();
         let (agent_total, user_total) = session.input_totals();
@@ -682,7 +681,7 @@ impl BashRuntimeState {
             "Task [{task_id}] PTY {state} for {elapsed} (PID {pid}), input owner={owner}, {input_summary}, {output_summary}."
         );
         let mut summary = format!(
-            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n  - PTY State: {state} | Input Owner: {owner} (user takeover: {takeover_text})\n  - Input Since Last Check: agent +{agent_delta} bytes, user +{user_delta} bytes (totals: agent {agent_total} / user {user_total} bytes)\n"
+            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n  - PTY State: {state} | Input Owner: {owner}\n  - Input Since Last Check: agent +{agent_delta} bytes, user +{user_delta} bytes (totals: agent {agent_total} / user {user_total} bytes)\n"
         );
         let input_events = session.input_events_since(prev_input_seq);
         if !input_events.is_empty() {
@@ -727,7 +726,7 @@ impl BashRuntimeState {
             let slice = session.output_since(Some(excerpt_start), PTY_OUTPUT_EXCERPT_BYTES);
             let truncated_note = if out_delta > PTY_OUTPUT_EXCERPT_BYTES as u64 {
                 format!(
-                    "; showing latest {PTY_OUTPUT_EXCERPT_BYTES} bytes, use task_ctl(action=\"output\", since={prev_output}) for the full range"
+                    "; showing latest {PTY_OUTPUT_EXCERPT_BYTES} bytes; read the raw Log Path if the full range is needed"
                 )
             } else {
                 String::new()
@@ -765,7 +764,7 @@ impl BashRuntimeState {
         let mut summary = summary.trim_end().to_string();
         if summary.len() > PTY_PULSE_SUMMARY_MAX_BYTES {
             const MARKER: &str =
-                "\n  - [snapshot truncated to fit context budget; use task_ctl(action=\"output\", since=<cursor>) for full output]";
+                "\n  - [snapshot truncated to fit context budget; read the raw Log Path for full output]";
             let budget = PTY_PULSE_SUMMARY_MAX_BYTES.saturating_sub(MARKER.len());
             let mut cut = budget;
             while cut > 0 && !summary.is_char_boundary(cut) {

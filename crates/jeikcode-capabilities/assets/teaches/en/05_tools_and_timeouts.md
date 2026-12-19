@@ -9,6 +9,7 @@ Configuration file path: `~/.jeikcode/config.toml`.
 ```toml
 [tools.bash]
 max_timeout_secs = 3600         # Hard ceiling for child processes (seconds, default 3600 = 60 mins)
+pty_pulse_interval_secs = 30     # Interactive terminal check interval (seconds, default 30, range 5-270)
 ```
 
 ---

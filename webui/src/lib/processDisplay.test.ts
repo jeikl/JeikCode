@@ -25,6 +25,31 @@ function assistantRecord(
   };
 }
 
+test('task_update events remain non-pulse system updates', () => {
+  const summary = summarizeProcessItems([
+    {
+      kind: 'system_event',
+      key: 'u-hd',
+      text: '',
+      origIdx: 0,
+      systemEvent: {
+        kind: 'task_update',
+        tasks: [
+          {
+            task_id: 'job_hd',
+            kind: 'user_handoff',
+            pty: true,
+            command: 'node app.js',
+            duration_secs: 5,
+          },
+        ],
+      },
+    },
+  ]);
+  assert.equal(summary.progressPulseCount, 0);
+  assert.equal(summary.systemEventCount, 1);
+});
+
 test('PTY service pulses count as progress while handoff updates stay event-only', () => {
   const ptyPulse = {
     kind: 'progress_pulse' as const,

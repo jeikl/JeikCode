@@ -9,6 +9,7 @@
 ```toml
 [tools.bash]
 max_timeout_secs = 3600         # 子进程硬上限（秒，默认 3600 = 60 分钟），到期强制终止
+pty_pulse_interval_secs = 30     # 交互终端巡视间隔（秒，默认 30，范围 5–270）
 ```
 
 ---

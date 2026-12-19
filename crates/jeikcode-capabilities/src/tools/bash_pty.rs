@@ -307,6 +307,7 @@ struct SessionInner {
     closed: AtomicBool,
     /// True after the user explicitly takes input control of an agent-owned PTY.
     user_input_takeover: AtomicBool,
+    pulse_baseline_ready: AtomicBool,
     agent_input_bytes: AtomicU64,
     user_input_bytes: AtomicU64,
     input_seq: AtomicU64,
@@ -369,6 +370,16 @@ impl PtySession {
         self.inner
             .user_input_takeover
             .store(taken, Ordering::SeqCst);
+    }
+
+    pub fn mark_pulse_baseline_ready(&self) {
+        self.inner
+            .pulse_baseline_ready
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub fn pulse_baseline_ready(&self) -> bool {
+        self.inner.pulse_baseline_ready.load(Ordering::SeqCst)
     }
 
     pub fn input_totals(&self) -> (u64, u64) {
@@ -688,6 +699,7 @@ pub fn spawn_pty_builder(
         exit_rx,
         closed: AtomicBool::new(false),
         user_input_takeover: AtomicBool::new(false),
+        pulse_baseline_ready: AtomicBool::new(false),
         agent_input_bytes: AtomicU64::new(0),
         user_input_bytes: AtomicU64::new(0),
         input_seq: AtomicU64::new(0),

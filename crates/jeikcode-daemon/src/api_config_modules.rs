@@ -74,6 +74,7 @@ fn normalize_no_fold_tools(items: Vec<String>) -> Vec<String> {
 pub(crate) struct BashRuntimePayload {
     pub max_timeout_secs: u64,
     pub wakeup_ladder_secs: [u64; 3],
+    pub pty_pulse_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +150,7 @@ impl From<&Config> for RuntimeSettingsPayload {
             bash: BashRuntimePayload {
                 max_timeout_secs: cfg.tools.bash.max_timeout_secs.max(10),
                 wakeup_ladder_secs: cfg.tools.bash.normalized_wakeup_ladder(),
+                pty_pulse_interval_secs: cfg.tools.bash.normalized_pty_pulse_interval_secs(),
             },
             tool_timeouts: ToolTimeoutsPayload::from(&cfg.tools.timeouts),
             mcp_session_idle_ttl_secs: cfg.mcp.session.idle_ttl_secs,
@@ -182,6 +184,8 @@ pub(crate) struct BashRuntimePatch {
     pub max_timeout_secs: Option<u64>,
     #[serde(default)]
     pub wakeup_ladder_secs: Option<[u64; 3]>,
+    #[serde(default)]
+    pub pty_pulse_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -261,6 +265,10 @@ fn apply_runtime_patch_to_config(
         if let Some(ladder) = bash.wakeup_ladder_secs {
             cfg.tools.bash.wakeup_ladder_secs =
                 jeikcode_config::config::normalize_bash_wakeup_ladder_secs(ladder);
+        }
+        if let Some(secs) = bash.pty_pulse_interval_secs {
+            cfg.tools.bash.pty_pulse_interval_secs =
+                jeikcode_config::config::normalize_bash_pty_pulse_interval_secs(secs);
         }
     }
     if let Some(timeouts) = patch.tool_timeouts {
@@ -615,6 +623,7 @@ mod tests {
         let initial = RuntimeSettingsPayload::from(&store.read().unwrap().config);
         assert_eq!(initial.bash.max_timeout_secs, 3600);
         assert_eq!(initial.bash.wakeup_ladder_secs, [20, 120, 240]);
+        assert_eq!(initial.bash.pty_pulse_interval_secs, 30);
         assert_eq!(initial.tool_timeouts.search_secs, 30);
         assert_eq!(initial.coding.connect_timeout_secs, 10);
         assert_eq!(initial.subagent.max_rounds, 300);
@@ -627,7 +636,7 @@ mod tests {
 
         // Save key, switch provider, clear whitelist completely (`[]`), adjust timeouts.
         let patch: RuntimeSettingsPatch = serde_json::from_value(serde_json::json!({
-            "bash": { "max_timeout_secs": 3, "wakeup_ladder_secs": [300, 10, 20] },
+            "bash": { "max_timeout_secs": 3, "wakeup_ladder_secs": [300, 10, 20], "pty_pulse_interval_secs": 999 },
             "tool_timeouts": { "web_request_secs": 120, "mcp_secs": 0 },
             "mcp_session_idle_ttl_secs": 0,
             "coding": { "connect_timeout_secs": 25, "transition_secs": 420 },
@@ -645,6 +654,10 @@ mod tests {
             payload.bash.wakeup_ladder_secs,
             [270, 270, 270],
             "ladder clamps to 270 and enforces non-decreasing order"
+        );
+        assert_eq!(
+            payload.bash.pty_pulse_interval_secs, 270,
+            "PTY pulse interval clamps to 270"
         );
         assert_eq!(payload.tool_timeouts.web_request_secs, 120);
         assert_eq!(payload.tool_timeouts.mcp_secs, 1, "normalized min 1s");

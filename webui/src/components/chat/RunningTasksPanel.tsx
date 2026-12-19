@@ -80,16 +80,20 @@ export function RunningTasksPanel({
   const renderTaskRow = (task: TaskView) => {
     const kindClass =
       task.kind === 'detached_service'
-        ? 'detached'
+        ? task.pty === true
+          ? 'agent-pty'
+          : 'detached'
         : task.kind === 'user_handoff'
           ? 'handoff'
           : 'promoted';
     const kindLabel = t(
-      kindClass === 'detached'
-        ? 'systemEvent.kind.detachedService'
-        : kindClass === 'handoff'
-          ? 'systemEvent.kind.userHandoff'
-          : 'systemEvent.kind.promotedForeground',
+      kindClass === 'agent-pty'
+        ? 'systemEvent.kind.agentPty'
+        : kindClass === 'detached'
+          ? 'systemEvent.kind.detachedService'
+          : kindClass === 'handoff'
+            ? 'systemEvent.kind.userHandoff'
+            : 'systemEvent.kind.promotedForeground',
     );
     const isPromoted = task.kind === 'promoted_foreground';
     const isHandoff = task.kind === 'user_handoff';

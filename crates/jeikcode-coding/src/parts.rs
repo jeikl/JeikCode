@@ -373,6 +373,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         coord
     });
     task_coordinator.set_pulse_ladder_secs(cfg.bash_wakeup_ladder_secs);
+    task_coordinator.set_pty_pulse_interval_secs(cfg.bash_pty_pulse_interval_secs);
     let context_window = Arc::new(std::sync::atomic::AtomicU32::new(cfg.context_window));
 
     // Always-on core: neutral fs/bash toolset + codeintel. Vision gating: a VL model

@@ -41,10 +41,6 @@ struct TaskCtlArgs {
     reason: Option<String>,
     #[serde(default)]
     data: Option<String>,
-    #[serde(default)]
-    since: Option<u64>,
-    #[serde(default)]
-    max_bytes: Option<usize>,
 }
 
 #[async_trait]
@@ -54,7 +50,7 @@ impl Tool for TaskCtlTool {
     }
 
     fn description(&self) -> &str {
-        "Manage running background bash tasks: 'list' active tasks, 'kill' an agent-owned task; 'write_stdin' and 'output' require persistent PTY tasks (pty=true)."
+        "Manage running background bash tasks: 'list' active tasks, 'kill' stops a background task, and 'write_stdin' sends input to a persistent PTY task (pty=true)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -63,8 +59,8 @@ impl Tool for TaskCtlTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "kill", "write_stdin", "output"],
-                    "description": "'list', 'kill', 'write_stdin' (PTY input), or 'output' (incremental PTY output)."
+                    "enum": ["list", "kill", "write_stdin"],
+                    "description": "'list', 'kill', or 'write_stdin' (send input to a persistent PTY task)."
                 },
                 "task_id": {
                     "type": "string",
@@ -77,14 +73,6 @@ impl Tool for TaskCtlTool {
                 "data": {
                     "type": "string",
                     "description": "Text to send to a persistent PTY task; newline is translated to Enter (\\r)."
-                },
-                "since": {
-                    "type": "integer",
-                    "description": "Output byte cursor from a previous response. For write_stdin, omitting starts at the current end; for output, omitting reads from the retained buffer start."
-                },
-                "max_bytes": {
-                    "type": "integer",
-                    "description": "Maximum bytes of PTY output to return (default 65536)."
                 }
             },
             "required": ["action"]
@@ -105,7 +93,7 @@ impl Tool for TaskCtlTool {
             Ok(a) => a,
             Err(e) => {
                 return err(format!(
-                    "task_ctl: invalid arguments: {e}. Expected {{\"action\":\"list|kill|write_stdin|output\",\"task_id\":\"...\"}}."
+                    "task_ctl: invalid arguments: {e}. Expected {{\"action\":\"list|kill|write_stdin\",\"task_id\":\"...\"}}."
                 ))
             }
         };
@@ -135,21 +123,10 @@ impl Tool for TaskCtlTool {
                 let Some(data) = a.data.as_deref() else {
                     return err("task_ctl: 'data' is required for action='write_stdin'.");
                 };
-                execute_write_stdin(tid, data, a.since, a.max_bytes).await
-            }
-            "output" => {
-                let Some(tid) = a
-                    .task_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return err("task_ctl: 'task_id' is required for action='output'.");
-                };
-                execute_output(tid, a.since, a.max_bytes).await
+                execute_write_stdin(tid, data).await
             }
             other => err(format!(
-                "task_ctl: unknown action `{other}`. Expected one of: list, kill, write_stdin, output."
+                "task_ctl: unknown action `{other}`. Expected one of: list, kill, write_stdin."
             )),
         }
     }
@@ -187,14 +164,13 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
                 "no"
             };
         out.push_str(&format!(
-            "- task_id={} kind={} owner={} waitable={} pid={} uptime_secs={} hard_limit_secs={} log_path=\"{}\"{} command=`{}`\n",
+            "- task_id={} kind={} owner={} waitable={} pid={} uptime_secs={} log_path=\"{}\"{} command=`{}`\n",
             t.task_id,
             format_kind_label(t.kind),
             owner,
             waitable,
             t.pid,
             t.uptime_secs,
-            t.hard_limit_secs,
             t.log_path,
             pty,
             t.command
@@ -214,15 +190,6 @@ async fn execute_kill(
     _reason: Option<&str>,
     ctx: &ToolContext,
 ) -> ToolResult {
-    if runtime
-        .active_background_tasks()
-        .iter()
-        .any(|t| t.task_id == task_id && t.kind == TaskKind::UserHandoff)
-    {
-        return err(format!(
-            "task_ctl: task `{task_id}` is owned by the user; agent kill is disabled."
-        ));
-    }
     let Some(entry) = runtime.kill_by_task_id(task_id) else {
         return err(format!(
             "task_ctl: no active task found with task_id `{task_id}`. Run task_ctl(action=\"list\") to inspect active tasks."
@@ -250,64 +217,23 @@ async fn execute_kill(
 fn pty_task_or_error(task_id: &str) -> Result<Arc<crate::tools::bash_pty::PtySession>, ToolResult> {
     crate::tools::bash_pty::lookup(task_id).ok_or_else(|| {
         err(format!(
-            "task_ctl: task `{task_id}` is not a persistent PTY task. Only tasks started with pty=true support write_stdin/output."
+            "task_ctl: task `{task_id}` is not a persistent PTY task. Only tasks started with pty=true support write_stdin."
         ))
     })
 }
 
-fn render_pty_slice(
-    task_id: &str,
-    session: &crate::tools::bash_pty::PtySession,
-    slice: crate::tools::bash_pty::PtyOutputSlice,
-) -> String {
-    let status = match session.exit_state() {
-        crate::tools::bash_pty::PtyExitState::Running => "running".to_string(),
-        crate::tools::bash_pty::PtyExitState::Exited { code: Some(code) } => {
-            format!("exited (exit code {code})")
-        }
-        crate::tools::bash_pty::PtyExitState::Exited { code: None } => {
-            "exited (exit code unknown)".to_string()
-        }
-    };
-    let mut out = format!(
-        "Task [{task_id}] status={status} cursor={} start={} reset={}\n",
-        slice.cursor, slice.start_offset, slice.reset
-    );
-    if slice.data.is_empty() {
-        out.push_str("(no new output)");
-    } else {
-        out.push_str("Output:\n");
-        out.push_str(&slice.data);
-    }
-    out
-}
-
-async fn execute_write_stdin(
-    task_id: &str,
-    data: &str,
-    since: Option<u64>,
-    max_bytes: Option<usize>,
-) -> ToolResult {
+async fn execute_write_stdin(task_id: &str, data: &str) -> ToolResult {
     let session = match pty_task_or_error(task_id) {
         Ok(session) => session,
         Err(result) => return result,
     };
-    let start = since.unwrap_or_else(|| session.output_end_offset());
     if let Err(error) = session.write_stdin_agent(data) {
         return err(format!("task_ctl: {error}"));
     }
-    let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
-    ok(render_pty_slice(task_id, &session, slice))
-}
-
-async fn execute_output(task_id: &str, since: Option<u64>, max_bytes: Option<usize>) -> ToolResult {
-    let session = match pty_task_or_error(task_id) {
-        Ok(session) => session,
-        Err(result) => return result,
-    };
-    let start = since.unwrap_or(session.output_since(None, 0).start_offset);
-    let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
-    ok(render_pty_slice(task_id, &session, slice))
+    let normalized_len = data.replace("\r\n", "\r").replace('\n', "\r").len();
+    ok(format!(
+        "Input sent to PTY task [{task_id}] ({normalized_len} bytes)."
+    ))
 }
 
 fn format_stopped(task_id: &str, reason: &TaskExitReason) -> String {
@@ -407,16 +333,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_ctl_refuses_killing_user_handoff_task() {
+    async fn task_ctl_allows_killing_user_handoff_task() {
         let rt = Arc::new(BashRuntimeState::new());
         let task = seed_task(&rt, "job_handoff", TaskKind::UserHandoff);
         let tool = TaskCtlTool::with_runtime_state(Arc::clone(&rt));
+        let task_for_kill = Arc::clone(&task);
+        tokio::spawn(async move {
+            task_for_kill.kill.cancelled().await;
+            task_for_kill.publish_terminal(TaskExitReason::AgentStop, 1);
+        });
         let killed = tool
             .execute(r#"{"action":"kill","task_id":"job_handoff"}"#, &dummy_ctx())
             .await;
-        assert!(killed.is_error, "agent kill must be refused");
-        assert!(killed.content.contains("owned by the user"));
-        assert!(!task.kill.is_cancelled());
+        assert!(!killed.is_error, "{}", killed.content);
+        assert!(task.kill.is_cancelled());
     }
 
     #[tokio::test]
@@ -492,20 +422,26 @@ mod tests {
             .await;
         assert!(removed.is_error);
         assert!(removed.content.contains("unknown action"));
-        assert!(removed.content.contains("output"));
+        assert!(removed.content.contains("write_stdin"));
 
         let schema = tool.parameters_schema();
         let actions = schema["properties"]["action"]["enum"]
             .as_array()
             .expect("action enum");
-        assert!(!actions.iter().any(|v| v == "wait"));
+        assert!(!actions.iter().any(|v| v == "wait" || v == "output"));
         assert!(schema["properties"].get("yield_time_ms").is_none());
+        assert!(schema["properties"].get("since").is_none());
+        assert!(schema["properties"].get("max_bytes").is_none());
 
-        let with_timeout = tool
-            .execute(r#"{"action":"list","yield_time_ms":30000}"#, &dummy_ctx())
-            .await;
-        assert!(with_timeout.is_error);
-        assert!(with_timeout.content.contains("invalid arguments"));
+        for legacy in [
+            r#"{"action":"list","yield_time_ms":30000}"#,
+            r#"{"action":"output","task_id":"job_promoted_wait"}"#,
+            r#"{"action":"write_stdin","task_id":"job_promoted_wait","data":"hi\n","since":0}"#,
+            r#"{"action":"write_stdin","task_id":"job_promoted_wait","data":"hi\n","max_bytes":1024}"#,
+        ] {
+            let rejected = tool.execute(legacy, &dummy_ctx()).await;
+            assert!(rejected.is_error, "legacy args must be rejected: {legacy}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

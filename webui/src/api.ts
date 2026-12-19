@@ -750,7 +750,8 @@ export type SystemEventKind =
   | 'hard_timeout'
   | 'hard_timeout_warning'
   | 'daemon_restarted'
-  | 'progress_pulse';
+  | 'progress_pulse'
+  | 'task_update';
 
 export interface SystemEventTaskRef {
   task_id: string;
@@ -3038,6 +3039,7 @@ export interface RuntimeSettingsConfig {
   bash: {
     max_timeout_secs: number;
     wakeup_ladder_secs: [number, number, number];
+    pty_pulse_interval_secs: number;
   };
   tool_timeouts: {
     search_secs: number;
@@ -3078,6 +3080,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsConfig = {
   bash: {
     max_timeout_secs: 3600,
     wakeup_ladder_secs: [20, 120, 240],
+    pty_pulse_interval_secs: 30,
   },
   tool_timeouts: {
     search_secs: 30,

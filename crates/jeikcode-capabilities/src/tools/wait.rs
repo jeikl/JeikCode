@@ -40,7 +40,7 @@ impl Tool for WaitTool {
     }
 
     fn description(&self) -> &str {
-        "When a run_command process has entered the background and there is no other independent task to execute, use wait to enter system sleep and wait for automatic task status wake-up."
+        "When a background task is running and there is no other independent work to execute, use wait to enter system sleep and wait for automatic task status/completion wake-up."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -144,7 +144,7 @@ mod tests {
         assert!(tool.suspends_turn_on_success());
         assert!(tool.is_terminal_wave("{}"));
         assert!(!tool.parallel_safe("{}"));
-        assert!(tool.description().contains("entered the background"));
+        assert!(tool.description().contains("background task"));
     }
 
     #[tokio::test]

@@ -1183,6 +1183,7 @@ pub(crate) fn chat_runtime_config(
         shared_mcp_registry: None,
         http_policy: Default::default(),
         bash_wakeup_ladder_secs: config.tools.bash.normalized_wakeup_ladder(),
+        bash_pty_pulse_interval_secs: config.tools.bash.normalized_pty_pulse_interval_secs(),
     }
 }
 
