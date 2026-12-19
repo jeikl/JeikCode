@@ -7854,16 +7854,13 @@ mod tests {
     async fn run_command_pty_interactive_simulation_drives_prompts() {
         use crate::tools::bash_ctl::TaskCtlTool;
         use crate::tools::bash_runtime::BashRuntimeState;
-        let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/pty-simulation.js");
-        let archive = archive
-            .canonicalize()
-            .unwrap_or(archive)
-            .to_string_lossy()
-            .replace('\\', "/");
         let runtime = Arc::new(BashRuntimeState::new());
         let tool = BashTool::with_runtime_state(Arc::clone(&runtime));
         let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(&source, dir.path().join("pty-simulation.js"))
+            .expect("copy PTY simulation script into temp workspace");
         let ctx = ToolContext {
             working_dir: dir.path().to_path_buf(),
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -7871,7 +7868,7 @@ mod tests {
             requester: None,
         };
         let args = serde_json::json!({
-            "command": format!("node \"{archive}\""),
+            "command": "node pty-simulation.js",
             "run_mode": "handoff",
             "pty": true,
             "settle_secs": 1
