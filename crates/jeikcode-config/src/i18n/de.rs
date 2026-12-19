@@ -381,6 +381,11 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescSessions => "Sitzungsverlauf anzeigen und wechseln".into(),
         Msg::CmdDescInit => "Codegraph initialisieren".into(),
         Msg::CmdDescSetup => "JeikCode neu initialisieren".into(),
+        Msg::SetupConfirmTitle => "/setup neu initialisieren".into(),
+        Msg::SetupConfirmBody =>
+            "Standard-Konfigurationsressourcen, Prompts und Einstellungen werden auf die Standardwerte zurückgesetzt und Skills/Befehle neu geladen.\nChatverlauf, Sitzungsprotokolle, Projekt-Sitzungen und Modellkonfiguration bleiben erhalten und werden NICHT gelöscht.\nNach Bestätigung wird der Bildschirm geleert und zur Startseite zurückgekehrt. Fortfahren?".into(),
+        Msg::SetupConfirmAccept => "Zurücksetzen bestätigen".into(),
+        Msg::SetupConfirmCancel => "Abbrechen".into(),
         _ => super::en::en(msg),
     }
 }

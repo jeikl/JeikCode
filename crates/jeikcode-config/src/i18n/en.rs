@@ -752,6 +752,11 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "".into(),
         Msg::CmdSetupRunning =>
             "Re-initializing and synchronizing local configurations...".into(),
+        Msg::SetupConfirmTitle => "/setup re-initialize".into(),
+        Msg::SetupConfirmBody =>
+            "Default config assets, prompts, and settings will be re-synchronized to defaults, and skills/commands reloaded.\nChat history, session records, project session records, and model configuration are kept and will NOT be deleted.\nAfter confirmation the screen is cleared and returns to the welcome page. Continue?".into(),
+        Msg::SetupConfirmAccept => "Confirm reset".into(),
+        Msg::SetupConfirmCancel => "Cancel".into(),
         Msg::SetupReinitialized { files, skills } =>
             format!("✓ JeikCode environment and configurations re-initialized ({files} file(s) synchronized, {skills} skill(s) reloaded)").into(),
         Msg::CmdSetupSkillsReloaded { count } =>

@@ -388,6 +388,11 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescSessions => "檢視並切換歷史會話".into(),
         Msg::CmdDescInit => "初始化程式碼圖譜".into(),
         Msg::CmdDescSetup => "重新初始化JeikCode".into(),
+        Msg::SetupConfirmTitle => "/setup 重新初始化".into(),
+        Msg::SetupConfirmBody =>
+            "將把預設設定資產、提示詞與設定項重新同步為預設值，並重新載入技能與命令；\n聊天記錄、會話記錄、專案會話記錄、模型設定都會保留，不會刪除。\n確認後將清除畫面並回到歡迎頁。是否繼續？".into(),
+        Msg::SetupConfirmAccept => "確認重設".into(),
+        Msg::SetupConfirmCancel => "取消".into(),
         _ => super::zh_cn::zh_cn(msg),
 
     }

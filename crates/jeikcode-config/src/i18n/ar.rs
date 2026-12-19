@@ -376,6 +376,11 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescSessions => "عرض سجل الجلسات وتبديلها".into(),
         Msg::CmdDescInit => "تهيئة رسم الكود".into(),
         Msg::CmdDescSetup => "إعادة تهيئة JeikCode".into(),
+        Msg::SetupConfirmTitle => "/setup إعادة التهيئة".into(),
+        Msg::SetupConfirmBody =>
+            "ستتم إعادة مزامنة موارد الإعداد الافتراضية والمطالبات والإعدادات إلى القيم الافتراضية، وإعادة تحميل المهارات والأوامر.\nيتم الاحتفاظ بسجل المحادثات وسجلات الجلسات وجلسات المشروع وإعدادات النماذج، ولن يتم حذفها.\nبعد التأكيد سيتم مسح الشاشة والعودة إلى صفحة الترحيب. هل تريد المتابعة؟".into(),
+        Msg::SetupConfirmAccept => "تأكيد إعادة التعيين".into(),
+        Msg::SetupConfirmCancel => "إلغاء".into(),
         _ => super::en::en(msg),
     }
 }

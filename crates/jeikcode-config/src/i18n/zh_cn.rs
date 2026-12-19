@@ -741,6 +741,11 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "".into(),
         Msg::CmdSetupRunning =>
             "正在重新初始化并同步本地配置...".into(),
+        Msg::SetupConfirmTitle => "/setup 重新初始化".into(),
+        Msg::SetupConfirmBody =>
+            "将把默认配置资产、提示词和配置项重新同步为默认值，并重载技能与命令；\n聊天记录、会话记录、项目会话记录、模型配置都会保留，不会删除。\n确认后将清屏并回到欢迎页。是否继续？".into(),
+        Msg::SetupConfirmAccept => "确认重置".into(),
+        Msg::SetupConfirmCancel => "取消".into(),
         Msg::SetupReinitialized { files, skills } =>
             format!("✓ JeikCode 环境与配置已重新初始化（已同步 {files} 个配置文件，已重载 {skills} 个可用技能）").into(),
         Msg::CmdSetupSkillsReloaded { count } =>

@@ -14,6 +14,7 @@ use crate::state::UiState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConfirmPurpose {
     InitCodeGraph,
+    Setup,
 }
 
 pub struct ConfirmModal {
@@ -26,6 +27,11 @@ pub struct ConfirmModal {
 }
 
 impl ConfirmModal {
+    #[cfg(test)]
+    pub fn is_setup_confirm(&self) -> bool {
+        self.purpose == ConfirmPurpose::Setup
+    }
+
     pub fn init_code_graph() -> Self {
         Self {
             title: t(Msg::InitCodeGraphTitle).into_owned(),
@@ -37,10 +43,25 @@ impl ConfirmModal {
         }
     }
 
+    pub fn setup() -> Self {
+        Self {
+            title: t(Msg::SetupConfirmTitle).into_owned(),
+            body: t(Msg::SetupConfirmBody).into_owned(),
+            confirm_label: t(Msg::SetupConfirmAccept).into_owned(),
+            cancel_label: t(Msg::SetupConfirmCancel).into_owned(),
+            selected_confirm: true,
+            purpose: ConfirmPurpose::Setup,
+        }
+    }
+
     fn confirm(&mut self, ctx: &mut LoopCtx, renderer: &mut dyn Renderer) -> ModalAction {
         match self.purpose {
             ConfirmPurpose::InitCodeGraph => {
                 crate::event_loop::start_codegraph_init(ctx, renderer);
+                ModalAction::Close
+            }
+            ConfirmPurpose::Setup => {
+                crate::event_loop::run_setup_reset(ctx, renderer);
                 ModalAction::Close
             }
         }
@@ -199,5 +220,25 @@ impl Modal for NoticeModal {
             attachments: Vec::new(),
         });
         renderer.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_confirm_modal_uses_setup_purpose() {
+        let modal = ConfirmModal::setup();
+        assert!(modal.is_setup_confirm());
+        assert!(modal.selected_confirm);
+        assert!(!modal.title.is_empty() && !modal.body.is_empty());
+        assert!(!modal.confirm_label.is_empty() && !modal.cancel_label.is_empty());
+    }
+
+    #[test]
+    fn init_code_graph_confirm_modal_remains_distinct() {
+        let modal = ConfirmModal::init_code_graph();
+        assert!(!modal.is_setup_confirm());
     }
 }

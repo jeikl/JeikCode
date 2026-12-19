@@ -862,6 +862,14 @@ pub enum Msg<'a> {
     CmdSetupTip,
     /// "Running jeikcode setup..." — shown while setup is in progress.
     CmdSetupRunning,
+    /// `/setup` confirmation modal title.
+    SetupConfirmTitle,
+    /// `/setup` confirmation modal body explaining what will happen.
+    SetupConfirmBody,
+    /// `/setup` confirmation modal primary action label.
+    SetupConfirmAccept,
+    /// `/setup` confirmation modal cancel action label.
+    SetupConfirmCancel,
     /// "✓ JeikCode environment re-initialized ({files} file(s) synchronized, {skills} skill(s) reloaded)"
     SetupReinitialized {
         files: usize,

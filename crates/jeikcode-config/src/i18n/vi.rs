@@ -721,6 +721,11 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
             "".into(),
         Msg::CmdSetupRunning =>
             "Đang đồng bộ cấu hình cục bộ...".into(),
+        Msg::SetupConfirmTitle => "/setup khởi tạo lại".into(),
+        Msg::SetupConfirmBody =>
+            "Tài nguyên cấu hình mặc định, lời nhắc và thiết lập sẽ được đồng bộ lại về mặc định, đồng thời tải lại kỹ năng và lệnh.\nLịch sử trò chuyện, hồ sơ phiên, hồ sơ phiên dự án và cấu hình mô hình được giữ nguyên, không bị xóa.\nSau khi xác nhận, màn hình sẽ xóa và quay về trang chào mừng. Tiếp tục?".into(),
+        Msg::SetupConfirmAccept => "Xác nhận đặt lại".into(),
+        Msg::SetupConfirmCancel => "Hủy".into(),
         Msg::SetupReinitialized { files, skills } =>
             format!("✓ Đã khởi tạo lại môi trường và cấu hình JeikCode (đã đồng bộ {files} tệp, đã tải lại {skills} kỹ năng)").into(),
         Msg::CmdSetupSkillsReloaded { count } =>

@@ -378,6 +378,11 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescSessions => "Voir et changer l'historique des sessions".into(),
         Msg::CmdDescInit => "Initialiser le graphe de code".into(),
         Msg::CmdDescSetup => "Réinitialiser JeikCode".into(),
+        Msg::SetupConfirmTitle => "/setup réinitialiser".into(),
+        Msg::SetupConfirmBody =>
+            "Les ressources de configuration par défaut, les prompts et les réglages seront resynchronisés aux valeurs par défaut, et les compétences/commandes rechargées.\nL'historique des chats, les enregistrements de session, les sessions du projet et la configuration des modèles sont conservés et NE seront PAS supprimés.\nAprès confirmation, l'écran est effacé et revient à la page d'accueil. Continuer ?".into(),
+        Msg::SetupConfirmAccept => "Confirmer la réinitialisation".into(),
+        Msg::SetupConfirmCancel => "Annuler".into(),
         _ => super::en::en(msg),
     }
 }

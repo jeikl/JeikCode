@@ -20500,6 +20500,54 @@ fn escape_runtime_context(value: &str) -> String {
 /// Run the WebUI-parity local command `jeikcode init --force` for `/init`.
 /// Rendered as a non-model `RunCommand` block; its output never enters the
 /// model conversation (unlike `!cmd`, which queues a local-context message).
+/// `/setup` 确认后的实现：同步默认配置资产/提示词/配置项，重载技能与命令，
+/// 但**不**重建 provider/session runtime，保留聊天记录、会话记录、项目会话记录与模型配置；
+/// 完成后清屏回到欢迎页。
+pub(crate) fn run_setup_reset(ctx: &mut LoopCtx, renderer: &mut dyn Renderer) {
+    let config_dir = jeikcode_config::config::Config::config_dir();
+    renderer.render(UiLine::CommandOutput(
+        crate::i18n::t(crate::i18n::Msg::CmdSetupRunning).into_owned(),
+    ));
+    renderer.flush();
+
+    let result = jeikcode_coding::config_sync::apply_all_bundled_assets_quiet(&config_dir, false);
+    match result {
+        Ok(applied_count) => {
+            let _ = jeikcode_coding::config_sync::set_last_seen_version(
+                &config_dir,
+                &jeikcode_coding::config_sync::current_assets_marker(),
+            );
+            let (skills_loaded, _) = reload_plugins(ctx);
+            renderer.render(UiLine::CommandOutput(
+                crate::i18n::t(crate::i18n::Msg::SetupReinitialized {
+                    files: applied_count,
+                    skills: skills_loaded,
+                })
+                .into_owned(),
+            ));
+            renderer.flush();
+            // 回到欢迎页（保持会话/模型配置不变，只重置视图）。
+            let dir_display = crate::platform::collapse_home(&ctx.working_dir.to_string_lossy());
+            renderer.begin_sync();
+            renderer.clear_screen();
+            renderer.reset();
+            renderer.render(UiLine::Welcome {
+                model: ctx.model_name.clone(),
+                working_dir: dir_display,
+            });
+            renderer.flush();
+            renderer.end_sync();
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            renderer.render(UiLine::Error(
+                crate::i18n::t(crate::i18n::Msg::CmdSetupError { error: &msg }).into_owned(),
+            ));
+            renderer.flush();
+        }
+    }
+}
+
 pub(crate) fn start_codegraph_init(ctx: &mut LoopCtx, renderer: &mut dyn Renderer) {
     if ctx.codegraph_init_running {
         return;

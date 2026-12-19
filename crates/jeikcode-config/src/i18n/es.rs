@@ -378,6 +378,11 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescSessions => "Ver y cambiar historial de sesiones".into(),
         Msg::CmdDescInit => "Inicializar el grafo de código".into(),
         Msg::CmdDescSetup => "Reinicializar JeikCode".into(),
+        Msg::SetupConfirmTitle => "/setup reinicializar".into(),
+        Msg::SetupConfirmBody =>
+            "Los recursos de configuración predeterminados, prompts y ajustes se volverán a sincronizar con los valores predeterminados, y se recargarán habilidades y comandos.\nEl historial de chats, los registros de sesión, las sesiones del proyecto y la configuración del modelo se conservan y NO se eliminarán.\nTras confirmar, se limpiará la pantalla y volverás a la página de bienvenida. ¿Continuar?".into(),
+        Msg::SetupConfirmAccept => "Confirmar restablecimiento".into(),
+        Msg::SetupConfirmCancel => "Cancelar".into(),
         _ => super::en::en(msg),
     }
 }

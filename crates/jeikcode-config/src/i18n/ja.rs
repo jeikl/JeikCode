@@ -377,6 +377,11 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescSessions => "履歴セッションを表示・切替".into(),
         Msg::CmdDescInit => "コードグラフを初期化".into(),
         Msg::CmdDescSetup => "JeikCode を再初期化".into(),
+        Msg::SetupConfirmTitle => "/setup 再初期化".into(),
+        Msg::SetupConfirmBody =>
+            "デフォルトの設定アセット・プロンプト・設定項目をデフォルト値に再同期し、スキルとコマンドを再読み込みします。\nチャット履歴、セッション記録、プロジェクトのセッション記録、モデル設定は保持され、削除されません。\n確認後、画面をクリアしてウェルカムページに戻ります。続行しますか？".into(),
+        Msg::SetupConfirmAccept => "リセットを確認".into(),
+        Msg::SetupConfirmCancel => "キャンセル".into(),
         _ => super::en::en(msg),
     }
 }

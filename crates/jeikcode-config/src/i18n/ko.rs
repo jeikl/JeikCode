@@ -374,6 +374,11 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdDescSessions => "세션 기록 보기 및 전환".into(),
         Msg::CmdDescInit => "코드 그래프 초기화".into(),
         Msg::CmdDescSetup => "JeikCode 다시 초기화".into(),
+        Msg::SetupConfirmTitle => "/setup 다시 초기화".into(),
+        Msg::SetupConfirmBody =>
+            "기본 설정 자산, 프롬프트, 설정 항목을 기본값으로 다시 동기화하고 스킬과 명령을 다시 불러옵니다.\n채팅 기록, 세션 기록, 프로젝트 세션 기록, 모델 설정은 보존되며 삭제되지 않습니다.\n확인 후 화면을 지우고 환영 페이지로 돌아갑니다. 계속할까요?".into(),
+        Msg::SetupConfirmAccept => "초기화 확인".into(),
+        Msg::SetupConfirmCancel => "취소".into(),
         _ => super::en::en(msg),
     }
 }

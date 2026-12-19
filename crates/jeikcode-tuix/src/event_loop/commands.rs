@@ -26,6 +26,7 @@ use super::{
     request_context_stats_render, save_and_reload, save_language_and_reload,
     update_config_and_reload, ConfigReloadSelection, LoopCtx, PersistedConfigReload,
 };
+use crate::event_loop::Buffer as InputBuffer;
 use crate::i18n::{t, Msg};
 use crate::modals::{
     DiffViewer, DirPicker, FileViewer, LanguagePicker, Modal, ModelPicker, ProxyPicker,
@@ -1980,37 +1981,24 @@ fn execute_slash_command_impl(
             renderer.flush();
         }
         "setup" => {
-            let config_dir = jeikcode_config::config::Config::config_dir();
-            renderer.render(UiLine::CommandOutput(t(Msg::CmdSetupRunning).into_owned()));
-            renderer.flush();
-
-            let force = arg.trim() == "--force" || arg.trim() == "-f";
-            let result =
-                jeikcode_coding::config_sync::apply_all_bundled_assets_quiet(&config_dir, force);
-            match result {
-                Ok(applied_count) => {
-                    let _ = jeikcode_coding::config_sync::set_last_seen_version(
-                        &config_dir,
-                        &jeikcode_coding::config_sync::current_assets_marker(),
-                    );
-                    let _ = reload_persisted_config(ctx);
-                    let (skills_loaded, _) = super::reload_plugins(ctx);
-                    renderer.render(UiLine::CommandOutput(
-                        t(Msg::SetupReinitialized {
-                            files: applied_count,
-                            skills: skills_loaded,
-                        })
-                        .into_owned(),
-                    ));
+            // 二次确认后再执行（/setup --yes 可直接确认，供脚本/测试使用）。
+            if arg.trim() == "--yes" || arg.trim() == "-y" {
+                super::run_setup_reset(ctx, renderer);
+            } else if matches!(state.phase, crate::state::UiPhase::Idle) {
+                *active_modal = Some(Box::new(crate::modals::ConfirmModal::setup()));
+                let blank_buf = InputBuffer::new();
+                if let Some(modal) = active_modal.as_ref() {
+                    modal.draw(&blank_buf, state, ctx, renderer);
                 }
-                Err(e) => {
-                    let msg = e.to_string();
-                    renderer.render(UiLine::Error(
-                        t(Msg::CmdSetupError { error: &msg }).into_owned(),
-                    ));
-                }
+            } else {
+                renderer.render(UiLine::Error(
+                    t(Msg::CmdSetupError {
+                        error: "请等待当前回合结束后再执行 /setup",
+                    })
+                    .into_owned(),
+                ));
+                renderer.flush();
             }
-            renderer.flush();
         }
         "reload" => {
             match reload_persisted_config(ctx) {
