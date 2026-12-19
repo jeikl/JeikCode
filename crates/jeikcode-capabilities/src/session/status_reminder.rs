@@ -507,6 +507,7 @@ mod tests {
                 hard_limit_secs: 3600,
                 started_at_ms: 1_700_000_000_000,
                 pty: false,
+                input_owner: None,
             },
         );
         assert!(line.contains("task_id=bg-task-42"), "{line}");

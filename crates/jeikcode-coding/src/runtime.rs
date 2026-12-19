@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use jeikcode_capabilities::session::snapshot::SnapshotPersistenceStatus;
 use jeikcode_capabilities::session::{
-    DisplayAnchor, PendingPermission, PresentationEntry, RewindPoint, RewindTransactionReceipt,
-    SessionLease, SessionStoreError, TurnStat,
+    ContextBreakdownStats, DisplayAnchor, PendingPermission, PresentationEntry, RewindPoint,
+    RewindTransactionReceipt, SessionLease, SessionStoreError, SessionTelemetry,
+    TurnOutputBreakdown, TurnStat,
 };
 #[cfg(test)]
 use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
@@ -421,6 +422,211 @@ pub struct RuntimeTurnStats {
     pub duration: std::time::Duration,
     pub turn_count: usize,
     pub tool_call_count: usize,
+}
+
+fn estimate_stream_output_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    ((text.chars().count() as f64) / 3.5).ceil().max(1.0) as usize
+}
+
+/// Mirrors the WebUI live output-bucket accumulator server-side so TUI, WebUI and
+/// cold starts share the same settled `tool / body / reasoning` numbers.
+#[derive(Default)]
+struct RuntimeOutputAccumulator {
+    round_reasoning: usize,
+    round_tool: usize,
+    round_body: usize,
+    turn_id: u64,
+    reasoning: usize,
+    tool: usize,
+    body: usize,
+    turn_output: usize,
+    turn_billable: usize,
+    last_request_id: Option<u64>,
+}
+
+impl RuntimeOutputAccumulator {
+    fn begin_round(&mut self) {
+        self.round_reasoning = 0;
+        self.round_tool = 0;
+        self.round_body = 0;
+    }
+
+    fn observe_text(&mut self, text: &str) {
+        self.round_body = self
+            .round_body
+            .saturating_add(estimate_stream_output_tokens(text));
+    }
+
+    fn observe_reasoning(&mut self, text: &str) {
+        self.round_reasoning = self
+            .round_reasoning
+            .saturating_add(estimate_stream_output_tokens(text));
+    }
+
+    fn observe_tool(&mut self, arguments: &str) {
+        self.round_tool = self
+            .round_tool
+            .saturating_add(estimate_stream_output_tokens(arguments));
+    }
+
+    fn snapshot(&self) -> TurnOutputBreakdown {
+        TurnOutputBreakdown {
+            turn_id: self.turn_id,
+            turn_output: self.turn_output,
+            turn_billable: self.turn_billable,
+            tool: self.tool,
+            body: self.body,
+            reasoning: self.reasoning,
+        }
+    }
+
+    fn settle(&mut self, meta: &MessageMeta) -> TurnOutputBreakdown {
+        if meta.request_id != 0 && self.last_request_id == Some(meta.request_id) {
+            return self.snapshot();
+        }
+        if meta.turn_id != 0 && self.turn_id != meta.turn_id {
+            self.turn_id = meta.turn_id;
+            self.reasoning = 0;
+            self.tool = 0;
+            self.body = 0;
+            self.turn_output = 0;
+            self.turn_billable = 0;
+        } else if self.turn_id == 0 {
+            self.turn_id = meta.turn_id;
+        }
+
+        let completion = meta.tokens.completion as usize;
+        let round_sum = self
+            .round_reasoning
+            .saturating_add(self.round_tool)
+            .saturating_add(self.round_body);
+        let (final_reasoning, final_tool, final_body) = if completion > 0 {
+            if round_sum > 0 {
+                let reasoning = ((self.round_reasoning as f64 * completion as f64)
+                    / round_sum as f64)
+                    .round() as usize;
+                let tool = ((self.round_tool as f64 * completion as f64) / round_sum as f64).round()
+                    as usize;
+                let body = completion.saturating_sub(reasoning).saturating_sub(tool);
+                (reasoning, tool, body)
+            } else {
+                (0, 0, completion)
+            }
+        } else {
+            (self.round_reasoning, self.round_tool, self.round_body)
+        };
+        self.reasoning = self.reasoning.saturating_add(final_reasoning);
+        self.tool = self.tool.saturating_add(final_tool);
+        self.body = self.body.saturating_add(final_body);
+
+        let settled_output = if completion > 0 {
+            completion
+        } else {
+            round_sum
+        };
+        self.turn_output = self.turn_output.saturating_add(settled_output);
+        let prompt = meta.tokens.prompt as usize;
+        let cached = (meta.tokens.cached as usize).min(prompt);
+        let settled_billable = settled_output.saturating_add(prompt.saturating_sub(cached));
+        self.turn_billable = self.turn_billable.saturating_add(settled_billable);
+        if meta.request_id != 0 {
+            self.last_request_id = Some(meta.request_id);
+        }
+        self.begin_round();
+        self.snapshot()
+    }
+}
+
+fn publish_telemetry_usage_view(session_id: &str, telemetry: &SessionTelemetry) {
+    let patch = telemetry.view_usage_patch();
+    if patch.as_object().is_some_and(|object| !object.is_empty()) {
+        jeikcode_capabilities::session::view::global().merge_usage(session_id, patch);
+    }
+}
+
+fn persist_runtime_telemetry(
+    resources: Option<&RuntimeResources>,
+    update: impl FnOnce(&mut SessionTelemetry),
+) {
+    let Some(binding) = resources.and_then(|runtime| runtime.parts.session.as_ref()) else {
+        return;
+    };
+    if let Ok(telemetry) = binding.manager.update_telemetry(&binding.id, update) {
+        publish_telemetry_usage_view(&binding.id, &telemetry);
+    }
+}
+
+fn observe_runtime_telemetry(
+    event: &AgentEvent,
+    resources: Option<&RuntimeResources>,
+    output: &mut RuntimeOutputAccumulator,
+) {
+    match event {
+        AgentEvent::AssistantMessage { .. } => output.begin_round(),
+        AgentEvent::TextDelta(text) => output.observe_text(text),
+        AgentEvent::Reasoning(text) => output.observe_reasoning(text),
+        AgentEvent::ToolStarted { call } => output.observe_tool(&call.arguments),
+        AgentEvent::Usage(meta) => {
+            let turn_output = output.settle(meta);
+            let breakdown = resources
+                .and_then(|runtime| runtime.parts.context_breakdown_hook())
+                .and_then(|hook| hook.latest())
+                .map(|estimate| {
+                    let normalized =
+                        crate::context::normalize_breakdown(estimate, meta.used_tokens as usize);
+                    ContextBreakdownStats {
+                        prompt: normalized.prompt,
+                        system_prompt: normalized.system_prompt,
+                        user_prompt: normalized.user_prompt,
+                        tool_defs: normalized.tool_defs,
+                        user_request: normalized.user_request,
+                        model_output: normalized.model_output,
+                        tool_result: normalized.tool_result,
+                        cold_summary: normalized.cold_summary,
+                        other: normalized.other,
+                        request_id: Some(meta.request_id),
+                        turn_id: meta.turn_id,
+                    }
+                });
+            persist_runtime_telemetry(resources, |telemetry| {
+                telemetry.prompt = meta.tokens.prompt as usize;
+                telemetry.completion = meta.tokens.completion as usize;
+                telemetry.cached = meta.tokens.cached as usize;
+                telemetry.ctx_window = meta.ctx_window as usize;
+                telemetry.turn_id = meta.turn_id;
+                telemetry.request_id = Some(meta.request_id);
+                telemetry.ttft_ms = meta.ttft_ms;
+                telemetry.output_tps = meta.output_tps;
+                telemetry.compacted_context_tokens = None;
+                if let Some(breakdown) = breakdown {
+                    telemetry.context_breakdown = Some(breakdown);
+                }
+                telemetry.turn_output = Some(turn_output);
+            });
+        }
+        AgentEvent::Compacted {
+            committed: true,
+            estimated_tokens_after,
+            ..
+        } => {
+            let Some(after) = *estimated_tokens_after else {
+                return;
+            };
+            if let Some(binding) = resources.and_then(|runtime| runtime.parts.session.as_ref()) {
+                let _ = binding.manager.update_meta(&binding.id, |meta| {
+                    meta.compacted_context_tokens = Some(after as u64);
+                });
+            }
+            persist_runtime_telemetry(resources, |telemetry| {
+                telemetry.compacted_context_tokens = Some(after as u64);
+                telemetry.context_breakdown = None;
+            });
+        }
+        _ => {}
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2995,6 +3201,7 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
         let mut last_coord_turn_live: Option<bool> = None;
         let mut turn_stats = RuntimeTurnStats::default();
+        let mut output_accumulator = RuntimeOutputAccumulator::default();
         let mut turn_started_at: Option<std::time::Instant> = None;
         let mut turn_paused_since: Option<std::time::Instant> = None;
         let mut turn_paused_total = std::time::Duration::ZERO;
@@ -6215,6 +6422,11 @@ fn spawn_runtime_owner_with_optional_agent(
                                     .send(CodingRuntimeEvent::ControllerWarning(warning));
                             }
                         }
+                        observe_runtime_telemetry(
+                            &event,
+                            resources.as_ref(),
+                            &mut output_accumulator,
+                        );
                         let event = handle_compaction_event(
                             event,
                             &mut compactions,
@@ -8152,6 +8364,19 @@ fn persist_runtime_undo(
                 NativePersistenceError::from(error)
             }
         })?;
+    let _ = binding.manager.update_telemetry(&binding.id, |telemetry| {
+        telemetry.prompt = 0;
+        telemetry.completion = 0;
+        telemetry.cached = 0;
+        telemetry.ctx_window = 0;
+        telemetry.turn_id = 0;
+        telemetry.request_id = None;
+        telemetry.ttft_ms = None;
+        telemetry.output_tps = None;
+        telemetry.context_breakdown = None;
+        telemetry.turn_output = None;
+        telemetry.compacted_context_tokens = None;
+    });
     jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(
         &binding.id,
         &snapshot.messages,
@@ -16431,5 +16656,67 @@ anchored summary
             assert_eq!(finished_turn, Some(1));
             handle.shutdown().await.unwrap();
         }
+    }
+
+    #[test]
+    fn output_accumulator_scales_round_buckets_and_accumulates_turn() {
+        let mut acc = RuntimeOutputAccumulator::default();
+        acc.begin_round();
+        acc.observe_reasoning(&"think ".repeat(20));
+        acc.observe_tool("{\"path\":\"README.md\"}");
+        acc.observe_text(&"answer ".repeat(40));
+        let first = acc.settle(&MessageMeta {
+            tokens: jeikcode_kernel::stream::TokenUsage {
+                prompt: 1_000,
+                completion: 100,
+                cached: 600,
+            },
+            used_tokens: 1_000,
+            ctx_window: 8_192,
+            turn_id: 7,
+            request_id: 1,
+            ..Default::default()
+        });
+        assert_eq!(first.turn_id, 7);
+        assert_eq!(first.turn_output, 100);
+        assert!(first.tool <= 10, "tiny tool args scale down proportionally");
+        assert_eq!(first.reasoning + first.tool + first.body, 100);
+        assert_eq!(first.turn_billable, 100 + (1_000 - 600));
+
+        acc.begin_round();
+        acc.observe_text("done");
+        let second = acc.settle(&MessageMeta {
+            tokens: jeikcode_kernel::stream::TokenUsage {
+                prompt: 1_050,
+                completion: 20,
+                cached: 1_000,
+            },
+            used_tokens: 1_050,
+            ctx_window: 8_192,
+            turn_id: 7,
+            request_id: 2,
+            ..Default::default()
+        });
+        assert_eq!(second.turn_id, 7);
+        assert_eq!(second.turn_output, 120);
+        assert_eq!(second.turn_billable, 100 + 400 + 20 + 50);
+
+        acc.begin_round();
+        acc.observe_text("next turn");
+        let next = acc.settle(&MessageMeta {
+            tokens: jeikcode_kernel::stream::TokenUsage {
+                prompt: 2_000,
+                completion: 10,
+                cached: 0,
+            },
+            used_tokens: 2_000,
+            ctx_window: 8_192,
+            turn_id: 8,
+            request_id: 3,
+            ..Default::default()
+        });
+        assert_eq!(next.turn_id, 8);
+        assert_eq!(next.turn_output, 10);
+        assert_eq!(next.turn_billable, 2_010);
     }
 }

@@ -2174,6 +2174,10 @@ export interface SessionTokenUsage {
   turn_billable?: number;
   /** 上述本轮累计值所属的 kernel turn id。 */
   turn_id?: number;
+  /** 本轮输出三桶估算（与实时流结算同口径，刷新/跨实例直接恢复）。 */
+  turn_reasoning?: number;
+  turn_tool?: number;
+  turn_body?: number;
   /** 最近一次请求的输入构成（可选，mock / 新 daemon 可提供以在刷新后直接展示）。 */
   context_breakdown?: {
     prompt: number;
@@ -6402,4 +6406,3 @@ export async function watchSessionView(
     await new Promise((resolve) => setTimeout(resolve, sawAny ? 400 : 200));
   }
 }
-

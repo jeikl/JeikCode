@@ -1631,6 +1631,38 @@ impl UiState {
         }
     }
 
+    /// Restore `/context` composition and output occupancy from the persisted
+    /// session telemetry sidecar written by the active runtime instance.
+    pub fn restore_telemetry_context(
+        &mut self,
+        telemetry: &jeikcode_capabilities::session::SessionTelemetry,
+    ) {
+        let snap = self
+            .last_context
+            .get_or_insert_with(ContextSnapshot::default);
+        if let Some(compacted) = telemetry.compacted_context_tokens {
+            let used = compacted as usize;
+            snap.used_tokens = Some(used);
+            snap.sent_tokens = used
+                .saturating_sub(snap.system_tokens)
+                .saturating_sub(snap.tool_defs_tokens);
+        } else if let Some(breakdown) = telemetry.context_breakdown.as_ref() {
+            let prompt = breakdown.prompt;
+            snap.system_tokens = breakdown.system_prompt;
+            snap.tool_defs_tokens = breakdown.tool_defs;
+            snap.cold_zone_tokens = breakdown.cold_summary;
+            snap.sent_tokens = prompt
+                .saturating_sub(breakdown.system_prompt)
+                .saturating_sub(breakdown.tool_defs);
+            snap.used_tokens = Some(prompt);
+        } else if telemetry.prompt > 0 {
+            snap.used_tokens = Some(telemetry.prompt);
+        }
+        if telemetry.ctx_window > 0 {
+            snap.ctx_window = telemetry.ctx_window;
+        }
+    }
+
     /// Project the committed `/compact` result into the context gauge without
     /// migrating the legacy `/context` command protocol in this slice.
     pub fn on_compaction_committed(&mut self, used_tokens: usize) {

@@ -1937,6 +1937,13 @@ export function Chat({
       lastPrompt: prompt,
       providerReportsCache: cached > 0 && !usage.cached_estimated,
     };
+    const outputBucketsKnown =
+      usage.turn_reasoning != null || usage.turn_tool != null || usage.turn_body != null;
+    const turnOutput = usage.turn_output ?? 0;
+    const reasoning = usage.turn_reasoning ?? 0;
+    const tool = usage.turn_tool ?? 0;
+    const body =
+      usage.turn_body ?? Math.max(0, turnOutput - reasoning - tool);
     applyTokenUsage({
       prompt,
       completion,
@@ -1950,6 +1957,7 @@ export function Chat({
             ...(usage.turn_id != null ? { turn_id: usage.turn_id } : {}),
           }
         : { reasoning: 0 }),
+      ...(outputBucketsKnown ? { reasoning, tool, body } : {}),
     }, cacheState, true);
   };
 
@@ -2696,6 +2704,7 @@ export function Chat({
         config: number;
         interactive: number;
         activity: number;
+        usage: number;
       }
     >
   >(new Map());
@@ -2825,6 +2834,22 @@ export function Chat({
     }
   }
 
+  function applyAuthoritySessionUsage(sid: string, value: unknown) {
+    if (!value || typeof value !== 'object') return;
+    const raw = value as Partial<SessionTokenUsage> & Record<string, unknown>;
+    if (
+      typeof raw.prompt !== 'number' ||
+      typeof raw.completion !== 'number' ||
+      typeof raw.total !== 'number'
+    ) {
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, 'context_breakdown') && !raw.context_breakdown) {
+      rememberContextBreakdown(sid, null);
+    }
+    applySessionTokens(sid, messageCacheRef.current.get(sid) ?? [], raw as SessionTokenUsage);
+  }
+
   function applyAuthorityFrame(sid: string, frame: SessionViewFrame, forceSections = false) {
     const result =
       frame.type === 'view_snapshot'
@@ -2855,7 +2880,7 @@ export function Chat({
     }
     const applied = viewAppliedSectionsRef.current.get(sid);
     const needs = (
-      section: 'todos' | 'tasks' | 'steers' | 'config' | 'interactive' | 'activity',
+      section: 'todos' | 'tasks' | 'steers' | 'config' | 'interactive' | 'activity' | 'usage',
     ): boolean => {
       if (!applied || applied.boot !== snap.boot_id) return true;
       return snap[section].revision > applied[section];
@@ -2907,6 +2932,9 @@ export function Chat({
         }
       }
     }
+    if (needs('usage')) {
+      applyAuthoritySessionUsage(sid, snap.usage.value);
+    }
     viewAppliedSectionsRef.current.set(sid, {
       boot: snap.boot_id,
       todos: snap.todos.revision,
@@ -2915,6 +2943,7 @@ export function Chat({
       config: snap.config.revision,
       interactive: snap.interactive.revision,
       activity: snap.activity.revision,
+      usage: snap.usage.revision,
     });
   }
 

@@ -213,6 +213,19 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
     // 回溯 /undo 提交主快照后，立即校准并清理在飞与落盘预压缩侧文件，杜绝幽灵复活。
     {
         let sid = session.lease.id().to_string();
+        let _ = session.manager.update_telemetry(&sid, |telemetry| {
+            telemetry.prompt = 0;
+            telemetry.completion = 0;
+            telemetry.cached = 0;
+            telemetry.ctx_window = 0;
+            telemetry.turn_id = 0;
+            telemetry.request_id = None;
+            telemetry.ttft_ms = None;
+            telemetry.output_tps = None;
+            telemetry.context_breakdown = None;
+            telemetry.turn_output = None;
+            telemetry.compacted_context_tokens = None;
+        });
         jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(
             &sid,
             &undo.snapshot.messages,
@@ -437,6 +450,7 @@ async fn exec_native_compact(
     let mut revision = None;
     if compacted.outcome.committed {
         let mgr_root = session.manager.root().to_path_buf();
+        let after_tokens = compacted.outcome.estimated_tokens_after as u64;
         // 先用压缩前的完整会话把 v4 显示日志补齐，再改写 snapshot 并追加压缩边界。
         // 否则一旦此前 `/undo` 或编辑使 display.jsonl 失效，`append_display_notice`
         // 会返回 `None`，压缩成功标记就退化成仅发起端可见的本地瞬态提示。
@@ -445,7 +459,7 @@ async fn exec_native_compact(
             session,
             compacted.messages,
             compacted.mutation,
-            compacted.outcome.estimated_tokens_after as u64,
+            after_tokens,
         )?;
         // 断电幂等顺序：主快照安全落盘提交后再删预压缩侧文件。
         if compacted.consumed_precompute {
@@ -461,6 +475,15 @@ async fn exec_native_compact(
         );
         notice_text = Some(mark.clone());
         let mgr = NativeSessionManager::with_root(mgr_root);
+        if let Ok(telemetry) = mgr.update_telemetry(&sid_for_notice, |telemetry| {
+            telemetry.compacted_context_tokens = Some(after_tokens);
+            telemetry.context_breakdown = None;
+        }) {
+            let patch = telemetry.view_usage_patch();
+            if patch.as_object().is_some_and(|object| !object.is_empty()) {
+                jeikcode_capabilities::session::view::global().merge_usage(&sid_for_notice, patch);
+            }
+        }
         revision = mgr
             .load_snapshot(&sid_for_notice)
             .ok()

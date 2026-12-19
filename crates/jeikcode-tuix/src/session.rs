@@ -109,6 +109,9 @@ pub struct TuiSession {
     pub user_renamed: bool,
     pub ai_named: bool,
     pub turn_stats: Vec<TurnStat>,
+    /// Cached post-compaction prompt occupancy from `SessionMeta`, so cold
+    /// resume / session-picker replay shows the compacted gauge immediately.
+    pub compacted_context_tokens: Option<usize>,
 }
 
 impl TuiSession {
@@ -127,6 +130,7 @@ impl TuiSession {
             user_renamed: false,
             ai_named: false,
             turn_stats: Vec::new(),
+            compacted_context_tokens: None,
         }
     }
 
@@ -209,6 +213,10 @@ impl TuiSession {
             user_renamed: view.meta.user_renamed,
             ai_named: view.meta.ai_named,
             turn_stats: view.meta.turn_stats.into_iter().map(Into::into).collect(),
+            compacted_context_tokens: view
+                .meta
+                .compacted_context_tokens
+                .map(|tokens| tokens as usize),
         })
     }
 

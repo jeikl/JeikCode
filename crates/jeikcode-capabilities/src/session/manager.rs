@@ -36,6 +36,7 @@ pub const MAX_SESSION_ID_BYTES: usize = 128;
 pub const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REWIND_TRANSACTION_BYTES: usize = MAX_SNAPSHOT_BYTES + MAX_META_BYTES;
+const MAX_TELEMETRY_BYTES: usize = 256 * 1024;
 const INFLIGHT_SNAPSHOT_VERSION: u32 = 1;
 pub const MAX_LEGACY_SESSION_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -760,6 +761,142 @@ pub struct TurnStat {
     pub stop_reason: Option<String>,
 }
 
+/// Persisted per-request input composition, aligned to the authoritative prompt
+/// token count. Mirrors `jeikcode_coding::context::ContextBreakdown` so TUI,
+/// WebUI and cold starts read the same snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBreakdownStats {
+    #[serde(default)]
+    pub prompt: usize,
+    #[serde(default)]
+    pub system_prompt: usize,
+    #[serde(default)]
+    pub user_prompt: usize,
+    #[serde(default)]
+    pub tool_defs: usize,
+    #[serde(default)]
+    pub user_request: usize,
+    #[serde(default)]
+    pub model_output: usize,
+    #[serde(default)]
+    pub tool_result: usize,
+    #[serde(default)]
+    pub cold_summary: usize,
+    #[serde(default)]
+    pub other: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
+    #[serde(default)]
+    pub turn_id: u64,
+}
+
+/// Persisted per-turn output bucket estimates (authoritative completion scaled),
+/// shared across TUI/WebUI instances and cold starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnOutputBreakdown {
+    #[serde(default)]
+    pub turn_id: u64,
+    #[serde(default)]
+    pub turn_output: usize,
+    #[serde(default)]
+    pub turn_billable: usize,
+    #[serde(default)]
+    pub tool: usize,
+    #[serde(default)]
+    pub body: usize,
+    #[serde(default)]
+    pub reasoning: usize,
+}
+
+/// Session-level durable telemetry sidecar (`<id>.telemetry.json`) shared by all
+/// instances. Only the active `SessionLease` owner writes it; readers overlay it
+/// over persisted turn/snapshot usage for refresh and cold start.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionTelemetry {
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub prompt: usize,
+    #[serde(default)]
+    pub completion: usize,
+    #[serde(default)]
+    pub cached: usize,
+    #[serde(default)]
+    pub ctx_window: usize,
+    #[serde(default)]
+    pub turn_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_breakdown: Option<ContextBreakdownStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_output: Option<TurnOutputBreakdown>,
+    /// Mirrors a committed compaction occupancy until the next real usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_context_tokens: Option<u64>,
+}
+
+impl SessionTelemetry {
+    /// Canonical `usage` section patch broadcast to TUI/WebUI session-view
+    /// subscribers. Field names match `SessionTokenUsage` so both cold-load and
+    /// live-delta paths feed one client parser.
+    pub fn view_usage_patch(&self) -> serde_json::Value {
+        let mut patch = serde_json::Map::new();
+        if let Some(compacted) = self.compacted_context_tokens {
+            let prompt = compacted as usize;
+            patch.insert("prompt".into(), serde_json::json!(prompt));
+            patch.insert("completion".into(), serde_json::json!(0));
+            patch.insert("total".into(), serde_json::json!(prompt));
+            patch.insert("cached".into(), serde_json::json!(0));
+            patch.insert("cached_estimated".into(), serde_json::json!(false));
+            patch.insert("context_breakdown".into(), serde_json::Value::Null);
+        } else if self.prompt > 0 || self.completion > 0 {
+            let total = self.prompt.saturating_add(self.completion);
+            patch.insert("prompt".into(), serde_json::json!(self.prompt));
+            patch.insert("completion".into(), serde_json::json!(self.completion));
+            patch.insert("total".into(), serde_json::json!(total));
+            patch.insert("cached".into(), serde_json::json!(self.cached));
+            patch.insert("cached_estimated".into(), serde_json::json!(false));
+            if self.ctx_window > 0 {
+                patch.insert("ctx_window".into(), serde_json::json!(self.ctx_window));
+            }
+            if let Some(breakdown) = self.context_breakdown.as_ref() {
+                patch.insert("context_breakdown".into(), serde_json::json!(breakdown));
+            }
+        }
+        if let Some(turn_output) = self.turn_output.as_ref() {
+            patch.insert(
+                "turn_output".into(),
+                serde_json::json!(turn_output.turn_output),
+            );
+            patch.insert(
+                "turn_billable".into(),
+                serde_json::json!(turn_output.turn_billable),
+            );
+            patch.insert("turn_id".into(), serde_json::json!(turn_output.turn_id));
+            patch.insert(
+                "turn_reasoning".into(),
+                serde_json::json!(turn_output.reasoning),
+            );
+            patch.insert("turn_tool".into(), serde_json::json!(turn_output.tool));
+            patch.insert("turn_body".into(), serde_json::json!(turn_output.body));
+        }
+        if let Some(ttft) = self.ttft_ms {
+            patch.insert("ttft_ms".into(), serde_json::json!(ttft));
+        }
+        if let Some(tps) = self.output_tps {
+            patch.insert("output_tps".into(), serde_json::json!(tps));
+        }
+        serde_json::Value::Object(patch)
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1188,6 +1325,36 @@ impl SessionManager {
     /// 预压缩暂存侧文件路径：`<root>/<id>.precompact.json`（与 `<id>.snapshot` 平级）。
     pub fn precompact_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.path_for(id, "precompact.json")
+    }
+
+    /// `<root>/<id>.telemetry.json` — durable usage/breakdown/output telemetry
+    /// shared by every TUI/WebUI instance and restored on refresh/cold start.
+    pub fn telemetry_path(&self, id: &str) -> SessionResult<PathBuf> {
+        self.path_for(id, "telemetry.json")
+    }
+
+    pub fn read_telemetry(&self, id: &str) -> SessionResult<Option<SessionTelemetry>> {
+        let path = self.telemetry_path(id)?;
+        read_json_optional_bounded(&path, "session telemetry", MAX_TELEMETRY_BYTES)
+    }
+
+    /// Atomically read-modify-write the telemetry sidecar under the meta lock.
+    /// Returns the saved snapshot (including the incremented monotonic `rev`).
+    pub fn update_telemetry(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut SessionTelemetry),
+    ) -> SessionResult<SessionTelemetry> {
+        self.with_meta_lock(id, || {
+            let mut telemetry = self.read_telemetry(id)?.unwrap_or_default();
+            update(&mut telemetry);
+            telemetry.rev = telemetry.rev.saturating_add(1);
+            telemetry.updated_at_ms = u64::try_from(crate::session::now_ms().max(0)).unwrap_or(0);
+            let bytes =
+                serialize_pretty_bounded(&telemetry, "session telemetry", MAX_TELEMETRY_BYTES)?;
+            atomic_write(&self.telemetry_path(id)?, &bytes)?;
+            Ok(telemetry)
+        })
     }
 
     pub fn trace_path(&self, id: &str) -> SessionResult<PathBuf> {
@@ -3880,6 +4047,7 @@ impl SessionManager {
             self.pending_permission_path(id)?,
             self.precompact_path(id)?,
             self.tasks_ledger_path(id)?,
+            self.telemetry_path(id)?,
         ];
         #[cfg(feature = "provider")]
         targets.push(self.session_request_path(id)?);
@@ -9728,5 +9896,65 @@ mod tests {
         assert!(forked.snapshot.messages[1]
             .text
             .contains("Current session ID: hop-3-id — keep clean"));
+    }
+
+    #[test]
+    fn telemetry_sidecar_round_trips_with_monotonic_rev() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_root(dir.path());
+        assert_eq!(manager.read_telemetry("s1").unwrap(), None);
+
+        let first = manager
+            .update_telemetry("s1", |telemetry| {
+                telemetry.prompt = 659_934;
+                telemetry.completion = 382;
+                telemetry.cached = 659_584;
+                telemetry.ctx_window = 1_048_576;
+                telemetry.turn_id = 188;
+                telemetry.request_id = Some(1193);
+                telemetry.context_breakdown = Some(ContextBreakdownStats {
+                    prompt: 659_934,
+                    system_prompt: 3_019,
+                    user_prompt: 2_720,
+                    tool_defs: 3_997,
+                    user_request: 16_664,
+                    model_output: 107_890,
+                    tool_result: 139_876,
+                    cold_summary: 5_435,
+                    other: 333,
+                    request_id: Some(1193),
+                    turn_id: 188,
+                });
+                telemetry.turn_output = Some(TurnOutputBreakdown {
+                    turn_id: 188,
+                    turn_output: 349,
+                    turn_billable: 2_352,
+                    tool: 148,
+                    body: 201,
+                    reasoning: 0,
+                });
+            })
+            .unwrap();
+        assert_eq!(first.rev, 1);
+        assert!(first.updated_at_ms > 0);
+
+        let loaded = manager.read_telemetry("s1").unwrap().unwrap();
+        assert_eq!(loaded, first);
+        let patch = loaded.view_usage_patch();
+        assert_eq!(patch["prompt"], 659_934);
+        assert_eq!(patch["turn_output"], 349);
+        assert_eq!(patch["turn_tool"], 148);
+        assert_eq!(patch["context_breakdown"]["system_prompt"], 3_019);
+
+        let second = manager
+            .update_telemetry("s1", |telemetry| {
+                telemetry.compacted_context_tokens = Some(66_400);
+                telemetry.context_breakdown = None;
+            })
+            .unwrap();
+        assert_eq!(second.rev, 2);
+        let patch = second.view_usage_patch();
+        assert_eq!(patch["prompt"], 66_400);
+        assert!(patch["context_breakdown"].is_null());
     }
 }

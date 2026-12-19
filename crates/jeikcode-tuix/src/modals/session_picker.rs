@@ -1004,13 +1004,34 @@ pub(crate) fn replay_session(
     // the gauge to THIS session and never leaves the previous session's count on
     // screen; `restore_context` no-ops only when there's nothing to show or clear.
     let (used, window) = session
-        .turn_stats
-        .iter()
-        .rev()
-        .find(|stat| stat.position_valid)
-        .map(|s| (s.used_tokens, s.ctx_window))
+        .compacted_context_tokens
+        .map(|tokens| {
+            let window = session
+                .turn_stats
+                .iter()
+                .rev()
+                .find(|stat| stat.position_valid)
+                .map(|s| s.ctx_window)
+                .unwrap_or(0);
+            (tokens, window)
+        })
+        .or_else(|| {
+            session
+                .turn_stats
+                .iter()
+                .rev()
+                .find(|stat| stat.position_valid)
+                .map(|s| (s.used_tokens, s.ctx_window))
+        })
         .unwrap_or((0, 0));
     state.restore_context(used, window);
+    if let Some(manager) =
+        jeikcode_capabilities::session::SessionManager::find_manager_for_session(&session.id)
+    {
+        if let Ok(Some(telemetry)) = manager.read_telemetry(&session.id) {
+            state.restore_telemetry_context(&telemetry);
+        }
+    }
 
     // The persistent todo panel + id→title cache were seeded BEFORE the render
     // loop (so rebuilt batch children could enrich `todo update #N` titles); no

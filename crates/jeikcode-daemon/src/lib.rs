@@ -3524,6 +3524,16 @@ pub struct SessionTokenUsage {
     /// 上述本轮累计值所属的 kernel turn id（用于客户端判定新 turn 重置）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<u64>,
+    /// 最近一次请求的输入构成（冷启动/刷新直接从 telemetry sidecar 恢复）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_breakdown: Option<jeikcode_capabilities::session::ContextBreakdownStats>,
+    /// 本轮输出三桶估算（与实时流结算同口径，跨实例持久化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_reasoning: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_tool: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_body: Option<usize>,
 }
 
 fn estimate_prefix_cached_tokens(current_prompt: usize, previous_prompt: usize) -> usize {
@@ -3624,7 +3634,97 @@ fn footer_from_last_request(
         turn_output: None,
         turn_billable: None,
         turn_id: None,
+        context_breakdown: None,
+        turn_reasoning: None,
+        turn_tool: None,
+        turn_body: None,
     }
+}
+
+/// Explicit edit / undo / rewind rewrote the context: drop the stale telemetry
+/// snapshot so cold reads cannot resurrect the previous branch's breakdown or
+/// output buckets before the next real model request.
+fn clear_session_telemetry_on_mutation(manager: &NativeSessionManager, session_id: &str) {
+    let _ = manager.update_telemetry(session_id, |telemetry| {
+        telemetry.prompt = 0;
+        telemetry.completion = 0;
+        telemetry.cached = 0;
+        telemetry.ctx_window = 0;
+        telemetry.turn_id = 0;
+        telemetry.request_id = None;
+        telemetry.ttft_ms = None;
+        telemetry.output_tps = None;
+        telemetry.context_breakdown = None;
+        telemetry.turn_output = None;
+        telemetry.compacted_context_tokens = None;
+    });
+}
+
+/// Overlay durable session telemetry (latest request usage, context breakdown,
+/// and turn output buckets) onto the snapshot/meta-derived footer usage. This is
+/// the same data every TUI/WebUI instance reads after refresh or cold start.
+fn overlay_session_telemetry(
+    usage: Option<SessionTokenUsage>,
+    telemetry: Option<&jeikcode_capabilities::session::SessionTelemetry>,
+    meta_compacted_tokens: Option<u64>,
+) -> Option<SessionTokenUsage> {
+    let Some(telemetry) = telemetry else {
+        return usage;
+    };
+    // A compaction projection only applies while the authoritative meta still
+    // carries the same value (undo/edit clears meta first and must not resurrect
+    // a stale telemetry compacted number).
+    let telemetry_compacted = telemetry
+        .compacted_context_tokens
+        .filter(|tokens| meta_compacted_tokens == Some(*tokens));
+    let has_usage =
+        telemetry_compacted.is_some() || telemetry.prompt > 0 || telemetry.completion > 0;
+    let mut output = match usage {
+        Some(usage) => usage,
+        None if has_usage || telemetry.turn_output.is_some() => {
+            footer_from_last_request(0, 0, 0, None, false, None, None)
+        }
+        None => return None,
+    };
+    if let Some(compacted) = telemetry_compacted {
+        let prompt = usize::try_from(compacted).unwrap_or(usize::MAX);
+        output.prompt = prompt;
+        output.completion = 0;
+        output.total = prompt;
+        output.cached = 0;
+        output.cached_estimated = false;
+        output.context_breakdown = None;
+        if telemetry.ctx_window > 0 {
+            output.ctx_window = Some(telemetry.ctx_window);
+        }
+    } else if telemetry.prompt > 0 || telemetry.completion > 0 {
+        let prompt = telemetry.prompt;
+        let completion = telemetry.completion;
+        output.prompt = prompt;
+        output.completion = completion;
+        output.total = prompt.saturating_add(completion);
+        output.cached = telemetry.cached.min(prompt);
+        output.cached_estimated = false;
+        if telemetry.ctx_window > 0 {
+            output.ctx_window = Some(telemetry.ctx_window);
+        }
+        if telemetry.ttft_ms.is_some() {
+            output.ttft_ms = telemetry.ttft_ms;
+        }
+        if telemetry.output_tps.is_some() {
+            output.output_tps = telemetry.output_tps;
+        }
+        output.context_breakdown = telemetry.context_breakdown.clone();
+    }
+    if let Some(turn_output) = telemetry.turn_output.as_ref() {
+        output.turn_output = Some(turn_output.turn_output);
+        output.turn_billable = Some(turn_output.turn_billable);
+        output.turn_id = Some(turn_output.turn_id);
+        output.turn_reasoning = Some(turn_output.reasoning);
+        output.turn_tool = Some(turn_output.tool);
+        output.turn_body = Some(turn_output.body);
+    }
+    Some(output)
 }
 
 /// Attach the last completed turn's cumulative output/billable totals from
@@ -11093,6 +11193,7 @@ async fn seed_session_view_from_state(state: &AppState, session_id: &str) {
     jeikcode_capabilities::session::view::publish_todo_snapshot(session_id);
     jeikcode_capabilities::session::view::publish_tasks_snapshot(session_id);
     crate::sync_session_config_view(session_id);
+    seed_session_usage_view(session_id);
     {
         let _claim_guard = queue_claim_lock_for_session(session_id).lock().await;
         ensure_session_queue_loaded(session_id).await;
@@ -11161,6 +11262,68 @@ async fn seed_session_view_from_state(state: &AppState, session_id: &str) {
     );
 }
 
+/// Cheap mtime+len signature for the durable usage sidecars watched by the
+/// session-view stream to pick up writes from another process instance.
+fn session_view_disk_sig(
+    session_id: &str,
+    manager: Option<&NativeSessionManager>,
+) -> ((u64, u64), (u64, u64)) {
+    let stat = |path: Option<std::path::PathBuf>| -> (u64, u64) {
+        let Some(path) = path else { return (0, 0) };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return (0, 0);
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or(0);
+        (mtime, meta.len())
+    };
+    (
+        stat(manager.and_then(|m| m.meta_path(session_id).ok())),
+        stat(manager.and_then(|m| m.telemetry_path(session_id).ok())),
+    )
+}
+
+/// Seed the session-view `usage` section from the durable telemetry sidecar (and
+/// legacy compacted-token meta) so a cold or cross-process subscriber sees the
+/// same context breakdown / output buckets as the owner instance.
+fn seed_session_usage_view(session_id: &str) {
+    let manager = NativeSessionManager::find_manager_for_session(session_id);
+    seed_session_usage_view_with_manager(session_id, manager.as_ref());
+}
+
+fn seed_session_usage_view_with_manager(session_id: &str, manager: Option<&NativeSessionManager>) {
+    let Some(manager) = manager else {
+        return;
+    };
+    let mut patch = manager
+        .read_telemetry(session_id)
+        .ok()
+        .flatten()
+        .map(|telemetry| telemetry.view_usage_patch())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if patch.as_object().is_some_and(|object| object.is_empty()) {
+        if let Ok(meta) = manager.read_meta(session_id) {
+            if let Some(compacted) = meta.compacted_context_tokens.filter(|tokens| *tokens > 0) {
+                patch = serde_json::json!({
+                    "prompt": compacted,
+                    "completion": 0,
+                    "total": compacted,
+                    "cached": 0,
+                    "cached_estimated": false,
+                    "context_breakdown": null,
+                });
+            }
+        }
+    }
+    if patch.as_object().is_some_and(|object| !object.is_empty()) {
+        jeikcode_capabilities::session::view::global().merge_usage(session_id, patch);
+    }
+}
+
 /// GET /sessions/:id/view — unified snapshot + delta stream for TUI/WebUI.
 async fn session_view_stream(
     State(state): State<AppState>,
@@ -11192,38 +11355,55 @@ async fn session_view_stream(
         value.to_string()
     };
     let (sse_tx, sse_rx) = mpsc::channel::<Arc<str>>(256);
+    let watch_session_id = session_id.clone();
     tokio::spawn(async move {
+        let watcher_manager = NativeSessionManager::find_manager_for_session(&watch_session_id);
+        let mut watcher_sig = session_view_disk_sig(&watch_session_id, watcher_manager.as_ref());
+        let mut telemetry_interval = tokio::time::interval(std::time::Duration::from_millis(750));
+        telemetry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match rx.recv().await {
-                Ok(delta) => {
-                    if delta.session_id != session_id {
-                        continue;
+            tokio::select! {
+                delta = rx.recv() => match delta {
+                    Ok(delta) => {
+                        if delta.session_id != session_id {
+                            continue;
+                        }
+                        let mut value = serde_json::to_value(&delta).unwrap_or_default();
+                        if let Some(map) = value.as_object_mut() {
+                            map.insert(
+                                "type".to_string(),
+                                serde_json::Value::String("view_delta".to_string()),
+                            );
+                        }
+                        if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
+                            break;
+                        }
                     }
-                    let mut value = serde_json::to_value(&delta).unwrap_or_default();
-                    if let Some(map) = value.as_object_mut() {
-                        map.insert(
-                            "type".to_string(),
-                            serde_json::Value::String("view_delta".to_string()),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let snapshot = auth.snapshot(&session_id);
+                        let mut value = serde_json::to_value(&snapshot).unwrap_or_default();
+                        if let Some(map) = value.as_object_mut() {
+                            map.insert(
+                                "type".to_string(),
+                                serde_json::Value::String("view_snapshot".to_string()),
+                            );
+                        }
+                        if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = telemetry_interval.tick() => {
+                    let next_sig = session_view_disk_sig(&watch_session_id, watcher_manager.as_ref());
+                    if next_sig != watcher_sig {
+                        watcher_sig = next_sig;
+                        seed_session_usage_view_with_manager(
+                            &watch_session_id,
+                            watcher_manager.as_ref(),
                         );
                     }
-                    if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
-                        break;
-                    }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let snapshot = auth.snapshot(&session_id);
-                    let mut value = serde_json::to_value(&snapshot).unwrap_or_default();
-                    if let Some(map) = value.as_object_mut() {
-                        map.insert(
-                            "type".to_string(),
-                            serde_json::Value::String("view_snapshot".to_string()),
-                        );
-                    }
-                    if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -11648,6 +11828,8 @@ fn session_disk_freshness(project_hash: &str, session_id: &str) -> SessionFreshn
         manager.snapshot_path(session_id),
         manager.jsonl_path(session_id),
         manager.presentation_path(session_id),
+        manager.meta_path(session_id),
+        manager.telemetry_path(session_id),
     ]
     .into_iter()
     .flatten()
@@ -12200,7 +12382,15 @@ fn build_session_detail_response(
             // 只影响 API 响应，绝不进入模型上下文。
             annotate_tool_metrics(&mut messages, &display_manager, &id);
             annotate_model_switches(&mut messages, &display_manager, &id);
-            let token_usage = session_token_usage_from_session(&session.meta, &session.snapshot);
+            let telemetry = display_manager
+                .read_telemetry(&session.meta.id)
+                .ok()
+                .flatten();
+            let token_usage = overlay_session_telemetry(
+                session_token_usage_from_session(&session.meta, &session.snapshot),
+                telemetry.as_ref(),
+                session.meta.compacted_context_tokens,
+            );
             let (todos, todos_revision) = session_todo_snapshot(&id);
             let cursor = SessionCursor {
                 oldest_seq: messages.iter().find_map(|message| message.seq),
@@ -16119,6 +16309,7 @@ async fn patch_session_message(
         jeikcode_capabilities::session::partial::clear_archived_global(&id);
     }
     let _ = manager.write_meta(&meta);
+    clear_session_telemetry_on_mutation(&manager, &id);
     if let Some(surviving) = derived_turns.as_ref() {
         prune_derived_turns(&manager, &id, surviving);
     }
@@ -16354,6 +16545,7 @@ async fn delete_session_message(
     jeikcode_capabilities::session::partial::clear_global(&id);
     jeikcode_capabilities::session::partial::clear_archived_global(&id);
     let _ = manager.write_meta(&meta);
+    clear_session_telemetry_on_mutation(&manager, &id);
     if let Some(surviving) = derived_turns.as_ref() {
         prune_derived_turns(&manager, &id, surviving);
     }
@@ -16550,6 +16742,7 @@ async fn truncate_session(
     jeikcode_capabilities::session::partial::clear_global(&id);
     jeikcode_capabilities::session::partial::clear_archived_global(&id);
     let _ = manager.write_meta(&meta);
+    clear_session_telemetry_on_mutation(&manager, &id);
     if let Some(surviving) = derived_turns.as_ref() {
         prune_derived_turns(&manager, &id, surviving);
     }
@@ -18437,7 +18630,8 @@ mod chat_terminal_label_tests {
 #[cfg(test)]
 mod session_token_usage_tests {
     use super::{
-        session_token_usage_from_meta, session_token_usage_from_session, SessionTokenUsage,
+        footer_from_last_request, overlay_session_telemetry, session_token_usage_from_meta,
+        session_token_usage_from_session, SessionTokenUsage,
     };
     use jeikcode_capabilities::session::{ModelUsageStat, SessionMeta, TokenBreakdown, TurnStat};
     use jeikcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
@@ -18491,6 +18685,10 @@ mod session_token_usage_tests {
                 turn_output: Some(18),
                 turn_billable: Some(6_033),
                 turn_id: Some(1),
+                context_breakdown: None,
+                turn_reasoning: None,
+                turn_tool: None,
+                turn_body: None,
             }
         );
     }
@@ -18581,6 +18779,10 @@ mod session_token_usage_tests {
                 turn_output: Some(1_311),
                 turn_billable: Some(3_648),
                 turn_id: Some(2),
+                context_breakdown: None,
+                turn_reasoning: None,
+                turn_tool: None,
+                turn_body: None,
             }
         );
         assert!(
@@ -18893,6 +19095,10 @@ mod session_token_usage_tests {
                 turn_output: Some(1_311),
                 turn_billable: Some(3_648),
                 turn_id: Some(1),
+                context_breakdown: None,
+                turn_reasoning: None,
+                turn_tool: None,
+                turn_body: None,
             }
         );
         assert_eq!(
@@ -18911,6 +19117,88 @@ mod session_token_usage_tests {
         assert_eq!(compacted.prompt, 1_234);
         assert_eq!(compacted.completion, 0);
         assert_eq!(compacted.total, 1_234);
+    }
+
+    #[test]
+    fn telemetry_overlay_restores_breakdown_and_output_buckets() {
+        let telemetry = jeikcode_capabilities::session::SessionTelemetry {
+            rev: 3,
+            prompt: 659_934,
+            completion: 382,
+            cached: 659_584,
+            ctx_window: 1_048_576,
+            turn_id: 188,
+            request_id: Some(1193),
+            context_breakdown: Some(jeikcode_capabilities::session::ContextBreakdownStats {
+                prompt: 659_934,
+                system_prompt: 3_019,
+                user_prompt: 2_720,
+                tool_defs: 3_997,
+                user_request: 16_664,
+                model_output: 107_890,
+                tool_result: 139_876,
+                cold_summary: 5_435,
+                other: 333,
+                request_id: Some(1193),
+                turn_id: 188,
+            }),
+            turn_output: Some(jeikcode_capabilities::session::TurnOutputBreakdown {
+                turn_id: 188,
+                turn_output: 349,
+                turn_billable: 2_352,
+                tool: 148,
+                body: 201,
+                reasoning: 0,
+            }),
+            ..Default::default()
+        };
+        let base = footer_from_last_request(500, 10, 400, Some(1_000_000), false, None, None);
+        let usage = overlay_session_telemetry(Some(base.clone()), Some(&telemetry), None).unwrap();
+        assert_eq!(usage.prompt, 659_934);
+        assert_eq!(usage.completion, 382);
+        assert_eq!(usage.total, 660_316);
+        assert_eq!(
+            usage
+                .context_breakdown
+                .as_ref()
+                .map(|b| (b.system_prompt, b.tool_result)),
+            Some((3_019, 139_876))
+        );
+        assert_eq!(
+            (
+                usage.turn_output,
+                usage.turn_billable,
+                usage.turn_id,
+                usage.turn_tool,
+                usage.turn_body,
+                usage.turn_reasoning,
+            ),
+            (
+                Some(349),
+                Some(2_352),
+                Some(188),
+                Some(148),
+                Some(201),
+                Some(0)
+            )
+        );
+
+        // A compaction projection only applies when the authoritative meta still
+        // matches; a stale telemetry compacted value must not override undo/edit.
+        let compacted_telemetry = jeikcode_capabilities::session::SessionTelemetry {
+            compacted_context_tokens: Some(66_400),
+            ..telemetry
+        };
+        let compacted =
+            overlay_session_telemetry(Some(base), Some(&compacted_telemetry), Some(66_400))
+                .unwrap();
+        assert_eq!(compacted.prompt, 66_400);
+        assert_eq!(compacted.completion, 0);
+        assert!(compacted.context_breakdown.is_none());
+        let stale = footer_from_last_request(500, 10, 400, Some(1_000_000), false, None, None);
+        let ignored =
+            overlay_session_telemetry(Some(stale), Some(&compacted_telemetry), None).unwrap();
+        assert_ne!(ignored.prompt, 66_400);
     }
 }
 
@@ -21955,11 +22243,13 @@ impl ChatRuntimeProjector {
             }
             Agent::Compacted {
                 bytes_after,
+                estimated_tokens_after,
                 committed: true,
                 ..
             } => {
                 crate::finish_compaction_phase(session_id, crate::COMPACTION_OWNER_TURN, true);
-                let est_after = (bytes_after as f32 / 3.5).ceil() as usize;
+                let est_after = estimated_tokens_after
+                    .unwrap_or_else(|| (bytes_after as f32 / 3.5).ceil() as usize);
                 // 边界通知卡由紧随其后的 Agent::SystemNotice 与 DisplayHook 单入口负责，
                 // 不再双写账本或发重复通知卡。
                 vec![
