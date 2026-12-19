@@ -3,8 +3,8 @@
 //! A successful `wait` call tells the kernel to end the current turn with
 //! `StopReason::Stopped`; the runtime's existing `held_turn` gate then suspends
 //! the turn until the next status/completion interrupt wakes it. Only
-//! `PromotedForeground` tasks qualify — detached services started with
-//! `run_mode="service"` are intentionally filtered out.
+//! `PromotedForeground` and `UserHandoff` tasks qualify — detached services
+//! started with `run_mode="service"` are intentionally filtered out.
 
 use async_trait::async_trait;
 use jeikcode_kernel::tool::{RiskLevel, TaskKind, Tool, ToolContext, ToolResult};

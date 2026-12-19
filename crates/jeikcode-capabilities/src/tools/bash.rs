@@ -238,7 +238,7 @@ impl Tool for BashTool {
                 "command": { "type": "string", "description": "The command in the selected shell's native syntax." },
                 "cwd": {
                     "type": "string",
-                    "description": "Optional working directory for the command. Supports relative and absolute paths. If omitted, uses the current workspace root directory."
+                    "description": "Optional working directory (relative or absolute; defaults to the workspace root)."
                 },
                 "shell": {
                     "type": "string",
@@ -1113,6 +1113,10 @@ impl Tool for BashTool {
                     #[cfg(not(target_os = "windows"))]
                     {
                         child.terminated = true;
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some(job) = job_guard.as_ref() {
+                        job.disarm_kill_on_close();
                     }
                     live.mark_draining_exit();
                     let mut pipe_ctx = PipeDrainCtx {
@@ -7045,6 +7049,12 @@ pub async fn run_shell(
         }
     };
 
+    if matches!(exit, ShellExit::Exited { .. }) {
+        #[cfg(target_os = "windows")]
+        if let Some(job) = job_guard.as_ref() {
+            job.disarm_kill_on_close();
+        }
+    }
     ShellOutcome {
         stdout: stdout_str,
         stderr: stderr_str,
@@ -7769,6 +7779,47 @@ mod tests {
         );
         let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
         crate::tools::bash_pty::remove(&task_id);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn one_shot_normal_exit_disarms_windows_job_descendant() {
+        use crate::tools::bash_runtime::BashRuntimeState;
+        let runtime = Arc::new(BashRuntimeState::new());
+        let tool = BashTool::with_runtime_state(Arc::clone(&runtime));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        let args = serde_json::json!({
+            "command": "powershell -NoProfile -Command '$p = Start-Process -FilePath powershell.exe -ArgumentList \"-NoProfile\",\"-Command\",\"Start-Sleep 30\" -WindowStyle Hidden -PassThru; Write-Output $p.Id'",
+            "run_mode": "one_shot",
+            "settle_secs": 1
+        })
+        .to_string();
+        let res = tool.execute(&args, &ctx).await;
+        assert!(!res.is_error, "command failed: {:?}", res.content);
+        let pid = res
+            .content
+            .lines()
+            .find_map(|line| line.trim().parse::<u32>().ok())
+            .expect("child pid in output");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let alive = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}")])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+            .unwrap_or(false);
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .output();
+        assert!(
+            alive,
+            "descendant pid {pid} should survive one_shot normal exit"
+        );
     }
 
     #[tokio::test]

@@ -81,7 +81,7 @@ impl Tool for TaskCtlTool {
                 },
                 "since": {
                     "type": "integer",
-                    "description": "Output byte cursor from a previous task_ctl response; omit to start from the current end for write_stdin/wait."
+                    "description": "Output byte cursor from a previous response. For write_stdin/wait, omitting starts at the current end; for output, omitting reads from the retained buffer start."
                 },
                 "max_bytes": {
                     "type": "integer",
@@ -110,7 +110,7 @@ impl Tool for TaskCtlTool {
             Ok(a) => a,
             Err(e) => {
                 return err(format!(
-                    "task_ctl: invalid arguments: {e}. Expected {{\"action\":\"list|kill\",\"task_id\":\"...\"}}."
+                    "task_ctl: invalid arguments: {e}. Expected {{\"action\":\"list|kill|write_stdin|output|wait\",\"task_id\":\"...\"}}."
                 ))
             }
         };
