@@ -4003,6 +4003,21 @@ export function Sidebar({
           <span class="sidebar-brand-version">{formatAppVersionLabel(appVersion) || 'v?'}</span>
         </span>
         <span class="sidebar-brand-btns">
+          {onOpenNotifications && (
+            <button
+              type="button"
+              class={'sidebar-notice-btn' + (notificationUnread ? ' is-unread' : '')}
+              onClick={() => {
+                onOpenNotifications();
+                onCloseDrawer?.();
+              }}
+              title={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
+              aria-label={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
+            >
+              <BellIcon />
+              {notificationUnread && <span class="sidebar-notice-dot" aria-hidden="true" />}
+            </button>
+          )}
           <button
             class="sidebar-collapse-btn"
             onClick={() => {
@@ -4019,25 +4034,6 @@ export function Sidebar({
           </button>
         </span>
       </div>
-
-      {onOpenNotifications && (
-        <div class="sidebar-notice-row">
-          <button
-            type="button"
-            class={'sidebar-notice-entry' + (notificationUnread ? ' is-unread' : '')}
-            onClick={() => {
-              onOpenNotifications();
-              onCloseDrawer?.();
-            }}
-            title={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
-            aria-label={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
-          >
-            <span class="sidebar-notice-icon"><BellIcon /></span>
-            <span class="sidebar-notice-label">{t('notifications.entry')}</span>
-            {notificationUnread && <span class="sidebar-notice-dot" aria-hidden="true" />}
-          </button>
-        </div>
-      )}
 
       {/* 顶部双子胶囊切页：对话与项目 vs 资源管理器 (解决多项目会话与文件树拥挤痛点) */}
       <div class="sidebar-segment-tabs">

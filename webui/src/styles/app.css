@@ -7979,7 +7979,7 @@ html[data-keyboard-open] .chat-landing {
 }
 .sidebar-action-caret { display: flex; align-items: center; color: var(--app-secondary-foreground); flex-shrink: 0; }
 
-/* --- Brand row button group (search + collapse, tightly packed) --- */
+/* --- Brand row button group (notice + collapse, tightly packed) --- */
 .sidebar-brand-btns {
   display: flex;
   align-items: center;
@@ -7987,61 +7987,33 @@ html[data-keyboard-open] .chat-landing {
   flex-shrink: 0;
 }
 
-/* --- 通知中心入口（侧栏左上角） --- */
-.sidebar-notice-row {
-  padding: 0 12px 8px;
-  flex-shrink: 0;
-}
-.sidebar-notice-entry {
+/* --- 通知中心入口（侧栏顶部铃铛，位于收纳按钮左侧） --- */
+.sidebar-notice-btn {
   position: relative;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 30px;
-  padding: 5px 10px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--app-chip-bg, rgba(125, 125, 125, 0.1)) 70%, transparent);
-  color: var(--app-secondary-foreground);
-  font-size: 12.5px;
-  font-weight: 500;
-  font-family: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-.sidebar-notice-entry:hover {
-  background: var(--app-list-active-background);
-  border-color: color-mix(in srgb, var(--app-brand, #3b82f6) 30%, transparent);
-  color: var(--app-primary-foreground);
-}
-.sidebar-notice-entry.is-unread {
-  color: var(--app-primary-foreground);
-  border-color: color-mix(in srgb, #22c55e 32%, transparent);
-  background: color-mix(in srgb, #22c55e 9%, var(--app-list-active-background));
-}
-.sidebar-notice-icon {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--app-brand, #3b82f6);
-  flex-shrink: 0;
+  border: none;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.sidebar-notice-entry.is-unread .sidebar-notice-icon {
+.sidebar-notice-btn:hover {
+  background: var(--app-ghost-button-hover-background);
+  color: var(--app-primary-foreground);
+}
+.sidebar-notice-btn.is-unread {
   color: #16a34a;
-}
-.sidebar-notice-label {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .sidebar-notice-dot {
   position: absolute;
-  top: 5px;
-  right: 6px;
+  top: 4px;
+  right: 4px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
