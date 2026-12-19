@@ -244,7 +244,7 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": shell_values,
                     "default": "default",
-                    "description": "Optional interpreter override. `default` uses the platform environment (Git Bash/MSYS2 on Windows, /bin/sh on POSIX). On Windows, `powershell` runs native PowerShell scripts and `cmd` runs cmd.exe builtins."
+                    "description": "Optional interpreter override. `default` uses the platform shell (Git Bash/MSYS2 on Windows, /bin/sh on POSIX). On Windows, `powershell` runs PowerShell natively (do not nest `pwsh`/`powershell` in the default shell); `cmd` runs cmd.exe."
                 },
                 "run_mode": {
                     "type": "string",
@@ -2407,34 +2407,25 @@ fn shell_tool_description(
     macro_rules! cmd_suffix {
         () => {
             "\n\
-             Windows: commands run via cmd.exe, NOT bash. Use cmd.exe syntax — do NOT use \
-             bash-only constructs such as heredocs (<<EOF), command substitution $(...), or \
-             printf '\\n'. Chain steps with &&; for multi-line text (e.g. commit messages) write a \
-             temp file and pass it (e.g. git commit -F msg.txt). Default to ONE shell — cmd.exe — \
-             and do NOT randomly switch shells or use git-bash forms like `cmd //c`. Always quote \
-             paths with spaces, e.g. `if exist \"C:\\Program Files\"`."
+             Windows (cmd.exe): stay in cmd.exe and use cmd.exe syntax, not bash constructs \
+             (no heredoc, `$(...)`, `printf '\\n'`, or git-bash `cmd //c`). Chain with `&&`; write \
+             multi-line text (e.g. commit messages) to a temp file and pass it. Quote paths with spaces, \
+             e.g. `if exist \"C:\\Program Files\"`."
         };
     }
     macro_rules! bash_suffix {
         () => {
             "\n\
-             Windows: commands run via `bash -c` (Git Bash / MSYS2) — use bash syntax, NOT cmd.exe. \
-             `$(...)`, `&&`, `|`, quoting, heredocs and `printf` work as on Linux.\n\
-             PATHS: prefer `C:/Windows` or `/c/Windows`; relative paths resolve against cwd. For UNC \
-             shares use `//server/share$` or PowerShell `-LiteralPath`.\n\
-             Windows-native tools (`reg`, `tasklist`, `sc`) are callable by name; do NOT emit cmd.exe \
-             builtins (`dir`, `type`, `copy`, `%VAR%`) — use bash equivalents (`ls`, `cat`, `cp`, `$VAR`).\n\
-             OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`); under Git Bash `> nul` \
-             creates a file, not the null device."
+             Windows (Git Bash/MSYS2): use bash syntax, not cmd.exe. Prefer `C:/Windows` or `/c/Windows`; \
+             UNC paths use `//server/share$` or PowerShell `-LiteralPath`. Do not emit cmd.exe builtins \
+             (`dir`, `type`, `copy`, `%VAR%`); use bash syntax (e.g. `$VAR`). Discard streams with \
+             `>/dev/null`; under Git Bash `> nul` creates a file, not the null device."
         };
     }
     macro_rules! powershell_suffix {
         () => {
             "\n\
-             For PowerShell, pass `shell=powershell`; do NOT nest `pwsh -Command` / `powershell -Command` \
-             inside the default shell. Prefer single-quoted paths/strings with backslashes, quote paths \
-             with spaces, and use `-LiteralPath` for UNC shares (e.g. \
-             `Get-ChildItem -LiteralPath '\\\\server\\share$'`)."
+             For PowerShell: quote paths with spaces and use `-LiteralPath` for UNC shares."
         };
     }
     // Tell the model interactive password prompts work — ONLY when the askpass
@@ -2446,10 +2437,10 @@ fn shell_tool_description(
     macro_rules! askpass_suffix {
         () => {
             "\n\
-             Interactive password prompts ARE supported here: commands such as `ssh user@host` \
-             or `sudo ...` surface a secure prompt for the USER to type the password; you never \
-             see it. Run them normally — do NOT add `-o BatchMode=yes`, `-n`, or `</dev/null`, \
-             and do NOT avoid them. The command blocks until the user answers; allow enough timeout."
+             Interactive password prompts ARE supported: `ssh user@host` or `sudo ...` surfaces a \
+             secure prompt for the USER; you never see it. Run them normally — do NOT add \
+             `-o BatchMode=yes`, `-n`, or `</dev/null`. The command blocks until the user answers; \
+             allow enough timeout."
         };
     }
     if is_windows {
@@ -8915,8 +8906,8 @@ mod tests {
             "must warn against the `nul` redirect target: {d}"
         );
         assert!(
-            d.contains("`&&`") && d.contains("`|`"),
-            "must tell the model && and | work in bash: {d}"
+            !d.contains("`cat`") && !d.contains("`ls`") && !d.contains("`cp`"),
+            "must not steer file operations toward cat/ls/cp in bash description: {d}"
         );
         assert!(
             !lc.contains("&&` is not supported")
