@@ -12,6 +12,13 @@ pub mod worker;
 
 use std::time::Duration;
 
+/// Call id for TUI-local long-running commands (e.g. `/init` running
+/// `jeikcode init --force`) rendered through the inflight tool strip while the
+/// UI stays in Idle. The retained renderer keeps this strip alive across idle
+/// input repaints and keeps the composer caret visible so typing stays
+/// responsive while the command animates.
+pub const LOCAL_RUN_CALL_ID: &str = "tui-local-run";
+
 /// Boundary marker for an originated message in the body buffer. Drives
 /// "jump to prev/next message" navigation keys. Marked at push time;
 /// kept in sync when body_lines drains from the front.
@@ -421,6 +428,12 @@ pub trait Renderer: Send {
     /// Implementations without throttling (e.g. PlainRenderer) can
     /// treat this as a flush.
     fn flush_deferred(&mut self);
+
+    /// Drop live-tail output buffered on an in-flight TUI-local command strip
+    /// (`LOCAL_RUN_CALL_ID`) without committing the strip. Used when the full
+    /// output lands in the final `ToolResult` block so the committed
+    /// transcript does not duplicate the streamed tail.
+    fn discard_local_run_output(&mut self) {}
 
     /// Force the newest interactive prompt frame to be painted.
     ///

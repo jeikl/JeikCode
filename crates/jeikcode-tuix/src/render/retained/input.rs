@@ -237,7 +237,12 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // Inflight paints hide the caret so it can't blink on the strip
         // (`paint_footer`'s `suppress_cursor`). Everywhere else the input
         // box is editable — restore DECTCEM so type-ahead stays visible.
-        if self.inflight_tool.is_none() {
+        // A TUI-local command (e.g. `/init`) keeps the composer editable.
+        if self
+            .inflight_tool
+            .as_ref()
+            .map_or(true, |(id, _, _)| id == crate::render::LOCAL_RUN_CALL_ID)
+        {
             seq.push_str("\x1b[?25h");
         }
         let _ = self.out.write_all(seq.as_bytes());

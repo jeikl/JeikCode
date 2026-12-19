@@ -3727,6 +3727,9 @@ pub struct LoopCtx {
     /// True while a TUI-only `/init` (`jeikcode init --force`) local command is
     /// running so repeated `/init` invocations do not spawn duplicate indexes.
     pub codegraph_init_running: bool,
+    /// Start time of the in-flight TUI-local `/init` run, used by the spinner
+    /// tick to render elapsed time while the UI stays in Idle.
+    pub(crate) codegraph_init_started_at: Option<std::time::Instant>,
     /// Registry view-event bridge for the current foreground session while the
     /// TUI is NOT live-hub bound (driver or shared observer). Lets remote views
     /// (WebUI `/chat`, another observer) inject user echoes / resolved prompts.
@@ -8696,10 +8699,21 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
             // Skip the spinner repaint while a capturing modal (the password
             // prompt) is up — the spinner repaints the same footer/input
             // region the modal draws, and would clobber the masked line.
-            Some(()) = spin_rx.recv(), if matches!(app.state.phase, UiPhase::Streaming)
+            Some(()) = spin_rx.recv(), if (matches!(app.state.phase, UiPhase::Streaming)
+                || (ctx.codegraph_init_running && app.active_modal.is_none()))
                 && !input_priority
                 && !suppress_streaming_footer(&app, &ctx) => {
-                draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
+                if matches!(app.state.phase, UiPhase::Streaming) {
+                    draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
+                } else {
+                    draw_codegraph_init_spinner(
+                        &mut app.state,
+                        &app.buf,
+                        &ctx,
+                        renderer,
+                        app.menu.selected,
+                    );
+                }
             }
 
             // ── Version-check wake ──
@@ -9067,10 +9081,21 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
             // Skip the spinner repaint while a capturing modal (the password
             // prompt) is up — the spinner repaints the same footer/input
             // region the modal draws, and would clobber the masked line.
-            Some(()) = spin_rx.recv(), if matches!(app.state.phase, UiPhase::Streaming)
+            Some(()) = spin_rx.recv(), if (matches!(app.state.phase, UiPhase::Streaming)
+                || (ctx.codegraph_init_running && app.active_modal.is_none()))
                 && !input_priority
                 && !suppress_streaming_footer(&app, &ctx) => {
-                draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
+                if matches!(app.state.phase, UiPhase::Streaming) {
+                    draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
+                } else {
+                    draw_codegraph_init_spinner(
+                        &mut app.state,
+                        &app.buf,
+                        &ctx,
+                        renderer,
+                        app.menu.selected,
+                    );
+                }
             }
 
             // ── Version-check wake ──
@@ -19985,9 +20010,21 @@ fn handle_runtime_event(
             renderer.flush();
         }
         bg_runtime::RuntimeEventPayload::Driver(
+            bg_runtime::DriverEvent::LocalRunCommandProgress { chunk },
+        ) => {
+            if ctx.codegraph_init_running {
+                renderer.render(UiLine::ToolCallLiveTail {
+                    call_id: crate::render::LOCAL_RUN_CALL_ID.to_string(),
+                    chunk,
+                });
+                renderer.flush();
+            }
+        }
+        bg_runtime::RuntimeEventPayload::Driver(
             bg_runtime::DriverEvent::LocalRunCommandFinished { output, success },
         ) => {
             ctx.codegraph_init_running = false;
+            ctx.codegraph_init_started_at = None;
             let fallback = if success {
                 crate::i18n::t(crate::i18n::Msg::InitCodeGraphSuccessTitle).into_owned()
             } else {
@@ -19998,28 +20035,55 @@ fn handle_runtime_event(
             } else {
                 output.trim().to_string()
             };
-            renderer.render(UiLine::ToolResult {
-                success,
-                summary,
-                diff_stats: None,
-            });
-            if success {
-                if ctx.is_plain_renderer {
-                    renderer.render(UiLine::CommandOutput(
-                        crate::i18n::t(crate::i18n::Msg::InitCodeGraphSuccessTitle).into_owned(),
+            // Rich result presentation (committed RunCommand row + ToolResult +
+            // success notice modal) requires an idle, unobstructed composer. If
+            // the user started a model turn or opened a modal while `/init`
+            // ran, freeze only our own strip and finish with a compact status
+            // line instead of touching the live streaming transcript.
+            if !matches!(state.phase, UiPhase::Idle) || active_modal.is_some() {
+                renderer.render(UiLine::ToolCallCommit {
+                    call_id: Some(crate::render::LOCAL_RUN_CALL_ID.to_string()),
+                });
+                let title = if success {
+                    crate::i18n::t(crate::i18n::Msg::InitCodeGraphSuccessTitle).into_owned()
+                } else {
+                    crate::i18n::t(crate::i18n::Msg::InitCodeGraphFailed).into_owned()
+                };
+                if success {
+                    renderer.render(UiLine::CommandOutput(title));
+                } else {
+                    renderer.render(UiLine::Error(title));
+                }
+                renderer.flush();
+            } else {
+                // The full output lands in the final ToolResult block; drop the
+                // streamed live-tail snapshot so the committed transcript does
+                // not repeat the same lines twice.
+                renderer.discard_local_run_output();
+                renderer.render(UiLine::ToolResult {
+                    success,
+                    summary,
+                    diff_stats: None,
+                });
+                if success {
+                    if ctx.is_plain_renderer {
+                        renderer.render(UiLine::CommandOutput(
+                            crate::i18n::t(crate::i18n::Msg::InitCodeGraphSuccessTitle)
+                                .into_owned(),
+                        ));
+                        renderer.flush();
+                    } else {
+                        let modal: Box<dyn crate::modals::Modal> =
+                            Box::new(crate::modals::NoticeModal::init_code_graph_success());
+                        modal.draw(buf, state, ctx, renderer);
+                        *active_modal = Some(modal);
+                    }
+                } else {
+                    renderer.render(UiLine::Error(
+                        crate::i18n::t(crate::i18n::Msg::InitCodeGraphFailed).into_owned(),
                     ));
                     renderer.flush();
-                } else {
-                    let modal: Box<dyn crate::modals::Modal> =
-                        Box::new(crate::modals::NoticeModal::init_code_graph_success());
-                    modal.draw(buf, state, ctx, renderer);
-                    *active_modal = Some(modal);
                 }
-            } else {
-                renderer.render(UiLine::Error(
-                    crate::i18n::t(crate::i18n::Msg::InitCodeGraphFailed).into_owned(),
-                ));
-                renderer.flush();
             }
         }
         bg_runtime::RuntimeEventPayload::Driver(
@@ -20576,48 +20640,156 @@ pub(crate) fn run_setup_reset(ctx: &mut LoopCtx, renderer: &mut dyn Renderer) {
     }
 }
 
+/// Read a child pipe line-by-line, forwarding each line as a live progress
+/// event (when `stream_progress` is set) and returning the full collected text.
+async fn stream_child_output<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    event_tx: mpsc::UnboundedSender<bg_runtime::RuntimeEvent>,
+    runtime_id: bg_runtime::RuntimeId,
+    stream_progress: bool,
+) -> String {
+    let mut text = String::new();
+    let Some(pipe) = pipe else {
+        return text;
+    };
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = tokio::io::BufReader::new(pipe);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\r', '\n']);
+                text.push_str(line);
+                text.push('\n');
+                if stream_progress && !line.is_empty() {
+                    let _ = event_tx.send(bg_runtime::RuntimeEvent {
+                        runtime_id,
+                        event: bg_runtime::RuntimeEventPayload::Driver(
+                            bg_runtime::DriverEvent::LocalRunCommandProgress {
+                                chunk: format!("{line}\n"),
+                            },
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod codegraph_stream_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_child_output_emits_each_line_and_collects_full_text() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<bg_runtime::RuntimeEvent>();
+        let input = b"  first line\r\nsecond line\n";
+        let text = stream_child_output(
+            Some(std::io::Cursor::new(input.to_vec())),
+            tx,
+            bg_runtime::RuntimeId::new(3),
+            true,
+        )
+        .await;
+        assert_eq!(text, "  first line\nsecond line\n");
+        let mut chunks = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev.event {
+                bg_runtime::RuntimeEventPayload::Driver(
+                    bg_runtime::DriverEvent::LocalRunCommandProgress { chunk },
+                ) => chunks.push(chunk),
+                _ => panic!("unexpected event"),
+            }
+        }
+        assert_eq!(
+            chunks,
+            vec!["  first line\n".to_string(), "second line\n".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_child_output_skips_progress_when_disabled() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<bg_runtime::RuntimeEvent>();
+        let text = stream_child_output(
+            Some(std::io::Cursor::new(b"only output\n".to_vec())),
+            tx,
+            bg_runtime::RuntimeId::new(4),
+            false,
+        )
+        .await;
+        assert_eq!(text, "only output\n");
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 pub(crate) fn start_codegraph_init(ctx: &mut LoopCtx, renderer: &mut dyn Renderer) {
     if ctx.codegraph_init_running {
         return;
     }
     ctx.codegraph_init_running = true;
-    renderer.render(UiLine::ToolCall {
+    ctx.codegraph_init_started_at = Some(std::time::Instant::now());
+    renderer.render(UiLine::ToolCallInFlight {
+        id: crate::render::LOCAL_RUN_CALL_ID.to_string(),
         name: "RunCommand".to_string(),
         detail: "jeikcode init --force".to_string(),
+        hint: None,
     });
     renderer.flush();
     let working_dir = ctx.working_dir.clone();
     let runtime_id = ctx.foreground_runtime_id;
     let event_tx = ctx.runtime_event_tx.clone();
+    // Plain/pipe output has no in-place live strip: keep the single final
+    // summary there instead of printing every progress line twice.
+    let stream_progress = !ctx.is_plain_renderer;
     tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("jeikcode"));
-            std::process::Command::new(exe)
-                .args(["init", "--force"])
-                .current_dir(&working_dir)
-                .output()
-        })
-        .await;
-        let (success, output) = match result {
-            Ok(Ok(out)) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let mut text = String::new();
-                if !stdout.trim().is_empty() {
-                    text.push_str(stdout.trim_end());
-                }
-                if !stderr.trim().is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("jeikcode"));
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.args(["init", "--force"])
+            .current_dir(&working_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        // Detach the child from the TUI console on Windows so it cannot touch
+        // the raw-mode console state while the composer stays interactive.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let spawned = cmd.spawn();
+        let (success, output) = match spawned {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let out_fut =
+                    stream_child_output(stdout, event_tx.clone(), runtime_id, stream_progress);
+                let err_fut =
+                    stream_child_output(stderr, event_tx.clone(), runtime_id, stream_progress);
+                let (status, stdout_text, stderr_text) =
+                    tokio::join!(child.wait(), out_fut, err_fut);
+                match status {
+                    Ok(status) => {
+                        let mut text = String::new();
+                        if !stdout_text.trim().is_empty() {
+                            text.push_str(stdout_text.trim_end());
+                        }
+                        let stderr_trimmed = stderr_text.trim_end();
+                        if !stderr_trimmed.is_empty() {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(stderr_trimmed);
+                        }
+                        (status.success(), text)
                     }
-                    text.push_str(stderr.trim_end());
+                    Err(error) => (
+                        false,
+                        format!("failed to run `jeikcode init --force`: {error}"),
+                    ),
                 }
-                (out.status.success(), text)
             }
-            Ok(Err(error)) => (
-                false,
-                format!("failed to run `jeikcode init --force`: {error}"),
-            ),
             Err(error) => (false, format!("failed to start code graph init: {error}")),
         };
         let _ = event_tx.send(bg_runtime::RuntimeEvent {
@@ -24814,6 +24986,63 @@ mod input_history_position_tests {
     }
 }
 
+/// Build the slash/@/$ completion menu payload shared by the streaming and
+/// TUI-local spinner painters.
+fn menu_payload_for_display(
+    buf: &Buffer,
+    ctx: &LoopCtx,
+    menu_selected: usize,
+) -> Option<crate::render::MenuPayload> {
+    menu_for_display(buf, ctx).map(|items| {
+        let selected = menu_selected.min(items.len().saturating_sub(1));
+        let kind = if file_index::detect_at_mention_range(&buf.text, buf.cursor).is_some() {
+            crate::render::MenuKind::AtMention
+        } else if buf.text.starts_with('$') {
+            crate::render::MenuKind::Skill
+        } else {
+            crate::render::MenuKind::SlashCommand
+        };
+        crate::render::MenuPayload {
+            items,
+            selected,
+            kind,
+        }
+    })
+}
+
+/// Animate the inflight strip of a TUI-local command (e.g. `/init`) while the
+/// UI stays in Idle. The composer stays editable; only the body strip ticks.
+fn draw_codegraph_init_spinner(
+    state: &mut UiState,
+    buf: &Buffer,
+    ctx: &LoopCtx,
+    renderer: &mut dyn Renderer,
+    menu_selected: usize,
+) {
+    let frame = state.tick_spinner();
+    let elapsed = ctx
+        .codegraph_init_started_at
+        .map(|started| started.elapsed())
+        .unwrap_or_default();
+    // `StreamingBox` forwards everything after a separator as the inflight
+    // tool's meta suffix via `spinner_meta_suffix`; the base label is unused
+    // when an inflight tool is live.
+    let label = format!("RunCommand ({})", fmt_elapsed(elapsed.as_millis() as u64));
+    let status = build_input_status(state, ctx, buf);
+    let menu = menu_payload_for_display(buf, ctx, menu_selected);
+    let attachments = compute_input_attachments(state, &buf.text);
+    renderer.render(UiLine::StreamingBox {
+        buf: buf.text.clone(),
+        cursor_byte: buf.cursor,
+        frame,
+        label,
+        status,
+        menu,
+        attachments,
+    });
+    renderer.flush();
+}
+
 /// Render one spinner frame. Used from both the interval-driven tick
 /// path and the opportunistic "post-event" pump path that guards
 /// against agent-event floods starving the interval tick.
@@ -24841,21 +25070,7 @@ fn draw_spinner_now(
     };
     let label = format_spinner_label(state, queue_len, effort);
     let status = build_input_status(state, ctx, buf);
-    let menu = menu_for_display(buf, ctx).map(|items| {
-        let selected = menu_selected.min(items.len().saturating_sub(1));
-        let kind = if file_index::detect_at_mention_range(&buf.text, buf.cursor).is_some() {
-            crate::render::MenuKind::AtMention
-        } else if buf.text.starts_with('$') {
-            crate::render::MenuKind::Skill
-        } else {
-            crate::render::MenuKind::SlashCommand
-        };
-        crate::render::MenuPayload {
-            items,
-            selected,
-            kind,
-        }
-    });
+    let menu = menu_payload_for_display(buf, ctx, menu_selected);
     let attachments = compute_input_attachments(state, &buf.text);
     renderer.render(UiLine::StreamingBox {
         buf: buf.text.clone(),

@@ -837,6 +837,7 @@ pub async fn run(
         session_catalog_loading: false,
         local_shell_cancel: None,
         codegraph_init_running: false,
+        codegraph_init_started_at: None,
         foreground_view_task: None,
         pending_rewind_catalog: None,
         pending_session_transition: None,

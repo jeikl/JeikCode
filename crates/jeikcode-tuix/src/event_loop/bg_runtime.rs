@@ -52,6 +52,12 @@ pub enum DriverEvent {
         output: String,
         success: bool,
     },
+    /// One live output line from a TUI-only command (e.g. `/init`'s
+    /// `jeikcode init --force`). Streamed into the inflight strip while the
+    /// command runs so progress stays visible.
+    LocalRunCommandProgress {
+        chunk: String,
+    },
     SessionTransitionFinished {
         operation: jeikcode_coding::ReconfigureKind,
         result: Result<jeikcode_coding::SessionChanged, jeikcode_coding::RuntimeError>,

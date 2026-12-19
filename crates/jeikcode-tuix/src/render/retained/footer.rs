@@ -2518,7 +2518,14 @@ impl<W: Write + Send> RetainedRenderer<W> {
         //
         // When approval is active or a plugin modal without text input is open,
         // hide the caret (user navigates with ↑↓/Enter/Tab).
-        let suppress_cursor = self.inflight_tool.is_some()
+        // TUI-local long-running commands (e.g. `/init`) keep the UI in Idle
+        // with an editable composer, so their inflight strip must not hide the
+        // input caret the way an agent turn's tool strip does.
+        let inflight_hides_cursor = self
+            .inflight_tool
+            .as_ref()
+            .is_some_and(|(id, _, _)| id != crate::render::LOCAL_RUN_CALL_ID);
+        let suppress_cursor = inflight_hides_cursor
             || approval_active
             || self.diff_overlay_active
             || (hide_input_box && !is_add_url && !is_search_box_focused);

@@ -99,6 +99,8 @@ enum RenderCmd {
     },
     /// DA1 query used to unstick a wedged Unix crossterm parser.
     UnstickInputParser,
+    /// Drop live-tail output buffered on an in-flight TUI-local command strip.
+    DiscardLocalRunOutput,
     /// Lifecycle operation requiring an ACK — the worker performs the
     /// op then sends `()` back so the caller can proceed.
     Ack {
@@ -258,6 +260,10 @@ impl Renderer for TaskRenderer {
 
     fn unstick_input_parser(&mut self) {
         let _ = self.cmd_tx.send(RenderCmd::UnstickInputParser);
+    }
+
+    fn discard_local_run_output(&mut self) {
+        let _ = self.cmd_tx.send(RenderCmd::DiscardLocalRunOutput);
     }
 
     fn suspend_for_external(&mut self) {
@@ -470,6 +476,9 @@ fn run_worker(
             }
             RenderCmd::UnstickInputParser => {
                 inner.unstick_input_parser();
+            }
+            RenderCmd::DiscardLocalRunOutput => {
+                inner.discard_local_run_output();
             }
             RenderCmd::BeginSync => {
                 inner.begin_sync();

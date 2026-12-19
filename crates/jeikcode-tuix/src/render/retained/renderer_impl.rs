@@ -44,7 +44,17 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // is in flight. Committing first keeps that safe even if a future
                 // change lets both be active at once (`clear_live_spinner` pops a
                 // single row; a stale strip would then mis-truncate).
-                self.commit_inflight_tool();
+                // A TUI-local long-running command (e.g. `/init`) rides the
+                // inflight strip while the UI stays in Idle so the composer
+                // remains editable. Preserve that strip across idle input
+                // repaints instead of freezing it on the first keystroke.
+                let preserve_local_run = self
+                    .inflight_tool
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| id == crate::render::LOCAL_RUN_CALL_ID);
+                if !preserve_local_run {
+                    self.commit_inflight_tool();
+                }
                 // Returning to idle input: any remaining (non-tool) spinner row
                 // served its purpose — clear it so the user sees a clean input
                 // prompt, not a stale `⠋ Pondering…` row above the input box.
@@ -1122,6 +1132,16 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
 
     fn flush(&mut self) {
         let _ = self.out.flush();
+    }
+
+    fn discard_local_run_output(&mut self) {
+        if self
+            .inflight_tool
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == crate::render::LOCAL_RUN_CALL_ID)
+        {
+            self.inflight_output.clear();
+        }
     }
 
     fn refresh_welcome_banner(&mut self, model: &str, working_dir: &str) {

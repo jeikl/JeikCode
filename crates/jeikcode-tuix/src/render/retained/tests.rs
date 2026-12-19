@@ -2250,6 +2250,46 @@ fn retained_input_prompt_commits_inflight_tool_hazard() {
     );
 }
 
+/// TUI-local long-running commands (`/init`) stay in Idle with an editable
+/// composer: idle `InputPrompt` repaints (every keystroke) must NOT commit
+/// the `LOCAL_RUN_CALL_ID` inflight strip, and the composer caret stays
+/// visible while the command runs.
+#[test]
+fn retained_local_run_inflight_survives_idle_input_prompt_with_caret() {
+    let (mut r, buf) = new_capturing(80, 24);
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status: status_basic(),
+        attachments: Vec::new(),
+    });
+    r.render(UiLine::ToolCallInFlight {
+        id: crate::render::LOCAL_RUN_CALL_ID.into(),
+        name: "RunCommand".into(),
+        detail: "jeikcode init --force".into(),
+        hint: None,
+    });
+    r.render(UiLine::InputPrompt {
+        buf: "hi".into(),
+        cursor_byte: 2,
+        menu: None,
+        status: status_basic(),
+        attachments: Vec::new(),
+    });
+    assert!(
+        r.inflight_tool.is_some(),
+        "local-run inflight strip must survive idle input repaints"
+    );
+    r.flush_deferred();
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+    drain_into_vterm(&buf, &mut vterm);
+    assert!(
+        vterm.cursor_visible(),
+        "composer caret stays visible while a TUI-local command runs"
+    );
+}
+
 #[test]
 fn retained_inflight_fallback_rowcount_change_does_not_pop_real_content() {
     // Regression for the `lift_inflight_strip` re-entrancy: `render_inflight_tool`'s
