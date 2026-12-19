@@ -9478,7 +9478,10 @@ export function Chat({
 
     if (isCurrentView) {
       const next = foldIntoMessageList(messagesRef.current);
+      const follow = timelineFollowRef.current;
+      follow?.beginSwap();
       setMessages({ type: 'replace', rows: next });
+      follow?.endSwap();
       const normalizedNext = messagesRef.current;
       if (sid) {
         messageCacheRef.current.set(sid, normalizedNext);
@@ -11359,7 +11362,12 @@ export function Chat({
         });
         break;
       case 'tool_finished':
-        next = reduceCanvasEvent(next, { type: 'tool_finished', id: event.id, success: event.success });
+        next = reduceCanvasEvent(next, {
+          type: 'tool_finished',
+          id: event.id,
+          success: event.success,
+          ...(event.output !== undefined ? { output: event.output } : {}),
+        });
         break;
       case 'model_switch':
         next = reduceCanvasEvent(next, {
@@ -12159,10 +12167,13 @@ export function Chat({
       }
 
       case 'tool_finished': {
-        // 执行已返回 → 先把该行状态落定。权威 `tool_result` 仍按整批发射顺序到达，
-        // 所以长批次里的短工具原本要陪着长工具一起“运行中”；这里只动状态，
-        // output / duration_ms 仍由权威帧负责。
-        updateToolInLastAssistant(event.id, {}, (tool) => settleToolRow(tool, event.success));
+        // 执行已返回 → 立即落定状态并展示本次结果预览，使并行批次里先结束的工具
+        // 能独立展开输出/diff；权威 `tool_result` 仍按整批发射顺序到达并最终覆盖。
+        updateToolInLastAssistant(
+          event.id,
+          event.output !== undefined ? { output: event.output } : {},
+          (tool) => settleToolRow(tool, event.success),
+        );
         break;
       }
 

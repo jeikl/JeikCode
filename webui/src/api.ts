@@ -826,7 +826,7 @@ export type SSEEvent =
   | { type: 'tool_progress'; id: string; progress: string }
   /** 工具执行已返回（权威结果帧仍按发射顺序排队）。客户端用它先把行状态落定，
    *  避免同一并发批次里耗时长工具未完成时，短工具陪着一起“运行中”。 */
-  | { type: 'tool_finished'; id: string; success: boolean }
+  | { type: 'tool_finished'; id: string; success: boolean; output?: string }
   /** Observability-only timing frame: live `cost` anchor + frozen `switch` gap.
    *  Never part of the model context. */
   | {

@@ -148,7 +148,7 @@ export type CanvasEventAction =
       update: Partial<ToolRow>;
       derive?: (tool: ToolRow) => Partial<ToolRow> | undefined;
     }
-  | { type: 'tool_finished'; id: string; success: boolean }
+  | { type: 'tool_finished'; id: string; success: boolean; output?: string }
   /** Display-only runtime model-switch marker bound to the assistant round. */
   | { type: 'model_switch'; messageId: string; model: string; effort?: string }
   | {
@@ -821,7 +821,12 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
       next = updateToolRow(rows, action.id, action.update, action.derive);
       break;
     case 'tool_finished':
-      next = updateToolRow(rows, action.id, {}, (tool) => settleToolRow(tool, action.success));
+      next = updateToolRow(
+        rows,
+        action.id,
+        action.output !== undefined ? { output: action.output } : {},
+        (tool) => settleToolRow(tool, action.success),
+      );
       break;
     case 'model_switch': {
       let target = -1;

@@ -160,6 +160,36 @@ test('session reset cancels stale RAF; late history does not reset reading inten
   } finally { s.cleanup(); }
 });
 
+test('DOM mutation layout scroll correction does not break bottom follow', () => {
+  const s = setup();
+  try {
+    s.attach(); s.flush();
+    // A steer bubble inserted mid-canvas makes the browser anchor scroll upward.
+    for (const observer of s.observers) observer.callback();
+    s.element.scrollHeight = 1400;
+    s.element.top = 520;
+    s.element.emit('scroll');
+    assert.equal(s.following.current, true);
+    s.follow.changed(); s.flush();
+    assert.equal(s.element.scrollTop, 1200);
+  } finally { s.cleanup(); }
+});
+
+test('canvas swap keeps following at the latest message bottom after anchor insertion', () => {
+  const s = setup();
+  try {
+    s.attach(); s.flush();
+    s.follow.beginSwap();
+    s.element.scrollHeight = 1600;
+    s.element.top = 300;
+    s.element.emit('scroll');
+    s.follow.endSwap();
+    s.flush();
+    assert.equal(s.following.current, true);
+    assert.equal(s.element.scrollTop, 1400);
+  } finally { s.cleanup(); }
+});
+
 test('near-bottom upward wheel stays paused until a gesture reaches the true bottom or jumps', () => {
   const s = setup();
   try {

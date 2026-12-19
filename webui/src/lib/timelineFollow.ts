@@ -59,6 +59,9 @@ export function createTimelineFollow(
   let generation = 0;
   let gestureUntil = 0;
   let suppressWritesUntil = 0;
+  /** DOM mutation / resize caused by streamed rows or a canvas swap: scroll deltas
+   *  observed inside this window are layout corrections, not reader intent. */
+  let layoutUntil = 0;
   let txDepth = 0;
   let txAnchor: ScrollAnchor = null;
   let anchorFrame: number | null = null;
@@ -192,6 +195,15 @@ export function createTimelineFollow(
     const top = element.scrollTop;
     const height = element.scrollHeight;
     const viewport = element.clientHeight;
+    // Ignore scroll events produced while a canvas swap is awaiting its
+    // post-commit anchor restoration (browser scroll anchoring, DOM replace).
+    if (txDepth > 0 || anchorFrame !== null) {
+      lastTop = top;
+      lastHeight = height;
+      lastClientHeight = viewport;
+      writtenTop = null;
+      return;
+    }
     // A growing scrollport clamps a bottom-pinned scroll position *down*; the
     // resulting upward delta is layout, not a reader. (Keyboard close, panel
     // toggle, or a composer collapse that escaped the measurement pin.)
@@ -211,6 +223,10 @@ export function createTimelineFollow(
         } else if (viewportGrew && !gesture && atBottom()) {
           // Scrollport growth clamped the previous bottom to the new bottom:
           // the reader never moved relative to the tail.
+        } else if (now() < layoutUntil && !gesture) {
+          // DOM insertion/replacement (e.g. a steer bubble inserted at its
+          // causal anchor) shifts scrollTop without any user gesture. Keep the
+          // follow state so the next frame returns to the true tail.
         } else {
           release();
         }
@@ -452,6 +468,7 @@ export function createTimelineFollow(
 
     const onResize = () => {
       if (!element) return;
+      layoutUntil = now() + 250;
       if (element.clientHeight > 0) {
         if (!visible) {
           // `display:none` ends: Chrome restores the old scrollTop and fires a
@@ -473,7 +490,11 @@ export function createTimelineFollow(
     observer?.observe(next);
     observer?.observe(next.querySelector('.timeline-inner') ?? next);
     const mutations = typeof MutationObserver !== 'undefined'
-      ? new MutationObserver(changed) : null;
+      ? new MutationObserver(() => {
+          layoutUntil = now() + 250;
+          changed();
+        })
+      : null;
     // Attributes are intentionally excluded: class/aria churn does not change
     // height, and the whole transcript is observed.
     mutations?.observe(next, { subtree: true, childList: true, characterData: true });

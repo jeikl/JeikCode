@@ -18054,7 +18054,12 @@ pub enum ChatEvent {
     /// spinning while a slow sibling keeps running; `output`/`duration_ms` stay
     /// on the later `tool_result` frame. Purely observational.
     #[serde(rename = "tool_finished")]
-    ToolFinished { id: String, success: bool },
+    ToolFinished {
+        id: String,
+        success: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
     /// Provider 请求已打开。仅用于驱动 TTFT 等待计时，不落盘。
     #[serde(rename = "model_request_started")]
     ModelRequestStarted { request_id: u64 },
@@ -19180,6 +19185,7 @@ mod chat_event_type_tests {
             AgentEvent::ToolFinished {
                 call_id: "call-1".into(),
                 is_error: false,
+                preview_output: None,
             },
             "sess-timing",
         );
@@ -21623,7 +21629,11 @@ impl ChatRuntimeProjector {
                     }]
                 }
             }
-            Agent::ToolFinished { call_id, is_error } => {
+            Agent::ToolFinished {
+                call_id,
+                is_error,
+                preview_output,
+            } => {
                 let finished_at = Self::now_ms();
                 let is_task_ctl = self
                     .live_tools
@@ -21646,6 +21656,7 @@ impl ChatRuntimeProjector {
                 let mut events = vec![ChatEvent::ToolFinished {
                     id: call_id.clone(),
                     success: !is_error,
+                    output: preview_output,
                 }];
                 if let Some(metric) = self.live_tools.get(&call_id) {
                     if let Some(duration_ms) = duration_ms {

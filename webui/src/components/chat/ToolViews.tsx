@@ -785,11 +785,11 @@ export function ToolExpandedBody({
           )}
         </div>
       )}
-      {tool.output && (
+      {(tool.output || diffPreview) && (
         <>
           {diffPreview ? (
             <>
-              {(diffIsPlanned || isDiagnostic || isFailed) && tool.output.trim() ? (
+              {(diffIsPlanned || isDiagnostic || isFailed) && tool.output?.trim() ? (
                 <pre class="tool-edit-error">{highlightText(tool.output.trim(), search)}</pre>
               ) : null}
               <DiffBody
@@ -800,7 +800,7 @@ export function ToolExpandedBody({
                 search={search}
               />
             </>
-          ) : (
+          ) : tool.output ? (
             <CopyableCodeBlock
               text={outputPretty?.text || tool.output}
               lang={outputPretty?.lang}
@@ -808,7 +808,7 @@ export function ToolExpandedBody({
               outputRef={outputRef}
               search={search}
             />
-          )}
+          ) : null}
         </>
       )}
     </div>

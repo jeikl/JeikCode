@@ -42,6 +42,36 @@ test('tool typed actions: start, live append, replay replace, finish', () => {
   assert.equal(toolOf(rows, 't1')?.status, 'done');
 });
 
+test('parallel tool_finished exposes an early per-tool output without touching siblings', () => {
+  let rows: Row[] = reduceCanvasEvent([{ role: 'assistant', parts: [], seq: 1 }], {
+    type: 'tool_start',
+    tool: { id: 'edit-1', name: 'edit', args: '{}', status: 'pending' },
+  });
+  rows = reduceCanvasEvent(rows, {
+    type: 'tool_start',
+    tool: { id: 'bash-2', name: 'bash', args: '{}', status: 'pending' },
+  });
+  rows = reduceCanvasEvent(rows, {
+    type: 'tool_finished',
+    id: 'edit-1',
+    success: true,
+    output: 'Edited src/a.rs',
+  });
+  assert.equal(toolOf(rows, 'edit-1')?.status, 'done');
+  assert.equal(toolOf(rows, 'edit-1')?.output, 'Edited src/a.rs');
+  assert.equal(toolOf(rows, 'bash-2')?.status, 'pending');
+  assert.equal(toolOf(rows, 'bash-2')?.output, undefined);
+  // Authoritative result later still replaces the preview.
+  rows = reduceCanvasEvent(rows, {
+    type: 'tool_result',
+    id: 'edit-1',
+    name: 'edit',
+    output: 'final diff',
+    success: true,
+  });
+  assert.equal(toolOf(rows, 'edit-1')?.output, 'final diff');
+});
+
 test('repeated task tool_start never regresses running subtasks to waiting', () => {
   const args = JSON.stringify({
     tasks: [

@@ -7734,6 +7734,7 @@ impl RunningAgent {
                         self.rt.emit(AgentEvent::ToolFinished {
                             call_id: call.id.clone(),
                             is_error: true,
+                            preview_output: None,
                         });
                         let content = match &first_failed_call {
                             Some((failed_idx, failed_id, failed_name)) => {
@@ -7871,9 +7872,12 @@ impl RunningAgent {
                         // so a fast call in a batch with a slow sibling would keep its row
                         // spinning until the slow one returns. Announce the completion here
                         // — the row can settle while the batch is still running.
+                        let preview_output = (r.content.len() <= 65_536)
+                            .then(|| r.content.clone());
                         let _ = events.send(AgentEvent::ToolFinished {
                             call_id: call.id.clone(),
                             is_error: r.is_error,
+                            preview_output,
                         });
                         (
                             idx,

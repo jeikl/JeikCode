@@ -1059,9 +1059,9 @@ async fn higher_wave_failure_respects_require_prior_success_flag() {
                     lifecycle.push(format!("started:{}", call.id));
                     started.push(call.id)
                 }
-                AgentEvent::ToolFinished { call_id, is_error } => {
-                    lifecycle.push(format!("finished:{call_id}:{is_error}"))
-                }
+                AgentEvent::ToolFinished {
+                    call_id, is_error, ..
+                } => lifecycle.push(format!("finished:{call_id}:{is_error}")),
                 AgentEvent::ToolResult { result } => {
                     results.push((result.call_id, result.is_error, result.content))
                 }
@@ -1291,9 +1291,9 @@ async fn structured_exit_status_failure_gates_lower_waves() {
                     lifecycle.push(format!("started:{}", call.id));
                     started.push(call.id)
                 }
-                AgentEvent::ToolFinished { call_id, is_error } => {
-                    lifecycle.push(format!("finished:{call_id}:{is_error}"))
-                }
+                AgentEvent::ToolFinished {
+                    call_id, is_error, ..
+                } => lifecycle.push(format!("finished:{call_id}:{is_error}")),
                 AgentEvent::ToolResult { result } => {
                     results.push((result.call_id, result.is_error, result.content))
                 }

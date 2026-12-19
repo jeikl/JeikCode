@@ -346,6 +346,11 @@ pub enum AgentEvent {
     ToolFinished {
         call_id: String,
         is_error: bool,
+        /// Purely observational early result preview so clients can render
+        /// each parallel tool independently before the ordered Phase-③
+        /// `ToolResult` lands. Large results omit the preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_output: Option<String>,
     },
     ToolResult {
         result: ToolResult,
