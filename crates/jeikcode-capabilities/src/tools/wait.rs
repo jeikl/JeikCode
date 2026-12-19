@@ -73,12 +73,16 @@ impl Tool for WaitTool {
 
     async fn execute(&self, _args: &str, _ctx: &ToolContext) -> ToolResult {
         let runtime = self.runtime_state();
-        let has_promoted = runtime
-            .active_background_tasks()
-            .iter()
-            .any(|task| task.kind == TaskKind::PromotedForeground);
-        if !has_promoted {
-            return err("No promoted foreground background task is running; cannot enter sleep.");
+        let has_waitable = runtime.active_background_tasks().iter().any(|task| {
+            matches!(
+                task.kind,
+                TaskKind::PromotedForeground | TaskKind::UserHandoff
+            )
+        });
+        if !has_waitable {
+            return err(
+                "No waitable background task is running (only one_shot promoted tasks or user handoff tasks can be waited on); cannot enter sleep.",
+            );
         }
         ok("Slept successfully.")
     }
@@ -150,13 +154,24 @@ mod tests {
 
         let empty = tool.execute("{}", &dummy_ctx()).await;
         assert!(empty.is_error);
-        assert!(empty.content.contains("No promoted foreground"));
+        assert!(empty.content.contains("No waitable background task"));
 
         // Explicit run_mode=service services are deliberately NOT waitable.
         seed_task(&rt, "job_detached", TaskKind::DetachedService);
         let detached_only = tool.execute("{}", &dummy_ctx()).await;
         assert!(detached_only.is_error);
-        assert!(detached_only.content.contains("No promoted foreground"));
+        assert!(detached_only
+            .content
+            .contains("No waitable background task"));
+    }
+
+    #[tokio::test]
+    async fn wait_succeeds_with_user_handoff_task() {
+        let rt = Arc::new(BashRuntimeState::new());
+        seed_task(&rt, "job_handoff", TaskKind::UserHandoff);
+        let tool = WaitTool::with_runtime_state(Arc::clone(&rt));
+        let result = tool.execute("{}", &dummy_ctx()).await;
+        assert!(!result.is_error, "{}", result.content);
     }
 
     #[tokio::test]

@@ -156,13 +156,16 @@ enum RunMode {
     #[default]
     OneShot,
     Service,
+    Handoff,
 }
 
 impl Args {
     fn effective_run_mode(&self) -> Result<RunMode, String> {
         match (self.run_mode, self.background) {
             (Some(mode), None) => Ok(mode),
-            (Some(RunMode::OneShot), Some(true)) | (Some(RunMode::Service), Some(false)) => Err(
+            (Some(RunMode::OneShot), Some(true))
+            | (Some(RunMode::Service), Some(false))
+            | (Some(RunMode::Handoff), Some(_)) => Err(
                 "conflicting `run_mode` and legacy `background` arguments; use only `run_mode`"
                     .to_string(),
             ),
@@ -242,9 +245,9 @@ impl Tool for BashTool {
                 },
                 "run_mode": {
                     "type": "string",
-                    "enum": ["one_shot", "service"],
+                    "enum": ["one_shot", "service", "handoff"],
                     "default": "one_shot",
-                    "description": "Lifetime intent. 'one_shot' (default): commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, the system automatically moves it to background after a while, then sends periodic progress/completion notifications and can wake you while sleeping via wait. 'service': ONLY for true long-lived services (dev/mock servers, watchers, workers, daemons); returns a task id, stays alive after this call, is not waitable, and sends no progress notifications or sleep wakeups. Never use 'service' for builds or log-streaming commands."
+                    "description": "Lifetime intent. 'one_shot' (default): commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, the system automatically moves it to background after a while, then sends periodic progress/completion notifications and can wake you while sleeping via wait. 'service': ONLY for true long-lived services (dev/mock servers, watchers, workers, daemons); returns a task id, stays alive after this call, is not waitable, and sends no progress notifications or sleep wakeups. 'handoff': an external interactive program whose control is handed to the user; returns a task id, is user-owned, has no agent timeout/pulses/kill, and supports completion-only wait. Never use 'service' for builds or log-streaming commands."
                 },
                 "settle_secs": {
                     "type": "integer",
@@ -326,7 +329,12 @@ impl Tool for BashTool {
             Ok(mode) => mode,
             Err(reason) => return err(format!("run_command: {reason}")),
         };
-        let is_service = run_mode == RunMode::Service;
+        let is_service = matches!(run_mode, RunMode::Service | RunMode::Handoff);
+        let spawn_kind = if run_mode == RunMode::Handoff {
+            TaskKind::UserHandoff
+        } else {
+            TaskKind::DetachedService
+        };
         let bash_cfg = resolve_bash_timeout_config();
         #[cfg(test)]
         let max_timeout = test_max_timeout_secs()
@@ -559,6 +567,12 @@ impl Tool for BashTool {
         let job_guard =
             crate::process_utils::assign_child_to_kill_on_close_job(&child).map(Arc::new);
         #[cfg(windows)]
+        if run_mode == RunMode::Handoff {
+            if let Some(job) = job_guard.as_ref() {
+                job.disarm_kill_on_close();
+            }
+        }
+        #[cfg(windows)]
         let mut child = child;
         #[cfg(not(target_os = "windows"))]
         let mut child = PgroupChild::new(child);
@@ -684,6 +698,10 @@ impl Tool for BashTool {
                         {
                             child.terminated = true;
                         }
+                        #[cfg(target_os = "windows")]
+                        if let Some(job) = job_guard.as_ref() {
+                            job.disarm_kill_on_close();
+                        }
                         live.mark_draining_exit();
                         let mut pipe_ctx = PipeDrainCtx {
                             stdout: &mut stdout,
@@ -785,11 +803,11 @@ impl Tool for BashTool {
                 .unwrap_or_else(|| format!("jeikcode-back-{session_id}-{pid_num}.log"));
             let coord_opt = runtime.coordinator();
             let _gate = coord_opt.as_ref().map(|c| c.enter_promotion_gate());
-            live.promote_to_background(TaskKind::DetachedService, &bg_log_path_display);
+            live.promote_to_background(spawn_kind, &bg_log_path_display);
             if let Some(ref coord) = coord_opt {
                 coord.register_task(jeikcode_kernel::task_coordinator::TrackedTaskEntry {
                     task_id: task_id.clone(),
-                    kind: TaskKind::DetachedService,
+                    kind: spawn_kind,
                     state: jeikcode_kernel::task_coordinator::LiveState::Running,
                     command: effective_command.clone(),
                     pid: pid_num,
@@ -809,7 +827,7 @@ impl Tool for BashTool {
                     crate::session::PersistedRunningTask {
                         daemon_boot_id: boot_id,
                         task_id: task_id.clone(),
-                        kind: TaskKind::DetachedService,
+                        kind: spawn_kind,
                         command: effective_command.clone(),
                         pid: pid_num,
                         log_path: bg_log_path_display.clone(),
@@ -868,20 +886,31 @@ impl Tool for BashTool {
                 ""
             };
             let log_info = format!("\nLog path: {bg_log_path_display}");
-            let guidance_note = format!(
-                "\n\n[Note: The process is a resident service (`run_mode=service`, `DetachedService`) that stays alive after this tool call. Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed.]"
-            );
+            let guidance_note = if spawn_kind == TaskKind::UserHandoff {
+                format!(
+                    "\n\n[Note: This external program is handed off to the user (`run_mode=handoff`, `UserHandoff`). Agent `task_ctl kill` is disabled; the user owns its lifecycle. Exit results will be delivered once.]"
+                )
+            } else {
+                format!(
+                    "\n\n[Note: The process is a resident service (`run_mode=service`, `DetachedService`) that stays alive after this tool call. Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed.]"
+                )
+            };
             let cancelled_note = if startup_observation_cancelled {
                 "\n\n[Note: the turn was cancelled while observing startup. The process was already \
                  spawned and remains detached; use the PID or task_id above to stop it.]"
             } else {
                 ""
             };
+            let start_label = if spawn_kind == TaskKind::UserHandoff {
+                "External program handed off to user (run_mode=handoff)."
+            } else {
+                "Service started (run_mode=service)."
+            };
             let mut result = ok(format!(
-                "Service started (run_mode=service).\nTask ID: {task_id}\nCommand: `{effective_command}`\n{pid_info}{port_info}{log_info}{unverified_note}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}{cancelled_note}{guidance_note}"
+                "{start_label}\nTask ID: {task_id}\nCommand: `{effective_command}`\n{pid_info}{port_info}{log_info}{unverified_note}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}{cancelled_note}{guidance_note}"
             ));
             result.background_meta = Some(ToolBackgroundMeta {
-                kind: TaskKind::DetachedService,
+                kind: spawn_kind,
                 task_id,
                 pid: Some(pid_num),
                 log_path: Some(bg_log_path_display.clone()),
@@ -1532,6 +1561,32 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                 status = bg_child.wait() => {
                     #[cfg(not(target_os = "windows"))]
                     bg_child.mark_terminated();
+                    // Track the whole process tree: the direct shell exiting does not finish
+                    // a background/handoff task while descendants are still alive.
+                    #[cfg(windows)]
+                    if let Some(job) = _keep_job.as_ref() {
+                        while job.active_processes().unwrap_or(0) > 0 {
+                            if bg_live.kill.is_cancelled() {
+                                job.terminate();
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    if let Some(pgid) = args.child_pid {
+                        loop {
+                            let alive = unsafe { killpg(pgid as i32, 0) } == 0;
+                            if !alive {
+                                break;
+                            }
+                            if bg_live.kill.is_cancelled() {
+                                unsafe { killpg(pgid as i32, SIGKILL) };
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
                     break status.ok();
                 }
                 n = bg_stdout.read(&mut out_buf), if !out_done => {
@@ -7227,7 +7282,19 @@ mod tests {
         let conflicting =
             parse_args(r#"{"command":"x","run_mode":"one_shot","background":true}"#).unwrap();
         assert!(conflicting.effective_run_mode().is_err());
-        assert!(parse_args(r#"{"command":"x","run_mode":"handoff"}"#).is_err());
+        assert_eq!(
+            parse_args(r#"{"command":"x","run_mode":"handoff"}"#)
+                .unwrap()
+                .effective_run_mode()
+                .unwrap(),
+            RunMode::Handoff
+        );
+        assert!(
+            parse_args(r#"{"command":"x","run_mode":"handoff","background":true}"#)
+                .unwrap()
+                .effective_run_mode()
+                .is_err()
+        );
     }
 
     #[tokio::test]

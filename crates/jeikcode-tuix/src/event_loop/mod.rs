@@ -18261,7 +18261,8 @@ fn bg_task_badge_suffix(meta: &jeikcode_kernel::tool::ToolBackgroundMeta) -> Str
         jeikcode_kernel::tool::TaskKind::PromotedForeground => {
             crate::i18n::t(crate::i18n::Msg::BgTaskPromotedBadge { id: &meta.task_id }).into_owned()
         }
-        jeikcode_kernel::tool::TaskKind::DetachedService => {
+        jeikcode_kernel::tool::TaskKind::DetachedService
+        | jeikcode_kernel::tool::TaskKind::UserHandoff => {
             crate::i18n::t(crate::i18n::Msg::BgTaskDetachedBadge { id: &meta.task_id }).into_owned()
         }
     }

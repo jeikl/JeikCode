@@ -1029,7 +1029,8 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
         let background_meta = result.background_meta.as_ref();
         let status = match background_meta.map(|m| m.kind) {
             Some(jeikcode_kernel::tool::TaskKind::PromotedForeground) => ToolMetricStatus::Promoted,
-            Some(jeikcode_kernel::tool::TaskKind::DetachedService) => ToolMetricStatus::Detached,
+            Some(jeikcode_kernel::tool::TaskKind::DetachedService)
+            | Some(jeikcode_kernel::tool::TaskKind::UserHandoff) => ToolMetricStatus::Detached,
             None if result.is_error => ToolMetricStatus::Error,
             None => ToolMetricStatus::Done,
         };

@@ -115,6 +115,7 @@ fn format_kind_label(kind: TaskKind) -> &'static str {
     match kind {
         TaskKind::PromotedForeground => "promoted_foreground",
         TaskKind::DetachedService => "detached_service",
+        TaskKind::UserHandoff => "user_handoff",
     }
 }
 
@@ -150,6 +151,15 @@ async fn execute_kill(
     _reason: Option<&str>,
     ctx: &ToolContext,
 ) -> ToolResult {
+    if runtime
+        .active_background_tasks()
+        .iter()
+        .any(|t| t.task_id == task_id && t.kind == TaskKind::UserHandoff)
+    {
+        return err(format!(
+            "task_ctl: task `{task_id}` is owned by the user; agent kill is disabled."
+        ));
+    }
     let Some(entry) = runtime.kill_by_task_id(task_id) else {
         return err(format!(
             "task_ctl: no active task found with task_id `{task_id}`. Run task_ctl(action=\"list\") to inspect active tasks."

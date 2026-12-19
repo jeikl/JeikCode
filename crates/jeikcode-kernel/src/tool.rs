@@ -79,6 +79,7 @@ impl ToolExitStatus {
 pub enum TaskKind {
     PromotedForeground,
     DetachedService,
+    UserHandoff,
 }
 
 impl TaskKind {
@@ -87,6 +88,7 @@ impl TaskKind {
         match self {
             Self::PromotedForeground => "promoted_foreground",
             Self::DetachedService => "detached_service",
+            Self::UserHandoff => "user_handoff",
         }
     }
 }

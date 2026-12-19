@@ -1945,7 +1945,7 @@ impl UiState {
             .fold((0, 0), |(mut fg, mut bg), task| {
                 match task.kind {
                     TaskKind::PromotedForeground => fg += 1,
-                    TaskKind::DetachedService => bg += 1,
+                    TaskKind::DetachedService | TaskKind::UserHandoff => bg += 1,
                 }
                 (fg, bg)
             })

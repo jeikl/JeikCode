@@ -3457,7 +3457,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         .as_ref()
                         .map(|runtime| Arc::clone(&runtime.parts.task_coordinator))
                     {
-                        if coord.has_draining_exit_tasks() || coord.has_running_promoted() {
+                        if coord.has_draining_exit_tasks() || coord.has_running_waitable() {
                             for _ in 0..3 {
                                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                                 if !coord.has_draining_exit_tasks() {
@@ -3496,7 +3496,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     Ordering::Release,
                                 );
                             }
-                        } else if !coord.has_running_promoted() && goal.is_none() {
+                        } else if !coord.has_running_waitable() && goal.is_none() {
                             if let Some((turn_id, reason, snapshot, stats)) =
                                 held_turn.take(&runtime_event_tx)
                             {
@@ -6698,7 +6698,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             .as_ref()
                                             .map(|runtime| Arc::clone(&runtime.parts.task_coordinator))
                                         {
-                                            if coord.has_running_promoted()
+                                            if coord.has_running_waitable()
                                                 || coord.has_pending_interrupts()
                                             {
                                                 if active_turn_root_message_id.is_none() {

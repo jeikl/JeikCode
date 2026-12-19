@@ -468,10 +468,11 @@ impl TaskCoordinator {
     pub fn try_enter_held_turn(&self) -> Result<(), Vec<InterruptEvent>> {
         let _gate = self.enter_promotion_gate();
         let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let has_running_promoted = g.tasks.values().any(|t| {
-            t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
+        let has_running_waitable = g.tasks.values().any(|t| {
+            matches!(t.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff)
+                && matches!(t.state, LiveState::Running)
         });
-        if !g.events.is_empty() || !has_running_promoted {
+        if !g.events.is_empty() || !has_running_waitable {
             g.waiting_in_held_turn = false;
             g.held_epoch = g.held_epoch.wrapping_add(1);
             Err(std::mem::take(&mut g.events))
@@ -527,6 +528,19 @@ impl TaskCoordinator {
         g.tasks.values().any(|t| {
             t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
         })
+    }
+
+    /// 查询是否有处于 `Running` 态的用户 handoff 任务（completion-only wait）。
+    pub fn has_running_user_handoff(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.tasks
+            .values()
+            .any(|t| t.kind == TaskKind::UserHandoff && matches!(t.state, LiveState::Running))
+    }
+
+    /// 查询当前是否存在任意可 wait 的任务（PromotedForeground 或 UserHandoff）。
+    pub fn has_running_waitable(&self) -> bool {
+        self.has_running_promoted() || self.has_running_user_handoff()
     }
 
     /// 查询当前是否存在已退出、正在 2s 排空日志中的后台任务（供唤醒聚合短等窗口判定）。

@@ -21518,6 +21518,7 @@ impl ChatRuntimeProjector {
                         status: match bg_meta.kind {
                             jeikcode_kernel::tool::TaskKind::PromotedForeground => "promoted",
                             jeikcode_kernel::tool::TaskKind::DetachedService => "detached",
+                            jeikcode_kernel::tool::TaskKind::UserHandoff => "handoff",
                         }
                         .to_string(),
                         started_at: metric
@@ -29813,9 +29814,13 @@ fn has_running_detached_service_in(
             .cloned()
             .collect();
     runtimes.into_iter().any(|rt| {
-        rt.active_background_tasks()
-            .into_iter()
-            .any(|t| t.kind == jeikcode_kernel::tool::TaskKind::DetachedService)
+        rt.active_background_tasks().into_iter().any(|t| {
+            matches!(
+                t.kind,
+                jeikcode_kernel::tool::TaskKind::DetachedService
+                    | jeikcode_kernel::tool::TaskKind::UserHandoff
+            )
+        })
     })
 }
 
