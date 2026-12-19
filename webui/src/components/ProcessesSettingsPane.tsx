@@ -677,49 +677,11 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
         </div>
       </div>
 
-      {/* 3. 模型通信超时 */}
+      {/* 3. 超时设置 */}
       <div class="cc-section-head">
         <span class="cc-section-title">{t('settings.procSectionStreaming')}</span>
       </div>
       <div class="ds-settings-list">
-        {(
-          [
-            ['open_timeout_secs', 'settings.procStreamOpenTitle', 0, 1800, undefined],
-            ['ttft_secs', 'settings.procStreamTtftTitle', 0, 1800, undefined],
-            [
-              'transition_secs',
-              'settings.procStreamTransitionTitle',
-              0,
-              1800,
-              'settings.procStreamTransitionDesc',
-            ],
-            ['streaming_sliding_secs', 'settings.procStreamSlidingTitle', 0, 1800, undefined],
-            ['first_token_timeout_retries', 'settings.procStreamRetriesTitle', 0, 20, undefined],
-          ] as const
-        ).map(([field, labelKey, min, max, descKey]) => (
-          <div key={field} class="ds-setting-row">
-            <div class="ds-setting-info">
-              <span class="ds-setting-title">{t(labelKey)}</span>
-              {descKey && <span class="ds-setting-desc">{t(descKey)}</span>}
-            </div>
-            <div class="ds-setting-control">
-              <SettingsNumberInput
-                value={draft.coding[field]}
-                min={min}
-                max={max}
-                unit={field === 'first_token_timeout_retries' ? undefined : 's'}
-                ariaLabel={t(labelKey)}
-                onCommit={(v) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    coding: { ...prev.coding, [field]: v },
-                  }))
-                }
-              />
-            </div>
-          </div>
-        ))}
-        {/* 工具与轮次控制（紧接模型通信超时，无小节标题，保持统一行距） */}
         <div class="ds-setting-row">
           <div class="ds-setting-info">
             <span class="ds-setting-title">{t('settings.procBashMaxTimeoutTitle')}</span>
@@ -777,6 +739,44 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
           </div>
         </div>
 
+        {(
+          [
+            ['open_timeout_secs', 'settings.procStreamOpenTitle', 0, 1800, undefined],
+            ['ttft_secs', 'settings.procStreamTtftTitle', 0, 1800, undefined],
+            [
+              'transition_secs',
+              'settings.procStreamTransitionTitle',
+              0,
+              1800,
+              'settings.procStreamTransitionDesc',
+            ],
+            ['streaming_sliding_secs', 'settings.procStreamSlidingTitle', 0, 1800, undefined],
+            ['first_token_timeout_retries', 'settings.procStreamRetriesTitle', 0, 20, undefined],
+          ] as const
+        ).map(([field, labelKey, min, max, descKey]) => (
+          <div key={field} class="ds-setting-row">
+            <div class="ds-setting-info">
+              <span class="ds-setting-title">{t(labelKey)}</span>
+              {descKey && <span class="ds-setting-desc">{t(descKey)}</span>}
+            </div>
+            <div class="ds-setting-control">
+              <SettingsNumberInput
+                value={draft.coding[field]}
+                min={min}
+                max={max}
+                unit={field === 'first_token_timeout_retries' ? undefined : 's'}
+                ariaLabel={t(labelKey)}
+                onCommit={(v) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    coding: { ...prev.coding, [field]: v },
+                  }))
+                }
+              />
+            </div>
+          </div>
+        ))}
+        {/* 工具与轮次控制（紧接模型通信参数，无小节标题，保持统一行距） */}
         <div class="ds-setting-row">
           <div class="ds-setting-info">
             <span class="ds-setting-title">{t('settings.procTimeoutMcpTitle')}</span>
