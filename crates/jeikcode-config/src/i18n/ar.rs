@@ -335,6 +335,7 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "المهمة تقترب من الحد الأقصى للمهلة".into(),
         Msg::SysEventDaemonRestarted => "تنبيه حول مهام غير مكتملة قبل إعادة تشغيل الخدمة".into(),
         Msg::SysEventProgressPulse => "فحص التقدم الدوري".into(),
+        Msg::SysEventTaskUpdate => "تحديث مهمة الخلفية".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("العمليات · أمامي {foreground} · خلفي {background}").into(),
         Msg::TasksPanelMore { count } => format!("… والمزيد {count} · /tasks لعرض القائمة").into(),
         Msg::CmdDescTasks => "المهام الخلفية".into(),

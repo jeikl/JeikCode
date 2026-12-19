@@ -337,6 +337,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "La tarea se acerca al límite de tiempo".into(),
         Msg::SysEventDaemonRestarted => "Tarea inconclusa perdida tras reiniciar el servicio".into(),
         Msg::SysEventProgressPulse => "Comprobación periódica de progreso".into(),
+        Msg::SysEventTaskUpdate => "Actualización de tarea en segundo plano".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("Procesos · primer plano {foreground} · segundo plano {background}").into(),
         Msg::TasksPanelMore { count } => format!("… +{count} más · /tasks para ver la lista").into(),
         Msg::CmdDescTasks => "Tareas en segundo plano".into(),

@@ -1868,6 +1868,7 @@ export const fr: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': 'Délai imminent',
   'systemEvent.header.daemonRestarted': 'Perdu au redémarrage',
   'systemEvent.header.progressPulse': 'Point d’avancement',
+  'systemEvent.header.taskUpdate': 'Mise à jour de tâche en arrière-plan',
   'systemEvent.kind.promotedForeground': 'Avant-plan',
   'systemEvent.kind.detachedService': 'Arrière-plan',
   'systemEvent.kind.userHandoff': 'Prise en main utilisateur',

@@ -2048,6 +2048,7 @@ pub enum Msg<'a> {
     SysEventHardTimeoutWarning,
     SysEventDaemonRestarted,
     SysEventProgressPulse,
+    SysEventTaskUpdate,
     TasksPanelHeader {
         foreground: usize,
         background: usize,

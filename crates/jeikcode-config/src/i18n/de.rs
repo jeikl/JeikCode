@@ -340,6 +340,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "Aufgabe nähert sich dem Zeitlimit".into(),
         Msg::SysEventDaemonRestarted => "Unvollständige Aufgabe nach Dienstneustart verloren".into(),
         Msg::SysEventProgressPulse => "Periodische Fortschrittsprüfung".into(),
+        Msg::SysEventTaskUpdate => "Hintergrundaufgaben-Update".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("Prozesse · Vordergrund {foreground} · Hintergrund {background}").into(),
         Msg::TasksPanelMore { count } => format!("… +{count} weitere · /tasks für die Liste").into(),
         Msg::CmdDescTasks => "Hintergrundaufgaben".into(),

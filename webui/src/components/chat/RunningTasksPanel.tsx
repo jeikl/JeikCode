@@ -93,7 +93,8 @@ export function RunningTasksPanel({
     );
     const isPromoted = task.kind === 'promoted_foreground';
     const isHandoff = task.kind === 'user_handoff';
-    const showPulseHourglass = isPromoted && nextPulseAtMs != null;
+    const isPulseMonitored = isPromoted || (task.pty === true && !isHandoff);
+    const showPulseHourglass = isPulseMonitored && nextPulseAtMs != null;
     const elapsedMs =
       task.started_at_ms > 0
         ? Math.max(task.uptime_secs * 1000, nowMs - task.started_at_ms)

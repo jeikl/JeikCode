@@ -1868,6 +1868,7 @@ export const ko: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': '제한 시간 임박',
   'systemEvent.header.daemonRestarted': '재시작으로 미완료',
   'systemEvent.header.progressPulse': '진행 점검',
+  'systemEvent.header.taskUpdate': '백그라운드 작업 업데이트',
   'systemEvent.kind.promotedForeground': '포그라운드',
   'systemEvent.kind.detachedService': '백그라운드',
   'systemEvent.kind.userHandoff': '사용자 인계',

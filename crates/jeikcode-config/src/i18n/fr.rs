@@ -337,6 +337,7 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "La tâche approche du délai maximal".into(),
         Msg::SysEventDaemonRestarted => "Tâche inachevée perdue après redémarrage du service".into(),
         Msg::SysEventProgressPulse => "Point d’avancement périodique".into(),
+        Msg::SysEventTaskUpdate => "Mise à jour de tâche en arrière-plan".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("Processus · premier plan {foreground} · arrière-plan {background}").into(),
         Msg::TasksPanelMore { count } => format!("… +{count} autres · /tasks pour la liste").into(),
         Msg::CmdDescTasks => "Tâches en arrière-plan".into(),

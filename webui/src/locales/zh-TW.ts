@@ -1868,6 +1868,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': '即將逾時',
   'systemEvent.header.daemonRestarted': '重啟未完成',
   'systemEvent.header.progressPulse': '進度巡檢',
+  'systemEvent.header.taskUpdate': '背景任務更新',
   'systemEvent.kind.promotedForeground': '前景',
   'systemEvent.kind.detachedService': '背景',
   'systemEvent.kind.userHandoff': '使用者接管',

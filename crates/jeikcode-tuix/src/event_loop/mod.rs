@@ -18313,6 +18313,20 @@ fn system_event_tone(
     }
 }
 
+fn system_event_header_title_for(
+    meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
+) -> String {
+    use jeikcode_kernel::task_coordinator::SystemEventKind;
+    use jeikcode_kernel::tool::TaskKind;
+    if meta.kind == SystemEventKind::ProgressPulse
+        && !meta.tasks.is_empty()
+        && meta.tasks.iter().all(|task| task.kind == TaskKind::UserHandoff)
+    {
+        return crate::i18n::t(crate::i18n::Msg::SysEventTaskUpdate).into_owned();
+    }
+    system_event_header_title(meta.kind)
+}
+
 fn system_event_header_title(kind: jeikcode_kernel::task_coordinator::SystemEventKind) -> String {
     use jeikcode_kernel::task_coordinator::SystemEventKind;
     let msg = match kind {
@@ -18386,7 +18400,7 @@ pub(crate) fn ui_lines_for_system_event(
 ) -> Vec<UiLine> {
     use crate::render::SystemEventTone;
     use jeikcode_kernel::task_coordinator::SystemEventKind;
-    let title = system_event_header_title(meta.kind);
+    let title = system_event_header_title_for(meta);
     let glyph = system_event_glyph(meta.kind);
     let tone = system_event_tone(meta.kind);
     let raw_detail = raw_text
@@ -18409,6 +18423,11 @@ pub(crate) fn ui_lines_for_system_event(
         return vec![UiLine::SystemEventCard { text, tone }];
     }
     if meta.kind == SystemEventKind::ProgressPulse {
+        let is_handoff_update = !meta.tasks.is_empty()
+            && meta
+                .tasks
+                .iter()
+                .all(|task| task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff);
         let mut out = Vec::new();
         for task in &meta.tasks {
             let count = pulse_counts
@@ -18421,7 +18440,9 @@ pub(crate) fn ui_lines_for_system_event(
             } else {
                 format!("{glyph} {title} · {} · {cmd}", task.task_id)
             };
-            line.push_str(&format!(" · ×{count}"));
+            if !is_handoff_update {
+                line.push_str(&format!(" · ×{count}"));
+            }
             // `progress_summary` is the model-facing "Task [id] `cmd` running …"
             // sentence: it repeats the id/command already shown on this row and
             // truncating it to 56 chars leaves only that duplicate, wrapping
@@ -18598,6 +18619,7 @@ mod tui_semantic_display_tests {
         SystemEventTaskRef {
             task_id: id.into(),
             kind: TaskKind::PromotedForeground,
+            pty: false,
             command: "for i in $(seq 1 18); do echo step $i; done".into(),
             exit_code,
             duration_secs,
@@ -18655,6 +18677,34 @@ mod tui_semantic_display_tests {
                 );
             }
             other => panic!("expected pulse card, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handoff_pty_update_uses_update_title_without_pulse_counter() {
+        let mut task = sample_task("job_hd_update", None, 10);
+        task.kind = TaskKind::UserHandoff;
+        task.pty = true;
+        let meta = SystemEventMeta {
+            kind: SystemEventKind::ProgressPulse,
+            tasks: vec![task],
+        };
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("job_hd_update".to_string(), 3usize);
+        let lines = ui_lines_for_system_event(&meta, "", Some(&counts));
+        assert_eq!(lines.len(), 1);
+        match &lines[0] {
+            UiLine::SystemEventCard { text, tone } => {
+                assert_eq!(*tone, crate::render::SystemEventTone::Pulse);
+                let expected = crate::i18n::t(crate::i18n::Msg::SysEventTaskUpdate);
+                assert!(
+                    text.contains(expected.as_ref()),
+                    "handoff update title missing: {text}"
+                );
+                assert!(text.contains("job_hd_update"), "{text}");
+                assert!(!text.contains("×3"), "handoff updates are not periodic pulses: {text}");
+            }
+            other => panic!("expected system card, got {other:?}"),
         }
     }
 
@@ -23068,7 +23118,12 @@ fn handle_agent_event(
             system_event,
         } => {
             use jeikcode_kernel::task_coordinator::SystemEventKind;
-            if system_event.kind == SystemEventKind::ProgressPulse {
+            let is_handoff_update = !system_event.tasks.is_empty()
+                && system_event
+                    .tasks
+                    .iter()
+                    .all(|task| task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff);
+            if system_event.kind == SystemEventKind::ProgressPulse && !is_handoff_update {
                 for task in &system_event.tasks {
                     *state.pulse_counts.entry(task.task_id.clone()).or_default() += 1;
                 }

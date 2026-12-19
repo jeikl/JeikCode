@@ -756,6 +756,7 @@ export interface SystemEventTaskRef {
   task_id: string;
   kind: TaskKind;
   command: string;
+  pty?: boolean;
   exit_code?: number;
   duration_secs: number;
   log_path?: string;

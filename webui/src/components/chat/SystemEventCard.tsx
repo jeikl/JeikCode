@@ -346,7 +346,13 @@ export function SystemEventCard({
   }, [isPulse, hasSearchMatch]);
 
   const tone = resolveCardTone(meta);
-  const titleText = t(headerKeyForKind(meta.kind));
+  const isHandoffUpdate =
+    meta.kind === 'progress_pulse' &&
+    meta.tasks.length > 0 &&
+    meta.tasks.every((task) => task.kind === 'user_handoff');
+  const titleText = t(
+    isHandoffUpdate ? 'systemEvent.header.taskUpdate' : headerKeyForKind(meta.kind),
+  );
   const cardLabel = t('systemEvent.header.notification');
   const rawBodyText = stripSystemEventWrapper(
     msg.parts

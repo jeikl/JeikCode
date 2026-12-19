@@ -340,6 +340,7 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "Задача приближается к жёсткому лимиту времени".into(),
         Msg::SysEventDaemonRestarted => "Незавершённая задача утрачена после перезапуска службы".into(),
         Msg::SysEventProgressPulse => "Периодическая проверка прогресса".into(),
+        Msg::SysEventTaskUpdate => "Обновление фоновой задачи".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("Процессы · передний план {foreground} · фон {background}").into(),
         Msg::TasksPanelMore { count } => format!("… ещё {count} · /tasks — список процессов").into(),
         Msg::CmdDescTasks => "Фоновые задачи".into(),

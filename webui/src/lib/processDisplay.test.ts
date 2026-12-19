@@ -25,6 +25,50 @@ function assistantRecord(
   };
 }
 
+test('PTY service pulses count as progress while handoff updates stay event-only', () => {
+  const ptyPulse = {
+    kind: 'progress_pulse' as const,
+    key: 'p-pty',
+    text: '',
+    pulseCount: 1,
+    origIdx: 0,
+    systemEvent: {
+      kind: 'progress_pulse' as const,
+      tasks: [
+        {
+          task_id: 'job_pty_service',
+          kind: 'detached_service' as const,
+          pty: true,
+          command: 'python app.py',
+          duration_secs: 10,
+        },
+      ],
+    },
+  };
+  const handoffPulse = {
+    kind: 'progress_pulse' as const,
+    key: 'p-handoff',
+    text: '',
+    pulseCount: 1,
+    origIdx: 1,
+    systemEvent: {
+      kind: 'progress_pulse' as const,
+      tasks: [
+        {
+          task_id: 'job_pty_handoff',
+          kind: 'user_handoff' as const,
+          pty: true,
+          command: 'node installer.js',
+          duration_secs: 10,
+        },
+      ],
+    },
+  };
+  const summary = summarizeProcessItems([ptyPulse, handoffPulse]);
+  assert.equal(summary.progressPulseCount, 1);
+  assert.equal(summary.systemEventCount, 1);
+});
+
 test('classifyToolProcessCategory maps built-in, inspect, subagent, and MCP tools consistently', () => {
   assert.equal(classifyToolProcessCategory('read'), 'read');
   assert.equal(classifyToolProcessCategory('read_file'), 'read');

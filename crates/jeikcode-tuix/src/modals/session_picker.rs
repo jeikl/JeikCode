@@ -2105,6 +2105,7 @@ mod tests {
             tasks: vec![SystemEventTaskRef {
                 task_id: "job_9".into(),
                 kind: TaskKind::PromotedForeground,
+                pty: false,
                 command: "cargo test".into(),
                 exit_code: Some(1),
                 duration_secs: 25,

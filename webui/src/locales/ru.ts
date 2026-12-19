@@ -1868,6 +1868,7 @@ export const ru: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': 'Скоро тайм-аут',
   'systemEvent.header.daemonRestarted': 'Утрачено при перезапуске',
   'systemEvent.header.progressPulse': 'Проверка прогресса',
+  'systemEvent.header.taskUpdate': 'Обновление фоновой задачи',
   'systemEvent.kind.promotedForeground': 'Передний план',
   'systemEvent.kind.detachedService': 'Фон',
   'systemEvent.kind.userHandoff': 'Передача пользователю',

@@ -1868,6 +1868,7 @@ export const ja: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': 'まもなく時間上限',
   'systemEvent.header.daemonRestarted': '再起動で未完了',
   'systemEvent.header.progressPulse': '進捗チェック',
+  'systemEvent.header.taskUpdate': 'バックグラウンドタスク更新',
   'systemEvent.kind.promotedForeground': 'フォアグラウンド',
   'systemEvent.kind.detachedService': 'バックグラウンド',
   'systemEvent.kind.userHandoff': 'ユーザー引継ぎ',

@@ -396,12 +396,15 @@ function eventTaskKind(task: { kind: TaskKind }): TaskKind {
   return task.kind;
 }
 
-/** 只有“在后台的前台任务”（promoted_foreground）会产生进度脉冲。 */
-function promotedTaskUnits(tasks: ReadonlyArray<{ kind: TaskKind }>): number {
-  return tasks.reduce(
-    (count, task) => count + (eventTaskKind(task) === 'promoted_foreground' ? 1 : 0),
-    0,
-  );
+/** 周期进度脉冲覆盖 promoted_foreground 与 agent 拥有的 PTY；user_handoff 为事件驱动更新，不计入脉冲计数。 */
+function promotedTaskUnits(
+  tasks: ReadonlyArray<{ kind: TaskKind; pty?: boolean }>,
+): number {
+  return tasks.reduce((count, task) => {
+    const kind = eventTaskKind(task);
+    const monitored = kind === 'promoted_foreground' || (task.pty === true && kind !== 'user_handoff');
+    return count + (monitored ? 1 : 0);
+  }, 0);
 }
 
 function localProgressPulseCount(items: ProcessItem[]): number {
@@ -543,6 +546,12 @@ export function summarizeProcessItems(
     }
     if (item.kind === 'progress_pulse') {
       const pulseUnits = promotedTaskUnits(item.systemEvent.tasks);
+      if (pulseUnits === 0) {
+        // User-owned handoff update events reuse the progress_pulse wire kind but
+        // are one-off notifications, not periodic pulse ticks.
+        systemEventCount += Math.max(1, item.systemEvent.tasks.length);
+        continue;
+      }
       progressPulseCount += item.pulseCount * pulseUnits;
       const summary =
         item.systemEvent.tasks.find((t) => t.progress_summary)?.progress_summary ??

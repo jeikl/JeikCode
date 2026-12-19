@@ -336,6 +336,7 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "最大実行時間の上限に近づいています".into(),
         Msg::SysEventDaemonRestarted => "サービス再起動前の未完了タスク通知".into(),
         Msg::SysEventProgressPulse => "定期進捗チェック".into(),
+        Msg::SysEventTaskUpdate => "バックグラウンドタスク更新".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("プロセス · フォアグラウンド {foreground} · バックグラウンド {background}").into(),
         Msg::TasksPanelMore { count } => format!("… 他 {count} 件 · /tasks で一覧表示").into(),
         Msg::CmdDescTasks => "バックグラウンドタスク".into(),

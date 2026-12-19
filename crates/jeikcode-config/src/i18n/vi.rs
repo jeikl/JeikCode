@@ -1462,6 +1462,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::SysEventHardTimeoutWarning => "Tác vụ sắp chạm giới hạn thời gian tối đa".into(),
         Msg::SysEventDaemonRestarted => "Tác vụ chưa xong bị mất khi khởi động lại dịch vụ".into(),
         Msg::SysEventProgressPulse => "Kiểm tra tiến độ định kỳ".into(),
+        Msg::SysEventTaskUpdate => "Cập nhật tác vụ nền".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("Tiến trình · nền trước {foreground} · nền sau {background}").into(),
         Msg::TasksPanelMore { count } => format!("… +{count} mục khác · /tasks để xem danh sách").into(),
         Msg::CmdDescTasks => "Tác vụ nền".into(),

@@ -1504,6 +1504,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::SysEventHardTimeoutWarning => "任务即将达到超时上限".into(),
         Msg::SysEventDaemonRestarted => "服务重启前未完成任务说明".into(),
         Msg::SysEventProgressPulse => "后台定时进度巡检".into(),
+        Msg::SysEventTaskUpdate => "后台任务更新".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("进程 · 前台 {foreground} · 后台 {background}").into(),
         Msg::TasksPanelMore { count } => format!("… 还有 {count} 项 · /tasks 查看进程列表").into(),
         Msg::CmdDescTasks => "后台任务".into(),

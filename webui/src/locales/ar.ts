@@ -1868,6 +1868,7 @@ export const ar: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': 'اقتربت المهلة',
   'systemEvent.header.daemonRestarted': 'فُقد عند إعادة التشغيل',
   'systemEvent.header.progressPulse': 'فحص التقدم',
+  'systemEvent.header.taskUpdate': 'تحديث مهمة الخلفية',
   'systemEvent.kind.promotedForeground': 'أمامي',
   'systemEvent.kind.detachedService': 'خلفي',
   'systemEvent.kind.userHandoff': 'تسليم للمستخدم',

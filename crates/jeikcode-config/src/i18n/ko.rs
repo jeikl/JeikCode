@@ -333,6 +333,7 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "작업이 최대 제한 시간에 근접함".into(),
         Msg::SysEventDaemonRestarted => "서비스 재시작 전 미완료 작업 안내".into(),
         Msg::SysEventProgressPulse => "정기 진행 점검".into(),
+        Msg::SysEventTaskUpdate => "백그라운드 작업 업데이트".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("프로세스 · 포그라운드 {foreground} · 백그라운드 {background}").into(),
         Msg::TasksPanelMore { count } => format!("… 외 {count}개 · /tasks 로 목록 보기").into(),
         Msg::CmdDescTasks => "백그라운드 작업".into(),

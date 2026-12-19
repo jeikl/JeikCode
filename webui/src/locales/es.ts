@@ -1868,6 +1868,7 @@ export const es: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': 'Límite próximo',
   'systemEvent.header.daemonRestarted': 'Perdida al reiniciar',
   'systemEvent.header.progressPulse': 'Comprobación de progreso',
+  'systemEvent.header.taskUpdate': 'Actualización de tarea en segundo plano',
   'systemEvent.kind.promotedForeground': 'Primer plano',
   'systemEvent.kind.detachedService': 'Segundo plano',
   'systemEvent.kind.userHandoff': 'Control del usuario',

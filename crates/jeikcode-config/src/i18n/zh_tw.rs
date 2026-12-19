@@ -348,6 +348,7 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SysEventHardTimeoutWarning => "任務即將達到逾時上限".into(),
         Msg::SysEventDaemonRestarted => "服務重啟前未完成任務說明".into(),
         Msg::SysEventProgressPulse => "背景定時進度巡檢".into(),
+        Msg::SysEventTaskUpdate => "背景任務更新".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("進程 · 前景 {foreground} · 背景 {background}").into(),
         Msg::TasksPanelMore { count } => format!("… 還有 {count} 項 · /tasks 查看進程列表").into(),
         Msg::CmdDescTasks => "背景任務".into(),

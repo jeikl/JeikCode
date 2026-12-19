@@ -1882,6 +1882,7 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'systemEvent.header.hardTimeoutWarning': 'Sắp quá thời gian',
   'systemEvent.header.daemonRestarted': 'Mất khi khởi động lại',
   'systemEvent.header.progressPulse': 'Kiểm tra tiến độ',
+  'systemEvent.header.taskUpdate': 'Cập nhật tác vụ nền',
   'systemEvent.kind.promotedForeground': 'Tiền cảnh',
   'systemEvent.kind.detachedService': 'Nền',
   'systemEvent.kind.userHandoff': 'Người dùng tiếp quản',

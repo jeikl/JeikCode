@@ -1536,6 +1536,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::SysEventHardTimeoutWarning => "Task approaching hard timeout".into(),
         Msg::SysEventDaemonRestarted => "Unfinished task lost on service restart".into(),
         Msg::SysEventProgressPulse => "Progress check".into(),
+        Msg::SysEventTaskUpdate => "Background task update".into(),
         Msg::TasksPanelHeader { foreground, background } => format!("Processes · foreground {foreground} · background {background}").into(),
         Msg::TasksPanelMore { count } => format!("… +{count} more · /tasks for process list").into(),
         Msg::CmdDescTasks => "Background tasks".into(),

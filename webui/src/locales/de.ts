@@ -1868,6 +1868,7 @@ export const de: Record<keyof typeof en, string> = {
   'systemEvent.header.hardTimeoutWarning': 'Zeitlimit naht',
   'systemEvent.header.daemonRestarted': 'Nach Neustart verloren',
   'systemEvent.header.progressPulse': 'Fortschrittsprüfung',
+  'systemEvent.header.taskUpdate': 'Hintergrundaufgaben-Update',
   'systemEvent.kind.promotedForeground': 'Vordergrund',
   'systemEvent.kind.detachedService': 'Hintergrund',
   'systemEvent.kind.userHandoff': 'Benutzerübergabe',

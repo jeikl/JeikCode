@@ -305,7 +305,10 @@ function ProcessPulseRow({
   const t = useT();
   const tasks = item.systemEvent.tasks;
   if (tasks.length === 0) return null;
-  const pulseTitle = t('systemEvent.header.progressPulse');
+  const isHandoffUpdate = tasks.every((task) => task.kind === 'user_handoff');
+  const pulseTitle = t(
+    isHandoffUpdate ? 'systemEvent.header.taskUpdate' : 'systemEvent.header.progressPulse',
+  );
   if (tasks.length === 1) {
     const task = tasks[0]!;
     return (
@@ -317,7 +320,7 @@ function ProcessPulseRow({
         tone="sky"
         statusIcon={<Activity size={13.5} strokeWidth={2.05} />}
         statusTitle={pulseTitle}
-        pulseCount={item.pulseCount}
+        pulseCount={isHandoffUpdate ? undefined : item.pulseCount}
         variant="card"
       />
     );
@@ -334,7 +337,7 @@ function ProcessPulseRow({
           tone="sky"
           statusIcon={<Activity size={13.5} strokeWidth={2.05} />}
           statusTitle={pulseTitle}
-          pulseCount={item.pulseCount}
+          pulseCount={isHandoffUpdate ? undefined : item.pulseCount}
           variant="card"
         />
       ))}
