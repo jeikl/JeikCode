@@ -566,13 +566,28 @@ mod tests {
         }
     }
 
+    async fn wait_for_pty_output(
+        session: &PtySession,
+        needle: &str,
+        timeout_ms: u64,
+    ) -> PtyOutputSlice {
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let slice = session.output_since(None, 65536);
+            if slice.data.contains(needle) || std::time::Instant::now() >= deadline {
+                return slice;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     #[tokio::test]
     async fn pty_output_cursor_and_exit_are_observable() {
         let id = format!("pty_test_{}", uuid::Uuid::new_v4().simple());
         let session = spawn_pty(echo_spec(&id)).expect("spawn pty");
         let state = session.wait_for_exit(5000).await;
         assert!(matches!(state, PtyExitState::Exited { .. }), "{state:?}");
-        let out = session.output_since(None, 8192);
+        let out = wait_for_pty_output(&session, "hello-pty", 2000).await;
         assert!(out.data.contains("hello-pty"), "output={:?}", out.data);
         let again = session.output_since(Some(out.cursor), 8192);
         assert!(again.data.is_empty());
@@ -612,7 +627,7 @@ mod tests {
             .expect("write stdin");
         let state = session.wait_for_exit(5000).await;
         assert!(matches!(state, PtyExitState::Exited { .. }), "{state:?}");
-        let out = session.output_since(None, 65536);
+        let out = wait_for_pty_output(&session, "pty-input-ok", 2000).await;
         assert!(out.data.contains("pty-input-ok"), "output={:?}", out.data);
         remove(&id);
     }
