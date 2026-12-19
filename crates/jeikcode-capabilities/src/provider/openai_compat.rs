@@ -494,6 +494,10 @@ impl LlmProvider for OpenAiCompatProvider {
         // 最多调整 3 次，绝不触碰思考块隔离标记。
         let has_same_host_raw = self.policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
+        let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed)
+            && !super::load_replay_policy_override(&scope)
+                .as_deref()
+                .is_some_and(super::reasoning_compat::policy_requires_foreign_strip);
         let mut adaptive_tries = 0u8;
         let mut effort_wire_retried = false;
         let mut off_wire_override = super::load_off_wire_override(&scope);
@@ -502,7 +506,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 max_tokens_field_override: self.max_tokens_field_override.load(Ordering::Relaxed),
                 stream_usage_unsupported: self.stream_usage_unsupported.load(Ordering::Relaxed),
                 strict_unsupported: self.strict_unsupported.load(Ordering::Relaxed),
-                downgrade_same_host_raw: self.same_host_raw_downgraded.load(Ordering::Relaxed),
+                downgrade_same_host_raw: !allow_same_host_raw,
                 reasoning_effort_off: off_wire_override.clone(),
             };
             let body = build_request_body_with_overrides(
@@ -543,26 +547,35 @@ impl LlmProvider for OpenAiCompatProvider {
                 Err(e)
                     if !effort_wire_retried
                         && e.http_status == Some(400)
-                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref())
-                        && super::thinking::allowed_reasoning_values(&e.message).is_some() =>
+                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref()) =>
                 {
-                    let allowed =
-                        super::thinking::allowed_reasoning_values(&e.message).unwrap_or_default();
-                    let candidate = [
-                        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-                    ]
-                    .into_iter()
-                    .find(|value| allowed.iter().any(|item| item == value));
-                    if let Some(candidate) = candidate {
-                        off_wire_override = Some(candidate.to_string());
-                        super::store_off_wire_override(&scope, candidate);
+                    if let Some(recovery) = super::reasoning_compat::recover_off_wire_error(
+                        &e,
+                        options,
+                        "openai_chat",
+                        off_wire_override.as_deref(),
+                    ) {
+                        off_wire_override = Some(recovery.wire.clone());
+                        super::store_off_recovery(
+                            &scope,
+                            &recovery.wire,
+                            recovery.allowed,
+                            recovery.reasoning_mandatory,
+                        );
                         effort_wire_retried = true;
                         tracing::info!(
                             scope = %scope,
-                            wire_value = candidate,
-                            "reasoning effort disable value learned from provider 400; retrying"
+                            wire_value = recovery.wire,
+                            "reasoning compat: learned wire value from provider 400; retrying"
                         );
                         continue;
+                    }
+                    if !effort_known_unsupported && is_reasoning_effort_rejection(&e) {
+                        self.effort_unsupported.store(true, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.chat_effort_unsupported = true;
+                        });
+                        return Err(effort_unsupported_error());
                     }
                     return Err(e);
                 }
@@ -624,16 +637,18 @@ impl LlmProvider for OpenAiCompatProvider {
                         });
                         adjusted = true;
                     }
-                    // 4. 同协议同 Host 跨模型盲捕报文遭 400/422 拒绝 -> 会话内降级为通用字段转译
+                    // 4. 同协议同 Host 跨模型盲捕报文遭 400/422 拒绝 -> 降级为通用字段转译
                     if !adjusted
-                        && !overrides.downgrade_same_host_raw
+                        && allow_same_host_raw
                         && has_same_host_raw
                         && super::should_downgrade_same_host_raw(&e)
                     {
+                        allow_same_host_raw = false;
                         self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
                         super::update_session_compat(&session_id, &scope, |p| {
                             p.same_host_raw_downgraded = true;
                         });
+                        super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                         adjusted = true;
                     }
                     if adjusted {

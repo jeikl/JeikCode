@@ -267,7 +267,10 @@ impl LlmProvider for AnthropicProvider {
         let idle = self.cfg.idle_timeout;
         let open_timeout = self.cfg.open_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
-        let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed);
+        let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed)
+            && !super::load_replay_policy_override(&scope)
+                .as_deref()
+                .is_some_and(super::reasoning_compat::policy_requires_foreign_strip);
         let mut omit_thinking_disabled =
             super::load_off_wire_override(&scope).as_deref() == Some("omit");
         let mut thinking_fallback_retried = false;
@@ -311,21 +314,36 @@ impl LlmProvider for AnthropicProvider {
                     super::update_session_compat(&session_id, &scope, |p| {
                         p.same_host_raw_downgraded = true;
                     });
+                    super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                     allow_same_host_raw = false;
                 }
-                Err(err)
-                    if !thinking_fallback_retried
-                        && err.http_status == Some(400)
-                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref())
-                        && {
-                            let m = err.message.to_ascii_lowercase();
-                            m.contains("thinking") && m.contains("disabled")
-                        } =>
-                {
-                    omit_thinking_disabled = true;
-                    thinking_fallback_retried = true;
-                    super::store_off_wire_override(&scope, "omit");
-                    continue;
+                Err(err) if !thinking_fallback_retried => {
+                    if let Some(recovery) = super::reasoning_compat::recover_off_wire_error(
+                        &err,
+                        options,
+                        "anthropic",
+                        Some(if omit_thinking_disabled {
+                            "omit"
+                        } else {
+                            "disabled"
+                        }),
+                    ) {
+                        omit_thinking_disabled = true;
+                        thinking_fallback_retried = true;
+                        super::store_off_recovery(
+                            &scope,
+                            &recovery.wire,
+                            recovery.allowed,
+                            recovery.reasoning_mandatory,
+                        );
+                        tracing::info!(
+                            scope = %scope,
+                            wire_value = recovery.wire,
+                            "reasoning compat: Anthropic disabled-thinking fallback; retrying"
+                        );
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }

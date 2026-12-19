@@ -33,6 +33,15 @@ pub struct ProviderCompatOptions {
     /// 额外合并到请求体顶层的自定义 JSON 字段（仅对象值参与合并）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Value>,
+    /// 用户模型级 override：关闭思考时使用/探测到的 wire 值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_off_wire: Option<String>,
+    /// 用户模型级 override：思考/签名历史回放策略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_replay_policy: Option<String>,
+    /// 用户模型级 override：Gemini 等工具签名 bypass 模式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tool_signature_bypass: Option<String>,
 }
 
 impl ProviderCompatOptions {
@@ -85,6 +94,18 @@ impl ProviderCompatOptions {
                 .or_else(|| self.tool_schema_sanitizer.clone()),
             extra_headers,
             extra_body,
+            reasoning_off_wire: override_opts
+                .reasoning_off_wire
+                .clone()
+                .or_else(|| self.reasoning_off_wire.clone()),
+            reasoning_replay_policy: override_opts
+                .reasoning_replay_policy
+                .clone()
+                .or_else(|| self.reasoning_replay_policy.clone()),
+            reasoning_tool_signature_bypass: override_opts
+                .reasoning_tool_signature_bypass
+                .clone()
+                .or_else(|| self.reasoning_tool_signature_bypass.clone()),
         }
     }
 }

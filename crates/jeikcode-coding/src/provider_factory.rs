@@ -91,8 +91,20 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
         if let Err(msg) = validate_supported_protocol(&cfg.provider_type) {
             return Err(ProviderBuildError::Adapter(msg.to_string()));
         }
+        let register_compat = |protocol: &str| {
+            jeikcode_capabilities::provider::register_reasoning_compat_config_override(
+                protocol,
+                provider_identity.as_deref(),
+                &cfg.base_url,
+                &cfg.model,
+                cfg.compat.reasoning_off_wire.clone(),
+                cfg.compat.reasoning_replay_policy.clone(),
+                cfg.compat.reasoning_tool_signature_bypass.clone(),
+            );
+        };
         let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {
             Some(ProviderType::Responses) => {
+                register_compat("responses");
                 let mut rc = ResponsesConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 rc.context_window = cfg.context_window;
                 rc.apply_timeouts(&cfg.timeouts);
@@ -132,6 +144,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 )
             }
             Some(ProviderType::Anthropic) => {
+                register_compat("anthropic");
                 let mut ac = AnthropicConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 ac.context_window = cfg.context_window;
                 ac.apply_timeouts(&cfg.timeouts);
@@ -173,6 +186,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 )
             }
             Some(ProviderType::Gemini) => {
+                register_compat("gemini");
                 let mut gc = GeminiConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 gc.context_window = cfg.context_window;
                 gc.apply_timeouts(&cfg.timeouts);
@@ -204,6 +218,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 )
             }
             Some(ProviderType::OpenAi) | None => {
+                register_compat("chat");
                 let mut pc = OpenAiCompatConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 pc.context_window = cfg.context_window;
                 pc.apply_timeouts(&cfg.timeouts);

@@ -23,6 +23,7 @@ mod gemini;
 mod openai_compat;
 mod pricing_catalog;
 mod reasoning;
+pub(crate) mod reasoning_compat;
 mod responses;
 pub(crate) mod retry;
 mod sign;
@@ -343,10 +344,10 @@ fn lookup_scope_host(scope: &str) -> Option<String> {
     scope_host_store().lock().ok()?.get(scope).cloned()
 }
 
-/// Provider-endpoint capability cache: remembers the wire spelling for “disabled
-/// thinking” learned from an HTTP 400 schema error. Keyed by protocol+endpoint
-/// identity (not model) so switching models on the same endpoint shares the
-/// learned dialect; persisted to `$JEIKCODE_HOME/provider-capabilities.json`.
+/// Provider capability cache: model-level structured reasoning compatibility
+/// profile. Legacy endpoint-keyed string entries remain readable as fallback;
+/// new learned values are stored under the full `protocol:identity::model`
+/// scope so different models on one endpoint do not pollute each other.
 fn provider_capability_key(scope: &str) -> String {
     scope
         .split_once("::")
@@ -354,50 +355,126 @@ fn provider_capability_key(scope: &str) -> String {
         .unwrap_or_else(|| scope.to_string())
 }
 
-fn provider_capability_store(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-        std::sync::OnceLock::new();
+fn provider_capability_store() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, reasoning_compat::ReasoningCompatProfile>,
+> {
+    static STORE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, reasoning_compat::ReasoningCompatProfile>,
+        >,
+    > = std::sync::OnceLock::new();
     STORE.get_or_init(|| {
         let mut map = std::collections::HashMap::new();
         let path = crate::paths::config_dir().join("provider-capabilities.json");
         if let Ok(raw) = std::fs::read(&path) {
             if let Ok(disk) =
-                serde_json::from_slice::<std::collections::HashMap<String, String>>(&raw)
+                serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&raw)
             {
-                map = disk;
+                for (key, value) in disk {
+                    if let Some(raw_wire) = value.as_str() {
+                        let mut profile = reasoning_compat::ReasoningCompatProfile::default();
+                        profile.off_wire = Some(raw_wire.to_string());
+                        profile.source = Some("legacy".to_string());
+                        map.insert(key, profile);
+                    } else if let Ok(profile) = serde_json::from_value(value) {
+                        map.insert(key, profile);
+                    }
+                }
             }
         }
         std::sync::Mutex::new(map)
     })
 }
 
-pub(crate) fn load_off_wire_override(scope: &str) -> Option<String> {
-    let key = provider_capability_key(scope);
-    provider_capability_store()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(&key).cloned())
+fn config_reasoning_override_store() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, reasoning_compat::ReasoningCompatProfile>,
+> {
+    static STORE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, reasoning_compat::ReasoningCompatProfile>,
+        >,
+    > = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-pub(crate) fn store_off_wire_override(scope: &str, value: &str) {
-    let key = provider_capability_key(scope);
-    let value = value.trim();
-    if value.is_empty() {
+/// Register user-level reasoning compatibility overrides from config.toml for
+/// the exact model scope. Called by provider construction on every build/reload.
+pub fn register_reasoning_compat_config_override(
+    protocol: &str,
+    provider_identity: Option<&str>,
+    base_url: &str,
+    model: &str,
+    off_wire: Option<String>,
+    replay_policy: Option<String>,
+    tool_signature_bypass: Option<String>,
+) {
+    let scope = build_provider_scope(protocol, provider_identity, base_url, model);
+    let mut guard = match config_reasoning_override_store().lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if off_wire.is_none() && replay_policy.is_none() && tool_signature_bypass.is_none() {
+        guard.remove(&scope);
         return;
     }
-    let snapshot = {
-        let Ok(mut guard) = provider_capability_store().lock() else {
-            return;
+    let mut profile = reasoning_compat::ReasoningCompatProfile::default();
+    profile.off_wire = off_wire
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    profile.replay_policy = replay_policy
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    profile.tool_signature_bypass = tool_signature_bypass
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    profile.source = Some("config".to_string());
+    guard.insert(scope, profile);
+}
+
+pub(crate) fn load_reasoning_compat_profile(
+    scope: &str,
+) -> Option<reasoning_compat::ReasoningCompatProfile> {
+    let mut learned = {
+        let Ok(guard) = provider_capability_store().lock() else {
+            return None;
         };
-        guard.insert(key, value.to_string());
-        guard.clone()
+        guard
+            .get(scope)
+            .cloned()
+            .or_else(|| guard.get(&provider_capability_key(scope)).cloned())
     };
+    let mut overrides = None;
+    if let Ok(guard) = config_reasoning_override_store().lock() {
+        overrides = guard.get(scope).cloned();
+    }
+    match (&mut learned, overrides) {
+        (Some(profile), Some(config)) => {
+            if config.off_wire.is_some() {
+                profile.off_wire = config.off_wire;
+            }
+            if config.replay_policy.is_some() {
+                profile.replay_policy = config.replay_policy;
+            }
+            if config.tool_signature_bypass.is_some() {
+                profile.tool_signature_bypass = config.tool_signature_bypass;
+            }
+            profile.source = Some("config".to_string());
+            Some(profile.clone())
+        }
+        (None, Some(config)) => Some(config),
+        (Some(profile), None) => Some(profile.clone()),
+        (None, None) => None,
+    }
+}
+
+fn save_provider_capability_store(
+    snapshot: &std::collections::HashMap<String, reasoning_compat::ReasoningCompatProfile>,
+) {
     let dir = crate::paths::config_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
+    let Ok(bytes) = serde_json::to_vec_pretty(snapshot) else {
         return;
     };
     let path = dir.join("provider-capabilities.json");
@@ -407,6 +484,75 @@ pub(crate) fn store_off_wire_override(scope: &str, value: &str) {
             let _ = tmp.persist(&path);
         }
     }
+}
+
+pub(crate) fn store_reasoning_compat_profile(
+    scope: &str,
+    profile: reasoning_compat::ReasoningCompatProfile,
+) {
+    let snapshot = {
+        let Ok(mut guard) = provider_capability_store().lock() else {
+            return;
+        };
+        guard.insert(scope.to_string(), profile);
+        guard.clone()
+    };
+    save_provider_capability_store(&snapshot);
+}
+
+pub(crate) fn update_reasoning_compat_profile(
+    scope: &str,
+    update: impl FnOnce(&mut reasoning_compat::ReasoningCompatProfile),
+) {
+    let mut profile = load_reasoning_compat_profile(scope).unwrap_or_default();
+    update(&mut profile);
+    store_reasoning_compat_profile(scope, profile);
+}
+
+pub(crate) fn load_off_wire_override(scope: &str) -> Option<String> {
+    load_reasoning_compat_profile(scope).and_then(|p| p.off_wire)
+}
+
+pub(crate) fn store_off_wire_override(scope: &str, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    update_reasoning_compat_profile(scope, |profile| {
+        profile.off_wire = Some(value.to_string());
+        profile.touched_by_probe();
+    });
+}
+
+pub(crate) fn store_off_recovery(
+    scope: &str,
+    wire: &str,
+    allowed_efforts: Vec<String>,
+    reasoning_mandatory: bool,
+) {
+    let wire = wire.trim();
+    if wire.is_empty() {
+        return;
+    }
+    update_reasoning_compat_profile(scope, |profile| {
+        profile.off_wire = Some(wire.to_string());
+        if !allowed_efforts.is_empty() {
+            profile.allowed_efforts = allowed_efforts;
+        }
+        profile.reasoning_mandatory = reasoning_mandatory;
+        profile.touched_by_probe();
+    });
+}
+
+pub(crate) fn load_replay_policy_override(scope: &str) -> Option<String> {
+    load_reasoning_compat_profile(scope).and_then(|p| p.replay_policy)
+}
+
+pub(crate) fn store_replay_policy_override(scope: &str, policy: &str) {
+    update_reasoning_compat_profile(scope, |profile| {
+        profile.replay_policy = Some(policy.to_string());
+        profile.touched_by_probe();
+    });
 }
 
 fn parse_scope_parts(scope: &str) -> Option<(&str, &str, &str)> {
@@ -2009,5 +2155,46 @@ mod l1_shared_compat_tests {
         );
         assert!(!err_bill.resumable);
         assert_eq!(err_bill.http_status, None);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_compat_config_tests {
+    use super::*;
+
+    #[test]
+    fn config_reasoning_override_is_model_scoped_and_removable() {
+        let identity = "cfg-reasoning-override-test-unique";
+        let base = "https://compat.example/v1";
+        register_reasoning_compat_config_override(
+            "chat",
+            Some(identity),
+            base,
+            "model-a",
+            Some("off".into()),
+            Some("strip_foreign_signatures".into()),
+            None,
+        );
+        let scope_a = build_provider_scope("chat", Some(identity), base, "model-a");
+        let scope_b = build_provider_scope("chat", Some(identity), base, "model-b");
+        let profile_a = load_reasoning_compat_profile(&scope_a).expect("override profile");
+        assert_eq!(profile_a.off_wire.as_deref(), Some("off"));
+        assert_eq!(
+            profile_a.replay_policy.as_deref(),
+            Some("strip_foreign_signatures")
+        );
+        assert_eq!(profile_a.source.as_deref(), Some("config"));
+        assert!(load_reasoning_compat_profile(&scope_b).is_none());
+
+        register_reasoning_compat_config_override(
+            "chat",
+            Some(identity),
+            base,
+            "model-a",
+            None,
+            None,
+            None,
+        );
+        assert!(load_reasoning_compat_profile(&scope_a).is_none());
     }
 }

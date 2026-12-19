@@ -246,8 +246,13 @@ impl LlmProvider for ResponsesProvider {
 
         let mut send_strict =
             self.cfg.supports_strict_mode && !self.strict_unsupported.load(Ordering::Relaxed);
-        let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed);
-        let mut foreign_sig = self.foreign_sig_passthrough.load(Ordering::Relaxed);
+        let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed)
+            && !super::load_replay_policy_override(&scope)
+                .as_deref()
+                .is_some_and(super::reasoning_compat::policy_requires_foreign_strip);
+        let mut foreign_sig = self.foreign_sig_passthrough.load(Ordering::Relaxed)
+            || super::load_replay_policy_override(&scope).as_deref()
+                == Some("foreign_optimistic_then_strip");
         let has_same_host_raw = self.policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
         let has_foreign_opaque = has_foreign_opaque_reasoning(
@@ -303,6 +308,10 @@ impl LlmProvider for ResponsesProvider {
                         super::update_session_compat(&session_id, &scope, |p| {
                             p.responses_foreign_sig_passthrough = true;
                         });
+                        super::store_replay_policy_override(
+                            &scope,
+                            "foreign_optimistic_then_strip",
+                        );
                     }
                     break resp;
                 }
@@ -322,6 +331,7 @@ impl LlmProvider for ResponsesProvider {
                     super::update_session_compat(&session_id, &scope, |p| {
                         p.same_host_raw_downgraded = true;
                     });
+                    super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                     allow_same_host_raw = false;
                 }
                 Err(err)
@@ -335,20 +345,27 @@ impl LlmProvider for ResponsesProvider {
                 Err(err)
                     if !effort_wire_retried
                         && err.http_status == Some(400)
-                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref())
-                        && super::thinking::allowed_reasoning_values(&err.message).is_some() =>
+                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref()) =>
                 {
-                    let allowed =
-                        super::thinking::allowed_reasoning_values(&err.message).unwrap_or_default();
-                    let candidate = [
-                        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-                    ]
-                    .into_iter()
-                    .find(|value| allowed.iter().any(|item| item == value));
-                    if let Some(candidate) = candidate {
-                        off_wire_override = Some(candidate.to_string());
-                        super::store_off_wire_override(&scope, candidate);
+                    if let Some(recovery) = super::reasoning_compat::recover_off_wire_error(
+                        &err,
+                        options,
+                        "openai_responses",
+                        off_wire_override.as_deref(),
+                    ) {
+                        off_wire_override = Some(recovery.wire.clone());
+                        super::store_off_recovery(
+                            &scope,
+                            &recovery.wire,
+                            recovery.allowed,
+                            recovery.reasoning_mandatory,
+                        );
                         effort_wire_retried = true;
+                        tracing::info!(
+                            scope = %scope,
+                            wire_value = recovery.wire,
+                            "reasoning compat: learned Responses wire value from 400; retrying"
+                        );
                         continue;
                     }
                     return Err(err);

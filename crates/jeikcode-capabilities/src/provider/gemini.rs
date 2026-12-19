@@ -139,7 +139,16 @@ impl GeminiProvider {
             initial_tls12,
             cfg.http_policy.clone(),
         )?);
-        let initial_bypass = default_tool_signature_bypass_mode(&cfg.model);
+        let scope = gemini_provider_scope(&cfg);
+        let initial_bypass = super::load_reasoning_compat_profile(&scope)
+            .and_then(|profile| profile.tool_signature_bypass)
+            .and_then(|value| match value.as_str() {
+                "none" => Some(ToolSignatureBypassMode::None),
+                "base64" => Some(ToolSignatureBypassMode::Base64Sentinel),
+                "plain" => Some(ToolSignatureBypassMode::PlainSentinel),
+                _ => None,
+            })
+            .unwrap_or_else(|| default_tool_signature_bypass_mode(&cfg.model));
         Ok(Self {
             cfg,
             policy,
@@ -284,108 +293,130 @@ impl LlmProvider for GeminiProvider {
         let mut omit_call_ids = omits_function_call_ids(&self.cfg.model)
             || self.omit_call_ids_override.load(Ordering::Relaxed);
         let mut bypass_mode = self.tool_signature_bypass_mode();
-
-        let mut body = build_request_body_full(
-            &self.cfg,
-            messages,
-            tools,
-            options,
-            self.policy,
-            &scope,
-            omit_call_ids,
-            bypass_mode,
-        );
-        super::wire_dump_request(&self.cfg.model, &body);
+        let stored_off_wire = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
+            .then(|| super::load_off_wire_override(&scope))
+            .flatten();
+        let mut omit_thinking_config = stored_off_wire.as_deref() == Some("omit");
+        let mut thinking_level_override = stored_off_wire.as_deref().and_then(|value| {
+            matches!(
+                value,
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+            )
+            .then(|| value.to_string())
+        });
+        let mut call_id_retried = false;
+        let mut bypass_retried = false;
+        let mut thinking_recovery_retried = false;
 
         // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与瞬时故障作为 `Err(ProviderError)`
-        // 返回给内核；同时支持 `Unknown name "id"` 与 Base64 -> Plain 双哨兵原地自适应重试。
-        let resp = match open_stream(
-            &client,
-            &url,
-            &body,
-            &api_key,
-            &session_id,
-            extra_headers.as_ref(),
-            &policy,
-            rate_limit_retry_owner,
-            open_timeout,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(err) if !omit_call_ids && is_unknown_function_id_error(&err) => {
-                self.omit_call_ids_override.store(true, Ordering::Relaxed);
-                super::update_session_compat(&session_id, &scope, |p| {
-                    p.gemini_omit_call_ids = true;
-                });
-                omit_call_ids = true;
-                body = build_request_body_full(
-                    &self.cfg,
-                    messages,
-                    tools,
-                    options,
-                    self.policy,
-                    &scope,
-                    omit_call_ids,
-                    bypass_mode,
-                );
-                super::wire_dump_request(&self.cfg.model, &body);
-                open_stream(
-                    &client,
-                    &url,
-                    &body,
-                    &api_key,
-                    &session_id,
-                    extra_headers.as_ref(),
-                    &policy,
-                    rate_limit_retry_owner,
-                    open_timeout,
-                )
-                .await?
-            }
-            Err(err)
-                if matches!(
-                    bypass_mode,
-                    ToolSignatureBypassMode::Base64Sentinel
-                        | ToolSignatureBypassMode::PlainSentinel
-                ) && is_signature_format_error(&err) =>
+        // 返回给内核；同时支持 `Unknown name "id"`、双哨兵与 thinking 能力原地自适应重试。
+        let mut body = Value::Null;
+        let resp = loop {
+            body = build_request_body_full(
+                &self.cfg,
+                messages,
+                tools,
+                options,
+                self.policy,
+                &scope,
+                omit_call_ids,
+                bypass_mode,
+                omit_thinking_config,
+                thinking_level_override.as_deref(),
+            );
+            super::wire_dump_request(&self.cfg.model, &body);
+            match open_stream(
+                &client,
+                &url,
+                &body,
+                &api_key,
+                &session_id,
+                extra_headers.as_ref(),
+                &policy,
+                rate_limit_retry_owner,
+                open_timeout,
+            )
+            .await
             {
-                // Proto3 Base64 哨兵若遭 AI Studio REST 拒收则切明文哨兵；反之若明文哨兵遭 Proto3 网关拒收则切 Base64 哨兵。
-                bypass_mode = match bypass_mode {
-                    ToolSignatureBypassMode::Base64Sentinel => {
-                        ToolSignatureBypassMode::PlainSentinel
+                Ok(resp) => break resp,
+                Err(err)
+                    if !call_id_retried && !omit_call_ids && is_unknown_function_id_error(&err) =>
+                {
+                    self.omit_call_ids_override.store(true, Ordering::Relaxed);
+                    super::update_session_compat(&session_id, &scope, |p| {
+                        p.gemini_omit_call_ids = true;
+                    });
+                    omit_call_ids = true;
+                    call_id_retried = true;
+                }
+                Err(err)
+                    if !bypass_retried
+                        && matches!(
+                            bypass_mode,
+                            ToolSignatureBypassMode::Base64Sentinel
+                                | ToolSignatureBypassMode::PlainSentinel
+                        )
+                        && is_signature_format_error(&err) =>
+                {
+                    // Proto3 Base64 哨兵若遭 AI Studio REST 拒收则切明文哨兵；反之则切 Base64。
+                    bypass_mode = match bypass_mode {
+                        ToolSignatureBypassMode::Base64Sentinel => {
+                            ToolSignatureBypassMode::PlainSentinel
+                        }
+                        ToolSignatureBypassMode::PlainSentinel => {
+                            ToolSignatureBypassMode::Base64Sentinel
+                        }
+                        ToolSignatureBypassMode::None => ToolSignatureBypassMode::None,
+                    };
+                    self.set_tool_signature_bypass_mode(bypass_mode);
+                    super::update_reasoning_compat_profile(&scope, |profile| {
+                        profile.tool_signature_bypass = Some(
+                            match bypass_mode {
+                                ToolSignatureBypassMode::None => "none",
+                                ToolSignatureBypassMode::Base64Sentinel => "base64",
+                                ToolSignatureBypassMode::PlainSentinel => "plain",
+                            }
+                            .to_string(),
+                        );
+                        profile.touched_by_probe();
+                    });
+                    bypass_retried = true;
+                }
+                Err(err) if !thinking_recovery_retried => {
+                    if let Some(recovery) = super::reasoning_compat::recover_off_wire_error(
+                        &err,
+                        options,
+                        "gemini",
+                        super::load_off_wire_override(&scope).as_deref(),
+                    ) {
+                        super::store_off_recovery(
+                            &scope,
+                            &recovery.wire,
+                            recovery.allowed,
+                            recovery.reasoning_mandatory,
+                        );
+                        match recovery.wire.as_str() {
+                            "omit" => {
+                                omit_thinking_config = true;
+                                thinking_level_override = None;
+                            }
+                            level => {
+                                omit_thinking_config = false;
+                                thinking_level_override = Some(level.to_string());
+                            }
+                        }
+                        thinking_recovery_retried = true;
+                        tracing::info!(
+                            scope = %scope,
+                            wire_value = recovery.wire,
+                            "reasoning compat: Gemini thinking fallback; retrying"
+                        );
+                    } else {
+                        return Err(err);
                     }
-                    ToolSignatureBypassMode::PlainSentinel => {
-                        ToolSignatureBypassMode::Base64Sentinel
-                    }
-                    ToolSignatureBypassMode::None => ToolSignatureBypassMode::None,
-                };
-                self.set_tool_signature_bypass_mode(bypass_mode);
-                body = build_request_body_full(
-                    &self.cfg,
-                    messages,
-                    tools,
-                    options,
-                    self.policy,
-                    &scope,
-                    omit_call_ids,
-                    bypass_mode,
-                );
-                super::wire_dump_request(&self.cfg.model, &body);
-                open_stream(
-                    &client,
-                    &url,
-                    &body,
-                    &api_key,
-                    &session_id,
-                    extra_headers.as_ref(),
-                    &policy,
-                    rate_limit_retry_owner,
-                    open_timeout,
-                )
-                .await?
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
 
         let s = async_stream::stream! {
@@ -758,6 +789,8 @@ fn build_request_body(
         &scope,
         omits_function_call_ids(&cfg.model),
         ToolSignatureBypassMode::None,
+        false,
+        None,
     )
 }
 
@@ -771,6 +804,8 @@ fn build_request_body_full(
     target_scope: &str,
     omit_call_ids: bool,
     bypass_mode: ToolSignatureBypassMode,
+    omit_thinking_config: bool,
+    thinking_level_override: Option<&str>,
 ) -> Value {
     let echo = matches!(policy, ReasoningPolicy::Include);
     let (system_blocks, contents) = format_contents_full(
@@ -798,12 +833,21 @@ fn build_request_body_full(
             gen.insert("temperature".into(), json!(t));
         }
     }
-    if model_supports_thinking(&cfg.model)
-        || cfg.thinking_enabled.is_some()
-        || cfg.reasoning_model == Some(true)
-        || options.reasoning_effort.is_some()
+    if !omit_thinking_config
+        && (model_supports_thinking(&cfg.model)
+            || cfg.thinking_enabled.is_some()
+            || cfg.reasoning_model == Some(true)
+            || options.reasoning_effort.is_some()
+            || thinking_level_override.is_some())
     {
-        gen.insert("thinkingConfig".into(), thinking_config_value(cfg, options));
+        if let Some(level) = thinking_level_override {
+            gen.insert(
+                "thinkingConfig".into(),
+                json!({ "includeThoughts": true, "thinkingLevel": level }),
+            );
+        } else {
+            gen.insert("thinkingConfig".into(), thinking_config_value(cfg, options));
+        }
     }
     body.insert("generationConfig".into(), Value::Object(gen));
 
@@ -2368,6 +2412,8 @@ mod tests {
             "gemini:default::gemini-2.0-flash",
             true,
             ToolSignatureBypassMode::Base64Sentinel,
+            false,
+            None,
         );
         let model_parts = body_b64["contents"][1]["parts"].as_array().unwrap();
         assert!(
@@ -2395,6 +2441,8 @@ mod tests {
             "gemini:default::gemini-3-pro",
             false,
             ToolSignatureBypassMode::PlainSentinel,
+            false,
+            None,
         );
         assert_eq!(
             body_plain["contents"][1]["parts"][0]["thoughtSignature"],
