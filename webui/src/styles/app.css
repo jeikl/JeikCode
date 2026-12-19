@@ -14501,15 +14501,6 @@ html[data-keyboard-open] .chat-landing {
   font-weight: bold;
 }
 
-.reasoning-budget-input {
-  width: 90px !important;
-  height: 38px !important;
-  padding: 0 10px !important;
-  font-size: 13px !important;
-  text-align: right !important;
-  border-radius: 8px !important;
-}
-
 .reasoning-history-pills {
   display: inline-flex;
   gap: 2px;
