@@ -3724,7 +3724,6 @@ fn retained_resize_reflows_welcome_brand_row_when_expanding() {
     let ver_idx = brand_row
         .find(concat!("v", env!("CARGO_PKG_VERSION")))
         .unwrap();
-    let lic_idx = brand_row.find("MIT").unwrap();
 
     assert!(
         ver_idx > brand_idx + 20,
@@ -3732,8 +3731,8 @@ fn retained_resize_reflows_welcome_brand_row_when_expanding() {
         brand_row
     );
     assert!(
-        lic_idx > ver_idx,
-        "license should stay on the same row after widening, row={:?}",
+        !brand_row.contains("MIT"),
+        "welcome header must keep only the version, row={:?}",
         brand_row
     );
 }
@@ -3781,8 +3780,8 @@ fn retained_resize_reflows_welcome_brand_row_when_shrinking() {
         version_row
     );
     assert!(
-        version_row.contains("MIT"),
-        "license should remain visible after shrinking, brand_row={:?}, version_row={:?}",
+        !version_row.contains("MIT"),
+        "welcome header must not show a license after shrinking, brand_row={:?}, version_row={:?}",
         brand_row,
         version_row
     );

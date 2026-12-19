@@ -1442,13 +1442,11 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let content_w = w.saturating_sub(PAD_COL * 2).max(1);
 
         // ---- Row 0: header (unchanged from the previous implementation) ----
-        // Row 1: brand left + version · license right
+        // Row 1: brand left + version right
         let left_txt = "◆ JeikCode";
         let right_ver = concat!("v", env!("CARGO_PKG_VERSION"));
-        let right_lic = "MIT";
         let left_w = crate::width::display_width(left_txt);
-        let right_txt = format!("{}  ·  {}", right_ver, right_lic);
-        let right_w = crate::width::display_width(&right_txt);
+        let right_w = crate::width::display_width(right_ver);
         let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(12);
         let pad = CellStyle::default();
         if content_w > left_w + right_w {
@@ -1460,8 +1458,6 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 row1.push(Cell::blank());
             }
             push_str_cells(&mut row1, right_ver, &self.style_for(Role::Secondary));
-            push_str_cells(&mut row1, "  ·  ", &self.style_for(Role::Muted));
-            push_str_cells(&mut row1, right_lic, &self.style_for(Role::Muted));
             rows.push(row1);
         } else {
             let mut row1 = Vec::new();
@@ -1476,8 +1472,6 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 row1b.push(Cell::blank());
             }
             push_str_cells(&mut row1b, right_ver, &self.style_for(Role::Secondary));
-            push_str_cells(&mut row1b, "  ·  ", &self.style_for(Role::Muted));
-            push_str_cells(&mut row1b, right_lic, &self.style_for(Role::Muted));
             rows.push(row1b);
         }
 

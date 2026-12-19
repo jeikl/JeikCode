@@ -250,6 +250,33 @@ fn round_to_50(lines: f64) -> usize {
 
 /// 以 `256K`（有效预算 `W = 236_000`）为 40 KiB 锚点、`1M`（`W = 980_000`）为 50 KiB 封顶的
 /// 对数线性连续曲线（任意窗口）；小窗口叠加 `floor(0.8 × W / 1024)` KiB 安全护栏。
+/// grep 单行显示字符上限（500–2000，100 步进）：
+/// ≤64K 贴底 500；64K→128K 慢升到 700；128K→256K 加速升到 1500；
+/// 256K→512K 缓升到 1700；512K→1M 升到 2000 封顶。未知窗口 0 按 256K 锚点。
+fn adaptive_grep_line_chars(context_window: u32) -> usize {
+    fn lerp(x: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+        let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        y0 + t * (y1 - y0)
+    }
+    let w = if context_window == 0 {
+        256_000.0
+    } else {
+        context_window as f64
+    };
+    let raw = if w <= 65_536.0 {
+        500.0
+    } else if w <= 131_072.0 {
+        lerp(w, 65_536.0, 500.0, 131_072.0, 700.0)
+    } else if w <= 262_144.0 {
+        lerp(w, 131_072.0, 700.0, 262_144.0, 1500.0)
+    } else if w <= 524_288.0 {
+        lerp(w, 262_144.0, 1500.0, 524_288.0, 1700.0)
+    } else {
+        lerp(w, 524_288.0, 1700.0, 1_048_576.0, 2000.0)
+    };
+    ((raw / 100.0).round() * 100.0).clamp(500.0, 2000.0) as usize
+}
+
 pub fn adaptive_tool_output_budgets(context_window: u32) -> AdaptiveToolOutputBudgets {
     const ANCHOR_EFFECTIVE_BUDGET: f64 = 236_000.0;
     const ONE_M_EFFECTIVE_BUDGET: f64 = 980_000.0;
@@ -270,8 +297,7 @@ pub fn adaptive_tool_output_budgets(context_window: u32) -> AdaptiveToolOutputBu
     let terminal_fold_bytes = core_kib * 1024;
     let grep_inline_bytes = core_kib * 1024;
     let grep_hard_bytes = core_kib.saturating_add(10).min(50) * 1024;
-    let grep_line_chars =
-        (((1000.0 * ratio.powf(0.5)) / 100.0).round() * 100.0).clamp(500.0, 2000.0) as usize;
+    let grep_line_chars = adaptive_grep_line_chars(context_window);
     let glob_bytes = core_kib * 1024;
 
     let read_scale = ratio.powf(0.25).min(1.0);
@@ -1269,7 +1295,24 @@ mod tests {
         let b256 = super::adaptive_tool_output_budgets(256_000);
         assert_eq!(b256.grep_hard_bytes, 50 * 1024);
         assert_eq!(b256.glob_bytes, 40 * 1024);
-        assert_eq!(b256.grep_line_chars, 1000);
+        assert_eq!(b256.grep_line_chars, 1500);
+        assert_eq!(super::adaptive_tool_output_budgets(0).grep_line_chars, 1500);
+        assert_eq!(
+            super::adaptive_tool_output_budgets(64_000).grep_line_chars,
+            500
+        );
+        assert_eq!(
+            super::adaptive_tool_output_budgets(128_000).grep_line_chars,
+            700
+        );
+        assert_eq!(
+            super::adaptive_tool_output_budgets(500_000).grep_line_chars,
+            1700
+        );
+        assert_eq!(
+            super::adaptive_tool_output_budgets(512_000).grep_line_chars,
+            1700
+        );
         assert_eq!(b256.preview_head_bytes, 16 * 1024);
         assert_eq!(b256.preview_tail_bytes, 23 * 1024);
         assert_eq!(b256.preview_error_head_bytes, 10 * 1024);
