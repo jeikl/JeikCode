@@ -28400,6 +28400,13 @@ button.prompt-tag-chip.is-copyable.is-copied {
   color: #0d9488;
   background: rgba(20, 184, 166, 0.12);
 }
+.tool-group-badge.handoff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
 .tool-group-badge.pulse {
   display: inline-flex;
   align-items: center;
@@ -28413,6 +28420,7 @@ button.prompt-tag-chip.is-copyable.is-copied {
 }
 :root[data-theme='dark'] .tool-group-badge.promoted { color: #60a5fa; }
 :root[data-theme='dark'] .tool-group-badge.detached { color: #2dd4bf; }
+:root[data-theme='dark'] .tool-group-badge.handoff { color: #fbbf24; }
 :root[data-theme='dark'] .tool-group-badge.pulse { color: #38bdf8; }
 
 /* === 五色单行系统事件卡与关键细节巡检行 === */
