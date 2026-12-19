@@ -163,6 +163,10 @@ impl ResponsesProvider {
     fn scope(&self) -> String {
         responses_provider_scope(&self.cfg)
     }
+
+    fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
+        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+    }
 }
 
 fn responses_provider_scope(cfg: &ResponsesConfig) -> String {
@@ -199,7 +203,7 @@ impl LlmProvider for ResponsesProvider {
     }
 
     fn excludes_reasoning_history(&self) -> bool {
-        self.policy == ReasoningPolicy::Exclude
+        self.effective_history_policy(&self.scope()) == ReasoningPolicy::Exclude
     }
 
     fn provider_scope(&self) -> String {
@@ -246,6 +250,7 @@ impl LlmProvider for ResponsesProvider {
 
         let mut send_strict =
             self.cfg.supports_strict_mode && !self.strict_unsupported.load(Ordering::Relaxed);
+        let mut history_policy = self.effective_history_policy(&scope);
         let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed)
             && !super::load_replay_policy_override(&scope)
                 .as_deref()
@@ -253,16 +258,18 @@ impl LlmProvider for ResponsesProvider {
         let mut foreign_sig = self.foreign_sig_passthrough.load(Ordering::Relaxed)
             || super::load_replay_policy_override(&scope).as_deref()
                 == Some("foreign_optimistic_then_strip");
-        let has_same_host_raw = self.policy == ReasoningPolicy::Include
+        let has_same_host_raw = history_policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
         let has_foreign_opaque = has_foreign_opaque_reasoning(
             messages,
             &scope,
             &self.cfg.base_url,
-            self.policy == ReasoningPolicy::Include,
+            history_policy == ReasoningPolicy::Include,
         );
         let mut retried_foreign_sig = false;
         let mut effort_wire_retried = false;
+        let mut history_reasoning_retried = false;
+        let mut learned_history_exclude = false;
         let mut off_wire_override = super::load_off_wire_override(&scope);
 
         // 先在建流前完成 HTTP OPEN：支持 `strict` 降级、同协议同 Host 跨模型
@@ -274,7 +281,7 @@ impl LlmProvider for ResponsesProvider {
                 tools,
                 options,
                 &self.cfg,
-                self.policy,
+                history_policy,
                 &session_id,
                 send_strict,
                 foreign_sig,
@@ -313,6 +320,9 @@ impl LlmProvider for ResponsesProvider {
                             "foreign_optimistic_then_strip",
                         );
                     }
+                    if learned_history_exclude {
+                        super::store_history_echo_override(&scope, "exclude");
+                    }
                     break resp;
                 }
                 Err(err) if send_strict && !tools.is_empty() && is_strict_field_rejected(&err) => {
@@ -341,6 +351,21 @@ impl LlmProvider for ResponsesProvider {
                 {
                     foreign_sig = true;
                     retried_foreign_sig = true;
+                }
+                Err(err)
+                    if !history_reasoning_retried
+                        && history_policy == ReasoningPolicy::Include
+                        && super::messages_have_reasoning_payload(messages)
+                        && super::reasoning_compat::is_reasoning_history_rejection(&err) =>
+                {
+                    history_policy = ReasoningPolicy::Exclude;
+                    history_reasoning_retried = true;
+                    learned_history_exclude = true;
+                    tracing::info!(
+                        scope = %scope,
+                        "reasoning compat: Responses rejected historical reasoning; retrying with history excluded"
+                    );
+                    continue;
                 }
                 Err(err)
                     if !effort_wire_retried

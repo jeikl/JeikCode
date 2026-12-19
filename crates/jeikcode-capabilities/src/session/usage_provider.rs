@@ -103,6 +103,10 @@ impl LlmProvider for UsageRecordingProvider {
         self.inner.excludes_reasoning_history()
     }
 
+    fn requires_assistant_reasoning_field(&self) -> bool {
+        self.inner.requires_assistant_reasoning_field()
+    }
+
     fn effective_chat_options(&self) -> Option<ChatOptions> {
         self.inner.effective_chat_options()
     }

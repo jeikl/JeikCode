@@ -163,6 +163,10 @@ impl GeminiProvider {
     fn scope(&self) -> String {
         gemini_provider_scope(&self.cfg)
     }
+
+    fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
+        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+    }
 }
 
 fn gemini_provider_scope(cfg: &GeminiConfig) -> String {
@@ -231,7 +235,7 @@ impl LlmProvider for GeminiProvider {
     }
 
     fn excludes_reasoning_history(&self) -> bool {
-        self.policy == ReasoningPolicy::Exclude
+        self.effective_history_policy(&self.scope()) == ReasoningPolicy::Exclude
     }
 
     fn provider_scope(&self) -> String {
@@ -304,9 +308,12 @@ impl LlmProvider for GeminiProvider {
             )
             .then(|| value.to_string())
         });
+        let mut history_policy = self.effective_history_policy(&scope);
         let mut call_id_retried = false;
         let mut bypass_retried = false;
         let mut thinking_recovery_retried = false;
+        let mut history_reasoning_retried = false;
+        let mut learned_history_exclude = false;
 
         // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与瞬时故障作为 `Err(ProviderError)`
         // 返回给内核；同时支持 `Unknown name "id"`、双哨兵与 thinking 能力原地自适应重试。
@@ -317,7 +324,7 @@ impl LlmProvider for GeminiProvider {
                 messages,
                 tools,
                 options,
-                self.policy,
+                history_policy,
                 &scope,
                 omit_call_ids,
                 bypass_mode,
@@ -338,7 +345,12 @@ impl LlmProvider for GeminiProvider {
             )
             .await
             {
-                Ok(resp) => break resp,
+                Ok(resp) => {
+                    if learned_history_exclude {
+                        super::store_history_echo_override(&scope, "exclude");
+                    }
+                    break resp;
+                }
                 Err(err)
                     if !call_id_retried && !omit_call_ids && is_unknown_function_id_error(&err) =>
                 {
@@ -381,6 +393,21 @@ impl LlmProvider for GeminiProvider {
                         profile.touched_by_probe();
                     });
                     bypass_retried = true;
+                }
+                Err(err)
+                    if !history_reasoning_retried
+                        && history_policy == ReasoningPolicy::Include
+                        && super::messages_have_reasoning_payload(messages)
+                        && super::reasoning_compat::is_reasoning_history_rejection(&err) =>
+                {
+                    history_policy = ReasoningPolicy::Exclude;
+                    history_reasoning_retried = true;
+                    learned_history_exclude = true;
+                    tracing::info!(
+                        scope = %scope,
+                        "reasoning compat: Gemini rejected historical reasoning; retrying with history excluded"
+                    );
+                    continue;
                 }
                 Err(err) if !thinking_recovery_retried => {
                     if let Some(recovery) = super::reasoning_compat::recover_off_wire_error(

@@ -257,6 +257,10 @@ impl OpenAiCompatProvider {
     fn scope(&self) -> String {
         chat_provider_scope(&self.cfg)
     }
+
+    fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
+        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+    }
 }
 
 /// Build a fresh uncached streaming HTTP client via the shared `#514` builder.
@@ -427,7 +431,11 @@ impl LlmProvider for OpenAiCompatProvider {
     }
 
     fn excludes_reasoning_history(&self) -> bool {
-        self.policy == ReasoningPolicy::Exclude
+        self.effective_history_policy(&self.scope()) == ReasoningPolicy::Exclude
+    }
+
+    fn requires_assistant_reasoning_field(&self) -> bool {
+        super::load_require_assistant_field_override(&self.scope())
     }
 
     fn provider_scope(&self) -> String {
@@ -489,10 +497,12 @@ impl LlmProvider for OpenAiCompatProvider {
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
         let extra_headers = self.cfg.extra_headers.clone();
         let scope = self.scope();
+        let mut history_policy = self.effective_history_policy(&scope);
+        let mut require_assistant_field = super::load_require_assistant_field_override(&scope);
 
         // 会话级可自适应参数降级循环（max_tokens <-> max_completion_tokens / stream_options / strict / 同 Host 盲捕降级），
         // 最多调整 3 次，绝不触碰思考块隔离标记。
-        let has_same_host_raw = self.policy == ReasoningPolicy::Include
+        let has_same_host_raw = history_policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
         let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed)
             && !super::load_replay_policy_override(&scope)
@@ -500,6 +510,10 @@ impl LlmProvider for OpenAiCompatProvider {
                 .is_some_and(super::reasoning_compat::policy_requires_foreign_strip);
         let mut adaptive_tries = 0u8;
         let mut effort_wire_retried = false;
+        let mut history_reasoning_retried = false;
+        let mut assistant_field_retried = false;
+        let mut learned_history_exclude = false;
+        let mut learned_require_assistant_field = false;
         let mut off_wire_override = super::load_off_wire_override(&scope);
         let resp = loop {
             let overrides = AdaptiveWireOverrides {
@@ -508,6 +522,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 strict_unsupported: self.strict_unsupported.load(Ordering::Relaxed),
                 downgrade_same_host_raw: !allow_same_host_raw,
                 reasoning_effort_off: off_wire_override.clone(),
+                require_assistant_field,
             };
             let body = build_request_body_with_overrides(
                 &self.cfg.model,
@@ -515,7 +530,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 tools,
                 options,
                 &self.cfg,
-                self.policy,
+                history_policy,
                 overrides.clone(),
             );
             super::wire_dump_request(&self.cfg.model, &body);
@@ -543,7 +558,45 @@ impl LlmProvider for OpenAiCompatProvider {
             )
             .await
             {
-                Ok(r) => break r,
+                Ok(r) => {
+                    if learned_history_exclude {
+                        super::store_history_echo_override(&scope, "exclude");
+                    }
+                    if learned_require_assistant_field {
+                        super::store_require_assistant_field_override(&scope);
+                    }
+                    break r;
+                }
+                Err(e)
+                    if !history_reasoning_retried
+                        && history_policy == ReasoningPolicy::Include
+                        && super::messages_have_reasoning_payload(messages)
+                        && super::reasoning_compat::is_reasoning_history_rejection(&e) =>
+                {
+                    history_policy = ReasoningPolicy::Exclude;
+                    history_reasoning_retried = true;
+                    learned_history_exclude = true;
+                    tracing::info!(
+                        scope = %scope,
+                        "reasoning compat: provider rejected historical reasoning; retrying with history excluded"
+                    );
+                    continue;
+                }
+                Err(e)
+                    if !assistant_field_retried
+                        && history_policy == ReasoningPolicy::Include
+                        && !require_assistant_field
+                        && super::reasoning_compat::is_reasoning_field_required_error(&e) =>
+                {
+                    require_assistant_field = true;
+                    assistant_field_retried = true;
+                    learned_require_assistant_field = true;
+                    tracing::info!(
+                        scope = %scope,
+                        "reasoning compat: provider requires assistant reasoning field; retrying with placeholder"
+                    );
+                    continue;
+                }
                 Err(e)
                     if !effort_wire_retried
                         && e.http_status == Some(400)
@@ -923,6 +976,7 @@ struct AdaptiveWireOverrides {
     strict_unsupported: bool,
     downgrade_same_host_raw: bool,
     reasoning_effort_off: Option<String>,
+    require_assistant_field: bool,
 }
 
 fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
@@ -999,6 +1053,7 @@ fn format_messages(
         "",
         "",
         true,
+        false,
     )
 }
 
@@ -1021,6 +1076,7 @@ fn format_messages_for_scope(
         model,
         base_url,
         true,
+        false,
     )
 }
 
@@ -1034,6 +1090,7 @@ fn format_messages_for_scope_with_host(
     model: &str,
     base_url: &str,
     allow_same_host_raw: bool,
+    require_assistant_field: bool,
 ) -> Vec<Value> {
     let scrub_mode = chat_tool_id_scrub_mode(model, base_url, messages);
     let require_assistant_after_tool = scrub_mode == Some(super::ToolIdScrubMode::Mistral9);
@@ -1281,6 +1338,20 @@ fn format_messages_for_scope_with_host(
                         }
                     }
                 }
+                if require_assistant_field
+                    && policy == ReasoningPolicy::Include
+                    && !obj.keys().any(|key| {
+                        matches!(
+                            key.as_str(),
+                            "reasoning_content" | "reasoning" | "reasoning_text"
+                        )
+                    })
+                {
+                    obj.insert(
+                        "reasoning_content".into(),
+                        json!(super::REASONING_PLACEHOLDER),
+                    );
+                }
                 out.push(Value::Object(obj));
             }
             Role::Tool => {
@@ -1363,6 +1434,7 @@ fn build_request_body_with_overrides(
             model,
             &cfg.base_url,
             !overrides.downgrade_same_host_raw,
+            overrides.require_assistant_field,
         )),
     );
     body.insert("stream".into(), json!(true));
@@ -3164,6 +3236,41 @@ mod tests {
         with.reasoning = Some("because".into());
         let out = format_messages(&[with], ReasoningPolicy::Exclude, true, false);
         assert!(out[0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn require_assistant_field_inserts_placeholder_only_when_missing() {
+        let no = Message::assistant("ans2", vec![]);
+        let out = format_messages_for_scope_with_host(
+            &[no],
+            ReasoningPolicy::Include,
+            true,
+            false,
+            "chat:default::test",
+            "",
+            "",
+            true,
+            true,
+        );
+        assert_eq!(
+            out[0]["reasoning_content"],
+            json!(crate::provider::REASONING_PLACEHOLDER)
+        );
+
+        let mut with = Message::assistant("ans", vec![]);
+        with.reasoning = Some("because".into());
+        let out = format_messages_for_scope_with_host(
+            &[with],
+            ReasoningPolicy::Include,
+            true,
+            false,
+            "chat:default::test",
+            "",
+            "",
+            true,
+            true,
+        );
+        assert_eq!(out[0]["reasoning_content"], "because");
     }
 
     #[test]
@@ -5148,6 +5255,155 @@ mod tests {
             crate::provider::load_off_wire_override(&provider.provider_scope()).as_deref(),
             Some("off")
         );
+    }
+
+    #[tokio::test]
+    async fn history_reasoning_400_retries_without_history_and_persists_exclude() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bodies_w = bodies.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_full(&mut s1));
+            let err = r#"{"error":{"message":"messages[1].reasoning_content: Extra inputs are not permitted","type":"invalid_request_error"}}"#;
+            s1.write_all(
+                format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err.len(), err)
+                    .as_bytes(),
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_full(&mut s2));
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            s2.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}")
+                    .as_bytes(),
+            )
+            .unwrap();
+            s2.flush().unwrap();
+            drop(s2);
+        });
+
+        let cfg = OpenAiCompatConfig::new(
+            "k",
+            format!("http://127.0.0.1:{port}"),
+            "deepseek/deepseek-v4.1-flash",
+        );
+        let provider = OpenAiCompatProvider::new(cfg).unwrap();
+        let mut assistant = Message::assistant("answer", vec![]);
+        assistant.reasoning = Some("hidden historical reasoning".into());
+        let messages = vec![Message::user("hi"), assistant];
+        let stream = provider
+            .chat_stream(&messages, &[], &ChatOptions::default())
+            .await
+            .expect("history-rejection 400 should be learned and retried internally");
+        let events: Vec<StreamEvent> = stream.collect().await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "ok")));
+        let _ = handle.join();
+        let bodies = bodies.lock().unwrap();
+        assert!(
+            bodies[0].contains("reasoning_content"),
+            "first request should echo historical reasoning: {}",
+            bodies[0]
+        );
+        assert!(
+            !bodies[1].contains("reasoning_content"),
+            "retry must omit reasoning_content: {}",
+            bodies[1]
+        );
+        assert_eq!(
+            crate::provider::load_history_echo_override(&provider.provider_scope()),
+            Some(ReasoningPolicy::Exclude)
+        );
+        assert!(
+            provider.excludes_reasoning_history(),
+            "kernel estimator must observe the probe-learned history_echo=exclude"
+        );
+        // Clean the probe-learned capability so parallel/real config stays tidy.
+        crate::provider::update_reasoning_compat_profile(&provider.provider_scope(), |p| {
+            p.history_echo = None;
+        });
+    }
+
+    #[tokio::test]
+    async fn missing_assistant_reasoning_field_400_retries_with_placeholder_and_persists() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bodies_w = bodies.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_full(&mut s1));
+            let err = r#"{"error":{"message":"messages[1].reasoning_content: Field required","type":"invalid_request_error"}}"#;
+            s1.write_all(
+                format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err.len(), err)
+                    .as_bytes(),
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_full(&mut s2));
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            s2.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}")
+                    .as_bytes(),
+            )
+            .unwrap();
+            s2.flush().unwrap();
+            drop(s2);
+        });
+
+        let cfg = OpenAiCompatConfig::new(
+            "k",
+            format!("http://127.0.0.1:{port}"),
+            "deepseek/deepseek-v4.1-flash",
+        );
+        let provider = OpenAiCompatProvider::new(cfg).unwrap();
+        let messages = vec![
+            Message::user("hi"),
+            Message::assistant("answer without reasoning", vec![]),
+        ];
+        let stream = provider
+            .chat_stream(&messages, &[], &ChatOptions::default())
+            .await
+            .expect("missing-field 400 should be learned and retried internally");
+        let events: Vec<StreamEvent> = stream.collect().await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "ok")));
+        let _ = handle.join();
+        let bodies = bodies.lock().unwrap();
+        assert!(
+            !bodies[0].contains("reasoning_content"),
+            "first request has no reasoning field: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains(crate::provider::REASONING_PLACEHOLDER),
+            "retry must carry the compatibility placeholder: {}",
+            bodies[1]
+        );
+        assert!(crate::provider::load_require_assistant_field_override(
+            &provider.provider_scope()
+        ));
+        crate::provider::update_reasoning_compat_profile(&provider.provider_scope(), |p| {
+            p.require_assistant_field = None;
+        });
     }
 
     // ---- TLS root trust (issue #514) ----

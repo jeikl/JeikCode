@@ -1244,6 +1244,12 @@ const OUTPUT_WATERMARK_BUFFER: u32 = 20_000;
 /// tier the model editor offers (32K / 64K / 128K / 256K / 384K / custom).
 pub const DEFAULT_OUTPUT_BUDGET: u32 = 65_536;
 
+/// Minimum answer room kept on the wire before the window is truly exhausted.
+/// Prevents a near-window prompt from collapsing `max_tokens` to `1` and looping on
+/// `finish_reason=length`; pre-send emergency compaction runs earlier (at the input
+/// watermark) so this floor is only reached when history cannot be shrunk further.
+pub const MIN_OUTPUT_TOKENS: u32 = 1_024;
+
 /// The model's output CAPABILITY ceiling (`max_tokens` / `max_output_tokens` per
 /// protocol), or [`DEFAULT_OUTPUT_BUDGET`] when unset. The only adjustment here is
 /// a window sanity clamp — a budget above the window is protocol-invalid on every
@@ -1273,11 +1279,12 @@ pub fn wire_output_budget(window: u32, declared: Option<u32>) -> u32 {
 /// declared capability (e.g. 384K on a 1M model), and as the context fills the
 /// budget shrinks smoothly to the room left.
 ///
-/// The 4K guard is fixed (not a fraction of the prompt) because the prompt anchor
-/// is CONSERVATIVE: it uses the provider's exact last context plus
-/// [`Message::estimate_tokens_conservative`], which counts each CJK char as a full
-/// token. Overestimating only shrinks the output budget; underestimating would
-/// re-open the gateway 400.
+/// The prompt anchor prefers the provider's last measured context (`prompt +
+/// completion`) plus a conservative estimate of only the tail appended after it;
+/// whole-history conservative estimates must not override that measured anchor.
+/// A fixed 4K guard keeps `prompt + max_tokens` inside the window. When even the
+/// guard leaves less than [`MIN_OUTPUT_TOKENS`], the budget floors there instead of
+/// collapsing to `1` — pre-send compaction handles real pressure before this point.
 pub fn wire_output_budget_for_prompt(
     window: u32,
     declared: Option<u32>,
@@ -1289,7 +1296,8 @@ pub fn wire_output_budget_for_prompt(
     }
     let margin = 4_096.min(window);
     let remaining = window.saturating_sub(prompt_tokens).saturating_sub(margin);
-    capability.min(remaining.max(1)).max(1)
+    let floor = MIN_OUTPUT_TOKENS.min(capability).max(1);
+    capability.min(remaining.max(floor)).max(1)
 }
 
 /// The input WATERMARK budget — the denominator of every pressure decision: the window
@@ -2319,7 +2327,7 @@ impl RunningAgent {
     /// 1. 遵循 `provider.excludes_reasoning_history()`，避免把不回传的历史思考算进上下文压力；
     /// 2. 当存在同窗口且有效的上游 `last_context_tokens()` 时，以 `上游实测基线 + 尾部新增消息` 为锚点
     ///    （并用无思考的字节估算兜底），避免中文 1:1 保守估算虚高导致误触发；
-    /// 3. 无上游实测基线或刚切换不同窗口模型时，退回带发包策略过滤的保守估算。
+    /// 3. 无上游实测基线或刚切换不同窗口模型时，退回带发包策略过滤的非保守字节估算。
     /// 返回未因压缩或跨窗口切模型而失真的上游实测上下文基线（`prompt + completion`，
     /// 缺省回退 `used_tokens`）加上最后一轮之后新增消息的保守估算。
     fn valid_upstream_prompt_anchor(
@@ -2356,6 +2364,18 @@ impl RunningAgent {
         Some((base as u64).saturating_add(tail))
     }
 
+    fn fallback_wire_prompt_estimate(
+        messages: &[Message],
+        include_reasoning: bool,
+        tool_defs_est: u64,
+    ) -> u64 {
+        messages
+            .iter()
+            .map(|m| m.estimate_tokens_for_wire(include_reasoning) as u64)
+            .sum::<u64>()
+            .saturating_add(tool_defs_est)
+    }
+
     fn estimate_wire_prompt_tokens(
         &self,
         convo: &Conversation,
@@ -2364,22 +2384,12 @@ impl RunningAgent {
         window: u32,
     ) -> u32 {
         let include_reasoning = !self.provider.excludes_reasoning_history();
-        let full_bytes = messages
-            .iter()
-            .map(|m| m.estimate_tokens_for_wire(include_reasoning) as u64)
-            .sum::<u64>()
-            .saturating_add(tool_defs_est);
-        let anchored = self
-            .valid_upstream_prompt_anchor(convo, messages, window, include_reasoning)
-            .map(|v| v.max(full_bytes));
-        let est = anchored.unwrap_or_else(|| {
-            messages
-                .iter()
-                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning) as u64)
-                .sum::<u64>()
-                .saturating_add(tool_defs_est)
-        });
-        est.min(u32::MAX as u64) as u32
+        self.valid_upstream_prompt_anchor(convo, messages, window, include_reasoning)
+            .map(|v| v.min(u32::MAX as u64) as u32)
+            .unwrap_or_else(|| {
+                Self::fallback_wire_prompt_estimate(messages, include_reasoning, tool_defs_est)
+                    .min(u32::MAX as u64) as u32
+            })
     }
 
     /// 读取当前生效的 6 项「上下文与压缩」运行期配置（有热更新句柄时实时读取）。
@@ -2542,7 +2552,7 @@ impl RunningAgent {
                 let est = convo
                     .messages
                     .iter()
-                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                    .map(|m| m.estimate_tokens_for_wire(include_reasoning))
                     .fold(0u32, u32::saturating_add);
                 (0, est)
             });
@@ -5085,22 +5095,16 @@ impl RunningAgent {
                 // after it. Exclude reasoning when the provider drops it on the wire.
                 // 当已发生压缩（`anchor_stale`）或跨窗口切模型时，直接按压缩/切换后的真实消息+工具定义重估，
                 // 避免沿用前代模型的高额实测基线把新模型输出预算压成 `max_tokens: 1`。
-                let include_reasoning = !self.provider.excludes_reasoning_history();
-                let full_estimate: u32 = messages
-                    .iter()
-                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning) as u64)
-                    .sum::<u64>()
-                    .saturating_add(tool_defs_est)
-                    .min(u32::MAX as u64) as u32;
-                let prompt_anchor = self
-                    .valid_upstream_prompt_anchor(convo, &messages, wire_window, include_reasoning)
-                    .map_or(full_estimate, |v| {
-                        (v.min(u32::MAX as u64) as u32).max(full_estimate)
-                    });
+                // Provider-measured anchor wins whenever it is valid; only the tail
+                // appended after the last assistant is estimated conservatively. With
+                // no anchor, fall back to the non-conservative byte estimate so this
+                // clamp and `estimate_wire_prompt_tokens` share one prompt-size truth.
+                let prompt_tokens =
+                    self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, wire_window);
                 request_options.max_tokens = Some(wire_output_budget_for_prompt(
                     wire_window,
                     declared_budget,
-                    prompt_anchor,
+                    prompt_tokens,
                 ));
             }
             request_options.rate_limit_retry_owner = crate::provider::RateLimitRetryOwner::Kernel;
@@ -11208,6 +11212,7 @@ mod output_budget_tests {
     use super::{
         input_watermark_budget, midturn_auto_should_rearm, midturn_auto_utilization,
         wire_output_budget, wire_output_budget_for_prompt, DEFAULT_OUTPUT_BUDGET,
+        MIN_OUTPUT_TOKENS,
     };
 
     #[test]
@@ -11304,10 +11309,11 @@ mod output_budget_tests {
         let near = window - 10_000;
         let budget = wire_output_budget_for_prompt(window, Some(384_000), near);
         assert_eq!(budget, 5_904, "window - prompt - 4K guard");
-        // Near the window the request stays VALID (never a negative/zero budget).
+        // Near the window the request keeps a minimum answer room instead of
+        // collapsing to `max_tokens: 1` (pre-send compaction handles real pressure).
         assert_eq!(
             wire_output_budget_for_prompt(window, Some(384_000), window - 100),
-            1
+            MIN_OUTPUT_TOKENS
         );
         // Unknown window ⇒ declared capability (or 64Ki default when unset) applies.
         assert_eq!(
@@ -11517,6 +11523,124 @@ mod output_budget_tests {
         handle_1m.commands.send(AgentCommand::Shutdown).unwrap();
         let _ = handle_1m.task.await;
         assert_eq!(*seen_1m.lock().unwrap(), vec![Some(65_536)]);
+    }
+
+    #[tokio::test]
+    async fn conservative_history_estimate_never_overrides_measured_prompt_anchor() {
+        use std::sync::{Arc, Mutex};
+
+        use async_trait::async_trait;
+        use futures::stream::BoxStream;
+        use futures::StreamExt;
+
+        use crate::agent::Agent;
+        use crate::event::{AgentCommand, AgentEvent};
+        use crate::message::{Message, MessageMeta, SessionSnapshot};
+        use crate::provider::{ChatOptions, LlmProvider};
+        use crate::stream::{ProviderError, StreamEvent, TokenUsage};
+        use crate::tool::{ToolDef, ToolRegistry};
+
+        struct CapturingProvider {
+            seen_max_tokens: Arc<Mutex<Vec<Option<u32>>>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for CapturingProvider {
+            fn model_name(&self) -> &str {
+                "anchor-provider"
+            }
+
+            fn context_window(&self) -> u32 {
+                1_048_576
+            }
+
+            fn effective_chat_options(&self) -> Option<ChatOptions> {
+                Some(ChatOptions {
+                    max_tokens: Some(393_216),
+                    ..Default::default()
+                })
+            }
+
+            fn excludes_reasoning_history(&self) -> bool {
+                false
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.seen_max_tokens
+                    .lock()
+                    .unwrap()
+                    .push(options.max_tokens);
+                Ok(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("ok".into()),
+                    StreamEvent::Usage(TokenUsage {
+                        prompt: 595_233,
+                        completion: 1,
+                        cached: 0,
+                    }),
+                    StreamEvent::Done { truncated: false },
+                ])
+                .boxed())
+            }
+        }
+
+        // Reproduce a42e5806: huge CJK reasoning history drives the old whole-history
+        // conservative estimate past the 1M window, while the provider-measured anchor
+        // is only ~595K. The measured anchor must win (max_tokens stays the declared cap).
+        let mut big_history = Message::assistant("done", vec![]);
+        big_history.reasoning = Some("历史思考".repeat(300_000));
+        assert!(
+            big_history.estimate_tokens_conservative_for_wire(true) > 1_100_000,
+            "fixture must exceed the window under the conservative estimator"
+        );
+        let mut measured = Message::assistant("ok", vec![]);
+        measured.meta = Some(MessageMeta {
+            tokens: TokenUsage {
+                prompt: 595_221,
+                completion: 3,
+                cached: 595_072,
+            },
+            ctx_window: 1_048_576,
+            used_tokens: 595_221,
+            utilization: 0.5676,
+            ..Default::default()
+        });
+        let snapshot = SessionSnapshot::new(vec![
+            Message::system("sys"),
+            Message::user("old question"),
+            big_history,
+            measured,
+        ]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut handle = Agent::builder()
+            .provider(Arc::new(CapturingProvider {
+                seen_max_tokens: seen.clone(),
+            }))
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot)
+            .build()
+            .spawn();
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "next question".into(),
+                images: vec![],
+            })
+            .unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(*seen.lock().unwrap(), vec![Some(393_216)]);
     }
 }
 

@@ -100,6 +100,8 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 cfg.compat.reasoning_off_wire.clone(),
                 cfg.compat.reasoning_replay_policy.clone(),
                 cfg.compat.reasoning_tool_signature_bypass.clone(),
+                cfg.reasoning_history.clone(),
+                cfg.compat.reasoning_require_assistant_field,
             );
         };
         let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {

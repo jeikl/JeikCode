@@ -31,6 +31,15 @@ pub(crate) struct ReasoningCompatProfile {
     pub replay_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_signature_bypass: Option<String>,
+    /// History replay dialect (`"include"` / `"exclude"`): whether prior-turn
+    /// assistant reasoning is echoed back on the wire. Overrides the protocol
+    /// default when the user has not pinned `reasoning_history` explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_echo: Option<String>,
+    /// Strict gateway capability: every assistant history message must carry a
+    /// reasoning field (placeholder when no real reasoning was captured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_assistant_field: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +181,96 @@ pub(crate) fn policy_requires_foreign_strip(policy: &str) -> bool {
     matches!(policy, "strip_foreign_signatures" | "strip_all_signatures")
 }
 
+fn mentions_reasoning_history(message: &str) -> bool {
+    if message.contains("reasoning_effort") || message.contains("reasoning effort") {
+        return false;
+    }
+    message.contains("reasoning_content")
+        || message.contains("reasoning content")
+        || message.contains("reasoning_details")
+        || message.contains("reasoning details")
+        || message.contains("thought_signature")
+        || message.contains("thought signature")
+        || message.contains("thinking block")
+        || message.contains("thinking_block")
+        || message.contains("reasoning")
+        || (message.contains("thinking")
+            && !message.contains("thinking_type")
+            && !message.contains("thinkingbudget")
+            && !message.contains("thinkinglevel")
+            && !message.contains("thinkingconfig"))
+}
+
+fn has_rejection_wording(message: &str) -> bool {
+    [
+        "not allowed",
+        "is not permitted",
+        "are not permitted",
+        "extra inputs",
+        "extra_forbidden",
+        "not supported",
+        "unsupported",
+        "unexpected",
+        "unrecognized",
+        "unknown field",
+        "unknown name",
+        "invalid",
+        "must not",
+        "should not",
+        "not permitted",
+        "disallowed",
+        "does not support",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn has_missing_required_wording(message: &str) -> bool {
+    [
+        "is required",
+        "field required",
+        "missing required",
+        "missing field",
+        "must be provided",
+        "must include",
+        "must contain",
+        "cannot be empty",
+        "must not be empty",
+        "is empty",
+        "at least one",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// Deterministic 400/422 classifier: the provider rejected echoed historical
+/// reasoning (e.g. `reasoning_content` / `thinking` / `reasoning_details`).
+/// Callers retry with the effective history policy forced to `Exclude`; a
+/// successful retry is persisted into `ReasoningCompatProfile.history_echo`.
+pub(crate) fn is_reasoning_history_rejection(err: &ProviderError) -> bool {
+    if !matches!(err.http_status, Some(400) | Some(422)) || err.is_context_overflow() {
+        return false;
+    }
+    let message = err.message.to_ascii_lowercase();
+    mentions_reasoning_history(&message)
+        && has_rejection_wording(&message)
+        && !has_missing_required_wording(&message)
+        && !message.contains("one of")
+}
+
+/// Deterministic 400/422 classifier: an assistant history message is missing a
+/// strictly required reasoning field. Callers retry with the protocol's minimal
+/// placeholder and persist `ReasoningCompatProfile.require_assistant_field`.
+pub(crate) fn is_reasoning_field_required_error(err: &ProviderError) -> bool {
+    if !matches!(err.http_status, Some(400) | Some(422)) || err.is_context_overflow() {
+        return false;
+    }
+    let message = err.message.to_ascii_lowercase();
+    mentions_reasoning_history(&message)
+        && !message.contains("one of")
+        && has_missing_required_wording(&message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +349,31 @@ mod tests {
                 .wire,
             "omit"
         );
+    }
+
+    #[test]
+    fn classifies_history_rejection_and_required_field_separately() {
+        let reject = err(
+            400,
+            "Extra inputs are not permitted: messages[1].reasoning_content",
+        );
+        assert!(is_reasoning_history_rejection(&reject));
+        assert!(!is_reasoning_field_required_error(&reject));
+
+        let required = err(
+            400,
+            "messages[1].reasoning_content is required for assistant messages",
+        );
+        assert!(is_reasoning_field_required_error(&required));
+        assert!(!is_reasoning_history_rejection(&required));
+
+        // `reasoning_effort` enum errors belong to the off-dialect recovery path.
+        let effort = err(400, r#"reasoning_effort: expected one of "low"|"high""#);
+        assert!(!is_reasoning_history_rejection(&effort));
+        assert!(!is_reasoning_field_required_error(&effort));
+        assert!(!is_reasoning_history_rejection(&err(
+            401,
+            "reasoning_content not allowed"
+        )));
     }
 }

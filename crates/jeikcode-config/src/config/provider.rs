@@ -42,6 +42,9 @@ pub struct ProviderCompatOptions {
     /// 用户模型级 override：Gemini 等工具签名 bypass 模式。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tool_signature_bypass: Option<String>,
+    /// 用户模型级 override：严格网关是否要求 assistant 历史必须携带 reasoning 字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_require_assistant_field: Option<bool>,
 }
 
 impl ProviderCompatOptions {
@@ -106,6 +109,9 @@ impl ProviderCompatOptions {
                 .reasoning_tool_signature_bypass
                 .clone()
                 .or_else(|| self.reasoning_tool_signature_bypass.clone()),
+            reasoning_require_assistant_field: override_opts
+                .reasoning_require_assistant_field
+                .or(self.reasoning_require_assistant_field),
         }
     }
 }
@@ -1383,6 +1389,7 @@ output_per_million = 0
         let mut acc = ProviderCompatOptions {
             auth_mode: Some("bearer".into()),
             stream_usage: Some(false),
+            reasoning_require_assistant_field: Some(false),
             extra_headers: Some(BTreeMap::from([
                 ("X-Shared".into(), "from-account".into()),
                 ("X-Acc".into(), "1".into()),
@@ -1393,6 +1400,7 @@ output_per_million = 0
         let model = ProviderCompatOptions {
             stream_usage: Some(true),
             max_tokens_field: Some("max_completion_tokens".into()),
+            reasoning_require_assistant_field: Some(true),
             extra_headers: Some(BTreeMap::from([
                 ("X-Shared".into(), "from-model".into()),
                 ("X-Model".into(), "2".into()),
@@ -1407,6 +1415,7 @@ output_per_million = 0
             merged.max_tokens_field.as_deref(),
             Some("max_completion_tokens")
         );
+        assert_eq!(merged.reasoning_require_assistant_field, Some(true));
         let headers = merged.extra_headers.as_ref().unwrap();
         assert_eq!(
             headers.get("X-Shared").map(String::as_str),

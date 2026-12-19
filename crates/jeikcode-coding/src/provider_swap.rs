@@ -267,6 +267,10 @@ impl LlmProvider for SwappableProvider {
         self.effective().excludes_reasoning_history()
     }
 
+    fn requires_assistant_reasoning_field(&self) -> bool {
+        self.effective().requires_assistant_reasoning_field()
+    }
+
     fn effective_chat_options(&self) -> Option<ChatOptions> {
         if let Some(swap) = self
             .pending
@@ -347,6 +351,7 @@ impl LlmProvider for SwappableProvider {
             context_window: current.context_window(),
             provider_scope: current.provider_scope(),
             excludes_reasoning_history: current.excludes_reasoning_history(),
+            requires_assistant_reasoning_field: current.requires_assistant_reasoning_field(),
             provider: Some(current),
             model_name,
             chat_options,

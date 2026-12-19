@@ -215,6 +215,10 @@ impl AnthropicProvider {
     fn scope(&self) -> String {
         anthropic_provider_scope(&self.cfg)
     }
+
+    fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
+        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+    }
 }
 
 #[async_trait]
@@ -228,7 +232,7 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn excludes_reasoning_history(&self) -> bool {
-        self.policy == ReasoningPolicy::Exclude
+        self.effective_history_policy(&self.scope()) == ReasoningPolicy::Exclude
     }
 
     fn provider_scope(&self) -> String {
@@ -267,6 +271,7 @@ impl LlmProvider for AnthropicProvider {
         let idle = self.cfg.idle_timeout;
         let open_timeout = self.cfg.open_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
+        let mut history_policy = self.effective_history_policy(&scope);
         let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed)
             && !super::load_replay_policy_override(&scope)
                 .as_deref()
@@ -274,7 +279,9 @@ impl LlmProvider for AnthropicProvider {
         let mut omit_thinking_disabled =
             super::load_off_wire_override(&scope).as_deref() == Some("omit");
         let mut thinking_fallback_retried = false;
-        let has_same_host_raw = self.policy == ReasoningPolicy::Include
+        let mut history_reasoning_retried = false;
+        let mut learned_history_exclude = false;
+        let has_same_host_raw = history_policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
 
         let resp = loop {
@@ -284,7 +291,7 @@ impl LlmProvider for AnthropicProvider {
                 tools,
                 options,
                 &self.cfg,
-                self.policy,
+                history_policy,
                 allow_same_host_raw,
                 omit_thinking_disabled,
             );
@@ -304,7 +311,12 @@ impl LlmProvider for AnthropicProvider {
             )
             .await
             {
-                Ok(resp) => break resp,
+                Ok(resp) => {
+                    if learned_history_exclude {
+                        super::store_history_echo_override(&scope, "exclude");
+                    }
+                    break resp;
+                }
                 Err(err)
                     if allow_same_host_raw
                         && has_same_host_raw
@@ -316,6 +328,21 @@ impl LlmProvider for AnthropicProvider {
                     });
                     super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                     allow_same_host_raw = false;
+                }
+                Err(err)
+                    if !history_reasoning_retried
+                        && history_policy == ReasoningPolicy::Include
+                        && super::messages_have_reasoning_payload(messages)
+                        && super::reasoning_compat::is_reasoning_history_rejection(&err) =>
+                {
+                    history_policy = ReasoningPolicy::Exclude;
+                    history_reasoning_retried = true;
+                    learned_history_exclude = true;
+                    tracing::info!(
+                        scope = %scope,
+                        "reasoning compat: Anthropic rejected historical thinking; retrying with history excluded"
+                    );
+                    continue;
                 }
                 Err(err) if !thinking_fallback_retried => {
                     if let Some(recovery) = super::reasoning_compat::recover_off_wire_error(

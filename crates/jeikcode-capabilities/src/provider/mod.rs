@@ -407,13 +407,20 @@ pub fn register_reasoning_compat_config_override(
     off_wire: Option<String>,
     replay_policy: Option<String>,
     tool_signature_bypass: Option<String>,
+    history_echo: Option<String>,
+    require_assistant_field: Option<bool>,
 ) {
     let scope = build_provider_scope(protocol, provider_identity, base_url, model);
     let mut guard = match config_reasoning_override_store().lock() {
         Ok(guard) => guard,
         Err(_) => return,
     };
-    if off_wire.is_none() && replay_policy.is_none() && tool_signature_bypass.is_none() {
+    if off_wire.is_none()
+        && replay_policy.is_none()
+        && tool_signature_bypass.is_none()
+        && history_echo.is_none()
+        && require_assistant_field.is_none()
+    {
         guard.remove(&scope);
         return;
     }
@@ -427,22 +434,73 @@ pub fn register_reasoning_compat_config_override(
     profile.tool_signature_bypass = tool_signature_bypass
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    profile.history_echo = history_echo
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "include" || v == "exclude");
+    profile.require_assistant_field = require_assistant_field;
     profile.source = Some("config".to_string());
     guard.insert(scope, profile);
+}
+
+/// 字段级合并：完整 scope profile 优先，缺失字段从 legacy endpoint key 补齐；
+/// 避免新写入的完整 scope profile 遮蔽旧 legacy 缓存中的 `off_wire` 等信息。
+fn merge_missing_profile_fields(
+    dst: &mut reasoning_compat::ReasoningCompatProfile,
+    src: &reasoning_compat::ReasoningCompatProfile,
+) {
+    if dst.off_wire.is_none() {
+        dst.off_wire = src.off_wire.clone();
+    }
+    if dst.allowed_efforts.is_empty() {
+        dst.allowed_efforts = src.allowed_efforts.clone();
+    }
+    if !dst.reasoning_mandatory {
+        dst.reasoning_mandatory = src.reasoning_mandatory;
+    }
+    if dst.replay_policy.is_none() {
+        dst.replay_policy = src.replay_policy.clone();
+    }
+    if dst.tool_signature_bypass.is_none() {
+        dst.tool_signature_bypass = src.tool_signature_bypass.clone();
+    }
+    if dst.history_echo.is_none() {
+        dst.history_echo = src.history_echo.clone();
+    }
+    if dst.require_assistant_field.is_none() {
+        dst.require_assistant_field = src.require_assistant_field;
+    }
+    if dst.source.is_none() {
+        dst.source = src.source.clone();
+    }
+    if dst.verified_at_ms.is_none() {
+        dst.verified_at_ms = src.verified_at_ms;
+    }
+}
+
+fn load_learned_reasoning_compat_profile(
+    scope: &str,
+) -> Option<reasoning_compat::ReasoningCompatProfile> {
+    let guard = provider_capability_store().lock().ok()?;
+    let exact = guard.get(scope).cloned();
+    let legacy_key = provider_capability_key(scope);
+    let legacy = (legacy_key != scope)
+        .then(|| guard.get(&legacy_key).cloned())
+        .flatten();
+    match (exact, legacy) {
+        (Some(mut profile), Some(legacy)) => {
+            merge_missing_profile_fields(&mut profile, &legacy);
+            Some(profile)
+        }
+        (Some(profile), None) => Some(profile),
+        (None, Some(legacy)) => Some(legacy),
+        (None, None) => None,
+    }
 }
 
 pub(crate) fn load_reasoning_compat_profile(
     scope: &str,
 ) -> Option<reasoning_compat::ReasoningCompatProfile> {
-    let mut learned = {
-        let Ok(guard) = provider_capability_store().lock() else {
-            return None;
-        };
-        guard
-            .get(scope)
-            .cloned()
-            .or_else(|| guard.get(&provider_capability_key(scope)).cloned())
-    };
+    let mut learned = load_learned_reasoning_compat_profile(scope);
     let mut overrides = None;
     if let Ok(guard) = config_reasoning_override_store().lock() {
         overrides = guard.get(scope).cloned();
@@ -457,6 +515,12 @@ pub(crate) fn load_reasoning_compat_profile(
             }
             if config.tool_signature_bypass.is_some() {
                 profile.tool_signature_bypass = config.tool_signature_bypass;
+            }
+            if config.history_echo.is_some() {
+                profile.history_echo = config.history_echo;
+            }
+            if config.require_assistant_field.is_some() {
+                profile.require_assistant_field = config.require_assistant_field;
             }
             profile.source = Some("config".to_string());
             Some(profile.clone())
@@ -504,7 +568,9 @@ pub(crate) fn update_reasoning_compat_profile(
     scope: &str,
     update: impl FnOnce(&mut reasoning_compat::ReasoningCompatProfile),
 ) {
-    let mut profile = load_reasoning_compat_profile(scope).unwrap_or_default();
+    // Update the LEARNED profile only; config overrides remain layered on read so a
+    // temporary config value never leaks into provider-capabilities.json.
+    let mut profile = load_learned_reasoning_compat_profile(scope).unwrap_or_default();
     update(&mut profile);
     store_reasoning_compat_profile(scope, profile);
 }
@@ -553,6 +619,71 @@ pub(crate) fn store_replay_policy_override(scope: &str, policy: &str) {
         profile.replay_policy = Some(policy.to_string());
         profile.touched_by_probe();
     });
+}
+
+fn parse_history_echo(value: &str) -> Option<ReasoningPolicy> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "include" => Some(ReasoningPolicy::Include),
+        "exclude" => Some(ReasoningPolicy::Exclude),
+        _ => None,
+    }
+}
+
+pub(crate) fn load_history_echo_override(scope: &str) -> Option<ReasoningPolicy> {
+    load_reasoning_compat_profile(scope)
+        .and_then(|profile| profile.history_echo.as_deref().and_then(parse_history_echo))
+}
+
+pub(crate) fn store_history_echo_override(scope: &str, value: &str) {
+    let Some(policy) = parse_history_echo(value) else {
+        return;
+    };
+    let normalized = match policy {
+        ReasoningPolicy::Include => "include",
+        ReasoningPolicy::Exclude => "exclude",
+    };
+    update_reasoning_compat_profile(scope, |profile| {
+        profile.history_echo = Some(normalized.to_string());
+        profile.touched_by_probe();
+    });
+}
+
+pub(crate) fn load_require_assistant_field_override(scope: &str) -> bool {
+    load_reasoning_compat_profile(scope)
+        .and_then(|profile| profile.require_assistant_field)
+        .unwrap_or(false)
+}
+
+pub(crate) fn store_require_assistant_field_override(scope: &str) {
+    update_reasoning_compat_profile(scope, |profile| {
+        profile.require_assistant_field = Some(true);
+        profile.touched_by_probe();
+    });
+}
+
+/// 统一 resolved 历史回传策略：显式 config override > learned profile > 协议默认。
+pub(crate) fn resolve_effective_history_policy(
+    scope: &str,
+    explicit: Option<ReasoningPolicy>,
+    default_policy: ReasoningPolicy,
+) -> ReasoningPolicy {
+    if let Some(policy) = explicit {
+        return policy;
+    }
+    load_history_echo_override(scope).unwrap_or(default_policy)
+}
+
+pub(crate) fn messages_have_reasoning_payload(
+    messages: &[jeikcode_kernel::message::Message],
+) -> bool {
+    messages.iter().any(|message| {
+        message.role == jeikcode_kernel::message::Role::Assistant
+            && (message
+                .reasoning
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+                || !message.reasoning_blocks.is_empty())
+    })
 }
 
 fn parse_scope_parts(scope: &str) -> Option<(&str, &str, &str)> {
@@ -2174,6 +2305,8 @@ mod reasoning_compat_config_tests {
             Some("off".into()),
             Some("strip_foreign_signatures".into()),
             None,
+            Some("exclude".into()),
+            Some(true),
         );
         let scope_a = build_provider_scope("chat", Some(identity), base, "model-a");
         let scope_b = build_provider_scope("chat", Some(identity), base, "model-b");
@@ -2183,8 +2316,24 @@ mod reasoning_compat_config_tests {
             profile_a.replay_policy.as_deref(),
             Some("strip_foreign_signatures")
         );
+        assert_eq!(profile_a.history_echo.as_deref(), Some("exclude"));
+        assert_eq!(profile_a.require_assistant_field, Some(true));
         assert_eq!(profile_a.source.as_deref(), Some("config"));
         assert!(load_reasoning_compat_profile(&scope_b).is_none());
+        assert_eq!(
+            resolve_effective_history_policy(&scope_a, None, ReasoningPolicy::Include,),
+            ReasoningPolicy::Exclude
+        );
+        assert_eq!(
+            resolve_effective_history_policy(
+                &scope_a,
+                Some(ReasoningPolicy::Include),
+                ReasoningPolicy::Exclude,
+            ),
+            ReasoningPolicy::Include,
+            "explicit config reasoning_history must beat the learned profile"
+        );
+        assert!(load_require_assistant_field_override(&scope_a));
 
         register_reasoning_compat_config_override(
             "chat",
@@ -2194,7 +2343,36 @@ mod reasoning_compat_config_tests {
             None,
             None,
             None,
+            None,
+            None,
         );
         assert!(load_reasoning_compat_profile(&scope_a).is_none());
+    }
+
+    #[test]
+    fn legacy_profile_fields_merge_into_exact_scope() {
+        let mut exact = reasoning_compat::ReasoningCompatProfile {
+            history_echo: Some("exclude".into()),
+            ..Default::default()
+        };
+        let legacy = reasoning_compat::ReasoningCompatProfile {
+            off_wire: Some("off".into()),
+            allowed_efforts: vec!["off".into(), "high".into()],
+            reasoning_mandatory: true,
+            replay_policy: Some("strip_foreign_signatures".into()),
+            require_assistant_field: Some(true),
+            source: Some("legacy".into()),
+            ..Default::default()
+        };
+        merge_missing_profile_fields(&mut exact, &legacy);
+        assert_eq!(exact.off_wire.as_deref(), Some("off"));
+        assert_eq!(exact.allowed_efforts.len(), 2);
+        assert!(exact.reasoning_mandatory);
+        assert_eq!(
+            exact.replay_policy.as_deref(),
+            Some("strip_foreign_signatures")
+        );
+        assert_eq!(exact.history_echo.as_deref(), Some("exclude"));
+        assert_eq!(exact.require_assistant_field, Some(true));
     }
 }

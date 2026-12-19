@@ -711,14 +711,14 @@ impl Message {
         ((byte_count / 4).max(1) + 4) as u32
     }
 
-    /// Conservative token estimate for the OUTPUT-BUDGET clamp (never for pressure
-    /// math). ASCII runs count at 4 chars/token; every NON-ASCII char counts as a
-    /// full token, because CJK is ~0.6–1 token/char while `bytes/4` underestimates
-    /// it by roughly 2×.
+    /// Conservative token estimate for bounded TAIL deltas only. ASCII runs count at
+    /// 4 chars/token; every NON-ASCII char counts as a full token, because CJK is
+    /// ~0.6–1 token/char while `bytes/4` underestimates it by roughly 2×.
     ///
-    /// Overestimating here only SHRINKS the per-request output budget; an
-    /// underestimate would let `prompt + max_tokens` exceed the gateway window and
-    /// produce an opaque HTTP 400. So this is the safe direction to be wrong in.
+    /// Never sum this over a whole prompt to anchor the output budget: on CJK/reasoning
+    /// heavy histories it can overestimate by ~1.7× and collapse `max_tokens` to `1`
+    /// even when the provider-measured prompt is ~57% of the window. Use the provider's
+    /// measured anchor plus this estimator only for messages appended after it.
     pub fn estimate_tokens_conservative(&self) -> u32 {
         self.estimate_tokens_conservative_for_wire(true)
     }
@@ -1540,7 +1540,7 @@ impl Conversation {
         let total = if base_used == 0 || has_newer_anchor {
             self.messages
                 .iter()
-                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                .map(|m| m.estimate_tokens_for_wire(include_reasoning))
                 .fold(0u32, u32::saturating_add)
         } else {
             let trailing: u32 = self.messages[asst_idx + 1..]
@@ -3980,14 +3980,14 @@ mod tests {
         assert_eq!(win, 262_000);
         assert_eq!(total, 180_000 + expected_trailing);
 
-        // 若之后出现了更新的压缩锚点（实测 meta 在锚点之前），回退到当前全量消息保守估算，不再累加压缩前基线。
+        // 若之后出现了更新的压缩锚点（实测 meta 在锚点之前），回退到当前全量消息的非保守字节估算，不再累加压缩前基线。
         c.push(Message::synthetic_user(
             "<!-- jeikcode:anchor v1 -->\n## 1. Original User Messages\n- run checks".to_string(),
         ));
         let expected_full: u32 = c
             .messages
             .iter()
-            .map(|m| m.estimate_tokens_conservative_for_wire(true))
+            .map(|m| m.estimate_tokens_for_wire(true))
             .fold(0u32, u32::saturating_add);
         let (win2, total2) = c.anchored_context_tokens(true).expect("still finds meta");
         assert_eq!(win2, 262_000);

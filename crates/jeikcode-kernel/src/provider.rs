@@ -163,6 +163,7 @@ pub struct PinnedProviderSnapshot {
     pub chat_options: Option<ChatOptions>,
     pub provider_scope: String,
     pub excludes_reasoning_history: bool,
+    pub requires_assistant_reasoning_field: bool,
 }
 
 /// LLM backend abstraction. The turn loop never names a specific wire protocol — it
@@ -177,6 +178,10 @@ pub trait LlmProvider: Send + Sync {
     /// 发包时是否剔除历史思考内容（例如 `reasoning_history = "exclude"`）。
     /// 内核用它避免把不上线的 `reasoning` 计入 prompt 水位估算。
     fn excludes_reasoning_history(&self) -> bool {
+        false
+    }
+    /// 当前协议是否要求 assistant 历史消息必须携带 reasoning 字段（严格网关兼容）。
+    fn requires_assistant_reasoning_field(&self) -> bool {
         false
     }
     /// 返回当前已生效 provider 绑定的请求选项快照；静态 provider 返回 `None`，
@@ -257,6 +262,7 @@ pub trait LlmProvider: Send + Sync {
             chat_options: self.effective_chat_options(),
             provider_scope: self.provider_scope(),
             excludes_reasoning_history: self.excludes_reasoning_history(),
+            requires_assistant_reasoning_field: self.requires_assistant_reasoning_field(),
         }
     }
 }

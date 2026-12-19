@@ -718,8 +718,9 @@ pub struct OverflowCompaction {
     inner: StubCompaction,
     /// Provider used ONLY by tier 2 to summarize the drained span. `None` ⇒ tier 2 plain-drains.
     summary_provider: Option<Arc<dyn LlmProvider>>,
-    /// Session artifact store. When present, every drained span is written there VERBATIM
-    /// (full tool outputs, reasoning, signatures) and the summary carries an
+    /// Session artifact store. When present, every drained span is written there with full
+    /// tool outputs and text (model-internal reasoning/signatures are stripped because
+    /// they are obsolete once drained), and the summary carries an
     /// `artifact://<id>` pointer, so a successor can recover exact details after
     /// compaction. `None` ⇒ summary-only (previous behavior).
     archive: Option<Arc<ArtifactStore>>,
@@ -2177,9 +2178,11 @@ fn pointer_only_summary(pointer: &str) -> String {
     format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{pointer}")
 }
 
-/// Full-fidelity Markdown rendering of a drained span for the ARTIFACT archive (unlike
-/// `render_transcript`, which bounds tool outputs for the summary LLM input). Everything
-/// is preserved: text, reasoning, signed reasoning blocks, tool calls, full tool output.
+/// Markdown rendering of a drained span for the ARTIFACT archive (unlike
+/// `render_transcript`, which bounds tool outputs for the summary LLM input). Text,
+/// tool calls and full tool output are preserved; model-internal reasoning, reasoning
+/// blocks and signatures are omitted because a drained prefix is permanently obsolete
+/// and must not re-enter context via `read()`/`recall()`.
 fn render_full_transcript(span: &[Message]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -2229,23 +2232,6 @@ fn render_full_transcript(span: &[Message]) -> String {
         }
         out.push_str(&message.text);
         out.push('\n');
-        if let Some(reasoning) = message.reasoning.as_deref().filter(|r| !r.is_empty()) {
-            out.push_str("\n[reasoning]\n");
-            out.push_str(reasoning);
-            out.push('\n');
-        }
-        for block in &message.reasoning_blocks {
-            if !block.text.is_empty() {
-                out.push_str("\n[reasoning block]\n");
-                out.push_str(&block.text);
-                out.push('\n');
-            }
-            if let Some(opaque) = block.opaque.as_deref().filter(|s| !s.is_empty()) {
-                out.push_str("\n[signature]\n");
-                out.push_str(opaque);
-                out.push('\n');
-            }
-        }
         for call in &message.tool_calls {
             out.push_str(&format!(
                 "\n[tool_call] {} · id={}\n{}\n",
@@ -5759,7 +5745,7 @@ Dependencies verified.
     }
 
     #[test]
-    fn archive_keeps_full_tool_output_reasoning_and_signature() {
+    fn archive_keeps_full_tool_output_but_strips_reasoning_and_signature() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ArtifactStore::new_standalone(dir.path()));
         let strat =
@@ -5793,9 +5779,16 @@ Dependencies verified.
             text.contains(&big_output),
             "archive must keep the FULL tool output (no summary-input truncation)"
         );
-        assert!(text.contains("hidden planning"));
-        assert!(text.contains("signed thought"));
-        assert!(text.contains("SIGNATURE_PAYLOAD"));
+        assert!(text.contains("done"), "assistant text must be preserved");
+        assert!(
+            !text.contains("hidden planning"),
+            "drained prefix reasoning must not be archived for recall"
+        );
+        assert!(!text.contains("signed thought"));
+        assert!(!text.contains("SIGNATURE_PAYLOAD"));
+        assert!(!text.contains("[reasoning]"));
+        assert!(!text.contains("[reasoning block]"));
+        assert!(!text.contains("[signature]"));
         assert!(
             dir.path().join(format!("{id}.pin")).exists(),
             "compaction archive must be pinned against routine eviction"
@@ -7290,6 +7283,7 @@ Dependencies verified.
                     chat_options: None,
                     provider_scope: "p".into(),
                     excludes_reasoning_history: false,
+                    requires_assistant_reasoning_field: false,
                 },
                 cancel: token.clone(),
                 join_handle: Some(pending),
