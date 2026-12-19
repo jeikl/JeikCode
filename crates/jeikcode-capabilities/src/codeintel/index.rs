@@ -2062,9 +2062,36 @@ pub fn init_workspace_index(
             path_for_display(&cache_path)
         ));
         super::index_db::IndexDb::drop_shared(&root);
-        let _ = std::fs::remove_file(&cache_path);
-        let _ = std::fs::remove_file(cache_path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(cache_path.with_extension("db-shm"));
+        // On Windows another live process (TUI host / daemon) keeps the SQLite
+        // handle open, so `remove_file` fails. Silently ignoring that turned
+        // `--force` into an incremental refresh of the stale cache; wipe the
+        // tables in place instead so force keeps its full-rebuild contract.
+        let remove_failed = match std::fs::remove_file(&cache_path) {
+            Ok(()) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(e),
+        };
+        if let Some(remove_err) = remove_failed {
+            on_progress(&format!(
+                "Code graph: --force, cannot unlink {} ({remove_err}); resetting it in place",
+                path_for_display(&cache_path)
+            ));
+            let db = super::index_db::IndexDb::open_shared(&root).map_err(|e| {
+                format!(
+                    "--force failed to open {} for reset: {e}",
+                    path_for_display(&cache_path)
+                )
+            })?;
+            db.clear_all().map_err(|e| {
+                format!(
+                    "--force failed to reset {}: {e} (is another process holding it open?)",
+                    path_for_display(&cache_path)
+                )
+            })?;
+        } else {
+            let _ = std::fs::remove_file(cache_path.with_extension("db-wal"));
+            let _ = std::fs::remove_file(cache_path.with_extension("db-shm"));
+        }
         cleanup_legacy_sidecars(&root);
     }
 
@@ -6226,6 +6253,35 @@ public class OrderController
             "query-time must not create a first index; run `jeikcode init`"
         );
         assert!(!d.path().join(".jeikcode").join("codegraph").exists());
+    }
+
+    #[test]
+    fn init_force_resets_while_another_handle_is_open() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(d.path().join("b.rs"), "pub fn beta() {}\n").unwrap();
+        let first = init_workspace_index(d.path(), false, &|_| {}).expect("init");
+        assert_eq!(first.files, 2);
+
+        // Simulate the long-lived TUI host / daemon holding the SQLite handle:
+        // on Windows that makes `remove_file` fail, exercising the in-place
+        // table wipe fallback.
+        let held = crate::codeintel::index_db::IndexDb::open_shared(d.path()).unwrap();
+        let report = init_workspace_index(d.path(), true, &|_| {}).expect("init --force");
+        drop(held);
+        assert_eq!(
+            report.kept, 0,
+            "--force must not keep stale units: {report:?}"
+        );
+        assert_eq!(
+            report.reparsed, 2,
+            "--force must reparse every file: {report:?}"
+        );
+        assert_eq!(report.files, 2);
+        let idx = CodeIndex::new();
+        let g = idx.get(d.path());
+        assert!(g.find_by_name("alpha").into_iter().next().is_some());
+        assert!(g.find_by_name("beta").into_iter().next().is_some());
     }
 
     #[test]

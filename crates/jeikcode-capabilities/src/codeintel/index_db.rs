@@ -95,6 +95,31 @@ impl IndexDb {
         Ok(db)
     }
 
+    /// Wipe every row in place with one transaction. `--force` falls back to
+    /// this when the db file cannot be unlinked because another live process
+    /// (TUI host / daemon) still holds it open on Windows — wiping the tables
+    /// keeps the "full re-parse, kept=0" contract without needing exclusive
+    /// file access.
+    pub fn clear_all(&self) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().map_err(|_| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("lock poisoned".into()),
+            )
+        })?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM file_units;
+             DELETE FROM graph_meta;
+             DELETE FROM meta;
+             DELETE FROM meta_blobs;",
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.checkpoint();
+        Ok(())
+    }
+
     /// Drop the process-wide handle for `root` so `--force` can delete the db
     /// file (Windows refuses `remove_file` while this connection is open).
     pub fn drop_shared(root: &Path) {
@@ -583,6 +608,49 @@ mod tests {
         // Incremental upsert must not require rewriting the graph blob.
         assert_eq!(db.load_graph().unwrap().node_count(), 1);
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn clear_all_wipes_units_graph_and_meta() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("jeikcode_test_db_clear_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let db_path = temp_dir.join("test_clear.db");
+
+        let db = IndexDb::open(&db_path).expect("open index db");
+        let mut graph = CodeGraph::new();
+        let test_file = PathBuf::from("src/test.rs");
+        let node = SymbolNode {
+            id: 1,
+            name: "test_symbol".to_string(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            file: test_file.clone(),
+            start_line: 1,
+            end_line: 2,
+            signature: None,
+            ..Default::default()
+        };
+        graph.add_symbol(node.clone());
+        let unit = FileUnit {
+            mtime_ns: 1,
+            len: 1,
+            nodes: vec![node],
+            calls: Vec::new(),
+            parse_failed: false,
+        };
+        db.sync_incremental(999, &[(test_file, unit)], &[], &graph)
+            .expect("sync_incremental");
+        db.put_meta_blob("dirindex", b"blob").expect("put blob");
+
+        db.clear_all().expect("clear_all");
+
+        assert!(db.load_units().is_empty());
+        assert!(db.load_graph().is_none());
+        assert!(db.get_walk_fp().is_none());
+        assert!(db.get_meta_blob("dirindex").is_none());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
