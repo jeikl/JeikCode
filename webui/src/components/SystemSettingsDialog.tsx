@@ -23,8 +23,10 @@ import {
   postDesktopSettings,
   postGeneralConfigSettings,
   getHealth,
+  getNotificationState,
   getProjects,
   invalidateBootstrapCache,
+  setNotificationAutoPopup,
   type ApprovalMode,
   type DesktopSettings,
   type ProcessDisplayMode,
@@ -33,6 +35,7 @@ import {
 import { bakedAppVersion, normalizeAppVersion } from '../lib/appVersion';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
+import { notificationLocaleForLang } from '../lib/notifications';
 import { normalizeProcessDisplayMode, useSettings } from '../settings';
 import type { MsgKey } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -184,6 +187,7 @@ export function SystemSettingsDialog({
 }: SystemSettingsDialogProps) {
   const {
     t,
+    lang,
     escUndoEnabled,
     setEscUndoEnabled,
     chatModifiedFileAction,
@@ -223,6 +227,10 @@ export function SystemSettingsDialog({
     DEFAULT_GENERAL_CONFIG_SETTINGS.auto_update_interval_mins,
   );
   const [generalLoaded, setGeneralLoaded] = useState(false);
+  const [notificationAutoPopupEnabled, setNotificationAutoPopupEnabled] = useState(true);
+  const [notificationPrefsLoaded, setNotificationPrefsLoaded] = useState(false);
+  const [notificationAutoPopupSaving, setNotificationAutoPopupSaving] = useState(false);
+  const [notificationAutoPopupError, setNotificationAutoPopupError] = useState<string | null>(null);
   const [desktopLoaded, setDesktopLoaded] = useState(false);
   const [aboutLoaded, setAboutLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -390,6 +398,33 @@ export function SystemSettingsDialog({
     };
   }, [activeTab, desktopLoaded, generalLoaded]);
 
+  // 通知公告开关：桌面设置页签打开时读取 daemon 持久化偏好，不参与下方“保存设置”批量提交。
+  useEffect(() => {
+    if (activeTab !== 'desktop' || notificationPrefsLoaded) return;
+    let cancelled = false;
+    getNotificationState(notificationLocaleForLang(lang))
+      .then((res) => {
+        if (cancelled) return;
+        setNotificationAutoPopupEnabled(res.auto_popup_enabled);
+        setNotificationPrefsLoaded(true);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, notificationPrefsLoaded, lang]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onNotificationsUpdated = () => {
+      getNotificationState(notificationLocaleForLang(lang))
+        .then((res) => setNotificationAutoPopupEnabled(res.auto_popup_enabled))
+        .catch(() => {});
+    };
+    window.addEventListener('jeikcode:notifications_updated', onNotificationsUpdated);
+    return () => window.removeEventListener('jeikcode:notifications_updated', onNotificationsUpdated);
+  }, [lang]);
+
   // 从模式选择器齿轮跳转过来时，加载完成后自动定位到 Agent 模式设置区块
   useEffect(() => {
     if (activeTab !== 'desktop' || focusSection !== 'agent_mode' || !desktopLoaded) return;
@@ -411,6 +446,22 @@ export function SystemSettingsDialog({
       cancelled = true;
     };
   }, [activeTab, aboutLoaded]);
+
+  const handleToggleNotificationAutoPopup = (next: boolean) => {
+    if (notificationAutoPopupSaving) return;
+    setNotificationAutoPopupError(null);
+    setNotificationAutoPopupEnabled(next);
+    setNotificationAutoPopupSaving(true);
+    setNotificationAutoPopup(next)
+      .then((res) => {
+        setNotificationAutoPopupEnabled(res.auto_popup_enabled);
+      })
+      .catch((err) => {
+        setNotificationAutoPopupEnabled(!next);
+        setNotificationAutoPopupError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => setNotificationAutoPopupSaving(false));
+  };
 
   async function handleSaveDesktopSettings() {
     if (saving) return;
@@ -1118,6 +1169,25 @@ export function SystemSettingsDialog({
                         checked={autoUpdateEnabled}
                         ariaLabel={t('settings.autoUpdateTitle')}
                         onChange={setAutoUpdateEnabled}
+                      />
+                    </div>
+                  </div>
+
+                  {/* 14. 通知公告：自动展示一次最新通知 */}
+                  <div class="ds-setting-row notification-auto-popup-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.notificationAutoPopupTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.notificationAutoPopupDesc')}</span>
+                      {notificationAutoPopupError && (
+                        <span class="ds-setting-desc ds-save-error">{notificationAutoPopupError}</span>
+                      )}
+                    </div>
+                    <div class="ds-setting-control">
+                      <SettingsToggleSwitch
+                        checked={notificationAutoPopupEnabled}
+                        ariaLabel={t('settings.notificationAutoPopupTitle')}
+                        disabled={notificationAutoPopupSaving}
+                        onChange={handleToggleNotificationAutoPopup}
                       />
                     </div>
                   </div>

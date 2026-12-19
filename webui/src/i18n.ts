@@ -1967,6 +1967,17 @@ const zh = {
   'systemEvent.copyCommand': '复制命令',
   'systemEvent.pulseExpand': '展开 {count} 条巡检记录',
   'systemEvent.pulseCollapse': '收起巡检记录',
+  'notifications.entry': '通知',
+  'notifications.entryUnread': '有新的公告',
+  'notifications.kicker': '公告',
+  'notifications.close': '关闭',
+  'notifications.languageLabel': '公告语言',
+  'notifications.loading': '正在加载公告…',
+  'notifications.loadFailed': '加载公告失败，请稍后重试',
+  'notifications.empty': '暂无公告',
+  'notifications.fallback': '此公告暂无该语言版本，已显示 {locale} 版本',
+  'settings.notificationAutoPopupTitle': '自动展示一次最新通知',
+  'settings.notificationAutoPopupDesc': '检测到新的公告版本时自动弹出一次；同一公告版本不会再次弹出，关闭后左上角通知入口仍会显示新公告绿点',
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -3900,6 +3911,17 @@ Please prioritize the user's comment intent and identity. If review is not requi
   'systemEvent.copyCommand': 'Copy Command',
   'systemEvent.pulseExpand': 'Show {count} progress checks',
   'systemEvent.pulseCollapse': 'Hide progress checks',
+  'notifications.entry': 'Notifications',
+  'notifications.entryUnread': 'New announcement available',
+  'notifications.kicker': 'Announcement',
+  'notifications.close': 'Close',
+  'notifications.languageLabel': 'Announcement language',
+  'notifications.loading': 'Loading announcement…',
+  'notifications.loadFailed': 'Could not load the announcement. Please try again later.',
+  'notifications.empty': 'No announcements yet',
+  'notifications.fallback': 'This announcement is not available in that language. Showing the {locale} version.',
+  'settings.notificationAutoPopupTitle': 'Auto-show latest announcement once',
+  'settings.notificationAutoPopupDesc': 'Automatically show a new announcement version once; the same announcement version never opens again. Turning this off keeps the green dot and manual Notifications entry.',
 };
 
 export const messages: Partial<Record<Lang, Record<MsgKey, string>>> & {

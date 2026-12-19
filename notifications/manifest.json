@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "version": 1,
+  "id": "2026-12-19-01",
+  "updated_at": "2026-12-19T13:00:00Z",
+  "default_locale": "en",
+  "title": {
+    "zh-CN": "通知中心已上线",
+    "zh-TW": "通知中心已上線",
+    "en": "The Notifications Center Is Live",
+    "vi": "Trung tâm thông báo đã ra mắt",
+    "ja": "お知らせセンターが登場しました",
+    "ko": "알림 센터가 출시되었습니다",
+    "ru": "Центр уведомлений теперь доступен",
+    "fr": "Le centre de notifications est disponible",
+    "es": "El centro de notificaciones ya está disponible",
+    "de": "Das Benachrichtigungszentrum ist jetzt verfügbar",
+    "ar": "مركز الإشعارات متاح الآن"
+  },
+  "locales": {
+    "zh-CN": { "file": "zh-CN.md", "rev": "1" },
+    "zh-TW": { "file": "zh-TW.md", "rev": "1" },
+    "en": { "file": "en.md", "rev": "1" },
+    "vi": { "file": "vi.md", "rev": "1" },
+    "ja": { "file": "ja.md", "rev": "1" },
+    "ko": { "file": "ko.md", "rev": "1" },
+    "ru": { "file": "ru.md", "rev": "1" },
+    "fr": { "file": "fr.md", "rev": "1" },
+    "es": { "file": "es.md", "rev": "1" },
+    "de": { "file": "de.md", "rev": "1" },
+    "ar": { "file": "ar.md", "rev": "1" }
+  }
+}

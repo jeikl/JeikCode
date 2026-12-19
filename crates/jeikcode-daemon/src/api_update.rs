@@ -337,6 +337,19 @@ struct GitHubReleaseAsset {
     browser_download_url: String,
 }
 
+async fn fetch_latest_gh_release(client: &reqwest::Client) -> Option<GitHubRelease> {
+    for url in jeikcode_config::endpoints::update_mirror_candidate_urls(GITHUB_LATEST_API_URL) {
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(rel) = resp.json::<GitHubRelease>().await {
+                    return Some(rel);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn create_update_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(concat!("jeikcode/", env!("CARGO_PKG_VERSION")))
@@ -383,25 +396,32 @@ fn find_highest_release(
     highest.cloned()
 }
 
-fn find_desktop_installer_url_in_assets(assets: &[GitHubReleaseAsset]) -> Option<String> {
+fn is_desktop_installer_asset(name: &str) -> bool {
     #[cfg(target_os = "windows")]
-    let predicate = |name: &str| -> bool {
+    {
         let lower = name.to_lowercase();
         lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("desktop"))
-    };
+    }
     #[cfg(target_os = "macos")]
-    let predicate = |name: &str| -> bool { name.to_lowercase().ends_with(".dmg") };
+    {
+        name.to_lowercase().ends_with(".dmg")
+    }
     #[cfg(target_os = "linux")]
-    let predicate = |name: &str| -> bool {
+    {
         let lower = name.to_lowercase();
         lower.ends_with(".appimage") || lower.ends_with(".deb")
-    };
+    }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    let predicate = |_: &str| false;
+    {
+        let _ = name;
+        false
+    }
+}
 
+fn find_desktop_installer_url_in_assets(assets: &[GitHubReleaseAsset]) -> Option<String> {
     assets
         .iter()
-        .find(|a| predicate(&a.name))
+        .find(|a| is_desktop_installer_asset(&a.name))
         .map(|a| jeikcode_updater::rewrite_github_release_url(&a.browser_download_url))
 }
 
@@ -447,84 +467,25 @@ fn resolve_desktop_installer_url_fallback(version: &str) -> Option<String> {
     raw.map(|u| jeikcode_updater::rewrite_github_release_url(&u))
 }
 
-/// 解析桌面安装包候选下载地址
+/// 解析桌面安装包候选下载地址（release 元数据与下载链接均跟随当前配置镜像）
 async fn resolve_desktop_installer_url(version: &str) -> Option<String> {
     let tag = if version.starts_with('v') || version.starts_with('V') {
         version.to_string()
     } else {
         format!("v{version}")
     };
-    let clean_ver = tag.trim_start_matches('v').trim_start_matches('V');
-
-    // 优先尝试通过 GitHub API 查找 release assets 列表中的安装包
-    let api_url = format!("https://api.github.com/repos/jeikl/JeikCode/releases/tags/{tag}");
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("jeikcode/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .ok()?;
-
-    if let Ok(resp) = client.get(&api_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(assets) = json.get("assets").and_then(|a| a.as_array()) {
-                    #[cfg(target_os = "windows")]
-                    let predicate = |name: &str| -> bool {
-                        let lower = name.to_lowercase();
-                        lower.ends_with(".exe")
-                            && (lower.contains("setup") || lower.contains("desktop"))
-                    };
-                    #[cfg(target_os = "macos")]
-                    let predicate = |name: &str| -> bool { name.to_lowercase().ends_with(".dmg") };
-                    #[cfg(target_os = "linux")]
-                    let predicate = |name: &str| -> bool {
-                        let lower = name.to_lowercase();
-                        lower.ends_with(".appimage") || lower.ends_with(".deb")
-                    };
-                    #[cfg(not(any(
-                        target_os = "windows",
-                        target_os = "macos",
-                        target_os = "linux"
-                    )))]
-                    let predicate = |_: &str| false;
-
-                    for asset in assets {
-                        if let (Some(name), Some(url)) = (
-                            asset.get("name").and_then(|n| n.as_str()),
-                            asset.get("browser_download_url").and_then(|u| u.as_str()),
-                        ) {
-                            if predicate(name) {
-                                return Some(jeikcode_updater::rewrite_github_release_url(url));
-                            }
-                        }
-                    }
-                }
-            }
+    if let Ok(rel) = jeikcode_updater::fetch_release_by_tag(&tag).await {
+        if let Some(asset) = rel
+            .assets
+            .iter()
+            .find(|asset| is_desktop_installer_asset(&asset.name))
+        {
+            return Some(jeikcode_updater::rewrite_github_release_url(
+                &asset.browser_download_url,
+            ));
         }
     }
-
-    // 后备方案：使用标准发布产物命名约定
-    #[cfg(target_os = "windows")]
-    {
-        Some(format!(
-            "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_x64-setup.exe"
-        ))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Some(format!(
-            "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_aarch64.dmg"
-        ))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Some(format!(
-            "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_amd64.AppImage"
-        ))
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        None
-    }
+    resolve_desktop_installer_url_fallback(&tag)
 }
 
 const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(600);
@@ -868,27 +829,19 @@ async fn fetch_uncached_update_check(
                 desktop_installer_fallback = resolve_desktop_installer_url(&latest_version).await;
             }
         } else if let Some(ref c) = client {
-            if let Ok(resp) = c.get(GITHUB_LATEST_API_URL).send().await {
-                if resp.status().is_success() {
-                    if let Ok(rel) = resp.json::<GitHubRelease>().await {
-                        latest_version = rel.tag_name.clone();
-                        release_notes = rel.body;
-                        released_at = rel.published_at;
-                        download_url =
-                            find_cli_asset_url(&rel.assets, &latest_version).or_else(|| {
-                                jeikcode_updater::detect_target().map(|target| {
-                                    jeikcode_updater::binary_url(&latest_version, target)
-                                })
-                            });
-                        if is_desktop {
-                            desktop_installer_fallback =
-                                find_desktop_installer_url_in_assets(&rel.assets).or_else(|| {
-                                    resolve_desktop_installer_url_fallback(&latest_version)
-                                });
-                        }
-                        matched_assets = rel.assets;
-                    }
+            if let Some(rel) = fetch_latest_gh_release(c).await {
+                latest_version = rel.tag_name.clone();
+                release_notes = rel.body;
+                released_at = rel.published_at;
+                download_url = find_cli_asset_url(&rel.assets, &latest_version).or_else(|| {
+                    jeikcode_updater::detect_target()
+                        .map(|target| jeikcode_updater::binary_url(&latest_version, target))
+                });
+                if is_desktop {
+                    desktop_installer_fallback = find_desktop_installer_url_in_assets(&rel.assets)
+                        .or_else(|| resolve_desktop_installer_url_fallback(&latest_version));
                 }
+                matched_assets = rel.assets;
             }
         }
         if !latest_version.is_empty() {

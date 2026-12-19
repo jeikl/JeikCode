@@ -93,6 +93,10 @@ interface SidebarProps {
   onNew: (targetDir?: string, projectHash?: string) => void;
   /** Open a specific settings dialog (theme / language / model). */
   onOpenSettings: (section: SettingsSection) => void;
+  /** 通知中心是否有未读新公告（绿点） */
+  notificationUnread?: boolean;
+  /** 打开通知中心公告弹窗 */
+  onOpenNotifications?: () => void;
   /** Mobile drawer open state */
   open?: boolean;
   /** Close the mobile drawer */
@@ -257,6 +261,15 @@ function FolderIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M1.75 4c0-.55.45-1 1-1h3l1.5 1.5h5c.55 0 1 .45 1 1V12c0 .55-.45 1-1 1h-10c-.55 0-1-.45-1-1V4z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+function BellIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M6 8a6 6 0 0 1 12 0c0 4 1.5 6 2 7H4c.5-1 2-3 2-7Z" />
+      <path d="M10 20a2 2 0 0 0 4 0" />
     </svg>
   );
 }
@@ -681,6 +694,8 @@ export function Sidebar({
   onSelect,
   onNew,
   onOpenSettings,
+  notificationUnread,
+  onOpenNotifications,
   open,
   onCloseDrawer,
   collapsed,
@@ -3918,6 +3933,21 @@ export function Sidebar({
           >
             <FolderRailIcon />
           </button>
+          {onOpenNotifications && (
+            <button
+              type="button"
+              class={'rail-btn sidebar-rail-notice' + (notificationUnread ? ' is-unread' : '')}
+              onClick={() => {
+                onOpenNotifications();
+                onCloseDrawer?.();
+              }}
+              title={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
+              aria-label={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
+            >
+              <BellIcon />
+              {notificationUnread && <span class="sidebar-notice-dot" aria-hidden="true" />}
+            </button>
+          )}
         </nav>
         <div class="sidebar-rail-bottom">
           {githubLogo !== false && (
@@ -3989,6 +4019,25 @@ export function Sidebar({
           </button>
         </span>
       </div>
+
+      {onOpenNotifications && (
+        <div class="sidebar-notice-row">
+          <button
+            type="button"
+            class={'sidebar-notice-entry' + (notificationUnread ? ' is-unread' : '')}
+            onClick={() => {
+              onOpenNotifications();
+              onCloseDrawer?.();
+            }}
+            title={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
+            aria-label={notificationUnread ? t('notifications.entryUnread') : t('notifications.entry')}
+          >
+            <span class="sidebar-notice-icon"><BellIcon /></span>
+            <span class="sidebar-notice-label">{t('notifications.entry')}</span>
+            {notificationUnread && <span class="sidebar-notice-dot" aria-hidden="true" />}
+          </button>
+        </div>
+      )}
 
       {/* 顶部双子胶囊切页：对话与项目 vs 资源管理器 (解决多项目会话与文件树拥挤痛点) */}
       <div class="sidebar-segment-tabs">

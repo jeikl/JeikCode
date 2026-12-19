@@ -14,7 +14,7 @@ When the update finishes, the page reloads. A phone, another computer, or any ot
 ### Download Source, Mirror Persistence, and Stop Control
 
 - **Download Source Selection**: Switch between **Global** and **Mainland China** directly in the update dialog to probe latency and select from built-in mirrors (`https://v4.gh-proxy.org` Preferred, `https://gh-proxy.org`, `https://v6.gh-proxy.org`, `https://g.blfrp.cn`) or add custom mirror URLs.
-- **Metadata vs. Download Routing**: Version checks and release announcements continue using `https://jeikcode.top/api/releases`, while manifest and package downloads prioritize your selected mirror and automatically fall back to GitHub if needed.
+- **Unified Mirror Routing**: Version checks, release notes and history, notifications, manifests, and package downloads all prioritize the selected mirror and automatically fall back to GitHub if needed.
 - **Stop Update**: If a download stalls or uses a slow mirror, click **Stop Update** to abort the transfer immediately, clean incomplete temporary files, and restore the source selector.
 - **Automatic Persistence**: Installing via `-Mirror`, `--mirror`, or `JEIKCODE_MIRROR` automatically writes `update_region`, `update_mirror`, and `update_custom_mirrors` to the top of `~/.jeikcode/config.toml` so WebUI, Desktop, TUI (`/update`), and CLI (`up`, `down`, `update`) share the same setting.
 

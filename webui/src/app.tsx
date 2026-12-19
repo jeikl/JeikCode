@@ -15,7 +15,9 @@ import {
   shouldOpenOnboardingAfterUpgradeCheck,
 } from './lib/onboarding';
 import { LiveReviewState, NotificationDock } from './components/NotificationDock';
+import { AnnouncementDialog } from './components/AnnouncementDialog';
 import { onGlobalEvent, startGlobalEventStream } from './lib/globalEvents';
+import { notificationLocaleForLang } from './lib/notifications';
 import { clearCompletedBadgeIds, isUserDrivenScroll, nextCompletedBadgeIds } from './lib/completedBadge';
 import { RemoteAccessControl } from './components/RemoteAccessControl';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
@@ -89,9 +91,14 @@ import {
   invalidateCapabilitiesCache,
   invalidateConfigCache,
   checkUpdate,
+  checkNotifications,
+  getNotificationState,
+  markNotificationRead,
+  claimNotificationAutoPopup,
   fetchUpgradeDiffs,
   postSessionSeen,
   UpdateCheckResponse,
+  NotificationStateResponse,
   ConfigDiffItem,
   SessionMetaWithProject,
   ProjectInfo,
@@ -521,6 +528,10 @@ export function App() {
   const [showOnboarding, setShowOnboarding] = useState(false);
   const onboardingHandledRef = useRef(false);
   const [configDiffs, setConfigDiffs] = useState<ConfigDiffItem[] | null>(null);
+  // 通知中心：公告未读状态 / 弹窗开关 / 自动弹出一次性 claim 去重
+  const [notificationState, setNotificationState] = useState<NotificationStateResponse | null>(null);
+  const [notificationDialogOpen, setNotificationDialogOpen] = useState(false);
+  const notificationAutoClaimedRef = useRef<Set<string>>(new Set());
   const openOnboardingIfNeededAfterDiffSync = useCallback(() => {
     if (onboardingDone() || onboardingHandledRef.current) return;
     getModels()
@@ -1238,6 +1249,113 @@ export function App() {
     }
   };
 
+  const notifLocale = notificationLocaleForLang(lang);
+
+  // 通知中心：启动拉取本地状态，1.8s 后触发一次后台检查，之后每 15 分钟检查一次，
+  // 窗口聚焦时走 5 分钟本地冷却；新公告 / 已读 / 开关变化通过 /events 推送对齐。
+  useEffect(() => {
+    let cancelled = false;
+    const refreshState = (check: boolean) => {
+      if (cancelled) return;
+      const req = check ? checkNotifications(notifLocale) : getNotificationState(notifLocale);
+      req
+        .then((res) => {
+          if (cancelled) return;
+          setNotificationState(res);
+        })
+        .catch(() => {});
+    };
+    refreshState(false);
+    const firstCheck = window.setTimeout(() => refreshState(true), 1800);
+    const interval = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) refreshState(true);
+    }, 15 * 60 * 1000);
+    const NOTIF_COOLDOWN_KEY = 'jeikcode_notifications_cooldown_v1';
+    const onFocus = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      // 聚焦时先刷一次本地状态，让此前被隐藏窗口 / 其他弹窗推迟的自动弹出重新评估。
+      refreshState(false);
+      try {
+        const raw = localStorage.getItem(NOTIF_COOLDOWN_KEY);
+        const at = raw ? (JSON.parse(raw) as { at?: number }).at || 0 : 0;
+        if (Date.now() - at < 5 * 60 * 1000) return;
+        localStorage.setItem(NOTIF_COOLDOWN_KEY, JSON.stringify({ at: Date.now() }));
+      } catch {}
+      refreshState(true);
+    };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) refreshState(false);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const off = onGlobalEvent((event) => {
+      if (event.type === 'notifications_updated' || event.type === 'sync') {
+        refreshState(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(firstCheck);
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      off();
+    };
+  }, [notifLocale]);
+
+  const acknowledgeNotification = useCallback((id: string) => {
+    setNotificationState((prev) =>
+      prev && prev.latest && prev.latest.id === id
+        ? { ...prev, latest: { ...prev.latest, unread: false } }
+        : prev,
+    );
+    markNotificationRead(id).catch(() => {});
+  }, []);
+
+  const openNotificationDialog = useCallback(() => {
+    setNotificationDialogOpen(true);
+    const latest = notificationState?.latest;
+    if (latest && latest.unread) {
+      acknowledgeNotification(latest.id);
+    }
+  }, [notificationState, acknowledgeNotification]);
+
+  // 新公告版本全局只自动弹一次：daemon 端原子 claim 保证多标签页 / 重启不重复。
+  useEffect(() => {
+    const latest = notificationState?.latest;
+    if (!latest || !notificationState?.auto_popup_enabled) return;
+    if (!latest.unread || !latest.body_ready) return;
+    if (notificationDialogOpen) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (showUpdateDialog || showOnboarding || (configDiffs && configDiffs.length > 0)) return;
+    if (settingsSection || headerDialog) return;
+    if (notificationAutoClaimedRef.current.has(latest.id)) return;
+    const timer = window.setTimeout(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (notificationAutoClaimedRef.current.has(latest.id)) return;
+      notificationAutoClaimedRef.current.add(latest.id);
+      claimNotificationAutoPopup(latest.id)
+        .then((res) => {
+          if (!res?.show) return;
+          setNotificationDialogOpen(true);
+          acknowledgeNotification(latest.id);
+        })
+        .catch(() => {
+          notificationAutoClaimedRef.current.delete(latest.id);
+        });
+    }, 2600);
+    return () => window.clearTimeout(timer);
+  }, [
+    notificationState,
+    notificationDialogOpen,
+    showUpdateDialog,
+    showOnboarding,
+    configDiffs,
+    settingsSection,
+    headerDialog,
+    acknowledgeNotification,
+  ]);
+
   // 把当前 session id（取前 8 位）同步进 URL，刷新后可恢复。
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -1601,6 +1719,8 @@ export function App() {
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         onOpenSettings={(section) => setSettingsSection(section)}
+        notificationUnread={Boolean(notificationState?.latest?.unread && notificationState.latest.body_ready)}
+        onOpenNotifications={openNotificationDialog}
         reloadKey={sessionListVersion}
         optimisticSessions={optimisticSessions}
         onActiveSessionMeta={handleActiveSessionMeta}
@@ -2367,6 +2487,13 @@ export function App() {
             onUpdateInfoChange={(newInfo) => setUpdateInfo(newInfo)}
           />
         </LazyBoundary>
+      )}
+      {notificationDialogOpen && (
+        <AnnouncementDialog
+          latest={notificationState?.latest ?? null}
+          initialLocale={notifLocale}
+          onClose={() => setNotificationDialogOpen(false)}
+        />
       )}
       {showOnboarding && !(configDiffs && configDiffs.length > 0) && (
         <LazyBoundary>

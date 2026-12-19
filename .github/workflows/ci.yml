@@ -7,6 +7,8 @@ on:
       - '**.md'
       - 'docs/**'
       - 'docs-site/**'
+      # 公告发布（notifications/**）由运营直接提交到 main/beta，不触发任何 CI。
+      - 'notifications/**'
       # desktop/src-tauri 不在 workspace members 内；桌面打包由
       # beta-desktop-x64.yml / build.yml 负责，代码 push 不必跑 Rust 套件。
       - 'desktop/**'
@@ -18,6 +20,7 @@ on:
       - '**.md'
       - 'docs/**'
       - 'docs-site/**'
+      - 'notifications/**'
       - 'desktop/**'
       - '.vscode/**'
       - 'LICENSE*'

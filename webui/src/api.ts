@@ -530,7 +530,7 @@ export function resolveAutoTimeoutMs(input: RequestInfo | URL): number {
   ) {
     return 0;
   }
-  if (path === '/chat/stop' || path.startsWith('/api/update/')) {
+  if (path === '/chat/stop' || path.startsWith('/api/update/') || path === '/api/notifications/body') {
     return 30_000;
   }
   return DEFAULT_API_TIMEOUT_MS;
@@ -4633,7 +4633,9 @@ export type GlobalWireEvent =
   /** Remote access configuration or TLS provisioning state changed across instances. */
   | { type: 'remote_access_updated'; status: RemoteAccessStatus }
   /** Session background tasks changed (promoted, completed, killed). */
-  | { type: 'tasks_changed'; session_id: string };
+  | { type: 'tasks_changed'; session_id: string }
+  /** Announcement center state changed (new announcement / read / prefs). */
+  | { type: 'notifications_updated' };
 
 const GLOBAL_EVENTS_IDLE_TIMEOUT_MS = 30_000;
 
@@ -5564,6 +5566,88 @@ export async function cancelUpdate(): Promise<{ success: boolean; status?: strin
     throw new Error((err as any).message || (err as any).error || `HTTP ${resp.status}`);
   }
   return resp.json();
+}
+
+export interface NotificationLatestInfo {
+  id: string;
+  version: number;
+  title: string;
+  published_at: string;
+  unread: boolean;
+  body_ready: boolean;
+  locale: string;
+  resolved_locale: string;
+  default_locale: string;
+  locales: string[];
+  source: string;
+}
+
+export interface NotificationStateResponse {
+  enabled: boolean;
+  auto_popup_enabled: boolean;
+  latest: NotificationLatestInfo | null;
+}
+
+export interface NotificationBodyResponse {
+  id: string;
+  version: number;
+  title: string;
+  published_at: string;
+  locale: string;
+  resolved_locale: string;
+  fallback: boolean;
+  body: string;
+  locales: string[];
+}
+
+export async function getNotificationState(locale?: string): Promise<NotificationStateResponse> {
+  const qs = locale ? `?locale=${encodeURIComponent(locale)}` : '';
+  const resp = await apiFetch(`/api/notifications/state${qs}`, { headers: authHeaders() });
+  return readApiJson<NotificationStateResponse>(resp);
+}
+
+export async function getNotificationBody(locale?: string): Promise<NotificationBodyResponse> {
+  const qs = locale ? `?locale=${encodeURIComponent(locale)}` : '';
+  const resp = await apiFetch(`/api/notifications/body${qs}`, { headers: authHeaders() });
+  return readApiJson<NotificationBodyResponse>(resp);
+}
+
+export async function markNotificationRead(id: string): Promise<void> {
+  const resp = await apiFetch('/api/notifications/read', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ id }),
+  });
+  if (!resp.ok) throw new Error(`mark notification read failed: ${resp.status}`);
+}
+
+export async function claimNotificationAutoPopup(id: string): Promise<{ show: boolean }> {
+  const resp = await apiFetch('/api/notifications/claim-auto-popup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ id }),
+  });
+  return readApiJson<{ show: boolean }>(resp);
+}
+
+export async function setNotificationAutoPopup(
+  enabled: boolean,
+): Promise<{ auto_popup_enabled: boolean }> {
+  const resp = await apiFetch('/api/notifications/auto-popup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ enabled }),
+  });
+  return readApiJson<{ auto_popup_enabled: boolean }>(resp);
+}
+
+export async function checkNotifications(locale?: string): Promise<NotificationStateResponse> {
+  const qs = locale ? `?locale=${encodeURIComponent(locale)}` : '';
+  const resp = await apiFetch(`/api/notifications/check${qs}`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  return readApiJson<NotificationStateResponse>(resp);
 }
 
 export async function getUpdateSourceConfig(): Promise<UpdateSourceSettings> {

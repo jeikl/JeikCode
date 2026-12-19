@@ -352,6 +352,64 @@ pub fn rewrite_github_release_url(raw_url: &str) -> String {
     trimmed.to_string()
 }
 
+/// Currently active GitHub mirror URL, if any.
+///
+/// Precedence matches the updater: `JEIKCODE_MIRROR` env > config
+/// `(update_region = "china", update_mirror)` > `DEFAULT_CHINA_MIRROR`.
+/// Returns `None` in the global/direct region so callers fall back to GitHub.
+pub fn active_update_mirror() -> Option<String> {
+    if let Some(mirror) = env_url(UPDATE_MIRROR_ENV) {
+        return Some(mirror);
+    }
+    crate::Config::load(&crate::Config::default_path())
+        .ok()
+        .and_then(|cfg| {
+            if !cfg
+                .update_region
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("china"))
+            {
+                return None;
+            }
+            Some(
+                cfg.update_mirror
+                    .as_deref()
+                    .and_then(normalize_mirror_url)
+                    .unwrap_or_else(|| DEFAULT_CHINA_MIRROR.to_string()),
+            )
+        })
+}
+
+fn mirror_candidate_urls_for(mirror: Option<&str>, raw_url: &str) -> Vec<String> {
+    let trimmed = raw_url.trim();
+    let mut urls = Vec::new();
+    if trimmed.is_empty() {
+        return urls;
+    }
+    if let Some(mirror) = mirror.map(str::trim).filter(|m| !m.is_empty()) {
+        let wrapped = apply_mirror_to_url(mirror, trimmed);
+        if wrapped != trimmed {
+            urls.push(wrapped);
+        }
+    }
+    if !urls.iter().any(|u| u == trimmed) {
+        urls.push(trimmed.to_string());
+    }
+    urls
+}
+
+/// Candidate URLs for a GitHub-hosted resource (API / raw / release asset):
+/// prefers the active configured mirror, then falls back to GitHub directly.
+pub fn update_mirror_candidate_urls(raw_url: &str) -> Vec<String> {
+    mirror_candidate_urls_for(active_update_mirror().as_deref(), raw_url)
+}
+
+/// Candidate URLs for a raw GitHub file (`raw.githubusercontent.com/...`).
+/// Shares the same mirror preference as all other update requests.
+pub fn github_raw_candidate_urls(raw_url: &str) -> Vec<String> {
+    update_mirror_candidate_urls(raw_url)
+}
+
 /// Persisted region & mirror preference surfaced to WebUI, CLI, and installers.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UpdateSourcePreference {
@@ -969,6 +1027,21 @@ mod tests {
         let (m, d) = parse_custom_update_source("https://mirror.example.com/jeikcode").unwrap();
         assert_eq!(m, "https://mirror.example.com/jeikcode/latest.json");
         assert_eq!(d, "https://mirror.example.com/jeikcode/releases/download");
+    }
+
+    #[test]
+    fn mirror_candidate_urls_prefer_mirror_and_keep_direct_fallback() {
+        let raw = "https://api.github.com/repos/jeikl/JeikCode/releases?per_page=100";
+        assert_eq!(mirror_candidate_urls_for(None, raw), vec![raw.to_string()]);
+        assert_eq!(
+            mirror_candidate_urls_for(Some("https://v4.gh-proxy.org/"), raw),
+            vec![format!("https://v4.gh-proxy.org/{raw}"), raw.to_string()]
+        );
+        assert_eq!(
+            mirror_candidate_urls_for(Some("https://mirror.example/{url}"), raw),
+            vec![format!("https://mirror.example/{raw}"), raw.to_string()]
+        );
+        assert!(mirror_candidate_urls_for(None, "  ").is_empty());
     }
 
     #[test]

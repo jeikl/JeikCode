@@ -101,6 +101,11 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
       window.dispatchEvent(new CustomEvent('jeikcode:schedules_updated'));
     } catch {}
   }
+  if (event.type === 'notifications_updated') {
+    try {
+      window.dispatchEvent(new CustomEvent('jeikcode:notifications_updated'));
+    } catch {}
+  }
   for (const listener of [...listeners]) {
     try {
       listener(event);

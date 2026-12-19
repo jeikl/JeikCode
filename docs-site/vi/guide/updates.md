@@ -14,7 +14,7 @@ Khi cập nhật hoàn tất, trang sẽ tự tải lại. Điện thoại, máy
 ### Nguồn tải, lưu mirror và dừng cập nhật
 
 - **Chọn nguồn tải và đo độ trễ**: Chuyển đổi giữa **Toàn cầu** và **Trung Quốc đại lục** ngay trong hộp thoại cập nhật để đo tốc độ và chọn từ các mirror tích hợp (`https://v4.gh-proxy.org` ưu tiên, `https://gh-proxy.org`, `https://v6.gh-proxy.org`, `https://g.blfrp.cn`) hoặc thêm URL mirror tùy chỉnh.
-- **Tách biệt kiểm tra phiên bản và tải gói**: Kiểm tra phiên bản và ghi chú phát hành vẫn dùng `https://jeikcode.top/api/releases`, trong khi việc tải manifest và bộ cài ưu tiên mirror đã chọn và tự động dự phòng về GitHub khi cần.
+- **Định tuyến mirror thống nhất**: Kiểm tra phiên bản, ghi chú và lịch sử phát hành, thông báo, manifest và tải gói đều ưu tiên mirror đã chọn và tự động dự phòng về GitHub khi cần.
 - **Dừng cập nhật**: Nếu quá trình tải bị chậm hoặc treo ở 0%, hãy nhấn **Dừng cập nhật** để hủy truyền tải ngay lập tức, dọn tệp tạm chưa hoàn chỉnh và mở lại lựa chọn nguồn tải.
 - **Tự động lưu khi cài qua mirror**: Khi cài đặt với `-Mirror`, `--mirror` hoặc `JEIKCODE_MIRROR`, trình cài đặt tự ghi `update_region`, `update_mirror` và `update_custom_mirrors` vào đầu `~/.jeikcode/config.toml` để WebUI, Desktop, TUI (`/update`) và CLI (`up`, `down`, `update`) dùng chung.
 

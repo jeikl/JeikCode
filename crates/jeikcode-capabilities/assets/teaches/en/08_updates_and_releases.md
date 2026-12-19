@@ -4,7 +4,7 @@
 
 ## 1. One-Line Install & Default Update Sources
 
-JeikCode pulls installation and update artifacts directly from official GitHub Releases by default and supports unified mirror overrides:
+JeikCode pulls installation and update artifacts directly from official GitHub Releases by default and supports unified mirror overrides for artifacts and update metadata (version lists, release notes, and announcements):
 
 ### Quick Install (Auto-detects OS/Arch and Desktop/TUI Prompt)
 
@@ -22,7 +22,7 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 | Item | Default Official Source | Environment Variable Override | Description |
 | :--- | :--- | :--- | :--- |
-| **Unified Mirror** | - | `JEIKCODE_MIRROR` | Overrides manifests and downloads uniformly (proxy prefix, `{url}` template, or `/releases` root mirror). |
+| **Unified Mirror** | - | `JEIKCODE_MIRROR` | Overrides manifests, downloads, version lists, release notes, announcements, and CLI/TUI update requests uniformly (proxy prefix, `{url}` template, or `/releases` root mirror). |
 | **Version Manifest** | `https://github.com/jeikl/JeikCode/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | Contains platform versions, SHA256 checksums, and asset sizes. |
 | **Download Base** | `https://github.com/jeikl/JeikCode/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | Concatenates `/{version}/{asset_name}` to download binary packages. |
 | **Official Repository** | `https://github.com/jeikl/JeikCode` | - | Official source repository and GitHub Releases endpoint. |
@@ -61,6 +61,7 @@ auto_update_interval_mins = 30
 ```
 
 - **Behavioral Distinction**: When `auto_update = false`, startup checks only compare versions and display notices in terminal/UI without downloading; when set to `true`, background intervals automatically download and stage new releases.
+- **Unified Mirror Routing**: When `update_region = "china"` or `JEIKCODE_MIRROR` is set, the WebUI top-right updater, release notes, announcements, `jeikcode list/up/down`, and TUI `/update` all prioritize that mirror and fall back to GitHub on failure.
 
 ---
 

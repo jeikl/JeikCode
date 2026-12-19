@@ -726,6 +726,76 @@ async fn fetch_release_pages(
     Ok(all)
 }
 
+const RELEASES_EDGE_API_URL: &str = "https://jeikcode.top/api/releases";
+const RELEASES_GH_API_URL: &str =
+    "https://api.github.com/repos/jeikl/JeikCode/releases?per_page=100";
+const RELEASES_TAGS_API_URL: &str = "https://api.github.com/repos/jeikl/JeikCode/tags?per_page=100";
+
+fn release_tag_api_url(tag: &str) -> String {
+    format!("https://api.github.com/repos/jeikl/JeikCode/releases/tags/{tag}")
+}
+
+fn release_tag_candidate_urls(tag: &str) -> Vec<String> {
+    jeikcode_config::endpoints::update_mirror_candidate_urls(&release_tag_api_url(tag))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubTag {
+    #[serde(default)]
+    name: String,
+}
+
+/// Fetch the release tag list through the active mirror. The tags endpoint is
+/// tiny compared with `/releases?per_page=100` (no bodies or asset lists);
+/// notes for the newest stable/beta are filled in on demand afterwards.
+async fn fetch_release_tags(client: &reqwest::Client) -> Result<Vec<ListedRelease>> {
+    let mut last_error: Option<anyhow::Error> = None;
+    for url in jeikcode_config::endpoints::update_mirror_candidate_urls(RELEASES_TAGS_API_URL) {
+        let resp = match client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_error = Some(anyhow::Error::new(err).context(format!("GET {url}")));
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_error = Some(anyhow!(
+                "release tags from {url} returned HTTP {}",
+                resp.status()
+            ));
+            continue;
+        }
+        match resp.json::<Vec<GitHubTag>>().await {
+            Ok(tags) => {
+                let list: Vec<ListedRelease> = tags
+                    .into_iter()
+                    .filter(|tag| !tag.name.trim().is_empty())
+                    .map(|tag| ListedRelease {
+                        prerelease: tag_is_prerelease(&tag.name, false),
+                        tag_name: tag.name,
+                        body: None,
+                        published_at: None,
+                        assets: Vec::new(),
+                    })
+                    .collect();
+                if !list.is_empty() {
+                    return Ok(list);
+                }
+                last_error = Some(anyhow!("release tags list from {url} was empty"));
+            }
+            Err(err) => {
+                last_error = Some(anyhow::Error::new(err).context("parsing release tags"));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("failed to fetch release tags")))
+}
+
 /// Full GitHub release row for one tag. Used to repair announcements that the
 /// edge cache truncated instead of downloading every release page.
 pub async fn fetch_release_by_tag(tag: &str) -> Result<ListedRelease> {
@@ -743,19 +813,35 @@ async fn fetch_release_by_tag_with_client(
     client: &reqwest::Client,
     tag: &str,
 ) -> Result<ListedRelease> {
-    let url = format!("https://api.github.com/repos/jeikl/JeikCode/releases/tags/{tag}");
-    let resp = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?;
-    if !resp.status().is_success() {
-        bail!("release {tag} returned HTTP {}", resp.status());
+    let mut last_error: Option<anyhow::Error> = None;
+    for url in release_tag_candidate_urls(tag) {
+        let resp = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await;
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_error = Some(anyhow::Error::new(err).context(format!("GET {url}")));
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_error = Some(anyhow!(
+                "release {tag} returned HTTP {} from {url}",
+                resp.status()
+            ));
+            continue;
+        }
+        match resp.json::<ListedRelease>().await {
+            Ok(rel) => return Ok(rel),
+            Err(err) => {
+                last_error = Some(anyhow::Error::new(err).context("parsing release row"));
+            }
+        }
     }
-    resp.json::<ListedRelease>()
-        .await
-        .context("parsing release row")
+    Err(last_error.unwrap_or_else(|| anyhow!("failed to fetch release {tag}")))
 }
 
 /// Query options for [`get_releases`].
@@ -766,8 +852,11 @@ pub struct ReleaseQuery {
     pub include_notes: bool,
 }
 
-/// Releases from the edge cache at `jeikcode.top/api/releases`, with optional
-/// GitHub REST note repair.
+/// Releases from the configured mirror / hosted edge cache / GitHub REST,
+/// with optional notes. When the mirror is active the tiny GitHub tags API is
+/// used through the mirror; full notes for the newest stable/beta release are
+/// then lazy-fetched through the same mirror. Older historical notes are
+/// lazy-loaded per tag on demand.
 pub async fn get_releases(query: ReleaseQuery) -> Result<Vec<ListedRelease>> {
     if updates_disabled() {
         return Ok(vec![]);
@@ -777,60 +866,66 @@ pub async fn get_releases(query: ReleaseQuery) -> Result<Vec<ListedRelease>> {
         .user_agent(JEIKCODE_USER_AGENT)
         .build()?;
     let mut all = Vec::new();
-    let primary = std::env::var("JEIKCODE_RELEASES_API_URL")
+    let env_override = std::env::var("JEIKCODE_RELEASES_API_URL")
         .ok()
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| "https://jeikcode.top/api/releases".to_string());
-    if let Ok(resp) = client.get(&primary).send().await {
-        if resp.status().is_success() {
-            if let Ok(list) = resp.json::<Vec<ListedRelease>>().await {
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty());
+    if let Some(env_url) = env_override.as_deref() {
+        if let Ok(list) = fetch_release_pages(&client, env_url).await {
+            merge_listed_releases(&mut all, list);
+        }
+    }
+    let mirror_active = jeikcode_config::endpoints::active_update_mirror().is_some();
+    if all.is_empty() && mirror_active {
+        // China mirror mode: release metadata follows the same mirror as manifests
+        // and downloads. Prefer the tiny tags endpoint, then the hosted edge cache.
+        if let Ok(tags) = fetch_release_tags(&client).await {
+            merge_listed_releases(&mut all, tags);
+        }
+        if all.is_empty() {
+            if let Ok(list) = fetch_release_pages(&client, RELEASES_EDGE_API_URL).await {
                 merge_listed_releases(&mut all, list);
             }
         }
     }
-    if all.is_empty() {
-        let gh = "https://api.github.com/repos/jeikl/JeikCode/releases?per_page=100";
-        if let Ok(pages) = fetch_release_pages(&client, gh).await {
-            merge_listed_releases(&mut all, pages);
+    if all.is_empty() && !mirror_active {
+        // Global mode keeps the hosted edge cache first to stay well under the
+        // unauthenticated GitHub API rate limit, then falls back to GitHub tags.
+        if let Ok(list) = fetch_release_pages(&client, RELEASES_EDGE_API_URL).await {
+            merge_listed_releases(&mut all, list);
         }
-    } else if query.include_notes {
-        let edge_has_notes = all.iter().any(|r| !notes_missing(&r.body));
-        if !edge_has_notes {
-            let gh = "https://api.github.com/repos/jeikl/JeikCode/releases?per_page=100";
-            if let Ok(pages) = fetch_release_pages(&client, gh).await {
-                merge_listed_releases(&mut all, pages);
-            }
-        } else {
-            // Targeted repair: only repair the newest 1 stable + newest 1 beta if truncated
-            // (~10k chars ending with `...`). Older historical notes are lazy-loaded on demand.
-            let mut kept_stable = false;
-            let mut kept_beta = false;
-            let truncated_tags: Vec<String> = all
-                .iter()
-                .filter(|r| {
-                    let is_pre = tag_is_prerelease(&r.tag_name, r.prerelease);
-                    let is_head = if is_pre {
-                        let first = !kept_beta;
-                        kept_beta = true;
-                        first
-                    } else {
-                        let first = !kept_stable;
-                        kept_stable = true;
-                        first
-                    };
-                    is_head && notes_look_truncated(&r.body)
-                })
-                .map(|r| r.tag_name.clone())
-                .collect();
-            for tag in truncated_tags {
-                if let Ok(full) = fetch_release_by_tag_with_client(&client, &tag).await {
-                    merge_listed_releases(&mut all, vec![full]);
-                }
+        if all.is_empty() {
+            if let Ok(tags) = fetch_release_tags(&client).await {
+                merge_listed_releases(&mut all, tags);
             }
         }
     }
     if all.is_empty() {
+        if let Ok(list) = fetch_release_pages(&client, RELEASES_GH_API_URL).await {
+            merge_listed_releases(&mut all, list);
+        }
+    }
+    if all.is_empty() {
         return Err(anyhow!("no releases found"));
+    }
+    if query.include_notes {
+        // Ensure the newest stable and newest beta carry complete notes. Tag-list
+        // responses have no body yet; edge responses may be truncated.
+        let heads = [
+            filter_channel_releases(&all, UpdateChannel::Stable)
+                .into_iter()
+                .next(),
+            filter_channel_releases(&all, UpdateChannel::Beta)
+                .into_iter()
+                .next(),
+        ];
+        for head in heads.into_iter().flatten() {
+            if notes_missing(&head.body) || notes_look_truncated(&head.body) {
+                if let Ok(full) = fetch_release_by_tag_with_client(&client, &head.tag_name).await {
+                    merge_listed_releases(&mut all, vec![full]);
+                }
+            }
+        }
     }
     Ok(all)
 }
@@ -930,8 +1025,8 @@ fn has_explicit_manifest_override() -> bool {
 }
 
 /// Latest `latest.json` for the chosen channel. Stable prefers resolving the
-/// latest release tag from the official releases API (`jeikcode.top/api/releases`)
-/// and downloading that tag's `latest.json` from the active mirror/download base,
+/// latest release tag from the configured mirror / releases metadata API and
+/// downloading that tag's `latest.json` from the active mirror/download base,
 /// falling back to `fetch_manifest()`. Beta picks the highest prerelease tag.
 pub async fn fetch_manifest_for_channel(channel: UpdateChannel) -> Result<Manifest> {
     if updates_disabled() {
@@ -3780,6 +3875,18 @@ mod tests {
         assert_eq!(
             resolve_candidate_urls("http://127.0.0.1:8080/https://github.com/jeikl/JeikCode/releases/download/v1.0.0/bin"),
             vec!["http://127.0.0.1:8080/https://github.com/jeikl/JeikCode/releases/download/v1.0.0/bin".to_string()]
+        );
+    }
+
+    #[test]
+    fn release_metadata_candidates_follow_mirror_before_edge_and_github() {
+        assert_eq!(
+            release_tag_api_url("v7.6.0"),
+            "https://api.github.com/repos/jeikl/JeikCode/releases/tags/v7.6.0"
+        );
+        assert_eq!(
+            RELEASES_TAGS_API_URL,
+            "https://api.github.com/repos/jeikl/JeikCode/tags?per_page=100"
         );
     }
 

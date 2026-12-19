@@ -14,7 +14,7 @@
 ### 다운로드 소스, 미러 저장 및 업데이트 중지
 
 - **다운로드 소스 선택 및 지연 측정**: 업데이트 창에서 **글로벌**과 **중국 본토**를 직접 전환하고, 기본 내장 미러(`https://v4.gh-proxy.org` 우선, `https://gh-proxy.org`, `https://v6.gh-proxy.org`, `https://g.blfrp.cn`) 및 사용자 지정 미러의 응답 속도를 측정하여 저장합니다.
-- **버전 조회와 다운로드 분리**: 버전 확인 및 릴리스 노트는 계속 `https://jeikcode.top/api/releases`에서 가져오며, 매니페스트와 패키지 다운로드만 선택한 미러를 우선 사용하고 실패 시 GitHub로 자동 폴백합니다.
+- **통합 미러 라우팅**: 버전 확인, 릴리스 노트/이력, 알림, 매니페스트 및 패키지 다운로드가 모두 선택한 미러를 우선 사용하고 필요 시 GitHub로 자동 폴백합니다.
 - **업데이트 중지**: 다운로드가 지연되거나 0%에서 멈춘 경우 **업데이트 중지** 버튼을 클릭하면 즉시 전송을 중단하고 불완전한 임시 파일을 정리한 뒤 소스 선택을 복원합니다.
 - **미러 설치 시 자동 구성 저장**: `-Mirror`, `--mirror` 또는 `JEIKCODE_MIRROR`로 설치하면 `~/.jeikcode/config.toml` 상단에 `update_region`, `update_mirror`, `update_custom_mirrors`가 자동으로 기록되어 WebUI, 데스크톱, TUI(`/update`), CLI(`up`, `down`, `update`)가 동일 설정을 공유합니다.
 

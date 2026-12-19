@@ -29,6 +29,7 @@ mod api_config;
 mod api_config_modules;
 mod api_git;
 pub mod api_git_webhook;
+mod api_notifications;
 mod api_provider;
 pub use api_provider::{fetch_upstream_model_ids, fetch_upstream_models};
 pub mod api_schedule;
@@ -5598,6 +5599,10 @@ pub(crate) enum GlobalWireEvent {
     /// 会话后台任务看板状态发生变更（升级/终止/退出），通知前端按需拉取 `/sessions/:id/tasks`。
     #[serde(rename = "tasks_changed")]
     TasksChanged { session_id: String },
+    /// 通知中心状态变化（新公告 / 已读 / 自动弹出开关），客户端重拉
+    /// `/api/notifications/state` 即可。
+    #[serde(rename = "notifications_updated")]
+    NotificationsUpdated,
 }
 
 /// 一次模型参数变更里携带的思考强度/预算快照（两字段都序列化，`null` 即清空）。
@@ -32235,16 +32240,18 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             post(api_schedule::run_schedule_now_api),
         );
     let protected =
-        api_settings::register_settings_routes(api_update::register_update_routes(protected))
-            .route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                auth_token::require_webui_token,
-            ))
-            // App 远程访问 user_id 校验（仅 /app 模式启用）。
-            .route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                auth_token::require_app_user_id,
-            ));
+        api_settings::register_settings_routes(api_notifications::register_notification_routes(
+            api_update::register_update_routes(protected),
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_token::require_webui_token,
+        ))
+        // App 远程访问 user_id 校验（仅 /app 模式启用）。
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_token::require_app_user_id,
+        ));
 
     let active_chats = state.active_chats.clone();
     let router_slot = state.http_router.clone();
@@ -32262,6 +32269,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     tokio::spawn(async move {
         api_update::prewarm_update_check().await;
     });
+    // Start the 15-minute announcement watchdog (main + beta manifest polling).
+    api_notifications::start_notifications_watchdog();
     // Warm the session catalog in the blocking pool so first WebUI bootstrap
     // does not pay the O(N) directory scan on the request path.
     tokio::spawn(async move {

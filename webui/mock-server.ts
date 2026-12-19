@@ -3549,7 +3549,7 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/update/notes') {
           const tag = parsedUrl.searchParams.get('tag') || 'v7.6.0-beta.0';
           return sendJson({
-            notes: `### ${tag}\n- Announcements and release notes continue to use \`https://jeikcode.top/api/releases\`.`,
+            notes: `### ${tag}\n- Announcements and release notes follow the configured update mirror.`,,
           });
         }
 

@@ -4,7 +4,7 @@
 
 ## 1. 一键安装与默认更新源
 
-JeikCode 默认直接从 GitHub 官方仓库拉取安装与更新产物，并支持通过统一镜像环境变量覆盖下载源：
+JeikCode 默认直接从 GitHub 官方仓库拉取安装与更新产物，并支持通过统一镜像覆盖安装、更新产物与更新元数据（含版本列表、更新公告与通知公告）：
 
 ### 快速安装（自动检测架构与桌面端/TUI 引导）
 
@@ -22,7 +22,7 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 | 配置项 | 默认官方源 | 环境变量覆盖 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **统一镜像 (Mirror)** | - | `JEIKCODE_MIRROR` | 统一覆盖清单与下载请求（支持代理前缀、`{url}` 模板或自建 `/releases` 根镜像）。 |
+| **统一镜像 (Mirror)** | - | `JEIKCODE_MIRROR` | 统一覆盖清单、下载、版本列表、更新公告、通知公告与 CLI/TUI 更新请求（支持代理前缀、`{url}` 模板或自建 `/releases` 根镜像）。 |
 | **版本清单 (Manifest)** | `https://github.com/jeikl/JeikCode/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | 包含各平台版本号、SHA256 与文件大小。 |
 | **下载基址 (Download Base)** | `https://github.com/jeikl/JeikCode/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | 自动拼接 `/{version}/{asset_name}` 下载二进制。 |
 | **官方代码仓** | `https://github.com/jeikl/JeikCode` | - | 官方源码与 GitHub Releases 源。 |
@@ -61,6 +61,7 @@ auto_update_interval_mins = 30
 ```
 
 - **参数差异**：`auto_update = false` 时启动仅静默比对版本并在终端/界面提示，绝不自动下载覆盖；设为 `true` 时后台按间隔自动下载新版本并暂存。
+- **镜像统一生效**：当 `update_region = "china"` 或设置 `JEIKCODE_MIRROR` 时，WebUI 右上角更新、更新公告、通知公告、`jeikcode list/up/down` 与 TUI `/update` 均优先使用该镜像，失败时自动回退 GitHub。
 
 ---
 
