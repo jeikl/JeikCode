@@ -632,6 +632,20 @@ mod tests {
         remove(&id);
     }
 
+    #[test]
+    fn output_buffer_marks_reset_after_ring_trim_and_respects_max_bytes() {
+        let mut buffer = OutputBuffer::default();
+        let chunk = "x".repeat(OUTPUT_MAX_BYTES + 1024);
+        buffer.push(&chunk);
+        // Cursor 0 is now behind the retained window -> reset=true.
+        let stale = buffer.slice_since(Some(0), 16);
+        assert!(stale.reset);
+        assert_eq!(stale.data.len(), 16);
+        let fresh = buffer.slice_since(Some(stale.cursor), 1000);
+        assert!(!fresh.reset);
+        assert_eq!(fresh.data.len(), 1000);
+    }
+
     #[tokio::test]
     async fn ansi_cleaner_strips_csi_and_handles_osc() {
         let mut c = AnsiCleaner::default();

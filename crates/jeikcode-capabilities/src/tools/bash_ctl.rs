@@ -321,7 +321,33 @@ async fn execute_write_stdin(
     }
     let wait_ms = yield_time_ms.unwrap_or(250).min(30_000);
     if wait_ms > 0 {
-        session.wait_for_update(start, wait_ms).await;
+        // PTY echo often arrives before the command's response. Wait for output
+        // to go quiet (or for exit/timeout) so one write_stdin sees the full response.
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+        let mut last_end = session.output_end_offset();
+        let mut quiet_since = std::time::Instant::now();
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let end = session.output_end_offset();
+            if end != last_end {
+                last_end = end;
+                quiet_since = now;
+            }
+            if end > start && quiet_since.elapsed() >= Duration::from_millis(120) {
+                break;
+            }
+            if !matches!(
+                session.exit_state(),
+                crate::tools::bash_pty::PtyExitState::Running
+            ) && quiet_since.elapsed() >= Duration::from_millis(40)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
     ok(render_pty_slice(task_id, &session, slice))

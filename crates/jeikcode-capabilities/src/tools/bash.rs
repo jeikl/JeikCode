@@ -351,8 +351,10 @@ impl Tool for BashTool {
         #[cfg(not(test))]
         let max_timeout = bash_cfg.max_timeout_secs.max(1);
 
-        if let Some(reason) = check_interactive_command(&a.command) {
-            return err(reason);
+        if !(a.pty && is_service) {
+            if let Some(reason) = check_interactive_command(&a.command) {
+                return err(reason);
+            }
         }
 
         let original_command = a.command.clone();
@@ -476,6 +478,7 @@ impl Tool for BashTool {
             {
                 cmd.env("PYTHONUTF8", "1");
                 cmd.env("PYTHONIOENCODING", "utf-8");
+                cmd.env("PYTHONUNBUFFERED", "1");
             }
             cmd.current_dir(&effective_cwd);
             let builder =
@@ -523,6 +526,7 @@ impl Tool for BashTool {
         {
             cmd.env("PYTHONUTF8", "1");
             cmd.env("PYTHONIOENCODING", "utf-8");
+            cmd.env("PYTHONUNBUFFERED", "1");
         }
         // Detach from the TUI's console on Windows (CREATE_NO_WINDOW |
         // DETACHED_PROCESS). CREATE_NO_WINDOW alone still lets a TUI child
@@ -4240,6 +4244,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
         apply_jeikcode_home_win(&mut cmd);
         cmd.env("PYTHONUTF8", "1");
         cmd.env("PYTHONIOENCODING", "utf-8:surrogateescape");
+        cmd.env("PYTHONUNBUFFERED", "1");
 
         // Win32 PATH block, not a shell prefix. Git\bin (bash/sh) stays ahead of the
         // WindowsApps WSL alias; Git\usr\bin stays ahead of System32 so GNU find/sort
@@ -7761,6 +7766,209 @@ mod tests {
             "pty output not observable: initial={:?} ctl={:?}",
             res.content,
             combined
+        );
+        let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
+        crate::tools::bash_pty::remove(&task_id);
+    }
+
+    #[tokio::test]
+    async fn run_command_pty_service_allows_bare_interactive_repl() {
+        use crate::tools::bash_runtime::BashRuntimeState;
+        let runtime = Arc::new(BashRuntimeState::new());
+        let tool = BashTool::with_runtime_state(Arc::clone(&runtime));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = serde_json::json!({
+            "command": format!("{python} -i -q"),
+            "run_mode": "service",
+            "pty": true,
+            "settle_secs": 0
+        })
+        .to_string();
+        let res = tool.execute(&args, &ctx).await;
+        assert!(
+            !res.content.contains("interactive REPL"),
+            "PTY must bypass bare-REPL guard: {:?}",
+            res.content
+        );
+        if let Some(task_id) = res
+            .content
+            .lines()
+            .find_map(|line| line.strip_prefix("Task ID: "))
+            .map(str::trim)
+            .map(str::to_string)
+        {
+            let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
+            crate::tools::bash_pty::remove(&task_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_command_pty_interactive_simulation_drives_prompts() {
+        use crate::tools::bash_ctl::TaskCtlTool;
+        use crate::tools::bash_runtime::BashRuntimeState;
+        let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/pty-simulation.js");
+        let archive = archive
+            .canonicalize()
+            .unwrap_or(archive)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let runtime = Arc::new(BashRuntimeState::new());
+        let tool = BashTool::with_runtime_state(Arc::clone(&runtime));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        let args = serde_json::json!({
+            "command": format!("node \"{archive}\""),
+            "run_mode": "handoff",
+            "pty": true,
+            "settle_secs": 1
+        })
+        .to_string();
+        let res = tool.execute(&args, &ctx).await;
+        assert!(!res.is_error, "pty handoff failed: {:?}", res.content);
+        let task_id = res
+            .content
+            .lines()
+            .find_map(|line| line.strip_prefix("Task ID: "))
+            .map(str::trim)
+            .expect("task id")
+            .to_string();
+        let ctl = TaskCtlTool::with_runtime_state(Arc::clone(&runtime));
+        let mut seen = String::new();
+        let mut cursor = 0u64;
+        for _ in 0..20 {
+            let out = ctl
+                .execute(
+                    &serde_json::json!({
+                        "action": "output",
+                        "task_id": task_id,
+                        "since": cursor,
+                        "max_bytes": 65536,
+                        "yield_time_ms": 300
+                    })
+                    .to_string(),
+                    &ctx,
+                )
+                .await;
+            assert!(!out.is_error, "output failed: {:?}", out.content);
+            seen.push_str(&out.content);
+            if let Some(cursor_line) = out.content.lines().next() {
+                if let Some(c) = cursor_line
+                    .split_whitespace()
+                    .find_map(|p| p.strip_prefix("cursor="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    cursor = c;
+                }
+            }
+            if seen.contains("Name:") {
+                break;
+            }
+        }
+        assert!(seen.contains("PTY simulation ready"), "seen={seen:?}");
+        assert!(seen.contains("tty=yes"), "PTY must be a real TTY: {seen:?}");
+        assert!(seen.contains("Name:"), "seen={seen:?}");
+
+        let w1 = ctl
+            .execute(
+                &serde_json::json!({
+                    "action": "write_stdin",
+                    "task_id": task_id,
+                    "data": "Alice\n",
+                    "since": cursor,
+                    "yield_time_ms": 1000
+                })
+                .to_string(),
+                &ctx,
+            )
+            .await;
+        assert!(!w1.is_error, "write_stdin 1 failed: {:?}", w1.content);
+        assert!(w1.content.contains("Hello, Alice!"), "w1={:?}", w1.content);
+        assert!(
+            w1.content.contains("Continue? [y/N]"),
+            "w1={:?}",
+            w1.content
+        );
+        cursor = w1
+            .content
+            .lines()
+            .next()
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|p| p.strip_prefix("cursor="))
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap_or(cursor);
+
+        let w2 = ctl
+            .execute(
+                &serde_json::json!({
+                    "action": "write_stdin",
+                    "task_id": task_id,
+                    "data": "y\n",
+                    "since": cursor,
+                    "yield_time_ms": 2000
+                })
+                .to_string(),
+                &ctx,
+            )
+            .await;
+        assert!(!w2.is_error, "write_stdin 2 failed: {:?}", w2.content);
+        let mut final_out = w2.content.clone();
+        if let Some(c) = final_out.lines().next().and_then(|line| {
+            line.split_whitespace()
+                .find_map(|p| p.strip_prefix("cursor="))
+                .and_then(|v| v.parse::<u64>().ok())
+        }) {
+            cursor = c;
+        }
+        for _ in 0..20 {
+            if final_out.contains("Done!") && final_out.contains("status=exited") {
+                break;
+            }
+            let waited = ctl
+                .execute(
+                    &serde_json::json!({
+                        "action": "wait",
+                        "task_id": task_id,
+                        "since": cursor,
+                        "yield_time_ms": 500
+                    })
+                    .to_string(),
+                    &ctx,
+                )
+                .await;
+            assert!(!waited.is_error, "wait failed: {:?}", waited.content);
+            final_out.push_str(&waited.content);
+            if let Some(c) = waited.content.lines().next().and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|p| p.strip_prefix("cursor="))
+                    .and_then(|v| v.parse::<u64>().ok())
+            }) {
+                cursor = c;
+            }
+        }
+        assert!(final_out.contains("Done!"), "final_out={:?}", final_out);
+        assert!(
+            final_out.contains("status=exited"),
+            "final_out={:?}",
+            final_out
+        );
+        assert!(
+            !seen.contains("\x1b["),
+            "ANSI should be cleaned from model-facing output: {seen:?}"
         );
         let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
         crate::tools::bash_pty::remove(&task_id);
