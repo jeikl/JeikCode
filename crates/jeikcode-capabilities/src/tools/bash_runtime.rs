@@ -514,7 +514,7 @@ impl BashRuntimeState {
         }
     }
 
-    /// 返回当前运行态中所有仍在后台执行的任务（含 20s 升级的前台托管与 `background: true` 常驻服务）。
+    /// 返回当前运行态中所有仍在后台执行的任务（含 20s 升级的前台托管与 `run_mode="service"` 常驻服务）。
     pub fn active_background_tasks(&self) -> Vec<ActiveBackgroundTask> {
         let snapshot: Vec<Arc<LiveBash>> = self
             .registry

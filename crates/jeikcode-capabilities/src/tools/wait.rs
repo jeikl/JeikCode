@@ -4,7 +4,7 @@
 //! `StopReason::Stopped`; the runtime's existing `held_turn` gate then suspends
 //! the turn until the next status/completion interrupt wakes it. Only
 //! `PromotedForeground` tasks qualify — detached services started with
-//! `background=true` are intentionally filtered out.
+//! `run_mode="service"` are intentionally filtered out.
 
 use async_trait::async_trait;
 use jeikcode_kernel::tool::{RiskLevel, TaskKind, Tool, ToolContext, ToolResult};
@@ -152,7 +152,7 @@ mod tests {
         assert!(empty.is_error);
         assert!(empty.content.contains("No promoted foreground"));
 
-        // Explicit background=true services are deliberately NOT waitable.
+        // Explicit run_mode=service services are deliberately NOT waitable.
         seed_task(&rt, "job_detached", TaskKind::DetachedService);
         let detached_only = tool.execute("{}", &dummy_ctx()).await;
         assert!(detached_only.is_error);

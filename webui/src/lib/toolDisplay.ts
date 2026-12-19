@@ -970,6 +970,7 @@ const KEY_RANK: Record<string, number> = {
   priority: 28,
   subagent_type: 29,
   shell: 30,
+  run_mode: 31,
   background: 31,
   settle_secs: 32,
   task_id: 33,

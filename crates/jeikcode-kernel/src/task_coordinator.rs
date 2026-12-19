@@ -810,7 +810,7 @@ impl TaskCoordinator {
                     }
                 }
                 body.push_str(
-                    "[Scheduling Discipline]: Continue any independent tasks if present; if all other independent tasks are finished and you want to wait for the current background task's progress, call `wait` to enter sleep until the next checkpoint or completion notification; do not use `sleep` or `read` to repeatedly poll progress, and do not call `task_ctl(action=\"list\")` to check status. Only read the log when the incremental log output in system notifications is insufficient to judge correctness, you need specific output content, or you need to diagnose an error.",
+                    "[Scheduling Discipline]: Continue independent work, or call `wait` when ready until the next system notification; do not poll with `sleep`, repeated `read`, or `task_ctl(action=\"list\")`. Read logs only when incremental output is insufficient to judge correctness.",
                 );
             }
             SystemEventKind::HardTimeoutWarning => {

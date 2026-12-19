@@ -73,7 +73,7 @@ impl ToolExitStatus {
     }
 }
 
-/// 后台任务生命周期分类：20s 升级的前台托管任务 vs 显式 `background: true` 常驻服务。
+/// 后台任务生命周期分类：20s 升级的前台托管任务 vs 显式 `run_mode="service"` 常驻服务。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {

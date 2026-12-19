@@ -924,7 +924,7 @@ test('formatToolCompactJson puts important fields before short ones', () => {
 });
 
 test('colorizeInlineJson distinguishes keys, strings, and numbers', () => {
-  const spans = colorizeInlineJson('{"command": "git status", "limit": 30, "background": true}');
+  const spans = colorizeInlineJson('{"command": "git status", "limit": 30, "run_mode": "service"}');
   assert.ok(spans);
   assert.deepEqual(
     spans!.filter((span) => span.tone !== 'punct').map((span) => [span.text, span.tone]),
@@ -933,12 +933,12 @@ test('colorizeInlineJson distinguishes keys, strings, and numbers', () => {
       ['"git status"', 'string'],
       ['"limit"', 'key'],
       ['30', 'number'],
-      ['"background"', 'key'],
-      ['true', 'boolean'],
+      ['"run_mode"', 'key'],
+      ['"service"', 'string'],
     ],
   );
   assert.equal(colorizeInlineJson('2 subagents'), null);
-  assert.equal(spans!.map((span) => span.text).join(''), '{"command": "git status", "limit": 30, "background": true}');
+  assert.equal(spans!.map((span) => span.text).join(''), '{"command": "git status", "limit": 30, "run_mode": "service"}');
 });
 
 test('compactToolDisplay formats task_ctl action, task_id, and optional reason', () => {
@@ -1021,4 +1021,3 @@ test('collectTurnDiffSummary excludes failed and incomplete writes', () => {
   assert.equal(summary?.additions, 2);
   assert.equal(summary?.deletions, 1);
 });
-

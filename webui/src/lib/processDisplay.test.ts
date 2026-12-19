@@ -619,7 +619,7 @@ test('Key Details folds all system_events into process_group and splits at repli
           tool: {
             id: 't2',
             name: 'run_command',
-            args: '{"command":"npm run dev","background":true}',
+            args: '{"command":"npm run dev","run_mode":"service"}',
             status: 'detached',
             task_id: 'job_2',
             background_kind: 'detached_service',

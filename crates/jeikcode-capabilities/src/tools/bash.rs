@@ -141,9 +141,36 @@ struct Args {
     #[serde(default)]
     shell: ShellMode,
     #[serde(default)]
-    background: bool,
+    run_mode: Option<RunMode>,
+    /// Backward-compatible alias for sessions/old callers that still send
+    /// `background`; the canonical schema only advertises `run_mode`.
+    #[serde(default)]
+    background: Option<bool>,
     #[serde(default = "default_settle_secs")]
     settle_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RunMode {
+    #[default]
+    OneShot,
+    Service,
+}
+
+impl Args {
+    fn effective_run_mode(&self) -> Result<RunMode, String> {
+        match (self.run_mode, self.background) {
+            (Some(mode), None) => Ok(mode),
+            (Some(RunMode::OneShot), Some(true)) | (Some(RunMode::Service), Some(false)) => Err(
+                "conflicting `run_mode` and legacy `background` arguments; use only `run_mode`"
+                    .to_string(),
+            ),
+            (Some(mode), Some(_)) => Ok(mode),
+            (None, Some(true)) => Ok(RunMode::Service),
+            (None, _) => Ok(RunMode::OneShot),
+        }
+    }
 }
 
 fn parse_args(args: &str) -> Result<Args, serde_json::Error> {
@@ -202,7 +229,7 @@ impl Tool for BashTool {
         json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The command in the selected shell's native syntax. On Windows, send PowerShell cmdlets directly with shell=powershell; never nest powershell -Command inside the default shell. In PowerShell, prefer single quotes ('...') for paths and strings with backslashes to avoid unterminated quote syntax errors." },
+                "command": { "type": "string", "description": "The command in the selected shell's native syntax." },
                 "cwd": {
                     "type": "string",
                     "description": "Optional working directory for the command. Supports relative and absolute paths. If omitted, uses the current workspace root directory."
@@ -211,17 +238,18 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": shell_values,
                     "default": "default",
-                    "description": "Optional interpreter override. `default` uses the platform environment (Git Bash with MSYS2 hardening on Windows, /bin/sh on POSIX). On Windows, specify `powershell` for native PowerShell scripts (with UTF-16LE pass-through) or `cmd` for cmd.exe builtins."
+                    "description": "Optional interpreter override. `default` uses the platform environment (Git Bash/MSYS2 on Windows, /bin/sh on POSIX). On Windows, `powershell` runs native PowerShell scripts and `cmd` runs cmd.exe builtins."
                 },
-                "background": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "ONLY for long-lived resident services (servers, watchers, daemons). Do NOT set for builds, tests, typecheck, git, or one-shot commands."
+                "run_mode": {
+                    "type": "string",
+                    "enum": ["one_shot", "service"],
+                    "default": "one_shot",
+                    "description": "Lifetime intent. 'one_shot' (default): commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, the system automatically moves it to background after a while, then sends periodic progress/completion notifications and can wake you while sleeping via wait. 'service': ONLY for true long-lived services (dev/mock servers, watchers, workers, daemons); returns a task id, stays alive after this call, is not waitable, and sends no progress notifications or sleep wakeups. Never use 'service' for builds or log-streaming commands."
                 },
                 "settle_secs": {
                     "type": "integer",
                     "default": 3,
-                    "description": "Startup observation window in seconds, used only with background=true (default 3)."
+                    "description": "Startup observation window in seconds, used only with run_mode=\"service\" (default 3)."
                 },
                 "summary": {
                     "type": "string",
@@ -294,6 +322,11 @@ impl Tool for BashTool {
                 ));
             }
         };
+        let run_mode = match a.effective_run_mode() {
+            Ok(mode) => mode,
+            Err(reason) => return err(format!("run_command: {reason}")),
+        };
+        let is_service = run_mode == RunMode::Service;
         let bash_cfg = resolve_bash_timeout_config();
         #[cfg(test)]
         let max_timeout = test_max_timeout_secs()
@@ -389,12 +422,12 @@ impl Tool for BashTool {
                 r
             };
 
-        if a.background {
+        if is_service {
             // A turn-level cancel that arrived before spawn must not create a
             // process after the user already stopped the turn.
             if ctx.cancel.is_cancelled() {
                 return annotate(err(
-                    "bash: cancelled before background process started.".to_string()
+                    "bash: cancelled before service process started.".to_string()
                 ));
             }
             let running = runtime.active_background_tasks();
@@ -403,7 +436,7 @@ impl Tool for BashTool {
                 .find(|t| t.command.trim() == effective_command.trim())
             {
                 return annotate(err(format!(
-                    "bash: a background task with the exact same command is already running (`{}`). \
+                    "bash: a service task with the exact same command is already running (`{}`). \
                      If you want to restart it, stop the existing process first.",
                     existing.command
                 )));
@@ -603,7 +636,7 @@ impl Tool for BashTool {
                     .is_empty()
         };
 
-        if a.background && !runtime.is_child_isolated() {
+        if is_service && !runtime.is_child_isolated() {
             let settle_secs = a.settle_secs.unwrap_or(3).max(1);
             let settle_deadline = Instant::now() + Duration::from_secs(settle_secs);
             let mut startup_observation_cancelled = false;
@@ -676,7 +709,7 @@ impl Tool for BashTool {
                             ),
                             Ok(st) => with_exit_status(
                                 err(format!(
-                                    "bash: background command failed during startup (exit code: {:?}):\n{}",
+                                    "bash: service command failed during startup (exit code: {:?}):\n{}",
                                     st.code(),
                                     format_streams(&out, &errb, Some((false, st.code())), false)
                                 )),
@@ -836,7 +869,7 @@ impl Tool for BashTool {
             };
             let log_info = format!("\nLog path: {bg_log_path_display}");
             let guidance_note = format!(
-                "\n\n[Note: The process is detached and actively running in the background (`DetachedService`). Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed.]"
+                "\n\n[Note: The process is a resident service (`run_mode=service`, `DetachedService`) that stays alive after this tool call. Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed.]"
             );
             let cancelled_note = if startup_observation_cancelled {
                 "\n\n[Note: the turn was cancelled while observing startup. The process was already \
@@ -845,7 +878,7 @@ impl Tool for BashTool {
                 ""
             };
             let mut result = ok(format!(
-                "Background process started.\nTask ID: {task_id}\nCommand: `{effective_command}`\n{pid_info}{port_info}{log_info}{unverified_note}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}{cancelled_note}{guidance_note}"
+                "Service started (run_mode=service).\nTask ID: {task_id}\nCommand: `{effective_command}`\n{pid_info}{port_info}{log_info}{unverified_note}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}{cancelled_note}{guidance_note}"
             ));
             result.background_meta = Some(ToolBackgroundMeta {
                 kind: TaskKind::DetachedService,
@@ -1874,8 +1907,7 @@ pub(crate) fn build_promoted_tool_output(
          Log Path: {norm_log}\n\
          Hard Limit: {limit_mins} minutes ({hard_limit_secs}s)\n\n\
          Scheduling:\n\
-         - Promoted foreground task is now monitored in the background; when it completes or exits — whether successfully or with failure — the kernel will wake you automatically with the result status and the last 5 log lines.\n\
-         - If there is other independent work, continue doing it. If all other independent work is finished and you want to check the current background process's progress, call `wait` to enter sleep; do not use `sleep` to wait and do not repeatedly use `read` to check logs, and do not call `task_ctl(action=\"list\")` to check status. If you genuinely need to judge whether the program is running normally, read the log at most once between two system notifications, briefly assess it, and if the program is normal, call `wait` to enter sleep promptly.\n\n\
+         - Continue independent work, or call `wait` when ready; do not poll with `sleep`, repeated `read`, or `task_ctl(action=\"list\")`. The kernel notifies you automatically on progress/completion.\n\n\
          Actions:\n\
          - If the task looks stuck or in an infinite loop, call `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
          --------------------------------------------------------------------------------"
@@ -1936,12 +1968,9 @@ fn shell_tool_description(
     // macro (not a `const`) because `concat!` only splices literals.
     macro_rules! base {
         () => {
-            "Run a shell command. Use for builds, tests, package management, Git operations, binaries, and process checks. \
-             Use `;` only when the next command must run even if the previous failed. \
-             Long output is auto-folded to a head/tail preview with a recoverable artifact:// handle \
-             (read via keyword/offset when needed). Rely on automatic folding; use head/tail/sed -n \
-             only when you deliberately need the first/last N lines or an exact line range, never to stay \
-             under the limit on a complete read/grep. Prefer read/grep/glob for file inspection."
+            "Run a shell command. Use `;` only when the next command must run even if the previous failed. \
+             Long output is auto-folded to a head/tail preview with a recoverable artifact:// handle; \
+             never use head/tail/sed just to shorten a complete read."
         };
     }
     macro_rules! hang_suffix {
@@ -1957,38 +1986,32 @@ fn shell_tool_description(
             "\n\
              Windows: commands run via cmd.exe, NOT bash. Use cmd.exe syntax — do NOT use \
              bash-only constructs such as heredocs (<<EOF), command substitution $(...), or \
-             printf '\\n'. Chain steps with &&. For multi-line text (e.g. a multi-line commit \
-             message) write it to a temp file and pass the file (e.g. git commit -F msg.txt).\n\
-             Default to ONE shell — cmd.exe — and do NOT randomly switch between shells mid-task. \
-             Do NOT use git-bash forms like `cmd //c`. When a task genuinely needs PowerShell, \
-             set this tool's `shell` argument to `powershell`; do NOT nest `pwsh -Command` or \
-             `powershell -Command` inside cmd.exe. Native PowerShell mode uses EncodedCommand, so \
-             UNC backslashes and a trailing `$` reach PowerShell unchanged. Quote the path inside \
-             the script and use `-LiteralPath`, for example \
-             `Get-ChildItem -LiteralPath '\\\\server\\share$'`. In PowerShell, prefer single quotes \
-             (`'...'`) for paths or literals with backslashes (e.g. `TrimEnd('\\\\')`); in double \
-             quotes, a trailing `\\\"` is parsed as an escaped quote and triggers an unclosed-string \
-             syntax error. Always quote paths \
-             containing spaces, e.g. `if exist \"C:\\Program Files\"` — an unquoted spaced path \
-             splits into two tokens and reports a false \"not found\".\n\
-             The dedicated file tools (read / grep / glob) also \
-             sidestep cmd's type/find/dir and all the quoting pitfalls here."
+             printf '\\n'. Chain steps with &&; for multi-line text (e.g. commit messages) write a \
+             temp file and pass it (e.g. git commit -F msg.txt). Default to ONE shell — cmd.exe — \
+             and do NOT randomly switch shells or use git-bash forms like `cmd //c`. Always quote \
+             paths with spaces, e.g. `if exist \"C:\\Program Files\"`."
         };
     }
     macro_rules! bash_suffix {
         () => {
             "\n\
-             Windows: this environment runs commands via `bash -c` (Git Bash / MSYS2) — use bash syntax, NOT cmd.exe. \
-             `$(...)`, `&&`, `|`, quoting, heredocs and `printf` all work as on Linux.\n\
-             PATHS: bash treats `\\` as an escape, so prefer `C:/Windows` or POSIX form `/c/Windows`; \
-             relative paths resolve against cwd. For UNC shares use `//server/share$`, or set `shell=powershell` \
-             and use `Get-ChildItem -LiteralPath '\\\\server\\share$'`. PowerShell mode uses EncodedCommand \
-             (no Bash, so `\\` and `$` are preserved); prefer single quotes (`TrimEnd('\\\\')`) — in double \
-             quotes a trailing `\\\"` is parsed as an escaped quote and triggers an unterminated-string error. \
-             Do NOT nest `pwsh -Command` inside Bash.\n\
-             Windows-native tools (`reg`, `tasklist`, `sc`) are callable by name; do NOT emit cmd.exe builtins \
-             (`dir`, `type`, `copy`, `%VAR%`) — use bash equivalents (`ls`, `cat`, `cp`, `$VAR`) or dedicated file tools.\n\
-             OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`)."
+             Windows: commands run via `bash -c` (Git Bash / MSYS2) — use bash syntax, NOT cmd.exe. \
+             `$(...)`, `&&`, `|`, quoting, heredocs and `printf` work as on Linux.\n\
+             PATHS: prefer `C:/Windows` or `/c/Windows`; relative paths resolve against cwd. For UNC \
+             shares use `//server/share$` or PowerShell `-LiteralPath`.\n\
+             Windows-native tools (`reg`, `tasklist`, `sc`) are callable by name; do NOT emit cmd.exe \
+             builtins (`dir`, `type`, `copy`, `%VAR%`) — use bash equivalents (`ls`, `cat`, `cp`, `$VAR`).\n\
+             OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`); under Git Bash `> nul` \
+             creates a file, not the null device."
+        };
+    }
+    macro_rules! powershell_suffix {
+        () => {
+            "\n\
+             For PowerShell, pass `shell=powershell`; do NOT nest `pwsh -Command` / `powershell -Command` \
+             inside the default shell. Prefer single-quoted paths/strings with backslashes, quote paths \
+             with spaces, and use `-LiteralPath` for UNC shares (e.g. \
+             `Get-ChildItem -LiteralPath '\\\\server\\share$'`)."
         };
     }
     // Tell the model interactive password prompts work — ONLY when the askpass
@@ -2000,20 +2023,22 @@ fn shell_tool_description(
     macro_rules! askpass_suffix {
         () => {
             "\n\
-             Interactive password prompts ARE supported here: a command that needs a \
-             password (e.g. `ssh user@host`, `sudo …`) surfaces a SECURE prompt for the \
-             USER to type it — you never see or handle the password. Just run the command \
-             normally. Do NOT assume the shell is non-interactive, do NOT add \
-             `-o BatchMode=yes` / `-n` / `</dev/null`, and do NOT avoid or give up on such \
-             commands. Such a command BLOCKS until the user answers the prompt; the \
-             configured max_timeout_secs must be long enough for them to type."
+             Interactive password prompts ARE supported here: commands such as `ssh user@host` \
+             or `sudo ...` surface a secure prompt for the USER to type the password; you never \
+             see it. Run them normally — do NOT add `-o BatchMode=yes`, `-n`, or `</dev/null`, \
+             and do NOT avoid them. The command blocks until the user answers; allow enough timeout."
         };
     }
     if is_windows {
         if bash_present {
-            concat!(base!(), hang_suffix!(), bash_suffix!())
+            concat!(
+                base!(),
+                hang_suffix!(),
+                bash_suffix!(),
+                powershell_suffix!()
+            )
         } else {
-            concat!(base!(), hang_suffix!(), cmd_suffix!())
+            concat!(base!(), hang_suffix!(), cmd_suffix!(), powershell_suffix!())
         }
     } else if askpass_active {
         concat!(base!(), hang_suffix!(), askpass_suffix!())
@@ -7162,19 +7187,47 @@ mod tests {
     }
 
     #[test]
-    fn run_command_parameters_schema_advertises_background() {
+    fn run_command_parameters_schema_advertises_run_mode() {
         let tool = BashTool;
         let schema = tool.parameters_schema();
         let props = &schema["properties"];
+        assert!(props.get("run_mode").is_some(), "must advertise run_mode");
+        assert_eq!(props["run_mode"]["type"], "string");
+        assert_eq!(props["run_mode"]["default"], "one_shot");
+        let modes = props["run_mode"]["enum"].as_array().unwrap();
+        assert!(modes.contains(&serde_json::json!("one_shot")));
+        assert!(modes.contains(&serde_json::json!("service")));
         assert!(
-            props.get("background").is_some(),
-            "must advertise background parameter"
+            props.get("background").is_none(),
+            "legacy background must remain a parser alias, not in schema"
         );
-        assert_eq!(props["background"]["type"], "boolean");
         assert!(
             props.get("settle_secs").is_some(),
             "must advertise settle_secs parameter"
         );
+    }
+
+    #[test]
+    fn run_mode_defaults_to_one_shot_and_accepts_legacy_background_alias() {
+        let default = parse_args(r#"{"command":"cargo test"}"#).unwrap();
+        assert_eq!(default.effective_run_mode().unwrap(), RunMode::OneShot);
+
+        let service = parse_args(r#"{"command":"npm run dev","run_mode":"service"}"#).unwrap();
+        assert_eq!(service.effective_run_mode().unwrap(), RunMode::Service);
+
+        let legacy = parse_args(r#"{"command":"npm run dev","background":true}"#).unwrap();
+        assert_eq!(legacy.effective_run_mode().unwrap(), RunMode::Service);
+
+        let legacy_one_shot = parse_args(r#"{"command":"cargo test","background":false}"#).unwrap();
+        assert_eq!(
+            legacy_one_shot.effective_run_mode().unwrap(),
+            RunMode::OneShot
+        );
+
+        let conflicting =
+            parse_args(r#"{"command":"x","run_mode":"one_shot","background":true}"#).unwrap();
+        assert!(conflicting.effective_run_mode().is_err());
+        assert!(parse_args(r#"{"command":"x","run_mode":"handoff"}"#).is_err());
     }
 
     #[tokio::test]
@@ -7192,13 +7245,13 @@ mod tests {
             serde_json::json!({
                 "command": "cmd /c exit 42",
                 "shell": "cmd",
-                "background": true,
+                "run_mode": "service",
                 "settle_secs": 1
             })
         } else {
             serde_json::json!({
                 "command": "exit 42",
-                "background": true,
+                "run_mode": "service",
                 "settle_secs": 1
             })
         }
@@ -7236,7 +7289,7 @@ mod tests {
         };
         let args = serde_json::json!({
             "command": cmd,
-            "background": true,
+            "run_mode": "service",
             "settle_secs": 1
         })
         .to_string();
@@ -7248,7 +7301,7 @@ mod tests {
             res.content
         );
         assert!(
-            res.content.contains("Background process started"),
+            res.content.contains("Service started (run_mode=service)"),
             "content: {:?}",
             res.content
         );
@@ -7266,7 +7319,7 @@ mod tests {
         assert!(
             !res.content.contains("offset=-50")
                 && !res.content.contains("inspect progress via `read`"),
-            "background=true result must not advertise read-log polling: {:?}",
+            "run_mode=service result must not advertise read-log polling: {:?}",
             res.content
         );
 
@@ -7338,7 +7391,7 @@ mod tests {
         };
         let args = serde_json::json!({
             "command": cmd,
-            "background": true,
+            "run_mode": "service",
             "settle_secs": 5
         })
         .to_string();
@@ -7361,7 +7414,7 @@ mod tests {
             res.content
         );
         assert!(
-            res.content.contains("Background process started")
+            res.content.contains("Service started (run_mode=service)")
                 && res.content.contains("remains detached"),
             "content: {}",
             res.content
@@ -7405,7 +7458,7 @@ mod tests {
         assert!(BashTool.aliases().contains(&"bash"));
         let desc = shell_tool_description(false, false, false);
         assert!(
-            desc.contains("Use for builds, tests"),
+            desc.contains("Run a shell command"),
             "schema must advertise shell scope: {desc}"
         );
         assert!(
@@ -8055,10 +8108,6 @@ mod tests {
             win.contains(r#""C:\Program Files""#),
             "must show quoting a spaced path: {win}"
         );
-        // Prefer jeikcode's native file tools over cmd's quoting pitfalls.
-        assert!(win.contains("glob"), "must steer to glob: {win}");
-        assert!(win.contains("grep"), "must steer to grep: {win}");
-        assert!(win.contains("read"), "must steer to read: {win}");
         // The unix description stays lean (no Windows shell noise).
         let unix = shell_tool_description(false, false, false);
         assert!(
@@ -8097,7 +8146,7 @@ mod tests {
         );
         // Base shell scope still present; redundant dedicated-tools clause removed.
         assert!(
-            d.contains("Use for builds, tests") && !d.contains("Prefer dedicated tools for files"),
+            d.contains("Run a shell command") && !d.contains("Prefer dedicated tools for files"),
             "base scope retained: {d}"
         );
         // Must steer output-discard to /dev/null, NOT `nul`: under Git Bash `> nul`
@@ -8158,7 +8207,7 @@ mod tests {
     fn unix_description_steers_file_ops_to_native_tools() {
         let unix = shell_tool_description(false, false, false);
         assert!(
-            unix.contains("Use for builds, tests"),
+            unix.contains("Run a shell command"),
             "unix desc must advertise shell scope: {unix}"
         );
         assert!(
@@ -8666,7 +8715,7 @@ mod tests {
             .execute(
                 &serde_json::json!({
                     "command": cmd,
-                    "background": true,
+                    "run_mode": "service",
                     "settle_secs": 1
                 })
                 .to_string(),
@@ -9441,7 +9490,7 @@ mod msys_arg_rewrite_tests {
         assert!(props.get("require_prior_success").is_none());
 
         assert!(BashTool.is_terminal_wave(r#"{"command":"echo 1"}"#));
-        assert!(BashTool.is_terminal_wave(r#"{"command":"npm run dev","background":true}"#));
+        assert!(BashTool.is_terminal_wave(r#"{"command":"npm run dev","run_mode":"service"}"#));
         assert_eq!(BashTool.execution_priority(r#"{"command":"echo 1"}"#), -1);
         assert_eq!(
             BashTool.execution_priority(r#"{"command":"echo 1","priority":15}"#),
