@@ -92,6 +92,9 @@ pub struct CodingConfig {
     /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10，范围 `0~180`，仅 `precompute` 生效）。
     #[serde(default = "default_precompact_max_wait_secs")]
     pub precompact_max_wait_secs: u32,
+    /// 单次压缩摘要总预算（秒，默认 600，范围 60~1800）。
+    #[serde(default = "default_compaction_summary_timeout_secs")]
+    pub compaction_summary_timeout_secs: u64,
     /// 新鲜会话保底比例（默认 0.13，范围 `0.00～0.50` 且不高于 `max(0.10, compact_threshold - 0.10)`）。
     #[serde(default = "default_fresh_keep_ratio")]
     pub fresh_keep_ratio: f64,
@@ -159,6 +162,7 @@ pub struct ContextCompactionSettings {
     pub precompact_lead_tokens: u32,
     pub precompact_max_threshold: f64,
     pub precompact_max_wait_secs: u32,
+    pub compaction_summary_timeout_secs: u64,
     pub fresh_keep_ratio: f64,
     pub image_clean_scope: ImageCleanScopeMode,
     pub max_single_request_images: u32,
@@ -175,6 +179,7 @@ impl Default for ContextCompactionSettings {
             precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,
             precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
             precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
+            compaction_summary_timeout_secs: DEFAULT_COMPACTION_SUMMARY_TIMEOUT_SECS,
             fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
             image_clean_scope: ImageCleanScopeMode::SyntheticOnly,
             max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
@@ -214,6 +219,10 @@ impl ContextCompactionSettings {
         let precompact_max_wait_secs = self
             .precompact_max_wait_secs
             .min(MAX_PRECOMPACT_MAX_WAIT_SECS);
+        let compaction_summary_timeout_secs = self.compaction_summary_timeout_secs.clamp(
+            MIN_COMPACTION_SUMMARY_TIMEOUT_SECS,
+            MAX_COMPACTION_SUMMARY_TIMEOUT_SECS,
+        );
         let max_fresh = round2((compact_threshold - 0.10).max(0.10)).min(MAX_FRESH_KEEP_RATIO);
         let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
             round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
@@ -244,6 +253,7 @@ impl ContextCompactionSettings {
             precompact_lead_tokens,
             precompact_max_threshold,
             precompact_max_wait_secs,
+            compaction_summary_timeout_secs,
             fresh_keep_ratio,
             image_clean_scope: self.image_clean_scope,
             max_single_request_images,
@@ -263,6 +273,7 @@ impl CodingConfig {
             precompact_lead_tokens: self.precompact_lead_tokens,
             precompact_max_threshold: self.precompact_max_threshold,
             precompact_max_wait_secs: self.precompact_max_wait_secs,
+            compaction_summary_timeout_secs: self.compaction_summary_timeout_secs,
             fresh_keep_ratio: self.fresh_keep_ratio,
             image_clean_scope: self.image_clean_scope,
             max_single_request_images: self.max_single_request_images,
@@ -311,6 +322,7 @@ impl CodingConfig {
         self.precompact_lead_tokens = norm.precompact_lead_tokens;
         self.precompact_max_threshold = norm.precompact_max_threshold;
         self.precompact_max_wait_secs = norm.precompact_max_wait_secs;
+        self.compaction_summary_timeout_secs = norm.compaction_summary_timeout_secs;
         self.fresh_keep_ratio = norm.fresh_keep_ratio;
         self.image_clean_scope = norm.image_clean_scope;
         self.max_single_request_images = norm.max_single_request_images;
@@ -537,6 +549,9 @@ pub const DEFAULT_PRECOMPACT_MAX_THRESHOLD: f64 = 0.95;
 pub const MAX_PRECOMPACT_MAX_THRESHOLD: f64 = 0.99;
 pub const DEFAULT_PRECOMPACT_MAX_WAIT_SECS: u32 = 10;
 pub const MAX_PRECOMPACT_MAX_WAIT_SECS: u32 = 180;
+pub const DEFAULT_COMPACTION_SUMMARY_TIMEOUT_SECS: u64 = 600;
+pub const MIN_COMPACTION_SUMMARY_TIMEOUT_SECS: u64 = 60;
+pub const MAX_COMPACTION_SUMMARY_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_FRESH_KEEP_RATIO: f64 = 0.13;
 pub const MAX_FRESH_KEEP_RATIO: f64 = 0.50;
 
@@ -566,6 +581,10 @@ fn default_precompact_max_threshold() -> f64 {
 
 fn default_precompact_max_wait_secs() -> u32 {
     DEFAULT_PRECOMPACT_MAX_WAIT_SECS
+}
+
+fn default_compaction_summary_timeout_secs() -> u64 {
+    DEFAULT_COMPACTION_SUMMARY_TIMEOUT_SECS
 }
 
 fn default_fresh_keep_ratio() -> f64 {
@@ -619,6 +638,7 @@ impl Default for CodingConfig {
             precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,
             precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
             precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
+            compaction_summary_timeout_secs: DEFAULT_COMPACTION_SUMMARY_TIMEOUT_SECS,
             fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
             image_clean_scope: ImageCleanScopeMode::SyntheticOnly,
             max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
@@ -3776,6 +3796,7 @@ context_window = 131072
             precompact_lead_tokens: 1_000_000,
             precompact_max_threshold: 0.40,
             precompact_max_wait_secs: 999,
+            compaction_summary_timeout_secs: 9999,
             fresh_keep_ratio: 0.48,
             image_clean_scope: ImageCleanScopeMode::All,
             max_single_request_images: 250,
@@ -3794,6 +3815,10 @@ context_window = 131072
         assert_eq!(clamped.image_compression_mode, ImageCompressionMode::None);
         assert_eq!(clamped.compaction_strategy, CompactionStrategyMode::Legacy);
         assert!((clamped.compact_threshold - 0.50).abs() < 1e-6);
+        assert_eq!(
+            clamped.compaction_summary_timeout_secs,
+            MAX_COMPACTION_SUMMARY_TIMEOUT_SECS
+        );
         assert_eq!(clamped.precompact_lead_tokens, MAX_PRECOMPACT_LEAD_TOKENS);
         assert_eq!(
             ContextCompactionSettings {

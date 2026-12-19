@@ -2841,6 +2841,8 @@ export interface ContextCompactionSettings {
   precompact_max_threshold: number;
   /** 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，0 ~ 180，默认 10）。 */
   precompact_max_wait_secs: number;
+  /** 单次压缩摘要总时间预算（秒，60 ~ 1800，默认 600）。 */
+  compaction_summary_timeout_secs: number;
   /** 新鲜会话保底比例（0.00 ~ 0.50，默认 0.25；最新完整轮次无条件保留，不足则往前取至首个累计比例 >= 设定值的轮次）。 */
   fresh_keep_ratio: number;
   /** 历史清理范围：仅工具图（`synthetic_only`）或同时清理工具图与历史用户图（`all`，首轮需求图始终保留）。 */
@@ -2863,6 +2865,7 @@ export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
   precompact_lead_tokens: 0,
   precompact_max_threshold: 0.95,
   precompact_max_wait_secs: 10,
+  compaction_summary_timeout_secs: 600,
   fresh_keep_ratio: 0.13,
   image_clean_scope: 'synthetic_only',
   max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
@@ -2890,6 +2893,11 @@ function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSett
     typeof obj.precompact_max_wait_secs === 'number' && Number.isFinite(obj.precompact_max_wait_secs)
       ? Math.min(180, Math.max(0, Math.round(obj.precompact_max_wait_secs)))
       : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs;
+  const compactionSummaryTimeoutSecs =
+    typeof obj.compaction_summary_timeout_secs === 'number' &&
+    Number.isFinite(obj.compaction_summary_timeout_secs)
+      ? Math.min(1800, Math.max(60, Math.round(obj.compaction_summary_timeout_secs)))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compaction_summary_timeout_secs;
   const maxFreshRatio = Math.min(0.5, Number(Math.max(0.1, compactThreshold - 0.1).toFixed(2)));
   const freshKeepRatio =
     typeof obj.fresh_keep_ratio === 'number' && Number.isFinite(obj.fresh_keep_ratio)
@@ -2904,6 +2912,7 @@ function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSett
     precompact_lead_tokens: precompactLeadTokens,
     precompact_max_threshold: precompactMaxThreshold,
     precompact_max_wait_secs: precompactMaxWaitSecs,
+    compaction_summary_timeout_secs: compactionSummaryTimeoutSecs,
     fresh_keep_ratio: freshKeepRatio,
     image_clean_scope: normalizeImageCleanScope(
       obj.image_clean_scope,

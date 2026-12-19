@@ -33,10 +33,11 @@ use super::{
 
 /// 摘要生成输出 Token 底线（避免极大窗口剩得太少截断必填章节）。
 pub(super) const MIN_SUMMARY_OUTPUT_TOKENS: u32 = 4_000;
-/// 单次摘要任务总预算（与 compaction.rs 外层 `SUMMARY_TIMEOUT` 对齐）。
-pub(super) const SUMMARY_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
-/// 首趟带思考摘要的最大预算：超过即视为思考跑空，留给显式 Off 兜底重试。
-pub(super) const SUMMARY_FIRST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(105);
+/// 单次摘要任务总预算的兜底默认值（真实值由系统配置 `compaction_summary_timeout_secs` 提供）。
+pub(super) const DEFAULT_SUMMARY_TOTAL_TIMEOUT_SECS: u64 = 600;
+/// Share of the configured total budget reserved for the first thinking attempt;
+/// the remainder is kept for the explicit Off-thinking fallback.
+const FIRST_ATTEMPT_BUDGET_SHARE: f64 = 0.75;
 /// 触发 Off 兜底所需的最小剩余预算（过小则直接报超时，避免空转）。
 const SUMMARY_MIN_RETRY_WINDOW: Duration = Duration::from_secs(5);
 /// 收缩阶梯比例（第 3 档由老到新依次收紧至有效原始窗口的 85% / 70% / 50% / 35%）。
@@ -1083,8 +1084,7 @@ async fn collect_stream_once(
 
 /// 采集单次摘要流；首趟若因过度思考超时/被截断/正文为空，自动以显式关闭思考兜底重跑一次。
 ///
-/// 关键约束：第一趟必须受 `SUMMARY_FIRST_ATTEMPT_TIMEOUT` 限制，否则一个挂起的带思考请求会
-/// 吃掉外层全部 `SUMMARY_TIMEOUT`，导致兜底根本没有执行预算（旧 bug 的根因）。
+/// 首趟与 Off 兜底共享配置的总预算 deadline；流式阶段分别由 provider TimeoutPolicy 约束。
 async fn collect_with_thinking_fallback(
     provider: &dyn LlmProvider,
     pinned: Option<&PinnedProviderSnapshot>,
@@ -1105,7 +1105,7 @@ async fn collect_with_thinking_fallback(
     let first_budget = if first_off {
         remaining
     } else {
-        remaining.min(SUMMARY_FIRST_ATTEMPT_TIMEOUT)
+        remaining.mul_f64(FIRST_ATTEMPT_BUDGET_SHARE)
     };
     let first_started = Instant::now();
     let first_result = match tokio::time::timeout(
@@ -1408,7 +1408,12 @@ pub(super) async fn execute_unified_summary(
     cancel: Option<&CancellationToken>,
 ) -> Result<SummarizeSuccess, SummarizeFailure> {
     let started = Instant::now();
-    let deadline = started + SUMMARY_TOTAL_TIMEOUT;
+    let timeout_secs = view
+        .runtime_config
+        .map(|cfg| cfg.compaction_summary_timeout_secs)
+        .unwrap_or(DEFAULT_SUMMARY_TOTAL_TIMEOUT_SECS)
+        .clamp(60, 1800);
+    let deadline = started + Duration::from_secs(timeout_secs);
     let drained_tokens = span_tokens(span);
     let raw_ctx = pinned
         .map(|p| p.context_window)
@@ -1418,6 +1423,7 @@ pub(super) async fn execute_unified_summary(
     let base_chat_opts = pinned
         .and_then(|p| p.chat_options.clone())
         .or_else(|| view.chat_options.cloned())
+        .or_else(|| provider.effective_chat_options())
         .unwrap_or_default();
 
     // 执行单次摘要尝试，携带至多一次 Nudge 补催、思考跑空关思考兜底、与 P1-1/P1-2 校验。

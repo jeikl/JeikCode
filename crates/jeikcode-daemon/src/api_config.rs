@@ -2364,6 +2364,8 @@ pub(crate) struct ContextCompactionSettingsUpdate {
     #[serde(default)]
     pub precompact_max_wait_secs: Option<u32>,
     #[serde(default)]
+    pub compaction_summary_timeout_secs: Option<u64>,
+    #[serde(default)]
     pub fresh_keep_ratio: Option<f64>,
     #[serde(default)]
     pub image_clean_scope: Option<jeikcode_config::config::ImageCleanScopeMode>,
@@ -2430,6 +2432,9 @@ pub(crate) async fn post_context_settings(
         }
         if let Some(max_wait_secs) = update.precompact_max_wait_secs {
             merged.precompact_max_wait_secs = max_wait_secs;
+        }
+        if let Some(summary_timeout) = update.compaction_summary_timeout_secs {
+            merged.compaction_summary_timeout_secs = summary_timeout;
         }
         if let Some(fresh_keep) = update.fresh_keep_ratio {
             merged.fresh_keep_ratio = fresh_keep;

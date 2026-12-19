@@ -668,7 +668,7 @@ fn thinking_is_on(cfg: &GeminiConfig, options: &ChatOptions) -> bool {
 
 fn thinking_level_for(effort: &ReasoningEffort) -> String {
     match effort {
-        ReasoningEffort::Off => "OFF".to_string(),
+        ReasoningEffort::Off => "LOW".to_string(),
         ReasoningEffort::Minimal => "MINIMAL".to_string(),
         ReasoningEffort::Low => "LOW".to_string(),
         ReasoningEffort::Medium => "MEDIUM".to_string(),

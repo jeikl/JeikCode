@@ -495,12 +495,15 @@ impl LlmProvider for OpenAiCompatProvider {
         let has_same_host_raw = self.policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
         let mut adaptive_tries = 0u8;
+        let mut effort_wire_retried = false;
+        let mut off_wire_override = super::load_off_wire_override(&scope);
         let resp = loop {
             let overrides = AdaptiveWireOverrides {
                 max_tokens_field_override: self.max_tokens_field_override.load(Ordering::Relaxed),
                 stream_usage_unsupported: self.stream_usage_unsupported.load(Ordering::Relaxed),
                 strict_unsupported: self.strict_unsupported.load(Ordering::Relaxed),
                 downgrade_same_host_raw: self.same_host_raw_downgraded.load(Ordering::Relaxed),
+                reasoning_effort_off: off_wire_override.clone(),
             };
             let body = build_request_body_with_overrides(
                 &self.cfg.model,
@@ -509,7 +512,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 options,
                 &self.cfg,
                 self.policy,
-                overrides,
+                overrides.clone(),
             );
             super::wire_dump_request(&self.cfg.model, &body);
             let body_bytes = match serde_json::to_vec(&body) {
@@ -537,6 +540,32 @@ impl LlmProvider for OpenAiCompatProvider {
             .await
             {
                 Ok(r) => break r,
+                Err(e)
+                    if !effort_wire_retried
+                        && e.http_status == Some(400)
+                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref())
+                        && super::thinking::allowed_reasoning_values(&e.message).is_some() =>
+                {
+                    let allowed =
+                        super::thinking::allowed_reasoning_values(&e.message).unwrap_or_default();
+                    let candidate = [
+                        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                    ]
+                    .into_iter()
+                    .find(|value| allowed.iter().any(|item| item == value));
+                    if let Some(candidate) = candidate {
+                        off_wire_override = Some(candidate.to_string());
+                        super::store_off_wire_override(&scope, candidate);
+                        effort_wire_retried = true;
+                        tracing::info!(
+                            scope = %scope,
+                            wire_value = candidate,
+                            "reasoning effort disable value learned from provider 400; retrying"
+                        );
+                        continue;
+                    }
+                    return Err(e);
+                }
                 Err(e) if !effort_known_unsupported && is_reasoning_effort_rejection(&e) => {
                     self.effort_unsupported.store(true, Ordering::Relaxed);
                     super::update_session_compat(&session_id, &scope, |p| {
@@ -872,12 +901,13 @@ async fn open_stream(
 // Request building (pure, deterministic)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct AdaptiveWireOverrides {
     max_tokens_field_override: u8,
     stream_usage_unsupported: bool,
     strict_unsupported: bool,
     downgrade_same_host_raw: bool,
+    reasoning_effort_off: Option<String>,
 }
 
 fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
@@ -1384,7 +1414,8 @@ fn build_request_body_with_overrides(
             }
         }
     }
-    let wire_effort = resolve_wire_effort(model, options);
+    let wire_effort =
+        resolve_wire_effort_with_off(model, options, overrides.reasoning_effort_off.as_deref());
     // When an explicit thinking_budget is active, send only the budget
     // (`thinking.budget_tokens`) and omit `reasoning_effort` so the two
     // mutually-exclusive control surfaces never ride together.
@@ -1498,10 +1529,14 @@ pub fn reason_effort_applicable(model: &str) -> bool {
 /// Per-model custom levels always win (`ChatOptions.reasoning_effort`, which
 /// already carries the user's `config.toml` / Ctrl+T value as a raw string via
 /// [`ReasoningEffort::Custom`]). Grok defaults to `"high"` when unset.
-pub fn resolve_wire_effort(model: &str, options: &ChatOptions) -> Option<String> {
+pub(crate) fn resolve_wire_effort_with_off(
+    model: &str,
+    options: &ChatOptions,
+    off_wire: Option<&str>,
+) -> Option<String> {
     if let Some(effort) = &options.reasoning_effort {
         if matches!(effort, ReasoningEffort::Off) {
-            return Some("none".to_string());
+            return Some(off_wire.unwrap_or("none").to_string());
         }
         return Some(effort.as_str().to_string());
     }
@@ -1510,6 +1545,10 @@ pub fn resolve_wire_effort(model: &str, options: &ChatOptions) -> Option<String>
     } else {
         None
     }
+}
+
+pub fn resolve_wire_effort(model: &str, options: &ChatOptions) -> Option<String> {
+    resolve_wire_effort_with_off(model, options, None)
 }
 
 /// Whether the UI should expose thinking-effort controls for this model.
@@ -5026,6 +5065,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn off_reasoning_effort_400_probes_allowed_enum_and_caches_wire_value() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bodies_w = bodies.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_full(&mut s1));
+            let err = r#"{"error":{"message":"Invalid option: expected one of \"off\"|\"low\"|\"medium\"|\"high\"|\"xhigh\"|\"max\"","type":"invalid_request_error"}}"#;
+            s1.write_all(
+                format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err.len(), err)
+                    .as_bytes(),
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_full(&mut s2));
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            s2.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}")
+                    .as_bytes(),
+            )
+            .unwrap();
+            s2.flush().unwrap();
+            drop(s2);
+        });
+
+        let cfg = OpenAiCompatConfig::new(
+            "k",
+            format!("http://127.0.0.1:{port}"),
+            "deepseek/deepseek-v4.1-flash",
+        );
+        let provider = OpenAiCompatProvider::new(cfg).unwrap();
+        let opts = ChatOptions {
+            reasoning_effort: Some(ReasoningEffort::Off),
+            ..Default::default()
+        };
+        let stream = provider
+            .chat_stream(&[Message::user("hi")], &[], &opts)
+            .await
+            .expect("off 400 should be learned and retried internally");
+        let events: Vec<StreamEvent> = stream.collect().await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "ok")));
+        let _ = handle.join();
+        let bodies = bodies.lock().unwrap();
+        assert!(
+            bodies[0].contains("\"reasoning_effort\":\"none\""),
+            "{}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains("\"reasoning_effort\":\"off\""),
+            "{}",
+            bodies[1]
+        );
+        assert_eq!(
+            crate::provider::load_off_wire_override(&provider.provider_scope()).as_deref(),
+            Some("off")
+        );
+    }
+
     // ---- TLS root trust (issue #514) ----
 
     #[test]
@@ -5673,6 +5782,17 @@ mod tests {
         assert!(sent[0].contains("\"stream_options\""));
         assert!(!sent[1].contains("\"stream_options\""));
         assert!(!sent[2].contains("\"stream_options\""));
+    }
+
+    #[test]
+    fn off_wire_override_controls_wire_spelling() {
+        let mut opts = ChatOptions::default();
+        opts.reasoning_effort = Some(ReasoningEffort::Off);
+        assert_eq!(resolve_wire_effort("m", &opts).as_deref(), Some("none"));
+        assert_eq!(
+            resolve_wire_effort_with_off("m", &opts, Some("off")).as_deref(),
+            Some("off")
+        );
     }
 
     #[test]

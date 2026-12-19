@@ -181,6 +181,8 @@ const MAX_STANDARD_PCT = 95;
 const MAX_PRECOMPACT_LIMIT_PCT = 99;
 const MIN_PRECOMPACT_MAX_WAIT_SECS = 0;
 const MAX_PRECOMPACT_MAX_WAIT_SECS = 180;
+const MIN_COMPACTION_SUMMARY_TIMEOUT_SECS = 60;
+const MAX_COMPACTION_SUMMARY_TIMEOUT_SECS = 1800;
 const MIN_FRESH_KEEP_PCT = 0;
 const MAX_FRESH_KEEP_PCT = 50;
 
@@ -217,6 +219,7 @@ function settingsEqual(a: ContextCompactionSettings, b: ContextCompactionSetting
     a.precompact_lead_tokens === b.precompact_lead_tokens &&
     Math.abs(a.precompact_max_threshold - b.precompact_max_threshold) < 0.001 &&
     a.precompact_max_wait_secs === b.precompact_max_wait_secs &&
+    a.compaction_summary_timeout_secs === b.compaction_summary_timeout_secs &&
     Math.abs(a.fresh_keep_ratio - b.fresh_keep_ratio) < 0.001 &&
     a.image_clean_scope === b.image_clean_scope &&
     a.max_single_request_images === b.max_single_request_images &&
@@ -259,6 +262,9 @@ export function ContextCompactionSettingsPane({
   // 预压缩最大水位超限后等待预压缩结果的最大超时时间行内编辑状态（秒）
   const [precompactMaxWaitText, setPrecompactMaxWaitText] = useState(
     String(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs),
+  );
+  const [compactionSummaryTimeoutText, setCompactionSummaryTimeoutText] = useState(
+    String(DEFAULT_CONTEXT_COMPACTION_SETTINGS.compaction_summary_timeout_secs),
   );
 
   // 新鲜会话保底比例行内下划线编辑状态
@@ -303,6 +309,7 @@ export function ContextCompactionSettingsPane({
     setLeadCustomText('');
     setMaxThresholdText(String(Math.round(res.precompact_max_threshold * 100)));
     setPrecompactMaxWaitText(String(res.precompact_max_wait_secs));
+    setCompactionSummaryTimeoutText(String(res.compaction_summary_timeout_secs));
     setFreshKeepText(String(Math.round(res.fresh_keep_ratio * 100)));
   };
 
@@ -462,6 +469,21 @@ export function ContextCompactionSettingsPane({
           );
       setPrecompactMaxWaitText(String(normalizedMaxWaitSecs));
 
+      const parsedSummaryTimeout = Number.parseInt(compactionSummaryTimeoutText.trim(), 10);
+      const normalizedSummaryTimeoutSecs = Number.isFinite(parsedSummaryTimeout)
+        ? Math.min(
+            MAX_COMPACTION_SUMMARY_TIMEOUT_SECS,
+            Math.max(MIN_COMPACTION_SUMMARY_TIMEOUT_SECS, parsedSummaryTimeout),
+          )
+        : Math.min(
+            MAX_COMPACTION_SUMMARY_TIMEOUT_SECS,
+            Math.max(
+              MIN_COMPACTION_SUMMARY_TIMEOUT_SECS,
+              Math.round(draft.compaction_summary_timeout_secs),
+            ),
+          );
+      setCompactionSummaryTimeoutText(String(normalizedSummaryTimeoutSecs));
+
       const resolvedMaxFreshPct = Math.min(
         MAX_FRESH_KEEP_PCT,
         Math.max(10, resolvedStandardPct - 10),
@@ -495,6 +517,7 @@ export function ContextCompactionSettingsPane({
         precompact_lead_tokens: resolvedLead,
         precompact_max_threshold: normalizedMax,
         precompact_max_wait_secs: normalizedMaxWaitSecs,
+        compaction_summary_timeout_secs: normalizedSummaryTimeoutSecs,
         fresh_keep_ratio: normalizedFresh,
         max_single_request_images: resolvedMaxSingleImages,
         max_history_images: resolvedMaxHistoryImages,
@@ -556,6 +579,9 @@ export function ContextCompactionSettingsPane({
     );
     setPrecompactMaxWaitText(
       String(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs),
+    );
+    setCompactionSummaryTimeoutText(
+      String(DEFAULT_CONTEXT_COMPACTION_SETTINGS.compaction_summary_timeout_secs),
     );
     setFreshKeepText(
       String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.fresh_keep_ratio * 100)),
@@ -693,6 +719,31 @@ export function ContextCompactionSettingsPane({
       : draft.precompact_max_wait_secs;
     setPrecompactMaxWaitText(String(clamped));
     updateDraft('precompact_max_wait_secs', clamped);
+  };
+
+  const handleCompactionSummaryTimeoutInput = (raw: string) => {
+    const digits = raw.replace(/[^\d]/g, '').slice(0, 4);
+    setCompactionSummaryTimeoutText(digits);
+    const parsed = Number.parseInt(digits, 10);
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= MIN_COMPACTION_SUMMARY_TIMEOUT_SECS &&
+      parsed <= MAX_COMPACTION_SUMMARY_TIMEOUT_SECS
+    ) {
+      updateDraft('compaction_summary_timeout_secs', parsed);
+    }
+  };
+
+  const commitCompactionSummaryTimeout = () => {
+    const parsed = Number.parseInt(compactionSummaryTimeoutText.trim(), 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(
+          MAX_COMPACTION_SUMMARY_TIMEOUT_SECS,
+          Math.max(MIN_COMPACTION_SUMMARY_TIMEOUT_SECS, parsed),
+        )
+      : draft.compaction_summary_timeout_secs;
+    setCompactionSummaryTimeoutText(String(clamped));
+    updateDraft('compaction_summary_timeout_secs', clamped);
   };
 
   // 新鲜会话保底比例输入处理（0% ~ 50%）
@@ -1182,6 +1233,38 @@ export function ContextCompactionSettingsPane({
                   }
                 }}
                 onBlur={commitPrecompactMaxWait}
+              />
+              <span class="cc-underline-unit" aria-hidden="true">S</span>
+            </label>
+          </div>
+        </div>
+
+        {/* 压缩摘要总超时：600 S */}
+        <div class="ds-setting-row">
+          <div class="ds-setting-info">
+            <span class="ds-setting-title">{t('settings.contextSummaryTimeoutTitle')}</span>
+            <span class="ds-setting-desc">{t('settings.contextSummaryTimeoutDesc')}</span>
+          </div>
+          <div class="ds-setting-control">
+            <label class="cc-underline-field">
+              <input
+                type="text"
+                inputMode="numeric"
+                class="cc-underline-input"
+                aria-label={t('settings.contextSummaryTimeoutAria')}
+                value={compactionSummaryTimeoutText}
+                onFocus={(e) => (e.target as HTMLInputElement).select()}
+                onInput={(e) =>
+                  handleCompactionSummaryTimeoutInput((e.target as HTMLInputElement).value)
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitCompactionSummaryTimeout();
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                onBlur={commitCompactionSummaryTimeout}
               />
               <span class="cc-underline-unit" aria-hidden="true">S</span>
             </label>

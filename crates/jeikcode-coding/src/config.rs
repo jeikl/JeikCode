@@ -757,6 +757,7 @@ pub fn runtime_compaction_config_from_settings(
         precompact_lead_tokens: norm.precompact_lead_tokens,
         precompact_max_threshold: norm.precompact_max_threshold as f32,
         precompact_max_wait_secs: norm.precompact_max_wait_secs,
+        compaction_summary_timeout_secs: norm.compaction_summary_timeout_secs,
         fresh_keep_ratio: norm.fresh_keep_ratio as f32,
         image_clean_scope: match norm.image_clean_scope {
             jeikcode_config::config::ImageCleanScopeMode::SyntheticOnly => {
@@ -799,6 +800,7 @@ pub fn settings_from_runtime_compaction_config(
         precompact_lead_tokens: norm.precompact_lead_tokens,
         precompact_max_threshold: norm.precompact_max_threshold as f64,
         precompact_max_wait_secs: norm.precompact_max_wait_secs,
+        compaction_summary_timeout_secs: norm.compaction_summary_timeout_secs,
         fresh_keep_ratio: norm.fresh_keep_ratio as f64,
         image_clean_scope: match norm.image_clean_scope {
             jeikcode_kernel::message::ImageCleanScopeKind::SyntheticOnly => {

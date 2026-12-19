@@ -257,6 +257,8 @@ impl LlmProvider for ResponsesProvider {
             self.policy == ReasoningPolicy::Include,
         );
         let mut retried_foreign_sig = false;
+        let mut effort_wire_retried = false;
+        let mut off_wire_override = super::load_off_wire_override(&scope);
 
         // 先在建流前完成 HTTP OPEN：支持 `strict` 降级、同协议同 Host 跨模型
         // “盲捕报文 -> 通用字段”降级，以及异协议“去签名 -> encrypted_content -> 剥离”自愈。
@@ -272,6 +274,7 @@ impl LlmProvider for ResponsesProvider {
                 send_strict,
                 foreign_sig,
                 allow_same_host_raw,
+                off_wire_override.as_deref(),
             );
             super::wire_dump_request(&self.cfg.model, &body);
             let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
@@ -328,6 +331,27 @@ impl LlmProvider for ResponsesProvider {
                 {
                     foreign_sig = true;
                     retried_foreign_sig = true;
+                }
+                Err(err)
+                    if !effort_wire_retried
+                        && err.http_status == Some(400)
+                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref())
+                        && super::thinking::allowed_reasoning_values(&err.message).is_some() =>
+                {
+                    let allowed =
+                        super::thinking::allowed_reasoning_values(&err.message).unwrap_or_default();
+                    let candidate = [
+                        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                    ]
+                    .into_iter()
+                    .find(|value| allowed.iter().any(|item| item == value));
+                    if let Some(candidate) = candidate {
+                        off_wire_override = Some(candidate.to_string());
+                        super::store_off_wire_override(&scope, candidate);
+                        effort_wire_retried = true;
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }
@@ -545,6 +569,7 @@ fn build_request_body_with_strict(
         send_strict,
         false,
         true,
+        None,
     )
 }
 
@@ -560,6 +585,7 @@ fn build_request_body_full(
     send_strict: bool,
     include_foreign_opaque: bool,
     allow_same_host_raw: bool,
+    off_wire_override: Option<&str>,
 ) -> Value {
     let mut body = Map::new();
     let target_scope = responses_provider_scope(cfg);
@@ -601,7 +627,7 @@ fn build_request_body_full(
     body.insert("max_output_tokens".into(), json!(max_output_tokens));
 
     let wire_effort = if is_effort_off {
-        Some("none".to_string())
+        Some(off_wire_override.unwrap_or("none").to_string())
     } else {
         resolve_wire_effort(model, options)
     };

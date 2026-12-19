@@ -1946,6 +1946,8 @@ pub struct ContextCompactionRuntimeConfig {
     pub precompact_max_threshold: f32,
     /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10s，范围 0~180s）。
     pub precompact_max_wait_secs: u32,
+    /// 单次压缩摘要总预算（秒，默认 600，范围 60~1800）。
+    pub compaction_summary_timeout_secs: u64,
     pub fresh_keep_ratio: f32,
     /// 多模态超限时的历史图片清理范围（默认仅清理工具返回图）。
     pub image_clean_scope: ImageCleanScopeKind,
@@ -1969,6 +1971,7 @@ impl Default for ContextCompactionRuntimeConfig {
             precompact_lead_tokens: 0,
             precompact_max_threshold: 0.95,
             precompact_max_wait_secs: 10,
+            compaction_summary_timeout_secs: 600,
             fresh_keep_ratio: 0.13,
             image_clean_scope: ImageCleanScopeKind::SyntheticOnly,
             max_single_request_images: 10,
@@ -2000,6 +2003,7 @@ impl ContextCompactionRuntimeConfig {
         };
         let precompact_max_threshold = raw_max.max(compact_threshold).min(0.99);
         let precompact_max_wait_secs = self.precompact_max_wait_secs.min(180);
+        let compaction_summary_timeout_secs = self.compaction_summary_timeout_secs.clamp(60, 1800);
         let max_fresh = round2((compact_threshold - 0.10).max(0.10)).min(0.50);
         let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
             round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
@@ -2027,6 +2031,7 @@ impl ContextCompactionRuntimeConfig {
             precompact_lead_tokens,
             precompact_max_threshold,
             precompact_max_wait_secs,
+            compaction_summary_timeout_secs,
             fresh_keep_ratio,
             image_clean_scope: self.image_clean_scope,
             max_single_request_images,

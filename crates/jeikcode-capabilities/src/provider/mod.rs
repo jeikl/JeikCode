@@ -343,6 +343,72 @@ fn lookup_scope_host(scope: &str) -> Option<String> {
     scope_host_store().lock().ok()?.get(scope).cloned()
 }
 
+/// Provider-endpoint capability cache: remembers the wire spelling for “disabled
+/// thinking” learned from an HTTP 400 schema error. Keyed by protocol+endpoint
+/// identity (not model) so switching models on the same endpoint shares the
+/// learned dialect; persisted to `$JEIKCODE_HOME/provider-capabilities.json`.
+fn provider_capability_key(scope: &str) -> String {
+    scope
+        .split_once("::")
+        .map(|(left, _)| left.to_string())
+        .unwrap_or_else(|| scope.to_string())
+}
+
+fn provider_capability_store(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        let path = crate::paths::config_dir().join("provider-capabilities.json");
+        if let Ok(raw) = std::fs::read(&path) {
+            if let Ok(disk) =
+                serde_json::from_slice::<std::collections::HashMap<String, String>>(&raw)
+            {
+                map = disk;
+            }
+        }
+        std::sync::Mutex::new(map)
+    })
+}
+
+pub(crate) fn load_off_wire_override(scope: &str) -> Option<String> {
+    let key = provider_capability_key(scope);
+    provider_capability_store()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).cloned())
+}
+
+pub(crate) fn store_off_wire_override(scope: &str, value: &str) {
+    let key = provider_capability_key(scope);
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    let snapshot = {
+        let Ok(mut guard) = provider_capability_store().lock() else {
+            return;
+        };
+        guard.insert(key, value.to_string());
+        guard.clone()
+    };
+    let dir = crate::paths::config_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
+        return;
+    };
+    let path = dir.join("provider-capabilities.json");
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) {
+        use std::io::Write;
+        if tmp.write_all(&bytes).is_ok() && tmp.as_file_mut().sync_all().is_ok() {
+            let _ = tmp.persist(&path);
+        }
+    }
+}
+
 fn parse_scope_parts(scope: &str) -> Option<(&str, &str, &str)> {
     let (left, model) = scope.split_once("::")?;
     let (protocol, identity) = left.split_once(':')?;

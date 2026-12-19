@@ -86,6 +86,36 @@ pub struct ThinkingBudget {
     pub clamped: bool,
 }
 
+/// Extract the allowed reasoning-effort enum from a provider HTTP 400/422 schema
+/// message such as `Invalid option: expected one of "off"|"low"|...`.
+/// Deterministic parsing, used only after a request-field rejection.
+pub(crate) fn allowed_reasoning_values(message: &str) -> Option<Vec<String>> {
+    let lower = message.to_ascii_lowercase();
+    let markers = [
+        "expected one of",
+        "must be one of",
+        "should be one of",
+        "one of:",
+        "one of ",
+    ];
+    let start = markers
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .min()?;
+    let tail = lower[start..].lines().next().unwrap_or(&lower[start..]);
+    let known = [
+        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ];
+    let mut values = Vec::new();
+    for token in tail.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        let token = token.trim();
+        if known.contains(&token) && !values.iter().any(|v: &String| v == token) {
+            values.push(token.to_string());
+        }
+    }
+    (!values.is_empty()).then_some(values)
+}
+
 /// True for an explicit "thinking off" effort, including custom aliases.
 pub fn is_effort_off(effort: Option<&ReasoningEffort>) -> bool {
     match effort {
@@ -338,6 +368,14 @@ mod tests {
             Some(8_192)
         );
         assert_eq!(budget_for(ThinkingFamily::Gemini3Plus, None), None);
+    }
+
+    #[test]
+    fn parses_allowed_reasoning_values_from_schema_400() {
+        let msg = "HTTP 400: [invalid_request_error] Invalid option: expected one of \"off\"|\"low\"|\"medium\"|\"high\"|\"xhigh\"|\"max\"";
+        let values = allowed_reasoning_values(msg).expect("allowed enum");
+        assert_eq!(values, vec!["off", "low", "medium", "high", "xhigh", "max"]);
+        assert!(allowed_reasoning_values("unrelated 400").is_none());
     }
 
     #[test]

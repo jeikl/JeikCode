@@ -268,6 +268,9 @@ impl LlmProvider for AnthropicProvider {
         let open_timeout = self.cfg.open_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
         let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed);
+        let mut omit_thinking_disabled =
+            super::load_off_wire_override(&scope).as_deref() == Some("omit");
+        let mut thinking_fallback_retried = false;
         let has_same_host_raw = self.policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
 
@@ -280,6 +283,7 @@ impl LlmProvider for AnthropicProvider {
                 &self.cfg,
                 self.policy,
                 allow_same_host_raw,
+                omit_thinking_disabled,
             );
             super::wire_dump_request(&self.cfg.model, &body); // byte-level dump (JEIKCODE_WIRE_DUMP=1)
             match open_stream(
@@ -308,6 +312,20 @@ impl LlmProvider for AnthropicProvider {
                         p.same_host_raw_downgraded = true;
                     });
                     allow_same_host_raw = false;
+                }
+                Err(err)
+                    if !thinking_fallback_retried
+                        && err.http_status == Some(400)
+                        && super::thinking::is_effort_off(options.reasoning_effort.as_ref())
+                        && {
+                            let m = err.message.to_ascii_lowercase();
+                            m.contains("thinking") && m.contains("disabled")
+                        } =>
+                {
+                    omit_thinking_disabled = true;
+                    thinking_fallback_retried = true;
+                    super::store_off_wire_override(&scope, "omit");
+                    continue;
                 }
                 Err(err) => return Err(err),
             }
@@ -588,7 +606,7 @@ fn build_request_body(
     cfg: &AnthropicConfig,
     policy: ReasoningPolicy,
 ) -> Value {
-    build_request_body_full(model, messages, tools, options, cfg, policy, true)
+    build_request_body_full(model, messages, tools, options, cfg, policy, true, false)
 }
 
 fn build_request_body_full(
@@ -599,6 +617,7 @@ fn build_request_body_full(
     cfg: &AnthropicConfig,
     policy: ReasoningPolicy,
     allow_same_host_raw: bool,
+    omit_thinking_disabled: bool,
 ) -> Value {
     let mut body = Map::new();
     let target_scope = anthropic_provider_scope(cfg);
@@ -725,7 +744,9 @@ fn build_request_body_full(
         ) || cfg.thinking_type.as_deref() == Some("adaptive"));
 
     if is_thinking_disabled {
-        body.insert("thinking".into(), json!({ "type": "disabled" }));
+        if !omit_thinking_disabled {
+            body.insert("thinking".into(), json!({ "type": "disabled" }));
+        }
     } else if thinking_enabled {
         if adaptive {
             body.insert("thinking".into(), json!({ "type": "adaptive" }));

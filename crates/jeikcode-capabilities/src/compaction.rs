@@ -674,19 +674,20 @@ const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 /// Soft cap forwarded to the summary provider (≈ `MAX_SUMMARY_BYTES`/4). Stops a runaway
 /// generation early; the byte cap above is the backstop if the gateway ignores it.
 const MAX_SUMMARY_TOKENS: u32 = 16_000;
-/// Wall-clock ceiling on the summary LLM call (shared by auto / manual `/compact` /
-/// emergency overflow). The provider's stream timeout is BYTE-IDLE only (300s of silence):
-/// a thinking model (e.g. GLM-5.2) trickles hidden-reasoning bytes for many minutes, so the
-/// idle timer never fires and the summary could hang 20+ min. This hard cap bounds it — on
-/// expiry we fall back to the gentle in-place stub (manual/auto) or a plain drain (overflow).
-/// 180s (up from 120s): gives a slow model more room now that the summary INPUT is bounded
-/// (tool outputs truncated — see `SUMMARY_TOOL_OUTPUT_MAX_CHARS`), so a legit slow-but-
-/// progressing summary isn't cut early, while still bounding a genuinely hung call.
-const SUMMARY_TIMEOUT: Duration = compaction_summary::SUMMARY_TOTAL_TIMEOUT;
+/// Wall-clock ceiling on one summary operation, sourced from the runtime compaction
+/// configuration (`compaction_summary_timeout_secs`, default 600s).
+fn compaction_summary_timeout(view: &CompactionView<'_>) -> Duration {
+    let secs = view
+        .runtime_config
+        .map(|cfg| cfg.compaction_summary_timeout_secs)
+        .unwrap_or(compaction_summary::DEFAULT_SUMMARY_TOTAL_TIMEOUT_SECS)
+        .clamp(60, 1800);
+    Duration::from_secs(secs)
+}
 /// Surfaced (as a `resume_note` → synthetic user message) when the summary times out and we
 /// fall back to stub compaction, so the user understands why they got a lighter compaction.
 const SUMMARY_TIMEOUT_NOTE: &str =
-    "[系统] 本次 /compact 的 AI 摘要超时（>180s，模型可能在大上下文下长时间推理），已改用快速压缩：对话全部保留，仅折叠了较大的工具输出。如需更彻底的压缩，可稍后再次 /compact，或切换更快的模型。";
+    "[系统] 本次 /compact 的 AI 摘要超时（模型可能在大上下文下长时间推理），已改用快速压缩：对话全部保留，仅折叠了较大的工具输出。如需更彻底的压缩，可稍后再次 /compact，或切换更快的模型。";
 
 /// System prompt for the anchored compaction summary LLM call.
 ///
@@ -1213,10 +1214,11 @@ impl OverflowCompaction {
                     .as_ref()
                     .map(compaction_summary::format_giant_turn_preserved_prefix);
                 let summary_started = std::time::Instant::now();
+                let summary_timeout = compaction_summary_timeout(view);
                 // Same wall-clock cap as `/compact`; on timeout or error degrade to pointer/plain drain
                 // rather than freezing emergency overflow recovery.
                 match tokio::time::timeout(
-                    SUMMARY_TIMEOUT,
+                    summary_timeout,
                     self.summarize_for_view(
                         view,
                         &msgs[floor..drain_to],
@@ -1250,7 +1252,7 @@ impl OverflowCompaction {
                             strategy = strategy_label,
                             stage = "overflow_emergency",
                             elapsed_ms = summary_started.elapsed().as_millis() as u64,
-                            timeout_secs = SUMMARY_TIMEOUT.as_secs(),
+                            timeout_secs = summary_timeout.as_secs(),
                             used_tokens = view.used_tokens,
                             ctx_window = view.ctx_window,
                             messages = msgs.len(),
@@ -1881,9 +1883,10 @@ impl OverflowCompaction {
             .map(|gp| gp.intra_turn_rewrites.clone())
             .unwrap_or_default();
         let summary_started = std::time::Instant::now();
+        let summary_timeout = compaction_summary_timeout(view);
 
         match tokio::time::timeout(
-            SUMMARY_TIMEOUT,
+            summary_timeout,
             self.summarize_for_view(
                 view,
                 &msgs[floor..drain_to],
@@ -1995,7 +1998,7 @@ impl OverflowCompaction {
                     strategy = strategy_label,
                     stage = stage_label,
                     elapsed_ms = summary_started.elapsed().as_millis() as u64,
-                    timeout_secs = SUMMARY_TIMEOUT.as_secs(),
+                    timeout_secs = summary_timeout.as_secs(),
                     used_tokens = view.used_tokens,
                     ctx_window = view.ctx_window,
                     messages = msgs.len(),
@@ -2795,8 +2798,9 @@ impl CompactionStrategy for OverflowCompaction {
                 .giant_split
                 .as_ref()
                 .map(compaction_summary::format_giant_turn_preserved_prefix);
+            let precompute_summary_timeout = compaction_summary_timeout(&bg_view);
             let res = tokio::time::timeout(
-                SUMMARY_TIMEOUT,
+                precompute_summary_timeout,
                 compaction_summary::execute_unified_summary(
                     provider_bg.as_ref(),
                     Some(&pinned_bg),
@@ -2994,7 +2998,7 @@ impl CompactionStrategy for OverflowCompaction {
                             used_tokens,
                             ctx_window,
                             messages = total_messages,
-                            timeout_secs = SUMMARY_TIMEOUT.as_secs(),
+                            timeout_secs = precompute_summary_timeout.as_secs(),
                             consecutive_failures = g_fin.suppression.consecutive_transient_failures,
                             suppressed = !g_fin.suppression.allows_background_precompute(),
                             "compaction precompute timed out"
@@ -3162,7 +3166,8 @@ impl CompactionStrategy for OverflowCompaction {
                         };
                         if let Some(jh) = maybe_handle {
                             let wait_start = std::time::Instant::now();
-                            let _ = tokio::time::timeout(SUMMARY_TIMEOUT, jh).await;
+                            let _ =
+                                tokio::time::timeout(compaction_summary_timeout(view), jh).await;
                             if let Some(mut plan) =
                                 self.evaluate_and_take_saved_sidecar(view, &rt_cfg, true)
                             {
@@ -3297,7 +3302,10 @@ impl CompactionStrategy for OverflowCompaction {
                 if wait_cold_inflight {
                     if let Some(jh) = cold_handle {
                         let wait_start = std::time::Instant::now();
-                        let _ = tokio::time::timeout(Duration::from_secs(10), jh).await;
+                        let wait_secs = u64::from(rt_cfg.precompact_max_wait_secs);
+                        if wait_secs > 0 {
+                            let _ = tokio::time::timeout(Duration::from_secs(wait_secs), jh).await;
+                        }
                         if let Some(mut plan) =
                             self.evaluate_and_take_saved_sidecar(view, &rt_cfg, true)
                         {
