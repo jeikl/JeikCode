@@ -1,10 +1,10 @@
-//! `wait` — explicit sleep bridge for promoted foreground background tasks.
+//! `wait` — explicit sleep bridge for monitored background tasks.
 //!
 //! A successful `wait` call tells the kernel to end the current turn with
 //! `StopReason::Stopped`; the runtime's existing `held_turn` gate then suspends
-//! the turn until the next status/completion interrupt wakes it. Only
-//! `PromotedForeground` and `UserHandoff` tasks qualify — detached services
-//! started with `run_mode="service"` are intentionally filtered out.
+//! the turn until the next status/completion interrupt wakes it. `PromotedForeground`,
+//! `UserHandoff`, and persistent PTY tasks qualify; non-PTY `DetachedService`
+//! tasks remain intentionally excluded.
 
 use async_trait::async_trait;
 use jeikcode_kernel::tool::{RiskLevel, TaskKind, Tool, ToolContext, ToolResult};
@@ -77,11 +77,11 @@ impl Tool for WaitTool {
             matches!(
                 task.kind,
                 TaskKind::PromotedForeground | TaskKind::UserHandoff
-            )
+            ) || task.pty
         });
         if !has_waitable {
             return err(
-                "No waitable background task is running (only one_shot promoted tasks or user handoff tasks can be waited on); cannot enter sleep.",
+                "No waitable background task is running (only one_shot promoted tasks, user handoff tasks, or PTY tasks can be waited on); cannot enter sleep.",
             );
         }
         ok("Slept successfully.")

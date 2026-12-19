@@ -32,6 +32,7 @@ impl TaskCtlTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TaskCtlArgs {
     action: String,
     #[serde(default)]
@@ -44,8 +45,6 @@ struct TaskCtlArgs {
     since: Option<u64>,
     #[serde(default)]
     max_bytes: Option<usize>,
-    #[serde(default)]
-    yield_time_ms: Option<u64>,
 }
 
 #[async_trait]
@@ -55,7 +54,7 @@ impl Tool for TaskCtlTool {
     }
 
     fn description(&self) -> &str {
-        "Manage running background bash tasks: 'list' active tasks, 'kill' an agent-owned task; 'write_stdin' and 'output' require persistent PTY tasks (pty=true); 'wait' waits for PTY output/exit or bounded completion for non-PTY promoted_foreground/user_handoff tasks."
+        "Manage running background bash tasks: 'list' active tasks, 'kill' an agent-owned task; 'write_stdin' and 'output' require persistent PTY tasks (pty=true)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -64,8 +63,8 @@ impl Tool for TaskCtlTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "kill", "write_stdin", "output", "wait"],
-                    "description": "'list', 'kill', 'write_stdin' (PTY input), 'output' (incremental PTY output), or 'wait' (PTY output/exit, or bounded completion wait for non-PTY waitable tasks)."
+                    "enum": ["list", "kill", "write_stdin", "output"],
+                    "description": "'list', 'kill', 'write_stdin' (PTY input), or 'output' (incremental PTY output)."
                 },
                 "task_id": {
                     "type": "string",
@@ -81,15 +80,11 @@ impl Tool for TaskCtlTool {
                 },
                 "since": {
                     "type": "integer",
-                    "description": "Output byte cursor from a previous response. For write_stdin/wait, omitting starts at the current end; for output, omitting reads from the retained buffer start."
+                    "description": "Output byte cursor from a previous response. For write_stdin, omitting starts at the current end; for output, omitting reads from the retained buffer start."
                 },
                 "max_bytes": {
                     "type": "integer",
                     "description": "Maximum bytes of PTY output to return (default 65536)."
-                },
-                "yield_time_ms": {
-                    "type": "integer",
-                    "description": "Wait up to this many milliseconds for new PTY output or exit (or task completion for non-PTY wait) before returning."
                 }
             },
             "required": ["action"]
@@ -110,7 +105,7 @@ impl Tool for TaskCtlTool {
             Ok(a) => a,
             Err(e) => {
                 return err(format!(
-                    "task_ctl: invalid arguments: {e}. Expected {{\"action\":\"list|kill|write_stdin|output|wait\",\"task_id\":\"...\"}}."
+                    "task_ctl: invalid arguments: {e}. Expected {{\"action\":\"list|kill|write_stdin|output\",\"task_id\":\"...\"}}."
                 ))
             }
         };
@@ -140,14 +135,7 @@ impl Tool for TaskCtlTool {
                 let Some(data) = a.data.as_deref() else {
                     return err("task_ctl: 'data' is required for action='write_stdin'.");
                 };
-                execute_write_stdin(
-                    tid,
-                    data,
-                    a.since,
-                    a.max_bytes,
-                    a.yield_time_ms,
-                )
-                .await
+                execute_write_stdin(tid, data, a.since, a.max_bytes).await
             }
             "output" => {
                 let Some(tid) = a
@@ -158,29 +146,10 @@ impl Tool for TaskCtlTool {
                 else {
                     return err("task_ctl: 'task_id' is required for action='output'.");
                 };
-                execute_output(tid, a.since, a.max_bytes, a.yield_time_ms).await
-            }
-            "wait" => {
-                let Some(tid) = a
-                    .task_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return err("task_ctl: 'task_id' is required for action='wait'.");
-                };
-                execute_wait(
-                    runtime.as_ref(),
-                    tid,
-                    a.since,
-                    a.max_bytes,
-                    a.yield_time_ms,
-                    &ctx.cancel,
-                )
-                .await
+                execute_output(tid, a.since, a.max_bytes).await
             }
             other => err(format!(
-                "task_ctl: unknown action `{other}`. Expected one of: list, kill, write_stdin, output, wait."
+                "task_ctl: unknown action `{other}`. Expected one of: list, kill, write_stdin, output."
             )),
         }
     }
@@ -211,7 +180,9 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
         } else {
             "agent"
         };
-        let waitable = if matches!(t.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff) {
+        let waitable = if matches!(t.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff)
+            || t.pty
+        {
             "yes"
         } else {
             "no"
@@ -317,7 +288,6 @@ async fn execute_write_stdin(
     data: &str,
     since: Option<u64>,
     max_bytes: Option<usize>,
-    yield_time_ms: Option<u64>,
 ) -> ToolResult {
     let session = match pty_task_or_error(task_id) {
         Ok(session) => session,
@@ -327,36 +297,6 @@ async fn execute_write_stdin(
     if let Err(error) = session.write_stdin_agent(data) {
         return err(format!("task_ctl: {error}"));
     }
-    let wait_ms = yield_time_ms.unwrap_or(250).min(30_000);
-    if wait_ms > 0 {
-        // PTY echo often arrives before the command's response. Wait for output
-        // to go quiet (or for exit/timeout) so one write_stdin sees the full response.
-        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
-        let mut last_end = session.output_end_offset();
-        let mut quiet_since = std::time::Instant::now();
-        loop {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let end = session.output_end_offset();
-            if end != last_end {
-                last_end = end;
-                quiet_since = now;
-            }
-            if end > start && quiet_since.elapsed() >= Duration::from_millis(120) {
-                break;
-            }
-            if !matches!(
-                session.exit_state(),
-                crate::tools::bash_pty::PtyExitState::Running
-            ) && quiet_since.elapsed() >= Duration::from_millis(40)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
     let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
     ok(render_pty_slice(task_id, &session, slice))
 }
@@ -365,76 +305,14 @@ async fn execute_output(
     task_id: &str,
     since: Option<u64>,
     max_bytes: Option<usize>,
-    yield_time_ms: Option<u64>,
 ) -> ToolResult {
     let session = match pty_task_or_error(task_id) {
         Ok(session) => session,
         Err(result) => return result,
     };
     let start = since.unwrap_or(session.output_since(None, 0).start_offset);
-    let wait_ms = yield_time_ms.unwrap_or(0).min(30_000);
-    if wait_ms > 0 && session.output_end_offset() <= start {
-        session.wait_for_update(start, wait_ms).await;
-    }
     let slice = session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
     ok(render_pty_slice(task_id, &session, slice))
-}
-
-async fn execute_wait(
-    runtime: &BashRuntimeState,
-    task_id: &str,
-    since: Option<u64>,
-    max_bytes: Option<usize>,
-    yield_time_ms: Option<u64>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> ToolResult {
-    let wait_ms = yield_time_ms.unwrap_or(5_000).min(60_000);
-    if let Some(session) = crate::tools::bash_pty::lookup(task_id) {
-        let start = since.unwrap_or_else(|| session.output_end_offset());
-        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
-        loop {
-            if !matches!(
-                session.exit_state(),
-                crate::tools::bash_pty::PtyExitState::Running
-            ) || session.output_end_offset() > start
-            {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let step = remaining.as_millis().min(200) as u64;
-            session.wait_for_update(start, step.max(1)).await;
-        }
-        let slice =
-            session.output_since(Some(start), max_bytes.unwrap_or(65_536).clamp(1, 262_144));
-        return ok(render_pty_slice(task_id, &session, slice));
-    }
-    let Some(entry) = runtime.find_live_bash_by_task_id(task_id) else {
-        return err(format!(
-            "task_ctl: no active task found with task_id `{task_id}`. Run task_ctl(action=\"list\") to inspect active tasks."
-        ));
-    };
-    match entry.background_kind() {
-        Some(TaskKind::PromotedForeground | TaskKind::UserHandoff) => {}
-        Some(TaskKind::DetachedService) => {
-            return err(format!(
-                "task_ctl: task `{task_id}` is a detached service and is not waitable; only promoted_foreground and user_handoff tasks support wait."
-            ));
-        }
-        None => return err(format!("task_ctl: task `{task_id}` is not in background.")),
-    }
-    let mut terminal_rx = entry.subscribe_terminal();
-    if let Some(outcome) =
-        wait_for_terminal(&mut terminal_rx, Duration::from_millis(wait_ms), cancel).await
-    {
-        return ok(format_stopped(task_id, &outcome.reason));
-    }
-    let log_path = entry.log_path().unwrap_or_default();
-    ok(format!(
-        "Task [{task_id}] is still running after waiting {wait_ms}ms (log: {log_path}). Use the wait tool when no other independent work remains, or inspect the log."
-    ))
 }
 
 fn format_stopped(task_id: &str, reason: &TaskExitReason) -> String {
@@ -606,58 +484,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_ctl_wait_supports_non_pty_waitable_tasks() {
+    async fn task_ctl_rejects_removed_wait_action_and_yield_timeout() {
         let rt = Arc::new(BashRuntimeState::new());
-        let promoted = seed_task(&rt, "job_promoted_wait", TaskKind::PromotedForeground);
-        let handoff = seed_task(&rt, "job_handoff_wait", TaskKind::UserHandoff);
-        let _detached = seed_task(&rt, "job_service_wait", TaskKind::DetachedService);
+        seed_task(&rt, "job_promoted_wait", TaskKind::PromotedForeground);
         let tool = TaskCtlTool::with_runtime_state(Arc::clone(&rt));
 
-        let running = tool
+        let removed = tool
             .execute(
-                r#"{"action":"wait","task_id":"job_promoted_wait","yield_time_ms":0}"#,
+                r#"{"action":"wait","task_id":"job_promoted_wait"}"#,
                 &dummy_ctx(),
             )
             .await;
-        assert!(!running.is_error, "{}", running.content);
-        assert!(
-            running.content.contains("still running"),
-            "{}",
-            running.content
-        );
+        assert!(removed.is_error);
+        assert!(removed.content.contains("unknown action"));
+        assert!(removed.content.contains("output"));
 
-        promoted.publish_terminal(TaskExitReason::NormalExit { code: 0 }, 2);
-        let done = tool
-            .execute(
-                r#"{"action":"wait","task_id":"job_promoted_wait","yield_time_ms":1000}"#,
-                &dummy_ctx(),
-            )
-            .await;
-        assert!(!done.is_error, "{}", done.content);
-        assert!(done.content.contains("exit code 0"), "{}", done.content);
+        let schema = tool.parameters_schema();
+        let actions = schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum");
+        assert!(!actions.iter().any(|v| v == "wait"));
+        assert!(schema["properties"].get("yield_time_ms").is_none());
 
-        handoff.publish_terminal(TaskExitReason::InternalUserStop, 3);
-        let handoff_done = tool
+        let with_timeout = tool
             .execute(
-                r#"{"action":"wait","task_id":"job_handoff_wait","yield_time_ms":1000}"#,
+                r#"{"action":"list","yield_time_ms":30000}"#,
                 &dummy_ctx(),
             )
             .await;
-        assert!(!handoff_done.is_error, "{}", handoff_done.content);
-        assert!(
-            handoff_done.content.contains("stopped by user"),
-            "{}",
-            handoff_done.content
-        );
-
-        let detached = tool
-            .execute(
-                r#"{"action":"wait","task_id":"job_service_wait","yield_time_ms":0}"#,
-                &dummy_ctx(),
-            )
-            .await;
-        assert!(detached.is_error);
-        assert!(detached.content.contains("not waitable"));
+        assert!(with_timeout.is_error);
+        assert!(with_timeout.content.contains("invalid arguments"));
     }
 
     #[tokio::test(start_paused = true)]

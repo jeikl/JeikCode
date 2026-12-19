@@ -7474,7 +7474,6 @@ fn cap_pulse_summary_bytes(mut summary: String, max_bytes: usize) -> String {
 
 fn format_pulse_progress_summary(
     task_id: &str,
-    command: &str,
     elapsed_secs: u64,
     pid: u32,
     log_path: Option<&str>,
@@ -7491,17 +7490,17 @@ fn format_pulse_progress_summary(
         .unwrap_or_default();
     let progress_summary = if delta_count == 0 {
         format!(
-            "Task [{task_id}] `{command}` running {elapsed_str} (PID {pid}), 0 new log lines (total lines {total_lines}){vitals_suffix}."
+            "Task [{task_id}] running {elapsed_str} (PID {pid}), 0 new log lines (total lines {total_lines}){vitals_suffix}."
         )
     } else {
         format!(
-            "Task [{task_id}] `{command}` running {elapsed_str} (PID {pid}), {delta_count} new log lines (lines {}..{}){vitals_suffix}.",
+            "Task [{task_id}] running {elapsed_str} (PID {pid}), {delta_count} new log lines (lines {}..{}){vitals_suffix}.",
             prev_line.saturating_add(1).min(total_lines),
             total_lines
         )
     };
     let mut summary = format!(
-        "- Task [{task_id}] `{command}` | PID {pid} | Elapsed {elapsed_str} | Log: `{log_display}`\n"
+        "- Task [{task_id}] | PID {pid} | Elapsed {elapsed_str} | Log: `{log_display}`\n"
     );
     if let Some(v) = vitals {
         summary.push_str(&format!("  - Process Vitals: {}\n", format_vitals_line(v)));
@@ -7544,7 +7543,6 @@ mod pulse_summary_tests {
             .collect();
         let (_, summary) = format_pulse_progress_summary(
             "job_a",
-            "cargo test",
             120,
             42,
             Some("/tmp/job_a.log"),
@@ -7564,7 +7562,6 @@ mod pulse_summary_tests {
         let tail = vec!["new line".to_string()];
         let (progress, summary) = format_pulse_progress_summary(
             "job_a",
-            "cargo test",
             120,
             42,
             None,
@@ -7672,9 +7669,8 @@ fn spawn_pulse_scheduler(
                         let tail = live.as_ref().map(|l| l.tail_logs(8)).unwrap_or_default();
                         let remaining = t.hard_limit_secs.saturating_sub(elapsed);
                         let mut summary = format!(
-                            "- Task [{}] `{}` | PID {} | Elapsed {} | Remaining before hard timeout ({}): {}\n  - Log: `{}`",
+                            "- Task [{}] | PID {} | Elapsed {} | Remaining before hard timeout ({}): {}\n  - Log: `{}`",
                             t.task_id,
-                            t.command,
                             t.pid,
                             format_duration_compact(elapsed),
                             format_duration_compact(t.hard_limit_secs),
@@ -7692,6 +7688,7 @@ fn spawn_pulse_scheduler(
                         pending_batch.push(InterruptEvent {
                             task_id: t.task_id.clone(),
                             kind: t.kind,
+                            pty: t.pty,
                             event_kind: SystemEventKind::HardTimeoutWarning,
                             command: t.command.clone(),
                             exit_code: None,
@@ -7747,25 +7744,41 @@ async fn sample_progress_pulse_events(
                 .as_ref()
                 .and_then(|l| l.log_path())
                 .or_else(|| t.log_path.clone());
-            let (prev_line, total_lines, tail) = live
-                .as_ref()
-                .map(|l| l.delta_tail_since_last_report(PULSE_TAIL_LINES))
-                .unwrap_or((0, 0, Vec::new()));
             let vitals = bash_rt.sample_pulse_vitals(&t.task_id).await;
-            let (progress_summary, summary_text) = format_pulse_progress_summary(
-                &t.task_id,
-                &t.command,
-                elapsed,
-                t.pid,
-                log_path.as_deref(),
-                prev_line,
-                total_lines,
-                &tail,
-                vitals.as_ref(),
-            );
+            let pty_summary = jeikcode_capabilities::tools::bash_pty::lookup(&t.task_id)
+                .and_then(|_| {
+                    let vitals_line = vitals.as_ref().map(format_vitals_line);
+                    bash_rt.sample_pty_progress_summary(
+                        &t.task_id,
+                        t.kind,
+                        elapsed,
+                        t.pid,
+                        log_path.as_deref(),
+                        vitals_line.as_deref(),
+                    )
+                });
+            let (progress_summary, summary_text) = if let Some(pty) = pty_summary {
+                pty
+            } else {
+                let (prev_line, total_lines, tail) = live
+                    .as_ref()
+                    .map(|l| l.delta_tail_since_last_report(PULSE_TAIL_LINES))
+                    .unwrap_or((0, 0, Vec::new()));
+                format_pulse_progress_summary(
+                    &t.task_id,
+                    elapsed,
+                    t.pid,
+                    log_path.as_deref(),
+                    prev_line,
+                    total_lines,
+                    &tail,
+                    vitals.as_ref(),
+                )
+            };
             let ev = InterruptEvent {
                 task_id: t.task_id.clone(),
                 kind: t.kind,
+                pty: t.pty,
                 event_kind: SystemEventKind::ProgressPulse,
                 command: t.command.clone(),
                 exit_code: None,
@@ -9262,6 +9275,7 @@ mod tests {
             InterruptEvent {
                 task_id: "job_h_ok".into(),
                 kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
+                pty: false,
                 event_kind: SystemEventKind::TaskCompleted,
                 command: "installer-a".into(),
                 exit_code: Some(0),
@@ -9275,6 +9289,7 @@ mod tests {
             InterruptEvent {
                 task_id: "job_h_fail".into(),
                 kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
+                pty: false,
                 event_kind: SystemEventKind::TaskFailed,
                 command: "installer-b".into(),
                 exit_code: Some(1),
@@ -15929,6 +15944,7 @@ anchored summary
         jeikcode_kernel::task_coordinator::TrackedTaskEntry {
             task_id: task_id.into(),
             kind,
+            pty: false,
             state: jeikcode_kernel::task_coordinator::LiveState::Running,
             command: format!("cmd-{task_id}"),
             pid: 4242,
@@ -16009,6 +16025,7 @@ anchored summary
             .push_interrupt_blocking_gate(InterruptEvent {
                 task_id: "job_prom_b".into(),
                 kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                pty: false,
                 event_kind: SystemEventKind::TaskCompleted,
                 command: "cargo test".into(),
                 exit_code: Some(0),
@@ -16313,6 +16330,7 @@ anchored summary
             .push_interrupt_blocking_gate(InterruptEvent {
                 task_id: "job_conc_1".into(),
                 kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                pty: false,
                 event_kind: SystemEventKind::TaskFailed,
                 command: "sleep 600 # A".into(),
                 exit_code: Some(1),
@@ -16332,6 +16350,7 @@ anchored summary
                 .push_interrupt_blocking_gate(InterruptEvent {
                     task_id: "job_conc_2".into(),
                     kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                    pty: false,
                     event_kind: SystemEventKind::TaskCompleted,
                     command: "sleep 600 # B".into(),
                     exit_code: Some(0),
@@ -16601,6 +16620,7 @@ anchored summary
                 .push_interrupt_blocking_gate(InterruptEvent {
                     task_id: "job_held_coal".into(),
                     kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
+                    pty: false,
                     event_kind: SystemEventKind::TaskCompleted,
                     command: "sleep 300".into(),
                     exit_code: Some(0),

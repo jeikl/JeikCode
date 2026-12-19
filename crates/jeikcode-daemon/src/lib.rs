@@ -11499,7 +11499,7 @@ async fn post_session_task_input(
         )
             .into_response();
     }
-    match pty.write_stdin(&payload.data) {
+    match pty.write_stdin_user(&payload.data) {
         Ok(()) => Json(serde_json::json!({
             "ok": true,
             "task_id": trimmed,
@@ -41864,6 +41864,7 @@ mod adaptive_sentry_phase3_tests {
             tasks: vec![SystemEventTaskRef {
                 task_id: "job_p1".into(),
                 kind: TaskKind::PromotedForeground,
+                pty: false,
                 command: "cargo test".into(),
                 exit_code: Some(0),
                 duration_secs: 25,

@@ -451,8 +451,8 @@ pub fn format_closed_records_as_interrupt_events(
             rec.log_path.as_str()
         };
         let mut summary = format!(
-            "- Task [{}] `{}`: {} ({dur_str})\n  - Retained Log: `{log_display}`",
-            rec.task_id, rec.command, status_label
+            "- Task [{}]: {} ({dur_str})\n  - Retained Log: `{log_display}`",
+            rec.task_id, status_label
         );
         if let Some(code) = exit_code {
             summary.push_str(&format!("\n  - Exit Code: {code}"));
@@ -479,6 +479,7 @@ pub fn format_closed_records_as_interrupt_events(
         events.push(InterruptEvent {
             task_id: rec.task_id.clone(),
             kind: rec.kind,
+            pty: false,
             event_kind,
             command: rec.command.clone(),
             exit_code,

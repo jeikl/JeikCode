@@ -250,7 +250,7 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": ["one_shot", "service", "handoff"],
                     "default": "one_shot",
-                    "description": "Lifetime and ownership intent. 'one_shot' (default): for commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, is automatically moved to background after a while, sends progress/completion notifications, and can be waited/awakened. 'service': ONLY for true long-lived, agent-owned services (dev/mock servers, watchers, workers, daemons); never for builds or log streaming; returns a task id, stays alive, emits no progress pulses, is not waitable, and can be stopped with task_ctl kill. 'handoff': ONLY when a program/installer cannot be completed automatically through CLI/PTY/silent flags and requires manual user interaction/authorization (e.g. GUI installer wizard, UAC prompt, manual device confirmation), or when the user explicitly asks to take over; returns a task id, stays alive, user owns lifecycle, agent task_ctl kill is refused, completion-only wait and output inspection supported."
+                    "description": "Lifetime and ownership intent. 'one_shot' (default): for commands expected to finish, including long builds, compiles, tests, or continuously logging commands; runs foreground, is automatically moved to background after a while, sends progress/completion notifications, and can be waited/awakened. 'service': ONLY for true long-lived, agent-owned services (dev/mock servers, watchers, workers, daemons); never for builds or log streaming; returns a task id, stays alive, and can be stopped with task_ctl kill. 'handoff': ONLY when a program/installer cannot be completed automatically through CLI/PTY/silent flags and requires manual user interaction/authorization (e.g. GUI installer wizard, UAC prompt, manual device confirmation), or when the user explicitly asks to take over; returns a task id, stays alive, user owns lifecycle, agent task_ctl kill is refused, output inspection supported."
                 },
                 "settle_secs": {
                     "type": "integer",
@@ -495,6 +495,7 @@ impl Tool for BashTool {
                 a.settle_secs.unwrap_or(3),
                 builder,
                 ctx,
+                self.current_context_window(),
             )
             .await;
             return annotate(result);
@@ -854,6 +855,7 @@ impl Tool for BashTool {
                 coord.register_task(jeikcode_kernel::task_coordinator::TrackedTaskEntry {
                     task_id: task_id.clone(),
                     kind: spawn_kind,
+                    pty: false,
                     state: jeikcode_kernel::task_coordinator::LiveState::Running,
                     command: effective_command.clone(),
                     pid: pid_num,
@@ -931,29 +933,42 @@ impl Tool for BashTool {
             } else {
                 ""
             };
-            let log_info = format!("\nLog path: {bg_log_path_display}");
-            let guidance_note = if spawn_kind == TaskKind::UserHandoff {
-                format!(
-                    "\n\n[Note: This external program is handed off to the user (`run_mode=handoff`, `UserHandoff`). Agent `task_ctl kill` is disabled; the user owns its lifecycle. Exit results will be delivered once.]"
-                )
-            } else {
-                format!(
-                    "\n\n[Note: The process is a resident service (`run_mode=service`, `DetachedService`) that stays alive after this tool call. Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed.]"
-                )
-            };
+            let norm_log = bg_log_path_display.replace('\\', "/");
             let cancelled_note = if startup_observation_cancelled {
                 "\n\n[Note: the turn was cancelled while observing startup. The process was already \
                  spawned and remains detached; use the PID or task_id above to stop it.]"
             } else {
                 ""
             };
-            let start_label = if spawn_kind == TaskKind::UserHandoff {
-                "External program handed off to user (run_mode=handoff)."
+            let template = if spawn_kind == TaskKind::UserHandoff {
+                format!(
+                    "\n--------------------------------------------------------------------------------\n\
+                     [Process running in background (user-owned)]\n\
+                     Task ID: {task_id}\n\
+                     {pid_info}{port_info}{unverified_note}\n\
+                     Log Path: {norm_log}\n\
+                     Hard Limit: none\n\n\
+                     Scheduling:\n\
+                     - You may do other work now, or call `wait` when ready to suspend and wait for the user. Do not poll with `sleep`, repeated `read`, or `task_ctl(action=\"list\")`. The system will notify you automatically when the user finishes interacting or the external process exits.\n\n\
+                     Actions:\n\
+                     - This task is user-owned; agent `task_ctl(action=\"kill\", ...)` is disabled.\n\
+                     --------------------------------------------------------------------------------"
+                )
             } else {
-                "Service started (run_mode=service)."
+                format!(
+                    "\n--------------------------------------------------------------------------------\n\
+                     [Service running in background]\n\
+                     Task ID: {task_id}\n\
+                     {pid_info}{port_info}{unverified_note}\n\
+                     Log Path: {norm_log}\n\
+                     Hard Limit: none\n\n\
+                     Actions:\n\
+                     - Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop this service when no longer needed.\n\
+                     --------------------------------------------------------------------------------"
+                )
             };
             let mut result = ok(format!(
-                "{start_label}\nTask ID: {task_id}\nCommand: `{effective_command}`\n{pid_info}{port_info}{log_info}{unverified_note}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}{cancelled_note}{guidance_note}"
+                "{initial_output}{template}{cancelled_note}"
             ));
             result.background_meta = Some(ToolBackgroundMeta {
                 kind: spawn_kind,
@@ -1289,6 +1304,7 @@ impl Tool for BashTool {
                     coord.register_task(jeikcode_kernel::task_coordinator::TrackedTaskEntry {
                         task_id: task_id.clone(),
                         kind: TaskKind::PromotedForeground,
+                        pty: false,
                         state: jeikcode_kernel::task_coordinator::LiveState::Running,
                         command: effective_command.clone(),
                         pid: pid_num,
@@ -1798,11 +1814,13 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                     if let Some(event) = build_terminal_interrupt_event(
                         &bg_live.task_id,
                         task_kind,
+                        false,
                         &bg_live.command,
                         &reason,
                         duration_secs,
                         log_path,
                         &tail_lines,
+                        None,
                     ) {
                         coord.push_interrupt_blocking_gate(event).await;
                     }
@@ -1860,6 +1878,7 @@ async fn launch_pty_background(
     settle_secs: u64,
     builder: portable_pty::CommandBuilder,
     ctx: &ToolContext,
+    context_window: u32,
 ) -> ToolResult {
     let task_id = format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let started = Instant::now();
@@ -1912,6 +1931,7 @@ async fn launch_pty_background(
         coord.register_task(jeikcode_kernel::task_coordinator::TrackedTaskEntry {
             task_id: task_id.clone(),
             kind: task_kind,
+            pty: true,
             state: jeikcode_kernel::task_coordinator::LiveState::Running,
             command: command.clone(),
             pid,
@@ -1954,24 +1974,62 @@ async fn launch_pty_background(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let initial_output = session.output_since(None, 65536).data;
-    let (label, guidance) = if task_kind == TaskKind::UserHandoff {
-        (
-            "External program handed off to user (run_mode=handoff, pty=true).",
-            format!(
-                "[Note: This PTY is user-owned (`UserHandoff`); agent `task_ctl kill` is disabled. User can interact with it; use task_ctl(action=\"output\", task_id=\"{task_id}\") to observe incremental output, and task_ctl(action=\"wait\", task_id=\"{task_id}\") to wait for updates/exit.]"
-            ),
+    runtime.seed_pty_pulse_cursor(
+        &task_id,
+        session.output_end_offset(),
+        session.input_seq(),
+        session.input_totals().0,
+        session.input_totals().1,
+    );
+    let norm_log = log_path_display.replace('\\', "/");
+    let template = if task_kind == TaskKind::UserHandoff {
+        format!(
+            "\n--------------------------------------------------------------------------------\n\
+             [Process running in background (user-owned PTY)]\n\
+             Task ID: {task_id}\n\
+             PID: {pid}\n\
+             Log Path: {norm_log}\n\
+             Hard Limit: none\n\n\
+             Scheduling:\n\
+             - You may do other work now, or call `wait` when ready to suspend and wait for the user. Do not poll with `sleep`, repeated `read`, or `task_ctl(action=\"list\")`. The system will notify you automatically when user input completes or the external process exits.\n\n\
+             Actions:\n\
+             - This PTY is user-owned; agent `task_ctl(action=\"kill\", ...)` is disabled.\n\
+             - Read incremental output with `task_ctl(action=\"output\", task_id=\"{task_id}\", since=<cursor>)`.\n\
+             --------------------------------------------------------------------------------"
         )
     } else {
-        (
-            "PTY service started (run_mode=service, pty=true).",
-            format!(
-                "[Note: Persistent PTY task `{task_id}`. Use task_ctl(action=\"write_stdin\", task_id=\"{task_id}\", data=\"...\n\") to send input, task_ctl(action=\"output\", task_id=\"{task_id}\", since=<cursor>) for incremental output, or task_ctl(action=\"wait\", task_id=\"{task_id}\") to wait for exit/updates.]"
-            ),
+        format!(
+            "\n--------------------------------------------------------------------------------\n\
+             [Process running in background (PTY)]\n\
+             Task ID: {task_id}\n\
+             PID: {pid}\n\
+             Log Path: {norm_log}\n\
+             Hard Limit: none\n\n\
+             Scheduling:\n\
+             - Continue independent work, or call `wait` when ready; do not poll with `sleep`, repeated `read`, or `task_ctl(action=\"list\")`. The kernel monitors this process and notifies you automatically when input or output changes, or when it exits.\n\n\
+             Actions:\n\
+             - Send input with `task_ctl(action=\"write_stdin\", task_id=\"{task_id}\", data=\"...\")`.\n\
+             - Read incremental output with `task_ctl(action=\"output\", task_id=\"{task_id}\", since=<cursor>)`.\n\
+             - If the task looks stuck or in an infinite loop, call `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
+             --------------------------------------------------------------------------------"
         )
     };
-    let mut result = ok(format!(
-        "{label}\nTask ID: {task_id}\nPID: {pid}\nCommand: `{command}`\nLog path: {log_path_display}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}\n\n{guidance}"
-    ));
+    let budgets = crate::tools::output_artifact::adaptive_tool_output_budgets(context_window);
+    let sanitized = crate::tools::output_sanitizer::streamline_tool_output(
+        initial_output.trim(),
+        false,
+        None,
+    );
+    let body_budget = budgets
+        .terminal_fold_bytes
+        .saturating_sub(template.len().saturating_add(1024));
+    let cropped = crop_text_utf8_edges(&sanitized, body_budget);
+    let content = if cropped.is_empty() {
+        template.trim_start_matches('\n').to_string()
+    } else {
+        format!("{cropped}{template}")
+    };
+    let mut result = ok(content);
     result.background_meta = Some(ToolBackgroundMeta {
         kind: task_kind,
         task_id,
@@ -1990,17 +2048,79 @@ fn spawn_pty_monitor(
 ) {
     tokio::spawn(async move {
         let mut cursor = 0u64;
+        let is_handoff = live
+            .background_kind()
+            .is_some_and(|kind| kind == TaskKind::UserHandoff);
+        let mut seen_input_seq = session.input_seq();
+        let mut handoff_pending_since: Option<Instant> = None;
+        let mut handoff_output_changed_at = Instant::now();
         loop {
             if live.kill.is_cancelled() {
                 session.kill();
             }
             let slice = session.output_since(Some(cursor), 65536);
+            let mut output_changed = false;
             if !slice.data.is_empty() {
                 cursor = slice.cursor;
+                output_changed = true;
                 if let Some(writer) = bg_writer.as_mut() {
                     let _ = writer.append(&slice.data).await;
                 }
                 live.push_log_chunk(LogStream::Stdout, &slice.data);
+            }
+            if is_handoff {
+                let new_events = session.input_events_since(seen_input_seq);
+                let current_seq = session.input_seq();
+                if new_events.iter().any(|event| {
+                    event.source == crate::tools::bash_pty::PtyInputSource::User
+                }) {
+                    seen_input_seq = current_seq;
+                    handoff_pending_since = Some(Instant::now());
+                    handoff_output_changed_at = Instant::now();
+                } else if current_seq > seen_input_seq {
+                    seen_input_seq = current_seq;
+                }
+                if let Some(pending_since) = handoff_pending_since {
+                    if output_changed {
+                        handoff_output_changed_at = Instant::now();
+                    }
+                    let quiet = handoff_output_changed_at.elapsed() >= Duration::from_millis(240);
+                    let max_wait = pending_since.elapsed() >= Duration::from_millis(800);
+                    if quiet || max_wait {
+                        let task_kind = live.background_kind().unwrap_or(TaskKind::UserHandoff);
+                        let elapsed = live.started_at.elapsed().as_secs();
+                        let log_path = live.log_path();
+                        if let Some((progress_summary, summary_text)) = runtime
+                            .sample_pty_progress_summary(
+                                &live.task_id,
+                                task_kind,
+                                elapsed,
+                                live.pid,
+                                log_path.as_deref(),
+                                None,
+                            )
+                        {
+                            if let Some(coord) = runtime.coordinator() {
+                                let event = jeikcode_kernel::task_coordinator::InterruptEvent {
+                                    task_id: live.task_id.clone(),
+                                    kind: task_kind,
+                                    pty: true,
+                                    event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::ProgressPulse,
+                                    command: live.command.clone(),
+                                    exit_code: None,
+                                    duration_secs: elapsed,
+                                    log_path,
+                                    summary_text,
+                                    error_snippet: None,
+                                    progress_summary: Some(progress_summary),
+                                    is_terminal: false,
+                                };
+                                coord.push_interrupts_for_active_turn(vec![event]).await;
+                            }
+                        }
+                        handoff_pending_since = None;
+                    }
+                }
             }
             if matches!(
                 session.exit_state(),
@@ -2108,14 +2228,25 @@ fn spawn_pty_monitor(
             live.publish_terminal(reason.clone(), duration_secs);
             if claimed_coord && live_wakeup {
                 if let Some(ref coord) = coord_opt {
+                    let (agent_input, user_input) = session.input_totals();
+                    let final_state = match exit_code {
+                        Some(code) => format!("exited (code {code})"),
+                        None => "exited (code unknown)".to_string(),
+                    };
+                    let pty_detail = format!(
+                        "PTY Final State: {final_state} | Input totals: agent {agent_input} / user {user_input} bytes | Output total: {} bytes",
+                        session.output_end_offset()
+                    );
                     if let Some(event) = build_terminal_interrupt_event(
                         &live.task_id,
                         task_kind,
+                        true,
                         &live.command,
                         &reason,
                         duration_secs,
                         log_path,
                         &tail_lines,
+                        Some(&pty_detail),
                     ) {
                         coord.push_interrupt_blocking_gate(event).await;
                     }
@@ -2172,11 +2303,13 @@ fn record_closed_task_for_exit(
 fn build_terminal_interrupt_event(
     task_id: &str,
     kind: TaskKind,
+    pty: bool,
     command: &str,
     reason: &TaskExitReason,
     duration_secs: u64,
     log_path: Option<String>,
     tail_lines: &[String],
+    extra_detail: Option<&str>,
 ) -> Option<jeikcode_kernel::task_coordinator::InterruptEvent> {
     use jeikcode_kernel::task_coordinator::{
         format_duration_compact, InterruptEvent, SystemEventKind,
@@ -2185,6 +2318,9 @@ fn build_terminal_interrupt_event(
     let tail_joined = tail_lines.join("\n");
     let log_display = log_path.as_deref().unwrap_or("-");
     let dur_display = format_duration_compact(duration_secs);
+    let extra_line = extra_detail
+        .map(|detail| format!("\n  - {detail}"))
+        .unwrap_or_default();
     let (event_kind, exit_code, error_snippet, summary_text) = match reason {
         TaskExitReason::AgentStop => return None,
         TaskExitReason::NormalExit { code } => {
@@ -2198,7 +2334,7 @@ fn build_terminal_interrupt_event(
                 Some(*code),
                 None,
                 format!(
-                    "- Task [{task_id}] `{command}`: Completed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}{tail_block}"
+                    "- Task [{task_id}]: Completed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}{extra_line}{tail_block}"
                 ),
             )
         }
@@ -2219,7 +2355,7 @@ fn build_terminal_interrupt_event(
                 Some(*code),
                 snippet,
                 format!(
-                    "- Task [{task_id}] `{command}`: Failed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}{tail_block}{empty_note}"
+                    "- Task [{task_id}]: Failed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}{extra_line}{tail_block}{empty_note}"
                 ),
             )
         }
@@ -2234,7 +2370,7 @@ fn build_terminal_interrupt_event(
                 None,
                 None,
                 format!(
-                    "- Task [{task_id}] `{command}`: Manually Terminated by User (duration {dur_display})\n  - Log Path: {log_display}{tail_block}"
+                    "- Task [{task_id}]: Manually Terminated by User (duration {dur_display})\n  - Log Path: {log_display}{extra_line}{tail_block}"
                 ),
             )
         }
@@ -2245,7 +2381,7 @@ fn build_terminal_interrupt_event(
                 None,
                 snippet,
                 format!(
-                    "- Task [{task_id}] `{command}`: Killed at Hard Timeout (duration {dur_display})\n  - Log Path: {log_display}"
+                    "- Task [{task_id}]: Killed at Hard Timeout (duration {dur_display})\n  - Log Path: {log_display}{extra_line}"
                 ),
             )
         }
@@ -2266,7 +2402,7 @@ fn build_terminal_interrupt_event(
                 *code,
                 snippet,
                 format!(
-                    "- Task [{task_id}] `{command}`: Terminated Externally ({sig_str}, duration {dur_display})\n  - Log Path: {log_display}{tail_block}"
+                    "- Task [{task_id}]: Terminated Externally ({sig_str}, duration {dur_display})\n  - Log Path: {log_display}{extra_line}{tail_block}"
                 ),
             )
         }
@@ -2275,6 +2411,7 @@ fn build_terminal_interrupt_event(
     Some(InterruptEvent {
         task_id: task_id.to_string(),
         kind,
+        pty,
         event_kind,
         command: command.to_string(),
         exit_code,
@@ -2338,7 +2475,7 @@ fn crop_text_utf8_edges(text: &str, max_bytes: usize) -> String {
 
 /// 两段式窗口自适应 20s 升后台返回组装：先根据模型上下文计算 `body_budget` 裁压正文，再焊接紧凑英文调度尾巴，保证总字节严格 `< terminal_fold_bytes`。
 pub(crate) fn build_promoted_tool_output(
-    command: &str,
+    _command: &str,
     task_id: &str,
     pid_info: &str,
     log_path: &str,
@@ -2354,7 +2491,6 @@ pub(crate) fn build_promoted_tool_output(
         "\n--------------------------------------------------------------------------------\n\
          [Process promoted to background after {promote_secs}s foreground gate]\n\
          Task ID: {task_id}\n\
-         Command: `{command}`\n\
          {pid_info}\n\
          Log Path: {norm_log}\n\
          Hard Limit: {limit_mins} minutes ({hard_limit_secs}s)\n\n\
@@ -2431,7 +2567,7 @@ fn shell_tool_description(
              Without `pty=true` this shell has no keyboard: do not run interactive commands \
              (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`); use one-shot flags \
              (`--no-pager`, `-n`, `-c`, `--batch`). For interactive CLI programs, use `pty=true` with \
-             `run_mode=\"service\"` or `\"handoff\"`, then drive via `task_ctl write_stdin/output/wait`."
+             `run_mode=\"service\"` or `\"handoff\"`, then drive via `task_ctl write_stdin/output`."
         };
     }
     macro_rules! cmd_suffix {
@@ -7590,11 +7726,13 @@ mod tests {
         let ev = build_terminal_interrupt_event(
             "job_ok",
             TaskKind::PromotedForeground,
+            false,
             "cargo test",
             &TaskExitReason::NormalExit { code: 0 },
             12,
             Some("/tmp/job_ok.log".to_string()),
             &["line a".to_string(), "line b".to_string()],
+            None,
         )
         .expect("normal exit interrupt");
         assert_eq!(
@@ -7612,6 +7750,11 @@ mod tests {
             ev.summary_text
         );
         assert!(ev.summary_text.contains("line b"), "{}", ev.summary_text);
+        assert!(
+            !ev.summary_text.contains("cargo test"),
+            "background summary must not repeat the command: {}",
+            ev.summary_text
+        );
     }
 
     #[test]
@@ -7765,8 +7908,7 @@ mod tests {
         let res = tool.execute(&args, &ctx).await;
         assert!(!res.is_error, "pty service failed: {:?}", res.content);
         assert!(
-            res.content.contains("PTY service started")
-                || res.content.contains("External program handed off"),
+            res.content.contains("[Process running in background (PTY)]"),
             "content: {:?}",
             res.content
         );
@@ -7777,6 +7919,23 @@ mod tests {
             .map(str::trim)
             .expect("task id")
             .to_string();
+        let wait_tool = crate::tools::wait::WaitTool::with_runtime_state(Arc::clone(&runtime));
+        let slept = wait_tool.execute("{}", &ctx).await;
+        assert!(!slept.is_error, "wait must accept PTY tasks: {}", slept.content);
+        let pty_pulse = runtime
+            .sample_pty_progress_summary(
+                &task_id,
+                TaskKind::DetachedService,
+                1,
+                0,
+                Some("/tmp/pty.log"),
+                None,
+            )
+            .expect("pty pulse summary");
+        assert!(pty_pulse.1.contains("PTY State"));
+        assert!(pty_pulse.1.contains("Input Owner: agent"));
+        assert!(pty_pulse.1.contains("Output Since Last Check"));
+        assert!(!pty_pulse.1.contains("Command:"));
         let ctl = TaskCtlTool::with_runtime_state(Arc::clone(&runtime));
         let mut combined = String::new();
         for _ in 0..10 {
@@ -7785,8 +7944,7 @@ mod tests {
                     &serde_json::json!({
                         "action": "output",
                         "task_id": task_id,
-                        "since": 0,
-                        "yield_time_ms": 100
+                        "since": 0
                     })
                     .to_string(),
                     &ctx,
@@ -7933,8 +8091,7 @@ mod tests {
                         "action": "output",
                         "task_id": task_id,
                         "since": cursor,
-                        "max_bytes": 65536,
-                        "yield_time_ms": 300
+                        "max_bytes": 65536
                     })
                     .to_string(),
                     &ctx,
@@ -7954,6 +8111,7 @@ mod tests {
             if seen.contains("Name:") {
                 break;
             }
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
         assert!(seen.contains("PTY simulation ready"), "seen={seen:?}");
         assert!(seen.contains("tty=yes"), "PTY must be a real TTY: {seen:?}");
@@ -7965,30 +8123,46 @@ mod tests {
                     "action": "write_stdin",
                     "task_id": task_id,
                     "data": "Alice\n",
-                    "since": cursor,
-                    "yield_time_ms": 1000
+                    "since": cursor
                 })
                 .to_string(),
                 &ctx,
             )
             .await;
         assert!(!w1.is_error, "write_stdin 1 failed: {:?}", w1.content);
-        assert!(w1.content.contains("Hello, Alice!"), "w1={:?}", w1.content);
-        assert!(
-            w1.content.contains("Continue? [y/N]"),
-            "w1={:?}",
-            w1.content
-        );
-        cursor = w1
-            .content
-            .lines()
-            .next()
-            .and_then(|line| {
+        let mut w1_out = w1.content.clone();
+        for _ in 0..40 {
+            if w1_out.contains("Hello, Alice!") && w1_out.contains("Continue? [y/N]") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let out = ctl
+                .execute(
+                    &serde_json::json!({
+                        "action": "output",
+                        "task_id": task_id,
+                        "since": cursor
+                    })
+                    .to_string(),
+                    &ctx,
+                )
+                .await;
+            assert!(!out.is_error, "output failed: {:?}", out.content);
+            w1_out.push_str(&out.content);
+            if let Some(c) = out.content.lines().next().and_then(|line| {
                 line.split_whitespace()
                     .find_map(|p| p.strip_prefix("cursor="))
                     .and_then(|v| v.parse::<u64>().ok())
-            })
-            .unwrap_or(cursor);
+            }) {
+                cursor = c;
+            }
+        }
+        assert!(w1_out.contains("Hello, Alice!"), "w1={:?}", w1_out);
+        assert!(
+            w1_out.contains("Continue? [y/N]"),
+            "w1={:?}",
+            w1_out
+        );
 
         let w2 = ctl
             .execute(
@@ -7996,8 +8170,7 @@ mod tests {
                     "action": "write_stdin",
                     "task_id": task_id,
                     "data": "y\n",
-                    "since": cursor,
-                    "yield_time_ms": 2000
+                    "since": cursor
                 })
                 .to_string(),
                 &ctx,
@@ -8012,25 +8185,25 @@ mod tests {
         }) {
             cursor = c;
         }
-        for _ in 0..20 {
+        for _ in 0..40 {
             if final_out.contains("Done!") && final_out.contains("status=exited") {
                 break;
             }
-            let waited = ctl
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let out = ctl
                 .execute(
                     &serde_json::json!({
-                        "action": "wait",
+                        "action": "output",
                         "task_id": task_id,
-                        "since": cursor,
-                        "yield_time_ms": 500
+                        "since": cursor
                     })
                     .to_string(),
                     &ctx,
                 )
                 .await;
-            assert!(!waited.is_error, "wait failed: {:?}", waited.content);
-            final_out.push_str(&waited.content);
-            if let Some(c) = waited.content.lines().next().and_then(|line| {
+            assert!(!out.is_error, "output failed: {:?}", out.content);
+            final_out.push_str(&out.content);
+            if let Some(c) = out.content.lines().next().and_then(|line| {
                 line.split_whitespace()
                     .find_map(|p| p.strip_prefix("cursor="))
                     .and_then(|v| v.parse::<u64>().ok())
@@ -8084,18 +8257,17 @@ mod tests {
             res.content
         );
         assert!(
-            res.content.contains("Service started (run_mode=service)"),
+            res.content.contains("[Service running in background]"),
             "content: {:?}",
             res.content
         );
         assert!(
-            res.content.contains("Log path:"),
-            "must include Log path: {:?}",
+            res.content.contains("Log Path:"),
+            "must include Log Path: {:?}",
             res.content
         );
         assert!(
-            res.content.contains("DetachedService")
-                && res.content.contains("task_ctl(action=\"kill\""),
+            res.content.contains("task_ctl(action=\"kill\""),
             "detached note must keep the kill action and drop read polling guidance: {:?}",
             res.content
         );
@@ -8106,9 +8278,9 @@ mod tests {
             res.content
         );
 
-        let log_line = res.content.lines().find(|l| l.starts_with("Log path: "));
-        assert!(log_line.is_some(), "Log path line must be present");
-        let log_path_str = log_line.unwrap().trim_start_matches("Log path: ").trim();
+        let log_line = res.content.lines().find(|l| l.starts_with("Log Path: "));
+        assert!(log_line.is_some(), "Log Path line must be present");
+        let log_path_str = log_line.unwrap().trim_start_matches("Log Path: ").trim();
         let log_path = std::path::PathBuf::from(log_path_str);
         assert!(
             log_path.exists(),
@@ -8197,7 +8369,7 @@ mod tests {
             res.content
         );
         assert!(
-            res.content.contains("Service started (run_mode=service)")
+            res.content.contains("[Service running in background]")
                 && res.content.contains("remains detached"),
             "content: {}",
             res.content

@@ -13139,6 +13139,7 @@ mod phase2_scheduler_kernel_tests {
             tasks: vec![SystemEventTaskRef {
                 task_id: "job_k1".into(),
                 kind: TaskKind::PromotedForeground,
+                pty: false,
                 command: "cargo test".into(),
                 exit_code: Some(0),
                 duration_secs: 15,
@@ -13343,6 +13344,7 @@ mod phase2_scheduler_kernel_tests {
                         .push_interrupt_blocking_gate(InterruptEvent {
                             task_id: "job_mid".into(),
                             kind: TaskKind::PromotedForeground,
+                            pty: false,
                             event_kind: SystemEventKind::TaskCompleted,
                             command: "cargo check".into(),
                             exit_code: Some(0),
@@ -13475,6 +13477,7 @@ mod phase2_scheduler_kernel_tests {
                     tasks: vec![SystemEventTaskRef {
                         task_id: id.into(),
                         kind: TaskKind::PromotedForeground,
+                        pty: false,
                         command: format!("cmd-{id}"),
                         exit_code,
                         duration_secs: 45,
@@ -13658,6 +13661,7 @@ mod phase2_scheduler_kernel_tests {
         coord.register_task(crate::task_coordinator::TrackedTaskEntry {
             task_id: "job_no_reset".into(),
             kind: crate::tool::TaskKind::PromotedForeground,
+            pty: false,
             state: crate::task_coordinator::LiveState::Running,
             command: "sleep 300".into(),
             pid: 999,
@@ -13748,6 +13752,7 @@ mod phase2_scheduler_kernel_tests {
             .push_interrupt_blocking_gate(InterruptEvent {
                 task_id: "job_late".into(),
                 kind: TaskKind::DetachedService,
+                pty: false,
                 event_kind: SystemEventKind::TaskCompleted,
                 command: "echo done".into(),
                 exit_code: Some(0),

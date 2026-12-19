@@ -278,6 +278,18 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Clone, Copy, Default)]
+struct PtyPulseCursor {
+    output_offset: u64,
+    input_seq: u64,
+    agent_input: u64,
+    user_input: u64,
+}
+
+const PTY_OUTPUT_EXCERPT_BYTES: usize = 1200;
+const PTY_INPUT_PREVIEW_MAX_EVENTS: usize = 4;
+const PTY_PULSE_SUMMARY_MAX_BYTES: usize = 4096;
+
 /// Mutable bash runtime state owned by one CodingRuntime (or isolated child subagent).
 #[derive(Default)]
 pub struct BashRuntimeState {
@@ -292,6 +304,8 @@ pub struct BashRuntimeState {
     windows_jobs: Mutex<HashMap<u32, Weak<crate::process_utils::JobHandle>>>,
     /// 上一次巡检/提升记录的累积 `(cpu_units, io_bytes)` 基线（按 `task_id` 索引），用于计算整段周期增量。
     last_pulse_totals: Mutex<HashMap<String, (u64, u64)>>,
+    /// Per-PTY pulse cursor: last output offset, input event seq, and input byte totals.
+    pty_pulse_cursors: Mutex<HashMap<String, PtyPulseCursor>>,
     /// 子 Agent 受限隔离标记：结构上禁止写入 `session_state_index` 或升入父级后台托管。
     child_isolated: bool,
 }
@@ -361,6 +375,7 @@ impl BashRuntimeState {
             #[cfg(windows)]
             windows_jobs: Mutex::new(HashMap::new()),
             last_pulse_totals: Mutex::new(HashMap::new()),
+            pty_pulse_cursors: Mutex::new(HashMap::new()),
             child_isolated: true,
         }
     }
@@ -462,8 +477,13 @@ impl BashRuntimeState {
                 .last_pulse_totals
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut pty_cursors = self
+                .pty_pulse_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for tid in removed_ids {
                 totals.remove(&tid);
+                pty_cursors.remove(&tid);
             }
         }
         count
@@ -508,8 +528,13 @@ impl BashRuntimeState {
                 .last_pulse_totals
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut pty_cursors = self
+                .pty_pulse_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for tid in removed_ids {
                 totals.remove(&tid);
+                pty_cursors.remove(&tid);
             }
         }
     }
@@ -546,6 +571,217 @@ impl BashRuntimeState {
                 })
             })
             .collect()
+    }
+
+    pub fn seed_pty_pulse_cursor(
+        &self,
+        task_id: &str,
+        output_offset: u64,
+        input_seq: u64,
+        agent_input: u64,
+        user_input: u64,
+    ) {
+        self.pty_pulse_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                task_id.to_string(),
+                PtyPulseCursor {
+                    output_offset,
+                    input_seq,
+                    agent_input,
+                    user_input,
+                },
+            );
+    }
+
+    fn pty_pulse_delta(
+        &self,
+        task_id: &str,
+        output_end: u64,
+        input_seq: u64,
+        agent_total: u64,
+        user_total: u64,
+    ) -> (u64, u64, u64, u64, u64) {
+        let mut cursors = self
+            .pty_pulse_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = cursors.get(task_id).copied().unwrap_or(PtyPulseCursor {
+            output_offset: output_end,
+            input_seq,
+            agent_input: agent_total,
+            user_input: user_total,
+        });
+        let out_delta = output_end.saturating_sub(prev.output_offset);
+        let agent_delta = agent_total.saturating_sub(prev.agent_input);
+        let user_delta = user_total.saturating_sub(prev.user_input);
+        cursors.insert(
+            task_id.to_string(),
+            PtyPulseCursor {
+                output_offset: output_end,
+                input_seq,
+                agent_input: agent_total,
+                user_input: user_total,
+            },
+        );
+        (
+            prev.output_offset,
+            out_delta,
+            agent_delta,
+            user_delta,
+            prev.input_seq,
+        )
+    }
+
+    /// Build the model-facing PTY progress/update summary without repeating the command.
+    pub fn sample_pty_progress_summary(
+        &self,
+        task_id: &str,
+        kind: TaskKind,
+        elapsed_secs: u64,
+        pid: u32,
+        log_path: Option<&str>,
+        vitals_line: Option<&str>,
+    ) -> Option<(String, String)> {
+        let session = crate::tools::bash_pty::lookup(task_id)?;
+        let state = match session.exit_state() {
+            crate::tools::bash_pty::PtyExitState::Running => "running".to_string(),
+            crate::tools::bash_pty::PtyExitState::Exited { code: Some(code) } => {
+                format!("exited (code {code})")
+            }
+            crate::tools::bash_pty::PtyExitState::Exited { code: None } => {
+                "exited (code unknown)".to_string()
+            }
+        };
+        let takeover = session.user_input_takeover();
+        let user_owned = kind == TaskKind::UserHandoff || takeover;
+        let owner = if user_owned { "user" } else { "agent" };
+        let takeover_text = if user_owned { "yes" } else { "no" };
+        let output_end = session.output_end_offset();
+        let input_seq = session.input_seq();
+        let (agent_total, user_total) = session.input_totals();
+        let (prev_output, out_delta, agent_delta, user_delta, prev_input_seq) =
+            self.pty_pulse_delta(task_id, output_end, input_seq, agent_total, user_total);
+        let elapsed = jeikcode_kernel::task_coordinator::format_duration_compact(elapsed_secs);
+        let log_display = log_path.unwrap_or("(in-memory log only)");
+        let input_summary = match (agent_delta > 0, user_delta > 0) {
+            (false, false) => "no new input".to_string(),
+            (true, false) => format!("agent +{agent_delta} bytes input"),
+            (false, true) => format!("user +{user_delta} bytes input"),
+            (true, true) => {
+                format!("agent +{agent_delta} bytes, user +{user_delta} bytes input")
+            }
+        };
+        let output_summary = if out_delta == 0 {
+            format!("no new output (total {output_end} bytes)")
+        } else {
+            format!("+{out_delta} bytes output (total {output_end} bytes)")
+        };
+        let progress_summary = format!(
+            "Task [{task_id}] PTY {state} for {elapsed} (PID {pid}), input owner={owner}, {input_summary}, {output_summary}."
+        );
+        let mut summary = format!(
+            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n  - PTY State: {state} | Input Owner: {owner} (user takeover: {takeover_text})\n  - Input Since Last Check: agent +{agent_delta} bytes, user +{user_delta} bytes (totals: agent {agent_total} / user {user_total} bytes)\n"
+        );
+        let input_events = session.input_events_since(prev_input_seq);
+        if !input_events.is_empty() {
+            summary.push_str("  - Input Details:\n");
+            let start = input_events
+                .len()
+                .saturating_sub(PTY_INPUT_PREVIEW_MAX_EVENTS);
+            if start > 0 {
+                summary.push_str(&format!(
+                    "    - ... {} earlier input(s) omitted\n",
+                    start
+                ));
+            }
+            for event in &input_events[start..] {
+                let source = match event.source {
+                    crate::tools::bash_pty::PtyInputSource::Agent => "agent",
+                    crate::tools::bash_pty::PtyInputSource::User => "user",
+                };
+                match event.preview.as_deref() {
+                    Some(preview) => {
+                        summary.push_str(&format!(
+                            "    - {source} +{} bytes: `{preview}`\n",
+                            event.bytes
+                        ));
+                    }
+                    None => {
+                        summary.push_str(&format!(
+                            "    - {source} +{} bytes: <redacted>\n",
+                            event.bytes
+                        ));
+                    }
+                }
+            }
+        }
+        if out_delta == 0 {
+            summary.push_str(&format!(
+                "  - Output Since Last Check: no new output (total {output_end} bytes)\n"
+            ));
+        } else {
+            let excerpt_start = if out_delta > PTY_OUTPUT_EXCERPT_BYTES as u64 {
+                output_end.saturating_sub(PTY_OUTPUT_EXCERPT_BYTES as u64)
+            } else {
+                prev_output
+            };
+            let slice = session
+                .output_since(Some(excerpt_start), PTY_OUTPUT_EXCERPT_BYTES);
+            let truncated_note = if out_delta > PTY_OUTPUT_EXCERPT_BYTES as u64 {
+                format!(
+                    "; showing latest {PTY_OUTPUT_EXCERPT_BYTES} bytes, use task_ctl(action=\"output\", since={prev_output}) for the full range"
+                )
+            } else {
+                String::new()
+            };
+            summary.push_str(&format!(
+                "  - Output Since Last Check: +{out_delta} bytes (total {output_end} bytes{truncated_note}):\n"
+            ));
+            let trimmed = slice.data.trim_end_matches(['\r', '\n']);
+            if trimmed.trim().is_empty() {
+                summary.push_str("    (output contains only whitespace/control bytes)\n");
+            } else {
+                let lines: Vec<&str> = trimmed.lines().collect();
+                let line_start = lines.len().saturating_sub(12);
+                if line_start > 0 {
+                    summary.push_str(&format!(
+                        "    ... {} earlier line(s) omitted\n",
+                        line_start
+                    ));
+                }
+                for line in &lines[line_start..] {
+                    let clean = line.trim_end_matches('\r');
+                    let limited: String = if clean.chars().count() > 300 {
+                        let mut out: String = clean.chars().take(299).collect();
+                        out.push('…');
+                        out
+                    } else {
+                        clean.to_string()
+                    };
+                    summary.push_str("    ");
+                    summary.push_str(&limited);
+                    summary.push('\n');
+                }
+            }
+        }
+        if let Some(vitals) = vitals_line {
+            summary.push_str(&format!("  - Process Vitals: {vitals}\n"));
+        }
+        let mut summary = summary.trim_end().to_string();
+        if summary.len() > PTY_PULSE_SUMMARY_MAX_BYTES {
+            const MARKER: &str =
+                "\n  - [snapshot truncated to fit context budget; use task_ctl(action=\"output\", since=<cursor>) for full output]";
+            let budget = PTY_PULSE_SUMMARY_MAX_BYTES.saturating_sub(MARKER.len());
+            let mut cut = budget;
+            while cut > 0 && !summary.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            summary.truncate(cut);
+            summary.push_str(MARKER);
+        }
+        Some((progress_summary, summary))
     }
 
     pub fn get_background_logs(&self, pid: u32, lines: usize) -> Option<Vec<String>> {
@@ -853,7 +1089,7 @@ pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String
             "task `{target}` is controlled by AI; take over input before sending"
         ));
     }
-    pty.write_stdin(data)
+    pty.write_stdin_user(data)
 }
 
 /// Toggle user input takeover for a live PTY task (service) or keep a handoff

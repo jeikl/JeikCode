@@ -5,14 +5,14 @@
 //! after the initial Bash tool call returns so `task_ctl` can incrementally
 //! read output and send input (`write_stdin`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 const OUTPUT_MAX_BYTES: usize = 512 * 1024;
 const OUTPUT_KEEP_BYTES: usize = 256 * 1024;
@@ -30,6 +30,25 @@ pub struct PtyOutputSlice {
     pub start_offset: u64,
     pub reset: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyInputSource {
+    Agent,
+    User,
+}
+
+#[derive(Clone, Debug)]
+pub struct PtyInputEvent {
+    pub seq: u64,
+    pub source: PtyInputSource,
+    pub bytes: u64,
+    /// Escaped short preview; `None` when redacted as sensitive.
+    pub preview: Option<String>,
+}
+
+const INPUT_EVENTS_MAX: usize = 128;
+const INPUT_PREVIEW_MAX_CHARS: usize = 200;
+const SENSITIVE_OUTPUT_TAIL_BYTES: usize = 512;
 
 #[derive(Debug, Default)]
 struct OutputBuffer {
@@ -59,6 +78,17 @@ impl OutputBuffer {
 
     fn start_offset(&self) -> u64 {
         self.end_offset.saturating_sub(self.text.len() as u64)
+    }
+
+    fn tail(&self, max_bytes: usize) -> String {
+        if max_bytes == 0 || self.text.is_empty() {
+            return String::new();
+        }
+        let mut cut = self.text.len().saturating_sub(max_bytes);
+        while cut < self.text.len() && !self.text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        self.text[cut..].to_string()
     }
 
     fn slice_since(&self, since: Option<u64>, max_bytes: usize) -> PtyOutputSlice {
@@ -166,6 +196,104 @@ fn utf8_prefix_len(bytes: &[u8]) -> usize {
     }
 }
 
+fn escape_input_preview(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for ch in input.chars() {
+        if chars >= max_chars.saturating_sub(1) {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+        chars += 1;
+    }
+    out
+}
+
+fn looks_sensitive_input(input: &str, output_tail: &str) -> bool {
+    let out_lower = output_tail.to_ascii_lowercase();
+    const PROMPT_HINTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "pass code",
+        "secret",
+        "token",
+        "api key",
+        "api_key",
+        "apikey",
+        "credential",
+        "enter pin",
+        "pin:",
+        "verification code",
+        "one-time code",
+        "one time code",
+        "2fa",
+        "mfa",
+        "otp",
+        "auth code",
+        "sudo password",
+        "密码",
+        "口令",
+        "验证码",
+        "令牌",
+        "パスワード",
+        "暗証番号",
+        "トークン",
+        "비밀번호",
+        "토큰",
+    ];
+    if PROMPT_HINTS.iter().any(|hint| out_lower.contains(hint)) {
+        return true;
+    }
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const SENSITIVE_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+        "bearer ",
+        "client_secret",
+        "private_key",
+    ];
+    if SENSITIVE_KEYS.iter().any(|key| lower.contains(key)) {
+        return true;
+    }
+    if trimmed.starts_with("ghp_")
+        || trimmed.starts_with("github_pat_")
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("xox")
+        || trimmed.starts_with("AKIA")
+        || trimmed.starts_with("eyJ")
+        || lower.starts_with("bearer ")
+    {
+        return true;
+    }
+    if !trimmed.contains(char::is_whitespace)
+        && trimmed.len() >= 24
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-' | '.'))
+    {
+        return true;
+    }
+    false
+}
+
 struct SessionInner {
     task_id: String,
     pid: Option<u32>,
@@ -179,6 +307,10 @@ struct SessionInner {
     closed: AtomicBool,
     /// True after the user explicitly takes input control of an agent-owned PTY.
     user_input_takeover: AtomicBool,
+    agent_input_bytes: AtomicU64,
+    user_input_bytes: AtomicU64,
+    input_seq: AtomicU64,
+    input_events: Mutex<VecDeque<PtyInputEvent>>,
 }
 
 pub struct PtySession {
@@ -239,6 +371,28 @@ impl PtySession {
             .store(taken, Ordering::SeqCst);
     }
 
+    pub fn input_totals(&self) -> (u64, u64) {
+        (
+            self.inner.agent_input_bytes.load(Ordering::SeqCst),
+            self.inner.user_input_bytes.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn input_seq(&self) -> u64 {
+        self.inner.input_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn input_events_since(&self, seq: u64) -> Vec<PtyInputEvent> {
+        self.inner
+            .input_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|event| event.seq > seq)
+            .cloned()
+            .collect()
+    }
+
     /// Agent-side PTY input; paused while the user holds explicit input takeover.
     pub fn write_stdin_agent(&self, data: &str) -> Result<(), String> {
         if self.user_input_takeover() {
@@ -247,10 +401,23 @@ impl PtySession {
                     .to_string(),
             );
         }
-        self.write_stdin(data)
+        self.write_stdin_with_source(data, PtyInputSource::Agent)
+    }
+
+    /// User-side PTY input from WebUI/TUI/client surfaces.
+    pub fn write_stdin_user(&self, data: &str) -> Result<(), String> {
+        self.write_stdin_with_source(data, PtyInputSource::User)
     }
 
     pub fn write_stdin(&self, data: &str) -> Result<(), String> {
+        self.write_stdin_with_source(data, PtyInputSource::Agent)
+    }
+
+    fn write_stdin_with_source(
+        &self,
+        data: &str,
+        source: PtyInputSource,
+    ) -> Result<(), String> {
         if data.is_empty() {
             return Err("write_stdin: `data` must not be empty".to_string());
         }
@@ -258,6 +425,13 @@ impl PtySession {
             return Err("write_stdin: PTY process has already exited".to_string());
         }
         let formatted = data.replace("\r\n", "\r").replace('\n', "\r");
+        let context_tail = self
+            .inner
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tail(SENSITIVE_OUTPUT_TAIL_BYTES);
+        let sensitive = looks_sensitive_input(&formatted, &context_tail);
         let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let Some(writer) = writer.as_mut() else {
             return Err("write_stdin: PTY writer is closed".to_string());
@@ -265,7 +439,37 @@ impl PtySession {
         writer
             .write_all(formatted.as_bytes())
             .and_then(|_| writer.flush())
-            .map_err(|e| format!("write_stdin: write failed: {e}"))
+            .map_err(|e| format!("write_stdin: write failed: {e}"))?;
+        let bytes = formatted.len() as u64;
+        match source {
+            PtyInputSource::Agent => {
+                self.inner.agent_input_bytes.fetch_add(bytes, Ordering::SeqCst);
+            }
+            PtyInputSource::User => {
+                self.inner.user_input_bytes.fetch_add(bytes, Ordering::SeqCst);
+            }
+        }
+        let seq = self.inner.input_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let preview = if sensitive {
+            None
+        } else {
+            Some(escape_input_preview(&formatted, INPUT_PREVIEW_MAX_CHARS))
+        };
+        let mut events = self
+            .inner
+            .input_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        events.push_back(PtyInputEvent {
+            seq,
+            source,
+            bytes,
+            preview,
+        });
+        while events.len() > INPUT_EVENTS_MAX {
+            events.pop_front();
+        }
+        Ok(())
     }
 
     /// Wait until output grows beyond `from_end` or the process exits (bounded).
@@ -484,6 +688,10 @@ pub fn spawn_pty_builder(
         exit_rx,
         closed: AtomicBool::new(false),
         user_input_takeover: AtomicBool::new(false),
+        agent_input_bytes: AtomicU64::new(0),
+        user_input_bytes: AtomicU64::new(0),
+        input_seq: AtomicU64::new(0),
+        input_events: Mutex::new(VecDeque::new()),
     });
     let session = Arc::new(PtySession {
         inner: Arc::clone(&inner),
@@ -647,12 +855,19 @@ mod tests {
         let session = spawn_pty(spec).expect("spawn pty");
         tokio::time::sleep(Duration::from_millis(150)).await;
         session
-            .write_stdin("echo pty-input-ok\nexit\n")
+            .write_stdin_agent("echo pty-input-ok\nexit\n")
             .expect("write stdin");
         let state = session.wait_for_exit(5000).await;
         assert!(matches!(state, PtyExitState::Exited { .. }), "{state:?}");
         let out = wait_for_pty_output(&session, "pty-input-ok", 2000).await;
         assert!(out.data.contains("pty-input-ok"), "output={:?}", out.data);
+        let (agent_input, user_input) = session.input_totals();
+        assert!(agent_input > 0);
+        assert_eq!(user_input, 0);
+        assert!(session
+            .input_events_since(0)
+            .iter()
+            .all(|event| event.source == PtyInputSource::Agent));
         remove(&id);
     }
 
@@ -675,5 +890,25 @@ mod tests {
         let mut c = AnsiCleaner::default();
         let cleaned = c.clean("\x1b[31mred\x1b[0m \x1b]0;title\x07ok");
         assert_eq!(cleaned, "red ok");
+    }
+
+    #[test]
+    fn input_preview_escapes_enter_and_redacts_secrets() {
+        assert_eq!(escape_input_preview("y\r", 200), "y\\r");
+        assert!(!looks_sensitive_input("y\r", "Continue? [y/N]"));
+        assert!(!looks_sensitive_input("print(\"hi\")\r", ">>> "));
+        assert!(looks_sensitive_input("hunter2\r", "Password: "));
+        assert!(looks_sensitive_input("hunter2\r", "Password: \r\n"));
+        assert!(looks_sensitive_input(
+            "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+            ""
+        ));
+        assert!(looks_sensitive_input("export TOKEN=abc123", ""));
+        assert!(looks_sensitive_input(
+            "sk-1234567890abcdefghijklmnop",
+            ""
+        ));
+        assert!(looks_sensitive_input("y\r", "Enter verification code:"));
+        assert!(!looks_sensitive_input("yes\r", "Proceed? [y/N]"));
     }
 }
