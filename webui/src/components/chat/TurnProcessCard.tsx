@@ -27,6 +27,7 @@ import type { Lang, MsgKey } from '../../i18n';
 import {
   buildWaitGroups,
   classifyToolProcessCategory,
+  countWaitGroupCompletedEvents,
   latestActiveProcessItem,
   latestReasoningSingleLine,
   processItemMatchesSearch,
@@ -364,6 +365,10 @@ function WaitGroupView({
     [group.items, searchTrim],
   );
   const [open, setOpen] = useState(false);
+  const completedEventCount = useMemo(
+    () => countWaitGroupCompletedEvents(group.items),
+    [group.items],
+  );
   useEffect(() => {
     if (searchHit) setOpen(true);
   }, [searchHit]);
@@ -383,6 +388,16 @@ function WaitGroupView({
           <span class="wait-group-label notranslate" translate={false}>
             wait ×{group.waitCount}
           </span>
+          {completedEventCount > 0 && (
+            <span
+              class="tool-group-badge ev-completed"
+              title={t('systemEvent.header.taskCompleted')}
+              aria-label={t('systemEvent.header.taskCompleted')}
+            >
+              <CircleCheck size={11} strokeWidth={2.2} aria-hidden="true" />
+              <span class="notranslate" translate={false}>{completedEventCount}</span>
+            </span>
+          )}
           <span class={'process-group-chevron' + (open ? ' expanded' : '')} aria-hidden="true">
             <ChevronRight size={13.5} strokeWidth={1.9} />
           </span>

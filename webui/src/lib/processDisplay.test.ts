@@ -4,6 +4,7 @@ import type { CanvasRecord } from './canvas/records.ts';
 import {
   buildWaitGroups,
   classifyToolProcessCategory,
+  countWaitGroupCompletedEvents,
   latestActiveProcessItem,
   latestReasoningSingleLine,
   projectTimelineForKeyDetails,
@@ -108,6 +109,45 @@ test('buildWaitGroups folds repeated waits with interleaved thinking/events and 
   assert.equal(split.length, 1);
   assert.equal(split[0]!.waitCount, 2);
   assert.equal(split[0]!.endIndex, 2);
+});
+
+test('wait group green badge counts completed events without changing outer summary', () => {
+  const waitTool = (id: string) => ({
+    kind: 'tool' as const,
+    key: id,
+    origIdx: 0,
+    tool: { id, name: 'wait', args: '{}', status: 'done' as const },
+  });
+  const completedEvent = (id: string, taskId: string) => ({
+    kind: 'system_event' as const,
+    key: id,
+    origIdx: 0,
+    msg: {} as never,
+    text: '',
+    systemEvent: {
+      kind: 'task_completed' as const,
+      tasks: [
+        {
+          task_id: taskId,
+          kind: 'promoted_foreground' as const,
+          command: 'npm run build',
+          duration_secs: 23,
+          exit_code: 0,
+        },
+      ],
+    } as never,
+  });
+  const items = [
+    waitTool('w1'),
+    completedEvent('e1', 'job_1'),
+    waitTool('w2'),
+    completedEvent('e2', 'job_2'),
+  ];
+  const groups = buildWaitGroups(items);
+  assert.equal(groups.length, 1);
+  assert.equal(countWaitGroupCompletedEvents(groups[0]!.items), 2);
+  const outer = summarizeProcessItems(items);
+  assert.equal(outer.completedEventCount, 2);
 });
 
 test('multi-round tool calls before final answer merge into one collapsible Turn process group with diff stats', () => {

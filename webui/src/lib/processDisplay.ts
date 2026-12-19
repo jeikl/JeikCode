@@ -146,6 +146,19 @@ export function buildWaitGroups(items: ProcessItem[]): WaitGroupBlock[] {
   return groups;
 }
 
+/// Count green task-completed system events inside a wait-group body so the
+/// second-level `wait ×N` fold can display its own green badge without
+/// changing the outer process-group summary count.
+export function countWaitGroupCompletedEvents(items: ProcessItem[]): number {
+  let count = 0;
+  for (const item of items) {
+    if (item.kind === 'system_event' && item.systemEvent.kind === 'task_completed') {
+      count += Math.max(1, item.systemEvent.tasks.length);
+    }
+  }
+  return count;
+}
+
 export function processItemMatchesSearch(item: ProcessItem, searchTrim: string): boolean {
   if (!searchTrim) return false;
   if (item.kind === 'reasoning') return textMatchesSearch(item.text, searchTrim);
