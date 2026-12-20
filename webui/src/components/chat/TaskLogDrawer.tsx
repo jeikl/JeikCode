@@ -3,7 +3,6 @@ import { Check, Copy, ScrollText, X } from 'lucide-react';
 import {
   getSessionTaskLog,
   sendSessionTaskInput,
-  setSessionTaskInputOwner,
   TaskLogCleanedError,
 } from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
@@ -87,17 +86,6 @@ export function TaskLogPanelView({
       return () => window.clearTimeout(focusTimer);
     }
   }, [inputOwner, running, task.pty]);
-
-  const releaseInputOnEmptyBlur = () => {
-    if (task.kind === 'user_handoff' || inputOwner !== 'user' || !running) return;
-    if (userInput.trim().length > 0 || inputSending) return;
-    void setSessionTaskInputOwner(task.taskId, 'agent')
-      .then(() => {
-        setInputOwner('agent');
-        setInputError(null);
-      })
-      .catch(() => {});
-  };
 
   const submitUserInput = () => {
     const text = userInput;
@@ -485,7 +473,6 @@ export function TaskLogPanelView({
             onInput={(e) =>
               setUserInput((e.currentTarget as HTMLTextAreaElement).value)
             }
-            onBlur={releaseInputOnEmptyBlur}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                 e.preventDefault();

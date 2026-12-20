@@ -16034,6 +16034,74 @@ anchored summary
     }
 
     #[tokio::test]
+    async fn held_turn_auto_suspends_after_normal_completion_with_agent_pty() {
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, coord, _adapter) =
+            sentry_test_runtime().await;
+        let mut entry = tracked_entry(
+            "job_pty_normal_hold",
+            jeikcode_kernel::tool::TaskKind::DetachedService,
+        );
+        entry.pty = true;
+        coord.register_task(entry);
+
+        let receipt = handle
+            .submit(UserInput {
+                id: Some("root-msg-pty-normal".into()),
+                text: "run python".into(),
+                images: vec![],
+                display_text: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(receipt, SubmitReceipt::Started { .. }));
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::SendMessageWithId { message_id, .. })
+                if message_id == "root-msg-pty-normal"
+        ));
+
+        kernel_events
+            .send(AgentEvent::TurnComplete {
+                reason: StopReason::Stopped,
+            })
+            .unwrap();
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::Snapshot)
+        ));
+        kernel_events
+            .send(AgentEvent::Snapshot {
+                snapshot: SessionSnapshot::new(vec![Message::assistant("ready for input", vec![])]),
+            })
+            .unwrap();
+
+        let mut saw_sleep_enter = false;
+        let unexpected = tokio::time::timeout(std::time::Duration::from_millis(80), async {
+            loop {
+                match runtime_events.recv().await {
+                    Some(CodingRuntimeEvent::TurnSleepChanged { sleeping: true }) => {
+                        saw_sleep_enter = true;
+                    }
+                    Some(CodingRuntimeEvent::TurnFinished(c)) => break Some(c),
+                    Some(_) => {}
+                    None => break None,
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "agent-owned PTY must auto-enter held_turn instead of finishing"
+        );
+        assert!(
+            saw_sleep_enter,
+            "auto held_turn must emit TurnSleepChanged(true)"
+        );
+        assert!(coord.current_held_epoch().is_some());
+        coord.clear_held_turn_and_drain();
+    }
+
+    #[tokio::test]
     async fn held_turn_state_b_suspends_on_stopped_and_wakes_on_interrupt() {
         let (handle, mut kernel_commands, kernel_events, mut runtime_events, coord, _adapter) =
             sentry_test_runtime().await;
