@@ -291,10 +291,24 @@ impl JobHandle {
     /// Kill only known build/console helper processes in this Job (telemetry,
     /// debug-symbol servers, console hosts) while preserving real user descendants.
     pub fn terminate_background_helpers(&self) {
-        for pid in self.process_ids() {
-            if is_background_helper_process(pid) {
-                terminate_process_by_pid(pid);
+        let ids = self.process_ids();
+        let has_real_workload = ids.iter().any(|pid| !is_background_helper_process(*pid));
+        for pid in ids {
+            let Some(name) = process_image_name(pid) else {
+                continue;
+            };
+            if !is_background_helper_image_name(&name) {
+                continue;
             }
+            // The hidden console host is shared by every console child of this
+            // shell. Killing it while a real descendant is still attached makes
+            // Windows PowerShell fail in ConsoleControl with Win32Exception /
+            // 0xC0000142 popups. Let conhost exit naturally with its last client
+            // (or via TerminateJobObject when the job is actually being torn down).
+            if has_real_workload && is_console_host_image(&name) {
+                continue;
+            }
+            terminate_process_by_pid(pid);
         }
     }
 
@@ -333,12 +347,14 @@ impl JobHandle {
 /// command shell inside a Windows Job (e.g. MSVC `vctip.exe` telemetry or
 /// `mspdbsrv.exe`) and must not keep a background task marked running or
 /// survive as an orphan after normal command exit.
+pub fn is_console_host_image(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "conhost.exe" | "openconsole.exe")
+}
+
 pub fn is_background_helper_image_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "vctip.exe" | "mspdbsrv.exe" | "conhost.exe" | "openconsole.exe"
-    )
+    matches!(lower.as_str(), "vctip.exe" | "mspdbsrv.exe") || is_console_host_image(name)
 }
 
 #[cfg(target_os = "windows")]
@@ -377,8 +393,15 @@ pub fn is_background_helper_process(_pid: u32) -> bool {
 
 #[cfg(target_os = "windows")]
 fn terminate_process_by_pid(pid: u32) -> bool {
+    terminate_process_by_pid_and_wait(pid, 0)
+}
+
+#[cfg(target_os = "windows")]
+fn terminate_process_by_pid_and_wait(pid: u32, wait_ms: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_TERMINATE,
+    };
     if pid == 0 {
         return false;
     }
@@ -387,6 +410,11 @@ fn terminate_process_by_pid(pid: u32) -> bool {
         return false;
     }
     let ok = unsafe { TerminateProcess(handle, 1) };
+    if ok != 0 && wait_ms > 0 {
+        unsafe {
+            WaitForSingleObject(handle, wait_ms);
+        }
+    }
     unsafe { CloseHandle(handle) };
     ok != 0
 }
@@ -476,7 +504,28 @@ pub fn kill_windows_tree(job: &Option<JobHandle>, pid: Option<u32>) {
 #[cfg(target_os = "windows")]
 pub fn kill_windows_tree_ref(job: Option<&JobHandle>, pid: Option<u32>) {
     match job {
-        Some(job) => job.terminate(),
+        Some(job) => {
+            if let Some(root_pid) = pid {
+                // Terminate console/workload descendants before the root shell.
+                // Killing bash first tears down its hidden console; a PowerShell
+                // child still in ConsoleControl startup then aborts with
+                // Win32Exception / 0xC0000142 and raises a Windows error popup.
+                for member in job.process_ids() {
+                    if member == root_pid {
+                        continue;
+                    }
+                    let Some(name) = process_image_name(member) else {
+                        continue;
+                    };
+                    if is_console_host_image(&name) {
+                        continue;
+                    }
+                    terminate_process_by_pid_and_wait(member, 100);
+                }
+                terminate_process_by_pid_and_wait(root_pid, 100);
+            }
+            job.terminate();
+        }
         None => {
             if let Some(pid) = pid {
                 taskkill_tree(pid);
