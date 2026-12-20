@@ -1230,6 +1230,12 @@ impl Drop for HttpDisconnectGuard {
                     tokio::time::sleep(HTTP_DISCONNECT_CANCEL_GRACE).await;
                     if armed.load(Ordering::Acquire) {
                         if let Some((active_chats, op_id)) = operation {
+                            // A disconnected HTTP stream must not cancel a session that is
+                            // already sleeping in held_turn; background PTY/process work keeps
+                            // running for later reattach/stop.
+                            if active_chats.operation_held_turn_sleeping(&op_id).await {
+                                return;
+                            }
                             let _ = active_chats.stop_operation(&op_id).await;
                         } else {
                             cancel.cancel();

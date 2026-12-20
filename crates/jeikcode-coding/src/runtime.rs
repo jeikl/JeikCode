@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use jeikcode_capabilities::session::snapshot::SnapshotPersistenceStatus;
@@ -1436,6 +1436,7 @@ pub struct CodingRuntimeHandle {
     tx: mpsc::UnboundedSender<CodingRuntimeControl>,
     state: Arc<AtomicU64>,
     provider_unavailable_reason: Arc<AtomicU8>,
+    held_sleeping: Arc<AtomicBool>,
     terminal: watch::Receiver<Option<RuntimeExit>>,
     /// Stable identity for this concrete runtime owner. Generations are scoped to
     /// one owner and may restart when a runtime is replaced, so external
@@ -1491,6 +1492,11 @@ impl CodingRuntimeHandle {
     /// Current actor-owned lifecycle state projected for fast driver checks.
     pub fn status(&self) -> RuntimeStatus {
         runtime_status(self.state.load(Ordering::Acquire))
+    }
+
+    /// Whether the runtime is currently sleeping in `held_turn`.
+    pub fn is_held_turn_sleeping(&self) -> bool {
+        !self.is_stopped() && self.held_sleeping.load(Ordering::Acquire)
     }
 
     /// Current reason an `AwaitingProvider` runtime cannot accept turns.
@@ -2628,6 +2634,7 @@ pub struct CodingRuntimeControlReceiver {
     rx: mpsc::UnboundedReceiver<CodingRuntimeControl>,
     state: Arc<AtomicU64>,
     provider_unavailable_reason: Arc<AtomicU8>,
+    held_sleeping: Arc<AtomicBool>,
     terminal_tx: watch::Sender<Option<RuntimeExit>>,
 }
 
@@ -2833,12 +2840,14 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
     // this flag at spawn time when startup produced only a degraded placeholder.
     let state = Arc::new(AtomicU64::new(runtime_state(0, true)));
     let provider_unavailable_reason = Arc::new(AtomicU8::new(0));
+    let held_sleeping = Arc::new(AtomicBool::new(false));
     let instance_id: Arc<str> = Arc::from(uuid::Uuid::new_v4().simple().to_string());
     (
         CodingRuntimeHandle {
             tx,
             state: Arc::clone(&state),
             provider_unavailable_reason: Arc::clone(&provider_unavailable_reason),
+            held_sleeping: Arc::clone(&held_sleeping),
             terminal,
             instance_id,
         },
@@ -2846,6 +2855,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
             rx,
             state,
             provider_unavailable_reason,
+            held_sleeping,
             terminal_tx,
         },
     )
@@ -3212,6 +3222,7 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut next_controller_id = 0u64;
         let mut goal: Option<GoalState> = None;
         let mut held_turn = HeldTurnSlot::default();
+        held_turn.bind_sleeping_flag(Arc::clone(&controls.held_sleeping));
         let mut active_turn_root_message_id: Option<String> = None;
         let mut pulse_scheduler_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut next_turn_id = 0u64;
@@ -8906,9 +8917,14 @@ fn finish_stopped_native_turn(
 struct HeldTurnSlot {
     inner: Option<(u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats)>,
     sleeping: bool,
+    sleeping_flag: Option<Arc<AtomicBool>>,
 }
 
 impl HeldTurnSlot {
+    fn bind_sleeping_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.sleeping_flag = Some(flag);
+    }
+
     fn is_some(&self) -> bool {
         self.inner.is_some()
     }
@@ -8922,6 +8938,9 @@ impl HeldTurnSlot {
     }
 
     fn set_sleeping(&mut self, sleeping: bool, tx: &RuntimeEventEmitter) {
+        if let Some(flag) = &self.sleeping_flag {
+            flag.store(sleeping, Ordering::Release);
+        }
         if self.sleeping != sleeping {
             self.sleeping = sleeping;
             let _ = tx.send(CodingRuntimeEvent::TurnSleepChanged { sleeping });
@@ -16098,6 +16117,10 @@ anchored summary
             "auto held_turn must emit TurnSleepChanged(true)"
         );
         assert!(coord.current_held_epoch().is_some());
+        assert!(
+            handle.is_held_turn_sleeping(),
+            "runtime handle must expose held_turn sleeping state for disconnect/TTL guards"
+        );
         coord.clear_held_turn_and_drain();
     }
 

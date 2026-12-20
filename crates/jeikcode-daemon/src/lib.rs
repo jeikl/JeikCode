@@ -4904,6 +4904,17 @@ impl ActiveChatRegistry {
             .map(|operation| operation.stop_gate.clone())
     }
 
+    /// Whether the operation's runtime is currently sleeping in a held turn.
+    pub(crate) async fn operation_held_turn_sleeping(&self, operation_id: &str) -> bool {
+        let op_shard = active_chat_shard_idx(operation_id);
+        let handle = {
+            let ops = self.shards.operations[op_shard].read().await;
+            ops.get(operation_id)
+                .and_then(|operation| operation.runtime_handle.clone())
+        };
+        handle.is_some_and(|handle| handle.is_held_turn_sleeping())
+    }
+
     async fn admit_or_preempt(
         self,
         session_id: Option<String>,

@@ -139,7 +139,8 @@ pub enum LiveState {
 /// 统一停机作用域，取代旧版散落的裸杀函数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CancelScope {
-    /// 仅停止当前 Turn 的前台/20s 升级后台任务，严格豁免 `DetachedService`。
+    /// 仅停止当前 Turn 尚未提升的 `<20s` 前台命令；严格保留 `PromotedForeground`、
+    /// `DetachedService` 以及持久 PTY 进程（PTY 只能由 `SingleTask` 或 `AllSessionTasks` 终止）。
     TurnForegroundOnly,
     /// 会话删除、项目清理或显式全局关闭：连同常驻 `DetachedService` 一并停止。
     AllSessionTasks,

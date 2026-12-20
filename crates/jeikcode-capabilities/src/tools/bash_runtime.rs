@@ -1688,8 +1688,8 @@ mod tests {
         );
         let bg = make_task(
             2003,
-            "job_bg",
-            "python -m uvicorn main:app",
+            "job_pty",
+            "python -i -q",
             "s1",
             Some(TaskKind::DetachedService),
         );

@@ -2392,7 +2392,13 @@ async fn drive_prepared_chat_turn(
                                 let busy = reg
                                     .activity(&pump_session_id)
                                     .is_some_and(|activity| activity.is_busy());
-                                if !busy && matches!(phase, RuntimePhase::Ready) {
+                                let has_background_task = !jeikcode_capabilities::tools::bash_runtime::active_background_tasks_for_session(&pump_session_id).is_empty();
+                                let held_sleeping = handle.is_held_turn_sleeping();
+                                if !busy
+                                    && !held_sleeping
+                                    && !has_background_task
+                                    && matches!(phase, RuntimePhase::Ready)
+                                {
                                     tracing::info!(
                                         session_id = %pump_session_id,
                                         runtime_instance_id = %pump_instance_id,
