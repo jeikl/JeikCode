@@ -350,6 +350,7 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachTitle { id } => format!("タスク引継ぎ · {id}").into(),
         Msg::TasksAttachHint => "Enter 送信 · Esc 戻る（プロセスは継続実行）".into(),
         Msg::TasksAttachUnavailable => "端末入力は実行中の PTY タスクでのみ利用可能です".into(),
+        Msg::TasksPtyAgentControlled => "Agent がこの端末を引き受けています。Agent が入力を引き渡すまでお待ちください".into(),
         Msg::TasksAttachInputLabel => "入力".into(),
         Msg::TasksKillHint { id } => format!("もう一度 k を押して {id} を停止").into(),
         Msg::TasksKilled { id } => format!("{id} を停止しました").into(),

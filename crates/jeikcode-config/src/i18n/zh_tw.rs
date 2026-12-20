@@ -362,6 +362,7 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachTitle { id } => format!("任務接管 · {id}").into(),
         Msg::TasksAttachHint => "Enter 傳送 · Esc 返回（程序繼續執行）".into(),
         Msg::TasksAttachUnavailable => "僅執行中的 PTY 任務支援終端輸入".into(),
+        Msg::TasksPtyAgentControlled => "Agent 正在接管此終端，需等待 Agent 交接輸入".into(),
         Msg::TasksAttachInputLabel => "輸入".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 終止 {id}").into(),
         Msg::TasksKilled { id } => format!("已終止 {id}").into(),

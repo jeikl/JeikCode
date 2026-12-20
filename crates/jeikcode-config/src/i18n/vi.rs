@@ -1478,6 +1478,9 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::TasksAttachUnavailable => {
             "Chỉ tác vụ PTY đang chạy mới nhận nhập liệu".into()
         }
+        Msg::TasksPtyAgentControlled => {
+            "Agent đang tiếp quản terminal này; hãy đợi Agent bàn giao quyền nhập".into()
+        }
         Msg::TasksAttachInputLabel => "Nhập".into(),
         Msg::TasksKillHint { id } => format!("Nhấn k lần nữa để dừng {id}").into(),
         Msg::TasksKilled { id } => format!("Đã dừng {id}").into(),

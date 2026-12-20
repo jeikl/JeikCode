@@ -1518,6 +1518,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::TasksAttachTitle { id } => format!("任务接管 · {id}").into(),
         Msg::TasksAttachHint => "Enter 发送 · Esc 返回（进程继续运行）".into(),
         Msg::TasksAttachUnavailable => "仅运行中的 PTY 任务支持终端输入".into(),
+        Msg::TasksPtyAgentControlled => "Agent 正在接管此终端，需等待 Agent 交接输入".into(),
         Msg::TasksAttachInputLabel => "输入".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 终止 {id}").into(),
         Msg::TasksKilled { id } => format!("已终止 {id}").into(),

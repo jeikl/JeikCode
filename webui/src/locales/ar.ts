@@ -1833,11 +1833,11 @@ export const ar: Record<keyof typeof en, string> = {
   'tasks.ptySend': 'إرسال',
   'tasks.ptySending': 'جارٍ الإرسال...',
   'tasks.ptySendFailed': 'فشل الإرسال',
-  'tasks.ptyAiControl': 'الوكيل يتحكم',
+  'tasks.ptyAiControl': 'الوكيل يتولى هذا الطرفية؛ انتظر حتى يسلم الوكيل الإدخال إليك',
   'tasks.ptyTakeOver': 'استلام الإدخال',
   'tasks.ptyTakingOver': 'جارٍ الاستلام...',
   'tasks.ptyTakeoverFailed': 'فشل استلام الإدخال',
-  'tasks.ptyInputLocked': 'الوكيل يتحكم في PTY هذا؛ انقر على الفقاعة لاستلام الإدخال',
+  'tasks.ptyInputLocked': 'الوكيل يتولى هذا الطرفية؛ انتظر حتى يسلم الوكيل الإدخال إليك',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'النبضة التالية بعد {time}',

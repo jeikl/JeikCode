@@ -11543,6 +11543,16 @@ async fn post_session_task_input_owner(
         )
             .into_response();
     }
+    if owner == "user" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "user_takeover_requires_agent_handoff"
+            })),
+        )
+            .into_response();
+    }
     let Some((session_id, rt, _live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
         return (
             StatusCode::NOT_FOUND,

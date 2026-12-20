@@ -1833,11 +1833,11 @@ export const zhTw: Record<keyof typeof en, string> = {
   'tasks.ptySend': '傳送',
   'tasks.ptySending': '傳送中...',
   'tasks.ptySendFailed': '傳送失敗',
-  'tasks.ptyAiControl': 'Agent 接管中',
+  'tasks.ptyAiControl': 'Agent 正在接管此終端，需等待 Agent 交接輸入',
   'tasks.ptyTakeOver': '接管輸入',
   'tasks.ptyTakingOver': '接管中...',
   'tasks.ptyTakeoverFailed': '接管輸入失敗',
-  'tasks.ptyInputLocked': 'Agent 正在接管此 PTY，點擊「Agent 接管中」氣泡即可接管輸入',
+  'tasks.ptyInputLocked': 'Agent 正在接管此終端，需等待 Agent 交接輸入',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '下次脈衝 {time}',

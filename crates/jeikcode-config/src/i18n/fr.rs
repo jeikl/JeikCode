@@ -351,6 +351,7 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachTitle { id } => format!("Prise en main · {id}").into(),
         Msg::TasksAttachHint => "Enter envoyer · Esc retour (le processus continue)".into(),
         Msg::TasksAttachUnavailable => "La saisie terminal est disponible uniquement pour les tâches PTY en cours".into(),
+        Msg::TasksPtyAgentControlled => "L'agent prend le contrôle de ce terminal ; attendez que l'agent vous cède la saisie".into(),
         Msg::TasksAttachInputLabel => "Saisie".into(),
         Msg::TasksKillHint { id } => format!("Appuyez de nouveau sur k pour arrêter {id}").into(),
         Msg::TasksKilled { id } => format!("{id} arrêtée").into(),

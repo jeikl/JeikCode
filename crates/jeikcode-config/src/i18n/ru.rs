@@ -354,6 +354,7 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachTitle { id } => format!("Приём задачи · {id}").into(),
         Msg::TasksAttachHint => "Enter отправить · Esc назад (процесс продолжает работу)".into(),
         Msg::TasksAttachUnavailable => "Ввод в терминал доступен только для запущенных PTY-задач".into(),
+        Msg::TasksPtyAgentControlled => "Агент принимает этот терминал; дождитесь, пока агент передаст вам ввод".into(),
         Msg::TasksAttachInputLabel => "Ввод".into(),
         Msg::TasksKillHint { id } => format!("Нажмите k ещё раз, чтобы остановить {id}").into(),
         Msg::TasksKilled { id } => format!("Задача {id} остановлена").into(),

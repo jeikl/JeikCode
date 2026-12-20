@@ -29610,6 +29610,17 @@ button.prompt-tag-chip.is-copyable.is-copied {
   cursor: default;
   opacity: 0.72;
 }
+.task-log-input-owner-bubble.is-locked {
+  cursor: default;
+  pointer-events: none;
+  white-space: normal;
+  line-height: 1.35;
+  padding: 10px 14px;
+  box-shadow: 0 1px 2px rgba(146, 64, 14, 0.10);
+}
+.task-log-input-owner-bubble.is-locked .task-log-input-owner-dot {
+  animation: none;
+}
 .task-log-input-owner-text {
   letter-spacing: 0.01em;
 }

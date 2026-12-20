@@ -351,6 +351,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachTitle { id } => format!("Toma de tarea · {id}").into(),
         Msg::TasksAttachHint => "Enter enviar · Esc volver (el proceso sigue)".into(),
         Msg::TasksAttachUnavailable => "La entrada de terminal solo está disponible para tareas PTY en ejecución".into(),
+        Msg::TasksPtyAgentControlled => "El agente está tomando este terminal; espera a que el agente te ceda la entrada".into(),
         Msg::TasksAttachInputLabel => "Entrada".into(),
         Msg::TasksKillHint { id } => format!("Pulsa k de nuevo para detener {id}").into(),
         Msg::TasksKilled { id } => format!("{id} detenida").into(),

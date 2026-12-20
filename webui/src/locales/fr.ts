@@ -1833,11 +1833,11 @@ export const fr: Record<keyof typeof en, string> = {
   'tasks.ptySend': 'Envoyer',
   'tasks.ptySending': 'Envoi...',
   'tasks.ptySendFailed': 'Échec de l’envoi',
-  'tasks.ptyAiControl': 'Contrôlé par l’agent',
+  'tasks.ptyAiControl': 'L’agent prend le contrôle de ce terminal ; attendez que l’agent vous cède la saisie',
   'tasks.ptyTakeOver': 'Prendre la saisie',
   'tasks.ptyTakingOver': 'Prise de saisie...',
   'tasks.ptyTakeoverFailed': 'Échec de la prise de saisie',
-  'tasks.ptyInputLocked': 'L’agent contrôle ce PTY ; cliquez sur la bulle pour prendre la saisie',
+  'tasks.ptyInputLocked': 'L’agent prend le contrôle de ce terminal ; attendez que l’agent vous cède la saisie',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Prochain pulse dans {time}',

@@ -2158,6 +2158,14 @@ fn spawn_pty_monitor(
                                 coord.push_task_update(vec![event]).await;
                             }
                         }
+                        // User input is complete once the intermediate update is emitted;
+                        // return control to the agent automatically.
+                        if user_owned && !legacy_handoff {
+                            session.set_user_input_takeover(false);
+                            if let Some(coord) = runtime.coordinator() {
+                                coord.set_pty_input_owner(&live.task_id, false);
+                            }
+                        }
                         pending_update_since = None;
                     }
                 }
@@ -8135,6 +8143,7 @@ mod tests {
             .map(str::trim)
             .map(str::to_string)
         {
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let wait_tool =
                 crate::tools::wait::WaitTool::with_runtime_state(Arc::clone(&runtime));
             let handed = wait_tool
@@ -8148,11 +8157,28 @@ mod tests {
                 "wait hand_to_user failed: {}",
                 handed.content
             );
+            let session = crate::tools::bash_pty::lookup(&task_id).expect("pty session");
             assert!(
-                crate::tools::bash_pty::lookup(&task_id)
-                    .map(|session| session.user_input_takeover())
-                    .unwrap_or(false),
+                session.user_input_takeover(),
                 "hand_to_user must switch PTY to user takeover"
+            );
+            session
+                .write_stdin_user("print('handoff-echo')\n")
+                .expect("write user input");
+            let mut returned_to_agent = false;
+            for _ in 0..35 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !crate::tools::bash_pty::lookup(&task_id)
+                    .map(|session| session.user_input_takeover())
+                    .unwrap_or(false)
+                {
+                    returned_to_agent = true;
+                    break;
+                }
+            }
+            assert!(
+                returned_to_agent,
+                "control must return to agent after the intermediate update"
             );
             let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
             crate::tools::bash_pty::remove(&task_id);

@@ -1552,6 +1552,9 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::TasksAttachUnavailable => {
             "Terminal input is available only for running PTY tasks".into()
         }
+        Msg::TasksPtyAgentControlled => {
+            "Agent is taking over this terminal; wait for Agent to hand input to you".into()
+        }
         Msg::TasksAttachInputLabel => "Input".into(),
         Msg::TasksKillHint { id } => format!("Press k again to kill {id}").into(),
         Msg::TasksKilled { id } => format!("Killed {id}").into(),

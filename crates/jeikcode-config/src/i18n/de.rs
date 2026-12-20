@@ -354,6 +354,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachTitle { id } => format!("Aufgabenübernahme · {id}").into(),
         Msg::TasksAttachHint => "Enter senden · Esc zurück (Prozess läuft weiter)".into(),
         Msg::TasksAttachUnavailable => "Terminale Eingabe ist nur für laufende PTY-Aufgaben verfügbar".into(),
+        Msg::TasksPtyAgentControlled => "Der Agent übernimmt dieses Terminal; warte, bis der Agent die Eingabe übergibt".into(),
         Msg::TasksAttachInputLabel => "Eingabe".into(),
         Msg::TasksKillHint { id } => format!("Erneut k drücken, um {id} zu beenden").into(),
         Msg::TasksKilled { id } => format!("{id} beendet").into(),

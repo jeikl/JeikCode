@@ -1833,11 +1833,11 @@ export const ja: Record<keyof typeof en, string> = {
   'tasks.ptySend': '送信',
   'tasks.ptySending': '送信中...',
   'tasks.ptySendFailed': '送信失敗',
-  'tasks.ptyAiControl': 'エージェントが操作中',
+  'tasks.ptyAiControl': 'エージェントがこの端末を引き受けています。エージェントが入力を引き渡すまでお待ちください',
   'tasks.ptyTakeOver': '入力の引継ぎ',
   'tasks.ptyTakingOver': '引継ぎ中...',
   'tasks.ptyTakeoverFailed': '入力の引継ぎに失敗',
-  'tasks.ptyInputLocked': 'エージェントがこの PTY を操作中です。バブルをクリックして入力を引き継いでください',
+  'tasks.ptyInputLocked': 'エージェントがこの端末を引き受けています。エージェントが入力を引き渡すまでお待ちください',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '次のパルスまで {time}',

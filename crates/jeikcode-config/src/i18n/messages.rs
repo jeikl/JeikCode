@@ -2071,6 +2071,7 @@ pub enum Msg<'a> {
     },
     TasksAttachHint,
     TasksAttachUnavailable,
+    TasksPtyAgentControlled,
     TasksAttachInputLabel,
     TasksKillHint {
         id: &'a str,

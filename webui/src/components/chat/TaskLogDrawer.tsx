@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Check, ChevronRight, Copy, ScrollText, X } from 'lucide-react';
+import { Check, Copy, ScrollText, X } from 'lucide-react';
 import {
   getSessionTaskLog,
   sendSessionTaskInput,
@@ -52,13 +52,14 @@ export function TaskLogPanelView({
   const [cmdCopied, setCmdCopied] = useState(false);
   const [userInput, setUserInput] = useState('');
   const [inputSending, setInputSending] = useState(false);
-  const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
   const [inputOwner, setInputOwner] = useState<'agent' | 'user'>(
     task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'),
   );
   const canSendUserInput = task.pty === true && running && inputOwner === 'user';
   const lockedByAgent = task.pty === true && running && inputOwner === 'agent';
+  const inputOwnerRef = useRef(inputOwner);
+  inputOwnerRef.current = inputOwner;
 
   const nextLineRef = useRef(0);
   const runningRef = useRef(false);
@@ -86,16 +87,6 @@ export function TaskLogPanelView({
       return () => window.clearTimeout(focusTimer);
     }
   }, [inputOwner, running, task.pty]);
-
-  const takeOverInput = () => {
-    if (takeoverBusy) return;
-    setTakeoverBusy(true);
-    setInputError(null);
-    void setSessionTaskInputOwner(task.taskId, 'user')
-      .then(() => setInputOwner('user'))
-      .catch(() => setInputError(t('tasks.ptyTakeoverFailed')))
-      .finally(() => setTakeoverBusy(false));
-  };
 
   const releaseInputOnEmptyBlur = () => {
     if (task.kind === 'user_handoff' || inputOwner !== 'user' || !running) return;
@@ -189,7 +180,6 @@ export function TaskLogPanelView({
     setCmdCopied(false);
     setUserInput('');
     setInputSending(false);
-    setTakeoverBusy(false);
     setInputError(null);
     setInputOwner(task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'));
     atBottomRef.current = true;
@@ -230,7 +220,7 @@ export function TaskLogPanelView({
         if (active && (hasBacklog || res.running)) {
           pollTimer = window.setTimeout(() => {
             if (!cancelled) void fetchChunk(false);
-          }, hasBacklog ? 40 : 1500);
+          }, hasBacklog ? 40 : inputOwnerRef.current === 'user' ? 400 : 1500);
         }
       } catch (err) {
         if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) return;
@@ -463,30 +453,14 @@ export function TaskLogPanelView({
       </div>
       {lockedByAgent && (
         <div class="task-log-input-locked">
-          <button
-            type="button"
-            class={'task-log-input-owner-bubble' + (takeoverBusy ? ' is-busy' : '')}
-            disabled={takeoverBusy}
-            aria-busy={takeoverBusy}
-            aria-label={
-              takeoverBusy
-                ? t('tasks.ptyTakingOver')
-                : `${t('tasks.ptyAiControl')}\u3000${t('tasks.ptyTakeOver')}`
-            }
-            title={t('tasks.ptyTakeOver')}
-            onClick={takeOverInput}
+          <span
+            class="task-log-input-owner-bubble is-locked"
+            aria-label={t('tasks.ptyAiControl')}
+            title={t('tasks.ptyAiControl')}
           >
             <span class="task-log-input-owner-dot" aria-hidden="true" />
-            <span class="task-log-input-owner-text">
-              {takeoverBusy ? t('tasks.ptyTakingOver') : t('tasks.ptyAiControl')}
-            </span>
-            <ChevronRight
-              class="task-log-input-owner-chevron"
-              size={13}
-              strokeWidth={2.4}
-              aria-hidden="true"
-            />
-          </button>
+            <span class="task-log-input-owner-text">{t('tasks.ptyAiControl')}</span>
+          </span>
           {inputError && <div class="task-log-input-error">{inputError}</div>}
         </div>
       )}

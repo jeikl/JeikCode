@@ -431,17 +431,9 @@ impl Modal for TasksModal {
                                     task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff;
                                 let already_user =
                                     is_handoff || task.input_owner.as_deref() == Some("user");
-                                let mut unlocked = true;
                                 if !already_user {
-                                    if let Err(error) = jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_task(
-                                        &task.task_id,
-                                        true,
-                                    ) {
-                                        self.status = Some(error);
-                                        unlocked = false;
-                                    }
-                                }
-                                if unlocked {
+                                    self.status = Some(t(Msg::TasksPtyAgentControlled).into_owned());
+                                } else {
                                     let input = self
                                         .attach_draft
                                         .as_ref()
