@@ -5,6 +5,7 @@ import { SettingsProvider } from './settings';
 import { ensureRandomUUIDPolyfill } from './lib/randomId';
 import { initPageZoom, initEditorFontSize } from './lib/pageZoom';
 import { installViewportSync } from './lib/viewport';
+import { installNativeContextMenuSuppression } from './lib/nativeContextMenu';
 // Bundled serif for the landing greeting (close to claude.ai's display serif).
 import '@fontsource/source-serif-4/400.css';
 import '@fontsource/source-serif-4/500.css';
@@ -43,6 +44,8 @@ initPageZoom();
 initEditorFontSize();
 // 同步移动端可视视口：软键盘收起后不残留底部黑边 / 顶部裁切
 installViewportSync();
+// 禁用桌面 WebView 与浏览器原生右键菜单（保留自定义菜单及输入框原生编辑菜单）
+installNativeContextMenuSuppression();
 
 render(
   <SettingsProvider>
