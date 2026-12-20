@@ -638,7 +638,7 @@ impl BashRuntimeState {
     pub fn sample_pty_progress_summary(
         &self,
         task_id: &str,
-        kind: TaskKind,
+        _kind: TaskKind,
         elapsed_secs: u64,
         pid: u32,
         log_path: Option<&str>,
@@ -654,9 +654,6 @@ impl BashRuntimeState {
                 "exited (code unknown)".to_string()
             }
         };
-        let takeover = session.user_input_takeover();
-        let user_owned = kind == TaskKind::UserHandoff || takeover;
-        let owner = if user_owned { "user" } else { "agent" };
         let output_end = session.output_end_offset();
         let input_seq = session.input_seq();
         let (agent_total, user_total) = session.input_totals();
@@ -674,19 +671,21 @@ impl BashRuntimeState {
             }
         };
         let output_summary = if out_delta == 0 {
-            format!("no new output (total {output_end} bytes)")
+            "no new output".to_string()
         } else {
-            format!("+{out_delta} bytes output (total {output_end} bytes)")
+            format!("+{out_delta} bytes output")
         };
         let progress_summary = format!(
-            "Task [{task_id}] PTY {state} for {elapsed} (PID {pid}), input owner={owner}, {input_summary}, {output_summary}."
+            "Task [{task_id}] PTY {state} for {elapsed} (PID {pid}), {input_summary}, {output_summary}."
         );
         let mut summary = format!(
-            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n  - PTY State: {state} | Input Owner: {owner}\n  - Input Since Last Check: agent +{agent_delta} bytes, user +{user_delta} bytes (totals: agent {agent_total} / user {user_total} bytes)\n"
+            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n  - PTY State: {state}\n"
         );
         let input_events = session.input_events_since(prev_input_seq);
-        if !input_events.is_empty() {
-            summary.push_str("  - Input Details:\n");
+        if input_events.is_empty() {
+            summary.push_str("  - Input Since Last Check: no new input\n");
+        } else {
+            summary.push_str("  - Input Since Last Check:\n");
             let start = input_events
                 .len()
                 .saturating_sub(PTY_INPUT_PREVIEW_MAX_EVENTS);
@@ -715,9 +714,7 @@ impl BashRuntimeState {
             }
         }
         if out_delta == 0 {
-            summary.push_str(&format!(
-                "  - Output Since Last Check: no new output (total {output_end} bytes)\n"
-            ));
+            summary.push_str("  - Output Since Last Check: no new output\n");
         } else {
             let excerpt_start = if out_delta > PTY_OUTPUT_EXCERPT_BYTES as u64 {
                 output_end.saturating_sub(PTY_OUTPUT_EXCERPT_BYTES as u64)
@@ -733,7 +730,7 @@ impl BashRuntimeState {
                 String::new()
             };
             summary.push_str(&format!(
-                "  - Output Since Last Check: +{out_delta} bytes (total {output_end} bytes{truncated_note}):\n"
+                "  - Output Since Last Check: +{out_delta} bytes{truncated_note}:\n"
             ));
             let trimmed = slice.data.trim_end_matches(['\r', '\n']);
             if trimmed.trim().is_empty() {
@@ -1704,7 +1701,10 @@ mod tests {
         assert_eq!(state.cancel_tasks(CancelScope::TurnForegroundOnly), 1);
         assert!(fg.kill.is_cancelled());
         assert!(!prom.kill.is_cancelled());
-        assert!(!bg.kill.is_cancelled());
+        assert!(
+            !bg.kill.is_cancelled(),
+            "turn stop must preserve persistent PTY tasks"
+        );
         assert_eq!(fg.stop_origin(), Some(StopOrigin::User));
         assert_eq!(prom.stop_origin(), None);
 

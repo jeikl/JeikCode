@@ -955,7 +955,7 @@ impl Tool for BashTool {
             let elapsed = now_unix_ms().saturating_sub(started_at_ms) / 1000;
             let elapsed_display =
                 jeikcode_kernel::task_coordinator::format_duration_compact(elapsed);
-            let scheduling = "Scheduling:\n- Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
+            let scheduling = jeikcode_kernel::task_coordinator::BACKGROUND_SCHEDULING_GUIDANCE;
             let template = if spawn_kind == TaskKind::UserHandoff {
                 format!(
                     "\n--------------------------------------------------------------------------------\n\
@@ -2006,7 +2006,7 @@ async fn launch_pty_background(
     let norm_log = log_path_display.replace('\\', "/");
     let elapsed = started.elapsed().as_secs();
     let elapsed_display = jeikcode_kernel::task_coordinator::format_duration_compact(elapsed);
-    let scheduling = "Scheduling:\n- Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
+    let scheduling = jeikcode_kernel::task_coordinator::PTY_BACKGROUND_SCHEDULING_GUIDANCE;
     let template = format!(
         "\n--------------------------------------------------------------------------------\n\
          [Running in background]\n\
@@ -2018,9 +2018,7 @@ async fn launch_pty_background(
          - If the command needs automated interactive input to continue, send:\n\
            `task_ctl(action=\"write_stdin\", task_id=\"{task_id}\", data=\"...\")`\n\
          - If the user needs to take over input manually, call:\n\
-           `wait({{\"hand_to_user\": true, \"task_id\": \"{task_id}\"}})`\n\
-         - If this terminal runs much longer than expected (e.g. should finish in 1 minute but has run 5 minutes), outputs or behaves abnormally, or has no input/output for over 5 minutes with no user takeover activity, you may stop it early to avoid wasting system resources:\n\
-           `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\n\
+           `wait({{\"hand_to_user\": true, \"task_id\": \"{task_id}\"}})`\n\n\
          {scheduling}\n\
          --------------------------------------------------------------------------------"
     );
@@ -2553,6 +2551,7 @@ pub(crate) fn build_promoted_tool_output(
     let norm_log = log_path.replace('\\', "/");
     let promote_secs = effective_promote_secs();
     let elapsed = jeikcode_kernel::task_coordinator::format_duration_compact(promote_secs);
+    let scheduling = jeikcode_kernel::task_coordinator::BACKGROUND_SCHEDULING_GUIDANCE;
     let tail = format!(
         "\n--------------------------------------------------------------------------------\n\
          [Running in background]\n\
@@ -2560,9 +2559,7 @@ pub(crate) fn build_promoted_tool_output(
          {pid_info}\n\
          Elapsed: {elapsed}\n\
          Log Path: {norm_log}\n\n\
-         Scheduling:\n\
-         - Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation.\n\
-           Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.\n\n\
+         {scheduling}\n\n\
          Actions:\n\
          - If this task appears to be running much longer than expected or has become abnormal, stop it with:\n\
            `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
@@ -8071,7 +8068,9 @@ mod tests {
             )
             .expect("pty pulse summary");
         assert!(pty_pulse.1.contains("PTY State"));
-        assert!(pty_pulse.1.contains("Input Owner: agent"));
+        assert!(!pty_pulse.1.contains("Input Owner"));
+        assert!(!pty_pulse.0.contains("input owner"));
+        assert!(pty_pulse.1.contains("Input Since Last Check: no new input"));
         assert!(pty_pulse.1.contains("Output Since Last Check"));
         assert!(!pty_pulse.1.contains("Command:"));
         let combined = crate::tools::bash_pty::lookup(&task_id)

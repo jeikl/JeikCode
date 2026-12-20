@@ -199,6 +199,27 @@ const MIN_PTY_PULSE_INTERVAL_SECS: u64 = 5;
 const MAX_PTY_PULSE_INTERVAL_SECS: u64 = 240;
 const PTY_PULSE_BACKOFF_MAX_SECS: u64 = 240;
 
+/// 后台任务调度与等待纪律文案（升后台卡片与系统事件卡统一复用，避免多端措辞漂移）。
+pub const BACKGROUND_SCHEDULING_GUIDANCE: &str = "Scheduling:\n- Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
+
+/// 交互终端（PTY）任务专用的调度与等待纪律文案，补充可主动用 `write_stdin` 接管输入。
+pub const PTY_BACKGROUND_SCHEDULING_GUIDANCE: &str = "Scheduling:\n- Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation, or use `write_stdin` to take over input proactively according to the actual situation.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
+
+fn scheduling_guidance_for(events: &[InterruptEvent]) -> &'static str {
+    if events.iter().any(|ev| ev.pty) {
+        PTY_BACKGROUND_SCHEDULING_GUIDANCE
+    } else {
+        BACKGROUND_SCHEDULING_GUIDANCE
+    }
+}
+
+/// 交互终端（PTY）运行异常或长时间静默时的主动终止指引；`task_id` 可传具体 ID 或占位符。
+fn pty_termination_guidance(task_id: &str) -> String {
+    format!(
+        "- If this terminal runs much longer than expected (e.g. should finish in 1 minute but has run 5 minutes), outputs or behaves abnormally, or has no input/output for over 5 minutes with no user takeover activity, no user approval is needed: please terminate it directly to save system resources and finish:\n  `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`."
+    )
+}
+
 fn normalize_pty_pulse_interval_secs(secs: u64) -> u64 {
     secs.clamp(MIN_PTY_PULSE_INTERVAL_SECS, MAX_PTY_PULSE_INTERVAL_SECS)
 }
@@ -1129,9 +1150,11 @@ impl TaskCoordinator {
                         ));
                     }
                 }
-                body.push_str(
-                    "[Scheduling Discipline]: Continue other independent work if you have any; when no other work remains, call `wait` to suspend and wait. Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.",
-                );
+                body.push_str(scheduling_guidance_for(events));
+                if events.iter().any(|ev| ev.pty) {
+                    body.push('\n');
+                    body.push_str(&pty_termination_guidance("<task_id>"));
+                }
             }
             SystemEventKind::TaskUpdate => {
                 body.push_str("[System Notice: Background Task Update]\n\n");
@@ -1147,9 +1170,7 @@ impl TaskCoordinator {
                         ));
                     }
                 }
-                body.push_str(
-                    "[Scheduling Discipline]: Continue other independent work if you have any; when no other work remains, call `wait` to suspend and wait. Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.",
-                );
+                body.push_str(scheduling_guidance_for(events));
             }
             SystemEventKind::HardTimeoutWarning => {
                 body.push_str("[System Warning: Background Task Approaching Hard Timeout]\n\n");
