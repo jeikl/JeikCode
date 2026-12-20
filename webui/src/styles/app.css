@@ -29415,21 +29415,21 @@ button.prompt-tag-chip.is-copyable.is-copied {
   background: color-mix(in srgb, var(--app-secondary-background) 80%, transparent);
 }
 .task-kind-dot.kind-agent-pty {
-  background: #14b8a6;
-  box-shadow: 0 0 0 2px rgba(20, 184, 166, 0.24);
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.24);
 }
 .running-task-row.kind-agent-pty,
 .task-log-drawer-badge.kind-agent-pty {
-  border-color: rgba(20, 184, 166, 0.32);
+  border-color: rgba(245, 158, 11, 0.32);
 }
 .system-event-kind-pill.kind-agent-pty,
 .task-log-drawer-kind.kind-agent-pty {
-  color: #0f766e;
-  background: rgba(20, 184, 166, 0.14);
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
 }
 :root[data-theme='dark'] .system-event-kind-pill.kind-agent-pty,
 :root[data-theme='dark'] .task-log-drawer-kind.kind-agent-pty {
-  color: #5eead4;
+  color: #fbbf24;
 }
 .system-event-kind-pill.kind-handoff,
 .task-log-drawer-kind.kind-handoff {

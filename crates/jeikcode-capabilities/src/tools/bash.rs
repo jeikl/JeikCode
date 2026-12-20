@@ -148,7 +148,8 @@ struct Args {
     background: Option<bool>,
     #[serde(default = "default_settle_secs")]
     settle_secs: Option<u64>,
-    /// Opt into a persistent PTY session (requires run_mode="service" or "handoff").
+    /// Legacy hidden field: old callers may still send `pty=true`; canonical
+    /// schema exposes `run_mode="pty"` instead.
     #[serde(default)]
     pty: bool,
 }
@@ -160,22 +161,42 @@ enum RunMode {
     OneShot,
     Service,
     Handoff,
+    Pty,
 }
 
 impl Args {
-    fn effective_run_mode(&self) -> Result<RunMode, String> {
-        match (self.run_mode, self.background) {
-            (Some(mode), None) => Ok(mode),
+    /// Returns the normalized mode plus whether legacy `handoff + pty=true`
+    /// should start in user-takeover state.
+    fn effective_run_mode(&self) -> Result<(RunMode, bool), String> {
+        let mut mode = match (self.run_mode, self.background) {
+            (Some(mode), None) => mode,
             (Some(RunMode::OneShot), Some(true))
             | (Some(RunMode::Service), Some(false))
-            | (Some(RunMode::Handoff), Some(_)) => Err(
-                "conflicting `run_mode` and legacy `background` arguments; use only `run_mode`"
-                    .to_string(),
-            ),
-            (Some(mode), Some(_)) => Ok(mode),
-            (None, Some(true)) => Ok(RunMode::Service),
-            (None, _) => Ok(RunMode::OneShot),
+            | (Some(RunMode::Handoff), Some(_))
+            | (Some(RunMode::Pty), Some(_)) => {
+                return Err(
+                    "conflicting `run_mode` and legacy `background` arguments; use only `run_mode`"
+                        .to_string(),
+                );
+            }
+            (Some(mode), Some(_)) => mode,
+            (None, Some(true)) => RunMode::Service,
+            (None, _) => RunMode::OneShot,
+        };
+        let mut initial_user_takeover = false;
+        if self.pty {
+            match mode {
+                RunMode::Pty => {}
+                RunMode::Handoff => {
+                    mode = RunMode::Pty;
+                    initial_user_takeover = true;
+                }
+                RunMode::Service | RunMode::OneShot => {
+                    mode = RunMode::Pty;
+                }
+            }
         }
+        Ok((mode, initial_user_takeover))
     }
 }
 
@@ -248,19 +269,14 @@ impl Tool for BashTool {
                 },
                 "run_mode": {
                     "type": "string",
-                    "enum": ["one_shot", "service", "handoff"],
+                    "enum": ["one_shot", "service", "handoff", "pty"],
                     "default": "one_shot",
-                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': long-lived agent-owned processes (dev/mock servers, watchers, workers, daemons); or with pty=true, unattended interactive terminal automation (e.g. unattended software/driver installation or interactive scripts); not for builds or log streams. 'handoff': ONLY when a program cannot be completed automatically through CLI/PTY/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user)."
+                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': long-lived agent-owned processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input for interaction; can be automatically taken over by you or receive input from the user."
                 },
                 "settle_secs": {
                     "type": "integer",
                     "default": 3,
-                    "description": "Startup observation window in seconds, used only with run_mode=\"service\" or \"handoff\" (default 3)."
-                },
-                "pty": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Persistent PTY terminal for interactive CLI programs; must be used with run_mode according to the interaction scenario: 'service' for unattended interaction with no user involvement; 'handoff' only for programs that cannot be completed automatically through CLI/PTY/silent flags and require user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user)."
+                    "description": "Startup observation window in seconds, used only with run_mode=\"service\", \"handoff\" or \"pty\" (default 3)."
                 },
                 "summary": {
                     "type": "string",
@@ -333,11 +349,11 @@ impl Tool for BashTool {
                 ));
             }
         };
-        let run_mode = match a.effective_run_mode() {
+        let (run_mode, initial_user_takeover) = match a.effective_run_mode() {
             Ok(mode) => mode,
             Err(reason) => return err(format!("run_command: {reason}")),
         };
-        let is_service = matches!(run_mode, RunMode::Service | RunMode::Handoff);
+        let is_service = matches!(run_mode, RunMode::Service | RunMode::Handoff | RunMode::Pty);
         let spawn_kind = if run_mode == RunMode::Handoff {
             TaskKind::UserHandoff
         } else {
@@ -351,7 +367,7 @@ impl Tool for BashTool {
         #[cfg(not(test))]
         let max_timeout = bash_cfg.max_timeout_secs.max(1);
 
-        if !(a.pty && is_service) {
+        if run_mode != RunMode::Pty {
             if let Some(reason) = check_interactive_command(&a.command) {
                 return err(reason);
             }
@@ -465,12 +481,7 @@ impl Tool for BashTool {
             Ok(c) => c,
             Err(reason) => return annotate(err(reason)),
         };
-        if a.pty {
-            if !is_service {
-                return annotate(err(
-                    "bash: pty=true requires run_mode=\"service\" or \"handoff\".".to_string(),
-                ));
-            }
+        if run_mode == RunMode::Pty {
             #[cfg(unix)]
             crate::process_utils::apply_utf8_locale_env(&mut cmd);
             crate::process_utils::apply_enriched_path_env(&mut cmd);
@@ -496,6 +507,7 @@ impl Tool for BashTool {
                 builder,
                 ctx,
                 self.current_context_window(),
+                initial_user_takeover,
             )
             .await;
             return annotate(result);
@@ -943,7 +955,7 @@ impl Tool for BashTool {
             let elapsed = now_unix_ms().saturating_sub(started_at_ms) / 1000;
             let elapsed_display =
                 jeikcode_kernel::task_coordinator::format_duration_compact(elapsed);
-            let scheduling = "Scheduling:\n- Continue other independent work if you have any; when no other work remains, call `wait` to suspend and wait.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
+            let scheduling = "Scheduling:\n- Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
             let template = if spawn_kind == TaskKind::UserHandoff {
                 format!(
                     "\n--------------------------------------------------------------------------------\n\
@@ -1818,6 +1830,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                         &bg_live.task_id,
                         task_kind,
                         false,
+                        None,
                         &bg_live.command,
                         &reason,
                         duration_secs,
@@ -1882,6 +1895,7 @@ async fn launch_pty_background(
     builder: portable_pty::CommandBuilder,
     ctx: &ToolContext,
     context_window: u32,
+    initial_user_takeover: bool,
 ) -> ToolResult {
     let task_id = format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let started = Instant::now();
@@ -1891,6 +1905,7 @@ async fn launch_pty_background(
             Ok(session) => session,
             Err(error) => return err(format!("bash: PTY spawn failed: {error}")),
         };
+    session.set_user_input_takeover(initial_user_takeover);
     let pid = session.pid().unwrap_or(0);
     let live = Arc::new(LiveBash {
         task_id: task_id.clone(),
@@ -1945,6 +1960,9 @@ async fn launch_pty_background(
             warning_sent: false,
             kill: live.kill.clone(),
         });
+        if initial_user_takeover {
+            coord.set_pty_input_owner(&task_id, true);
+        }
     }
     drop(_gate);
     #[cfg(feature = "session")]
@@ -1988,38 +2006,24 @@ async fn launch_pty_background(
     let norm_log = log_path_display.replace('\\', "/");
     let elapsed = started.elapsed().as_secs();
     let elapsed_display = jeikcode_kernel::task_coordinator::format_duration_compact(elapsed);
-    let scheduling = "Scheduling:\n- Continue other independent work if you have any; when no other work remains, call `wait` to suspend and wait.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
-    let template = if task_kind == TaskKind::UserHandoff {
-        format!(
-            "\n--------------------------------------------------------------------------------\n\
-             [Running in background (user-owned)]\n\
-             Task ID: {task_id}\n\
-             PID: {pid}\n\
-             Elapsed: {elapsed_display}\n\
-             Log Path: {norm_log}\n\n\
-             {scheduling}\n\n\
-             Actions:\n\
-             - If this terminal appears to be running much longer than expected or has become abnormal, stop it with:\n\
-               `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
-             --------------------------------------------------------------------------------"
-        )
-    } else {
-        format!(
-            "\n--------------------------------------------------------------------------------\n\
-             [Running in background]\n\
-             Task ID: {task_id}\n\
-             PID: {pid}\n\
-             Elapsed: {elapsed_display}\n\
-             Log Path: {norm_log}\n\n\
-             PTY Control:\n\
-             - If the command needs interactive input to continue, send:\n\
-               `task_ctl(action=\"write_stdin\", task_id=\"{task_id}\", data=\"...\")`\n\
-             - If this terminal appears to be running much longer than expected or has become abnormal, stop it with:\n\
-               `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\n\
-             {scheduling}\n\
-             --------------------------------------------------------------------------------"
-        )
-    };
+    let scheduling = "Scheduling:\n- Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation.\n  Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.";
+    let template = format!(
+        "\n--------------------------------------------------------------------------------\n\
+         [Running in background]\n\
+         Task ID: {task_id}\n\
+         PID: {pid}\n\
+         Elapsed: {elapsed_display}\n\
+         Log Path: {norm_log}\n\n\
+         PTY Control:\n\
+         - If the command needs automated interactive input to continue, send:\n\
+           `task_ctl(action=\"write_stdin\", task_id=\"{task_id}\", data=\"...\")`\n\
+         - If the user needs to take over input manually, call:\n\
+           `wait({{\"hand_to_user\": true, \"task_id\": \"{task_id}\"}})`\n\
+         - If this terminal runs much longer than expected (e.g. should finish in 1 minute but has run 5 minutes), outputs or behaves abnormally, or has no input/output for over 5 minutes with no user takeover activity, you may stop it early to avoid wasting system resources:\n\
+           `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\n\
+         {scheduling}\n\
+         --------------------------------------------------------------------------------"
+    );
     let budgets = crate::tools::output_artifact::adaptive_tool_output_budgets(context_window);
     let sanitized =
         crate::tools::output_sanitizer::streamline_tool_output(initial_output.trim(), false, None);
@@ -2051,7 +2055,7 @@ fn spawn_pty_monitor(
 ) {
     tokio::spawn(async move {
         let mut cursor = 0u64;
-        let is_handoff = live
+        let legacy_handoff = live
             .background_kind()
             .is_some_and(|kind| kind == TaskKind::UserHandoff);
         let mut seen_input_seq = session.input_seq();
@@ -2077,11 +2081,16 @@ fn spawn_pty_monitor(
                 seen_input_seq = session.input_seq();
                 pending_update_since = None;
             } else {
+                let user_owned = legacy_handoff || session.user_input_takeover();
                 let new_events = session.input_events_since(seen_input_seq);
                 let current_seq = session.input_seq();
                 let mut arm_update = false;
+                let mut had_real_activity = output_changed;
                 if current_seq > seen_input_seq {
-                    if is_handoff {
+                    if !new_events.is_empty() {
+                        had_real_activity = true;
+                    }
+                    if user_owned {
                         arm_update = new_events.iter().any(|event| {
                             event.source == crate::tools::bash_pty::PtyInputSource::User
                         });
@@ -2090,8 +2099,13 @@ fn spawn_pty_monitor(
                     }
                     seen_input_seq = current_seq;
                 }
-                if !is_handoff && output_changed {
+                if !user_owned && output_changed {
                     arm_update = true;
+                }
+                if had_real_activity {
+                    if let Some(coord) = runtime.coordinator() {
+                        coord.note_pty_activity(&live.task_id);
+                    }
                 }
                 if arm_update && pending_update_since.is_none() {
                     pending_update_since = Some(Instant::now());
@@ -2106,15 +2120,12 @@ fn spawn_pty_monitor(
                     let max_wait =
                         pending_since.elapsed() >= Duration::from_millis(PTY_UPDATE_MAX_WAIT_MS);
                     if quiet || max_wait {
-                        let default_kind = if is_handoff {
-                            TaskKind::UserHandoff
-                        } else {
-                            TaskKind::DetachedService
-                        };
-                        let task_kind = live.background_kind().unwrap_or(default_kind);
+                        let task_kind = live
+                            .background_kind()
+                            .unwrap_or(TaskKind::DetachedService);
                         let elapsed = live.started_at.elapsed().as_secs();
                         let log_path = live.log_path();
-                        if let Some((progress_summary, summary_text)) = runtime
+                        if let Some((progress_summary, summary_text, _)) = runtime
                             .sample_pty_progress_summary(
                                 &live.task_id,
                                 task_kind,
@@ -2129,6 +2140,11 @@ fn spawn_pty_monitor(
                                     task_id: live.task_id.clone(),
                                     kind: task_kind,
                                     pty: true,
+                                    input_owner: Some(if user_owned {
+                                        "user".to_string()
+                                    } else {
+                                        "agent".to_string()
+                                    }),
                                     event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
                                     command: live.command.clone(),
                                     exit_code: None,
@@ -2261,10 +2277,18 @@ fn spawn_pty_monitor(
                         "PTY Final State: {final_state} | Input totals: agent {agent_input} / user {user_input} bytes | Output total: {} bytes",
                         session.output_end_offset()
                     );
+                    let pty_input_owner = if task_kind == TaskKind::UserHandoff
+                        || session.user_input_takeover()
+                    {
+                        Some("user".to_string())
+                    } else {
+                        Some("agent".to_string())
+                    };
                     if let Some(event) = build_terminal_interrupt_event(
                         &live.task_id,
                         task_kind,
                         true,
+                        pty_input_owner,
                         &live.command,
                         &reason,
                         duration_secs,
@@ -2328,6 +2352,7 @@ fn build_terminal_interrupt_event(
     task_id: &str,
     kind: TaskKind,
     pty: bool,
+    input_owner: Option<String>,
     command: &str,
     reason: &TaskExitReason,
     duration_secs: u64,
@@ -2436,6 +2461,7 @@ fn build_terminal_interrupt_event(
         task_id: task_id.to_string(),
         kind,
         pty,
+        input_owner,
         event_kind,
         command: command.to_string(),
         exit_code,
@@ -2519,7 +2545,7 @@ pub(crate) fn build_promoted_tool_output(
          Elapsed: {elapsed}\n\
          Log Path: {norm_log}\n\n\
          Scheduling:\n\
-         - Continue other independent work if you have any; when no other work remains, call `wait` to suspend and wait.\n\
+         - Continue other independent work if you have any; if you have no other work at hand, call `wait` and wait according to the actual situation.\n\
            Do not use `sleep`, because the system automatically shows you the latest incremental log for background tasks and reports their running status and results. Call `read` on the raw log file if and only if all information provided so far is insufficient to judge the situation.\n\n\
          Actions:\n\
          - If this task appears to be running much longer than expected or has become abnormal, stop it with:\n\
@@ -2593,9 +2619,9 @@ fn shell_tool_description(
     macro_rules! hang_suffix {
         () => {
             "\n\
-             Without `pty=true` this shell has no keyboard: do not run interactive commands \
+             Without `run_mode=\"pty\"` this shell has no keyboard: do not run interactive commands \
              (`tail -f`, `watch`, `ping` without `-c`); prefer non-interactive flags \
-             (e.g. `--no-pager`, `-n`). For interactive CLI programs, use `pty=true`."
+             (e.g. `--no-pager`, `-n`). For interactive CLI programs, use `run_mode=\"pty\"`."
         };
     }
     macro_rules! cmd_suffix {
@@ -7755,6 +7781,7 @@ mod tests {
             "job_ok",
             TaskKind::PromotedForeground,
             false,
+            None,
             "cargo test",
             &TaskExitReason::NormalExit { code: 0 },
             12,
@@ -7829,9 +7856,15 @@ mod tests {
         let modes = props["run_mode"]["enum"].as_array().unwrap();
         assert!(modes.contains(&serde_json::json!("one_shot")));
         assert!(modes.contains(&serde_json::json!("service")));
+        assert!(modes.contains(&serde_json::json!("handoff")));
+        assert!(modes.contains(&serde_json::json!("pty")));
         assert!(
             props.get("background").is_none(),
             "legacy background must remain a parser alias, not in schema"
+        );
+        assert!(
+            props.get("pty").is_none(),
+            "pty must be expressed as run_mode=\"pty\", not a boolean property"
         );
         assert!(
             props.get("settle_secs").is_some(),
@@ -7842,18 +7875,18 @@ mod tests {
     #[test]
     fn run_mode_defaults_to_one_shot_and_accepts_legacy_background_alias() {
         let default = parse_args(r#"{"command":"cargo test"}"#).unwrap();
-        assert_eq!(default.effective_run_mode().unwrap(), RunMode::OneShot);
+        assert_eq!(default.effective_run_mode().unwrap(), (RunMode::OneShot, false));
 
         let service = parse_args(r#"{"command":"npm run dev","run_mode":"service"}"#).unwrap();
-        assert_eq!(service.effective_run_mode().unwrap(), RunMode::Service);
+        assert_eq!(service.effective_run_mode().unwrap(), (RunMode::Service, false));
 
         let legacy = parse_args(r#"{"command":"npm run dev","background":true}"#).unwrap();
-        assert_eq!(legacy.effective_run_mode().unwrap(), RunMode::Service);
+        assert_eq!(legacy.effective_run_mode().unwrap(), (RunMode::Service, false));
 
         let legacy_one_shot = parse_args(r#"{"command":"cargo test","background":false}"#).unwrap();
         assert_eq!(
             legacy_one_shot.effective_run_mode().unwrap(),
-            RunMode::OneShot
+            (RunMode::OneShot, false)
         );
 
         let conflicting =
@@ -7864,7 +7897,28 @@ mod tests {
                 .unwrap()
                 .effective_run_mode()
                 .unwrap(),
-            RunMode::Handoff
+            (RunMode::Handoff, false)
+        );
+        assert_eq!(
+            parse_args(r#"{"command":"x","run_mode":"pty"}"#)
+                .unwrap()
+                .effective_run_mode()
+                .unwrap(),
+            (RunMode::Pty, false)
+        );
+        assert_eq!(
+            parse_args(r#"{"command":"x","run_mode":"service","pty":true}"#)
+                .unwrap()
+                .effective_run_mode()
+                .unwrap(),
+            (RunMode::Pty, false)
+        );
+        assert_eq!(
+            parse_args(r#"{"command":"x","run_mode":"handoff","pty":true}"#)
+                .unwrap()
+                .effective_run_mode()
+                .unwrap(),
+            (RunMode::Pty, true)
         );
         assert!(
             parse_args(r#"{"command":"x","run_mode":"handoff","background":true}"#)
@@ -7953,10 +8007,10 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         };
+        let python = if cfg!(windows) { "python" } else { "python3" };
         let args = serde_json::json!({
-            "command": "echo pty-integration-ok",
-            "run_mode": "service",
-            "pty": true,
+            "command": format!("{python} -u -c \"import time; print('pty-integration-ok', flush=True); time.sleep(2)\""),
+            "run_mode": "pty",
             "settle_secs": 1
         })
         .to_string();
@@ -8064,8 +8118,7 @@ mod tests {
         let python = if cfg!(windows) { "python" } else { "python3" };
         let args = serde_json::json!({
             "command": format!("{python} -i -q"),
-            "run_mode": "service",
-            "pty": true,
+            "run_mode": "pty",
             "settle_secs": 0
         })
         .to_string();
@@ -8082,6 +8135,25 @@ mod tests {
             .map(str::trim)
             .map(str::to_string)
         {
+            let wait_tool =
+                crate::tools::wait::WaitTool::with_runtime_state(Arc::clone(&runtime));
+            let handed = wait_tool
+                .execute(
+                    &serde_json::json!({"hand_to_user": true, "task_id": task_id}).to_string(),
+                    &ctx,
+                )
+                .await;
+            assert!(
+                !handed.is_error,
+                "wait hand_to_user failed: {}",
+                handed.content
+            );
+            assert!(
+                crate::tools::bash_pty::lookup(&task_id)
+                    .map(|session| session.user_input_takeover())
+                    .unwrap_or(false),
+                "hand_to_user must switch PTY to user takeover"
+            );
             let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
             crate::tools::bash_pty::remove(&task_id);
         }
@@ -8106,8 +8178,7 @@ mod tests {
         };
         let args = serde_json::json!({
             "command": "node pty-simulation.js",
-            "run_mode": "handoff",
-            "pty": true,
+            "run_mode": "pty",
             "settle_secs": 1
         })
         .to_string();

@@ -371,7 +371,7 @@ pub const BASH_WAKEUP_LADDER_MAX_SECS: u64 = 270;
 pub const DEFAULT_BASH_WAKEUP_LADDER_SECS: [u64; 3] = [20, 120, 240];
 /// 交互终端（agent-owned PTY）周期巡视间隔范围与默认值。
 pub const BASH_PTY_PULSE_INTERVAL_MIN_SECS: u64 = 5;
-pub const BASH_PTY_PULSE_INTERVAL_MAX_SECS: u64 = BASH_WAKEUP_LADDER_MAX_SECS;
+pub const BASH_PTY_PULSE_INTERVAL_MAX_SECS: u64 = 240;
 pub const DEFAULT_BASH_PTY_PULSE_INTERVAL_SECS: u64 = 30;
 
 /// 归一化交互终端巡视间隔：默认 30s，范围 5..=270s。
@@ -3703,7 +3703,7 @@ context_window = 131072
         assert_eq!(defaulted.tools.bash.wakeup_ladder_secs, [20, 120, 240]);
         assert_eq!(defaulted.tools.bash.pty_pulse_interval_secs, 30);
         assert_eq!(normalize_bash_pty_pulse_interval_secs(1), 5);
-        assert_eq!(normalize_bash_pty_pulse_interval_secs(999), 270);
+        assert_eq!(normalize_bash_pty_pulse_interval_secs(999), 240);
         assert_eq!(normalize_bash_pty_pulse_interval_secs(45), 45);
         assert_eq!(
             normalize_bash_wakeup_ladder_secs([300, 10, 0]),

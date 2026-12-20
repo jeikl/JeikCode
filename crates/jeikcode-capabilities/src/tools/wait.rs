@@ -8,11 +8,21 @@
 
 use async_trait::async_trait;
 use jeikcode_kernel::tool::{RiskLevel, TaskKind, Tool, ToolContext, ToolResult};
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
 use super::bash_runtime::BashRuntimeState;
 use super::{err, ok};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitArgs {
+    #[serde(default)]
+    hand_to_user: bool,
+    #[serde(default)]
+    task_id: Option<String>,
+}
 
 #[derive(Clone, Default)]
 pub struct WaitTool {
@@ -46,7 +56,17 @@ impl Tool for WaitTool {
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "hand_to_user": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Whether to hand this PTY terminal's input to the user for this wait; effective only when run_mode=\"pty\". Omitted or false: keep input under your own control, suitable for automation or when the user explicitly asks you to handle everything. true: hand the specified PTY to the user for input, suitable when the user must enter keys/secrets, input cannot be provided through CLI, or the user explicitly asks to type it themselves."
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Effective only when run_mode=\"pty\". When hand_to_user=true, specifies the PTY task ID to hand to the user; may be omitted when only one PTY terminal has been started or when no PTY terminal exists."
+                }
+            },
             "additionalProperties": false
         })
     }
@@ -71,8 +91,54 @@ impl Tool for WaitTool {
         true
     }
 
-    async fn execute(&self, _args: &str, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
+        let parsed: WaitArgs = if args.trim().is_empty() {
+            WaitArgs::default()
+        } else {
+            match serde_json::from_str(args) {
+                Ok(parsed) => parsed,
+                Err(error) => return err(format!("wait: invalid arguments: {error}")),
+            }
+        };
         let runtime = self.runtime_state();
+        if parsed.hand_to_user {
+            let pty_tasks: Vec<String> = runtime
+                .active_background_tasks()
+                .into_iter()
+                .filter(|task| task.pty)
+                .map(|task| task.task_id)
+                .collect();
+            let target = if let Some(task_id) = parsed
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                if !pty_tasks.iter().any(|id| id == task_id) {
+                    return err(format!(
+                        "wait: PTY task `{task_id}` is not active in this session."
+                    ));
+                }
+                Some(task_id.to_string())
+            } else {
+                match pty_tasks.len() {
+                    0 => None,
+                    1 => Some(pty_tasks[0].clone()),
+                    _ => {
+                        return err(
+                            "wait: multiple PTY tasks are active; specify task_id for hand_to_user=true.",
+                        )
+                    }
+                }
+            };
+            if let Some(target) = target {
+                if let Err(error) = super::bash_runtime::set_user_input_takeover_for_runtime(
+                    &runtime, &target, true,
+                ) {
+                    return err(format!("wait: {error}"));
+                }
+            }
+        }
         let has_waitable = runtime.active_background_tasks().iter().any(|task| {
             matches!(
                 task.kind,
@@ -135,12 +201,15 @@ mod tests {
     }
 
     #[test]
-    fn wait_schema_is_empty_object_and_advertises_suspension() {
+    fn wait_schema_exposes_optional_pty_handoff_fields() {
         let tool = WaitTool::with_runtime_state(Arc::new(BashRuntimeState::new()));
         assert_eq!(tool.name(), "wait");
         let schema = tool.parameters_schema();
         assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"], json!({}));
+        assert_eq!(schema["properties"]["hand_to_user"]["type"], "boolean");
+        assert_eq!(schema["properties"]["hand_to_user"]["default"], false);
+        assert_eq!(schema["properties"]["task_id"]["type"], "string");
+        assert_eq!(schema["additionalProperties"], false);
         assert!(tool.suspends_turn_on_success());
         assert!(tool.is_terminal_wave("{}"));
         assert!(!tool.parallel_safe("{}"));

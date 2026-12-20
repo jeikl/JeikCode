@@ -145,7 +145,12 @@ impl TasksModal {
                                 (t(Msg::TaskKindPromoted), DiffPanelTone::Brand, "● ")
                             }
                             jeikcode_kernel::tool::TaskKind::DetachedService if task.pty => {
-                                (std::borrow::Cow::Borrowed("PTY"), DiffPanelTone::Add, "◆ ")
+                                let label = if task.input_owner.as_deref() == Some("user") {
+                                    t(Msg::SystemEventOwnerUser)
+                                } else {
+                                    t(Msg::SystemEventOwnerAgent)
+                                };
+                                (label, DiffPanelTone::Warning, "◐ ")
                             }
                             jeikcode_kernel::tool::TaskKind::DetachedService => {
                                 (t(Msg::TaskKindDetached), DiffPanelTone::Add, "◆ ")

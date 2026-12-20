@@ -7742,6 +7742,7 @@ fn spawn_pulse_scheduler(
                             task_id: t.task_id.clone(),
                             kind: t.kind,
                             pty: t.pty,
+                            input_owner: None,
                             event_kind: SystemEventKind::HardTimeoutWarning,
                             command: t.command.clone(),
                             exit_code: None,
@@ -7810,8 +7811,9 @@ async fn sample_progress_pulse_events(
                         vitals_line.as_deref(),
                     )
                 });
-            let (progress_summary, summary_text) = if let Some(pty) = pty_summary {
-                pty
+            let pty_had_delta = pty_summary.as_ref().map(|(_, _, had_delta)| *had_delta);
+            let (progress_summary, summary_text) = if let Some((progress, summary, _)) = pty_summary {
+                (progress, summary)
             } else {
                 let (prev_line, total_lines, tail) = live
                     .as_ref()
@@ -7828,10 +7830,20 @@ async fn sample_progress_pulse_events(
                     vitals.as_ref(),
                 )
             };
+            let pty_owner = jeikcode_capabilities::tools::bash_pty::lookup(&t.task_id).map(|session| {
+                if t.kind == jeikcode_kernel::tool::TaskKind::UserHandoff
+                    || session.user_input_takeover()
+                {
+                    "user".to_string()
+                } else {
+                    "agent".to_string()
+                }
+            });
             let ev = InterruptEvent {
                 task_id: t.task_id.clone(),
                 kind: t.kind,
                 pty: t.pty,
+                input_owner: pty_owner,
                 event_kind: SystemEventKind::ProgressPulse,
                 command: t.command.clone(),
                 exit_code: None,
@@ -7842,13 +7854,18 @@ async fn sample_progress_pulse_events(
                 progress_summary: Some(progress_summary),
                 is_terminal: false,
             };
-            (idx, t, ev)
+            (idx, t, ev, pty_had_delta)
         });
     }
     let mut sampled: Vec<(usize, InterruptEvent)> = Vec::new();
     while let Some(joined) = probes.join_next().await {
-        if let Ok((idx, t, ev)) = joined {
+        if let Ok((idx, t, ev, pty_had_delta)) = joined {
             if !t.kill.is_cancelled() && coord.is_task_running(&t.task_id) {
+                if let Some(had_delta) = pty_had_delta {
+                    coord.record_pty_pulse_result(&t.task_id, had_delta);
+                } else if t.pty {
+                    coord.record_pty_pulse_result(&t.task_id, false);
+                }
                 sampled.push((idx, ev));
             }
         }
@@ -9329,6 +9346,7 @@ mod tests {
                 task_id: "job_h_ok".into(),
                 kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
                 pty: false,
+                input_owner: None,
                 event_kind: SystemEventKind::TaskCompleted,
                 command: "installer-a".into(),
                 exit_code: Some(0),
@@ -9343,6 +9361,7 @@ mod tests {
                 task_id: "job_h_fail".into(),
                 kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
                 pty: false,
+                input_owner: None,
                 event_kind: SystemEventKind::TaskFailed,
                 command: "installer-b".into(),
                 exit_code: Some(1),
@@ -16079,6 +16098,7 @@ anchored summary
                 task_id: "job_prom_b".into(),
                 kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
                 pty: false,
+                input_owner: None,
                 event_kind: SystemEventKind::TaskCompleted,
                 command: "cargo test".into(),
                 exit_code: Some(0),
@@ -16347,6 +16367,7 @@ anchored summary
             task_id: "job_hd_idle".into(),
             kind: jeikcode_kernel::tool::TaskKind::UserHandoff,
             pty: true,
+            input_owner: None,
             event_kind,
             command: "node installer.js".into(),
             exit_code: None,
@@ -16441,6 +16462,7 @@ anchored summary
                 task_id: "job_conc_1".into(),
                 kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
                 pty: false,
+                input_owner: None,
                 event_kind: SystemEventKind::TaskFailed,
                 command: "sleep 600 # A".into(),
                 exit_code: Some(1),
@@ -16461,6 +16483,7 @@ anchored summary
                     task_id: "job_conc_2".into(),
                     kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
                     pty: false,
+                    input_owner: None,
                     event_kind: SystemEventKind::TaskCompleted,
                     command: "sleep 600 # B".into(),
                     exit_code: Some(0),
@@ -16731,6 +16754,7 @@ anchored summary
                     task_id: "job_held_coal".into(),
                     kind: jeikcode_kernel::tool::TaskKind::PromotedForeground,
                     pty: false,
+                    input_owner: None,
                     event_kind: SystemEventKind::TaskCompleted,
                     command: "sleep 300".into(),
                     exit_code: Some(0),

@@ -78,16 +78,18 @@ export function RunningTasksPanel({
 
   const renderTaskRow = (task: TaskView) => {
     const kindClass =
-      task.kind === 'detached_service'
-        ? task.pty === true
-          ? 'agent-pty'
-          : 'detached'
-        : task.kind === 'user_handoff'
-          ? 'handoff'
-          : 'promoted';
+      task.pty === true
+        ? 'agent-pty'
+        : task.kind === 'detached_service'
+          ? 'detached'
+          : task.kind === 'user_handoff'
+            ? 'handoff'
+            : 'promoted';
     const kindLabel = t(
       kindClass === 'agent-pty'
-        ? 'systemEvent.kind.agentPty'
+        ? task.input_owner === 'user'
+          ? 'systemEvent.owner.user'
+          : 'systemEvent.owner.agent'
         : kindClass === 'detached'
           ? 'systemEvent.kind.detachedService'
           : kindClass === 'handoff'
@@ -96,7 +98,8 @@ export function RunningTasksPanel({
     );
     const isPromoted = task.kind === 'promoted_foreground';
     const isHandoff = task.kind === 'user_handoff';
-    const isPulseMonitored = isPromoted || (task.pty === true && !isHandoff);
+    const isPulseMonitored =
+      isPromoted || (task.pty === true && !isHandoff && task.input_owner !== 'user');
     const showPulseHourglass = isPulseMonitored && nextPulseAtMs != null;
     const elapsedMs =
       task.started_at_ms > 0

@@ -750,7 +750,7 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
           <SettingsNumberInput
             value={draft.bash.pty_pulse_interval_secs}
             min={5}
-            max={270}
+            max={240}
             unit="s"
             widthClass="cfg-num-w-md"
             ariaLabel={t('settings.procBashPtyPulseIntervalTitle')}
@@ -759,7 +759,7 @@ export function ProcessesSettingsPane({ onRegisterDirtyCheck }: ProcessesSetting
                 ...prev,
                 bash: {
                   ...prev.bash,
-                  pty_pulse_interval_secs: Math.min(270, Math.max(5, Math.round(v))),
+                  pty_pulse_interval_secs: Math.min(240, Math.max(5, Math.round(v))),
                 },
               }))
             }

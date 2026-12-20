@@ -25,7 +25,8 @@ import { useTaskActions } from './taskActionsContext';
 function taskKindClass(
   task: Pick<SystemEventTaskRef, 'kind' | 'pty'>,
 ): 'promoted' | 'detached' | 'handoff' | 'agent-pty' {
-  if (task.kind === 'detached_service') return task.pty ? 'agent-pty' : 'detached';
+  if (task.pty === true) return 'agent-pty';
+  if (task.kind === 'detached_service') return 'detached';
   if (task.kind === 'user_handoff') return 'handoff';
   return 'promoted';
 }
@@ -78,9 +79,12 @@ function resolveCardTone(meta: SystemEventMeta): CardTone {
     case 'external_killed':
       return 'neutral';
     case 'progress_pulse':
-      return 'sky';
+      return meta.tasks.length > 0 && meta.tasks.every((task) => task.pty === true)
+        ? 'amber'
+        : 'sky';
     case 'task_update':
-      return meta.tasks.length > 0 && meta.tasks.every((task) => task.kind === 'user_handoff')
+      return meta.tasks.length > 0 &&
+        meta.tasks.every((task) => task.pty === true || task.kind === 'user_handoff')
         ? 'amber'
         : 'sky';
   }
@@ -151,7 +155,7 @@ export function TaskCommandBar({
   const [copied, setCopied] = useState(false);
 
   const kindClass = taskKindClass(task);
-  const kindLabel = t(taskKindKey(task.kind, task.pty));
+  const isPtyTask = task.pty === true;
   const ownerLabel =
     task.kind === 'user_handoff' || task.pty !== true
       ? ''
@@ -162,6 +166,9 @@ export function TaskCommandBar({
           : task.owner
             ? task.owner
             : '';
+  const kindLabel = isPtyTask
+    ? ownerLabel || t('systemEvent.owner.agent')
+    : t(taskKindKey(task.kind, task.pty));
   const durStr = formatTurnElapsed(task.duration_secs * 1000);
   const canOpenLog = Boolean((task.log_path || task.task_id) && taskActions);
   const displayCommand = task.command.trim() || kindLabel;
@@ -177,6 +184,9 @@ export function TaskCommandBar({
       owner: task.owner,
       reasonCode: task.reason_code,
       reasonDetail: task.reason_detail,
+      pty: task.pty,
+      inputOwner:
+        task.owner === 'user' ? 'user' : task.owner === 'agent' ? 'agent' : undefined,
     });
   };
 
@@ -257,11 +267,6 @@ export function TaskCommandBar({
       <code class="system-event-command-text notranslate" translate={false} dir="auto">
         {highlightText(displayCommand, search)}
       </code>
-      {showMetaPills && ownerLabel && (
-        <span class={'system-event-owner-pill owner-' + (task.owner || 'other')}>
-          {ownerLabel}
-        </span>
-      )}
       {showMetaPills && tone === 'rose' && task.exit_code != null && task.exit_code !== 0 && (
         <span
           class="system-event-exit-pill is-err notranslate"

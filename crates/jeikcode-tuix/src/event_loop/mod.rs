@@ -18469,21 +18469,13 @@ fn truncate_task_command(command: &str, max_chars: usize) -> String {
 }
 
 fn task_event_kind_suffix(task: &jeikcode_kernel::task_coordinator::SystemEventTaskRef) -> String {
-    let mut suffix = system_event_ownership_suffix(task);
-    if task.pty {
-        if suffix.is_empty() {
-            suffix.push_str(" · PTY");
-        } else {
-            suffix.push_str(" · PTY");
-        }
-    }
-    suffix
+    system_event_ownership_suffix(task)
 }
 
 fn system_event_ownership_suffix(
     task: &jeikcode_kernel::task_coordinator::SystemEventTaskRef,
 ) -> String {
-    if !task.pty || task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff {
+    if !task.pty {
         return String::new();
     }
     let mut suffix = String::new();
@@ -18547,12 +18539,11 @@ pub(crate) fn ui_lines_for_system_event(
                     .tasks
                     .iter()
                     .all(|task| task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff));
-        let card_tone = if is_task_update
-            && !meta.tasks.is_empty()
+        let card_tone = if !meta.tasks.is_empty()
             && meta
                 .tasks
                 .iter()
-                .all(|task| task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff)
+                .all(|task| task.pty || task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff)
         {
             SystemEventTone::Warning
         } else {
@@ -18820,7 +18811,7 @@ mod tui_semantic_display_tests {
         assert_eq!(lines.len(), 1);
         match &lines[0] {
             UiLine::SystemEventCard { text, tone } => {
-                assert_eq!(*tone, crate::render::SystemEventTone::Pulse);
+                assert_eq!(*tone, crate::render::SystemEventTone::Warning);
                 let expected = crate::i18n::t(crate::i18n::Msg::SysEventTaskUpdate);
                 assert!(
                     text.contains(expected.as_ref()),

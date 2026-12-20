@@ -11459,7 +11459,7 @@ async fn post_session_task_input(
         )
             .into_response();
     }
-    let Some((session_id, _rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+    let Some((session_id, rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "task not found" })),
@@ -11500,12 +11500,17 @@ async fn post_session_task_input(
             .into_response();
     }
     match pty.write_stdin_user(&payload.data) {
-        Ok(()) => Json(serde_json::json!({
-            "ok": true,
-            "task_id": trimmed,
-            "session_id": session_id
-        }))
-        .into_response(),
+        Ok(()) => {
+            if let Some(coord) = rt.coordinator() {
+                coord.note_pty_activity(&trimmed);
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "task_id": trimmed,
+                "session_id": session_id
+            }))
+            .into_response()
+        }
         Err(error) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": error })),
@@ -11538,47 +11543,24 @@ async fn post_session_task_input_owner(
         )
             .into_response();
     }
-    let Some((session_id, _rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+    let Some((session_id, rt, _live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "task not found" })),
         )
             .into_response();
     };
-    let Some(pty) = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed) else {
+    if let Err(error) = jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_runtime(
+        &rt,
+        &trimmed,
+        owner == "user",
+    ) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "task is not a PTY task"
-            })),
-        )
-            .into_response();
-    };
-    let kind = live.background_kind();
-    if kind == Some(jeikcode_kernel::tool::TaskKind::UserHandoff) && owner == "agent" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "user_handoff_input_is_user_owned"
-            })),
+            Json(serde_json::json!({ "ok": false, "error": error })),
         )
             .into_response();
     }
-    if kind != Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
-        && kind != Some(jeikcode_kernel::tool::TaskKind::DetachedService)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "only persistent PTY tasks support input takeover"
-            })),
-        )
-            .into_response();
-    }
-    pty.set_user_input_takeover(owner == "user");
     publish_tasks_changed(&session_id);
     Json(serde_json::json!({
         "ok": true,

@@ -480,6 +480,7 @@ pub fn format_closed_records_as_interrupt_events(
             task_id: rec.task_id.clone(),
             kind: rec.kind,
             pty: false,
+            input_owner: None,
             event_kind,
             command: rec.command.clone(),
             exit_code,

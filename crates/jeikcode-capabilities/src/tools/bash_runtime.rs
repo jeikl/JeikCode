@@ -643,7 +643,7 @@ impl BashRuntimeState {
         pid: u32,
         log_path: Option<&str>,
         vitals_line: Option<&str>,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, bool)> {
         let session = crate::tools::bash_pty::lookup(task_id)?;
         let state = match session.exit_state() {
             crate::tools::bash_pty::PtyExitState::Running => "running".to_string(),
@@ -662,6 +662,7 @@ impl BashRuntimeState {
         let (agent_total, user_total) = session.input_totals();
         let (prev_output, out_delta, agent_delta, user_delta, prev_input_seq) =
             self.pty_pulse_delta(task_id, output_end, input_seq, agent_total, user_total);
+        let had_delta = out_delta > 0 || agent_delta > 0 || user_delta > 0;
         let elapsed = jeikcode_kernel::task_coordinator::format_duration_compact(elapsed_secs);
         let log_display = log_path.unwrap_or("(in-memory log only)");
         let input_summary = match (agent_delta > 0, user_delta > 0) {
@@ -773,7 +774,7 @@ impl BashRuntimeState {
             summary.truncate(cut);
             summary.push_str(MARKER);
         }
-        Some((progress_summary, summary))
+        Some((progress_summary, summary, had_delta))
     }
 
     pub fn get_background_logs(&self, pid: u32, lines: usize) -> Option<Vec<String>> {
@@ -1081,11 +1082,39 @@ pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String
             "task `{target}` is controlled by AI; take over input before sending"
         ));
     }
-    pty.write_stdin_user(data)
+    pty.write_stdin_user(data)?;
+    if let Some(coord) = _state.coordinator() {
+        coord.note_pty_activity(target);
+    }
+    Ok(())
 }
 
-/// Toggle user input takeover for a live PTY task (service) or keep a handoff
-/// task user-owned. Returns the resulting input owner (`user`/`agent`).
+/// Apply input-owner takeover to a live PTY task owned by `runtime`.
+pub fn set_user_input_takeover_for_runtime(
+    runtime: &BashRuntimeState,
+    task_id: &str,
+    user_owned: bool,
+) -> Result<&'static str, String> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return Err("task_id is required".to_string());
+    }
+    let Some(live) = runtime.find_live_bash_by_task_id(target) else {
+        return Err(format!("task `{target}` not found or not running"));
+    };
+    live.background_kind()
+        .ok_or_else(|| format!("task `{target}` is not in background"))?;
+    let pty = crate::tools::bash_pty::lookup(target)
+        .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
+    pty.set_user_input_takeover(user_owned);
+    if let Some(coord) = runtime.coordinator() {
+        coord.set_pty_input_owner(target, user_owned);
+    }
+    Ok(if user_owned { "user" } else { "agent" })
+}
+
+/// Toggle user input takeover for a live PTY task. Returns the resulting input
+/// owner (`user`/`agent`).
 pub fn set_user_input_takeover_for_task(
     task_id: &str,
     user_owned: bool,
@@ -1094,27 +1123,10 @@ pub fn set_user_input_takeover_for_task(
     if target.is_empty() {
         return Err("task_id is required".to_string());
     }
-    let Some((_session_id, _state, live)) = find_session_runtime_owning_task(target) else {
+    let Some((_session_id, state, _live)) = find_session_runtime_owning_task(target) else {
         return Err(format!("task `{target}` not found or not running"));
     };
-    let kind = live
-        .background_kind()
-        .ok_or_else(|| format!("task `{target}` is not in background"))?;
-    let pty = crate::tools::bash_pty::lookup(target)
-        .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
-    if kind == TaskKind::UserHandoff {
-        if !user_owned {
-            return Err(
-                "user_handoff input is user-owned and cannot be returned to AI".to_string(),
-            );
-        }
-        return Ok("user");
-    }
-    if kind != TaskKind::DetachedService {
-        return Err("only service PTY tasks can toggle user input takeover".to_string());
-    }
-    pty.set_user_input_takeover(user_owned);
-    Ok(if user_owned { "user" } else { "agent" })
+    set_user_input_takeover_for_runtime(&state, target, user_owned)
 }
 
 /// 解析当前进程中绑定到 `session_id` 的 `BashRuntimeState`（弱引用索引）。

@@ -123,7 +123,7 @@ impl Tool for TaskCtlTool {
                 let Some(data) = a.data.as_deref() else {
                     return err("task_ctl: 'data' is required for action='write_stdin'.");
                 };
-                execute_write_stdin(tid, data).await
+                execute_write_stdin(runtime.as_ref(), tid, data).await
             }
             other => err(format!(
                 "task_ctl: unknown action `{other}`. Expected one of: list, kill, write_stdin."
@@ -217,18 +217,25 @@ async fn execute_kill(
 fn pty_task_or_error(task_id: &str) -> Result<Arc<crate::tools::bash_pty::PtySession>, ToolResult> {
     crate::tools::bash_pty::lookup(task_id).ok_or_else(|| {
         err(format!(
-            "task_ctl: task `{task_id}` is not a persistent PTY task. Only tasks started with pty=true support write_stdin."
+            "task_ctl: task `{task_id}` is not a persistent PTY task. Only tasks started with run_mode=\"pty\" support write_stdin."
         ))
     })
 }
 
-async fn execute_write_stdin(task_id: &str, data: &str) -> ToolResult {
+async fn execute_write_stdin(
+    runtime: &BashRuntimeState,
+    task_id: &str,
+    data: &str,
+) -> ToolResult {
     let session = match pty_task_or_error(task_id) {
         Ok(session) => session,
         Err(result) => return result,
     };
     if let Err(error) = session.write_stdin_agent(data) {
         return err(format!("task_ctl: {error}"));
+    }
+    if let Some(coord) = runtime.coordinator() {
+        coord.note_pty_activity(task_id);
     }
     let normalized_len = data.replace("\r\n", "\r").replace('\n', "\r").len();
     ok(format!(

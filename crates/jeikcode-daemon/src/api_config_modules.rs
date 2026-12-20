@@ -656,8 +656,8 @@ mod tests {
             "ladder clamps to 270 and enforces non-decreasing order"
         );
         assert_eq!(
-            payload.bash.pty_pulse_interval_secs, 270,
-            "PTY pulse interval clamps to 270"
+            payload.bash.pty_pulse_interval_secs, 240,
+            "PTY pulse interval clamps to 240"
         );
         assert_eq!(payload.tool_timeouts.web_request_secs, 120);
         assert_eq!(payload.tool_timeouts.mcp_secs, 1, "normalized min 1s");

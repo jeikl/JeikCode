@@ -259,30 +259,34 @@ export function TaskLogPanelView({
   }, [lines, loading, errorMsg]);
 
   const kindClass =
-    task.kind === 'detached_service'
-      ? task.pty === true
-        ? 'agent-pty'
-        : 'detached'
-      : task.kind === 'user_handoff'
-        ? 'handoff'
-        : 'promoted';
+    task.pty === true
+      ? 'agent-pty'
+      : task.kind === 'detached_service'
+        ? 'detached'
+        : task.kind === 'user_handoff'
+          ? 'handoff'
+          : 'promoted';
+  const effectiveOwner: 'agent' | 'user' =
+    task.kind === 'user_handoff'
+      ? 'user'
+      : task.pty === true
+        ? inputOwner
+        : task.owner === 'user'
+          ? 'user'
+          : 'agent';
+  const ownerLabel = t(
+    effectiveOwner === 'user' ? 'systemEvent.owner.user' : 'systemEvent.owner.agent',
+  );
   const kindLabel = t(
     kindClass === 'agent-pty'
-      ? 'systemEvent.kind.agentPty'
+      ? effectiveOwner === 'user'
+        ? 'systemEvent.owner.user'
+        : 'systemEvent.owner.agent'
       : kindClass === 'detached'
         ? 'systemEvent.kind.detachedService'
         : kindClass === 'handoff'
           ? 'systemEvent.kind.userHandoff'
           : 'systemEvent.kind.promotedForeground',
-  );
-  const effectiveOwner: 'agent' | 'user' =
-    task.owner === 'user' || task.owner === 'agent'
-      ? task.owner
-      : task.kind === 'user_handoff'
-        ? 'user'
-        : 'agent';
-  const ownerLabel = t(
-    effectiveOwner === 'user' ? 'systemEvent.owner.user' : 'systemEvent.owner.agent',
   );
 
   const handleCopyAllLogs = () => {
@@ -371,9 +375,7 @@ export function TaskLogPanelView({
             <span class="notranslate" translate={false}>{task.taskId}</span>
           </span>
           <span class={'task-log-drawer-kind kind-' + kindClass}>{kindLabel}</span>
-          {task.kind !== 'user_handoff' && task.pty === true && (
-            <span class={'task-log-drawer-owner owner-' + effectiveOwner}>{ownerLabel}</span>
-          )}
+
           <span class={'task-log-drawer-state' + (running ? ' is-live' : ' is-exited')}>
             {running ? t('tasks.drawerLive') : t('tasks.drawerExited')}
           </span>
