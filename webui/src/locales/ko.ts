@@ -1833,11 +1833,11 @@ export const ko: Record<keyof typeof en, string> = {
   'tasks.ptySend': '전송',
   'tasks.ptySending': '전송 중...',
   'tasks.ptySendFailed': '전송 실패',
-  'tasks.ptyAiControl': 'AI 제어 중',
+  'tasks.ptyAiControl': '에이전트 제어 중',
   'tasks.ptyTakeOver': '입력 인계',
   'tasks.ptyTakingOver': '인계 중...',
   'tasks.ptyTakeoverFailed': '입력 인계 실패',
-  'tasks.ptyInputLocked': 'AI가 이 PTY를 제어 중입니다. 먼저 입력을 인계하세요',
+  'tasks.ptyInputLocked': '에이전트가 이 PTY를 제어 중입니다. 버블을 클릭해 입력을 인계하세요',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '다음 펄스까지 {time}',

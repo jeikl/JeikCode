@@ -1833,11 +1833,11 @@ export const es: Record<keyof typeof en, string> = {
   'tasks.ptySend': 'Enviar',
   'tasks.ptySending': 'Enviando...',
   'tasks.ptySendFailed': 'Error al enviar',
-  'tasks.ptyAiControl': 'IA al mando',
+  'tasks.ptyAiControl': 'Agente al mando',
   'tasks.ptyTakeOver': 'Tomar entrada',
   'tasks.ptyTakingOver': 'Tomando entrada...',
   'tasks.ptyTakeoverFailed': 'No se pudo tomar la entrada',
-  'tasks.ptyInputLocked': 'La IA controla este PTY; toma primero la entrada',
+  'tasks.ptyInputLocked': 'El agente controla este PTY; haz clic en la burbuja para tomar la entrada',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Próximo pulso en {time}',

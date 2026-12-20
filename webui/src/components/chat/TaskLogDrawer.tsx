@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Check, Copy, Lock, ScrollText, X } from 'lucide-react';
+import { Check, ChevronRight, Copy, ScrollText, X } from 'lucide-react';
 import {
   getSessionTaskLog,
   sendSessionTaskInput,
@@ -463,17 +463,29 @@ export function TaskLogPanelView({
       </div>
       {lockedByAgent && (
         <div class="task-log-input-locked">
-          <span class="task-log-input-lock-status">
-            <Lock size={12} strokeWidth={2.2} aria-hidden="true" />
-            {t('tasks.ptyAiControl')}
-          </span>
           <button
             type="button"
-            class="task-log-input-takeover"
+            class={'task-log-input-owner-bubble' + (takeoverBusy ? ' is-busy' : '')}
             disabled={takeoverBusy}
+            aria-busy={takeoverBusy}
+            aria-label={
+              takeoverBusy
+                ? t('tasks.ptyTakingOver')
+                : `${t('tasks.ptyAiControl')}\u3000${t('tasks.ptyTakeOver')}`
+            }
+            title={t('tasks.ptyTakeOver')}
             onClick={takeOverInput}
           >
-            {takeoverBusy ? t('tasks.ptyTakingOver') : t('tasks.ptyTakeOver')}
+            <span class="task-log-input-owner-dot" aria-hidden="true" />
+            <span class="task-log-input-owner-text">
+              {takeoverBusy ? t('tasks.ptyTakingOver') : t('tasks.ptyAiControl')}
+            </span>
+            <ChevronRight
+              class="task-log-input-owner-chevron"
+              size={13}
+              strokeWidth={2.4}
+              aria-hidden="true"
+            />
           </button>
           {inputError && <div class="task-log-input-error">{inputError}</div>}
         </div>

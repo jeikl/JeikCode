@@ -1833,11 +1833,11 @@ export const ru: Record<keyof typeof en, string> = {
   'tasks.ptySend': 'Отправить',
   'tasks.ptySending': 'Отправка...',
   'tasks.ptySendFailed': 'Ошибка отправки',
-  'tasks.ptyAiControl': 'Управляет AI',
+  'tasks.ptyAiControl': 'Управляет агент',
   'tasks.ptyTakeOver': 'Взять ввод',
   'tasks.ptyTakingOver': 'Перехват ввода...',
   'tasks.ptyTakeoverFailed': 'Не удалось взять ввод',
-  'tasks.ptyInputLocked': 'AI управляет этим PTY; сначала перехватите ввод',
+  'tasks.ptyInputLocked': 'Агент управляет этим PTY; нажмите на пузырь, чтобы перехватить ввод',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Следующий импульс через {time}',

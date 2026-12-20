@@ -1208,6 +1208,9 @@ export function mockApiPlugin(): Plugin {
   const sidebarLockedProjects: Record<string, number> = {};
   const sidebarLockedSessions: Record<string, number> = {};
   const mockLiveTaskLogs = new Map<string, { extra: number; lastTickAt: number }>();
+  /** 模拟 PTY 后台任务的输入归属（agent / user），供任务日志面板的「Agent 接管中」气泡演示。 */
+  const mockPtyTaskInputOwners = new Map<string, 'agent' | 'user'>();
+  const mockPtyTaskInputEcho: string[] = [];
   const nextMockPinTs = (map: Record<string, number>) => {
     const vals = Object.values(map);
     const maxTs = vals.length > 0 ? Math.max(...vals) : 0;
@@ -4695,6 +4698,18 @@ export function mockApiPlugin(): Plugin {
                       hard_limit_secs: 0,
                       started_at_ms: nowMs - 185000,
                     },
+                    {
+                      task_id: 'task_ag_pty_3',
+                      kind: 'detached_service',
+                      pid: 24831,
+                      command: 'claude --dangerously-skip-permissions',
+                      uptime_secs: 96,
+                      log_path: 'F:/temp/jeikcode-task_ag_pty_3.log',
+                      hard_limit_secs: 0,
+                      started_at_ms: nowMs - 96000,
+                      pty: true,
+                      input_owner: mockPtyTaskInputOwners.get('task_ag_pty_3') ?? 'agent',
+                    },
                   ]
                 : [];
             return sendJson({
@@ -4782,6 +4797,11 @@ export function mockApiPlugin(): Plugin {
                 }),
                 '[09:13:10.420] [hmr] hot update /src/components/Chat.tsx synced',
               ],
+              task_ag_pty_3: [
+                '[09:10:41.002] claude-code interactive session attached to pty (cols=120 rows=32)',
+                '[09:10:44.310] reading project instructions...',
+                '[09:11:02.774] [agent] took over PTY input — click the bubble below to take input back',
+              ],
             };
             const sampleLines = sampleLinesByTask[taskId] ?? [
               '[09:12:10.002] compiling concurrency_stress benchmark harness',
@@ -4789,7 +4809,11 @@ export function mockApiPlugin(): Plugin {
               '[09:12:55.440] progress: 18/24 stress suites passed (0 deadlocks)',
               '[09:13:34.120] test result: ok. 24 passed; 0 failed; elapsed 84.12s',
             ];
-            const isLiveTask = taskId === 'task_ag_fg_1' || taskId === 'task_ag_bg_2';
+            const isLiveTask =
+              taskId === 'task_ag_fg_1' ||
+              taskId === 'task_ag_bg_2' ||
+              taskId === 'task_ag_pty_3';
+            const isPtyTask = taskId === 'task_ag_pty_3';
             const afterLine = Math.max(0, Number.parseInt(parsedUrl.searchParams.get('after_line') || '0', 10) || 0);
             const limit = Math.max(
               1,
@@ -4817,7 +4841,9 @@ export function mockApiPlugin(): Plugin {
                   const sec = String(totalSec % 60).padStart(2, '0');
                   return taskId === 'task_ag_fg_1'
                     ? `[09:${min}:${sec}.${String((seq * 137) % 900 + 100)}] [live-stream #${seq}] release_batch_${49 + (idx % 16)}/64 — passed in ${14 + (idx % 9) * 4}ms`
-                    : `[09:${min}:${sec}.${String((seq * 193) % 900 + 100)}] [vite] [hmr #${seq}] websocket ping OK (clients=1, rss=${128 + (idx % 12)}MB)`;
+                    : taskId === 'task_ag_pty_3'
+                      ? `[09:${min}:${sec}.${String((seq * 157) % 900 + 100)}] [agent] step ${seq}: waiting for model output...`
+                      : `[09:${min}:${sec}.${String((seq * 193) % 900 + 100)}] [vite] [hmr #${seq}] websocket ping OK (clients=1, rss=${128 + (idx % 12)}MB)`;
                 });
                 allLines = [...sampleLines, ...extraLines];
               }
@@ -4831,6 +4857,9 @@ export function mockApiPlugin(): Plugin {
               total_lines: allLines.length,
               next_after_line: afterLine + sliced.length,
               running: isLiveTask,
+              ...(isPtyTask
+                ? { input_owner: mockPtyTaskInputOwners.get(taskId) ?? 'agent' }
+                : {}),
             });
           }
         }
@@ -4844,6 +4873,39 @@ export function mockApiPlugin(): Plugin {
               session_id: 'sess_key_details_showcase',
               killed: 1,
             });
+          }
+        }
+
+        {
+          const taskInputOwnerMatch = pathname.match(/^\/tasks\/([^/]+)\/input-owner$/);
+          if (taskInputOwnerMatch && req.method === 'POST') {
+            const taskId = decodeURIComponent(taskInputOwnerMatch[1]);
+            void readJsonBody(req).then((body) => {
+              const owner: 'agent' | 'user' = body?.owner === 'user' ? 'user' : 'agent';
+              mockPtyTaskInputOwners.set(taskId, owner);
+              sendJson({ ok: true, task_id: taskId, input_owner: owner });
+            });
+            return;
+          }
+        }
+
+        {
+          const taskInputMatch = pathname.match(/^\/tasks\/([^/]+)\/input$/);
+          if (taskInputMatch && req.method === 'POST') {
+            const taskId = decodeURIComponent(taskInputMatch[1]);
+            void readJsonBody(req).then((body) => {
+              const owner = mockPtyTaskInputOwners.get(taskId) ?? 'agent';
+              if (owner === 'agent') {
+                return sendJson(
+                  { ok: false, task_id: taskId, error: 'input_locked_by_agent' },
+                  409,
+                );
+              }
+              const data = typeof body?.data === 'string' ? body.data : '';
+              if (data) mockPtyTaskInputEcho.push(data);
+              sendJson({ ok: true, task_id: taskId });
+            });
+            return;
           }
         }
 
