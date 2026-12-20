@@ -367,8 +367,8 @@ pub struct BashToolConfig {
 
 /// Bash 进程唤醒阶梯最大允许秒数（低于 300s Prompt Cache TTL，留 30s 余量）。
 pub const BASH_WAKEUP_LADDER_MAX_SECS: u64 = 270;
-/// 默认唤醒阶梯：20s 转后台 → 120s 首检 → 240s 封顶。
-pub const DEFAULT_BASH_WAKEUP_LADDER_SECS: [u64; 3] = [20, 120, 240];
+/// 默认唤醒阶梯：60s 转后台 → 120s 首检 → 240s 封顶。
+pub const DEFAULT_BASH_WAKEUP_LADDER_SECS: [u64; 3] = [60, 120, 240];
 /// 交互终端（agent-owned PTY）周期巡视间隔范围与默认值。
 pub const BASH_PTY_PULSE_INTERVAL_MIN_SECS: u64 = 5;
 pub const BASH_PTY_PULSE_INTERVAL_MAX_SECS: u64 = 240;
@@ -3700,7 +3700,7 @@ context_window = 131072
     fn bash_tool_config_defaults_and_ignores_legacy_fields() {
         let defaulted: Config = toml::from_str("").unwrap();
         assert_eq!(defaulted.tools.bash.max_timeout_secs, 3600);
-        assert_eq!(defaulted.tools.bash.wakeup_ladder_secs, [20, 120, 240]);
+        assert_eq!(defaulted.tools.bash.wakeup_ladder_secs, [60, 120, 240]);
         assert_eq!(defaulted.tools.bash.pty_pulse_interval_secs, 30);
         assert_eq!(normalize_bash_pty_pulse_interval_secs(1), 5);
         assert_eq!(normalize_bash_pty_pulse_interval_secs(999), 240);

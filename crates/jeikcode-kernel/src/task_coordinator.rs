@@ -23,8 +23,8 @@ pub const INITIAL_PULSE_STEP_SECS: u64 = 120;
 pub const MAX_PULSE_STEP_SECS: u64 = 240;
 /// 唤醒阶梯最大允许秒数（低于 300s Prompt Cache TTL）。
 pub const MAX_WAKEUP_LADDER_SECS: u64 = 270;
-/// 默认 Bash 唤醒阶梯：`[20s 转后台, 120s 首检, 240s 封顶]`。
-pub const DEFAULT_WAKEUP_LADDER_SECS: [u64; 3] = [20, 120, 240];
+/// 默认 Bash 唤醒阶梯：`[60s 转后台, 120s 首检, 240s 封顶]`。
+pub const DEFAULT_WAKEUP_LADDER_SECS: [u64; 3] = [60, 120, 240];
 
 /// 归一化唤醒阶梯：钳位 1..=270 并强制 `s1 <= s2 <= s3`。
 pub fn normalize_wakeup_ladder_secs(mut ladder: [u64; 3]) -> [u64; 3] {

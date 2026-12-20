@@ -3079,7 +3079,7 @@ export interface RuntimeSettingsUpdatePayload extends Omit<RuntimeSettingsConfig
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsConfig = {
   bash: {
     max_timeout_secs: 3600,
-    wakeup_ladder_secs: [20, 120, 240],
+    wakeup_ladder_secs: [60, 120, 240],
     pty_pulse_interval_secs: 30,
   },
   tool_timeouts: {

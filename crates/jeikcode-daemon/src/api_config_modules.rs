@@ -622,7 +622,7 @@ mod tests {
 
         let initial = RuntimeSettingsPayload::from(&store.read().unwrap().config);
         assert_eq!(initial.bash.max_timeout_secs, 3600);
-        assert_eq!(initial.bash.wakeup_ladder_secs, [20, 120, 240]);
+        assert_eq!(initial.bash.wakeup_ladder_secs, [60, 120, 240]);
         assert_eq!(initial.bash.pty_pulse_interval_secs, 30);
         assert_eq!(initial.tool_timeouts.search_secs, 30);
         assert_eq!(initial.coding.connect_timeout_secs, 10);

@@ -351,7 +351,7 @@ export class MockSettingsStore {
   runtimeSettings = {
     bash: {
       max_timeout_secs: 3600,
-      wakeup_ladder_secs: [20, 120, 240] as [number, number, number],
+      wakeup_ladder_secs: [60, 120, 240] as [number, number, number],
     },
     tool_timeouts: {
       search_secs: 30,
