@@ -2060,6 +2060,7 @@ fn spawn_pty_monitor(
             .is_some_and(|kind| kind == TaskKind::UserHandoff);
         let mut seen_input_seq = session.input_seq();
         let mut pending_update_since: Option<Instant> = None;
+        let mut pending_update_from_user = false;
         let mut update_output_changed_at = Instant::now();
         const PTY_UPDATE_QUIET_MS: u64 = 350;
         const PTY_UPDATE_MAX_WAIT_MS: u64 = 1600;
@@ -2080,6 +2081,7 @@ fn spawn_pty_monitor(
             if !session.pulse_baseline_ready() {
                 seen_input_seq = session.input_seq();
                 pending_update_since = None;
+                pending_update_from_user = false;
             } else {
                 let user_owned = legacy_handoff || session.user_input_takeover();
                 let new_events = session.input_events_since(seen_input_seq);
@@ -2089,6 +2091,13 @@ fn spawn_pty_monitor(
                 if current_seq > seen_input_seq {
                     if !new_events.is_empty() {
                         had_real_activity = true;
+                        if user_owned
+                            && new_events.iter().any(|event| {
+                                event.source == crate::tools::bash_pty::PtyInputSource::User
+                            })
+                        {
+                            pending_update_from_user = true;
+                        }
                     }
                     if user_owned {
                         arm_update = new_events.iter().any(|event| {
@@ -2157,14 +2166,16 @@ fn spawn_pty_monitor(
                             }
                         }
                         // User input is complete once the intermediate update is emitted;
-                        // return control to the agent automatically.
-                        if user_owned && !legacy_handoff {
+                        // return control to the agent automatically. A pending update
+                        // armed before takeover must not release the user's ownership.
+                        if user_owned && !legacy_handoff && pending_update_from_user {
                             session.set_user_input_takeover(false);
                             if let Some(coord) = runtime.coordinator() {
                                 coord.set_pty_input_owner(&live.task_id, false);
                             }
                         }
                         pending_update_since = None;
+                        pending_update_from_user = false;
                     }
                 }
             }
@@ -8166,6 +8177,13 @@ mod tests {
             assert!(
                 session.user_input_takeover(),
                 "hand_to_user must switch PTY to user takeover"
+            );
+            tokio::time::sleep(Duration::from_millis(1900)).await;
+            assert!(
+                crate::tools::bash_pty::lookup(&task_id)
+                    .map(|session| session.user_input_takeover())
+                    .unwrap_or(false),
+                "user takeover must remain active until the user sends input"
             );
             session
                 .write_stdin_user("print('handoff-echo')\n")
