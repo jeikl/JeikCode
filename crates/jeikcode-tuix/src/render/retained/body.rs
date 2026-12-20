@@ -2020,6 +2020,30 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let screen_w = self.screen.width();
         let downgr = crate::glyph::downgrade_glyphs(text, unicode);
         let safe = scrub_controls(&downgr);
-        build_one_row(&safe, muted, screen_w, unicode)
+        let avail = (screen_w as usize).saturating_sub(PAD_COL).max(1);
+        let safe = crate::width::truncate_with_ellipsis(&safe, avail);
+        // Parallel batch children keep the branch glyph/status muted, but the
+        // tool name uses the same accent blue as single-tool rows so parallel
+        // names don't collapse into flat grey text.
+        let marker = if unicode { "\u{2514} " } else { "` " };
+        let Some(pos) = safe.find(marker) else {
+            return build_one_row(&safe, muted, screen_w, unicode);
+        };
+        let rest_start = pos + marker.len();
+        let rest = &safe[rest_start..];
+        let name_end = rest
+            .find('(')
+            .or_else(|| rest.find(' '))
+            .unwrap_or(rest.len());
+        let (name, tail) = rest.split_at(name_end);
+        if name.is_empty() {
+            return build_one_row(&safe, muted, screen_w, unicode);
+        }
+        let mut row = Vec::new();
+        push_str_cells(&mut row, &safe[..rest_start], muted);
+        let name_style = self.style_bold(Role::ToolName);
+        push_str_cells(&mut row, name, &name_style);
+        push_str_cells(&mut row, tail, muted);
+        clip_cells_to_width(&row, avail)
     }
 }
