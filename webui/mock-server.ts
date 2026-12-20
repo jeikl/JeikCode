@@ -4789,7 +4789,10 @@ export function mockApiPlugin(): Plugin {
               ],
               task_ag_bg_2: [
                 '[09:10:02.004] VITE v6.1.0 ready in 412 ms',
-                '[09:10:02.006] Local: http://localhost:4173/',
+                '[09:10:02.006] Local: http://localhost:5173/',
+                '[09:10:02.007] API: http://127.0.0.1:5173/api/health',
+                '[09:10:02.008] Root: http://localhost:5173',
+                '[09:10:02.009] Bare: localhost:5173 and localhost:5173/status',
                 ...Array.from({ length: 28 }, (_, idx) => {
                   const seq = idx + 1;
                   const sec = String((idx * 3) % 60).padStart(2, '0');

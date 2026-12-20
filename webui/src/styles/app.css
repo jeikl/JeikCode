@@ -29296,6 +29296,38 @@ button.prompt-tag-chip.is-copyable.is-copied {
 .task-log-drawer-error {
   color: var(--app-error-foreground);
 }
+.task-log-link {
+  color: #58a6ff;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  border-radius: 3px;
+  cursor: pointer;
+  user-select: text;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.task-log-link:hover,
+.task-log-link:focus-visible {
+  color: #79c0ff;
+  text-decoration-style: solid;
+  background: rgba(56, 139, 253, 0.16);
+  outline: none;
+}
+.task-log-link:active {
+  background: rgba(56, 139, 253, 0.24);
+}
+.task-log-link::selection {
+  color: inherit;
+}
+:root[data-theme='light'] .task-log-link {
+  color: #2563eb;
+}
+:root[data-theme='light'] .task-log-link:hover,
+:root[data-theme='light'] .task-log-link:focus-visible {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+}
 
 /* Embedded task log view inside right Preview Panel tab */
 .task-log-panel-view {

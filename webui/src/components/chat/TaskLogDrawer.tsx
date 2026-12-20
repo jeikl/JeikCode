@@ -6,6 +6,7 @@ import {
   TaskLogCleanedError,
 } from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
+import { tokenizeLogLine } from '../../lib/logLinks';
 import { createTimelineFollow } from '../../lib/timelineFollow';
 import { useT } from '../../settings';
 import { showToast } from '../Toast';
@@ -69,6 +70,8 @@ export function TaskLogPanelView({
   const atBottomRef = useRef(true);
   const followRef = useRef<ReturnType<typeof createTimelineFollow> | null>(null);
   const pointerSelectingRef = useRef(false);
+  const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
+  const dragSelectingRef = useRef(false);
 
   linesRef.current = lines;
   totalLinesRef.current = totalLines;
@@ -119,6 +122,22 @@ export function TaskLogPanelView({
     return (anchor != null && el.contains(anchor)) || (focus != null && el.contains(focus));
   };
 
+  const openLogLink = (e: MouseEvent, url: string) => {
+    if (e.button !== 0) return;
+    const dragged = dragSelectingRef.current;
+    dragSelectingRef.current = false;
+    const selected = window.getSelection()?.toString().trim().length ?? 0;
+    if (dragged || selected > 0 || hasSelectionInsideScroller()) {
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch {}
+  };
+
   useEffect(() => {
     if (embedded || !onClose) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -141,6 +160,7 @@ export function TaskLogPanelView({
   useEffect(() => {
     const releaseSelection = () => {
       pointerSelectingRef.current = false;
+      pointerDownPosRef.current = null;
     };
     window.addEventListener('pointerup', releaseSelection);
     window.addEventListener('pointercancel', releaseSelection);
@@ -411,7 +431,21 @@ export function TaskLogPanelView({
           translate={false}
           dir="auto"
           onPointerDown={(e) => {
-            if (e.button === 0) pointerSelectingRef.current = true;
+            if (e.button === 0) {
+              pointerSelectingRef.current = true;
+              pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+              dragSelectingRef.current = false;
+            }
+          }}
+          onPointerMove={(e) => {
+            const down = pointerDownPosRef.current;
+            if (
+              down &&
+              (e.buttons & 1) !== 0 &&
+              (Math.abs(e.clientX - down.x) > 4 || Math.abs(e.clientY - down.y) > 4)
+            ) {
+              dragSelectingRef.current = true;
+            }
           }}
         >
           {loading ? (
@@ -424,7 +458,24 @@ export function TaskLogPanelView({
             lines.map((line, idx) => (
               <span class="task-log-line" key={idx}>
                 {idx > 0 ? '\n' : ''}
-                {line}
+                {tokenizeLogLine(line).map((segment, segIdx) =>
+                  segment.kind === 'link' ? (
+                    <a
+                      key={segIdx}
+                      class="task-log-link"
+                      href={segment.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      draggable={false}
+                      title={`${segment.url} (${t('preview.clickToOpenExternal')})`}
+                      onClick={(e) => openLogLink(e, segment.url)}
+                    >
+                      {segment.text}
+                    </a>
+                  ) : (
+                    segment.text
+                  ),
+                )}
               </span>
             ))
           )}
