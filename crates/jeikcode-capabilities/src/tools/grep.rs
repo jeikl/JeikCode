@@ -3542,7 +3542,7 @@ mod tests {
         assert!(props.get("require_prior_success").is_none());
         assert_eq!(
             tool.execution_priority(r#"{"pattern":"x","priority":-3}"#),
-            0
+            -1
         );
         assert!(!tool.require_prior_success(r#"{"pattern":"x","require_prior_success":true}"#));
 

@@ -5099,8 +5099,8 @@ mod tests {
     #[tokio::test]
     async fn todo_query_accepts_priority_only() {
         let t = TodoTool::new();
-        let args = r#"{"priority":-1}"#;
-        assert_eq!(t.execution_priority(args), -1);
+        let args = r#"{"priority":2}"#;
+        assert_eq!(t.execution_priority(args), 2);
         assert!(!t.require_prior_success(r#"{"require_prior_success":true}"#));
 
         let r = t.execute(args, &ctx()).await;

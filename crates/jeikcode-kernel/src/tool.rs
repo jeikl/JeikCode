@@ -337,13 +337,17 @@ pub trait Tool: Send + Sync {
     fn parallel_safe(&self, _args: &str) -> bool {
         self.read_only_hint()
     }
-    /// Execution priority within an assistant batch (`higher runs earlier`, default `0`,
-    /// non-negative integer for normal tools). Calls sharing the same priority form a wave
-    /// and follow normal `parallel_safe` and write-lock scheduling; lower-priority waves start
-    /// only after all higher waves complete. Terminal-wave tools (`is_terminal_wave == true`)
-    /// are pinned internally to `-1` after all non-terminal waves.
+    /// Execution priority within an assistant batch (`higher runs earlier`).
+    /// Tools that accept a `priority` argument override this and return a non-negative
+    /// value (`0` when omitted). Tools without scheduling support keep the default `-1`:
+    /// they form the lowest non-terminal wave (after kernel offset normalization) and
+    /// never jump ahead of an explicit priority. Calls sharing the same priority form a
+    /// wave and follow normal `parallel_safe` and write-lock scheduling; lower-priority
+    /// waves start only after all higher waves complete. Terminal-wave tools
+    /// (`is_terminal_wave == true`) are pinned internally to `-1` after all non-terminal
+    /// waves.
     fn execution_priority(&self, _args: &str) -> i32 {
-        0
+        -1
     }
     /// Cross-wave gate when a higher-priority wave in the same batch fails
     /// (any call with `is_error == true` or a failed structured exit status — see
@@ -654,7 +658,11 @@ mod tests {
             "default (no read_only_hint) is NOT parallel-safe"
         );
         assert!(RO.parallel_safe("{}"), "a read-only tool IS parallel-safe");
-        assert_eq!(Plain.execution_priority("{}"), 0);
+        assert_eq!(
+            Plain.execution_priority("{}"),
+            -1,
+            "default (no priority support) is -1"
+        );
         assert!(!Plain.require_prior_success("{}"));
         assert!(!Plain.is_terminal_wave("{}"));
     }

@@ -35,7 +35,7 @@ CLI / TUI / daemon / WebUI / ACP
 
 | 方法 | 含义 |
 |---|---|
-| `execution_priority(args) -> i32` | 同批波次优先级，越大越先执行，默认 `0` |
+| `execution_priority(args) -> i32` | 同批波次优先级，越大越先执行；支持 `priority` 的工具覆写并始终返回非负值（默认 `0`），不支持调度参数的工具默认 `-1` |
 | `require_prior_success(args) -> bool` | 更高优先级波次失败时是否跳过本调用，默认 `false` |
 | `is_terminal_wave(args) -> bool` | 是否固定落入整批最末波次，默认 `false` |
 | `parallel_safe(args) -> bool` | 是否可与同波其他工具并发（只读工具为 `true`，写工具走写锁屏障） |
@@ -47,14 +47,15 @@ CLI / TUI / daemon / WebUI / ACP
   - 更新清单工具：`todo_write`（仅 `priority`，不暴露 `require_prior_success`）。
 - 以上工具的 `priority` Schema 统一为：
   - `type: "integer"`、`minimum: 0`、`default: 0`；
-  - 数值越大越先执行。
+  - 数值越大越先执行，模型传入负数时解析层夹紧为 `0`（支持 `priority` 的工具始终为非负值）。
 - `require_prior_success` 仅在 `edit`、`write` 暴露。
-- 只读/探索工具（`read`、`grep`、`glob`，以及启用对应 feature 时的 `code_explore`、`web_fetch`）不暴露 `priority` 与 `require_prior_success`，内核按默认优先级 `0` 参与同波并发。
+- 只读/探索工具（`read`、`grep`、`glob`，以及启用对应 feature 时的 `code_explore`、`web_fetch`）不暴露 `priority` 与 `require_prior_success`，沿用默认优先级 `-1`。
 - `run_command` 与 `wait`：
   - `run_command` 和 `wait` 覆写 `is_terminal_wave() == true`；
   - `run_command` 覆写 `execution_priority() == -1`、`require_prior_success() == false`；
   - 两者 Schema 均不含 `priority` 与 `require_prior_success`。
-- 其他工具（MCP、子代理、历史检索、用户提问等）不暴露调度参数，内核内部按 `0` 参与波次。
+- 其他工具（MCP、子代理、历史检索、用户提问等）不暴露调度参数，沿用默认优先级 `-1`。
+- 同批只有不支持调度的工具时，内核平移后它们同为有效优先级 `0` 并同波并发；同批混有支持 `priority` 的调用（`≥ 0`）时，后者平移后恒大于不支持工具（`-1 → 0`），先于其执行。
 
 ### 2.3 内核波次硬栏
 
@@ -66,6 +67,7 @@ CLI / TUI / daemon / WebUI / ACP
 2. 扫描同批所有非终端调用的最小原始优先级 `min_p`：
    - 若 `min_p < 0`，计算 `offset = -min_p`（使用 `i64`，避免 `i32::MIN` 取反溢出）；
    - 非终端调用的有效优先级为 `i64(raw_priority) + offset`，恒 `>= 0`；
+   - 不支持调度参数的工具原始优先级为 `-1`：同批出现时 `offset = 1`，支持 `priority` 的调用（`0 → 1`）排在不支持工具（`-1 → 0`）之前；同批全为不支持工具时全部平移为 `0`，同波并发；
    - 终端调用固定 `-1_i64`，始终严格排在所有非终端调用之后。
 3. 以 `BTreeMap<Reverse<i64>, Vec<usize>>` 分波，高优先级波次先执行；同波内按 `parallel_safe` 共享读锁或独占写锁并发执行，并发上限受 `JEIKCODE_MAX_PARALLEL_TOOLS`（默认 16）限制。
 4. 后续波次中 `require_prior_success == true` 的调用在前序更高优先级波次失败时被跳过；同波内失败不连坐。

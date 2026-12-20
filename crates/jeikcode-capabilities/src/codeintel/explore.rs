@@ -4262,7 +4262,7 @@ mod tests {
         assert!(props.get("priority").is_none());
         assert!(props.get("require_prior_success").is_none());
         let args = r#"{"query":"x","path":".","priority":9}"#;
-        assert_eq!(tool.execution_priority(args), 0);
+        assert_eq!(tool.execution_priority(args), -1);
         assert!(
             !tool.require_prior_success(r#"{"query":"x","path":".","require_prior_success":true}"#)
         );

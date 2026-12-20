@@ -1515,7 +1515,7 @@ mod tests {
         assert!(props.get("require_prior_success").is_none());
         assert_eq!(
             GlobTool::new().execution_priority(r#"{"pattern":"*.rs","priority":4}"#),
-            0
+            -1
         );
         assert!(!GlobTool::new()
             .require_prior_success(r#"{"pattern":"*.rs","require_prior_success":true}"#));

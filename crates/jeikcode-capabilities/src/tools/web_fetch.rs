@@ -982,7 +982,7 @@ mod tests {
         assert!(props.get("priority").is_none());
         assert!(props.get("require_prior_success").is_none());
         let args = r#"{"url":"https://example.com","priority":6}"#;
-        assert_eq!(WebFetchTool.execution_priority(args), 0);
+        assert_eq!(WebFetchTool.execution_priority(args), -1);
         assert!(!WebFetchTool.require_prior_success(
             r#"{"url":"https://example.com","require_prior_success":true}"#
         ));

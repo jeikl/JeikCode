@@ -2349,7 +2349,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(tool.execution_priority(r#"{"path":"x","priority":-2}"#), 0);
+        assert_eq!(tool.execution_priority(r#"{"path":"x","priority":-2}"#), -1);
         assert!(!tool.require_prior_success(r#"{"path":"x","require_prior_success":true}"#));
 
         // Verify cross-crate prompt files consistency when available

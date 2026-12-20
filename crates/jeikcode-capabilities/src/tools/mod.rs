@@ -425,7 +425,8 @@ pub(crate) fn coerce_eol(s: &str, eol: &str) -> String {
     }
 }
 
-/// 解析工具入参中的 `priority`（数字越大越先执行，默认 `0`，支持正负整数及字符串整数）。
+/// 解析工具入参中的 `priority`（数字越大越先执行，默认 `0`，支持整数字符串；
+/// 负数一律夹紧为 `0`，保证支持 `priority` 的工具始终为非负值）。
 pub(crate) fn parse_execution_priority(args: &str) -> i32 {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
         return 0;
@@ -441,7 +442,7 @@ pub(crate) fn parse_execution_priority(args: &str) -> i32 {
         None
     };
     parsed
-        .map(|n| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+        .map(|n| n.clamp(0, i64::from(i32::MAX)) as i32)
         .unwrap_or(0)
 }
 
@@ -2191,16 +2192,16 @@ mod tests {
         assert_eq!(parse_execution_priority("{}"), 0);
         assert_eq!(parse_execution_priority("not json"), 0);
         assert_eq!(parse_execution_priority(r#"{"priority":10}"#), 10);
-        assert_eq!(parse_execution_priority(r#"{"priority":-5}"#), -5);
+        assert_eq!(parse_execution_priority(r#"{"priority":-5}"#), 0);
         assert_eq!(parse_execution_priority(r#"{"priority":" 42 "}"#), 42);
-        assert_eq!(parse_execution_priority(r#"{"priority":"-7"}"#), -7);
+        assert_eq!(parse_execution_priority(r#"{"priority":"-7"}"#), 0);
         assert_eq!(
             parse_execution_priority(&format!(r#"{{"priority":{}}}"#, i64::from(i32::MAX) + 99)),
             i32::MAX
         );
         assert_eq!(
             parse_execution_priority(&format!(r#"{{"priority":{}}}"#, i64::from(i32::MIN) - 99)),
-            i32::MIN
+            0
         );
         assert_eq!(parse_execution_priority(r#"{"priority":true}"#), 0);
         assert_eq!(parse_execution_priority(r#"{"priority":"abc"}"#), 0);
@@ -2297,8 +2298,9 @@ mod tests {
         );
         assert!(!todo.is_terminal_wave("{}"));
 
-        // Read-only / exploration tools never expose scheduling params: they always
-        // run concurrently at the default wave priority.
+        // Read-only / exploration tools never expose scheduling params: they stay on the
+        // default unsupported priority (-1), which the kernel normalizes to the lowest
+        // non-terminal wave and runs concurrently within that wave.
         #[allow(unused_mut)]
         let mut readonly_tools = vec!["read", "grep", "glob"];
         #[cfg(feature = "codeintel")]
@@ -2321,8 +2323,8 @@ mod tests {
             );
             assert_eq!(
                 tool.execution_priority(r#"{"priority":5}"#),
-                0,
-                "{name} must ignore priority args"
+                -1,
+                "{name} must stay on the default unsupported priority (-1)"
             );
             assert!(
                 !tool.is_terminal_wave("{}"),

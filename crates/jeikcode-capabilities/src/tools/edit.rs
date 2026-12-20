@@ -6033,7 +6033,8 @@ fn b() { 2 }
             "require_prior_success": true
         })
         .to_string();
-        assert_eq!(EditFileTool.execution_priority(&args), -3);
+        // 负数优先级夹紧为 0，支持 priority 的工具始终为非负值。
+        assert_eq!(EditFileTool.execution_priority(&args), 0);
         assert!(EditFileTool.require_prior_success(&args));
 
         let r = EditFileTool.execute(&args, &ctx(ws.path())).await;
