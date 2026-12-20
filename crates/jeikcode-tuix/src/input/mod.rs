@@ -20,11 +20,12 @@ pub enum InputEvent {
     /// pinned at `[H - footer_rows + 1, H]`).
     Resize(u16, u16),
     /// Mouse scroll wheel. `delta` lines: negative = up (older
-    /// content), positive = down (newer). SGR mouse capture
-    /// (`?1002h` / `?1006h`) is intentionally disabled, so the host
-    /// terminal handles wheel events natively before they reach us
-    /// in practice — this variant survives only as a defensive
-    /// catch-all for terminals that forward wheel ticks outside the
-    /// SGR mouse protocol, and the event-loop arm is a no-op.
-    MouseScroll(i32),
+    /// content), positive = down (newer). Coordinates are 1-based.
+    MouseScroll { delta: i32, column: u16, row: u16 },
+    /// Left mouse button pressed at (column, row), 1-based.
+    MouseDown { column: u16, row: u16 },
+    /// Left mouse button dragged at (column, row), 1-based.
+    MouseDrag { column: u16, row: u16 },
+    /// Left mouse button released at (column, row), 1-based.
+    MouseUp { column: u16, row: u16 },
 }

@@ -264,6 +264,8 @@ pub enum UiLine {
     /// A visible separator between turns: `────── {label} ──────`.
     TurnSeparator {
         label: String,
+        /// Optional leading duration rendered in the accent blue style.
+        duration: Option<String>,
     },
     /// Semantic `/diff` overlay. Spans carry theme roles instead of embedded
     /// ANSI so retained rendering can clip safely and plain rendering can
@@ -729,6 +731,8 @@ pub struct StatusLine {
     /// (negative = earlier items, positive = later items). 0 keeps the
     /// automatic window and the panel scrollbar reflects the current offset.
     pub todo_scroll: isize,
+    /// Vertical scroll offset for the background process (tasks) panel.
+    pub tasks_scroll: isize,
     /// Active `task` fan-out, rendered as a fixed panel above the input. While
     /// present it takes the expanded top-panel slot and TodoWrite collapses.
     pub subtasks: Option<SubtaskProgress>,

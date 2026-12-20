@@ -7,17 +7,11 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // the jeikcode session transcript. `\x1b[3J` only affects scrollback;
         // it does not touch the visible screen rows.
         //
-        // Mouse capture (`\x1b[?1002h` button-event + `\x1b[?1006h` SGR
-        // coords) is intentionally NOT enabled here. We defer mouse wheel,
-        // cmd+drag selection, and cmd+C copy to the terminal's native
-        // handling — matches Claude Code's UX model. Trade-off: jeikcode's
-        // reverse-video drag selection and arboard/OSC52 clipboard write
-        // path are no longer reachable from interactive events. The
-        // disable-on-shutdown (`?1002l`/`?1006l`) sequences below are
-        // preserved as defensive hygiene against any other actor (a child
-        // process that exited weirdly, a prior jeikcode run that
-        // panicked before Drop) having left capture on.
-        let _ = out.write_all(b"\x1b[3J");
+        // Enable button-event + SGR mouse coordinates so the TUI can handle
+        // wheel scrolling and scrollbar click/drag in its own footer panels
+        // (Tasks / Processes). Text selection uses the terminal's Shift+drag
+        // override while mouse capture is active.
+        let _ = out.write_all(b"\x1b[3J\x1b[?1002h\x1b[?1006h");
         let _ = out.flush();
         Self {
             out,
@@ -325,7 +319,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             self.style_bold(Role::ToolName)
         };
 
-        let is_bash = jeikcode_capabilities::tools::is_shell_tool_name(&safe_name);
+        let is_bash = super::is_shell_display_name(&safe_name);
         if is_bash {
             crate::trace::pulse(
                 "BASH",

@@ -367,6 +367,14 @@ pub(crate) fn bind_observer_foreground(
 /// `AgentEvent::ApprovalNeeded` (which carries a snapshot of
 /// `conversation.messages`).  So by the time `/bg` runs,
 /// `ctx.current_session.messages` should be up-to-date.
+/// Refresh model/effort/mode from the new session's shared config authority
+/// after any TUI-side session switch so the footer and runtime stay aligned
+/// with WebUI selections.
+fn sync_session_config_authority(state: &mut UiState, ctx: &mut LoopCtx) {
+    jeikcode_daemon::sync_session_config_view(&ctx.current_session.id);
+    let _ = super::sync_authority_session_config(state, ctx);
+}
+
 fn sync_bg_foreground(ctx: &mut LoopCtx) {
     ctx.bg_manager.set_foreground_runtime(
         ctx.foreground_runtime_id,
@@ -427,6 +435,7 @@ fn bind_spawned_foreground(
     state.approval_panel = None;
     ctx.pending_runtime_request_id = None;
     sync_session_runtime_registry(ctx, state);
+    sync_session_config_authority(state, ctx);
     restart_foreground_view_bridge(ctx);
 }
 
@@ -470,6 +479,7 @@ fn adopt_session_as_view(
         schedule_resumed_runtime_replay(&mut ctx.foreground_replay_events, outcome.replay_events);
         ctx.pending_runtime_request_id = None;
         sync_session_runtime_registry(ctx, state);
+        sync_session_config_authority(state, ctx);
         restart_foreground_view_bridge(ctx);
         crate::tuix_trace!(
             "FOC",
@@ -556,6 +566,7 @@ pub(crate) fn open_catalog_session_view(
     _project_bucket: String,
 ) -> Result<(), String> {
     adopt_session_as_view(ctx, state, session)?;
+    sync_session_config_authority(state, ctx);
     crate::modals::session_picker::replay_session(renderer, state, &ctx.current_session, true);
     let short_id = ctx.current_session.short_id().to_string();
     renderer.render(UiLine::CommandOutput(
@@ -658,7 +669,19 @@ pub(crate) fn stop_foreground_view_bridge(ctx: &mut LoopCtx) {
     }
 }
 
-pub(crate) fn sync_session_runtime_registry(ctx: &LoopCtx, state: &UiState) {
+pub(crate) fn sync_turn_clock_from_registry(state: &mut crate::state::UiState, session_id: &str) {
+    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
+    let meta = SessionRuntimeRegistry::global().lookup(&session_id.to_string());
+    if let Some(entry) = meta.filter(|entry| entry.activity.is_live_turn()) {
+        state.sync_authoritative_turn_clock(
+            entry.turn_started_at_ms,
+            entry.paused_since_ms,
+            entry.accumulated_paused_ms,
+        );
+    }
+}
+
+pub(crate) fn sync_session_runtime_registry(ctx: &LoopCtx, state: &mut UiState) {
     use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
     use std::collections::HashSet;
 
@@ -685,7 +708,9 @@ pub(crate) fn sync_session_runtime_registry(ctx: &LoopCtx, state: &UiState) {
         } else {
             RuntimeActivity::Ready
         };
-        reg.set_activity(&selected_id, activity);
+        if reg.activity(&selected_id) != Some(activity) {
+            reg.set_activity(&selected_id, activity);
+        }
         if let Some(handle) = ctx.runtime.active_handle_for_registry() {
             reg.bind_handle(
                 &selected_id,
@@ -702,13 +727,19 @@ pub(crate) fn sync_session_runtime_registry(ctx: &LoopCtx, state: &UiState) {
             } else {
                 RuntimeActivity::Ready
             };
-            reg.set_activity(&session_id, activity);
+            if reg.activity(&session_id) != Some(activity) {
+                reg.set_activity(&session_id, activity);
+            }
             if let Some(handle) = handle {
                 reg.bind_handle(&session_id, handle, Some(runtime_id));
             }
         }
     }
     reg.retain_sessions(&keep);
+    // Restore the shared turn stopwatch after a session switch / runtime
+    // bind — local `Instant` resets at 0 on switch, while WebUI reads the same
+    // registry clock via `/chat/runtime`.
+    sync_turn_clock_from_registry(state, &selected_id);
 }
 
 fn render_bg_resume_error(renderer: &mut dyn Renderer, error: bg_runtime::BgError) {
@@ -755,6 +786,7 @@ pub(crate) fn apply_resume_outcome(
     ));
     renderer.flush();
     sync_session_runtime_registry(ctx, state);
+    sync_session_config_authority(state, ctx);
     restart_foreground_view_bridge(ctx);
 }
 

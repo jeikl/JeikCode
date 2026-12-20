@@ -272,7 +272,28 @@ impl<W: Write + Send> RetainedRenderer<W> {
         rows.push(head);
 
         let shown = view.rows.len().min(Self::MAX_TASK_PANEL_ROWS);
-        for task in view.rows.iter().take(shown) {
+        let max_start = view.rows.len().saturating_sub(shown);
+        let start = (self.status.tasks_scroll.max(0) as usize).min(max_start);
+        let has_scrollbar = view.rows.len() > shown;
+        let track_rows = shown;
+        let thumb_len = if has_scrollbar && track_rows > 0 {
+            ((track_rows * shown) / view.rows.len())
+                .max(1)
+                .min(track_rows)
+        } else {
+            0
+        };
+        let thumb_pos = if max_start > 0 && track_rows > thumb_len {
+            start * (track_rows - thumb_len) / max_start
+        } else {
+            0
+        };
+        let scrollbar_track_style = CellStyle {
+            faint: true,
+            ..self.style_for(Role::Muted)
+        };
+        let scrollbar_thumb_style = self.style_bold(Role::Brand);
+        for (row_idx, task) in view.rows.iter().skip(start).take(shown).enumerate() {
             let tone = if task.promoted {
                 Role::TaskPromoted
             } else {
@@ -298,6 +319,31 @@ impl<W: Write + Send> RetainedRenderer<W> {
             if !meta.is_empty() {
                 push_str_cells(&mut row, "  ", &pad);
                 push_str_cells(&mut row, meta, &self.style_for(Role::ProcessMeta));
+            }
+            if has_scrollbar {
+                let used: usize = row.iter().map(|c| c.width as usize).sum();
+                let target = rule_width.saturating_sub(1);
+                if used < target {
+                    push_str_cells(&mut row, &" ".repeat(target - used), &pad);
+                }
+                let on_thumb = row_idx >= thumb_pos && row_idx < thumb_pos + thumb_len;
+                let glyph = if self.caps.unicode_symbols {
+                    if on_thumb {
+                        "█"
+                    } else {
+                        "│"
+                    }
+                } else if on_thumb {
+                    "#"
+                } else {
+                    "|"
+                };
+                let style = if on_thumb {
+                    &scrollbar_thumb_style
+                } else {
+                    &scrollbar_track_style
+                };
+                push_str_cells(&mut row, glyph, style);
             }
             rows.push(row);
         }

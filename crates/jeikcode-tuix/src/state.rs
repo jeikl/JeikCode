@@ -878,6 +878,9 @@ pub struct QueuedMessage {
 pub struct PendingSteer {
     pub message: QueuedMessage,
     pub display_text: String,
+    /// Caller-minted persistent/client identity used to withdraw the steer
+    /// from the kernel and the shared registry view.
+    pub message_id: Option<String>,
 }
 
 /// Semantic process item tracked for the `/process` inspector (key-details
@@ -1003,6 +1006,9 @@ pub struct UiState {
     /// e.g. a reasoning-only / `<think>`-only completion the TUI would otherwise
     /// show as a blank bubble — so it can surface a notice instead.
     pub turn_rendered_visible_text: bool,
+    /// Whether the current assistant prose buffer was already flushed as a
+    /// line break when the model transitioned into tool-call argument streaming.
+    pub streaming_text_flushed_for_tool: bool,
     /// Whether the CURRENT turn produced any reasoning (a `ReasoningDelta`),
     /// regardless of `show_reasoning`. Reset at turn start/end. Lets the blank-
     /// turn notice say "only reasoning, press Ctrl+O" vs "no output at all".
@@ -1074,6 +1080,12 @@ pub struct UiState {
     pub turn_timer_paused_since: Option<std::time::Instant>,
     /// Total interactive-wait time already folded out of `turn_elapsed()`.
     pub turn_timer_paused_total: std::time::Duration,
+    /// Shared registry clock snapshot (server epoch ms) for this turn. When
+    /// present it overrides the local Instant fallback so TUI and WebUI show
+    /// the same stopwatch even after session switches / `/webui` attach.
+    pub turn_clock_started_at_ms: Option<u64>,
+    pub turn_clock_paused_since_ms: Option<u64>,
+    pub turn_clock_accumulated_paused_ms: u64,
     /// When the current phase began. Reset on every phase transition
     /// (on_submit, on_thinking, on_tool_call_streaming,
     /// on_tool_call_started) so the spinner shows time spent on the
@@ -1241,6 +1253,8 @@ pub struct UiState {
     pub active_todos: Option<crate::render::TodoProgress>,
     /// Signed scroll offset for the footer todo panel (see StatusLine::todo_scroll).
     pub todo_scroll: isize,
+    /// Vertical scroll offset for the footer process/tasks panel.
+    pub tasks_scroll: isize,
     /// Current reasoning_effort level for the active provider.
     pub reasoning_effort: Option<String>,
     /// Active goal condition string, if a `/goal` is running.
@@ -1278,9 +1292,11 @@ pub struct UiState {
 #[derive(Debug, Clone)]
 pub struct ActiveToolBatch {
     pub call_ids: Vec<String>,
-    /// Edit/Write batches render child result rows + diff blocks append-only
-    /// instead of in-place child updates, so each edit shows its diff.
+    /// Edit/Write batches keep child rows visible from batch start and update
+    /// them in place; parsed diff blocks are buffered here and appended once
+    /// the whole batch settles.
     pub deferred_children: bool,
+    pub deferred_diffs: Vec<Vec<crate::render::DiffEntry>>,
 }
 
 /// Stats captured at `TurnComplete` and held until the next event decides
@@ -1407,6 +1423,7 @@ impl UiState {
             last_request_prompt: 0,
             turn_output_chars: 0,
             turn_rendered_visible_text: false,
+            streaming_text_flushed_for_tool: false,
             turn_saw_reasoning: false,
             last_assistant_response: String::new(),
             response_finalized: false,
@@ -1422,6 +1439,9 @@ impl UiState {
             turn_started_at: None,
             turn_timer_paused_since: None,
             turn_timer_paused_total: std::time::Duration::ZERO,
+            turn_clock_started_at_ms: None,
+            turn_clock_paused_since_ms: None,
+            turn_clock_accumulated_paused_ms: 0,
             phase_started_at: None,
             last_stream_activity: None,
             last_context: None,
@@ -1457,6 +1477,7 @@ impl UiState {
             todo_titles: std::collections::HashMap::new(),
             active_todos: None,
             todo_scroll: 0,
+            tasks_scroll: 0,
             reasoning_effort: None,
             goal_condition: None,
             goal_round: 0,
@@ -1657,6 +1678,7 @@ impl UiState {
         let snap = self
             .last_context
             .get_or_insert_with(ContextSnapshot::default);
+        let full_occupancy = telemetry.prompt.saturating_add(telemetry.completion);
         if let Some(compacted) = telemetry.compacted_context_tokens {
             let used = compacted as usize;
             snap.used_tokens = Some(used);
@@ -1668,10 +1690,19 @@ impl UiState {
             snap.system_tokens = breakdown.system_prompt;
             snap.tool_defs_tokens = breakdown.tool_defs;
             snap.cold_zone_tokens = breakdown.cold_summary;
-            snap.sent_tokens = prompt
+            // WebUI footer shows `prompt + completion`; keep the restored TUI
+            // gauge on the same occupancy basis instead of prompt-only.
+            let used = if full_occupancy > 0 {
+                full_occupancy
+            } else {
+                prompt
+            };
+            snap.sent_tokens = used
                 .saturating_sub(breakdown.system_prompt)
                 .saturating_sub(breakdown.tool_defs);
-            snap.used_tokens = Some(prompt);
+            snap.used_tokens = Some(used);
+        } else if full_occupancy > 0 {
+            snap.used_tokens = Some(full_occupancy);
         } else if telemetry.prompt > 0 {
             snap.used_tokens = Some(telemetry.prompt);
         }
@@ -1733,6 +1764,17 @@ impl UiState {
     /// the same clock, and interactive user waits freeze it (prior waits are
     /// subtracted once resumed).
     pub fn turn_elapsed(&self) -> Option<std::time::Duration> {
+        if let Some(started_ms) = self.turn_clock_started_at_ms {
+            let now_ms = u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0);
+            let paused = self.turn_clock_accumulated_paused_ms.saturating_add(
+                self.turn_clock_paused_since_ms
+                    .map(|since| now_ms.saturating_sub(since))
+                    .unwrap_or(0),
+            );
+            return Some(std::time::Duration::from_millis(
+                now_ms.saturating_sub(started_ms).saturating_sub(paused),
+            ));
+        }
         self.turn_started_at.map(|started| {
             let now = self
                 .turn_timer_paused_since
@@ -1740,6 +1782,28 @@ impl UiState {
             now.saturating_duration_since(started)
                 .saturating_sub(self.turn_timer_paused_total)
         })
+    }
+
+    /// Adopt the shared runtime-registry turn clock snapshot. TUI and WebUI
+    /// both read the same epoch + pause accounting, so switching sessions or
+    /// opening `/webui` mid-turn never restarts at 0 and never disagrees.
+    pub fn sync_authoritative_turn_clock(
+        &mut self,
+        started_at_ms: Option<u64>,
+        paused_since_ms: Option<u64>,
+        accumulated_paused_ms: u64,
+    ) {
+        if let Some(started) = started_at_ms {
+            self.turn_clock_started_at_ms = Some(started);
+            self.turn_clock_paused_since_ms = paused_since_ms;
+            self.turn_clock_accumulated_paused_ms = accumulated_paused_ms;
+        }
+    }
+
+    pub fn clear_authoritative_turn_clock(&mut self) {
+        self.turn_clock_started_at_ms = None;
+        self.turn_clock_paused_since_ms = None;
+        self.turn_clock_accumulated_paused_ms = 0;
     }
 
     /// Anchor the whole-turn clock if a runtime-driven / synced turn began
@@ -1866,10 +1930,12 @@ impl UiState {
         self.turn_started_at = Some(now);
         self.turn_timer_paused_since = None;
         self.turn_timer_paused_total = std::time::Duration::ZERO;
+        self.clear_authoritative_turn_clock();
         self.phase_started_at = Some(now);
         // Fresh turn: no visible text or reasoning seen yet (drives the
         // blank-turn notice on TurnComplete).
         self.turn_rendered_visible_text = false;
+        self.streaming_text_flushed_for_tool = false;
         self.turn_saw_reasoning = false;
         // Fresh turn: no failure cause has been shown yet, so a summary this turn
         // won't wrongly suppress its reason based on a prior turn's error line.
@@ -1919,6 +1985,7 @@ impl UiState {
         self.turn_started_at = None;
         self.turn_timer_paused_since = None;
         self.turn_timer_paused_total = std::time::Duration::ZERO;
+        self.clear_authoritative_turn_clock();
         self.phase_started_at = None;
         // Per-turn token tallies are consumed by the separator that renders just
         // before this; clear them so the next turn starts fresh.
@@ -1928,6 +1995,7 @@ impl UiState {
         self.turn_cached_display = 0;
         self.turn_output_chars = 0;
         self.turn_rendered_visible_text = false;
+        self.streaming_text_flushed_for_tool = false;
         self.turn_saw_reasoning = false;
         self.reasoning_segment_open = false;
         self.reasoning_accumulated.clear();
@@ -1960,6 +2028,7 @@ impl UiState {
                 self.active_todos = None;
                 self.todo_titles.clear();
                 self.todo_scroll = 0;
+                self.tasks_scroll = 0;
             }
         }
         // The interactive `/usage` tab panel is streaming-only. Drop it (but keep
@@ -1976,6 +2045,7 @@ impl UiState {
         self.turn_started_at = None;
         self.turn_timer_paused_since = None;
         self.turn_timer_paused_total = std::time::Duration::ZERO;
+        self.clear_authoritative_turn_clock();
         self.phase_started_at = None;
         self.turn_prompt_tokens = 0;
         self.turn_completion_tokens = 0;
@@ -1983,6 +2053,7 @@ impl UiState {
         self.turn_cached_display = 0;
         self.turn_output_chars = 0;
         self.turn_rendered_visible_text = false;
+        self.streaming_text_flushed_for_tool = false;
         self.turn_saw_reasoning = false;
         self.reasoning_segment_open = false;
         self.reasoning_accumulated.clear();
@@ -2029,6 +2100,7 @@ impl UiState {
         self.turn_started_at = None;
         self.turn_timer_paused_since = None;
         self.turn_timer_paused_total = std::time::Duration::ZERO;
+        self.clear_authoritative_turn_clock();
         self.phase_started_at = None;
     }
 
@@ -2128,6 +2200,7 @@ impl UiState {
                 image_markers: Vec::new(),
             },
             display_text: display,
+            message_id: None,
         });
     }
 
@@ -3143,6 +3216,7 @@ mod tests {
             ActiveToolBatch {
                 call_ids: vec![],
                 deferred_children: false,
+                deferred_diffs: Vec::new(),
             },
         );
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -3189,6 +3263,7 @@ mod tests {
             ActiveToolBatch {
                 call_ids: vec![],
                 deferred_children: false,
+                deferred_diffs: Vec::new(),
             },
         );
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -3675,6 +3750,7 @@ mod tests {
                     image_markers: Vec::new(),
                 },
                 display_text: text.to_owned(),
+                message_id: None,
             }
         }
 
@@ -3800,6 +3876,7 @@ mod tests {
                 image_markers: Vec::new(),
             },
             display_text: text.to_owned(),
+            message_id: None,
         };
         let mut st = UiState::new();
         st.on_steer_sent(pending("local"));
@@ -3878,6 +3955,7 @@ mod tests {
                 image_markers: Vec::new(),
             },
             display_text: "steer".into(),
+            message_id: None,
         });
         assert_eq!(s.turn_started_at, Some(started));
 

@@ -149,7 +149,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             UiLine::UserWithAttachments { text, attachments } => {
                 self.push_user_message(&text, &attachments);
             }
-            UiLine::TurnSeparator { label } => {
+            UiLine::TurnSeparator { label, duration } => {
                 self.last_mark_was_assistant = false;
                 self.last_block_was_reasoning = false;
                 let w = (self.screen.width() as usize).saturating_sub(PAD_COL * 2);
@@ -157,8 +157,17 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // terminals (the reported `✗ Stopped` → `□` tofu).
                 let label = crate::glyph::downgrade_glyphs(&label, self.caps.unicode_symbols);
                 let safe = scrub_controls(&label);
+                let duration = duration.map(|d| {
+                    let downgraded = crate::glyph::downgrade_glyphs(&d, self.caps.unicode_symbols);
+                    scrub_controls(&downgraded)
+                });
                 let lw = crate::width::display_width(&safe);
-                let padded = 1 + lw + 1;
+                let dw = duration
+                    .as_deref()
+                    .map(crate::width::display_width)
+                    .unwrap_or(0);
+                let gap = usize::from(duration.is_some() && !safe.is_empty()) * 3;
+                let padded = 1 + dw + gap + lw + 1;
                 let remaining = w.saturating_sub(padded);
                 let left = remaining / 2;
                 let right = remaining - left;
@@ -182,7 +191,16 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                     });
                 }
                 push_str_cells(&mut row, " ", &pad);
-                push_str_cells(&mut row, &safe, &rule);
+                if let Some(duration) = duration.as_deref() {
+                    let duration_style = self.style_bold(Role::Brand);
+                    push_str_cells(&mut row, duration, &duration_style);
+                    if !safe.is_empty() {
+                        push_str_cells(&mut row, " · ", &rule);
+                    }
+                }
+                if !safe.is_empty() {
+                    push_str_cells(&mut row, &safe, &rule);
+                }
                 push_str_cells(&mut row, " ", &pad);
                 for _ in 0..right {
                     row.push(Cell {
@@ -591,7 +609,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // via `format_shell_command` (shell-boundary wrapping, no
                 // truncation). The `● Bash` header + `└` gutter already mark it
                 // as a shell command, so the command text renders plainly.
-                let is_bash = jeikcode_capabilities::tools::is_shell_tool_name(&safe_name);
+                let is_bash = is_shell_display_name(&safe_name);
                 if is_bash && !safe_detail.is_empty() {
                     self.push_bash_command_block(&safe_name, &safe_detail);
                 } else {
@@ -909,8 +927,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                     .filter(|entry| entry.kind != DiffKind::Separator)
                     .count();
                 let ellipsis = if unicode { "\u{2026}" } else { "..." };
-                let title = if unicode { "← Edit" } else { "< Edit" };
-                self.push_body_text(title, &muted);
+                // The preceding tool/group row already carries the file +
+                // `(+N -N)` summary; show the diff directly without a second
+                // bare `← Edit` line.
                 let mut shown = 0usize;
                 let screen_w = self.screen.width() as usize;
                 for entry in &entries {
@@ -1321,6 +1340,39 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         self.screen.set_sync_suppressed(self.in_sync_batch);
         self.body_lines.clear();
         self.scrolled_off = 0;
+        // A replay/reset can run while a modal footer (notably the `/sessions`
+        // picker with its `MenuKind::SessionList` menu) owns the old footer.
+        // Leaving that transient chrome in place makes
+        // `replay_bounded_scrollback()` compute its visible body capacity
+        // against a screen-height picker menu (~1 body row), pinning
+        // `scrolled_off` near the tail; when the picker closes and the normal
+        // input footer returns, the tail is bottom-anchored and the rest of
+        // the viewport becomes a giant blank gap until resize/reflow.
+        self.menu = None;
+        self.input_buf.clear();
+        self.input_cursor_byte = 0;
+        self.input_attachments.clear();
+        self.modal_overlay = None;
+        self.diff_overlay_active = false;
+        self.inflight_tool = None;
+        self.inflight_tool_rows = 0;
+        self.inflight_hint = None;
+        self.inflight_output.clear();
+        self.inflight_icon.clear();
+        self.inflight_meta.clear();
+        self.live_group = None;
+        // Clear stale transient footer panels from the previous session so the
+        // replay footer-height calculation matches the normal idle footer.
+        self.status.pending_messages.clear();
+        self.status.command_output = None;
+        self.status.todo = None;
+        self.status.todo_scroll = 0;
+        self.status.subtasks = None;
+        self.status.goal = None;
+        self.status.tasks = None;
+        self.status.approval = None;
+        self.status.user_input = None;
+        self.status.round_cap_panel = None;
         self.welcome_line_count = 0;
         // Fresh session (`/clear`, `/session`): forget the cached welcome banner
         // AND the rolled tip selection so the next welcome rolls new tips. (A
@@ -1573,14 +1625,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             }
         }
         let _ = self.out.flush();
-        // Mouse capture intentionally NOT re-enabled on resume. We deferred
-        // mouse wheel / cmd+drag selection / cmd+C copy to the terminal's
-        // native handling at startup (see with_writer comment), so resume
-        // must keep that contract — re-enabling here would suddenly steal
-        // wheel events back from the terminal after the user returned from
-        // an external subprocess. The matching disable in
-        // suspend_for_external is still emitted so any subprocess that
-        // somehow turned capture on during its run gets cleaned up here.
+        // Re-enable mouse capture after an external subprocess (suspend_for_external
+        // disabled it so OAuth/shell had a clean terminal).
+        let _ = self.out.write_all(b"\x1b[?1002h\x1b[?1006h");
         let _ = self.out.flush();
         crate::tuix_trace!("FOC", "stage=external_resume_end owner=tui");
     }

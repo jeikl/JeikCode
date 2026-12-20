@@ -593,9 +593,18 @@ pub(crate) fn snapshot_used_tokens(messages: &[jeikcode_kernel::message::Message
     messages
         .iter()
         .rev()
-        .find(|m| m.role == Role::Assistant)
-        .and_then(|m| m.meta.as_ref())
-        .map(|meta| meta.used_tokens)
+        .filter(|m| m.role == Role::Assistant)
+        .filter_map(|m| m.meta.as_ref())
+        .find(|meta| !meta.anchor_stale && meta.finish_reason != "incomplete")
+        .map(|meta| {
+            // Latest context gauge anchor is full response occupancy
+            // `prompt + completion`; prompt-only `used_tokens` is fallback only.
+            if meta.tokens.prompt > 0 {
+                meta.tokens.prompt.saturating_add(meta.tokens.completion)
+            } else {
+                meta.used_tokens
+            }
+        })
         .unwrap_or(0)
 }
 

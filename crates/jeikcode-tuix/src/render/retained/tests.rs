@@ -416,6 +416,7 @@ fn status_basic() -> StatusLine {
     StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/project/jeikcode".into(),
         history: None,
@@ -866,6 +867,7 @@ fn build_status_row_renders_mode_badge_before_left_run() {
     let status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -924,6 +926,7 @@ fn shell_mode_shows_shell_badge_overriding_plan() {
     let status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1001,6 +1004,7 @@ fn build_status_row_mode_indicator_wins_over_bypass() {
     let status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1054,6 +1058,7 @@ fn build_status_row_mode_indicator_uses_mode_purple() {
     let status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1110,6 +1115,7 @@ fn build_status_row_plan_indicator_uses_plan_colour() {
     let status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1167,6 +1173,7 @@ fn build_status_row_build_indicator_renders_badge() {
     let status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1211,6 +1218,7 @@ fn build_status_row_bypass_without_mode_indicator() {
     let status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -5066,6 +5074,7 @@ fn retained_turn_separator_renders_via_vterm() {
     let status = status_basic();
     r.render(UiLine::TurnSeparator {
         label: "Sealed · 1 turn".into(),
+        duration: None,
     });
     r.render(UiLine::InputPrompt {
         buf: String::new(),
@@ -5101,6 +5110,7 @@ fn retained_turn_separator_rule_uses_default_fg() {
     let status = status_basic();
     r.render(UiLine::TurnSeparator {
         label: "resumed: mcp with plan mode".into(),
+        duration: None,
     });
     r.render(UiLine::InputPrompt {
         buf: String::new(),
@@ -9494,27 +9504,22 @@ fn retained_message_marks_decremented_on_drain() {
 }
 
 #[test]
-fn retained_with_writer_does_not_enable_mouse_capture() {
-    // Contract inverted: mouse capture is intentionally disabled at
-    // startup so wheel / cmd+drag selection / cmd+C copy stay with
-    // the terminal's native handling. Previously this test asserted
-    // ?1002h/?1006h were emitted at startup; that behaviour was
-    // removed by the "disable mouse capture, defer to terminal-
-    // native selection/wheel" change.
+fn retained_with_writer_enables_mouse_capture() {
+    // Footer panels (Tasks / Processes) scroll via mouse wheel and scrollbar
+    // click/drag, which requires button-event + SGR coordinate reporting.
     let buf = Arc::new(Mutex::new(Vec::new()));
     let sink = CapturingSink(buf.clone());
     let r = RetainedRenderer::with_writer(sink, caps_with_color(), 80, 24);
-    // Snapshot startup bytes BEFORE Drop emits the disable sequence.
     let startup = buf.lock().unwrap().clone();
     let s = String::from_utf8_lossy(&startup);
     assert!(
-            !s.contains("\x1b[?1002h"),
-            "startup must NOT enable button-event tracking — defer to terminal-native wheel/selection: {:?}",
-            s
-        );
+        s.contains("\x1b[?1002h"),
+        "startup must enable button-event tracking: {:?}",
+        s
+    );
     assert!(
-        !s.contains("\x1b[?1006h"),
-        "startup must NOT enable SGR mouse coords — defer to terminal-native wheel/selection: {:?}",
+        s.contains("\x1b[?1006h"),
+        "startup must enable SGR mouse coords: {:?}",
         s
     );
     drop(r);
@@ -9557,12 +9562,7 @@ fn retained_suspend_disables_mouse_capture() {
 }
 
 #[test]
-fn retained_resume_does_not_reenable_mouse_capture() {
-    // Contract inverted: resume must NOT re-enable mouse capture,
-    // because startup never enabled it. Re-enabling here would
-    // suddenly steal wheel events back from the terminal after the
-    // user returns from an external subprocess (OAuth browser,
-    // shell prompt), breaking the deferred-to-terminal contract.
+fn retained_resume_reenables_mouse_capture() {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let sink = CapturingSink(buf.clone());
     let mut r = RetainedRenderer::with_writer(sink, caps_with_color(), 80, 24);
@@ -9572,13 +9572,13 @@ fn retained_resume_does_not_reenable_mouse_capture() {
     let bytes = buf.lock().unwrap().clone();
     let s = String::from_utf8_lossy(&bytes);
     assert!(
-        !s.contains("\x1b[?1002h"),
-        "resume must NOT re-enable button-event tracking — defer to terminal: {:?}",
+        s.contains("\x1b[?1002h"),
+        "resume must re-enable button-event tracking: {:?}",
         s
     );
     assert!(
-        !s.contains("\x1b[?1006h"),
-        "resume must NOT re-enable SGR mouse coords — defer to terminal: {:?}",
+        s.contains("\x1b[?1006h"),
+        "resume must re-enable SGR mouse coords: {:?}",
         s
     );
 }
@@ -11681,6 +11681,7 @@ fn retained_overflow_burst_does_not_duplicate_tail_rows() {
     r.render(UiLine::AssistantText("ENDPARA_UNIQUE\n".into()));
     r.render(UiLine::TurnSeparator {
         label: "DONE_LABEL_UNIQUE".into(),
+        duration: None,
     });
     r.flush_deferred();
     drain_into_vterm(&buf, &mut vterm);
@@ -13136,7 +13137,8 @@ fn retained_whoami_after_screen_fill_renders_each_line_exactly_once() {
     // additional overflow LFs.
     r.render(UiLine::AssistantLineBreak);
     r.render(UiLine::TurnSeparator {
-        label: "✓ Done · 5 轮 · 6 工具 · 26.4s · 1696 tokens".into(),
+        label: "5 轮 · 6 工具 · 1696 tokens".into(),
+        duration: Some("26.4s".into()),
     });
     r.flush_deferred();
     drain_into_vterm(&buf, &mut vterm);
@@ -13510,6 +13512,7 @@ fn footer_height_mirrors_match_during_approval() {
     let mut status = StatusLine {
         provider: String::new(),
         todo_scroll: 0,
+        tasks_scroll: 0,
         model: String::new(), // no status row (has_status=false → status_rows=0)
         cwd: String::new(),
         history: None,

@@ -7485,6 +7485,85 @@ fn push_chat_replay(log: &mut ReplayLog, event: ChatEvent) -> u64 {
     log.push(event)
 }
 
+fn push_coalesced_registry_replay(
+    buf: &mut Vec<(u64, ChatEvent)>,
+    registry_seq: u64,
+    event: ChatEvent,
+) {
+    let merged = match (buf.last_mut(), &event) {
+        (
+            Some((
+                prev_reg_seq,
+                ChatEvent::TextDelta {
+                    content: prev,
+                    message_id: pm,
+                    part_id: pp,
+                    part_rev: pr,
+                    ..
+                },
+            )),
+            ChatEvent::TextDelta {
+                content,
+                message_id,
+                part_id,
+                part_rev,
+                ..
+            },
+        ) if pm == message_id && pp == part_id => {
+            prev.push_str(content);
+            if part_rev.is_some() {
+                *pr = *part_rev;
+            }
+            *prev_reg_seq = registry_seq;
+            true
+        }
+        (
+            Some((
+                prev_reg_seq,
+                ChatEvent::ReasoningDelta {
+                    content: prev,
+                    message_id: pm,
+                    part_id: pp,
+                    part_rev: pr,
+                    ..
+                },
+            )),
+            ChatEvent::ReasoningDelta {
+                content,
+                message_id,
+                part_id,
+                part_rev,
+                ..
+            },
+        ) if pm == message_id && pp == part_id => {
+            prev.push_str(content);
+            if part_rev.is_some() {
+                *pr = *part_rev;
+            }
+            *prev_reg_seq = registry_seq;
+            true
+        }
+        (
+            Some((
+                prev_reg_seq,
+                ChatEvent::ToolOutputChunk {
+                    id: prev_id,
+                    chunk: prev,
+                },
+            )),
+            ChatEvent::ToolOutputChunk { id, chunk },
+        ) if prev_id == id => {
+            prev.push_str(chunk);
+            *prev_reg_seq = registry_seq;
+            true
+        }
+        _ => false,
+    };
+    if !merged {
+        buf.push((registry_seq, event));
+    }
+}
+
 fn push_chat_replay_legacy(buf: &mut Vec<ChatEvent>, event: ChatEvent) {
     match (&event, buf.last_mut()) {
         (
@@ -24629,17 +24708,37 @@ async fn attach_registry_chat_watch(
     let mut projector = ChatRuntimeProjector::default();
     let mut replay_head = Vec::new();
     if running {
+        let started_at_ms = reg
+            .lookup(&session_id.to_string())
+            .and_then(|entry| entry.turn_started_at_ms);
+        // The registry journal stores raw Agent/View observations (one per
+        // streamed delta). Replaying those literally made a newly opened WebUI
+        // rebuild TUI history chunk-by-chunk and inflate token/telemetry state.
+        // Coalesce adjacent text/reasoning/tool-output frames, then emit one
+        // ordered replay batch (same policy as the `/chat` ReplayLog).
+        let mut coalesced: Vec<(u64, ChatEvent)> = Vec::new();
+        let mut stamped_root_user = false;
         for sequenced in replay.into_iter().skip(replay_after_terminal) {
             let registry_seq = sequenced.sequence;
             if skip_through_registry_seq.is_some_and(|skip| registry_seq <= skip) {
                 continue;
             }
-            for chat_event in project_registry_event_to_chat(&mut projector, session_id, sequenced)
+            for mut chat_event in
+                project_registry_event_to_chat(&mut projector, session_id, sequenced)
             {
-                let seq = state.active_chats.next_session_frame_seq(session_id).await;
-                record_registry_watch_cursor(session_id, registry_seq, seq);
-                replay_head.push((seq, chat_event));
+                if let ChatEvent::User { created_at, .. } = &mut chat_event {
+                    if !stamped_root_user && created_at.is_none() {
+                        *created_at = started_at_ms;
+                        stamped_root_user = true;
+                    }
+                }
+                push_coalesced_registry_replay(&mut coalesced, registry_seq, chat_event);
             }
+        }
+        for (registry_seq, chat_event) in coalesced {
+            let seq = state.active_chats.next_session_frame_seq(session_id).await;
+            record_registry_watch_cursor(session_id, registry_seq, seq);
+            replay_head.push((seq, chat_event));
         }
     }
     let chats = state.active_chats.clone();
@@ -28909,6 +29008,15 @@ async fn chat_runtime(
     } else {
         0
     };
+    // TUI-owned turns have no ActiveChatOperation (`chat_started_at == None`),
+    // so fall back to the shared registry turn clock. Without this, opening
+    // `/webui` from a running TUI turn reports `started_at: null` and the web
+    // stopwatch starts from 0 instead of matching the TUI's elapsed time.
+    let started_at = if running {
+        chat_started_at.or_else(|| meta.as_ref().and_then(|entry| entry.turn_started_at_ms))
+    } else {
+        None
+    };
     Json(serde_json::json!({
         "running": running,
         "releasing": chat_releasing,
@@ -28919,7 +29027,7 @@ async fn chat_runtime(
         "phase_started_at": phase_started_at,
         "owner": compaction_owner,
         "revision": execution_revision,
-        "started_at": chat_started_at,
+        "started_at": started_at,
         "compaction_started_at": compaction_phase_started_at,
         "paused_since_ms": paused_since_ms,
         "accumulated_paused_ms": accumulated_paused_ms,

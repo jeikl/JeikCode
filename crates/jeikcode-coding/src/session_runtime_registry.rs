@@ -154,6 +154,9 @@ pub struct SessionRuntimeEntry {
     pub paused_since_ms: Option<u64>,
     /// Accumulated interactive wait pause duration (ms) in the active turn.
     pub accumulated_paused_ms: u64,
+    /// Wall-clock epoch (ms) when the active turn started. Shared by TUI and
+    /// WebUI so both stopwatches and `/chat/runtime` use the same anchor.
+    pub turn_started_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +209,7 @@ impl LiveInner {
                 last_terminal: None,
                 paused_since_ms: None,
                 accumulated_paused_ms: 0,
+                turn_started_at_ms: None,
             },
             handle: None,
             journal: VecDeque::new(),
@@ -300,6 +304,10 @@ impl LiveInner {
     }
 
     fn update_pause_clock(&mut self, next_activity: RuntimeActivity, now_ms: u64) {
+        let was_live = self.meta.activity.is_live_turn();
+        if next_activity.is_live_turn() && !was_live {
+            self.meta.turn_started_at_ms = Some(now_ms);
+        }
         let is_waiting = matches!(
             next_activity,
             RuntimeActivity::WaitingApproval | RuntimeActivity::WaitingUserInput
@@ -777,6 +785,7 @@ impl SessionRuntimeRegistry {
         inner.meta.last_terminal = Some(terminal.to_string());
         inner.meta.paused_since_ms = None;
         inner.meta.accumulated_paused_ms = 0;
+        inner.meta.turn_started_at_ms = None;
         inner.push_activity(RuntimeActivity::Ready);
         true
     }

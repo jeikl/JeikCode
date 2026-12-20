@@ -559,6 +559,16 @@ fn persist_runtime_telemetry(
     }
 }
 
+/// Full response occupancy used by the context gauge: `prompt + completion`
+/// (matches kernel `anchored_context_tokens` and WebUI's footer total).
+fn context_occupancy_tokens(meta: &jeikcode_kernel::message::MessageMeta) -> usize {
+    if meta.tokens.prompt > 0 {
+        meta.tokens.prompt.saturating_add(meta.tokens.completion) as usize
+    } else {
+        meta.used_tokens as usize
+    }
+}
+
 fn observe_runtime_telemetry(
     event: &AgentEvent,
     resources: Option<&RuntimeResources>,
@@ -575,8 +585,10 @@ fn observe_runtime_telemetry(
                 .and_then(|runtime| runtime.parts.context_breakdown_hook())
                 .and_then(|hook| hook.latest())
                 .map(|estimate| {
-                    let normalized =
-                        crate::context::normalize_breakdown(estimate, meta.used_tokens as usize);
+                    let normalized = crate::context::normalize_breakdown(
+                        estimate,
+                        context_occupancy_tokens(meta),
+                    );
                     ContextBreakdownStats {
                         prompt: normalized.prompt,
                         system_prompt: normalized.system_prompt,
@@ -6565,7 +6577,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         match event {
                         Some(event) if native_protocol => match event {
                             AgentEvent::Usage(meta) => {
-                                observed_tokens = Some(meta.used_tokens as usize);
+                                observed_tokens = Some(context_occupancy_tokens(&meta));
                                 turn_stats.turn_count = turn_stats.turn_count.saturating_add(1);
                                 turn_stats.last_usage = Some(meta.clone());
                                 let request_id = meta.request_id;
@@ -6576,7 +6588,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     .map(|estimate| {
                                         crate::context::normalize_breakdown(
                                             estimate,
-                                            meta.used_tokens as usize,
+                                            context_occupancy_tokens(&meta),
                                         )
                                     });
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
@@ -7214,7 +7226,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let mut request_id = 0;
                             let mut breakdown = None;
                             if let AgentEvent::Usage(meta) = &event {
-                                observed_tokens = Some(meta.used_tokens as usize);
+                                observed_tokens = Some(context_occupancy_tokens(meta));
                                 request_id = meta.request_id;
                                 breakdown = resources
                                     .as_ref()
@@ -7223,7 +7235,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     .map(|estimate| {
                                         crate::context::normalize_breakdown(
                                             estimate,
-                                            meta.used_tokens as usize,
+                                            context_occupancy_tokens(meta),
                                         )
                                     });
                             }
@@ -8769,7 +8781,7 @@ async fn stop_current_agent(
                         runtime_event_tx,
                     ) {
                         Some(AgentEvent::Usage(meta)) => {
-                            *observed_tokens = Some(meta.used_tokens as usize);
+                            *observed_tokens = Some(context_occupancy_tokens(&meta));
                         }
                         Some(AgentEvent::TurnComplete { reason }) => {
                             report.reason = Some(reason);
@@ -8796,7 +8808,7 @@ async fn stop_current_agent(
         record_stopped_conversation_event(&mut report, &event);
         match handle_compaction_event(event, compactions, observed_tokens, None, runtime_event_tx) {
             Some(AgentEvent::Usage(meta)) => {
-                *observed_tokens = Some(meta.used_tokens as usize);
+                *observed_tokens = Some(context_occupancy_tokens(&meta));
             }
             Some(AgentEvent::TurnComplete { reason }) => report.reason = Some(reason),
             Some(AgentEvent::Snapshot { snapshot }) => {

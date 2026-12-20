@@ -431,12 +431,6 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                 } else {
                     "| "
                 };
-                let title = if self.caps.unicode_symbols {
-                    "← Edit"
-                } else {
-                    "< Edit"
-                };
-                let _ = writeln!(self.out, "{title}");
                 for entry in &entries {
                     let color = if self.caps.colors {
                         match entry.kind {
@@ -536,9 +530,14 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                 // acknowledgement because this renderer has no footer panel.
                 self.render_pending_messages(&status.pending_messages);
             }
-            UiLine::TurnSeparator { label } => {
+            UiLine::TurnSeparator { label, duration } => {
                 self.drop_transient();
-                let _ = writeln!(self.out, "--- {} ---", scrub_controls(&label));
+                let text = match duration.as_deref() {
+                    Some(d) if !label.is_empty() => format!("{d} · {label}"),
+                    Some(d) => d.to_string(),
+                    None => label,
+                };
+                let _ = writeln!(self.out, "--- {} ---", scrub_controls(&text));
             }
             UiLine::InputPrompt { buf, status, .. } => {
                 if !self.last_prompt_written {

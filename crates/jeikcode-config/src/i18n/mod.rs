@@ -689,10 +689,8 @@ mod tests {
         let with = t_with(
             Locale::En,
             Msg::TurnSummary {
-                done: "Dialed in",
                 turn_count: 30,
                 tool_call_count: 32,
-                duration: "435.3s",
                 total_tokens: 152_000,
                 cached_pct: Some(97),
             },
@@ -701,10 +699,8 @@ mod tests {
         let without = t_with(
             Locale::En,
             Msg::TurnSummary {
-                done: "Dialed in",
                 turn_count: 30,
                 tool_call_count: 32,
-                duration: "435.3s",
                 total_tokens: 152_000,
                 cached_pct: None,
             },

@@ -249,9 +249,19 @@ fn snapshot_last_used_tokens(messages: &[Message]) -> u32 {
     messages
         .iter()
         .rev()
-        .find(|m| m.role == Role::Assistant)
-        .and_then(|m| m.meta.as_ref())
-        .map(|meta| meta.used_tokens)
+        .filter(|m| m.role == Role::Assistant)
+        .filter_map(|m| m.meta.as_ref())
+        .find(|meta| !meta.anchor_stale && meta.finish_reason != "incomplete")
+        .map(|meta| {
+            // Mirror kernel `anchored_context_tokens`: full occupancy is the
+            // response's `prompt + completion`, with prompt-only `used_tokens`
+            // only as a fallback when the provider reported no prompt usage.
+            if meta.tokens.prompt > 0 {
+                meta.tokens.prompt.saturating_add(meta.tokens.completion)
+            } else {
+                meta.used_tokens
+            }
+        })
         .unwrap_or(0)
 }
 
@@ -651,7 +661,8 @@ mod tests {
             .into_iter()
             .skip(1)
             .collect::<Vec<_>>();
-        let (_, expected_used, _) = convo.last_pressure();
+        // Latest gauge anchor is full response occupancy (`prompt + completion`).
+        let expected_used = convo.last_context_tokens();
 
         let snap = SessionSnapshot::new(msgs);
         let stats = compute_snapshot_context_stats(
@@ -666,10 +677,10 @@ mod tests {
 
         assert_eq!(stats.used_tokens, expected_used);
         assert_eq!(stats.total_messages, expected_wire_non_sys.len());
-        assert_eq!(stats.used_tokens, 42_000);
+        assert_eq!(stats.used_tokens, 42_100);
         assert_eq!(
             stats.system_tokens + stats.tool_defs_tokens + stats.sent_tokens,
-            42_000
+            42_100
         );
     }
 

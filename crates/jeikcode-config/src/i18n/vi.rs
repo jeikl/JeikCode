@@ -1010,15 +1010,15 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             format!("✓ VL đã nhận dạng ảnh, trả về {char_count} ký tự").into(),
         Msg::VisionPreprocessFailed { reason } =>
             format!("Tiền xử lý VL thất bại: {reason} · lượt này tiếp tục chỉ với văn bản; ảnh đã được khôi phục, thử lại để nhận dạng lại").into(),
-        Msg::TurnSummary { done, turn_count, tool_call_count, duration, total_tokens, cached_pct } =>
+        Msg::TurnSummary { turn_count, tool_call_count, total_tokens, cached_pct } =>
             format!(
-                "✓ {done} · {turn_count} vòng · {tool_call_count} công cụ · {duration} · {} token{}",
+                "{turn_count} vòng · {tool_call_count} công cụ · {} token{}",
                 super::fmt_tokens(total_tokens),
                 cached_pct.map(|p| format!(" · {p}% bộ nhớ đệm")).unwrap_or_default(),
             ).into(),
-        Msg::TurnSummaryError { turn_count, tool_call_count, duration, total_tokens, reason } => {
+        Msg::TurnSummaryError { turn_count, tool_call_count, total_tokens, reason } => {
             let cause = reason.map(|r| format!(": {r}")).unwrap_or_default();
-            format!("✗ Đã dừng{cause} · {turn_count} vòng · {tool_call_count} công cụ · {duration} · {} token", super::fmt_tokens(total_tokens)).into()
+            format!("✗ Đã dừng{cause} · {turn_count} vòng · {tool_call_count} công cụ · {} token", super::fmt_tokens(total_tokens)).into()
         }
         Msg::CtxUsageHeader => "Mức dùng ngữ cảnh".into(),
         Msg::CtxUsageNoTurns => "(chạy ít nhất một lượt trước — thống kê được ghi theo lượt)".into(),

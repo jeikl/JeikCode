@@ -745,11 +745,37 @@ fn mouse_input_event(m: crossterm::event::MouseEvent) -> Option<InputEvent> {
     match m.kind {
         crossterm::event::MouseEventKind::ScrollUp => {
             crate::tuix_trace!("RD", "mouse scroll up");
-            Some(InputEvent::MouseScroll(-3))
+            Some(InputEvent::MouseScroll {
+                delta: -3,
+                column: m.column,
+                row: m.row,
+            })
         }
         crossterm::event::MouseEventKind::ScrollDown => {
             crate::tuix_trace!("RD", "mouse scroll down");
-            Some(InputEvent::MouseScroll(3))
+            Some(InputEvent::MouseScroll {
+                delta: 3,
+                column: m.column,
+                row: m.row,
+            })
+        }
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            Some(InputEvent::MouseDown {
+                column: m.column,
+                row: m.row,
+            })
+        }
+        crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+            Some(InputEvent::MouseDrag {
+                column: m.column,
+                row: m.row,
+            })
+        }
+        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+            Some(InputEvent::MouseUp {
+                column: m.column,
+                row: m.row,
+            })
         }
         _ => None,
     }

@@ -628,27 +628,31 @@ fn humanize_age(ts_ms: i64) -> String {
 /// (old session, or a cancelled turn that recorded no stat) → empty label,
 /// which renders as a plain horizontal rule so the visual interval is still
 /// restored. `done` is fixed on replay (the live rotation is cosmetic).
-fn turn_divider_label(stat: Option<&TurnStat>) -> String {
+fn turn_divider_parts(stat: Option<&TurnStat>) -> (Option<String>, String) {
     match stat {
-        Some(s) if s.errored => crate::i18n::t(crate::i18n::Msg::TurnSummaryError {
-            turn_count: s.turn_count,
-            tool_call_count: s.tool_call_count,
-            duration: &crate::render::fmt_dur(std::time::Duration::from_millis(s.duration_ms)),
-            total_tokens: s.total_tokens,
-            // Resume replay: the reason is live-only (not persisted in TurnStat).
-            reason: None,
-        })
-        .into_owned(),
-        Some(s) => crate::i18n::t(crate::i18n::Msg::TurnSummary {
-            done: "Done",
-            turn_count: s.turn_count,
-            tool_call_count: s.tool_call_count,
-            duration: &crate::render::fmt_dur(std::time::Duration::from_millis(s.duration_ms)),
-            total_tokens: s.total_tokens,
-            cached_pct: None,
-        })
-        .into_owned(),
-        None => String::new(),
+        Some(s) => {
+            let duration = crate::render::fmt_dur(std::time::Duration::from_millis(s.duration_ms));
+            let label = if s.errored {
+                crate::i18n::t(crate::i18n::Msg::TurnSummaryError {
+                    turn_count: s.turn_count,
+                    tool_call_count: s.tool_call_count,
+                    total_tokens: s.total_tokens,
+                    // Resume replay: the reason is live-only (not persisted in TurnStat).
+                    reason: None,
+                })
+                .into_owned()
+            } else {
+                crate::i18n::t(crate::i18n::Msg::TurnSummary {
+                    turn_count: s.turn_count,
+                    tool_call_count: s.tool_call_count,
+                    total_tokens: s.total_tokens,
+                    cached_pct: None,
+                })
+                .into_owned()
+            };
+            (Some(duration), label)
+        }
+        None => (None, String::new()),
     }
 }
 
@@ -730,6 +734,7 @@ pub(crate) fn replay_session(
     .into_owned();
     renderer.render(UiLine::TurnSeparator {
         label: resumed.clone(),
+        duration: None,
     });
     // Per-turn dividers: the live session draws a `✓ … 工具 · tokens` rule at
     // every turn end, but only `messages` is persisted. `turn_stats` is anchored
@@ -752,10 +757,18 @@ pub(crate) fn replay_session(
     // final `→ N lines` / `→ ✗` suffix (batch metadata itself is never persisted).
     let mut result_of: std::collections::HashMap<String, (bool, String)> =
         std::collections::HashMap::new();
+    let mut call_name_by_id: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for m in &session.messages {
         if m.role == Role::Tool {
             if let Some(id) = m.tool_call_id.as_ref().filter(|id| !id.is_empty()) {
                 result_of.insert(id.clone(), (!m.is_error, m.text.clone()));
+            }
+        } else if m.role == Role::Assistant {
+            for tc in &m.tool_calls {
+                if !tc.id.is_empty() {
+                    call_name_by_id.insert(tc.id.clone(), tc.name.clone());
+                }
             }
         }
     }
@@ -774,9 +787,8 @@ pub(crate) fn replay_session(
                     .turn_stats
                     .iter()
                     .find(|s| s.position_valid && s.after_message == i);
-                renderer.render(UiLine::TurnSeparator {
-                    label: turn_divider_label(stat),
-                });
+                let (duration, label) = turn_divider_parts(stat);
+                renderer.render(UiLine::TurnSeparator { label, duration });
             }
             seen_user = true;
         }
@@ -907,7 +919,7 @@ pub(crate) fn replay_session(
                         // rows, and remember the call ids so their individual tool
                         // RESULT rows are suppressed below — matching the compact live
                         // batch view the user saw before the resume.
-                        let (header, children) = crate::event_loop::build_replay_tool_batch(
+                        let batch = crate::event_loop::build_replay_tool_batch(
                             &m.tool_calls,
                             &result_of,
                             &state.todo_titles,
@@ -917,11 +929,52 @@ pub(crate) fn replay_session(
                                 batched_result_ids.insert(tc.id.clone());
                             }
                         }
+                        let has_diff_tools = m
+                            .tool_calls
+                            .iter()
+                            .any(|tc| crate::event_loop::is_batch_diff_tool(&tc.name));
+                        let all_results = batch
+                            .rows
+                            .iter()
+                            .all(|row| result_of.contains_key(&row.call_id));
+                        let replay_deferred_diffs = has_diff_tools && all_results;
                         renderer.render(UiLine::ToolGroupRender {
                             batch_id: format!("replay-batch-{i}"),
-                            header,
-                            children,
+                            header: batch.header,
+                            children: if replay_deferred_diffs {
+                                Vec::new()
+                            } else {
+                                batch.children
+                            },
                         });
+                        if replay_deferred_diffs {
+                            for row in batch.rows {
+                                let (success, output) = result_of
+                                    .get(&row.call_id)
+                                    .expect("all_results checked above");
+                                let (diff_entries, diff_stats) = if *success
+                                    && crate::event_loop::is_batch_diff_tool(&row.name)
+                                {
+                                    crate::event_loop::edit_diff_entries_and_stats(output)
+                                } else {
+                                    (Vec::new(), None)
+                                };
+                                let summary = if diff_stats.is_some() {
+                                    row.summary
+                                } else {
+                                    format!("{}{}", row.summary, row.suffix)
+                                };
+                                renderer.render(UiLine::ToolResult {
+                                    success: *success,
+                                    summary,
+                                    diff_stats,
+                                    expanded: false,
+                                });
+                                if !diff_entries.is_empty() {
+                                    renderer.render(UiLine::EditDiffBlock(diff_entries));
+                                }
+                            }
+                        }
                     } else {
                         for tc in &m.tool_calls {
                             // todowrite → no inline block; the persistent panel is the sole
@@ -959,12 +1012,34 @@ pub(crate) fn replay_session(
                 let suppressed = (success && todowrite_call_ids.contains(call_id))
                     || batched_result_ids.contains(call_id);
                 if !suppressed {
+                    let tool_name = call_name_by_id
+                        .get(call_id)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let (diff_entries, diff_stats) = if success
+                        && !tool_name.is_empty()
+                        && crate::event_loop::is_single_diff_tool(tool_name)
+                    {
+                        crate::event_loop::edit_diff_entries_and_stats(&m.text)
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    let mut summary = summarise(&m.text);
+                    if crate::event_loop::is_batch_diff_tool(tool_name) && success {
+                        summary = summary
+                            .split_once(" (")
+                            .map(|(file, _)| file.to_string())
+                            .unwrap_or(summary);
+                    }
                     renderer.render(UiLine::ToolResult {
                         success,
-                        summary: summarise(&m.text),
-                        diff_stats: None,
+                        summary,
+                        diff_stats,
                         expanded: false,
                     });
+                    if !diff_entries.is_empty() {
+                        renderer.render(UiLine::EditDiffBlock(diff_entries));
+                    }
                 }
             }
             _ => {}
@@ -977,12 +1052,14 @@ pub(crate) fn replay_session(
         .iter()
         .find(|s| s.position_valid && s.after_message == session.messages.len())
     {
-        renderer.render(UiLine::TurnSeparator {
-            label: turn_divider_label(Some(stat)),
-        });
+        let (duration, label) = turn_divider_parts(Some(stat));
+        renderer.render(UiLine::TurnSeparator { label, duration });
     }
     renderer.render(UiLine::TurnComplete);
-    renderer.render(UiLine::TurnSeparator { label: resumed });
+    renderer.render(UiLine::TurnSeparator {
+        label: resumed,
+        duration: None,
+    });
     renderer.end_initial_history_replay();
     renderer.flush();
     renderer.set_suppress_auto_copy(false);
@@ -1022,7 +1099,16 @@ pub(crate) fn replay_session(
                 .iter()
                 .rev()
                 .find(|stat| stat.position_valid)
-                .map(|s| (s.used_tokens, s.ctx_window))
+                .map(|s| {
+                    // WebUI treats `total_tokens` as the final request's
+                    // prompt+completion occupancy; TUI must match that gauge.
+                    let used = if s.total_tokens >= s.used_tokens && s.total_tokens > 0 {
+                        s.total_tokens
+                    } else {
+                        s.used_tokens
+                    };
+                    (used, s.ctx_window)
+                })
         })
         .unwrap_or((0, 0));
     state.restore_context(used, window);
@@ -1075,8 +1161,12 @@ mod tests {
         // (locale-independent: digits + glyph appear in both en/zh templates). Token
         // counts render abbreviated (K/M) via `fmt_tokens`, so assert on that form
         // (1651 → "1.65K") rather than the raw integer.
-        let normal = super::turn_divider_label(Some(&s));
-        assert!(normal.contains('✓'), "got {normal:?}");
+        let (normal_dur, normal) = super::turn_divider_parts(Some(&s));
+        assert_eq!(normal_dur.as_deref(), Some("6.8s"));
+        assert!(
+            !normal.contains("Done"),
+            "legacy done label removed: {normal:?}"
+        );
         let tokens = crate::i18n::fmt_tokens(1651);
         assert!(
             normal.contains('3') && normal.contains('5') && normal.contains(&tokens),
@@ -1087,9 +1177,11 @@ mod tests {
             errored: true,
             ..s.clone()
         };
-        assert!(super::turn_divider_label(Some(&err)).contains('✗'));
+        let (err_dur, err_label) = super::turn_divider_parts(Some(&err));
+        assert_eq!(err_dur.as_deref(), Some("6.8s"));
+        assert!(err_label.contains('✗'));
         // No stat (old session / cancelled turn) → empty label → plain rule.
-        assert_eq!(super::turn_divider_label(None), "");
+        assert_eq!(super::turn_divider_parts(None), (None, String::new()));
     }
 
     // ── /copy after /resume: last_assistant_reply_markdown ───────────────
@@ -1394,7 +1486,7 @@ mod tests {
         assert!(
             renderer.lines.iter().any(|line| matches!(
                 line,
-                UiLine::TurnSeparator { label } if label.contains("current session")
+                UiLine::TurnSeparator { label, .. } if label.contains("current session")
             )),
             "current replay must show the same resumed separator as another session"
         );
@@ -1954,7 +2046,7 @@ mod tests {
             .lines
             .iter()
             .filter_map(|line| match line {
-                UiLine::TurnSeparator { label } => Some(label.as_str()),
+                UiLine::TurnSeparator { label, .. } => Some(label.as_str()),
                 _ => None,
             })
             .collect();

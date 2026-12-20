@@ -1318,18 +1318,13 @@ pub enum Msg<'a> {
         reason: &'a str,
     },
 
-    /// TurnComplete separator summary, e.g.
-    ///   `✓ Shipped · 3 rounds · 2 tools · 6.8s · 285 tokens`
-    /// `done` is a playful English verb from `DONE_LABELS` — kept
-    /// English in every locale because translated cute verbs read
-    /// awkward; the structural words (`rounds`/`tools`/`tokens`)
-    /// localise. `duration` is a pre-formatted human string (e.g.
-    /// "6.8s").
+    /// TurnComplete separator summary stats, e.g.
+    ///   `3 rounds · 2 tools · 285 tokens`
+    /// Duration is rendered separately at the start of the separator in the
+    /// accent colour; structural words (`rounds`/`tools`/`tokens`) localise.
     TurnSummary {
-        done: &'a str,
         turn_count: usize,
         tool_call_count: usize,
-        duration: &'a str,
         total_tokens: usize,
         /// Cache-hit ratio over the turn's input, if reported. `Some(n)` appends
         /// `· n% cached`; `None` appends nothing.
@@ -1344,7 +1339,6 @@ pub enum Msg<'a> {
     TurnSummaryError {
         turn_count: usize,
         tool_call_count: usize,
-        duration: &'a str,
         total_tokens: usize,
         /// Short failure cause FOLDED into the separator (`✗ 已中断：<reason> · …`).
         /// Bound to the always-visible summary because the standalone mid-turn

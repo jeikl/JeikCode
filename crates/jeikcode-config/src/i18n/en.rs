@@ -1052,15 +1052,15 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             format!("✓ VL recognised image, returned {char_count} chars").into(),
         Msg::VisionPreprocessFailed { reason } =>
             format!("VL preprocessing failed: {reason} · continuing text-only this turn; images restored, retry to re-run recognition").into(),
-        Msg::TurnSummary { done, turn_count, tool_call_count, duration, total_tokens, cached_pct } =>
+        Msg::TurnSummary { turn_count, tool_call_count, total_tokens, cached_pct } =>
             format!(
-                "✓ {done} · {turn_count} rounds · {tool_call_count} tools · {duration} · {} tokens{}",
+                "{turn_count} rounds · {tool_call_count} tools · {} tokens{}",
                 super::fmt_tokens(total_tokens),
                 cached_pct.map(|p| format!(" · {p}% cache")).unwrap_or_default(),
             ).into(),
-        Msg::TurnSummaryError { turn_count, tool_call_count, duration, total_tokens, reason } => {
+        Msg::TurnSummaryError { turn_count, tool_call_count, total_tokens, reason } => {
             let cause = reason.map(|r| format!(": {r}")).unwrap_or_default();
-            format!("✗ Stopped{cause} · {turn_count} rounds · {tool_call_count} tools · {duration} · {} tokens", super::fmt_tokens(total_tokens)).into()
+            format!("✗ Stopped{cause} · {turn_count} rounds · {tool_call_count} tools · {} tokens", super::fmt_tokens(total_tokens)).into()
         }
         Msg::CtxUsageHeader => "Context Usage".into(),
         Msg::CtxUsageNoTurns => "(run at least one turn first — stats are captured per turn)".into(),

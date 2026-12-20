@@ -730,17 +730,14 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
         Msg::VisionPreprocessSuccess { char_count: 37 },
         Msg::VisionPreprocessFailed { reason: "THAM_SO" },
         Msg::TurnSummary {
-            done: "THAM_SO",
             turn_count: 37,
             tool_call_count: 37,
-            duration: "THAM_SO",
             total_tokens: 37,
             cached_pct: Some(37),
         },
         Msg::TurnSummaryError {
             turn_count: 37,
             tool_call_count: 37,
-            duration: "THAM_SO",
             total_tokens: 37,
             reason: Some("THAM_SO"),
         },

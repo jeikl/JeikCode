@@ -48,6 +48,13 @@ pub enum UiEvent {
         duration: Duration,
         background_meta: Option<jeikcode_kernel::tool::ToolBackgroundMeta>,
     },
+    /// Per-call early completion (before the ordered batch `ToolCallResult`).
+    /// Lets a parallel batch light up each finished child immediately.
+    ToolCallFinished {
+        call_id: String,
+        success: bool,
+        preview_output: Option<String>,
+    },
     VisibleSystemEvent {
         message_id: String,
         text: String,

@@ -142,6 +142,55 @@ pub(crate) fn record_local_input_in_registry(ctx: &LoopCtx, input: &jeikcode_cod
     );
 }
 
+pub(crate) fn record_local_steer_cancelled_in_registry(
+    ctx: &LoopCtx,
+    text: Option<String>,
+    display_text: Option<String>,
+    client_input_id: Option<String>,
+) {
+    use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
+    let session_id = ctx.current_session.id.clone();
+    let reg = SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
+    let _ = reg.push_view_event(
+        &session_id,
+        SessionViewEvent::SteerCancelled {
+            text,
+            display_text,
+            client_input_id,
+        },
+    );
+}
+
+/// Publish a TUI-originated mid-turn steer as a pending steer view event so
+/// other views (WebUI) can immediately show the same “steer requested” card
+/// before the kernel folds it at the next round boundary.
+pub(crate) fn record_local_steer_pending_in_registry(
+    ctx: &LoopCtx,
+    input: &jeikcode_coding::UserInput,
+) {
+    use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
+    let session_id = ctx.current_session.id.clone();
+    let reg = SessionRuntimeRegistry::global();
+    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
+    if let Some(handle) = ctx.runtime.active_handle_for_registry() {
+        let _ = reg.bind_handle(
+            &session_id,
+            handle,
+            Some(ctx.foreground_runtime_id.as_u64()),
+        );
+    }
+    let _ = reg.push_view_event(
+        &session_id,
+        SessionViewEvent::SteerPending {
+            text: input.text.clone(),
+            display_text: input.display_text.clone(),
+            images: input.images.clone(),
+            client_input_id: input.id.clone(),
+        },
+    );
+}
+
 fn reload_runtime_provider(ctx: &LoopCtx) -> Result<(), jeikcode_coding::RuntimeUnavailable> {
     reload_runtime_provider_from(ctx, &ctx.config)
 }
@@ -1990,10 +2039,12 @@ mod submit_hold_tests {
             crate::state::PendingSteer {
                 message: queued("pending-1", 1),
                 display_text: "pending-1".into(),
+                message_id: None,
             },
             crate::state::PendingSteer {
                 message: queued("pending-2", 2),
                 display_text: "pending-2".into(),
+                message_id: None,
             },
         ]);
         let mut queue = VecDeque::from([queued("queued-3", 3)]);
@@ -7844,6 +7895,13 @@ fn next_boundary(s: &str, mut p: usize) -> usize {
 /// borrow `ctx.input_rx`, `ctx.runtime_event_rx`, `ctx.wake_rx`
 /// independently, and bundling them into App would fight the borrow
 /// checker on every arm.
+/// Which footer panel is currently being dragged via its scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MousePanelKind {
+    Todo,
+    Tasks,
+}
+
 pub struct App {
     pub state: UiState,
     pub buf: Buffer,
@@ -7900,6 +7958,8 @@ pub struct App {
     /// Accumulates reasoning/thinking content for display in verbose mode.
     /// Flushed on newline or when buffer exceeds threshold.
     pub reasoning_buffer: String,
+    /// Active scrollbar drag target, cleared on mouse-up.
+    mouse_drag_panel: Option<MousePanelKind>,
 }
 
 /// How long the "press Ctrl+C again to exit" confirmation stays armed.
@@ -7977,6 +8037,7 @@ impl App {
             streaming_esc_pending: None,
             setup_pending: false,
             reasoning_buffer: String::new(),
+            mouse_drag_panel: None,
         }
     }
 }
@@ -8240,7 +8301,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
     // Register the initial foreground runtime before any event arrives: an
     // idle TUI viewing a session must not look "occupied" to the daemon /"
     // WebUI — they should discover this exact handle and attach as observers.
-    commands::sync_session_runtime_registry(&ctx, &app.state);
+    commands::sync_session_runtime_registry(&ctx, &mut app.state);
     jeikcode_daemon::sync_session_config_view(&ctx.current_session.id);
     commands::restart_foreground_view_bridge(&mut ctx);
     apply_startup_bypass(
@@ -11104,19 +11165,38 @@ fn handle_input(
             InputEvent::Eof => "eof".into(),
             InputEvent::Key(k) => format!("key({:?},{:?})", k.kind, k.code),
             InputEvent::Resize(w, h) => format!("resize({}x{})", w, h),
-            InputEvent::MouseScroll(d) => format!("mouse_scroll({})", d),
+            InputEvent::MouseScroll { delta, column, row } => {
+                format!("mouse_scroll({delta},{column},{row})")
+            }
+            InputEvent::MouseDown { column, row } => format!("mouse_down({column},{row})"),
+            InputEvent::MouseDrag { column, row } => format!("mouse_drag({column},{row})"),
+            InputEvent::MouseUp { column, row } => format!("mouse_up({column},{row})"),
         }
     );
 
     match ev {
-        InputEvent::MouseScroll(delta) => {
-            // Mouse wheel is a no-op: SGR mouse capture (`?1002h` /
-            // `?1006h`) is intentionally NOT enabled, so wheel ticks
-            // resolve at the terminal level (native scrollback) before
-            // reaching us. This arm survives only as a defensive
-            // catch-all for terminals that forward wheel events
-            // outside the SGR mouse protocol.
-            renderer.scroll_body(delta);
+        InputEvent::MouseScroll { delta, column, row } => {
+            if !handle_mouse_panel_wheel(app, ctx, column, row, delta) {
+                renderer.scroll_body(delta);
+            } else {
+                redraw_after_panel_mouse(app, ctx, renderer);
+                return Ok(());
+            }
+        }
+        InputEvent::MouseDown { column, row } => {
+            if handle_mouse_panel_down(app, ctx, column, row) {
+                redraw_after_panel_mouse(app, ctx, renderer);
+                return Ok(());
+            }
+        }
+        InputEvent::MouseDrag { column, row } => {
+            if handle_mouse_panel_drag(app, ctx, column, row) {
+                redraw_after_panel_mouse(app, ctx, renderer);
+                return Ok(());
+            }
+        }
+        InputEvent::MouseUp { .. } => {
+            app.mouse_drag_panel = None;
         }
         InputEvent::Resize(mut cols, mut rows) => {
             // Coalesce burst-fired SIGWINCH events. gnome-terminal /
@@ -11583,6 +11663,312 @@ mod provider_transition_input_tests {
                 "{command} must wait for the provider terminal"
             );
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MousePanelGeometry {
+    kind: MousePanelKind,
+    area_top: usize,
+    area_bottom: usize,
+    col_start: usize,
+    col_end: usize,
+    body_top: usize,
+    track_rows: usize,
+    scrollbar_col: usize,
+    scroll_start: usize,
+    max_start: usize,
+    auto_start: usize,
+}
+
+fn mouse_panel_geometries(app: &App, ctx: &LoopCtx) -> Vec<MousePanelGeometry> {
+    let (width, height) = crossterm::terminal::size()
+        .map(|(w, h)| (w as usize, h as usize))
+        .unwrap_or((80, 24));
+    mouse_panel_geometries_for(app, ctx, width, height)
+}
+
+fn mouse_panel_geometries_for(
+    app: &App,
+    ctx: &LoopCtx,
+    width: usize,
+    height: usize,
+) -> Vec<MousePanelGeometry> {
+    use jeikcode_capabilities::tools::todo::TodoStatus;
+    let state = &app.state;
+    if app.active_modal.is_some()
+        || state.active_subtasks.is_some()
+        || state.approval_panel.is_some()
+        || state.user_input_panel.is_some()
+        || state.round_cap_panel.is_some()
+        || menu_for_display(&app.buf, ctx).is_some()
+    {
+        return Vec::new();
+    }
+    let todo_items = state
+        .active_todos
+        .as_ref()
+        .filter(|todo| !todo.items.is_empty() && todo.total > 0)
+        .map(|todo| (&todo.items, todo.total))
+        .filter(|_| state.active_subtasks.is_none());
+    let task_count = state.task_board.len();
+    if todo_items.is_none() && task_count == 0 {
+        return Vec::new();
+    }
+    let rule_width = width.saturating_sub(4).max(1);
+    let cap = 7usize.min(height.saturating_sub(4)).max(1);
+    let todo_rows = todo_items
+        .as_ref()
+        .map(|(items, _)| {
+            if cap >= 2 {
+                (2 + items.len()).min(cap)
+            } else {
+                1
+            }
+        })
+        .unwrap_or(0);
+    let task_shown = task_count.min(3);
+    let task_rows = if task_count > 0 {
+        1 + task_shown + usize::from(task_count > task_shown)
+    } else {
+        0
+    };
+    let side_by_side = todo_rows > 0 && task_rows > 0 && rule_width >= 28 * 2 + 3;
+    let todo_task_rows = if side_by_side {
+        1 + (todo_rows.saturating_sub(1)).max(task_rows)
+    } else {
+        todo_rows + task_rows
+    };
+    let pending_rows = state.pending_steers.len();
+    let top_panel_rows = pending_rows + todo_task_rows;
+    let text_budget = width.saturating_sub(2).max(1);
+    let input_width = crate::width::display_width(&app.buf.text);
+    let middle_rows = (input_width / text_budget).saturating_add(1);
+    let goal_rows = usize::from(state.goal_condition.is_some());
+    let status_rows = usize::from(
+        !state
+            .last_context
+            .as_ref()
+            .map(|c| c.ctx_name.is_empty())
+            .unwrap_or(true)
+            || state.phase != UiPhase::Idle,
+    );
+    let below_rows = 1 + middle_rows + 1 + goal_rows + status_rows.max(1);
+    let footer_top = height.saturating_sub(below_rows + top_panel_rows);
+    let panel_top = footer_top + pending_rows;
+    let mut out = Vec::new();
+    if side_by_side {
+        let avail = rule_width - 3;
+        let left_width = avail / 2;
+        let _right_width = avail - left_width;
+        if let Some((items, _)) = todo_items {
+            let item_count = items.len();
+            let body_budget = cap.saturating_sub(if cap >= 2 { 2 } else { 1 });
+            let anchor = items
+                .iter()
+                .position(|(status, _)| *status == TodoStatus::InProgress)
+                .or_else(|| {
+                    items
+                        .iter()
+                        .position(|(status, _)| *status == TodoStatus::Pending)
+                })
+                .unwrap_or_else(|| item_count.saturating_sub(1));
+            let auto_start = item_count.saturating_sub(body_budget).min(anchor);
+            let max_window_start = item_count.saturating_sub(1);
+            let start = (auto_start as isize + state.todo_scroll)
+                .clamp(0, max_window_start as isize) as usize;
+            let mut end = (start + body_budget).min(item_count);
+            if item_count.saturating_sub(end) > 0 {
+                end = end.saturating_sub(1);
+            }
+            let visible = end.saturating_sub(start);
+            let hidden_below = item_count.saturating_sub(end);
+            let track_rows = visible + usize::from(hidden_below > 0);
+            if track_rows > 0 {
+                out.push(MousePanelGeometry {
+                    kind: MousePanelKind::Todo,
+                    area_top: panel_top,
+                    area_bottom: panel_top + todo_rows,
+                    col_start: 0,
+                    col_end: left_width,
+                    body_top: panel_top + if cap >= 2 { 2 } else { 1 },
+                    track_rows,
+                    scrollbar_col: left_width.saturating_sub(1),
+                    scroll_start: start,
+                    max_start: item_count.saturating_sub(visible),
+                    auto_start,
+                });
+            }
+        }
+        if task_count > 0 {
+            let max_start = task_count.saturating_sub(task_shown);
+            let start = (state.tasks_scroll.max(0) as usize).min(max_start);
+            out.push(MousePanelGeometry {
+                kind: MousePanelKind::Tasks,
+                area_top: panel_top + 1,
+                area_bottom: panel_top + 1 + task_rows,
+                col_start: left_width + 3,
+                col_end: rule_width,
+                body_top: panel_top + 2,
+                track_rows: task_shown,
+                scrollbar_col: rule_width.saturating_sub(1),
+                scroll_start: start,
+                max_start,
+                auto_start: 0,
+            });
+        }
+        return out;
+    }
+    if let Some((items, _)) = todo_items {
+        let item_count = items.len();
+        let body_budget = cap.saturating_sub(if cap >= 2 { 2 } else { 1 });
+        let anchor = items
+            .iter()
+            .position(|(status, _)| *status == TodoStatus::InProgress)
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|(status, _)| *status == TodoStatus::Pending)
+            })
+            .unwrap_or_else(|| item_count.saturating_sub(1));
+        let auto_start = item_count.saturating_sub(body_budget).min(anchor);
+        let max_window_start = item_count.saturating_sub(1);
+        let start =
+            (auto_start as isize + state.todo_scroll).clamp(0, max_window_start as isize) as usize;
+        let mut end = (start + body_budget).min(item_count);
+        if item_count.saturating_sub(end) > 0 {
+            end = end.saturating_sub(1);
+        }
+        let visible = end.saturating_sub(start);
+        let hidden_below = item_count.saturating_sub(end);
+        let track_rows = visible + usize::from(hidden_below > 0);
+        if track_rows > 0 {
+            out.push(MousePanelGeometry {
+                kind: MousePanelKind::Todo,
+                area_top: panel_top,
+                area_bottom: panel_top + todo_rows,
+                col_start: 0,
+                col_end: rule_width,
+                body_top: panel_top + if cap >= 2 { 2 } else { 1 },
+                track_rows,
+                scrollbar_col: rule_width.saturating_sub(1),
+                scroll_start: start,
+                max_start: item_count.saturating_sub(visible),
+                auto_start,
+            });
+        }
+    }
+    if task_count > 0 {
+        let task_top = panel_top + todo_rows;
+        let max_start = task_count.saturating_sub(task_shown);
+        let start = (state.tasks_scroll.max(0) as usize).min(max_start);
+        out.push(MousePanelGeometry {
+            kind: MousePanelKind::Tasks,
+            area_top: task_top,
+            area_bottom: task_top + task_rows,
+            col_start: 0,
+            col_end: rule_width,
+            body_top: task_top + 1,
+            track_rows: task_shown,
+            scrollbar_col: rule_width.saturating_sub(1),
+            scroll_start: start,
+            max_start,
+            auto_start: 0,
+        });
+    }
+    out
+}
+
+fn apply_panel_scroll(app: &mut App, geom: &MousePanelGeometry, new_start: usize) {
+    let clamped = new_start.min(geom.max_start);
+    match geom.kind {
+        MousePanelKind::Todo => {
+            app.state.todo_scroll = clamped as isize - geom.auto_start as isize;
+        }
+        MousePanelKind::Tasks => {
+            app.state.tasks_scroll = clamped as isize;
+        }
+    }
+}
+
+fn handle_mouse_panel_wheel(
+    app: &mut App,
+    ctx: &LoopCtx,
+    column: u16,
+    row: u16,
+    delta: i32,
+) -> bool {
+    let col = column as usize;
+    let row = row as usize;
+    let geoms = mouse_panel_geometries(app, ctx);
+    let Some(geom) = geoms.iter().find(|g| {
+        col >= g.col_start && col < g.col_end && row >= g.area_top && row < g.area_bottom
+    }) else {
+        return false;
+    };
+    let step = if delta < 0 { -1isize } else { 1isize };
+    let next = (geom.scroll_start as isize + step).clamp(0, geom.max_start as isize) as usize;
+    let before = geom.scroll_start;
+    apply_panel_scroll(app, geom, next);
+    before != next || step != 0
+}
+
+fn handle_mouse_panel_down(app: &mut App, ctx: &LoopCtx, column: u16, row: u16) -> bool {
+    let col = column as usize;
+    let row = row as usize;
+    let geoms = mouse_panel_geometries(app, ctx);
+    let Some(geom) = geoms.iter().find(|g| {
+        col == g.scrollbar_col && row >= g.body_top && row < g.body_top.saturating_add(g.track_rows)
+    }) else {
+        return false;
+    };
+    app.mouse_drag_panel = Some(geom.kind);
+    let local = row.saturating_sub(geom.body_top);
+    let target = if geom.track_rows <= 1 {
+        0
+    } else {
+        (local * geom.max_start + (geom.track_rows - 1) / 2) / (geom.track_rows - 1)
+    };
+    apply_panel_scroll(app, geom, target);
+    true
+}
+
+fn handle_mouse_panel_drag(app: &mut App, ctx: &LoopCtx, _column: u16, row: u16) -> bool {
+    let Some(kind) = app.mouse_drag_panel else {
+        return false;
+    };
+    let row = row as usize;
+    let geoms = mouse_panel_geometries(app, ctx);
+    let Some(geom) = geoms.iter().find(|g| g.kind == kind) else {
+        return false;
+    };
+    let local = row
+        .saturating_sub(geom.body_top)
+        .min(geom.track_rows.saturating_sub(1));
+    let target = if geom.track_rows <= 1 {
+        0
+    } else {
+        (local * geom.max_start + (geom.track_rows - 1) / 2) / (geom.track_rows - 1)
+    };
+    apply_panel_scroll(app, geom, target);
+    true
+}
+
+fn redraw_after_panel_mouse(app: &mut App, ctx: &mut LoopCtx, renderer: &mut dyn Renderer) {
+    if app.active_modal.is_some() {
+        return;
+    }
+    match app.state.phase {
+        UiPhase::Idle => redraw_idle_plain(&app.buf, &app.state, ctx, renderer),
+        UiPhase::Streaming => draw_spinner_now(
+            &mut app.state,
+            &app.buf,
+            ctx,
+            renderer,
+            app.message_queue.len(),
+            app.menu.selected,
+        ),
+        _ => {}
     }
 }
 
@@ -12923,15 +13309,23 @@ fn handle_idle_key(
                         images: kept_refs.clone(),
                         pastes: submitted_pastes.clone(),
                     });
+                    let steer_input = jeikcode_coding::UserInput {
+                        text: expanded.clone(),
+                        images: images.clone(),
+                        id: Some(format!("u-{}", uuid::Uuid::new_v4())),
+                        display_text: Some(line.clone()),
+                    };
                     let pending = crate::state::PendingSteer {
                         message: crate::state::QueuedMessage {
-                            text: expanded.clone(),
-                            images: images.clone(),
+                            text: steer_input.text.clone(),
+                            images: steer_input.images.clone(),
                             image_markers: kept_markers.clone(),
                         },
                         display_text: line.clone(),
+                        message_id: steer_input.id.clone(),
                     };
-                    if submit_foreground_runtime(ctx, runtime_user_input(expanded, images)) {
+                    if submit_foreground_runtime(ctx, steer_input.clone()) {
+                        record_local_steer_pending_in_registry(ctx, &steer_input);
                         app.state.on_steer_sent(pending);
                     } else {
                         renderer.render(UiLine::Error(
@@ -13609,7 +14003,10 @@ mod streaming_slash_tests {
         // The reported request: check usage / relabel without waiting for the turn.
         // These render to scrollback (no modal) and don't touch the conversation.
         // (`/usage` detects Streaming and renders text instead of its modal.)
-        for cmd in ["status", "cost", "diff", "usage"] {
+        for cmd in [
+            "status", "cost", "diff", "usage", "tokens", "context", "help", "keys", "config",
+            "memory",
+        ] {
             assert_eq!(
                 exec(&format!("/{cmd}")),
                 Some((cmd.to_string(), String::new())),
@@ -14517,6 +14914,56 @@ fn restore_cancelled_message_to_buf(app: &mut App, renderer: &mut dyn Renderer, 
     }
 }
 
+/// Withdraw the latest TUI-pending steer: ask the kernel to cancel it, tell
+/// peer views (WebUI) to retire its card, and restore its text + images to the
+/// composer. Returns false when there is no pending steer to withdraw.
+fn withdraw_pending_steer_to_draft(
+    app: &mut App,
+    ctx: &LoopCtx,
+    renderer: &mut dyn Renderer,
+) -> bool {
+    let Some(pending) = app.state.pending_steers.pop_back() else {
+        return false;
+    };
+    let display_text = if pending.display_text.trim().is_empty() {
+        pending.message.text.clone()
+    } else {
+        pending.display_text.clone()
+    };
+    let _ = ctx
+        .runtime
+        .dispatch(jeikcode_coding::DriverCommand::CancelSteer {
+            text: Some(display_text.clone()),
+            message_id: pending.message_id.clone(),
+        });
+    record_local_steer_cancelled_in_registry(
+        ctx,
+        Some(pending.message.text.clone()),
+        Some(display_text.clone()),
+        pending.message_id.clone(),
+    );
+    app.buf.restore_cancelled_text(display_text);
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let count = pending
+        .message
+        .images
+        .len()
+        .min(pending.message.image_markers.len());
+    for i in 0..count {
+        let img = pending.message.images[i].clone();
+        let marker = pending.message.image_markers[i];
+        let mut hasher = DefaultHasher::new();
+        img.data.hash(&mut hasher);
+        app.state.pending_images.push(img);
+        app.state.pending_image_hashes.push(hasher.finish());
+        app.state.pending_image_markers.push(marker);
+    }
+    app.menu.selected = 0;
+    let _ = renderer;
+    true
+}
+
 /// Preserve pending steers across the kernel's cancel-time steer-buffer clear.
 /// Returns true when Esc should use interrupt-and-send semantics instead of
 /// restoring the cancelled prompt into the editor.
@@ -14610,7 +15057,17 @@ fn streaming_executable_slash(line: &str) -> Option<(String, String)> {
     //   streaming redraws would paint over that overlay.
     if matches!(
         cmd.to_ascii_lowercase().as_str(),
-        "status" | "cost" | "diff" | "usage" | "schedule"
+        "status"
+            | "cost"
+            | "diff"
+            | "usage"
+            | "schedule"
+            | "tokens"
+            | "context"
+            | "help"
+            | "keys"
+            | "config"
+            | "memory"
     ) && arg.trim().is_empty()
     {
         return Some((cmd.to_ascii_lowercase(), String::new()));
@@ -14732,8 +15189,23 @@ fn handle_streaming_key(
 
     // Esc handling: require double Esc to interrupt the running turn to prevent
     // stray ANSI escape fragments or accidental keypresses from stopping the task.
-    // If there is text in the buffer or menu open, single Esc clears that first.
+    // If there is a pending steer, single Esc withdraws the latest steer and
+    // restores its text + images to the composer (WebUI parity) instead of
+    // cancelling the whole turn. Only with an empty steer queue does Esc clear
+    // the draft or arm double-Esc cancellation.
     if code == KeyCode::Esc {
+        if modifiers.is_empty() && withdraw_pending_steer_to_draft(app, ctx, renderer) {
+            app.streaming_esc_pending = None;
+            draw_spinner_now(
+                &mut app.state,
+                &app.buf,
+                ctx,
+                renderer,
+                app.message_queue.len(),
+                app.menu.selected,
+            );
+            return Ok(());
+        }
         if !app.buf.text.is_empty() {
             app.buf.text.clear();
             app.buf.cursor = 0;
@@ -15184,21 +15656,23 @@ fn handle_streaming_key(
                     // Steer into the running turn and retain an exact recovery copy.
                     // The footer panel owns the acknowledgement; do not write a
                     // permanent "will fold" line into conversation scrollback.
+                    let steer_input = jeikcode_coding::UserInput {
+                        text: expanded,
+                        images: q_images,
+                        id: Some(format!("u-{}", uuid::Uuid::new_v4())),
+                        display_text: Some(line.clone()),
+                    };
                     let pending = crate::state::PendingSteer {
                         message: crate::state::QueuedMessage {
-                            text: expanded,
-                            images: q_images,
+                            text: steer_input.text.clone(),
+                            images: steer_input.images.clone(),
                             image_markers: q_markers,
                         },
                         display_text: line,
+                        message_id: steer_input.id.clone(),
                     };
-                    if submit_foreground_runtime(
-                        ctx,
-                        runtime_user_input(
-                            pending.message.text.clone(),
-                            pending.message.images.clone(),
-                        ),
-                    ) {
+                    if submit_foreground_runtime(ctx, steer_input.clone()) {
+                        record_local_steer_pending_in_registry(ctx, &steer_input);
                         app.state.on_steer_sent(pending);
                     } else {
                         renderer.render(UiLine::Error(
@@ -17084,7 +17558,6 @@ fn turn_summary_label(
     total_tokens: usize,
     cached_pct: Option<u8>,
     cached_estimated: bool,
-    dur: &str,
 ) -> String {
     if errored {
         // FOLD the captured failure cause into the separator itself
@@ -17111,7 +17584,6 @@ fn turn_summary_label(
         crate::i18n::t(crate::i18n::Msg::TurnSummaryError {
             turn_count,
             tool_call_count,
-            duration: dur,
             total_tokens,
             reason: reason.as_deref(),
         })
@@ -17122,12 +17594,9 @@ fn turn_summary_label(
         // never fold into a LATER errored summary.
         state.last_turn_error = None;
         state.turn_error_line_shown = false;
-        let done = state.next_done_label();
         let mut label = crate::i18n::t(crate::i18n::Msg::TurnSummary {
-            done,
             turn_count,
             tool_call_count,
-            duration: dur,
             total_tokens,
             cached_pct,
         })
@@ -17364,7 +17833,7 @@ mod turn_error_reason_tests {
         let mut state = UiState::new();
         state.last_turn_error = Some("账户余额不足（HTTP 402）".to_string());
         assert!(!state.turn_error_line_shown);
-        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false, "3.2s");
+        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false);
         // Reason folded into the separator label (not a separate line).
         assert!(label.contains("账户余额不足（HTTP 402）"), "{label}");
         assert!(
@@ -17382,7 +17851,7 @@ mod turn_error_reason_tests {
         let mut state = UiState::new();
         state.last_turn_error = Some("API key 未授权或已失效（HTTP 401）".to_string());
         state.turn_error_line_shown = true;
-        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false, "697ms");
+        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false);
         // Still an interrupted summary…
         assert!(
             label.contains("已中断") || label.contains("Stopped"),
@@ -17418,7 +17887,7 @@ mod turn_error_reason_tests {
 
         // Deferred flush restores the snapshot before building the summary.
         state.turn_error_line_shown = snapshot;
-        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false, "697ms");
+        let label = turn_summary_label(&mut state, true, 0, 0, 0, None, false);
         assert!(
             !label.contains("401"),
             "deferred errored summary should dedup via snapshot: {label}"
@@ -17430,7 +17899,7 @@ mod turn_error_reason_tests {
         let mut state = UiState::new();
         // A stale reason from a prior no-summary error path.
         state.last_turn_error = Some("陈旧原因".to_string());
-        let label = turn_summary_label(&mut state, false, 1, 0, 0, None, false, "1s");
+        let label = turn_summary_label(&mut state, false, 1, 0, 0, None, false);
         assert!(!label.contains("陈旧原因"), "{label}");
         // Cleared so it can't fold into a LATER errored summary.
         assert!(state.last_turn_error.is_none());
@@ -17467,18 +17936,16 @@ fn flush_pending_separator(state: &mut UiState, renderer: &mut dyn Renderer, as_
         .unwrap_or_default();
     let label = if as_goal_end {
         format!(
-            "{} tools · {} · {} tokens{}",
+            "{} tools · {} tokens{}",
             ps.tool_call_count,
-            dur,
             crate::i18n::fmt_tokens(ps.total_tokens),
             cached,
         )
     } else if ps.was_goal_round {
         format!(
-            "↻ goal round {} · {} tools · {} · {} tokens{}",
+            "↻ goal round {} · {} tools · {} tokens{}",
             state.goal_round.max(1),
             ps.tool_call_count,
-            dur,
             crate::i18n::fmt_tokens(ps.total_tokens),
             cached,
         )
@@ -17496,10 +17963,12 @@ fn flush_pending_separator(state: &mut UiState, renderer: &mut dyn Renderer, as_
             ps.total_tokens,
             ps.cached_pct,
             ps.cached_estimated,
-            &dur,
         )
     };
-    renderer.render(UiLine::TurnSeparator { label });
+    renderer.render(UiLine::TurnSeparator {
+        label,
+        duration: Some(dur),
+    });
     renderer.flush();
 }
 
@@ -18340,9 +18809,18 @@ mod kernel_terminal_projection_tests {
 }
 
 fn project_token_usage(meta: jeikcode_kernel::message::MessageMeta) -> AgentEvent {
+    // Latest context gauge anchor is the full response occupancy
+    // `prompt + completion` (the assistant reply becomes part of the next
+    // prompt). `meta.used_tokens` is prompt-only; only use it as a fallback
+    // when the provider reported no prompt usage.
+    let used_tokens = if meta.tokens.prompt > 0 {
+        meta.tokens.prompt.saturating_add(meta.tokens.completion) as usize
+    } else {
+        meta.used_tokens as usize
+    };
     AgentEvent::TokenUsage {
         tokens: meta.tokens,
-        used_tokens: meta.used_tokens as usize,
+        used_tokens,
         ctx_window: meta.ctx_window as usize,
     }
 }
@@ -18375,7 +18853,7 @@ mod token_usage_projection_tests {
                 assert_eq!(tokens.prompt, 4_200);
                 assert_eq!(tokens.completion, 270);
                 assert_eq!(tokens.cached, 3_100);
-                assert_eq!(used_tokens, 58_200);
+                assert_eq!(used_tokens, 4_470);
                 assert_eq!(ctx_window, 1_000_000);
             }
             other => panic!("unexpected projected event: {other:?}"),
@@ -18430,6 +18908,15 @@ fn project_kernel_event(
         Kernel::ToolProgress { call_id, message } => Some(AgentEvent::ToolOutputChunk {
             call_id,
             chunk: message,
+        }),
+        Kernel::ToolFinished {
+            call_id,
+            is_error,
+            preview_output,
+        } => Some(AgentEvent::ToolCallFinished {
+            call_id,
+            success: !is_error,
+            preview_output,
         }),
         Kernel::ToolResult { result } => {
             let (name, started) = ctx
@@ -20800,6 +21287,8 @@ fn commit_native_session_changed(
     ctx.bg_manager
         .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
     commands::sync_session_runtime_registry(ctx, state);
+    jeikcode_daemon::sync_session_config_view(&session_id);
+    let _ = sync_authority_session_config(state, ctx);
     commands::restart_foreground_view_bridge(ctx);
 
     renderer.begin_sync();
@@ -21438,6 +21927,7 @@ fn render_assistant_text(
         state.response_finalized = false;
     }
     state.last_assistant_response.push_str(&visible);
+    state.streaming_text_flushed_for_tool = false;
     renderer.render(UiLine::AssistantText(visible));
     renderer.flush();
 }
@@ -22320,6 +22810,15 @@ fn handle_agent_event(
             hint,
             arg_chars,
         } => {
+            // The model has moved from prose into tool-call argument streaming.
+            // Flush any partial (newline-less) assistant line NOW so the prose
+            // appears live instead of staying buffered until ToolCallStarted /
+            // tool execution completes (WebUI streams the prose immediately).
+            if state.turn_rendered_visible_text && !state.streaming_text_flushed_for_tool {
+                renderer.render(UiLine::AssistantLineBreak);
+                renderer.flush();
+                state.streaming_text_flushed_for_tool = true;
+            }
             // Bash arguments appear here BEFORE the tool runs. A freeze
             // at "参数出来了键盘就死" shows up as bash=args with into_loop=false.
             if is_shell_tool_name(&name) {
@@ -22566,6 +23065,43 @@ fn handle_agent_event(
                 renderer.flush();
             }
         }
+        AgentEvent::ToolCallFinished {
+            call_id,
+            success,
+            preview_output,
+        } => {
+            // Kernel emits ToolFinished as soon as each parallel tool future
+            // resolves (Phase 2), while authoritative ToolResult events wait
+            // for the whole batch (Phase 3). Update the matching batch child
+            // immediately so fast siblings settle independently like WebUI;
+            // ToolResult will later overwrite with the final result summary.
+            let Some(batch_id) = state.call_id_to_batch.get(&call_id).cloned() else {
+                return;
+            };
+            let Some((display, detail, _)) = pending_tools.get(&call_id).cloned() else {
+                return;
+            };
+            let arrow = "\u{2192}";
+            let suffix = if !success {
+                format!(" {arrow} \u{2717}")
+            } else if let Some(preview) = preview_output
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                let n = preview.lines().count().max(1);
+                let unit = if n == 1 { "line" } else { "lines" };
+                format!(" {arrow} {n} {unit}")
+            } else {
+                format!(" {arrow} \u{2713}")
+            };
+            let prefix = format!("{display}({detail})");
+            renderer.render(UiLine::ToolGroupChildUpdate {
+                batch_id,
+                call_id,
+                new_text: format!("  \u{2514} {prefix}{suffix}"),
+            });
+            renderer.flush();
+        }
         AgentEvent::ToolCallResult {
             call_id,
             name,
@@ -22688,55 +23224,43 @@ fn handle_agent_event(
                             }
                         })
                         .unwrap_or_else(|| display_tool_name_short(&name));
-                    let diff_entries = if success && is_batch_diff_tool(&name) {
-                        crate::render::diff::parse_unified_diff(&output, 120)
+                    let (diff_entries, diff_stats) = if success && is_batch_diff_tool(&name) {
+                        edit_diff_entries_and_stats(&output)
                     } else {
-                        Vec::new()
+                        (Vec::new(), None)
                     };
-                    let diff_stats = (!diff_entries.is_empty()).then(|| {
-                        let added = diff_entries
-                            .iter()
-                            .filter(|entry| entry.kind == crate::render::DiffKind::Add)
-                            .count();
-                        let removed = diff_entries
-                            .iter()
-                            .filter(|entry| entry.kind == crate::render::DiffKind::Del)
-                            .count();
-                        (added, removed)
-                    });
                     let suffix = if !success {
-                        format!(" {} \u{2717}", arrow)
+                        format!(" {arrow} \u{2717}")
                     } else if let Some(body) = structured_body.as_deref() {
-                        format!(" {} {}", arrow, body)
+                        format!(" {arrow} {body}")
                     } else if let Some(srcs) = web_sources {
-                        format!(" {} {}", arrow, srcs)
+                        format!(" {arrow} {srcs}")
                     } else {
                         let n = output.lines().count().max(1);
                         let unit = if n == 1 { "line" } else { "lines" };
-                        format!(" {} {} {}", arrow, n, unit)
+                        format!(" {arrow} {n} {unit}")
                     };
-                    let summary = if diff_stats.is_some() {
-                        prefix
-                    } else {
-                        format!("{}{}", prefix, suffix)
-                    };
+                    let stats_suffix = diff_stats
+                        .map(|(added, removed)| format!(" (+{added} -{removed})"))
+                        .unwrap_or_default();
                     let badge_part = bg_badge
                         .as_deref()
                         .map(|b| format!(" {b}"))
                         .unwrap_or_default();
-                    let summary = if badge_part.is_empty() {
-                        summary
+                    let child_text = if diff_stats.is_some() {
+                        format!("  \u{2514} {prefix}{stats_suffix}{badge_part}")
                     } else {
-                        format!("{summary}{badge_part}")
+                        format!("  \u{2514} {prefix}{suffix}{badge_part}")
                     };
-                    renderer.render(UiLine::ToolResult {
-                        success,
-                        summary,
-                        diff_stats,
-                        expanded: false,
+                    renderer.render(UiLine::ToolGroupChildUpdate {
+                        batch_id: batch_id.clone(),
+                        call_id,
+                        new_text: child_text,
                     });
                     if !diff_entries.is_empty() {
-                        renderer.render(UiLine::EditDiffBlock(diff_entries));
+                        if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                            batch.deferred_diffs.push(diff_entries);
+                        }
                     }
                     renderer.flush();
                     return;
@@ -22907,7 +23431,7 @@ fn handle_agent_event(
                     // The inline colored `(+N -N)` is the edit result's only
                     // metadata. Drop the tool's older parenthesized replacement
                     // label so the count sits directly after the file name.
-                    let summary = if matches!(name.as_str(), "edit" | "edit_file") && success {
+                    let summary = if is_batch_diff_tool(&name) && success {
                         summary
                             .split_once(" (")
                             .map(|(file, _)| file.to_string())
@@ -23262,9 +23786,11 @@ fn handle_agent_event(
                     total_tokens,
                     cached_pct,
                     cached_estimated,
-                    &dur,
                 );
-                renderer.render(UiLine::TurnSeparator { label });
+                renderer.render(UiLine::TurnSeparator {
+                    label,
+                    duration: Some(dur),
+                });
             }
             renderer.flush();
             complete_turn_presentation(state, renderer);
@@ -23821,23 +24347,19 @@ fn handle_agent_event(
             // result lands, so the row can carry colored +N/-N stats and be
             // followed by its diff block (matching the single-edit layout).
             let deferred_children = calls.iter().any(|c| is_batch_diff_tool(&c.name));
-            let children: Vec<crate::render::ToolGroupChild> = if deferred_children {
-                Vec::new()
-            } else {
-                calls
-                    .iter()
-                    .zip(final_details.iter())
-                    .map(|(c, detail)| crate::render::ToolGroupChild {
-                        call_id: c.id.clone(),
-                        text: format!(
-                            "  {} {}({})",
-                            child_glyph,
-                            display_tool_name_short(&c.name),
-                            detail
-                        ),
-                    })
-                    .collect()
-            };
+            let children: Vec<crate::render::ToolGroupChild> = calls
+                .iter()
+                .zip(final_details.iter())
+                .map(|(c, detail)| crate::render::ToolGroupChild {
+                    call_id: c.id.clone(),
+                    text: format!(
+                        "  {} {}({})",
+                        child_glyph,
+                        display_tool_name_short(&c.name),
+                        detail
+                    ),
+                })
+                .collect();
             renderer.render(UiLine::AssistantLineBreak);
             renderer.render(UiLine::ToolGroupRender {
                 batch_id: batch_id.clone(),
@@ -23869,6 +24391,7 @@ fn handle_agent_event(
                 crate::state::ActiveToolBatch {
                     call_ids,
                     deferred_children,
+                    deferred_diffs: Vec::new(),
                 },
             );
             // Anchor the spinner clock to the batch start. The interleaved
@@ -24010,8 +24533,18 @@ fn handle_agent_event(
             // Just clear batch state so subsequent per-call events
             // fall back to the standard single-tool render path.
             if let Some(b) = state.active_tool_batches.remove(&batch_id) {
-                for cid in b.call_ids {
-                    state.call_id_to_batch.remove(&cid);
+                for cid in &b.call_ids {
+                    state.call_id_to_batch.remove(cid);
+                }
+                // Edit/Write batches kept child rows live (names visible from
+                // ToolBatchStarted, independently lit on ToolFinished and
+                // finalised in place on ToolResult). Append their diff blocks
+                // right after the batch settles, in call order.
+                if !b.deferred_diffs.is_empty() {
+                    for entries in b.deferred_diffs {
+                        renderer.render(UiLine::EditDiffBlock(entries));
+                    }
+                    renderer.flush();
                 }
             }
             sync_todo_panel_from_board(state, &ctx.current_session.id);
@@ -25304,6 +25837,7 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
         model,
         cwd,
         todo_scroll: state.todo_scroll,
+        tasks_scroll: state.tasks_scroll,
         pending_messages: state
             .pending_steers
             .iter()
@@ -25527,6 +26061,7 @@ fn draw_spinner_now(
     queue_len: usize,
     menu_selected: usize,
 ) {
+    commands::sync_turn_clock_from_registry(state, &ctx.current_session.id);
     let frame = state.tick_spinner();
     let label = format_spinner_label(state, queue_len);
     let status = build_input_status(state, ctx, buf);
@@ -25858,7 +26393,7 @@ fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent:
 
 /// Semantic result summary for structured tools (currently task_ctl). Returns
 /// `None` when the caller should keep the generic line-count fallback.
-fn is_batch_diff_tool(name: &str) -> bool {
+pub(crate) fn is_batch_diff_tool(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "edit"
@@ -25870,6 +26405,31 @@ fn is_batch_diff_tool(name: &str) -> bool {
             | "write_file"
             | "create_file"
     )
+}
+
+pub(crate) fn is_single_diff_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    is_batch_diff_tool(&lower) || matches!(lower.as_str(), "bash" | "run_command" | "shell")
+}
+
+/// Shared live/replay diff extraction so a replayed batch/single tool row
+/// exposes the exact same `+N -M` stats and diff body as the live transcript.
+pub(crate) fn edit_diff_entries_and_stats(
+    output: &str,
+) -> (Vec<crate::render::DiffEntry>, Option<(usize, usize)>) {
+    let entries = crate::render::diff::parse_unified_diff(output, 120);
+    if entries.is_empty() {
+        return (entries, None);
+    }
+    let added = entries
+        .iter()
+        .filter(|entry| entry.kind == crate::render::DiffKind::Add)
+        .count();
+    let removed = entries
+        .iter()
+        .filter(|entry| entry.kind == crate::render::DiffKind::Del)
+        .count();
+    (entries, Some((added, removed)))
 }
 
 fn structured_tool_result_body(
@@ -26833,11 +27393,26 @@ pub(crate) fn web_search_result_suffix(output: &str) -> Option<String> {
 /// output)), so the replayed group matches a *completed* live batch without any
 /// in-place child updates. `todo_titles` enriches `todo update` child rows the
 /// same way the live path does.
+pub(crate) struct ReplayToolBatchRow {
+    pub call_id: String,
+    pub name: String,
+    /// `Edit(file)` / `Bash(cmd)` prefix shared with the live ToolResult row.
+    pub summary: String,
+    /// ` → 7 lines` / ` → ✗` / ` → sources` suffix for completed children.
+    pub suffix: String,
+}
+
+pub(crate) struct ReplayToolBatch {
+    pub header: String,
+    pub children: Vec<crate::render::ToolGroupChild>,
+    pub rows: Vec<ReplayToolBatchRow>,
+}
+
 pub(crate) fn build_replay_tool_batch(
     calls: &[jeikcode_kernel::tool::ToolCall],
     result_of: &std::collections::HashMap<String, (bool, String)>,
     todo_titles: &std::collections::HashMap<u64, String>,
-) -> (String, Vec<crate::render::ToolGroupChild>) {
+) -> ReplayToolBatch {
     let count = calls.len();
     let unique_names: std::collections::HashSet<&str> =
         calls.iter().map(|c| c.name.as_str()).collect();
@@ -26868,7 +27443,8 @@ pub(crate) fn build_replay_tool_batch(
         &raw_details,
     );
     let mut todo_add_counter: usize = 0;
-    let children = calls
+    let mut rows: Vec<ReplayToolBatchRow> = Vec::with_capacity(calls.len());
+    let children: Vec<crate::render::ToolGroupChild> = calls
         .iter()
         .zip(disambiguated.iter())
         .map(|(c, detail)| {
@@ -26917,13 +27493,23 @@ pub(crate) fn build_replay_tool_batch(
             } else {
                 format!("{}({})", display_tool_name_short(&c.name), detail)
             };
+            rows.push(ReplayToolBatchRow {
+                call_id: c.id.clone(),
+                name: c.name.clone(),
+                summary: body.clone(),
+                suffix: suffix.clone(),
+            });
             crate::render::ToolGroupChild {
                 call_id: c.id.clone(),
                 text: format!("  {} {}{}", child_glyph, body, suffix),
             }
         })
         .collect();
-    (header, children)
+    ReplayToolBatch {
+        header,
+        children,
+        rows,
+    }
 }
 
 pub(crate) fn summarise(output: &str) -> String {

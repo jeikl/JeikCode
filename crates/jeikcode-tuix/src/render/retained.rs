@@ -1165,6 +1165,19 @@ fn truncate_body_str(body_str: &str, max_cols: usize) -> String {
 /// tool row, which isn't "thinking"). Returns the slice **including** its
 /// leading ` · ` separator so callers can concatenate it directly, or `""` if
 /// there's no time/queue metadata yet.
+/// Shell detection for both raw kernel names (`run_command`/`bash`) and the
+/// display names the TUI passes into `UiLine::ToolCall` / `ToolCallInFlight`
+/// (`RunCommand`/`Shell`), so shell commands always use the static command
+/// block + separate spinner status row instead of wrapping meta onto the
+/// command tail.
+fn is_shell_display_name(name: &str) -> bool {
+    jeikcode_capabilities::tools::is_shell_tool_name(name.trim())
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "runcommand" | "shell"
+        )
+}
+
 fn spinner_meta_suffix(label: &str) -> &str {
     const EFFORT_MARK: &str = " · thinking with ";
     // The metadata that trails the base label comes in two shapes: a ` · …`

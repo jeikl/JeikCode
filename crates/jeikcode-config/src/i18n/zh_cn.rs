@@ -1039,15 +1039,15 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             format!("✓ VL 识别图片成功，返回 {char_count} chars").into(),
         Msg::VisionPreprocessFailed { reason } =>
             format!("VL 预处理失败：{reason} · 本轮以纯文字继续，图片已恢复可重试").into(),
-        Msg::TurnSummary { done, turn_count, tool_call_count, duration, total_tokens, cached_pct } =>
+        Msg::TurnSummary { turn_count, tool_call_count, total_tokens, cached_pct } =>
             format!(
-                "✓ {done} · {turn_count} 轮 · {tool_call_count} 工具 · {duration} · {} tokens{}",
+                "{turn_count} 轮 · {tool_call_count} 工具 · {} tokens{}",
                 super::fmt_tokens(total_tokens),
                 cached_pct.map(|p| format!(" · {p}% cache")).unwrap_or_default(),
             ).into(),
-        Msg::TurnSummaryError { turn_count, tool_call_count, duration, total_tokens, reason } => {
+        Msg::TurnSummaryError { turn_count, tool_call_count, total_tokens, reason } => {
             let cause = reason.map(|r| format!("：{r}")).unwrap_or_default();
-            format!("✗ 已中断{cause} · {turn_count} 轮 · {tool_call_count} 工具 · {duration} · {} tokens", super::fmt_tokens(total_tokens)).into()
+            format!("✗ 已中断{cause} · {turn_count} 轮 · {tool_call_count} 工具 · {} tokens", super::fmt_tokens(total_tokens)).into()
         }
         Msg::CtxUsageHeader => "上下文用量".into(),
         Msg::CtxUsageNoTurns => "（请至少完成一轮对话 — 统计在每轮结束时记录）".into(),
