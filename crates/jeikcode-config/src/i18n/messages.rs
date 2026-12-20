@@ -520,6 +520,8 @@ pub enum Msg<'a> {
     WelcomeTipLanguage,
     /// Welcome tip: /tokens command description.
     WelcomeTipTokens,
+    /// Welcome tip: Ctrl+T shortcut description.
+    WelcomeTipCtrlT,
 
     // ── Slash-command high-frequency messages ──
     CmdSwitchedPlanMode,

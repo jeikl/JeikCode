@@ -136,6 +136,7 @@ pub const DEFAULT_SLASH_RECOMMENDATIONS: &[&str] = &[
     "provider",
     "modelsadd",
     "model",
+    "new",
     "sessions",
     "init",
     "tokens",

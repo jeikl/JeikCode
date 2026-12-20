@@ -5456,6 +5456,7 @@ mod menu_tests {
                 "provider",
                 "modelsadd",
                 "model",
+                "new",
                 "sessions",
                 "init",
                 "tokens",

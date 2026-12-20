@@ -439,6 +439,7 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipInit => "quét mã nguồn vào AGENTS.md".into(),
         Msg::WelcomeTipLanguage => "đổi ngôn ngữ".into(),
         Msg::WelcomeTipTokens => "xem mức dùng ngữ cảnh".into(),
+        Msg::WelcomeTipCtrlT => "chuyển mức độ suy nghĩ".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Cường độ suy luận".into(),
         Msg::InitCodeGraphTitle => "Xây dựng đồ thị mã".into(),
         Msg::InitCodeGraphBody => "Hãy chắc chắn thư mục hiện tại không phải thư mục gốc quá lớn (như /root, ổ C hoặc kho tổng hợp nhiều dự án không liên quan), nếu không sẽ gây nhiễu và tiêu tốn tài nguyên nghiêm trọng.".into(),
@@ -852,7 +853,7 @@ Msg::PluginMgrInstallingLabel => "Đang cài…".into(),
 
         Msg::CmdDescWebui => "Mở WebUI".into(),
 Msg::CmdDescSetup => "Khởi tạo lại JeikCode".into(),
-        Msg::CmdDescNew => "Bắt đầu phiên mới (xóa hội thoại)".into(),
+        Msg::CmdDescNew => "Bắt đầu cuộc trò chuyện mới (xóa hội thoại)".into(),
         Msg::CmdDescSessions => "Xem và chuyển lịch sử phiên".into(),
         Msg::SessionSwitched { short_id } =>
             format!("Đã chuyển sang phiên {short_id}").into(),

@@ -453,6 +453,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipInit => "scan the codebase into AGENTS.md".into(),
         Msg::WelcomeTipLanguage => "switch language".into(),
         Msg::WelcomeTipTokens => "view context usage".into(),
+        Msg::WelcomeTipCtrlT => "cycle thinking effort".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Reasoning effort".into(),
         Msg::InitCodeGraphTitle => "Build Code Graph".into(),
         Msg::InitCodeGraphBody => "Please confirm the current directory is not a huge root directory (such as /root, C: drive root, or a massive directory mixing multiple unrelated projects); otherwise it can cause severe noise and performance overhead.".into(),
@@ -886,7 +887,7 @@ Msg::PluginMgrInstallingLabel => "Installing…".into(),
         // ── Command descriptions ──
         Msg::CmdDescWebui => "Open WebUI".into(),
         Msg::CmdDescSetup => "Re-initialize JeikCode".into(),
-        Msg::CmdDescNew => "Start a new session (clears conversation)".into(),
+        Msg::CmdDescNew => "Start a new conversation (clears chat)".into(),
         Msg::CmdDescSessions => "View and switch session history".into(),
         Msg::SessionSwitched { short_id } =>
             format!("Switched to session {short_id}").into(),

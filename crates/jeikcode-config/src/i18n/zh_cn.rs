@@ -442,6 +442,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipInit => "扫描代码库生成 AGENTS.md".into(),
         Msg::WelcomeTipLanguage => "切换语言".into(),
         Msg::WelcomeTipTokens => "查看上下文占用".into(),
+        Msg::WelcomeTipCtrlT => "切换思考强度".into(),
         Msg::ProviderPanelFieldReasoningEffort => "思考强度".into(),
         Msg::InitCodeGraphTitle => "构建代码图谱".into(),
         Msg::InitCodeGraphBody => "请确认当前目录不是一个很大的根目录（比如 /root、C 盘根目录或超级大型混合多个不属于同一项目的根目录），否则会引起极大的噪音和性能消耗。".into(),
@@ -875,7 +876,7 @@ Msg::PluginActionBackDesc => "返回已安装插件列表".into(),
         // ── 命令描述 ──
         Msg::CmdDescWebui => "打开webui".into(),
         Msg::CmdDescSetup => "重新初始化JeikCode".into(),
-        Msg::CmdDescNew => "开始新会话（清除对话）".into(),
+        Msg::CmdDescNew => "开始新对话（清除当前对话）".into(),
         Msg::CmdDescSessions => "查看并切换历史会话".into(),
         Msg::SessionSwitched { short_id } =>
             format!("已切换到会话 {short_id}").into(),

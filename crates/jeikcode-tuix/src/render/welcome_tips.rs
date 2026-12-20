@@ -11,7 +11,7 @@ pub struct Tip {
     pub desc: Msg<'static>,
 }
 
-/// Curated six-command list shown on the welcome screen, in order.
+/// Curated seven-command + shortcut list shown on the welcome screen, in order.
 pub const TIPS: &[Tip] = &[
     Tip {
         cmd: "/provider",
@@ -30,12 +30,20 @@ pub const TIPS: &[Tip] = &[
         desc: Msg::WelcomeTipWebui,
     },
     Tip {
+        cmd: "/new",
+        desc: Msg::WelcomeTipSession,
+    },
+    Tip {
         cmd: "/sessions",
         desc: Msg::WelcomeTipResume,
     },
     Tip {
         cmd: "/language",
         desc: Msg::WelcomeTipLanguage,
+    },
+    Tip {
+        cmd: "Ctrl+T",
+        desc: Msg::WelcomeTipCtrlT,
     },
 ];
 
@@ -64,7 +72,7 @@ mod tests {
     }
 
     #[test]
-    fn returns_the_six_curated_tips_in_order() {
+    fn returns_the_curated_tips_in_order() {
         let cmds: Vec<&str> = choose_tips(&mut fixed(1)).iter().map(|t| t.cmd).collect();
         assert_eq!(
             cmds,
@@ -73,8 +81,10 @@ mod tests {
                 "/modelsadd",
                 "/tokens",
                 "/webui",
+                "/new",
                 "/sessions",
-                "/language"
+                "/language",
+                "Ctrl+T"
             ]
         );
     }

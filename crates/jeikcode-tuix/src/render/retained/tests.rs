@@ -13691,8 +13691,10 @@ fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
         "/modelsadd",
         "/tokens",
         "/webui",
+        "/new",
         "/sessions",
         "/language",
+        "Ctrl+T",
     ] {
         assert!(
             joined.contains(cmd),
@@ -13705,7 +13707,7 @@ fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
         .find(|row| row.contains("/provider"))
         .expect("provider tip row");
     assert!(
-        provider_row.contains("/sessions"),
+        provider_row.contains("/new"),
         "second tip column should share the /provider row at 140 cols: {provider_row:?}"
     );
     let models_row = rows
@@ -13713,8 +13715,24 @@ fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
         .find(|row| row.contains("/modelsadd"))
         .expect("modelsadd tip row");
     assert!(
-        models_row.contains("/language"),
+        models_row.contains("/sessions"),
         "second tip column should share the /modelsadd row: {models_row:?}"
+    );
+    let tokens_row = rows
+        .iter()
+        .find(|row| row.contains("/tokens"))
+        .expect("tokens tip row");
+    assert!(
+        tokens_row.contains("/language"),
+        "second tip column should share the /tokens row: {tokens_row:?}"
+    );
+    let webui_row = rows
+        .iter()
+        .find(|row| row.contains("/webui"))
+        .expect("webui tip row");
+    assert!(
+        webui_row.contains("Ctrl+T"),
+        "second tip column should share the /webui row: {webui_row:?}"
     );
     // The bracket-free blue "J" uses a refined blue palette (no bright
     // sky-blue / cyan / old orange avatar pixels).
