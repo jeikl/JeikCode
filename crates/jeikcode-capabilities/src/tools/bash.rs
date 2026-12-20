@@ -2120,9 +2120,7 @@ fn spawn_pty_monitor(
                     let max_wait =
                         pending_since.elapsed() >= Duration::from_millis(PTY_UPDATE_MAX_WAIT_MS);
                     if quiet || max_wait {
-                        let task_kind = live
-                            .background_kind()
-                            .unwrap_or(TaskKind::DetachedService);
+                        let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);
                         let elapsed = live.started_at.elapsed().as_secs();
                         let log_path = live.log_path();
                         if let Some((progress_summary, summary_text, _)) = runtime
@@ -2285,13 +2283,12 @@ fn spawn_pty_monitor(
                         "PTY Final State: {final_state} | Input totals: agent {agent_input} / user {user_input} bytes | Output total: {} bytes",
                         session.output_end_offset()
                     );
-                    let pty_input_owner = if task_kind == TaskKind::UserHandoff
-                        || session.user_input_takeover()
-                    {
-                        Some("user".to_string())
-                    } else {
-                        Some("agent".to_string())
-                    };
+                    let pty_input_owner =
+                        if task_kind == TaskKind::UserHandoff || session.user_input_takeover() {
+                            Some("user".to_string())
+                        } else {
+                            Some("agent".to_string())
+                        };
                     if let Some(event) = build_terminal_interrupt_event(
                         &live.task_id,
                         task_kind,
@@ -7883,13 +7880,22 @@ mod tests {
     #[test]
     fn run_mode_defaults_to_one_shot_and_accepts_legacy_background_alias() {
         let default = parse_args(r#"{"command":"cargo test"}"#).unwrap();
-        assert_eq!(default.effective_run_mode().unwrap(), (RunMode::OneShot, false));
+        assert_eq!(
+            default.effective_run_mode().unwrap(),
+            (RunMode::OneShot, false)
+        );
 
         let service = parse_args(r#"{"command":"npm run dev","run_mode":"service"}"#).unwrap();
-        assert_eq!(service.effective_run_mode().unwrap(), (RunMode::Service, false));
+        assert_eq!(
+            service.effective_run_mode().unwrap(),
+            (RunMode::Service, false)
+        );
 
         let legacy = parse_args(r#"{"command":"npm run dev","background":true}"#).unwrap();
-        assert_eq!(legacy.effective_run_mode().unwrap(), (RunMode::Service, false));
+        assert_eq!(
+            legacy.effective_run_mode().unwrap(),
+            (RunMode::Service, false)
+        );
 
         let legacy_one_shot = parse_args(r#"{"command":"cargo test","background":false}"#).unwrap();
         assert_eq!(
@@ -8144,8 +8150,7 @@ mod tests {
             .map(str::to_string)
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let wait_tool =
-                crate::tools::wait::WaitTool::with_runtime_state(Arc::clone(&runtime));
+            let wait_tool = crate::tools::wait::WaitTool::with_runtime_state(Arc::clone(&runtime));
             let handed = wait_tool
                 .execute(
                     &serde_json::json!({"hand_to_user": true, "task_id": task_id}).to_string(),

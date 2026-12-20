@@ -11560,11 +11560,13 @@ async fn post_session_task_input_owner(
         )
             .into_response();
     };
-    if let Err(error) = jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_runtime(
-        &rt,
-        &trimmed,
-        owner == "user",
-    ) {
+    if let Err(error) =
+        jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_runtime(
+            &rt,
+            &trimmed,
+            owner == "user",
+        )
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": error })),

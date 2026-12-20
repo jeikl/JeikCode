@@ -222,11 +222,7 @@ fn pty_task_or_error(task_id: &str) -> Result<Arc<crate::tools::bash_pty::PtySes
     })
 }
 
-async fn execute_write_stdin(
-    runtime: &BashRuntimeState,
-    task_id: &str,
-    data: &str,
-) -> ToolResult {
+async fn execute_write_stdin(runtime: &BashRuntimeState, task_id: &str, data: &str) -> ToolResult {
     let session = match pty_task_or_error(task_id) {
         Ok(session) => session,
         Err(result) => return result,

@@ -451,14 +451,15 @@ impl TaskCoordinator {
             let now = Instant::now();
             let is_pty = g.tasks.get(task_id).is_some_and(|t| t.pty);
             if is_pty {
-                let pty = g.pty_pulses.entry(task_id.to_string()).or_insert_with(|| {
-                    PtyPulseState {
-                        current_interval_secs: base,
-                        next_pulse_at: now + Duration::from_secs(base),
-                        user_owned: false,
-                        paused_remaining: None,
-                    }
-                });
+                let pty =
+                    g.pty_pulses
+                        .entry(task_id.to_string())
+                        .or_insert_with(|| PtyPulseState {
+                            current_interval_secs: base,
+                            next_pulse_at: now + Duration::from_secs(base),
+                            user_owned: false,
+                            paused_remaining: None,
+                        });
                 if pty.user_owned != user_owned {
                     if user_owned {
                         pty.paused_remaining =
@@ -556,8 +557,7 @@ impl TaskCoordinator {
                         current_interval_secs: base,
                         next_pulse_at: now + Duration::from_secs(base),
                         user_owned: legacy_user_owned,
-                        paused_remaining: legacy_user_owned
-                            .then(|| Duration::from_secs(base)),
+                        paused_remaining: legacy_user_owned.then(|| Duration::from_secs(base)),
                     },
                 );
             }
@@ -983,7 +983,9 @@ impl TaskCoordinator {
     #[doc(hidden)]
     pub fn pty_pulse_current_interval_for_test(&self, task_id: &str) -> Option<u64> {
         let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        g.pty_pulses.get(task_id).map(|pty| pty.current_interval_secs)
+        g.pty_pulses
+            .get(task_id)
+            .map(|pty| pty.current_interval_secs)
     }
 
     #[doc(hidden)]

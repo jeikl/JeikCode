@@ -7814,7 +7814,8 @@ async fn sample_progress_pulse_events(
                     )
                 });
             let pty_had_delta = pty_summary.as_ref().map(|(_, _, had_delta)| *had_delta);
-            let (progress_summary, summary_text) = if let Some((progress, summary, _)) = pty_summary {
+            let (progress_summary, summary_text) = if let Some((progress, summary, _)) = pty_summary
+            {
                 (progress, summary)
             } else {
                 let (prev_line, total_lines, tail) = live
@@ -7832,15 +7833,16 @@ async fn sample_progress_pulse_events(
                     vitals.as_ref(),
                 )
             };
-            let pty_owner = jeikcode_capabilities::tools::bash_pty::lookup(&t.task_id).map(|session| {
-                if t.kind == jeikcode_kernel::tool::TaskKind::UserHandoff
-                    || session.user_input_takeover()
-                {
-                    "user".to_string()
-                } else {
-                    "agent".to_string()
-                }
-            });
+            let pty_owner =
+                jeikcode_capabilities::tools::bash_pty::lookup(&t.task_id).map(|session| {
+                    if t.kind == jeikcode_kernel::tool::TaskKind::UserHandoff
+                        || session.user_input_takeover()
+                    {
+                        "user".to_string()
+                    } else {
+                        "agent".to_string()
+                    }
+                });
             let ev = InterruptEvent {
                 task_id: t.task_id.clone(),
                 kind: t.kind,

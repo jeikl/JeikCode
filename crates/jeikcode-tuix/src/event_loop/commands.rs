@@ -7483,6 +7483,8 @@ mod todo_command_tests {
 
     #[test]
     fn submit_renders_no_error_line_and_not_found_renders_unknown_command() {
+        let _g = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::En);
         // Counterpart contract:
         //   - Submit is the only non-error outcome, so it must render NO
         //     error line (the caller forwards the rendered template to

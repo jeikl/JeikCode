@@ -432,7 +432,8 @@ impl Modal for TasksModal {
                                 let already_user =
                                     is_handoff || task.input_owner.as_deref() == Some("user");
                                 if !already_user {
-                                    self.status = Some(t(Msg::TasksPtyAgentControlled).into_owned());
+                                    self.status =
+                                        Some(t(Msg::TasksPtyAgentControlled).into_owned());
                                 } else {
                                     let input = self
                                         .attach_draft
