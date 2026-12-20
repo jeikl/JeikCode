@@ -24606,17 +24606,40 @@ async fn attach_registry_chat_watch(
             .filter(|(_, watch_seq)| *watch_seq == after)
             .map(|(reg_seq, _)| reg_seq)
     });
+    // The registry journal keeps the previous turn's terminal event after the
+    // journal is cleared on TurnFinished/RuntimeStopped. Replaying that stale
+    // terminal to an idle standby watcher (`after_seq=-1`) makes WebUI treat a
+    // finished TUI turn as a fresh `done`: repeated end notifications/sound,
+    // `/sessions` + runtime/tasks/queue refetch storms and a tight idle-watch
+    // reconnect loop. Only replay the CURRENT active turn; idle watchers just
+    // receive the authoritative `state` frame and wait for the next turn.
+    let replay_after_terminal = replay
+        .iter()
+        .rposition(|sequenced| {
+            matches!(
+                sequenced.runtime,
+                Some(
+                    jeikcode_coding::CodingRuntimeEvent::TurnFinished(_)
+                        | jeikcode_coding::CodingRuntimeEvent::RuntimeStopped(_)
+                )
+            )
+        })
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
     let mut projector = ChatRuntimeProjector::default();
     let mut replay_head = Vec::new();
-    for sequenced in replay {
-        let registry_seq = sequenced.sequence;
-        if skip_through_registry_seq.is_some_and(|skip| registry_seq <= skip) {
-            continue;
-        }
-        for chat_event in project_registry_event_to_chat(&mut projector, session_id, sequenced) {
-            let seq = state.active_chats.next_session_frame_seq(session_id).await;
-            record_registry_watch_cursor(session_id, registry_seq, seq);
-            replay_head.push((seq, chat_event));
+    if running {
+        for sequenced in replay.into_iter().skip(replay_after_terminal) {
+            let registry_seq = sequenced.sequence;
+            if skip_through_registry_seq.is_some_and(|skip| registry_seq <= skip) {
+                continue;
+            }
+            for chat_event in project_registry_event_to_chat(&mut projector, session_id, sequenced)
+            {
+                let seq = state.active_chats.next_session_frame_seq(session_id).await;
+                record_registry_watch_cursor(session_id, registry_seq, seq);
+                replay_head.push((seq, chat_event));
+            }
         }
     }
     let chats = state.active_chats.clone();
@@ -32199,8 +32222,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
 
     let inherited_no_token = jeikcode_updater::take_restart_no_token() == Some(true);
     let initial_enforce_token = webui_tokens.is_some() && !inherited_no_token;
-    let daemon_boot_id = uuid::Uuid::new_v4().to_string();
-    kernel_runtime::init_daemon_boot_id(&daemon_boot_id);
+    let daemon_boot_id = kernel_runtime::init_daemon_boot_id(&uuid::Uuid::new_v4().to_string());
     let session_bash_runtimes = kernel_runtime::shared_session_bash_runtimes().clone();
     let state = AppState {
         project: project_store,

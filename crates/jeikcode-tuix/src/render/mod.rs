@@ -627,7 +627,7 @@ pub enum HintSeverity {
     Shell,
 }
 
-/// "model · cwd · ctx_used / ctx_window" chrome. Visible in both Idle
+/// "provider · model · cwd · ctx_used / ctx_window" chrome. Visible in both Idle
 /// and Streaming phases so the user always sees what provider is active
 /// and how much of the context window is currently in use. Cumulative
 /// session token totals are NOT shown here — they're per-session and
@@ -663,6 +663,10 @@ pub struct ModeBadge {
 
 #[derive(Debug, Clone, Default)]
 pub struct StatusLine {
+    /// Human-facing provider/account label for the active model selection
+    /// (e.g. account display name or account id). Rendered before `model` so
+    /// the provider and model id stay visually distinct.
+    pub provider: String,
     pub model: String,
     pub cwd: String, // HOME replaced with "~"
     /// Messages submitted during the active turn but not yet accepted at a
@@ -721,6 +725,10 @@ pub struct StatusLine {
     /// conversations that never used todowrite). Carries raw fields; the
     /// renderer owns glyph/width/terminal-safety (mirrors GoalStatus).
     pub todo: Option<TodoProgress>,
+    /// Signed item offset from the todo panel's automatic frontier window
+    /// (negative = earlier items, positive = later items). 0 keeps the
+    /// automatic window and the panel scrollbar reflects the current offset.
+    pub todo_scroll: isize,
     /// Active `task` fan-out, rendered as a fixed panel above the input. While
     /// present it takes the expanded top-panel slot and TodoWrite collapses.
     pub subtasks: Option<SubtaskProgress>,
@@ -1021,6 +1029,22 @@ pub fn compaction_rule(label: &str, unicode: bool) -> String {
 /// `340ms` (< 1s) → `23.1s` (< 1min) → `2m9s` (< 1h) → `1h5m9s` (≥ 1h).
 /// Sub-minute keeps one decimal; at minute scale and above the sub-second
 /// part is dropped (it's noise next to whole minutes/hours).
+/// WebUI-parity whole-turn stopwatch label: `Xs` under a minute, then `M:SS`,
+/// then `H:MM:SS` (mirrors `formatTurnElapsed` in webui/src/lib/turnTimer.ts).
+pub fn fmt_turn_elapsed(d: Duration) -> String {
+    let total_sec = d.as_secs();
+    let h = total_sec / 3600;
+    let m = (total_sec % 3600) / 60;
+    let s = total_sec % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else if m > 0 {
+        format!("{m}:{s:02}")
+    } else {
+        format!("{s}s")
+    }
+}
+
 pub fn fmt_dur(d: Duration) -> String {
     let ms = d.as_millis();
     if ms < 1000 {
@@ -1075,6 +1099,17 @@ mod tests {
     #[test]
     fn compaction_rule_wraps_label_ascii_fallback() {
         assert_eq!(compaction_rule("done", false), "--- done ---");
+    }
+
+    #[test]
+    fn fmt_turn_elapsed_matches_webui_stopwatch() {
+        assert_eq!(fmt_turn_elapsed(Duration::from_millis(0)), "0s");
+        assert_eq!(fmt_turn_elapsed(Duration::from_millis(999)), "0s");
+        assert_eq!(fmt_turn_elapsed(Duration::from_secs(59)), "59s");
+        assert_eq!(fmt_turn_elapsed(Duration::from_secs(60)), "1:00");
+        assert_eq!(fmt_turn_elapsed(Duration::from_secs(125)), "2:05");
+        assert_eq!(fmt_turn_elapsed(Duration::from_secs(3600)), "1:00:00");
+        assert_eq!(fmt_turn_elapsed(Duration::from_secs(3723)), "1:02:03");
     }
 
     #[test]

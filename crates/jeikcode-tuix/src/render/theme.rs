@@ -96,7 +96,7 @@ mod tones {
     /// dimming the terminal default fg renders near-black on dark consoles.
     pub const HINT: Tone = tone(154, 169, 200, 110);
     pub const THINKING_HEADER: Tone = tone(251, 191, 36, 214);
-    pub const THINKING_BODY: Tone = tone(148, 163, 184, 246);
+    pub const THINKING_BODY: Tone = tone(253, 230, 138, 222);
     pub const BORDER: Tone = tone(75, 85, 99, 240);
     pub const SURFACE: Tone = tone(30, 31, 32, 234);
     pub const SURFACE_ALT: Tone = tone(40, 42, 44, 235);
@@ -148,7 +148,7 @@ mod light_tones {
     pub const MUTED: Tone = tone(100, 116, 139, 242);
     pub const HINT: Tone = tone(82, 96, 122, 60);
     pub const THINKING_HEADER: Tone = tone(180, 83, 9, 130);
-    pub const THINKING_BODY: Tone = tone(100, 116, 139, 242);
+    pub const THINKING_BODY: Tone = tone(146, 64, 14, 130);
     pub const BORDER: Tone = tone(200, 205, 212, 250);
     pub const SURFACE: Tone = tone(246, 248, 250, 255);
     pub const SURFACE_ALT: Tone = tone(225, 228, 232, 253);

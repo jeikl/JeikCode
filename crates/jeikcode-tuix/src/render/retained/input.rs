@@ -31,6 +31,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             body_lines: Vec::new(),
             message_marks: Vec::new(),
             last_mark_was_assistant: false,
+            last_block_was_reasoning: false,
             suppress_auto_copy: false,
             auto_copy_enabled: false,
             assistant_line_buf: String::new(),

@@ -12,7 +12,7 @@ fn header_plus_all_when_fits() {
         (TodoStatus::InProgress, "b"),
         (TodoStatus::Pending, "c"),
     ]);
-    let rows = todo_panel_rows(&it, 1, 1, 3, MAX_TODO_PANEL_ROWS);
+    let rows = todo_panel_rows(&it, 1, 1, 3, MAX_TODO_PANEL_ROWS, 0);
     // The whole list fits (3 items ≤ budget) → show EVERY item in order with its
     // real status (no fold): [Spacer, Header, Completed, InProgress, Pending] = 5 rows.
     assert_eq!(rows.len(), 5);
@@ -39,7 +39,7 @@ fn header_plus_all_when_fits() {
 #[test]
 fn no_fold_when_none_completed() {
     let it = items(&[(TodoStatus::InProgress, "b"), (TodoStatus::Pending, "c")]);
-    let rows = todo_panel_rows(&it, 0, 1, 2, MAX_TODO_PANEL_ROWS);
+    let rows = todo_panel_rows(&it, 0, 1, 2, MAX_TODO_PANEL_ROWS, 0);
     // Both items fit → shown individually (in-progress + pending), no More.
     assert!(rows.iter().any(|r| matches!(
         r,
@@ -69,7 +69,7 @@ fn pending_overflow_becomes_more() {
     ]);
     // max_rows=4: body_budget = 4-2 = 2. ip takes 1, pend_budget=1 → shown=0, hidden=4.
     // Result: [Spacer, Header, ip, More{4}] = 4 rows.
-    let rows = todo_panel_rows(&it, 0, 1, 5, 4);
+    let rows = todo_panel_rows(&it, 0, 1, 5, 4, 0);
     assert_eq!(rows.len(), 4);
     assert!(matches!(rows[0], TodoPanelRow::Spacer));
     assert!(matches!(
@@ -86,7 +86,7 @@ fn in_progress_survives_tight_budget() {
         (TodoStatus::Completed, "done"),
         (TodoStatus::InProgress, "ip"),
     ]);
-    let rows = todo_panel_rows(&it, 1, 1, 2, 3);
+    let rows = todo_panel_rows(&it, 1, 1, 2, 3, 0);
     assert_eq!(rows.len(), 3);
     assert!(matches!(rows[0], TodoPanelRow::Spacer));
     assert!(matches!(rows[1], TodoPanelRow::Header { .. }));
@@ -105,7 +105,7 @@ fn never_exceeds_max_rows() {
     for i in 0..20 {
         it.push((TodoStatus::Pending, format!("p{i}")));
     }
-    let rows = todo_panel_rows(&it, 1, 1, 22, MAX_TODO_PANEL_ROWS);
+    let rows = todo_panel_rows(&it, 1, 1, 22, MAX_TODO_PANEL_ROWS, 0);
     assert!(rows.len() <= MAX_TODO_PANEL_ROWS);
 }
 
@@ -118,7 +118,7 @@ fn mostly_done_shows_recent_window_not_a_fold() {
         .map(|i| (TodoStatus::Completed, format!("s{i}")))
         .collect();
     it.push((TodoStatus::Pending, "final".into()));
-    let rows = todo_panel_rows(&it, 11, 0, 12, MAX_TODO_PANEL_ROWS); // MAX_TODO_PANEL_ROWS = 7
+    let rows = todo_panel_rows(&it, 11, 0, 12, MAX_TODO_PANEL_ROWS, 0); // MAX_TODO_PANEL_ROWS = 7
     assert_eq!(rows.len(), 7, "Spacer + Header + 5 items");
     assert!(
         !rows.iter().any(|r| matches!(r, TodoPanelRow::More { .. })),
@@ -144,14 +144,79 @@ fn tight_budget_drops_spacer_and_respects_cap() {
     // Spacer must be dropped so we never emit more rows than max_rows.
     let it = items(&[(TodoStatus::InProgress, "ip"), (TodoStatus::Pending, "p")]);
     // max_rows=1: header only, no spacer, no body.
-    let rows = todo_panel_rows(&it, 0, 1, 2, 1);
+    let rows = todo_panel_rows(&it, 0, 1, 2, 1, 0);
     assert_eq!(rows.len(), 1);
     assert!(matches!(rows[0], TodoPanelRow::Header { .. }));
     // max_rows=2: spacer + header, no body budget left.
-    let rows = todo_panel_rows(&it, 0, 1, 2, 2);
+    let rows = todo_panel_rows(&it, 0, 1, 2, 2, 0);
     assert_eq!(rows.len(), 2);
     assert!(matches!(rows[0], TodoPanelRow::Spacer));
     assert!(matches!(rows[1], TodoPanelRow::Header { .. }));
+}
+
+#[test]
+fn todo_panel_scroll_shifts_window_and_restores_auto() {
+    let mut it = items(&[(TodoStatus::InProgress, "ip")]);
+    for i in 0..10 {
+        it.push((TodoStatus::Pending, format!("p{i}")));
+    }
+    let auto = todo_panel_rows(&it, 0, 1, 11, MAX_TODO_PANEL_ROWS, 0);
+    let down = todo_panel_rows(&it, 0, 1, 11, MAX_TODO_PANEL_ROWS, 3);
+    assert_ne!(auto, down, "scrolling must show a different item window");
+    assert!(
+        matches!(down.first(), Some(TodoPanelRow::Spacer)),
+        "header chrome stays pinned"
+    );
+    let first_visible_index = |rows: &[TodoPanelRow]| {
+        rows.iter().find_map(|r| match r {
+            TodoPanelRow::Item { index, .. } => Some(*index),
+            _ => None,
+        })
+    };
+    assert!(
+        first_visible_index(&down) > first_visible_index(&auto),
+        "positive scroll moves toward later items"
+    );
+}
+
+#[test]
+fn build_todo_rows_draws_scrollbar_and_supports_scrolling() {
+    use crate::terminal::{EnvView, TerminalCaps};
+    let caps = TerminalCaps::from_env(EnvView {
+        is_stdout_tty: true,
+        term: Some("xterm-256color".into()),
+        colorterm: Some("truecolor".into()),
+        lang: Some("en_US.UTF-8".into()),
+        ..Default::default()
+    });
+    let mut r = RetainedRenderer::with_writer(Vec::<u8>::new(), caps, 80, 24);
+    let mut items = vec![(TodoStatus::InProgress, "wire it".to_string())];
+    for i in 0..10 {
+        items.push((TodoStatus::Pending, format!("task {i}")));
+    }
+    let todo = crate::render::TodoProgress {
+        current: Some("wire it".into()),
+        completed: 0,
+        in_progress: 1,
+        total: 11,
+        items,
+    };
+    r.status.todo_scroll = 0;
+    let auto = r.build_todo_rows(&todo, 40);
+    let text = |cells: &Vec<Cell>| cells.iter().map(|c| c.ch).collect::<String>();
+    assert!(
+        auto.iter().any(|row| text(row).contains('█')),
+        "overflowing todo panel must draw a scrollbar thumb: {:?}",
+        auto.iter().map(text).collect::<Vec<_>>()
+    );
+    r.status.todo_scroll = 3;
+    let scrolled = r.build_todo_rows(&todo, 40);
+    let joined = |rows: &[Vec<Cell>]| rows.iter().map(text).collect::<Vec<_>>().join("\n");
+    assert_ne!(
+        joined(&auto),
+        joined(&scrolled),
+        "PageUp/PageDown scroll offset must shift the visible todo items"
+    );
 }
 
 #[test]

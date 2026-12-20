@@ -414,6 +414,8 @@ fn sample(c: &Arc<AtomicU64>) -> u64 {
 
 fn status_basic() -> StatusLine {
     StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/project/jeikcode".into(),
         history: None,
@@ -436,6 +438,68 @@ fn status_basic() -> StatusLine {
         next_prompt_suggestion: None,
         round_cap_panel: None,
     }
+}
+
+#[test]
+fn status_row_hides_cwd_first_but_keeps_context_on_narrow_rows() {
+    let (r, _counter) = new_counting(80, 24);
+    let status = StatusLine {
+        provider: "command code".into(),
+        model: "deepseek/deepseek-v4.1-flash".into(),
+        reasoning_effort: Some("max".into()),
+        cwd: "E:\\code\\very-long-workspace-directory\\jeikcode".into(),
+        ctx_used: 165_300,
+        ctx_window: 1_000_000,
+        ..status_basic()
+    };
+    let wide = r.build_status_row(&status, 120, false);
+    let wide_visible: String = wide.iter().map(|c| c.ch).collect();
+    assert!(
+        wide_visible.contains("very-long-workspace-directory"),
+        "wide status row should show cwd: {wide_visible:?}"
+    );
+    let narrow = r.build_status_row(&status, 80, false);
+    let narrow_visible: String = narrow.iter().map(|c| c.ch).collect();
+    assert!(
+        narrow_visible.contains("165.3k/1m tok (17%)"),
+        "narrow status row must keep context usage: {narrow_visible:?}"
+    );
+    assert!(
+        !narrow_visible.contains("very-long-workspace-directory"),
+        "narrow status row should hide cwd before context: {narrow_visible:?}"
+    );
+}
+
+#[test]
+fn status_row_shows_provider_before_model_id_then_cwd_and_context() {
+    let (r, _counter) = new_counting(120, 24);
+    let status = StatusLine {
+        provider: "command code".into(),
+        model: "deepseek/deepseek-v4.1-flash".into(),
+        cwd: "E:\\code\\jeikcode".into(),
+        reasoning_effort: Some("max".into()),
+        ctx_used: 165_300,
+        ctx_window: 1_000_000,
+        ..status_basic()
+    };
+    let row = r.build_status_row(&status, 120, false);
+    let visible: String = row.iter().map(|c| c.ch).collect();
+    let provider_at = visible
+        .find("command code")
+        .unwrap_or_else(|| panic!("provider missing: {visible:?}"));
+    let model_at = visible
+        .find("deepseek/deepseek-v4.1-flash [max]")
+        .unwrap_or_else(|| panic!("model id + effort missing: {visible:?}"));
+    let cwd_at = visible
+        .find("E:\\code\\jeikcode")
+        .unwrap_or_else(|| panic!("cwd missing: {visible:?}"));
+    let ctx_at = visible
+        .find("165.3k/1m tok (17%)")
+        .unwrap_or_else(|| panic!("context usage missing: {visible:?}"));
+    assert!(
+        provider_at < model_at && model_at < cwd_at && cwd_at < ctx_at,
+        "expected Provider · 模型ID · 工作路径 · 上下文占用 order; got: {visible:?}"
+    );
 }
 
 #[test]
@@ -800,6 +864,8 @@ fn build_status_row_renders_mode_badge_before_left_run() {
     r.caps.colors = true;
     r.caps.unicode_symbols = true;
     let status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -856,6 +922,8 @@ fn shell_mode_shows_shell_badge_overriding_plan() {
     md_theme::set_theme_mode(false); // dark → deterministic Role::Shell
     let shell_fg = role(r.caps, Role::Shell);
     let status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -931,6 +999,8 @@ fn build_status_row_mode_indicator_wins_over_bypass() {
     r.caps.colors = true;
     r.caps.unicode_symbols = true;
     let status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -982,6 +1052,8 @@ fn build_status_row_mode_indicator_uses_mode_purple() {
     r.caps.colors = true;
     r.caps.unicode_symbols = true;
     let status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1036,6 +1108,8 @@ fn build_status_row_plan_indicator_uses_plan_colour() {
     r.caps.unicode_symbols = true;
     let plan_fg = role(r.caps, Role::Plan);
     let status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1091,6 +1165,8 @@ fn build_status_row_build_indicator_renders_badge() {
     r.caps.colors = true;
     r.caps.unicode_symbols = true;
     let status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -1133,6 +1209,8 @@ fn build_status_row_bypass_without_mode_indicator() {
     r.caps.colors = true;
     r.caps.unicode_symbols = true;
     let status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: "glm-5".into(),
         cwd: "~/proj".into(),
         history: None,
@@ -7027,11 +7105,175 @@ fn tool_group_render_then_child_update_in_place() {
     );
 }
 
+/// While a live spinner compacts the transient tail, a late child update
+/// must still target its real tool row instead of overwriting the spinner.
+/// The following reasoning header must keep the previous tool tail intact.
+#[test]
+fn tool_group_child_update_keeps_live_spinner_and_next_reasoning_layout() {
+    use crate::render::ToolGroupChild;
+    let width = 80u16;
+    let height = 16u16;
+    let (mut r, buf) = new_capturing(width, height);
+    let mut vterm = crate::test_term::VirtualTerminal::new(width, height);
+    let status = status_basic();
+
+    for i in 0..20 {
+        r.render(UiLine::AssistantText(format!("seed-{i:02}\n")));
+    }
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "b1".into(),
+        header: "● Running 3 tools in parallel".into(),
+        children: vec![
+            ToolGroupChild {
+                call_id: "c1".into(),
+                text: "  └ Read(one.rs)".into(),
+            },
+            ToolGroupChild {
+                call_id: "c2".into(),
+                text: "  └ Read(two.rs)".into(),
+            },
+            ToolGroupChild {
+                call_id: "c3".into(),
+                text: "  └ Read(three.rs)".into(),
+            },
+        ],
+    });
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status: status.clone(),
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    assert!(r.scrolled_off > 0, "setup must overflow the viewport");
+
+    r.render(UiLine::StreamingBox {
+        buf: String::new(),
+        cursor_byte: 0,
+        frame: "⠋",
+        label: "Pondering".into(),
+        status: status.clone(),
+        menu: None,
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    assert!(
+        r.live_spinner_tail_compacted,
+        "setup must paint the compacted transient spinner tail"
+    );
+
+    for (call_id, updated) in [
+        ("c1", "  └ Read(one.rs) → 11 lines"),
+        ("c2", "  └ Read(two.rs) → 12 lines"),
+        ("c3", "  └ Read(three.rs) → 4 lines"),
+    ] {
+        r.render(UiLine::ToolGroupChildUpdate {
+            batch_id: "b1".into(),
+            call_id: call_id.into(),
+            new_text: updated.into(),
+        });
+    }
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let rows: Vec<String> = (0..height as usize).map(|i| vterm.row_text(i)).collect();
+    assert!(
+        rows.iter().any(|row| row.contains("Pondering")),
+        "last child update must not overwrite the live spinner:\n{}",
+        vterm.dump()
+    );
+    for updated in [
+        "Read(one.rs) → 11 lines",
+        "Read(two.rs) → 12 lines",
+        "Read(three.rs) → 4 lines",
+    ] {
+        assert_eq!(
+            rows.iter().filter(|row| row.contains(updated)).count(),
+            1,
+            "child result must appear exactly once (no duplicate render): {updated}\n{}",
+            vterm.dump()
+        );
+    }
+
+    r.render(UiLine::ReasoningHeader("next thought".into()));
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let rows: Vec<String> = (0..height as usize).map(|i| vterm.row_text(i)).collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Read(three.rs) → 4 lines")),
+        "next reasoning row must not eat the previous tool tail:\n{}",
+        vterm.dump()
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("next thought")),
+        "new reasoning header must appear:\n{}",
+        vterm.dump()
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Pondering")),
+        "live spinner must clear before the reasoning row:\n{}",
+        vterm.dump()
+    );
+}
+
 /// Foreign body push between ToolGroupRender and ChildUpdate
 /// freezes the group. Subsequent updates must no-op (rather than
 /// CUP-rewrite some unrelated row that took the child's screen
 /// position). Model still has the ToolResult — only the visual
 /// ✓ light-up is dropped, which is the safe outcome.
+#[test]
+fn batch_edit_result_renders_stats_and_diff_block() {
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "eb".into(),
+        header: "● Editing 2 files in parallel".into(),
+        children: Vec::new(),
+    });
+    r.render(UiLine::ToolResult {
+        success: true,
+        summary: "Edit(one.rs)".into(),
+        diff_stats: Some((7, 6)),
+        expanded: false,
+    });
+    let diff = "@@ -1,2 +1,2 @@\n-old\n+new\n";
+    r.render(UiLine::EditDiffBlock(
+        crate::render::diff::parse_unified_diff(diff, 120),
+    ));
+    r.render(UiLine::ToolResult {
+        success: true,
+        summary: "Write(two.rs)".into(),
+        diff_stats: Some((10, 8)),
+        expanded: false,
+    });
+    r.render(UiLine::EditDiffBlock(
+        crate::render::diff::parse_unified_diff(diff, 120),
+    ));
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let dump = vterm.dump();
+    assert!(
+        dump.contains("Edit(one.rs) (+7 -6)"),
+        "edit stats row missing:\n{dump}"
+    );
+    assert!(
+        dump.contains("Write(two.rs) (+10 -8)"),
+        "write stats row missing:\n{dump}"
+    );
+    assert!(
+        dump.contains("1 - old"),
+        "diff removal row missing:\n{dump}"
+    );
+    assert!(
+        dump.contains("1 + new"),
+        "diff addition row missing:\n{dump}"
+    );
+}
+
 #[test]
 fn tool_group_freezes_after_unrelated_body_push() {
     use crate::render::ToolGroupChild;
@@ -12196,6 +12438,104 @@ fn retained_reasoning_header_aligns_with_tool_call_at_col_0() {
     );
 }
 
+/// Thinking sits as its own paragraph: one blank row above it (same gap as
+/// after the user echo) and one blank row below it before a tool batch.
+#[test]
+fn retained_reasoning_header_has_blank_breathing_room_above_and_below() {
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+    r.render(UiLine::User("hi-from-user".into()));
+    r.render(UiLine::ReasoningHeader("最新思考行".into()));
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "b1".into(),
+        header: "● Running 4 tools in parallel".into(),
+        children: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let rows: Vec<String> = (0..vterm.height() as usize)
+        .map(|i| vterm.row_text(i))
+        .collect();
+    let user_row = rows
+        .iter()
+        .position(|row| row.contains("hi-from-user"))
+        .unwrap_or_else(|| panic!("user row missing:\n{}", vterm.dump()));
+    let thought_row = rows
+        .iter()
+        .position(|row| row.contains("Thought"))
+        .unwrap_or_else(|| panic!("thinking header missing:\n{}", vterm.dump()));
+    let tool_row = rows
+        .iter()
+        .position(|row| row.contains("Running 4 tools"))
+        .unwrap_or_else(|| panic!("tool batch header missing:\n{}", vterm.dump()));
+    assert_eq!(
+        thought_row,
+        user_row + 2,
+        "expected exactly one blank row between user echo and thinking:\n{}",
+        vterm.dump()
+    );
+    assert_eq!(
+        tool_row,
+        thought_row + 2,
+        "expected exactly one blank row between thinking and tool batch:\n{}",
+        vterm.dump()
+    );
+}
+
+/// A thinking block that follows a tool result gets its own leading blank
+/// row, and the next tool block gets the matching trailing blank row.
+#[test]
+fn retained_reasoning_header_gets_gap_after_tool_result_and_before_next_tool() {
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+    r.render(UiLine::ToolCall {
+        name: "Bash".into(),
+        detail: "ls".into(),
+    });
+    r.render(UiLine::ToolResult {
+        success: true,
+        summary: "first-result.txt".into(),
+        diff_stats: None,
+        expanded: false,
+    });
+    r.render(UiLine::ReasoningHeader("继续思考".into()));
+    r.render(UiLine::ToolCall {
+        name: "Bash".into(),
+        detail: "pwd".into(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let rows: Vec<String> = (0..vterm.height() as usize)
+        .map(|i| vterm.row_text(i))
+        .collect();
+    let result_row = rows
+        .iter()
+        .position(|row| row.contains("first-result.txt"))
+        .unwrap_or_else(|| panic!("tool result row missing:\n{}", vterm.dump()));
+    let thought_row = rows
+        .iter()
+        .position(|row| row.contains("Thought"))
+        .unwrap_or_else(|| panic!("thinking header missing:\n{}", vterm.dump()));
+    let second_tool_row = rows
+        .iter()
+        .position(|row| row.contains("● Bash(pwd)"))
+        .unwrap_or_else(|| panic!("second tool row missing:\n{}", vterm.dump()));
+    assert_eq!(
+        thought_row,
+        result_row + 2,
+        "expected one blank row between tool result and thinking:\n{}",
+        vterm.dump()
+    );
+    assert_eq!(
+        second_tool_row,
+        thought_row + 2,
+        "expected one blank row between thinking and next tool:\n{}",
+        vterm.dump()
+    );
+}
+
 #[test]
 fn retained_reasoning_preview_updates_header_row_in_place() {
     let (mut r, buf) = new_capturing(80, 24);
@@ -13168,6 +13508,8 @@ fn footer_height_mirrors_match_during_approval() {
 
     // 3 options + 1 hint = approval_rows=4.
     let mut status = StatusLine {
+        provider: String::new(),
+        todo_scroll: 0,
         model: String::new(), // no status row (has_status=false → status_rows=0)
         cwd: String::new(),
         history: None,

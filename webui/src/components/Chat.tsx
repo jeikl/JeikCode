@@ -2168,11 +2168,16 @@ export function Chat({
     sid: string | null,
     messages: Message[],
     serverUsage?: SessionTokenUsage | null,
+    opts?: { trustServerUsage?: boolean },
   ) => {
     if (!sid) {
       resetTokenTelemetry();
       return;
     }
+    // Session-view usage authority is already compacted server-side. Unlike a
+    // late disk snapshot, a newer authoritative value after compaction must be
+    // accepted — otherwise the footer stays pinned at the compacted snapshot.
+    const trustServerUsage = opts?.trustServerUsage === true && serverUsage != null;
     if (serverUsage?.context_breakdown) {
       const parsedBreakdown = contextBreakdownFromWireFields(serverUsage.context_breakdown);
       if (parsedBreakdown) rememberContextBreakdown(sid, parsedBreakdown);
@@ -2187,7 +2192,7 @@ export function Chat({
           mem.tokens.settled_request_id != null ||
           mem.tokens.turn_id != null),
     );
-    if (running && hasLiveTurnProjection && mem) {
+    if (!trustServerUsage && running && hasLiveTurnProjection && mem) {
       if (activeIdRef.current === sid) {
         applyTokenUsage(mem.tokens, mem.cacheState, mem.authoritative);
       }
@@ -2198,7 +2203,7 @@ export function Chat({
     // 旧 daemon 缺字段才允许本地估算。
     const hasAuthoritativeUsage = serverUsage !== undefined;
     // 取消保护优先：先恢复本地基线，再决定是否采用服务端跳过 cancelled 后的值。
-    if (cancelledTokenSessionsRef.current.has(sid)) {
+    if (!trustServerUsage && cancelledTokenSessionsRef.current.has(sid)) {
       if (activeIdRef.current === sid) {
         if (mem) applyTokenUsage(mem.tokens, mem.cacheState, mem.authoritative);
         else resetTokenTelemetry();
@@ -2243,7 +2248,7 @@ export function Chat({
       }
       return;
     }
-    if (activeTokenTurnsRef.current.has(sid)) {
+    if (!trustServerUsage && activeTokenTurnsRef.current.has(sid)) {
       // 在途请求若前台已有实时值，绝不被磁盘旧快照覆盖；
       // 但若用户从别的会话切回正在休眠/运行的会话，或刷新重连时 `tokens` 仍为空，必须用内存/服务端用量立即恢复，避免显示 `0/1.0M`。
       const action = resolveActiveTurnTokenRestore({
@@ -2277,7 +2282,7 @@ export function Chat({
     // A just-committed compaction is NEWER than the persisted turn stat, which
     // still describes the pre-compaction context. Never let that stale (larger)
     // number snap the footer back; the next real usage frame replaces this.
-    if (mem?.compacted && serverUsage && serverUsage.total > (mem.tokens.total ?? 0)) {
+    if (!trustServerUsage && mem?.compacted && serverUsage && serverUsage.total > (mem.tokens.total ?? 0)) {
       applyTokenUsage(mem.tokens, mem.cacheState, false);
       return;
     }
@@ -2857,7 +2862,9 @@ export function Chat({
     if (Object.prototype.hasOwnProperty.call(raw, 'context_breakdown') && !raw.context_breakdown) {
       rememberContextBreakdown(sid, null);
     }
-    applySessionTokens(sid, messageCacheRef.current.get(sid) ?? [], raw as SessionTokenUsage);
+    applySessionTokens(sid, messageCacheRef.current.get(sid) ?? [], raw as SessionTokenUsage, {
+      trustServerUsage: true,
+    });
   }
 
   function applyAuthorityFrame(sid: string, frame: SessionViewFrame, forceSections = false) {
@@ -9530,9 +9537,20 @@ export function Chat({
         if (!cleanText && (!resolvedImages || resolvedImages.length === 0)) continue;
 
         const steerId = s.messageId ?? clientInputIds?.[i] ?? undefined;
-        const alreadyPresent = !!steerId && next.some(
+        const alreadyPresentByIdentity = !!steerId && next.some(
           (m) => m.role === 'user' && (m.id === steerId || m.clientInputId === steerId),
         );
+        // TUI-originated steers can be replayed before/without a matching client id.
+        // If the persisted steer bubble is already on the canvas, never paint a
+        // second tail copy on refresh (the known duplicate-steer-card bug).
+        const alreadyPresentBySteerText = next.some((m) => {
+          if (m.role !== 'user' || m.isSteer !== true) return false;
+          const rowText = (m.parts ?? [])
+            .map((part) => (part.kind === 'text' ? part.text || '' : ''))
+            .join('');
+          return userTextsMatch(visibleUserText(rowText), visibleUserText(cleanText));
+        });
+        const alreadyPresent = alreadyPresentByIdentity || alreadyPresentBySteerText;
         if (alreadyPresent) {
           // 乐观气泡已存在（本地发送时已画）：清 pending 标记 + 采纳落盘身份，
           // 让后续刷新/切换/回放按 id 收敛，而非回退文本启发。
@@ -14910,7 +14928,17 @@ export function Chat({
         ? entry.clientInputId === q.clientInputId
         : entry.text.trim() === q.text.trim(),
     );
-    return onCanvas || alreadyFolded;
+    if (onCanvas || alreadyFolded) return true;
+    // TUI-originated steers may reach the web queue without the web client id;
+    // if a persisted steer bubble already carries the same visible text, never
+    // resurrect a duplicate steer card at the tail on refresh.
+    return known.some((m) => {
+      if (m.role !== 'user' || m.isSteer !== true) return false;
+      const rowText = (m.parts ?? [])
+        .map((part) => (part.kind === 'text' ? part.text || '' : ''))
+        .join('');
+      return userTextsMatch(visibleUserText(rowText), visibleUserText(q.text));
+    });
   }
 
   /** 只回收卡片（内存 / localStorage / 后端三处），不碰输入框。 */

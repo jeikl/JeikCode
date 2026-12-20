@@ -12,23 +12,24 @@ use tokio::sync::{mpsc, watch};
 pub(crate) type SharedSessionBashRuntimes = Arc<Mutex<HashMap<String, Arc<BashRuntimeState>>>>;
 
 static DAEMON_BOOT_ID: OnceLock<String> = OnceLock::new();
-static FALLBACK_BOOT_ID: OnceLock<String> = OnceLock::new();
 static SHARED_SESSION_BASH_RUNTIMES: OnceLock<SharedSessionBashRuntimes> = OnceLock::new();
 
-/// 记录当前 Daemon 进程启动批次 `boot_id`（优先由 `start_server` 显式注入）。
-pub(crate) fn init_daemon_boot_id(id: &str) {
+/// 记录当前进程启动批次 `boot_id`（优先由 `start_server` 显式注入）。
+///
+/// 关键：同一进程里 TUI 可能先在 `start_server` 之前就创建了 runtime 并写进
+/// task ledger；若这里后来用新的 UUID 覆盖，daemon 的 `/sessions/:id/tasks`
+/// 对账会把仍在运行的 TUI 任务误判成旧 daemon 遗留。因此首次初始化后必须复用。
+pub(crate) fn init_daemon_boot_id(id: &str) -> String {
     let trimmed = id.trim();
     if !trimmed.is_empty() {
         let _ = DAEMON_BOOT_ID.set(trimmed.to_string());
     }
+    daemon_boot_id()
 }
 
-/// 返回当前 Daemon 进程级稳定的 `boot_id`。
+/// 返回当前进程级稳定的 `boot_id`。
 pub(crate) fn daemon_boot_id() -> String {
-    if let Some(id) = DAEMON_BOOT_ID.get() {
-        return id.clone();
-    }
-    FALLBACK_BOOT_ID
+    DAEMON_BOOT_ID
         .get_or_init(|| uuid::Uuid::new_v4().to_string())
         .clone()
 }
@@ -576,6 +577,17 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_boot_id_is_stable_after_late_start_server_init() {
+        let first = daemon_boot_id();
+        let after = init_daemon_boot_id("late-daemon-boot");
+        assert_eq!(
+            after, first,
+            "late daemon init must reuse the process boot id"
+        );
+        assert_eq!(daemon_boot_id(), first);
+    }
 
     struct RecordingImagePreprocessor {
         called: std::sync::Arc<std::sync::atomic::AtomicBool>,

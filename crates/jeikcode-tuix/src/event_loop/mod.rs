@@ -77,7 +77,13 @@ fn runtime_user_input(text: String, images: Vec<ImageContent>) -> jeikcode_codin
     }
 }
 
-pub(crate) fn runtime_phase_busy(ctx: &LoopCtx) -> bool {
+pub(crate) fn runtime_is_sleeping(ctx: &LoopCtx) -> bool {
+    ctx.runtime
+        .active_handle_for_registry()
+        .is_some_and(|handle| handle.is_held_turn_sleeping())
+}
+
+fn runtime_phase_busy(ctx: &LoopCtx) -> bool {
     ctx.runtime
         .active_handle_for_registry()
         .is_some_and(|handle| {
@@ -4667,7 +4673,7 @@ mod buffer_tests {
         s.last_stream_activity =
             Some(std::time::Instant::now() - crate::state::STREAM_STALL_HINT * 2);
         let hint = crate::i18n::t(crate::i18n::Msg::StreamStalled);
-        let stalled = format_spinner_label(&s, 0, None);
+        let stalled = format_spinner_label(&s, 0);
         assert!(
             !stalled.contains(&*hint),
             "stall hint must never appear in the spinner, got {stalled:?}"
@@ -4679,7 +4685,7 @@ mod buffer_tests {
         let mut s = UiState::new();
         s.on_submit();
         // No output yet: parenthesized whole-seconds clock (never `Xms`), no tokens.
-        let bare = format_spinner_label(&s, 0, None);
+        let bare = format_spinner_label(&s, 0);
         assert!(bare.contains("(0s)"), "expected `(0s)` clock, got {bare:?}");
         assert!(
             !bare.contains("ms"),
@@ -4694,10 +4700,27 @@ mod buffer_tests {
         // inside the parens (49_600 chars ≈ 12.4K tokens at 4 chars/token,
         // formatted by the shared `fmt_tokens` → `12.40K`).
         s.turn_output_chars = 49_600;
-        let active = format_spinner_label(&s, 0, None);
+        let active = format_spinner_label(&s, 0);
         assert!(
             active.contains("(0s \u{b7} \u{2191} 12.40K tokens)"),
             "expected `(0s · ↑ 12.40K tokens)`, got {active:?}"
+        );
+    }
+
+    #[test]
+    fn spinner_label_uses_whole_turn_clock_and_omits_effort() {
+        let mut s = UiState::new();
+        s.on_submit();
+        s.turn_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(83));
+        s.on_approval_needed("Bash");
+        let label = format_spinner_label(&s, 0);
+        assert!(
+            label.contains("(1:23)"),
+            "spinner must show WebUI-style whole-turn clock, got {label:?}"
+        );
+        assert!(
+            !label.contains("thinking with"),
+            "effort belongs only in the bottom status row, got {label:?}"
         );
     }
 
@@ -4707,14 +4730,14 @@ mod buffer_tests {
         // live activity in place of the generic thinking word — and reverts when cleared.
         let mut s = UiState::new();
         s.on_submit();
-        let thinking = format_spinner_label(&s, 0, None);
+        let thinking = format_spinner_label(&s, 0);
         assert!(
             !thinking.contains("explore#4"),
             "baseline must be the thinking word: {thinking:?}"
         );
 
         s.subagent_activity = Some("explore#4 · grep unwrap".to_string());
-        let active = format_spinner_label(&s, 0, None);
+        let active = format_spinner_label(&s, 0);
         assert!(
             active.contains("explore#4 · grep unwrap"),
             "spinner must surface the subagent activity: {active:?}"
@@ -4723,7 +4746,7 @@ mod buffer_tests {
         // Turn end clears it (single source of truth) → back to a plain thinking word.
         s.on_turn_complete();
         s.on_submit();
-        let after = format_spinner_label(&s, 0, None);
+        let after = format_spinner_label(&s, 0);
         assert!(
             !after.contains("explore#4"),
             "activity must not leak past turn end: {after:?}"
@@ -4765,17 +4788,17 @@ mod buffer_tests {
         // tool detail instead.
         let mut s = UiState::new();
         s.on_submit();
-        let thinking = format_spinner_label(&s, 0, None);
+        let thinking = format_spinner_label(&s, 0);
 
         s.on_tool_call_streaming("ReadFile");
-        let preparing = format_spinner_label(&s, 0, None);
+        let preparing = format_spinner_label(&s, 0);
         assert!(
             !preparing.contains("ReadFile") && !preparing.contains("Preparing"),
             "streaming spinner leaked a tool name: {preparing:?}"
         );
 
         s.on_tool_call_started("Bash");
-        let running = format_spinner_label(&s, 0, None);
+        let running = format_spinner_label(&s, 0);
         assert!(
             !running.contains("Bash") && !running.contains("Running"),
             "running spinner leaked a tool name: {running:?}"
@@ -11479,6 +11502,24 @@ fn handle_input(
                 return Ok(());
             }
 
+            if handle_todo_panel_scroll(&mut app.state, code, modifiers) {
+                match app.state.phase {
+                    UiPhase::Idle => {
+                        redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
+                        renderer.flush_deferred();
+                    }
+                    UiPhase::Streaming => draw_spinner_now(
+                        &mut app.state,
+                        &app.buf,
+                        ctx,
+                        renderer,
+                        app.message_queue.len(),
+                        app.menu.selected,
+                    ),
+                    _ => {}
+                }
+                return Ok(());
+            }
             if let Some(handled) = handle_scroll_key(code, modifiers, renderer, &app.buf) {
                 if handled {
                     return Ok(());
@@ -11542,6 +11583,45 @@ mod provider_transition_input_tests {
                 "{command} must wait for the provider terminal"
             );
         }
+    }
+}
+
+/// PageUp/PageDown scroll the footer todo panel when it overflows. Returns
+/// true when the key was consumed (and the caller should repaint).
+fn handle_todo_panel_scroll(
+    state: &mut UiState,
+    code: crossterm::event::KeyCode,
+    modifiers: crossterm::event::KeyModifiers,
+) -> bool {
+    use crossterm::event::KeyCode;
+    if !modifiers.is_empty() || state.active_subtasks.is_some() {
+        return false;
+    }
+    if !matches!(state.phase, UiPhase::Idle | UiPhase::Streaming) {
+        return false;
+    }
+    let Some(todo) = state.active_todos.as_ref() else {
+        return false;
+    };
+    let height = crossterm::terminal::size()
+        .map(|(_, h)| h as usize)
+        .unwrap_or(24);
+    let cap = 7usize.min(height.saturating_sub(4)).max(1);
+    let body_budget = cap.saturating_sub(if cap >= 2 { 2 } else { 1 });
+    let len = todo.items.len();
+    if len <= body_budget {
+        return false;
+    }
+    match code {
+        KeyCode::PageUp => {
+            state.todo_scroll = (state.todo_scroll - 1).max(-(len as isize));
+            true
+        }
+        KeyCode::PageDown => {
+            state.todo_scroll = (state.todo_scroll + 1).min(len as isize);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -12830,6 +12910,47 @@ fn handle_idle_key(
                     &mut kept_markers,
                 ) {
                     renderer.render(UiLine::Warning(limit_msg));
+                }
+                if app.state.sleeping || runtime_is_sleeping(ctx) {
+                    // Sleep-phase submit behaves like the streaming steer path:
+                    // send immediately into the held turn and let the pending
+                    // steer panel own the acknowledgement (no permanent echo).
+                    if let Ok(mut slot) = ctx.hook_warning_hint.lock() {
+                        *slot = None;
+                    }
+                    ctx.history.push(crate::input::history::HistoryEntry {
+                        text: line.clone(),
+                        images: kept_refs.clone(),
+                        pastes: submitted_pastes.clone(),
+                    });
+                    let pending = crate::state::PendingSteer {
+                        message: crate::state::QueuedMessage {
+                            text: expanded.clone(),
+                            images: images.clone(),
+                            image_markers: kept_markers.clone(),
+                        },
+                        display_text: line.clone(),
+                    };
+                    if submit_foreground_runtime(ctx, runtime_user_input(expanded, images)) {
+                        app.state.on_steer_sent(pending);
+                    } else {
+                        renderer.render(UiLine::Error(
+                            crate::i18n::t(crate::i18n::Msg::CmdProviderUnavailable).into_owned(),
+                        ));
+                    }
+                    app.buf.text.clear();
+                    app.buf.cursor = 0;
+                    app.buf.clear_pastes();
+                    renderer.flush();
+                    draw_spinner_now(
+                        &mut app.state,
+                        &app.buf,
+                        ctx,
+                        renderer,
+                        app.message_queue.len(),
+                        app.menu.selected,
+                    );
+                    return Ok(());
                 }
                 {
                     // Echo the EXACT text the agent receives (`expanded`): the
@@ -19411,12 +19532,14 @@ fn handle_runtime_event(
                                 state.user_input_batch =
                                     Some(crate::state::UserInputBatch::new(request.id, &requests));
                                 state.phase = UiPhase::UserInput;
+                                state.on_user_input_needed();
                                 redraw_interactive_footer(buf, state, ctx, renderer);
                             }
                             TuiUserInputPresentation::Single(input) => {
                                 state.user_input_panel =
                                     Some(crate::state::UserInputPanel::new(request.id, &input));
                                 state.phase = UiPhase::UserInput;
+                                state.on_user_input_needed();
                                 redraw_interactive_footer(buf, state, ctx, renderer);
                             }
                             TuiUserInputPresentation::Invalid => {
@@ -19447,6 +19570,7 @@ fn handle_runtime_event(
                         state.round_cap_panel =
                             Some(crate::state::RoundCapPanel::new(request.id, cap, base));
                         state.phase = UiPhase::RoundCap;
+                        state.on_round_cap_needed();
                         redraw_interactive_footer(buf, state, ctx, renderer);
                         return;
                     }
@@ -21187,6 +21311,18 @@ fn handle_coding_runtime_event(
     state.note_stream_activity();
 
     match event {
+        CodingRuntimeEvent::TurnSleepChanged { sleeping } => {
+            state.sleeping = sleeping;
+            if sleeping {
+                // Held-turn sleep is still an active turn: keep input on the
+                // streaming/steer path so messages queue as steers and wake the
+                // held turn instead of being dropped as idle submissions.
+                if matches!(state.phase, UiPhase::Idle) && !blocking_prompt_active(state) {
+                    state.phase = UiPhase::Streaming;
+                    state.phase_started_at = Some(std::time::Instant::now());
+                }
+            }
+        }
         CodingRuntimeEvent::CompactionStarted { .. } => {
             state.compacting = true;
             if !matches!(state.phase, UiPhase::Streaming) {
@@ -21987,6 +22123,7 @@ fn reconcile_authority_interactive(
                     state.user_input_batch =
                         Some(crate::state::UserInputBatch::new(request_id, &requests));
                     state.phase = UiPhase::UserInput;
+                    state.on_user_input_needed();
                     ctx.pending_runtime_request_id = Some(request_id);
                     ctx.authority_interactive_request_id = Some((sid.clone(), request_id));
                     redraw_interactive_footer(buf, state, ctx, renderer);
@@ -21996,6 +22133,7 @@ fn reconcile_authority_interactive(
                     state.user_input_panel =
                         Some(crate::state::UserInputPanel::new(request_id, &input));
                     state.phase = UiPhase::UserInput;
+                    state.on_user_input_needed();
                     ctx.pending_runtime_request_id = Some(request_id);
                     ctx.authority_interactive_request_id = Some((sid.clone(), request_id));
                     redraw_interactive_footer(buf, state, ctx, renderer);
@@ -22531,6 +22669,78 @@ fn handle_agent_event(
             // to in-place checkmarks on the existing child rows instead
             // of appending new lines.
             if let Some(batch_id) = state.call_id_to_batch.get(&call_id).cloned() {
+                let deferred_children = state
+                    .active_tool_batches
+                    .get(&batch_id)
+                    .is_some_and(|batch| batch.deferred_children);
+                if deferred_children {
+                    let arrow = "\u{2192}";
+                    let web_sources = (name == "web_search" && success)
+                        .then(|| web_search_result_suffix(&output))
+                        .flatten();
+                    let prefix = pending_tools
+                        .remove(&call_id)
+                        .map(|(_, det, _)| {
+                            if is_shell_tool_name(&name) {
+                                format!("{} {}", display_tool_name_short(&name), det)
+                            } else {
+                                format!("{}({})", display_tool_name_short(&name), det)
+                            }
+                        })
+                        .unwrap_or_else(|| display_tool_name_short(&name));
+                    let diff_entries = if success && is_batch_diff_tool(&name) {
+                        crate::render::diff::parse_unified_diff(&output, 120)
+                    } else {
+                        Vec::new()
+                    };
+                    let diff_stats = (!diff_entries.is_empty()).then(|| {
+                        let added = diff_entries
+                            .iter()
+                            .filter(|entry| entry.kind == crate::render::DiffKind::Add)
+                            .count();
+                        let removed = diff_entries
+                            .iter()
+                            .filter(|entry| entry.kind == crate::render::DiffKind::Del)
+                            .count();
+                        (added, removed)
+                    });
+                    let suffix = if !success {
+                        format!(" {} \u{2717}", arrow)
+                    } else if let Some(body) = structured_body.as_deref() {
+                        format!(" {} {}", arrow, body)
+                    } else if let Some(srcs) = web_sources {
+                        format!(" {} {}", arrow, srcs)
+                    } else {
+                        let n = output.lines().count().max(1);
+                        let unit = if n == 1 { "line" } else { "lines" };
+                        format!(" {} {} {}", arrow, n, unit)
+                    };
+                    let summary = if diff_stats.is_some() {
+                        prefix
+                    } else {
+                        format!("{}{}", prefix, suffix)
+                    };
+                    let badge_part = bg_badge
+                        .as_deref()
+                        .map(|b| format!(" {b}"))
+                        .unwrap_or_default();
+                    let summary = if badge_part.is_empty() {
+                        summary
+                    } else {
+                        format!("{summary}{badge_part}")
+                    };
+                    renderer.render(UiLine::ToolResult {
+                        success,
+                        summary,
+                        diff_stats,
+                        expanded: false,
+                    });
+                    if !diff_entries.is_empty() {
+                        renderer.render(UiLine::EditDiffBlock(diff_entries));
+                    }
+                    renderer.flush();
+                    return;
+                }
                 // CC-style result-data update: `⎿ Read(mod.rs) → 200 lines`.
                 // The result snippet is generic line count of the
                 // output (works across read/grep/glob/bash without
@@ -23504,7 +23714,6 @@ fn handle_agent_event(
             // grep / glob); otherwise generic "Running 4 tools in
             // parallel". No tech-stack hardcoding — tool names come from
             // the model's own tool_calls.name.
-            let count = calls.len();
             // A batch only runs CONCURRENTLY when ≥2 of its calls are parallel_safe
             // (read-only). Fewer than 2 (all bash, or 1 read + writes) run serially,
             // so "in parallel" would be a lie. `parallel_safe` is threaded from
@@ -23608,19 +23817,27 @@ fn handle_agent_event(
                     detail.clone()
                 })
                 .collect();
-            let children: Vec<crate::render::ToolGroupChild> = calls
-                .iter()
-                .zip(final_details.iter())
-                .map(|(c, detail)| crate::render::ToolGroupChild {
-                    call_id: c.id.clone(),
-                    text: format!(
-                        "  {} {}({})",
-                        child_glyph,
-                        display_tool_name_short(&c.name),
-                        detail
-                    ),
-                })
-                .collect();
+            // Batches containing Edit/Write tools defer child rows until each
+            // result lands, so the row can carry colored +N/-N stats and be
+            // followed by its diff block (matching the single-edit layout).
+            let deferred_children = calls.iter().any(|c| is_batch_diff_tool(&c.name));
+            let children: Vec<crate::render::ToolGroupChild> = if deferred_children {
+                Vec::new()
+            } else {
+                calls
+                    .iter()
+                    .zip(final_details.iter())
+                    .map(|(c, detail)| crate::render::ToolGroupChild {
+                        call_id: c.id.clone(),
+                        text: format!(
+                            "  {} {}({})",
+                            child_glyph,
+                            display_tool_name_short(&c.name),
+                            detail
+                        ),
+                    })
+                    .collect()
+            };
             renderer.render(UiLine::AssistantLineBreak);
             renderer.render(UiLine::ToolGroupRender {
                 batch_id: batch_id.clone(),
@@ -23647,9 +23864,13 @@ fn handle_agent_event(
                     (display_tool_name_short(&c.name), detail.clone(), true),
                 );
             }
-            state
-                .active_tool_batches
-                .insert(batch_id.clone(), crate::state::ActiveToolBatch { call_ids });
+            state.active_tool_batches.insert(
+                batch_id.clone(),
+                crate::state::ActiveToolBatch {
+                    call_ids,
+                    deferred_children,
+                },
+            );
             // Anchor the spinner clock to the batch start. The interleaved
             // per-tool events that follow won't reset it (they no-op the reset
             // while a batch is active), so the elapsed-ms ticks steadily instead
@@ -24725,6 +24946,65 @@ fn footer_command_output(state: &UiState) -> Option<String> {
     }
 }
 
+/// Human-facing provider/account label for the active model selection.
+/// Mirrors WebUI's `getProviderGroup`: prefer the account display name
+/// (or preset display name for preset-shaped accounts), then the account id,
+/// then the resolved provider id/type.
+fn active_provider_label(config: &Config) -> String {
+    let selection = config.effective_model_selection().unwrap_or_default();
+    if selection.is_empty() {
+        return String::new();
+    }
+    let account_label = |account_id: &str,
+                         account: Option<
+        &jeikcode_config::config::provider::ProviderAccountConfig,
+    >|
+     -> String {
+        if let Some(account) = account {
+            if let Some(display_name) = account
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                return display_name.to_string();
+            }
+            if account.provider == account_id {
+                if let Some(preset) = jeikcode_config::config::provider_preset::preset(account_id) {
+                    return preset.display_name.to_string();
+                }
+            }
+        }
+        account_id.to_string()
+    };
+    if let Some(profile) = config.models.get(&selection) {
+        let label = account_label(
+            &profile.account,
+            config.provider_accounts.get(&profile.account),
+        );
+        if !label.trim().is_empty() {
+            return label;
+        }
+    }
+    if config.providers.contains_key(&selection) {
+        return selection;
+    }
+    if let Ok(resolved) = config.resolve_model(Some(&selection)) {
+        let accounts = config.logical_accounts();
+        let label = account_label(&resolved.account_id, accounts.get(&resolved.account_id));
+        if !label.trim().is_empty() {
+            return label;
+        }
+        if !resolved.provider_id.trim().is_empty() {
+            return resolved.provider_id;
+        }
+        if !resolved.provider_type.trim().is_empty() {
+            return resolved.provider_type;
+        }
+    }
+    selection
+}
+
 pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::StatusLine {
     let cwd = crate::platform::collapse_home(&ctx.working_dir.to_string_lossy());
     // Priority:
@@ -24808,6 +25088,11 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
         crate::i18n::t(crate::i18n::Msg::StatusModelNotConfigured).into_owned()
     } else {
         ctx.model_name.clone()
+    };
+    let provider = if no_provider {
+        String::new()
+    } else {
+        active_provider_label(&ctx.config)
     };
     // Mode badge (`ModeBadge`): a single left-aligned badge that covers all
     // non-default modes. The badge carries both its label and its colour slot
@@ -25015,8 +25300,10 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
         })
     };
     crate::render::StatusLine {
+        provider,
         model,
         cwd,
+        todo_scroll: state.todo_scroll,
         pending_messages: state
             .pending_steers
             .iter()
@@ -25241,16 +25528,7 @@ fn draw_spinner_now(
     menu_selected: usize,
 ) {
     let frame = state.tick_spinner();
-    // Same source + applicability gate as the status bar's `[high]`, so the
-    // spinner's effort hint and the status line never disagree. (Reading
-    // `state.reasoning_effort` here showed nothing when effort came from the
-    // provider config / webui rather than a Ctrl+T cycle.)
-    let effort = if reasoning_effort_applicable_on_provider(ctx) {
-        ctx.reasoning_effort.as_deref()
-    } else {
-        None
-    };
-    let label = format_spinner_label(state, queue_len, effort);
+    let label = format_spinner_label(state, queue_len);
     let status = build_input_status(state, ctx, buf);
     let menu = menu_payload_for_display(buf, ctx, menu_selected);
     let attachments = compute_input_attachments(state, &buf.text);
@@ -25271,11 +25549,7 @@ fn draw_spinner_now(
 /// word (e.g. `Pondering`, `Running ReadFile`); ellipsis + elapsed +
 /// queued suffixes are appended here so format is consistent across
 /// every call site.
-fn format_spinner_label(
-    state: &UiState,
-    queue_len: usize,
-    reasoning_effort: Option<&str>,
-) -> String {
+fn format_spinner_label(state: &UiState, queue_len: usize) -> String {
     // Compaction takes over the spinner: show "Compacting…" (or a slow variant
     // past the stall threshold) with the phase elapsed appended, instead of a
     // thinking label. Unified for auto + manual /compact.
@@ -25286,8 +25560,8 @@ fn format_spinner_label(
             crate::i18n::t(crate::i18n::Msg::Compacting)
         };
         let mut out = base.into_owned();
-        if let Some(d) = state.phase_elapsed() {
-            out.push_str(&format!(" · {}", fmt_elapsed(d.as_millis() as u64)));
+        if let Some(d) = state.turn_elapsed().or_else(|| state.phase_elapsed()) {
+            out.push_str(&format!(" · {}", crate::render::fmt_turn_elapsed(d)));
         }
         return out;
     }
@@ -25305,38 +25579,25 @@ fn format_spinner_label(
         .as_deref()
         .unwrap_or_else(|| state.display_spinner_label());
     let mut out = format!("{}{}", base, state.ellipsis());
-    // Order matters. The phase clock (`· 372ms`) ticks every frame, and any
-    // segment AFTER a rapidly-changing field shifts on every redraw — which
-    // read as flicker when the elapsed sat in the middle (user report:
-    // `Cogitating… · 372ms · thinking with high effort` jittered the effort
-    // text). So: static segments first, the ticking elapsed dead last.
-    //
-    // Reasoning-effort hint (deepseek-v4 high/max), mirroring CC's
-    // `… · thinking with high effort`. The value comes from the caller (the
-    // ctx-sourced, applicability-gated effort — the SAME source as the status
-    // bar's `[high]`, so the two never disagree). Placed FIRST among the
-    // metadata so `spinner_meta_suffix` can splice it out (a tool isn't
-    // "thinking") while still forwarding the trailing time/queue anchors.
-    if let Some(effort) = reasoning_effort {
-        out.push_str(&format!(" · thinking with {} effort", effort));
-    }
+    // Order matters. The clock ticks every frame, and any segment AFTER a
+    // rapidly-changing field shifts on every redraw. Keep static segments
+    // first and the ticking clock dead last. The model/effort already live in
+    // the footer status row, so don't repeat `thinking with … effort` here.
     if queue_len > 0 {
         out.push_str(&format!(" · {} queued", queue_len));
     }
     // (The mid-stream "· esc to cancel" stall hint was removed by request — esc
     // still cancels, it's just no longer advertised in the spinner. The stall
     // machinery (`stream_stalled`) stays for the compaction-slow variant.)
-    // Phase elapsed + live output counter, grouped in parens at the very end —
-    // `Noodling… (49m44s · ↑ 12.4k tokens)`, matching Claude Code. Phase elapsed
-    // (NOT total turn) so the timer reads "this operation has run N seconds",
-    // resetting on every phase transition. `fmt_elapsed` starts at whole seconds
-    // (never `340ms`) so the clock doesn't flicker millisecond digits. The token
-    // estimate is the liveness proof — it keeps ticking through a long single
-    // generation (text / reasoning / tool-call args) so the turn never looks
-    // hung. Shown only once output has started (no `↑ 0 tokens`). LAST, so its
-    // per-frame width changes never shift anything before it.
-    if let Some(d) = state.phase_elapsed() {
-        let elapsed = fmt_elapsed(d.as_millis() as u64);
+    // Whole-turn stopwatch + live output counter, grouped in parens at the very
+    // end, matching WebUI's timer semantics (`Xs` / `M:SS` / `H:MM:SS`) and
+    // freezing while approvals/user-input wait for the user. The token estimate
+    // is the liveness proof — it keeps ticking through a long single generation
+    // (text / reasoning / tool-call args) so the turn never looks hung. Shown
+    // only once output has started (no `↑ 0 tokens`). LAST, so its per-frame
+    // width changes never shift anything before it.
+    if let Some(d) = state.turn_elapsed().or_else(|| state.phase_elapsed()) {
+        let elapsed = crate::render::fmt_turn_elapsed(d);
         let tokens = state.turn_output_token_estimate();
         if tokens > 0 {
             out.push_str(&format!(
@@ -25597,6 +25858,20 @@ fn tool_batch_label(calls: &[jeikcode_kernel::event::ToolBatchCall], concurrent:
 
 /// Semantic result summary for structured tools (currently task_ctl). Returns
 /// `None` when the caller should keep the generic line-count fallback.
+fn is_batch_diff_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "edit"
+            | "edit_file"
+            | "apply_patch"
+            | "search_replace"
+            | "global_search_replace"
+            | "write"
+            | "write_file"
+            | "create_file"
+    )
+}
+
 fn structured_tool_result_body(
     name: &str,
     detail: &str,

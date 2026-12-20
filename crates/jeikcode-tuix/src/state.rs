@@ -1069,6 +1069,11 @@ pub struct UiState {
     /// turn-complete / turn-cancelled. Used to surface the
     /// total wall-clock duration in the TurnComplete event payload.
     pub turn_started_at: Option<std::time::Instant>,
+    /// `Some` while the WebUI-parity whole-turn stopwatch is paused for an
+    /// interactive wait (approval / request_user_input / round-cap / suspend).
+    pub turn_timer_paused_since: Option<std::time::Instant>,
+    /// Total interactive-wait time already folded out of `turn_elapsed()`.
+    pub turn_timer_paused_total: std::time::Duration,
     /// When the current phase began. Reset on every phase transition
     /// (on_submit, on_thinking, on_tool_call_streaming,
     /// on_tool_call_started) so the spinner shows time spent on the
@@ -1234,6 +1239,8 @@ pub struct UiState {
     /// Unlike the old live-only row, this PERSISTS across turn boundaries — the
     /// panel is a standing view, hidden only when the list is empty or all done.
     pub active_todos: Option<crate::render::TodoProgress>,
+    /// Signed scroll offset for the footer todo panel (see StatusLine::todo_scroll).
+    pub todo_scroll: isize,
     /// Current reasoning_effort level for the active provider.
     pub reasoning_effort: Option<String>,
     /// Active goal condition string, if a `/goal` is running.
@@ -1260,6 +1267,9 @@ pub struct UiState {
     /// Tab/Shift+Tab or `/build`. When `false`, the status bar hides
     /// the `⏸ build` badge so the default startup state stays clean.
     pub build_badge_visible: bool,
+    /// True while the foreground runtime is in `held_turn` sleep (waiting on
+    /// background tasks / loop wakeup). Keeps input routed as live steer.
+    pub sleeping: bool,
 }
 
 /// Per-batch state for an active `ToolBatchStarted`. Tracks how many
@@ -1268,6 +1278,9 @@ pub struct UiState {
 #[derive(Debug, Clone)]
 pub struct ActiveToolBatch {
     pub call_ids: Vec<String>,
+    /// Edit/Write batches render child result rows + diff blocks append-only
+    /// instead of in-place child updates, so each edit shows its diff.
+    pub deferred_children: bool,
 }
 
 /// Stats captured at `TurnComplete` and held until the next event decides
@@ -1407,6 +1420,8 @@ impl UiState {
             round_cap_panel: None,
             thinking_idx: 0,
             turn_started_at: None,
+            turn_timer_paused_since: None,
+            turn_timer_paused_total: std::time::Duration::ZERO,
             phase_started_at: None,
             last_stream_activity: None,
             last_context: None,
@@ -1441,6 +1456,7 @@ impl UiState {
             pulse_counts: std::collections::HashMap::new(),
             todo_titles: std::collections::HashMap::new(),
             active_todos: None,
+            todo_scroll: 0,
             reasoning_effort: None,
             goal_condition: None,
             goal_round: 0,
@@ -1449,6 +1465,7 @@ impl UiState {
             pending_separator: None,
             pending_steers: std::collections::VecDeque::new(),
             build_badge_visible: false,
+            sleeping: false,
         }
     }
 
@@ -1711,10 +1728,53 @@ impl UiState {
         snap.ctx_window = ctx_window;
     }
 
-    /// Elapsed wall time since the current turn began, if a turn is
-    /// active. Returns None when idle.
+    /// Elapsed active wall time since the current turn began, if a turn is
+    /// active. Matches WebUI's whole-turn stopwatch: mid-turn steers continue
+    /// the same clock, and interactive user waits freeze it (prior waits are
+    /// subtracted once resumed).
     pub fn turn_elapsed(&self) -> Option<std::time::Duration> {
-        self.turn_started_at.map(|t| t.elapsed())
+        self.turn_started_at.map(|started| {
+            let now = self
+                .turn_timer_paused_since
+                .unwrap_or_else(std::time::Instant::now);
+            now.saturating_duration_since(started)
+                .saturating_sub(self.turn_timer_paused_total)
+        })
+    }
+
+    /// Anchor the whole-turn clock if a runtime-driven / synced turn began
+    /// without local `on_submit` (e.g. /goal continuation or remote observer).
+    fn ensure_turn_clock(&mut self) {
+        if self.turn_started_at.is_none() {
+            let now = std::time::Instant::now();
+            self.turn_started_at = Some(now);
+            self.turn_timer_paused_since = None;
+            self.turn_timer_paused_total = std::time::Duration::ZERO;
+            if self.phase_started_at.is_none() {
+                self.phase_started_at = Some(now);
+            }
+        }
+    }
+
+    fn pause_turn_timer(&mut self) {
+        if self.turn_started_at.is_some() && self.turn_timer_paused_since.is_none() {
+            self.turn_timer_paused_since = Some(std::time::Instant::now());
+        }
+    }
+
+    fn resume_turn_timer(&mut self) {
+        if self.approval_panel.is_some()
+            || self.user_input_panel.is_some()
+            || self.user_input_batch.is_some()
+            || self.round_cap_panel.is_some()
+            || matches!(self.phase, UiPhase::Suspended)
+        {
+            return;
+        }
+        if let Some(since) = self.turn_timer_paused_since.take() {
+            self.turn_timer_paused_total =
+                self.turn_timer_paused_total.saturating_add(since.elapsed());
+        }
     }
 
     /// Elapsed wall time since the current phase began. The spinner
@@ -1804,6 +1864,8 @@ impl UiState {
         self.thinking_idx = self.thinking_idx.wrapping_add(1);
         let now = std::time::Instant::now();
         self.turn_started_at = Some(now);
+        self.turn_timer_paused_since = None;
+        self.turn_timer_paused_total = std::time::Duration::ZERO;
         self.phase_started_at = Some(now);
         // Fresh turn: no visible text or reasoning seen yet (drives the
         // blank-turn notice on TurnComplete).
@@ -1855,6 +1917,8 @@ impl UiState {
         self.compacting = false;
         self.compaction_forced_streaming = false;
         self.turn_started_at = None;
+        self.turn_timer_paused_since = None;
+        self.turn_timer_paused_total = std::time::Duration::ZERO;
         self.phase_started_at = None;
         // Per-turn token tallies are consumed by the separator that renders just
         // before this; clear them so the next turn starts fresh.
@@ -1886,6 +1950,7 @@ impl UiState {
         self.user_input_panel = None;
         self.user_input_batch = None;
         self.pending_steers.clear();
+        self.sleeping = false;
         self.round_cap_panel = None;
         // 对齐 WebUI 的 settleLiveTodo / closeCompletedTurnTodos 逻辑：
         // 轮次结束结算时，如果所有任务均已 completed，则自动清空 active_todos 活跃面板；
@@ -1894,6 +1959,7 @@ impl UiState {
             if p.total > 0 && p.completed >= p.total {
                 self.active_todos = None;
                 self.todo_titles.clear();
+                self.todo_scroll = 0;
             }
         }
         // The interactive `/usage` tab panel is streaming-only. Drop it (but keep
@@ -1908,6 +1974,8 @@ impl UiState {
         self.compacting = false;
         self.compaction_forced_streaming = false;
         self.turn_started_at = None;
+        self.turn_timer_paused_since = None;
+        self.turn_timer_paused_total = std::time::Duration::ZERO;
         self.phase_started_at = None;
         self.turn_prompt_tokens = 0;
         self.turn_completion_tokens = 0;
@@ -1927,6 +1995,7 @@ impl UiState {
         self.user_input_panel = None;
         self.user_input_batch = None;
         self.pending_steers.clear();
+        self.sleeping = false;
         self.round_cap_panel = None;
         // Streaming-only `/usage` tab panel — drop it on cancel too (mirrors
         // on_turn_complete); the rendered text stays until Esc.
@@ -1957,6 +2026,10 @@ impl UiState {
         self.reasoning_started_at = None;
         self.reasoning_entry_index = None;
         self.pulse_counts.clear();
+        self.turn_started_at = None;
+        self.turn_timer_paused_since = None;
+        self.turn_timer_paused_total = std::time::Duration::ZERO;
+        self.phase_started_at = None;
     }
 
     /// Replace the live task list from an authoritative runtime snapshot.
@@ -2128,6 +2201,7 @@ impl UiState {
     /// the elapsed-time suffix is appended). Resets the phase clock so
     /// the spinner timer starts fresh on this tool execution.
     pub fn on_tool_call_started(&mut self, name: &str) {
+        self.ensure_turn_clock();
         self.spinner_label = format!("Running {}", name);
         // During a parallel batch many tool events interleave; resetting the
         // phase clock on each made the spinner's elapsed-ms flicker 0→N→0. The
@@ -2139,6 +2213,7 @@ impl UiState {
     }
 
     pub fn on_tool_call_streaming(&mut self, name: &str) {
+        self.ensure_turn_clock();
         // The kernel emits a ToolCallStreaming per streamed argument delta, so this is
         // called repeatedly while a single tool call's args stream in (and again as the
         // name fills in). Anchor the spinner clock ONLY on the transition INTO the
@@ -2156,10 +2231,12 @@ impl UiState {
     /// the elapsed-ms ticks steadily for the whole batch, instead of being reset
     /// by every interleaved per-tool event (the "Preparing … · 0ms" flicker).
     pub fn on_tool_batch_started(&mut self) {
+        self.ensure_turn_clock();
         self.phase_started_at = Some(std::time::Instant::now());
     }
 
     pub fn on_thinking(&mut self) {
+        self.ensure_turn_clock();
         // A model round is starting. Restore Streaming if we'd fallen back to
         // Idle: a `/goal` continuation runs inside CodingRuntime (its controller injects the
         // next round, it never flows through the local `on_submit` that normally
@@ -2200,6 +2277,7 @@ impl UiState {
         &mut self,
         tasks: Vec<crate::event_loop::ui_event::SubAgentTaskInfo>,
     ) {
+        self.ensure_turn_clock();
         self.sub_agent_total = tasks.len();
         self.sub_agent_done = 0;
         self.sub_agent_failed = 0;
@@ -2259,7 +2337,9 @@ impl UiState {
     /// `spinner_label`. Stashed so `on_approval_resolved` can put the
     /// label back when execution resumes.
     pub fn on_approval_needed(&mut self, display_tool: &str) {
+        self.ensure_turn_clock();
         self.phase = UiPhase::Approval;
+        self.pause_turn_timer();
         // Stash the running-tool label so we can restore it after the
         // user answers. Fall back to inferring from `display_tool` if no
         // ToolCallStarted ran first (defensive — should not normally
@@ -2286,6 +2366,19 @@ impl UiState {
             // reflects that, not the cumulative wait-then-run time.
             self.phase_started_at = Some(std::time::Instant::now());
         }
+        self.resume_turn_timer();
+    }
+
+    /// An interactive `request_user_input` panel opened; pause the whole-turn timer.
+    pub fn on_user_input_needed(&mut self) {
+        self.ensure_turn_clock();
+        self.pause_turn_timer();
+    }
+
+    /// A round-cap checkpoint panel opened; pause the whole-turn timer.
+    pub fn on_round_cap_needed(&mut self) {
+        self.ensure_turn_clock();
+        self.pause_turn_timer();
     }
 
     /// Clear the interactive question panel and return to streaming — the same
@@ -2297,6 +2390,7 @@ impl UiState {
         self.user_input_batch = None;
         self.round_cap_panel = None;
         self.phase = UiPhase::Streaming;
+        self.resume_turn_timer();
     }
 
     /// Route a bracketed paste into the active `request_user_input` prompt:
@@ -2319,9 +2413,11 @@ impl UiState {
     pub fn on_round_cap_resolved(&mut self) {
         self.round_cap_panel = None;
         self.phase = UiPhase::Streaming;
+        self.resume_turn_timer();
     }
 
     pub fn on_suspend(&mut self) {
+        self.pause_turn_timer();
         self.prior_phase = Some(self.phase);
         self.phase = UiPhase::Suspended;
     }
@@ -2332,6 +2428,7 @@ impl UiState {
         } else {
             self.phase = UiPhase::Idle;
         }
+        self.resume_turn_timer();
     }
 
     /// Pick (and advance) a playful "done" phrase for the turn separator.
@@ -3041,8 +3138,13 @@ mod tests {
         s.on_submit();
         s.on_tool_batch_started();
         let anchor = s.phase_started_at.unwrap();
-        s.active_tool_batches
-            .insert("b1".into(), ActiveToolBatch { call_ids: vec![] });
+        s.active_tool_batches.insert(
+            "b1".into(),
+            ActiveToolBatch {
+                call_ids: vec![],
+                deferred_children: false,
+            },
+        );
         std::thread::sleep(std::time::Duration::from_millis(15));
         s.on_tool_call_streaming("Bash(a)");
         assert_eq!(
@@ -3082,8 +3184,13 @@ mod tests {
         s.on_submit();
         s.on_tool_batch_started();
         let anchor = s.phase_started_at.unwrap();
-        s.active_tool_batches
-            .insert("b1".into(), ActiveToolBatch { call_ids: vec![] });
+        s.active_tool_batches.insert(
+            "b1".into(),
+            ActiveToolBatch {
+                call_ids: vec![],
+                deferred_children: false,
+            },
+        );
         std::thread::sleep(std::time::Duration::from_millis(15));
         s.on_thinking();
         assert_eq!(
@@ -3754,6 +3861,54 @@ mod tests {
             s.user_input_batch.is_none(),
             "user_input_batch must not be touched"
         );
+    }
+
+    #[test]
+    fn whole_turn_timer_pauses_during_interactive_wait_and_survives_steer() {
+        let mut s = UiState::new();
+        s.on_submit();
+        let started = s.turn_started_at.expect("submit starts the clock");
+        assert!(s.turn_elapsed().is_some());
+
+        // A mid-turn steer is the same task: it must not reset the stopwatch.
+        s.on_steer_sent(PendingSteer {
+            message: QueuedMessage {
+                text: "steer".into(),
+                images: Vec::new(),
+                image_markers: Vec::new(),
+            },
+            display_text: "steer".into(),
+        });
+        assert_eq!(s.turn_started_at, Some(started));
+
+        // Approval freezes the timer; the frozen value does not tick.
+        s.on_approval_needed("Bash");
+        assert!(s.turn_timer_paused_since.is_some());
+        let frozen = s.turn_elapsed().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(s.turn_elapsed().unwrap(), frozen);
+
+        // Resolving accumulates the wait duration and resumes.
+        s.on_approval_resolved();
+        assert!(s.turn_timer_paused_since.is_none());
+        assert!(s.turn_timer_paused_total >= std::time::Duration::from_millis(10));
+
+        // request_user_input and round-cap use the same pause/resume rules.
+        s.on_user_input_needed();
+        assert!(s.turn_timer_paused_since.is_some());
+        s.on_user_input_resolved();
+        assert!(s.turn_timer_paused_since.is_none());
+        s.on_round_cap_needed();
+        assert!(s.turn_timer_paused_since.is_some());
+        s.on_round_cap_resolved();
+        assert!(s.turn_timer_paused_since.is_none());
+
+        // Terminal clears the live timer; next submit starts fresh.
+        s.on_turn_complete();
+        assert!(s.turn_elapsed().is_none());
+        s.on_submit();
+        assert!(s.turn_timer_paused_since.is_none());
+        assert_eq!(s.turn_timer_paused_total, std::time::Duration::ZERO);
     }
 
     #[test]

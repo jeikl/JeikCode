@@ -387,16 +387,71 @@ enum TodoPanelRow {
 /// the current frontier (in-progress / first pending) shows recent history + the
 /// current/next work; pending items hidden below become a single `More` row. Items
 /// hidden above need no indicator — the header already reports the done/open totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TodoWindow {
+    start: usize,
+    end: usize,
+    hidden_below: usize,
+    auto_start: usize,
+    anchor: usize,
+}
+
+fn todo_anchor(items: &[(jeikcode_capabilities::tools::todo::TodoStatus, String)]) -> usize {
+    use jeikcode_capabilities::tools::todo::TodoStatus;
+    items
+        .iter()
+        .position(|(s, _)| *s == TodoStatus::InProgress)
+        .or_else(|| items.iter().position(|(s, _)| *s == TodoStatus::Pending))
+        .unwrap_or(items.len().saturating_sub(1))
+}
+
+fn todo_window(
+    items_len: usize,
+    anchor: usize,
+    body_budget: usize,
+    scroll_offset: isize,
+) -> TodoWindow {
+    if items_len == 0 || body_budget == 0 {
+        return TodoWindow {
+            start: 0,
+            end: 0,
+            hidden_below: 0,
+            auto_start: 0,
+            anchor: 0,
+        };
+    }
+    let mut auto_start = items_len.saturating_sub(body_budget);
+    if auto_start > anchor {
+        auto_start = anchor;
+    }
+    let max_start = items_len.saturating_sub(1);
+    let start = (auto_start as isize + scroll_offset).clamp(0, max_start as isize) as usize;
+    let mut end = (start + body_budget).min(items_len);
+    if items_len - end > 0 {
+        end = end.saturating_sub(1); // reserve the last row for the `+N more` marker
+    }
+    if end < start {
+        end = start;
+    }
+    TodoWindow {
+        start,
+        end,
+        hidden_below: items_len.saturating_sub(end),
+        auto_start,
+        anchor,
+    }
+}
+
 fn todo_panel_rows(
     items: &[(jeikcode_capabilities::tools::todo::TodoStatus, String)],
     completed: usize,
     in_progress: usize,
     total: usize,
     max_rows: usize,
+    scroll_offset: isize,
 ) -> Vec<TodoPanelRow> {
-    use jeikcode_capabilities::tools::todo::TodoStatus;
     // Spacer goes first — one blank line between the transcript body above and
-    // the `☑ Todos` header, so the panel doesn't feel cramped. But on a terminal
+    // the `☐ Todos` header, so the panel doesn't feel cramped. But on a terminal
     // too short to afford the cosmetic row (max_rows < 2) we drop it, so the
     // panel never emits more rows than max_rows.
     let mut rows = if max_rows >= 2 {
@@ -423,7 +478,7 @@ fn todo_panel_rows(
 
     // If the WHOLE list fits, show every item in order with its real status
     // (✔ completed, ☐ open) — no fold, no `+N more`, no padding. Only when the
-    // list overflows the budget do we fall through to the compact folded view.
+    // list overflows the budget do we fall through to the scrolled/folded view.
     if items.len() <= body_budget {
         for (i, (status, content)) in items.iter().enumerate() {
             rows.push(TodoPanelRow::Item {
@@ -435,35 +490,23 @@ fn todo_panel_rows(
         return rows;
     }
 
-    // Overflow: show a WINDOW of `body_budget` items that ALWAYS contains the current
-    // frontier (in-progress / first pending / last). Prefer recent items (window bottom
-    // at the list end); pull the window back if the tail would drop the frontier. Pending
-    // hidden BELOW the window get a `+N more` row; items hidden above need no indicator
-    // (the header already reports the done/open totals).
-    let n = items.len();
-    let anchor = items
-        .iter()
-        .position(|(s, _)| *s == TodoStatus::InProgress)
-        .or_else(|| items.iter().position(|(s, _)| *s == TodoStatus::Pending))
-        .unwrap_or(n.saturating_sub(1));
-    let mut start = n.saturating_sub(body_budget);
-    if start > anchor {
-        start = anchor;
-    }
-    let mut end = (start + body_budget).min(n);
-    if n - end > 0 {
-        end -= 1; // reserve the last row for the `+N more` marker
-    }
-    let hidden = n - end;
-    for (idx, (status, content)) in items.iter().enumerate().take(end).skip(start) {
+    // Overflow: show a WINDOW of items around the current frontier by default
+    // (in-progress / first pending / last), and let PageUp/PageDown shift the
+    // window via `scroll_offset`. Hidden items below fold into `+N more`; the
+    // footer draws a small scrollbar beside the window.
+    let anchor = todo_anchor(items);
+    let window = todo_window(items.len(), anchor, body_budget, scroll_offset);
+    for (idx, (status, content)) in items.iter().enumerate().take(window.end).skip(window.start) {
         rows.push(TodoPanelRow::Item {
             index: idx,
             status: *status,
             content: content.clone(),
         });
     }
-    if hidden > 0 {
-        rows.push(TodoPanelRow::More { hidden });
+    if window.hidden_below > 0 {
+        rows.push(TodoPanelRow::More {
+            hidden: window.hidden_below,
+        });
     }
     rows
 }
@@ -712,6 +755,10 @@ pub struct RetainedRenderer<W: Write + Send> {
     /// of a turn gets a new mark; subsequent chunks within the same assistant turn are silent.
     /// Cleared whenever a User / ToolCall / ToolCallInFlight / TurnSeparator fires.
     last_mark_was_assistant: bool,
+    /// True when the latest permanent body block was reasoning (`+ Thought:`).
+    /// Drives one blank row above the thinking block and one below it before
+    /// the next assistant/tool block, matching the user-message paragraph gap.
+    last_block_was_reasoning: bool,
     /// Set by `set_suppress_auto_copy(true)` before history replay
     /// (`/resume`, `/undo`, `jeikcode -c`). Suppresses clipboard writes
     /// and "Copied" hint lines so replay doesn't overwrite the user's

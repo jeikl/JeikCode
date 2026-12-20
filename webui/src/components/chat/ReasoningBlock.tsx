@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useT } from '../../settings';
 import { textMatchesSearch } from '../../lib/canvasSearch';
+import { latestReasoningSingleLine } from '../../lib/processDisplay';
 import { highlightText } from './highlight';
 
 export function ReasoningBlock({
@@ -40,6 +41,7 @@ export function ReasoningBlock({
     el.scrollTop = el.scrollHeight;
   }, [text, expanded]);
   if (!text.trim()) return null;
+  const preview = latestReasoningSingleLine(text);
   return (
     <div class={'reasoning-block' + (expanded ? ' is-open' : '')}>
       <button
@@ -52,9 +54,9 @@ export function ReasoningBlock({
         aria-disabled={forceExpanded || undefined}
       >
         <span class="reasoning-label">{t('chat.thinking')}</span>
-        {!expanded && text.trim() && (
-          <span class="reasoning-preview" dir="auto" aria-hidden="true">
-            {text.replace(/\s+/g, ' ').trim()}
+        {!expanded && preview && (
+          <span class="reasoning-preview" dir="auto" aria-hidden="true" title={text}>
+            {preview}
           </span>
         )}
         <span class={'reasoning-chevron' + (expanded ? ' expanded' : '')}>▾</span>

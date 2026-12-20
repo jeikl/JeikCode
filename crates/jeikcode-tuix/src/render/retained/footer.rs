@@ -55,11 +55,11 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let right_reserved = mode_badge_w;
         let left_max = max.saturating_sub(right_reserved);
 
-        // Pre-truncate the cwd so that model + ctx_usage still get space
-        // on narrow terminals.  Budget for cwd: subtract model width and
-        // the " · " separator widths from left_max.  If the cwd alone
-        // would eat the entire row, `truncate_path` replaces leading
-        // segments with ".../" and keeps only the last segment.
+        let provider_str = if !status.provider.is_empty() {
+            scrub_controls(&status.provider)
+        } else {
+            String::new()
+        };
         let model_str = if !status.model.is_empty() {
             let mut s = scrub_controls(&status.model);
             if let Some(ref effort) = status.reasoning_effort {
@@ -75,36 +75,92 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             String::new()
         };
-        // Widths of the static " · " separators between visible parts.
-        let sep_w = if !model_str.is_empty() { 3 } else { 0 }
-            + if !ctx_str.is_empty() && (!model_str.is_empty() || !status.cwd.is_empty()) {
-                3
-            } else {
-                0
-            };
-        let cwd_budget = left_max
-            .saturating_sub(crate::width::display_width(&model_str))
-            .saturating_sub(crate::width::display_width(&ctx_str))
-            .saturating_sub(sep_w);
+        let hint_data = status.hint.as_ref().map(|(raw, severity)| {
+            (
+                scrub_controls(raw),
+                *severity,
+                match severity {
+                    crate::render::HintSeverity::Warning => error.clone(),
+                    crate::render::HintSeverity::Info => secondary.clone(),
+                    // `!` shell-mode affordance — brand purple, matching the box/badge.
+                    crate::render::HintSeverity::Shell => self.style_for(Role::Shell),
+                },
+            )
+        });
+        let hint_fits = hint_data
+            .as_ref()
+            .is_some_and(|(hint, _, _)| crate::width::display_width(hint) + 1 < left_max);
+        let left_fit_max = if hint_fits {
+            let hint_w = hint_data
+                .as_ref()
+                .map(|(hint, _, _)| crate::width::display_width(hint))
+                .unwrap_or(0);
+            left_max.saturating_sub(hint_w + 1)
+        } else {
+            left_max
+        };
 
-        let mut parts: Vec<String> = Vec::with_capacity(4);
+        // Fit the left run by priority: context is load-bearing and must
+        // survive narrow terminals; model/effort next; then provider; cwd is
+        // hidden FIRST (and only shown when enough columns remain to be useful).
+        // Display order stays Provider · Model · cwd · Context.
+        let mut ctx_out = ctx_str;
+        if !ctx_out.is_empty() && crate::width::display_width(&ctx_out) > left_fit_max {
+            ctx_out = crate::width::truncate_to_width(&ctx_out, left_fit_max);
+        }
+        let mut used = crate::width::display_width(&ctx_out);
+        let mut model_out = String::new();
         if !model_str.is_empty() {
-            parts.push(model_str);
-        }
-        if !status.cwd.is_empty() {
-            let cwd_full = scrub_controls(&status.cwd);
-            let cwd_display =
-                if cwd_budget > 0 && crate::width::display_width(&cwd_full) > cwd_budget {
-                    crate::width::truncate_path(&cwd_full, cwd_budget)
-                } else if cwd_budget == 0 {
-                    crate::width::truncate_path(&cwd_full, left_max)
+            let sep = usize::from(used > 0) * 3;
+            if used + sep < left_fit_max {
+                let avail = left_fit_max - used - sep;
+                model_out = if crate::width::display_width(&model_str) <= avail {
+                    model_str
                 } else {
-                    cwd_full
+                    crate::width::truncate_to_width(&model_str, avail)
                 };
-            parts.push(cwd_display);
+                if !model_out.is_empty() {
+                    used += sep + crate::width::display_width(&model_out);
+                }
+            }
         }
-        if !ctx_str.is_empty() {
-            parts.push(ctx_str);
+        let mut provider_out = String::new();
+        if !provider_str.is_empty() {
+            let sep = usize::from(used > 0) * 3;
+            if used + sep < left_fit_max {
+                let avail = left_fit_max - used - sep;
+                provider_out = if crate::width::display_width(&provider_str) <= avail {
+                    provider_str
+                } else {
+                    crate::width::truncate_to_width(&provider_str, avail)
+                };
+                if !provider_out.is_empty() {
+                    used += sep + crate::width::display_width(&provider_out);
+                }
+            }
+        }
+        let mut cwd_out = String::new();
+        if !status.cwd.is_empty() {
+            const MIN_CWD_BUDGET: usize = 10;
+            let sep = usize::from(used > 0) * 3;
+            let remaining = left_fit_max.saturating_sub(used + sep);
+            if remaining >= MIN_CWD_BUDGET {
+                let cwd_full = scrub_controls(&status.cwd);
+                cwd_out = crate::width::truncate_path(&cwd_full, remaining);
+            }
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if !provider_out.is_empty() {
+            parts.push(provider_out);
+        }
+        if !model_out.is_empty() {
+            parts.push(model_out);
+        }
+        if !cwd_out.is_empty() {
+            parts.push(cwd_out);
+        }
+        if !ctx_out.is_empty() {
+            parts.push(ctx_out);
         }
         // NOTE: the goal indicator is NOT appended here any more — it lives on
         // its own dedicated footer row (`build_goal_row`) so it can't be the
@@ -121,30 +177,14 @@ impl<W: Write + Send> RetainedRenderer<W> {
             }
         };
 
-        if let Some((raw_hint, severity)) = status.hint.as_ref() {
-            let hint = scrub_controls(raw_hint);
+        if let Some((hint, _severity, hint_style)) = hint_data.filter(|_| hint_fits) {
             let hint_w = crate::width::display_width(&hint);
-            let hint_style = match severity {
-                crate::render::HintSeverity::Warning => error,
-                crate::render::HintSeverity::Info => secondary.clone(),
-                // `!` shell-mode affordance — brand purple, matching the box/badge.
-                crate::render::HintSeverity::Shell => self.style_for(Role::Shell),
-            };
-            let right_w = hint_w;
-            if right_w + 1 < left_max {
-                let left_budget = left_max - right_w - 1;
-                let left_truncated = crate::width::truncate_to_width(&left, left_budget);
-                let left_w = crate::width::display_width(&left_truncated);
-                let pad_w = max - right_reserved - left_w - hint_w;
-                push_badge(&mut row);
-                push_str_cells(&mut row, &left_truncated, &secondary);
-                push_str_cells(&mut row, &" ".repeat(pad_w), &pad);
-                push_str_cells(&mut row, &hint, &hint_style);
-            } else {
-                let truncated = crate::width::truncate_to_width(&left, left_max);
-                push_badge(&mut row);
-                push_str_cells(&mut row, &truncated, &secondary);
-            }
+            let left_w = crate::width::display_width(&left);
+            let pad_w = max.saturating_sub(right_reserved + left_w + hint_w);
+            push_badge(&mut row);
+            push_str_cells(&mut row, &left, &secondary);
+            push_str_cells(&mut row, &" ".repeat(pad_w), &pad);
+            push_str_cells(&mut row, &hint, &hint_style);
         } else {
             let truncated = crate::width::truncate_to_width(&left, left_max);
             push_badge(&mut row);
@@ -383,6 +423,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             todo.in_progress,
             todo.total,
             self.todo_panel_cap(),
+            self.status.todo_scroll,
         )
         .len()
     }
@@ -400,7 +441,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
             )
         });
         let status_rows = usize::from(
-            !self.status.model.is_empty()
+            !self.status.provider.is_empty()
+                || !self.status.model.is_empty()
                 || !self.status.cwd.is_empty()
                 || self.status.hint.is_some(),
         );
@@ -629,13 +671,46 @@ impl<W: Write + Send> RetainedRenderer<W> {
     ) -> Vec<Vec<Cell>> {
         use jeikcode_capabilities::tools::todo::TodoStatus;
         let unicode = self.caps.unicode_symbols;
+        let cap = self.todo_panel_cap();
         let rows = todo_panel_rows(
             &todo.items,
             todo.completed,
             todo.in_progress,
             todo.total,
-            self.todo_panel_cap(),
+            cap,
+            self.status.todo_scroll,
         );
+        let body_budget = cap.saturating_sub(if cap >= 2 { 2 } else { 1 });
+        let item_count = todo.items.len();
+        let scrollbar = if item_count > body_budget && body_budget > 0 {
+            let window = todo_window(
+                item_count,
+                todo_anchor(&todo.items),
+                body_budget,
+                self.status.todo_scroll,
+            );
+            let visible = window.end.saturating_sub(window.start);
+            let track_rows = visible + usize::from(window.hidden_below > 0);
+            if track_rows > 0 {
+                let thumb_len = ((track_rows * visible) / item_count).max(1).min(track_rows);
+                let max_start = item_count.saturating_sub(visible);
+                let thumb_pos = if max_start > 0 {
+                    window.start * (track_rows - thumb_len) / max_start
+                } else {
+                    0
+                };
+                Some((track_rows, thumb_pos, thumb_len))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let scrollbar_track_style = CellStyle {
+            faint: true,
+            ..self.style_for(Role::Muted)
+        };
+        let scrollbar_thumb_style = self.style_bold(Role::Brand);
         // Checkbox glyphs (Tasks-panel style): ☐ open, ✔ done. Emit the ASCII form
         // directly on non-unicode terminals so the cell backstop never has to guess.
         let open_glyph = if unicode { "\u{2610}" } else { "[ ]" };
@@ -648,6 +723,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let done_glyph = if unicode { "\u{2713}" } else { "[√]" };
         let ellipsis = if unicode { "\u{2026}" } else { "..." };
 
+        let scrollbar_reserve = usize::from(scrollbar.is_some()) * 2;
         // An indented item line: `  <glyph> <content>` (content width-fitted).
         let item_line = |glyph: &str,
                          body: &str,
@@ -656,7 +732,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
          -> Vec<Cell> {
             let mut row = Vec::new();
             let gw = crate::width::display_width(glyph);
-            let budget = rule_width.saturating_sub(2 + gw + 1); // indent + glyph + space
+            let budget = rule_width.saturating_sub(2 + gw + 1 + scrollbar_reserve);
             let fitted = crate::width::truncate_with_ellipsis(&scrub_controls(body), budget);
             push_str_cells(&mut row, "  ", &CellStyle::default());
             push_str_cells(&mut row, glyph, glyph_style);
@@ -665,88 +741,122 @@ impl<W: Write + Send> RetainedRenderer<W> {
             row
         };
 
+        let mut body_row_idx = 0usize;
         rows.into_iter()
-            .map(|r| match r {
-                // Blank spacer: empty cell list — paint_footer pads it to width.
-                TodoPanelRow::Spacer => Vec::new(),
-                TodoPanelRow::Header {
-                    completed,
-                    in_progress,
-                    total,
-                } => {
-                    // `Tasks` in bold default fg, `(N done, M in progress, K open)` in
-                    // detail colour (default fg, no bold) — the label is the anchor,
-                    // the counts are subordinate metadata. English regardless of locale.
-                    // `open` = pure pending count (total − completed − in_progress).
-                    // Previously this included in-progress (total − completed); the
-                    // semantic changed when the header grew the `in progress` counter,
-                    // so `open` now answers "how many haven't been touched yet".
-                    let open = total.saturating_sub(completed + in_progress);
-                    let bold = CellStyle {
-                        bold: true,
-                        ..CellStyle::default()
-                    };
-                    let detail = self.style_for(Role::Secondary);
-                    let mut row = Vec::new();
-                    push_str_cells(&mut row, "Tasks ", &bold);
-                    push_str_cells(
-                        &mut row,
-                        &format!("({completed} done, {in_progress} in progress, {open} open)"),
-                        &detail,
-                    );
-                    row
-                }
-                TodoPanelRow::Item {
-                    index,
-                    status,
-                    content,
-                } => {
-                    let (glyph, glyph_style, body_style) = match status {
-                        // Brand magenta + bold for the filled checkbox; bold default fg for the text.
-                        TodoStatus::InProgress => (
-                            filled_glyph,
-                            CellStyle {
-                                bold: true,
-                                ..self.style_for(Role::Brand)
-                            },
-                            CellStyle {
-                                bold: true,
-                                ..CellStyle::default()
-                            },
-                        ),
-                        // Completed items are normally folded; render defensively if one slips through.
-                        TodoStatus::Completed => {
-                            let s = CellStyle {
-                                faint: true,
-                                ..self.style_for(Role::Muted)
-                            };
-                            (done_glyph, s.clone(), s)
+            .map(|r| {
+                let is_body_row =
+                    matches!(r, TodoPanelRow::Item { .. } | TodoPanelRow::More { .. });
+                let mut cells = match r {
+                    // Blank spacer: empty cell list — paint_footer pads it to width.
+                    TodoPanelRow::Spacer => Vec::new(),
+                    TodoPanelRow::Header {
+                        completed,
+                        in_progress,
+                        total,
+                    } => {
+                        // `Tasks` in bold default fg, `(N done, M in progress, K open)` in
+                        // detail colour (default fg, no bold) — the label is the anchor,
+                        // the counts are subordinate metadata. English regardless of locale.
+                        // `open` = pure pending count (total − completed − in_progress).
+                        // Previously this included in-progress (total − completed); the
+                        // semantic changed when the header grew the `in progress` counter,
+                        // so `open` now answers "how many haven't been touched yet".
+                        let open = total.saturating_sub(completed + in_progress);
+                        let bold = CellStyle {
+                            bold: true,
+                            ..CellStyle::default()
+                        };
+                        let detail = self.style_for(Role::Secondary);
+                        let mut row = Vec::new();
+                        push_str_cells(&mut row, "Tasks ", &bold);
+                        push_str_cells(
+                            &mut row,
+                            &format!("({completed} done, {in_progress} in progress, {open} open)"),
+                            &detail,
+                        );
+                        row
+                    }
+                    TodoPanelRow::Item {
+                        index,
+                        status,
+                        content,
+                    } => {
+                        let (glyph, glyph_style, body_style) = match status {
+                            // Brand magenta + bold for the filled checkbox; bold default fg for the text.
+                            TodoStatus::InProgress => (
+                                filled_glyph,
+                                CellStyle {
+                                    bold: true,
+                                    ..self.style_for(Role::Brand)
+                                },
+                                CellStyle {
+                                    bold: true,
+                                    ..CellStyle::default()
+                                },
+                            ),
+                            // Completed items are normally folded; render defensively if one slips through.
+                            TodoStatus::Completed => {
+                                let s = CellStyle {
+                                    faint: true,
+                                    ..self.style_for(Role::Muted)
+                                };
+                                (done_glyph, s.clone(), s)
+                            }
+                            // Pending items use the same colour as tool detail (default fg) so
+                            // three states are visually distinct: muted+faint done, bold accent,
+                            // plain pending.
+                            TodoStatus::Pending => {
+                                let s = self.style_for(Role::Secondary);
+                                (open_glyph, s.clone(), s)
+                            }
+                        };
+                        item_line(
+                            glyph,
+                            &format!("#{}  {}", index + 1, content),
+                            &glyph_style,
+                            &body_style,
+                        )
+                    }
+                    TodoPanelRow::More { hidden } => {
+                        // Fold indicator, not a task — no checkbox, just an indented muted+faint note.
+                        let style = CellStyle {
+                            faint: true,
+                            ..self.style_for(Role::Muted)
+                        };
+                        let mut row = Vec::new();
+                        push_str_cells(&mut row, &format!("  +{hidden} more{ellipsis}"), &style);
+                        row
+                    }
+                };
+                if let Some((_track_rows, thumb_pos, thumb_len)) = scrollbar {
+                    if is_body_row {
+                        let on_thumb =
+                            body_row_idx >= thumb_pos && body_row_idx < thumb_pos + thumb_len;
+                        let glyph = match (unicode, on_thumb) {
+                            (true, true) => "█",
+                            (true, false) => "│",
+                            (false, true) => "#",
+                            (false, false) => "|",
+                        };
+                        let style = if on_thumb {
+                            &scrollbar_thumb_style
+                        } else {
+                            &scrollbar_track_style
+                        };
+                        let used: usize = cells.iter().map(|c| c.width as usize).sum();
+                        let target = rule_width.saturating_sub(1);
+                        if used < target {
+                            push_str_cells(
+                                &mut cells,
+                                &" ".repeat(target - used),
+                                &CellStyle::default(),
+                            );
                         }
-                        // Pending items use the same colour as tool detail (default fg) so
-                        // three states are visually distinct: muted+faint done, bold accent,
-                        // plain pending.
-                        TodoStatus::Pending => {
-                            let s = self.style_for(Role::Secondary);
-                            (open_glyph, s.clone(), s)
-                        }
-                    };
-                    item_line(
-                        glyph,
-                        &format!("#{}  {}", index + 1, content),
-                        &glyph_style,
-                        &body_style,
-                    )
+                        push_str_cells(&mut cells, glyph, style);
+                        body_row_idx += 1;
+                    }
                 }
-                TodoPanelRow::More { hidden } => {
-                    // Fold indicator, not a task — no checkbox, just an indented muted+faint note.
-                    let style = CellStyle {
-                        faint: true,
-                        ..self.style_for(Role::Muted)
-                    };
-                    let mut row = Vec::new();
-                    push_str_cells(&mut row, &format!("  +{hidden} more{ellipsis}"), &style);
-                    row
-                }
+                cells
             })
             .collect()
     }
@@ -1764,7 +1874,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let attachment_rows = self.input_attachments.len();
         let command_output_cells = self.build_command_output_rows();
         let command_output_rows = command_output_cells.len();
-        let has_status = !self.status.model.is_empty()
+        let has_status = !self.status.provider.is_empty()
+            || !self.status.model.is_empty()
             || !self.status.cwd.is_empty()
             || self.status.hint.is_some();
         let status_rows = if has_status { 1 } else { 0 };
@@ -2636,7 +2747,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
         };
         let h = self.screen.height() as usize;
         let menu_rows = self.max_menu_rows(h, 0);
-        let has_status = !self.status.model.is_empty()
+        let has_status = !self.status.provider.is_empty()
+            || !self.status.model.is_empty()
             || !self.status.cwd.is_empty()
             || self.status.hint.is_some();
         let status_rows = if has_status { 1 } else { 0 };
@@ -2724,7 +2836,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // terminal.
         let h = self.screen.height() as usize;
         let status_rows = usize::from(
-            !self.status.model.is_empty()
+            !self.status.provider.is_empty()
+                || !self.status.model.is_empty()
                 || !self.status.cwd.is_empty()
                 || self.status.hint.is_some(),
         );

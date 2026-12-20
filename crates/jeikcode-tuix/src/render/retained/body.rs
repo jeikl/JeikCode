@@ -57,22 +57,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         if body_height == 0 {
             return;
         }
-        let total = self.body_lines.len();
-        let menu_kind = self.menu.as_ref().map(|m| m.kind).unwrap_or_default();
-        let hide_input_box = matches!(
-            menu_kind,
-            crate::render::MenuKind::Plugin
-                | crate::render::MenuKind::Marketplace
-                | crate::render::MenuKind::PluginInfo
-                | crate::render::MenuKind::SessionList
-                | crate::render::MenuKind::DirectoryList
-        );
-        let has_trailing_empty = total > 0 && self.body_lines[total - 1].is_empty();
-        let display_total = if hide_input_box && has_trailing_empty {
-            total - 1
-        } else {
-            total
-        };
+        let display_total = self.body_display_total();
         // Anything before `scrolled_off` already lives in native
         // scrollback and must not be re-painted into the viewport.
         if self.scrolled_off >= display_total {
@@ -107,13 +92,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // the strip is, leaving a ghost copy of the strip block on screen (the
         // reported "渲染重叠"). The two are mutually exclusive (the live spinner
         // only runs when no tool is in flight), so an `else` is sufficient.
-        let transient_rows = if self.live_spinner_active {
-            1 + usize::from(self.live_spinner_spacer_active)
-        } else {
-            self.inflight_tool_rows
-        }
-        .min(display_total.saturating_sub(self.scrolled_off))
-        .min(body_height);
+        let transient_rows = self.body_transient_rows(display_total, body_height);
         let permanent_end = display_total.saturating_sub(transient_rows);
         let permanent_slots = body_height.saturating_sub(transient_rows);
         let permanent_visible = permanent_end.saturating_sub(self.scrolled_off);
@@ -208,28 +187,115 @@ impl<W: Write + Send> RetainedRenderer<W> {
         self.scrolled_off > 0
     }
 
+    /// Number of logical rows that participate in the body projection. Modal
+    /// footers that replace the composer ignore a trailing blank design row.
+    fn body_display_total(&self) -> usize {
+        let total = self.body_lines.len();
+        let menu_kind = self.menu.as_ref().map(|m| m.kind).unwrap_or_default();
+        let hide_input_box = matches!(
+            menu_kind,
+            crate::render::MenuKind::Plugin
+                | crate::render::MenuKind::Marketplace
+                | crate::render::MenuKind::PluginInfo
+                | crate::render::MenuKind::SessionList
+                | crate::render::MenuKind::DirectoryList
+        );
+        let has_trailing_empty = total > 0 && self.body_lines[total - 1].is_empty();
+        if hide_input_box && has_trailing_empty {
+            total - 1
+        } else {
+            total
+        }
+    }
+
+    /// Number of transient tail rows (live spinner / in-flight tool strip) that
+    /// overlay the bottom of the body projection.
+    fn body_transient_rows(&self, display_total: usize, body_height: usize) -> usize {
+        if self.scrolled_off >= display_total {
+            return 0;
+        }
+        if self.live_spinner_active {
+            1 + usize::from(self.live_spinner_spacer_active)
+        } else {
+            self.inflight_tool_rows
+        }
+        .min(display_total.saturating_sub(self.scrolled_off))
+        .min(body_height)
+    }
+
     /// Map a logical `body_lines` index to its 1-indexed physical row on the
-    /// current frame, or `None` when the row is outside the visible body area.
-    /// Mirrors `paint_body_into_cells`'s top/bottom anchoring.
+    /// current frame, or `None` when the row is outside the visible body area
+    /// (including rows omitted by the compacted transient-tail projection).
+    /// Mirrors `paint_body_into_cells`'s top/bottom anchoring and compaction.
     pub(super) fn body_row_for_index(&self, idx: usize) -> Option<u16> {
         let h = self.screen.height() as usize;
         let footer_rows = self.current_footer_rows();
         let body_height = h.saturating_sub(footer_rows);
-        if body_height == 0 || idx < self.scrolled_off {
+        if body_height == 0 {
             return None;
         }
-        let visible_len = self.body_lines.len().saturating_sub(self.scrolled_off);
-        let painted = visible_len.min(body_height);
-        let vis = idx - self.scrolled_off;
-        if vis >= painted {
+        let display_total = self.body_display_total();
+        if self.scrolled_off >= display_total || idx < self.scrolled_off || idx >= display_total {
             return None;
         }
+        let transient_rows = self.body_transient_rows(display_total, body_height);
+        let permanent_end = display_total - transient_rows;
+        let permanent_slots = body_height.saturating_sub(transient_rows);
+        let permanent_visible = permanent_end.saturating_sub(self.scrolled_off);
+        let compact_for_user_input = self.status.user_input.is_some()
+            && !self.force_continuous_body_projection
+            && transient_rows == 0
+            && permanent_visible > permanent_slots;
+
+        let (position, painted) = if idx >= permanent_end {
+            // Transient overlay rows always trail the painted permanent rows.
+            let permanent_painted = if permanent_visible <= permanent_slots {
+                permanent_visible
+            } else if permanent_slots == 0 {
+                0
+            } else if transient_rows == 0 && !compact_for_user_input {
+                permanent_slots.min(permanent_visible)
+            } else {
+                permanent_slots
+            };
+            (
+                permanent_painted + (idx - permanent_end),
+                permanent_painted + transient_rows,
+            )
+        } else if permanent_visible <= permanent_slots {
+            (idx - self.scrolled_off, permanent_visible + transient_rows)
+        } else if permanent_slots == 0 {
+            return None;
+        } else if transient_rows == 0 && !compact_for_user_input {
+            let vis = idx - self.scrolled_off;
+            let painted = permanent_slots.min(permanent_visible);
+            if vis >= painted {
+                return None;
+            }
+            (vis, painted)
+        } else {
+            // Match the compacted layout in `paint_body_into_cells`: pin the
+            // logical top row for overflow-LF alignment, then draw the newest
+            // permanent tail above the transient rows. Rows omitted from this
+            // projection cannot be rewritten in place.
+            let prefix_slots = 1usize.min(permanent_slots);
+            let tail_slots = permanent_slots.saturating_sub(prefix_slots);
+            let tail_start = permanent_end - tail_slots;
+            let painted = permanent_slots + transient_rows;
+            if idx == self.scrolled_off {
+                (0, painted)
+            } else if tail_slots > 0 && idx >= tail_start && idx < permanent_end {
+                (prefix_slots + (idx - tail_start), painted)
+            } else {
+                return None;
+            }
+        };
         let row_offset = if self.body_bottom_anchored() {
             body_height.saturating_sub(painted)
         } else {
             0
         };
-        Some((row_offset + vis + 1) as u16)
+        Some((row_offset + position + 1) as u16)
     }
 
     /// 1-indexed row where the LAST EXISTING body row sits on
@@ -717,6 +783,20 @@ impl<W: Write + Send> RetainedRenderer<W> {
             // it consistent or `reflow_welcome_prefix.splice(0..wlc)`
             // would later splice over non-welcome rows.
             self.welcome_line_count = self.welcome_line_count.saturating_sub(drain);
+        }
+    }
+
+    /// Whether the body tail is empty or a blank spacer row.
+    pub(super) fn body_tail_is_blank(&self) -> bool {
+        self.body_lines
+            .last()
+            .is_none_or(|row| row.iter().all(|cell| cell.ch == ' '))
+    }
+
+    /// Insert one blank spacer row when the transcript tail is non-blank.
+    pub(super) fn ensure_blank_separator_before_block(&mut self) {
+        if !self.body_tail_is_blank() {
+            self.push_body_row(Vec::new());
         }
     }
 
@@ -1765,6 +1845,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         self.user_input_tail_compacted = false;
         self.force_continuous_body_projection = false;
         self.last_mark_was_assistant = false;
+        self.last_block_was_reasoning = false;
         self.skip_body_scroll_count = 0;
         // Take the log out so `render()` can borrow `self` mutably; the
         // `replaying` guard makes the re-log a no-op regardless.
@@ -1846,6 +1927,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         }
         self.mark_message(crate::render::MarkKind::User);
         self.last_mark_was_assistant = false;
+        self.last_block_was_reasoning = false;
         let safe = scrub_controls(text);
 
         let bg = self.style_panel_bg();

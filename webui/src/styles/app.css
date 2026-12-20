@@ -6818,11 +6818,16 @@ html[data-keyboard-open] .chat-landing {
   flex-shrink: 0;
 }
 .session-todo-list {
-  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 6px 5px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--app-secondary-foreground) 42%, transparent) transparent;
 }
 .session-todo-row {
   display: flex;
@@ -25718,7 +25723,7 @@ select option {
 .jump-to-bottom:hover { transform: none; }
 .session-item-completed { animation: none !important; }
 
-/* Thinking preview: show the first line without expanding. */
+/* Thinking preview: follow the latest substantive thinking line without expanding. */
 .reasoning-preview {
   flex: 1 1 auto;
   min-width: 0;
@@ -28575,11 +28580,33 @@ button.prompt-tag-chip.is-copyable.is-copied {
   height: 6px;
 }
 .running-tasks-list {
-  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 6px 5px;
   display: flex;
   flex-direction: column;
   gap: 3px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--app-secondary-foreground) 42%, transparent) transparent;
+}
+.running-tasks-list::-webkit-scrollbar,
+.session-todo-list::-webkit-scrollbar {
+  width: 6px;
+}
+.running-tasks-list::-webkit-scrollbar-track,
+.session-todo-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.running-tasks-list::-webkit-scrollbar-thumb,
+.session-todo-list::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--app-secondary-foreground) 42%, transparent);
+  border-radius: 999px;
+}
+.running-tasks-list::-webkit-scrollbar-thumb:hover,
+.session-todo-list::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--app-secondary-foreground) 62%, transparent);
 }
 .running-task-row {
   display: flex;

@@ -151,6 +151,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             }
             UiLine::TurnSeparator { label } => {
                 self.last_mark_was_assistant = false;
+                self.last_block_was_reasoning = false;
                 let w = (self.screen.width() as usize).saturating_sub(PAD_COL * 2);
                 // The summary label bakes `✓`/`✗`/`↻` from i18n — downgrade on non-unicode
                 // terminals (the reported `✗ Stopped` → `□` tofu).
@@ -205,15 +206,11 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                         crate::render::MarkKind::ToolCall | crate::render::MarkKind::ToolResult,
                     ) = prev_mark_kind
                     {
-                        let tail_blank = self
-                            .body_lines
-                            .last()
-                            .map(|r| r.iter().all(|c| c.ch == ' '))
-                            .unwrap_or(true);
-                        if !tail_blank {
-                            self.push_body_row(Vec::new());
-                        }
+                        self.ensure_blank_separator_before_block();
                     }
+                }
+                if std::mem::take(&mut self.last_block_was_reasoning) {
+                    self.ensure_blank_separator_before_block();
                 }
                 let safe = scrub_controls(&text);
                 self.flush_assistant_lines(&safe);
@@ -241,8 +238,16 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 //
                 // Always exactly one row so live preview refreshes below can
                 // rewrite it without wrapping/scrolling the transcript.
+                // Clear any transient spinner before measuring the tail, then
+                // seat one blank row above the thinking block unless the
+                // transcript already ends in a paragraph gap (e.g. user echo).
+                self.clear_live_spinner_before_permanent_body();
+                if !self.last_block_was_reasoning {
+                    self.ensure_blank_separator_before_block();
+                }
                 let row = self.build_reasoning_header_row(&title);
                 self.push_body_row(row);
+                self.last_block_was_reasoning = true;
                 self.live_reasoning_row = Some(self.body_lines.len().saturating_sub(1));
                 // `log_body_event` just appended this ReasoningHeader as the
                 // newest log entry (none is logged while replaying).
@@ -291,6 +296,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.flush_assistant_remainder();
                 self.flush_reasoning_remainder();
                 self.reasoning_header_emitted = false;
+                self.last_block_was_reasoning = false;
                 // Defense in depth: a turn that ended without a
                 // matching ToolCallCommit (interrupted, forced stop,
                 // protocol bug) would otherwise leave inflight_tool
@@ -303,6 +309,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.flush_assistant_remainder();
                 self.flush_reasoning_remainder();
                 self.reasoning_header_emitted = false;
+                self.last_block_was_reasoning = false;
                 self.commit_inflight_tool();
                 // (cancelled) is a state-change marker — must remain
                 // visible. Default fg, not Muted.
@@ -320,8 +327,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             } => {
                 // Capture BEFORE the mark mutates the flag (mirrors the static
                 // ToolCall arm) so we can add one blank row of breathing room
-                // between assistant text and this tool.
+                // between assistant text/thinking and this tool.
                 let prev_was_assistant = self.last_mark_was_assistant;
+                let prev_was_reasoning = std::mem::take(&mut self.last_block_was_reasoning);
                 self.clear_live_spinner_before_permanent_body();
                 self.mark_message(crate::render::MarkKind::ToolCall);
                 self.last_mark_was_assistant = false;
@@ -329,8 +337,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // `prev_was_assistant` implies no in-flight tool to preempt (a
                 // preempt means the previous mark was a tool, not assistant), so
                 // this blank never lands between the strip and a preempted commit.
-                if prev_was_assistant {
-                    self.push_body_row(Vec::new());
+                if prev_was_assistant || prev_was_reasoning {
+                    self.ensure_blank_separator_before_block();
                 }
                 // Parallel tool calls are rare but not impossible. If
                 // one is already animating, freeze it before starting
@@ -410,6 +418,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // ToolCall arm) so we can add one blank row of breathing room
                 // between assistant text and this tool batch.
                 let prev_was_assistant = self.last_mark_was_assistant;
+                let prev_was_reasoning = std::mem::take(&mut self.last_block_was_reasoning);
                 self.clear_live_spinner_before_permanent_body();
                 // Mark the batch header as a ToolCall anchor — Alt+↑/↓
                 // (message-jump) walks `message_marks`; without this
@@ -419,8 +428,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.mark_message(crate::render::MarkKind::ToolCall);
                 self.last_mark_was_assistant = false;
                 self.flush_assistant_remainder();
-                if prev_was_assistant {
-                    self.push_body_row(Vec::new());
+                if prev_was_assistant || prev_was_reasoning {
+                    self.ensure_blank_separator_before_block();
                 }
                 // Push header + N child rows as single-line rows so
                 // body_lines indices map 1:1 with terminal positions.
@@ -536,6 +545,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // batch instead of skipping past the whole group.
                 self.mark_message(crate::render::MarkKind::ToolResult);
                 self.last_mark_was_assistant = false;
+                self.last_block_was_reasoning = false;
                 self.flush_assistant_remainder();
                 // Terminal default fg, NOT bold — distinguishable from
                 // the muted children (which apply faint), but quieter
@@ -558,17 +568,18 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // We need the entry-time value to decide whether to insert a
                 // leading blank row for breathing room.
                 let prev_was_assistant = self.last_mark_was_assistant;
+                let prev_was_reasoning = std::mem::take(&mut self.last_block_was_reasoning);
                 self.clear_live_spinner_before_permanent_body();
                 self.mark_message(crate::render::MarkKind::ToolCall);
                 self.last_mark_was_assistant = false;
                 self.flush_assistant_remainder();
-                // Insert one blank body row between assistant text and the
-                // tool-call header so the block has visual breathing room.
-                // Only fires when the previous rendered mark was assistant
-                // text — consecutive tool calls in a chain stay compact
-                // (no blank between them).
-                if prev_was_assistant {
-                    self.push_body_row(Vec::new());
+                // Insert one blank body row between assistant text/thinking and
+                // the tool-call header so the block has visual breathing room.
+                // Only fires when the previous rendered block was assistant
+                // text or reasoning — consecutive tool calls in a chain stay
+                // compact (no blank between them).
+                if prev_was_assistant || prev_was_reasoning {
+                    self.ensure_blank_separator_before_block();
                 }
                 let bullet_style = self.tool_bullet_style();
                 let tool_name_style = self.style_bold(Role::ToolName);
@@ -632,6 +643,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             } => {
                 self.mark_message(crate::render::MarkKind::ToolResult);
                 self.last_mark_was_assistant = false;
+                self.last_block_was_reasoning = false;
                 self.flush_assistant_remainder();
                 // Defense in depth: if the event loop didn't send
                 // ToolCallCommit before this Result (error path /
@@ -815,6 +827,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // (see `push_markdown_body`'s blank-run collapse).
             }
             UiLine::DiffLine { added, text } => {
+                self.last_block_was_reasoning = false;
                 let style = self.style_for(if added {
                     Role::DiffAdd
                 } else {
@@ -826,6 +839,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             }
             UiLine::DiffBlock(entries) => {
                 use crate::render::DiffKind;
+                self.last_block_was_reasoning = false;
                 let gutter = crate::render::diff::diff_gutter_width(&entries);
                 let unicode = self.caps.unicode_symbols;
                 let muted = self.style_for(Role::Muted);
@@ -880,6 +894,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             }
             UiLine::EditDiffBlock(entries) => {
                 use crate::render::DiffKind;
+                self.last_block_was_reasoning = false;
                 let gutter = crate::render::diff::diff_gutter_width(&entries);
                 let muted = self.style_for(Role::Muted);
                 let add_style = self.style_for(Role::DiffAdd);
@@ -935,6 +950,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
 
             // ── body: errors / command output ──
             UiLine::Error(msg) => {
+                self.last_block_was_reasoning = false;
                 // Defense in depth (mirror TurnComplete / TurnCancelled): a turn
                 // that errors while a tool is still in flight — gateway 5xx,
                 // timeout, rate-limit, empty-response error, a failure mid-tool —
@@ -952,6 +968,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_text(&body, &err_style);
             }
             UiLine::Warning(msg) => {
+                self.last_block_was_reasoning = false;
                 // Amber advisory — distinct from Error (red) so users can tell
                 // "noticed something" from "turn died". A `⚠` glyph + amber
                 // (non-bold) body: visible without the loud bold-yellow full
@@ -967,6 +984,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_text(&body, &warn_style);
             }
             UiLine::Muted(msg) => {
+                self.last_block_was_reasoning = false;
                 // Dim, non-bold informational line — no forced prefix. Use the
                 // THEME-AWARE muted role, NOT a hardcoded DarkGrey: DarkGrey is
                 // `MUTED_LIGHT` (SGR 90), which on a dark terminal collapses into
@@ -978,6 +996,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_text(&scrub_controls(&msg), &style);
             }
             UiLine::CompactionMark(label) => {
+                self.last_block_was_reasoning = false;
                 // Dim, left-aligned rule marking where compaction folded
                 // history. Faint DarkGrey (not bold) so it reads as structure,
                 // not an alert — deliberately distinct from Warning's bold
@@ -993,6 +1012,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_text(&body, &style);
             }
             UiLine::CommandOutput(text) => {
+                self.last_block_was_reasoning = false;
                 // If it's a subordinate command output (starts with "  ⎿" or "  └" or "  `" or "  \\"),
                 // pop the empty blank separator so it sits flush under the command!
                 let is_subordinate = text.starts_with("  ⎿")
@@ -1029,6 +1049,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_text_sgr(&safe);
             }
             UiLine::SystemEventCard { text, tone } => {
+                self.last_block_was_reasoning = false;
                 self.flush_assistant_remainder();
                 let role = match tone {
                     SystemEventTone::Completed => Role::EventCompleted,
@@ -1046,6 +1067,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_text(&safe, &style);
             }
             UiLine::ImageAttachment(n) => {
+                self.last_block_was_reasoning = false;
                 // `└` at col 2, under the `[` of `[Image #N]` in the
                 // user-message echo above. push_body_text auto-prefixes
                 // PAD_COL (2 spaces), so emitting "└ [Image #N]" lands
@@ -1089,6 +1111,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_row(Vec::new());
             }
             UiLine::VisionPreprocessSuccess { msg, model } => {
+                self.last_block_was_reasoning = false;
                 // `{msg}  ` in default text style; `{model}` in bold only (no
                 // colour) so the VL model identity stands out from the notice
                 // text without the loud accent hue — the user requested just
@@ -1310,6 +1333,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         self.reasoning_line_buf.clear();
         self.live_reasoning_row = None;
         self.live_reasoning_log_idx = None;
+        self.last_block_was_reasoning = false;
         self.md_state.reset();
         self.user_input_tail_compacted = false;
         self.force_continuous_body_projection = false;
@@ -1604,7 +1628,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             if footer_rows != self.last_painted_footer_rows {
                 self.last_painted_footer_rows = footer_rows;
             }
-            let has_status = !self.status.model.is_empty()
+            let has_status = !self.status.provider.is_empty()
+                || !self.status.model.is_empty()
                 || !self.status.cwd.is_empty()
                 || self.status.hint.is_some();
             let h = self.screen.height() as usize;
