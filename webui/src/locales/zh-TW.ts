@@ -1783,7 +1783,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': '階段切換最大逾時',
   'settings.procStreamTransitionDesc': '因應模型在思考後或階段切換時準備超大工具呼叫及其他輸出的逾時',
   'settings.procStreamSlidingTitle': '串流傳輸滑動閒置視窗',
-  'settings.procStreamRetriesTitle': '首字逾時自動重試次數',
+  'settings.procStreamRetriesTitle': '每輪最大重試次數',
   'settings.procWebSearchProviderTitle': 'web_search 提供商',
   'settings.procWebSearchProviderDesc': '選擇 web_search 工具底層接入的搜尋引擎後端',
   'settings.procWebSearchApiKeyTitle': 'API 金鑰',

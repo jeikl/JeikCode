@@ -1783,7 +1783,7 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': 'الحد الأقصى لمهلة تبديل المرحلة',
   'settings.procStreamTransitionDesc': 'يغطي فترات الإعداد الطويلة وتبديل المراحل مثل استدعاء أداة كبير أو مخرجات أخرى بعد التفكير أو النص',
   'settings.procStreamSlidingTitle': 'نافذة خمول البث',
-  'settings.procStreamRetriesTitle': 'إعادات المحاولة عند انتهاء مهلة الرمز الأول',
+  'settings.procStreamRetriesTitle': 'الحد الأقصى لإعادات المحاولة لكل جولة',
   'settings.procWebSearchProviderTitle': 'مزود web_search',
   'settings.procWebSearchProviderDesc': 'محرك البحث المستخدم في أداة web_search المدمجة',
   'settings.procWebSearchApiKeyTitle': 'مفتاح API',

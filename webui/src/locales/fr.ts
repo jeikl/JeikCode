@@ -1783,7 +1783,7 @@ export const fr: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': 'Délai max de transition de phase',
   'settings.procStreamTransitionDesc': 'Couvre les longues préparations et changements de phase, comme un appel d’outil volumineux après réflexion ou texte',
   'settings.procStreamSlidingTitle': 'Fenêtre d’inactivité du flux',
-  'settings.procStreamRetriesTitle': 'Nouvelles tentatives après délai du premier jeton',
+  'settings.procStreamRetriesTitle': 'Nombre maximal de tentatives par tour',
   'settings.procWebSearchProviderTitle': 'Fournisseur web_search',
   'settings.procWebSearchProviderDesc': 'Moteur de recherche utilisé par l’outil intégré web_search',
   'settings.procWebSearchApiKeyTitle': 'Clé API',

@@ -40,8 +40,8 @@ pub struct TimeoutPolicy {
 
 impl TimeoutPolicy {
     pub const DEFAULT_CONNECT_SECS: u64 = 10;
-    pub const DEFAULT_OPEN_SECS: u64 = 180;
-    pub const DEFAULT_TTFT_SECS: u64 = 180;
+    pub const DEFAULT_OPEN_SECS: u64 = 240;
+    pub const DEFAULT_TTFT_SECS: u64 = 240;
     pub const DEFAULT_TRANSITION_SECS: u64 = 360;
     pub const DEFAULT_STREAMING_SECS: u64 = 360;
 
@@ -136,7 +136,7 @@ mod tests {
         let p = TimeoutPolicy::production();
         assert_eq!(
             p.phase_limit(StreamPhase::Ttft),
-            Some(Duration::from_secs(180))
+            Some(Duration::from_secs(240))
         );
         assert_eq!(
             p.phase_limit(StreamPhase::Transition),
@@ -152,7 +152,7 @@ mod tests {
         );
         assert_eq!(p.idle_watchdog(), Duration::from_secs(360));
         assert_eq!(p.connect, Duration::from_secs(10));
-        assert_eq!(p.open, Duration::from_secs(180));
+        assert_eq!(p.open, Duration::from_secs(240));
     }
 
     #[test]

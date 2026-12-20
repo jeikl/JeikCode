@@ -745,27 +745,12 @@ fn tool_loop_terminal_warning(policy: ToolLoopPolicy) -> String {
 /// than spinning — a genuinely-unrecoverable history (sacred floor alone over the window).
 const MAX_OVERFLOW_ATTEMPTS: u8 = 3;
 
-/// How many times the agent loop re-opens a round after a TRANSIENT provider
-/// failure (`ProviderError::retryable`) before surfacing the error. This is the
-/// SECOND retry tier — the provider's transport layer already did its own fast
-/// backoff (~1.5s) underneath. Mirrors v1's agent-loop budget (3, with 3/6/9s
-/// waits) so the user perceives a retry is happening AND a fresh connection gets
-/// a real chance to recover (the stale keep-alive class). NON-retryable errors
-/// (auth / 400 / balance) never enter this path — they fail fast.
-// OPEN 重试次数统一由 `RetryClass::OpenTransient::cap()`（9）决定，不再单独计数。
-/// Max mid-stream RECONNECTS after a stream idle-timeout before failing the turn
-/// (codex parity: 5). Each reconnect re-issues the SAME round from history
-/// (partial output discarded), with exponential backoff. Distinct from
-/// `MAX_PROVIDER_RETRIES` (which covers failures at OPEN, before any token).
-// 流空闲重试次数统一由 `RetryClass::Stall::cap()`（9）决定，不再单独计数。
-
-/// Max round re-issues after a FIRST-TOKEN timeout (model hasn't emitted ANY
-/// token within `first_token_timeout`). Each retry opens a FRESH connection and
-/// re-issues the same round (per-round accumulators reset on `continue`, so
-/// partial output is never double-pushed). After this budget the turn fails with
-/// the explicit "model unresponsive / high latency" terminal error. User-facing
-/// expectation: 180s wait × retry3 → "模型延迟过高,请稍后再试".
-const MAX_FIRST_TOKEN_RETRIES: u32 = 6;
+/// 统一阶梯重试的默认每轮上限（系统设置 / `[coding] first_token_timeout_retries`
+/// / 环境变量 `JEIKCODE_FIRST_TOKEN_RETRIES` 可覆盖）。作用于 `RetryEngine` 的
+/// 5 类阶梯重试（OPEN 瞬态 / 中途断流 / 空闲超时 / 首 token 超时 / 空响应）；
+/// 429 等待、溢出压缩、截断续写仍各自维护独立保险丝。
+/// 阶梯本身共 20 档，超过该值的配置会被 `RetryClass` 的阶梯长度截断。
+const DEFAULT_RETRY_ATTEMPTS: u32 = retry::MAX_RETRY_ATTEMPTS;
 
 /// Safety fuse: maximum consecutive `WaitAndRetry` rate-limit sleeps within a
 /// single turn before the kernel forces a `Pause` stop (RateLimited), regardless
@@ -776,9 +761,8 @@ const MAX_FIRST_TOKEN_RETRIES: u32 = 6;
 ///
 /// Worst-case in-turn blocking = `MAX_RATE_LIMIT_WAITS` × the host's per-wait cap
 /// (`jeikcode_kernel::hook::RATE_LIMIT_AUTO_WAIT_SECS`, 120s) = 5 × 120s = 10 min.
-/// Kept on the scale of the other per-turn fuses (`MAX_PROVIDER_RETRIES` = 3,
-/// `EMPTY_RESPONSE_MAX_RETRIES` = 5) rather than the old 20 (which permitted a
-/// 40-minute hang from a broken hook, far past the 300s `stream_timeout`).
+/// Independent of the unified per-round retry budget: 429 waits are bounded by
+/// the external window (not the backoff ladder).
 const MAX_RATE_LIMIT_WAITS: u32 = 5;
 
 /// The FIRST transient 429 of a turn that has NO host verdict and NO server
@@ -793,16 +777,8 @@ const MAX_RATE_LIMIT_WAITS: u32 = 5;
 /// is always honoured and surfaced.
 const SILENT_FIRST_RATE_LIMIT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How many times the agent loop re-issues a round after the provider returns a
-/// COMPLETELY EMPTY but otherwise-successful completion (a 200 with no text, no
-/// tool calls, no reasoning). This is a DISTINCT tier from `MAX_PROVIDER_RETRIES`
-/// (which only fires on a `retryable` OPEN/stream `Err`): an empty 200 opens fine
-/// and streams a clean `Done`, so it would otherwise be mistaken for the model
-/// choosing to stop. Confirmed transient on the jeikcode→DeepSeek path — the SAME
-/// request resent recovers — so it gets MORE attempts and a much SHORTER backoff
-/// than the generic error path (the empty body returns instantly; a long wait is
-/// pure latency). Mirrors v1's `EMPTY_RESPONSE_MAX_RETRIES`.
-const EMPTY_RESPONSE_MAX_RETRIES: u32 = 6;
+// EMPTY-RESPONSE 的预算由统一账本管理（`RetryClass::EmptyResponse`），
+// 上限与其它阶梯重试共用 `DEFAULT_RETRY_ATTEMPTS` / 系统设置。
 
 /// How many times a turn may auto-continue after the model's output was cut off at
 /// the token limit (`finish_reason=length`) with no tool call. A truncated response
@@ -2033,9 +2009,9 @@ pub struct Agent {
     /// LIVENESS: transport + three-phase content clocks. See [`TimeoutPolicy`].
     /// Content fields default `None` (unbounded) on the neutral kernel.
     timeouts: crate::timeouts::TimeoutPolicy,
-    /// Max re-issues after a first-token timeout (see
+    /// Max auto-retries per round for all ladder retry classes (see
     /// `AgentBuilder::first_token_timeout_retries`). Default
-    /// [`MAX_FIRST_TOKEN_RETRIES`].
+    /// [`DEFAULT_RETRY_ATTEMPTS`].
     first_token_retries: u32,
     /// LIVENESS: max time a mid-turn `rt.request(...)` round-trip waits for the
     /// driver's `Respond` before degrading to `Value::Null`. `None` (default) =
@@ -2257,7 +2233,7 @@ struct RunningAgent {
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     /// LIVENESS: three-phase content clocks + transport defaults.
     timeouts: crate::timeouts::TimeoutPolicy,
-    /// Max times a round is re-issued after a first-token timeout. Set by the
+    /// Max auto-retries per round for all ladder retry classes. Set by the
     /// specialization (config `[coding] first_token_timeout_retries` / env) and
     /// forwarded to the stream loop, replacing the old hard-coded constant.
     first_token_retries: u32,
@@ -4499,6 +4475,8 @@ impl RunningAgent {
         // 统一重试账本：OPEN / 流空闲 / 首 token / 空响应 / 中途断流共用同一条
         // 阶梯与同一个计数器（见 `crate::retry`）。一轮正常完成才回满。
         let mut retry_engine = RetryEngine::new();
+        // 系统设置控制的每轮最大重试次数；阶梯 5 类共享这一预算。
+        let retry_budget = self.first_token_retries.min(retry::MAX_RETRY_ATTEMPTS);
         // 本轮所有结构化系统通知的递增修订号与首次因果锚点缓存，保证同 event_id
         // 原地收敛、不在重试或恢复时飘到结尾。
         let mut notice_revisions: std::collections::HashMap<String, u32> =
@@ -5491,9 +5469,11 @@ impl RunningAgent {
                 Err(e) => {
                     // 统一重试：瞬时 OPEN 失败走阶梯，预算耗尽或不可重试则终态。
                     if retry::classify_open(&e) == RetryClass::OpenTransient {
-                        if let Some(step) =
-                            retry_engine.next(RetryClass::OpenTransient, &request_seed, None)
-                        {
+                        if let Some(step) = retry_engine.next(
+                            RetryClass::OpenTransient,
+                            &request_seed,
+                            Some(retry_budget),
+                        ) {
                             self.emit_retry_notice(
                                 convo,
                                 &turn_ctx,
@@ -5503,7 +5483,7 @@ impl RunningAgent {
                                 NoticeKind::Retry,
                                 i18n::format_agent_retry_drop_progress(
                                     step.number,
-                                    RetryClass::OpenTransient.cap(),
+                                    step.max,
                                     false,
                                 ),
                                 None,
@@ -5724,7 +5704,6 @@ impl RunningAgent {
                                     .phase_limit(crate::timeouts::StreamPhase::Ttft)
                                     .unwrap_or_default()
                                     .as_secs();
-                                let retry_budget = self.first_token_retries;
                                 if let Some(step) = retry_engine.next(
                                     RetryClass::FirstToken,
                                     &request_seed,
@@ -5740,7 +5719,7 @@ impl RunningAgent {
                                         i18n::format_agent_retry_first_token(
                                             first_token_secs,
                                             step.number,
-                                            retry_budget,
+                                            step.max,
                                         ),
                                         None,
                                     )
@@ -5761,7 +5740,7 @@ impl RunningAgent {
                                     break;
                                 }
                                 let msg = i18n::format_agent_model_high_latency_terminal(
-                                    retry_budget as u32,
+                                    retry_budget,
                                     first_token_secs,
                                 );
                                 // 若退避重发在零正文前仍然失败，回滚工具哨兵模式且绝不污染 `rejected_for`。
@@ -5794,9 +5773,11 @@ impl RunningAgent {
                                 self.finish_turn(convo, StopReason::Timeout, &turn_ctx).await;
                                 return;
                             }
-                            if let Some(step) =
-                                retry_engine.next(RetryClass::Stall, &request_seed, None)
-                            {
+                            if let Some(step) = retry_engine.next(
+                                RetryClass::Stall,
+                                &request_seed,
+                                Some(retry_budget),
+                            ) {
                                 self.emit_retry_notice(
                                     convo,
                                     &turn_ctx,
@@ -5806,7 +5787,7 @@ impl RunningAgent {
                                     NoticeKind::Timeout,
                                     i18n::format_agent_retry_stall_progress(
                                         step.number,
-                                        RetryClass::Stall.cap(),
+                                        step.max,
                                         false,
                                     ),
                                     None,
@@ -5877,9 +5858,11 @@ impl RunningAgent {
                             )
                             .await;
                         }
-                        if let Some(step) =
-                            retry_engine.next(RetryClass::Stall, &request_seed, None)
-                        {
+                        if let Some(step) = retry_engine.next(
+                            RetryClass::Stall,
+                            &request_seed,
+                            Some(retry_budget),
+                        ) {
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -5908,7 +5891,7 @@ impl RunningAgent {
                                 NoticeKind::Timeout,
                                 i18n::format_agent_retry_stall_progress(
                                     step.number,
-                                    RetryClass::Stall.cap(),
+                                    step.max,
                                     true,
                                 ),
                                 Some(assistant_message_id.clone()),
@@ -6608,9 +6591,11 @@ impl RunningAgent {
                                 )
                                 .await;
                             }
-                            if let Some(step) =
-                                retry_engine.next(RetryClass::StreamDrop, &request_seed, None)
-                            {
+                            if let Some(step) = retry_engine.next(
+                                RetryClass::StreamDrop,
+                                &request_seed,
+                                Some(retry_budget),
+                            ) {
                                 if saw_stream_content {
                                     Self::persist_partial_assistant(
                                         convo,
@@ -6641,7 +6626,7 @@ impl RunningAgent {
                                     NoticeKind::Retry,
                                     i18n::format_agent_retry_drop_progress(
                                         step.number,
-                                        RetryClass::StreamDrop.cap(),
+                                        step.max,
                                         saw_stream_content,
                                     ),
                                     content_anchor,
@@ -6834,32 +6819,18 @@ impl RunningAgent {
                         .await;
                     return;
                 }
-                if let Some(step) = retry_engine.next(
-                    RetryClass::EmptyResponse,
-                    &request_seed,
-                    Some(EMPTY_RESPONSE_MAX_RETRIES),
-                ) {
+                if let Some(step) =
+                    retry_engine.next(RetryClass::EmptyResponse, &request_seed, Some(retry_budget))
+                {
                     let wait = step.wait.as_secs();
                     // Distinguish a GARBLED response (adapter dropped unparseable chunks)
                     // from a truly EMPTY one — different upstream faults, different wording.
                     let notice = if thinking_only {
-                        i18n::format_agent_retry_thinking(
-                            step.number,
-                            EMPTY_RESPONSE_MAX_RETRIES,
-                            wait,
-                        )
+                        i18n::format_agent_retry_thinking(step.number, step.max, wait)
                     } else if saw_malformed {
-                        i18n::format_agent_retry_malformed(
-                            step.number,
-                            EMPTY_RESPONSE_MAX_RETRIES,
-                            wait,
-                        )
+                        i18n::format_agent_retry_malformed(step.number, step.max, wait)
                     } else {
-                        i18n::format_agent_retry_empty(
-                            step.number,
-                            EMPTY_RESPONSE_MAX_RETRIES,
-                            wait,
-                        )
+                        i18n::format_agent_retry_empty(step.number, step.max, wait)
                     };
                     self.emit_retry_notice(
                         convo,
@@ -6909,7 +6880,7 @@ impl RunningAgent {
                     thinking_only,
                     est_prompt,
                     self.provider.context_window(),
-                    EMPTY_RESPONSE_MAX_RETRIES,
+                    retry_budget,
                     over_window_warned,
                 );
                 // 若思考兼容重试退化为空完成并最终耗尽，回滚工具哨兵状态且绝不污染 `rejected_for`。
@@ -8482,9 +8453,9 @@ pub struct AgentBuilder {
     compaction_config: Option<crate::message::SharedCompactionConfig>,
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     timeouts: crate::timeouts::TimeoutPolicy,
-    /// Max re-issues after a first-token timeout before failing the turn.
-    /// Default [`MAX_FIRST_TOKEN_RETRIES`]; config `[coding]
-    /// first_token_timeout_retries` / env `JEIKCODE_FIRST_TOKEN_RETRIES`.
+    /// Max auto-retries per round before failing the turn (shared by all
+    /// ladder retry classes). Default [`DEFAULT_RETRY_ATTEMPTS`]; config
+    /// `[coding] first_token_timeout_retries` / env `JEIKCODE_FIRST_TOKEN_RETRIES`.
     first_token_retries: u32,
     request_timeout: Option<std::time::Duration>,
     chat_options: ChatOptions,
@@ -8545,7 +8516,7 @@ impl Default for AgentBuilder {
             // so a stalled provider cannot park a turn forever.
             timeouts: crate::timeouts::TimeoutPolicy::unbounded(),
             request_timeout: None,
-            first_token_retries: MAX_FIRST_TOKEN_RETRIES,
+            first_token_retries: DEFAULT_RETRY_ATTEMPTS,
             // NEUTRAL default: a no-opinion request (all None + ToolChoice::Auto).
             // The provider receives `ChatOptions::default()` unless a specialization
             // sets values via `AgentBuilder::chat_options`.
@@ -8733,10 +8704,10 @@ impl AgentBuilder {
         self.timeouts.ttft = if d.is_zero() { None } else { Some(d) };
         self
     }
-    /// Set how many times a round is re-issued after a first-token timeout
-    /// (before the turn fails with the "模型延迟过高,请稍后再试" terminal
-    /// error). Default [`MAX_FIRST_TOKEN_RETRIES`]. `0` disables the retry —
-    /// the first first-token timeout fails the turn immediately.
+    /// Set how many times a round is auto-retried across all ladder retry
+    /// classes (OPEN transient / stream drop / idle stall / first-token
+    /// timeout / empty response). Default [`DEFAULT_RETRY_ATTEMPTS`]. `0`
+    /// disables retries — the first failure fails the turn immediately.
     pub fn first_token_timeout_retries(mut self, n: u32) -> Self {
         self.first_token_retries = n;
         self

@@ -59,11 +59,11 @@ pub struct CodingConfig {
     /// (seconds). Env `JEIKCODE_CONNECT_TIMEOUT_SECS`. Default 10.
     pub connect_timeout_secs: u64,
     /// Wait for HTTP response headers (TTFB). Env `JEIKCODE_OPEN_TIMEOUT_SECS`.
-    /// Default 180. Does not cap a streaming body.
+    /// Default 240. Does not cap a streaming body.
     pub open_timeout_secs: u64,
     /// First business token (thinking / text / tool). `0` disables the arm.
     /// Env `JEIKCODE_TTFT_SECS` / `JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS`.
-    /// TOML alias `first_token_timeout_secs`. Default 180.
+    /// TOML alias `first_token_timeout_secs`. Default 240.
     #[serde(alias = "first_token_timeout_secs")]
     pub ttft_secs: u64,
     /// Phase transition / long-prepare timeout (giant tool calls or output switches).
@@ -72,8 +72,9 @@ pub struct CodingConfig {
     /// Sliding window between adjacent business tokens.
     /// Env `JEIKCODE_STREAMING_SECS` / `JEIKCODE_STREAM_TIMEOUT_SECS`. Default 360.
     pub streaming_sliding_secs: u64,
-    /// How many times the round is re-issued after a first-token timeout.
-    /// Env `JEIKCODE_FIRST_TOKEN_RETRIES` overrides. Default 6.
+    /// Max auto-retries per round across all ladder retry classes (transient
+    /// OPEN / stream drop / idle stall / first-token timeout / empty response).
+    /// Env `JEIKCODE_FIRST_TOKEN_RETRIES` overrides. Default 20.
     pub first_token_timeout_retries: u32,
     /// Auto-compaction trigger as a fraction of the model's watermark input budget.
     /// Stored as `f64` so decimals serialize cleanly in TOML (`0.9` vs `f32` drift).
@@ -649,11 +650,11 @@ impl Default for CodingConfig {
     fn default() -> Self {
         Self {
             connect_timeout_secs: 10,
-            open_timeout_secs: 180,
-            ttft_secs: 180,
+            open_timeout_secs: 240,
+            ttft_secs: 240,
             transition_secs: 360,
             streaming_sliding_secs: 360,
-            first_token_timeout_retries: 6,
+            first_token_timeout_retries: 20,
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
             compaction_strategy: CompactionStrategyMode::Precompute,
             precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,

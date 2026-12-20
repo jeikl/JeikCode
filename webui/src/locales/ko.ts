@@ -1783,7 +1783,7 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': '단계 전환 최대 시간 제한',
   'settings.procStreamTransitionDesc': '사고나 본문 이후 초대형 도구 호출 준비 등 단계 전환 시의 긴 대기 시간에 대응합니다',
   'settings.procStreamSlidingTitle': '스트리밍 유휴 슬라이딩 창',
-  'settings.procStreamRetriesTitle': '첫 토큰 시간 초과 재시도 횟수',
+  'settings.procStreamRetriesTitle': '라운드당 최대 재시도 횟수',
   'settings.procWebSearchProviderTitle': 'web_search 제공자',
   'settings.procWebSearchProviderDesc': '내장 web_search 도구가 사용하는 검색 엔진 백엔드',
   'settings.procWebSearchApiKeyTitle': 'API 키',

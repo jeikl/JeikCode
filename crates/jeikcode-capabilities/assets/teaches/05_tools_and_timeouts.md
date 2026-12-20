@@ -58,11 +58,11 @@ provider = "exa"                # 联网搜索后端："exa"（默认）或 "duc
 ```toml
 [coding]
 connect_timeout_secs = 10       # 模型通信与网页请求（web_fetch / web_search）共用的 TCP/TLS 建连超时
-open_timeout_secs = 180         # 等 HTTP 响应头（TTFB），不截断流式 body
-ttft_secs = 180                 # 首个思考/正文/工具 token（别名 first_token_timeout_secs）
+open_timeout_secs = 240         # 等 HTTP 响应头（TTFB），不截断流式 body
+ttft_secs = 240                 # 首个思考/正文/工具 token（别名 first_token_timeout_secs）
 transition_secs = 360           # 阶段切换与长准备最大超时（思考后/流式切换准备超大工具调用等）
 streaming_sliding_secs = 360    # 相邻业务 token 滑动窗口
-first_token_timeout_retries = 6 # 首 Token 超时后自动重试次数
+first_token_timeout_retries = 20 # 每轮最大自动重试次数（默认 20；0 禁用）
 compact_threshold = 0.88        # 自动大压缩水位比例（默认 0.88；>= 1.0 关闭按比例触发）
 ```
 

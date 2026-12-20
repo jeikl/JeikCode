@@ -1783,7 +1783,7 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': 'フェーズ切替最大タイムアウト',
   'settings.procStreamTransitionDesc': '思考や本文の後に行われる大規模ツール呼出し準備など、フェーズ切替時の長い待機に対応します',
   'settings.procStreamSlidingTitle': 'ストリーミング無通信ウィンドウ',
-  'settings.procStreamRetriesTitle': '初回タイムアウト自動リトライ',
+  'settings.procStreamRetriesTitle': 'ラウンドごとの最大リトライ回数',
   'settings.procWebSearchProviderTitle': 'web_search プロバイダー',
   'settings.procWebSearchProviderDesc': '組込み web_search ツールが使用する検索バックエンド',
   'settings.procWebSearchApiKeyTitle': 'API キー',

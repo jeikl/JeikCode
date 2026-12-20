@@ -1783,7 +1783,7 @@ export const de: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': 'Max. Phasenwechsel-Zeitlimit',
   'settings.procStreamTransitionDesc': 'Greift bei langer Vorbereitung und Phasenwechseln, etwa großen Werkzeugaufrufen nach Denken oder Text',
   'settings.procStreamSlidingTitle': 'Streaming-Inaktivitätsfenster',
-  'settings.procStreamRetriesTitle': 'Wiederholungen bei Erster-Token-Zeitlimit',
+  'settings.procStreamRetriesTitle': 'Maximale Wiederholungen pro Runde',
   'settings.procWebSearchProviderTitle': 'web_search-Anbieter',
   'settings.procWebSearchProviderDesc': 'Externe Suchmaschine für das integrierte Werkzeug web_search',
   'settings.procWebSearchApiKeyTitle': 'API-Schlüssel',

@@ -17,8 +17,14 @@ use std::time::Duration;
 
 use crate::stream::ProviderError;
 
-/// 统一退避阶梯（秒）：第 N 次重试前等待。非递减，累计 257 秒。
-pub const RETRY_LADDER_SECS: [u64; 9] = [0, 2, 5, 10, 15, 30, 45, 60, 90];
+/// 统一退避阶梯（秒）：第 N 次重试前等待。非递减，第 10 次起封顶 90 秒，
+/// 20 档累计 1247 秒。
+pub const RETRY_LADDER_SECS: [u64; 20] = [
+    0, 2, 5, 10, 15, 30, 45, 60, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
+];
+
+/// 单轮可消耗的最大重试次数（阶梯长度）。
+pub const MAX_RETRY_ATTEMPTS: u32 = RETRY_LADDER_SECS.len() as u32;
 
 /// 失败分类：只描述「哪一类故障」，不携带自己的次数/间隔。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +53,8 @@ impl RetryClass {
     /// 该类最多用到阶梯的第几格（0 = 不重试）。
     pub fn cap(self) -> u32 {
         match self {
-            Self::OpenTransient | Self::StreamDrop | Self::Stall => 9,
-            Self::FirstToken | Self::EmptyResponse => 6,
+            Self::OpenTransient | Self::StreamDrop | Self::Stall => MAX_RETRY_ATTEMPTS,
+            Self::FirstToken | Self::EmptyResponse => MAX_RETRY_ATTEMPTS,
             Self::RateLimited => 5,
             Self::Overflow => 3,
             Self::Truncated => 2,
@@ -126,6 +132,8 @@ pub fn classify_stream(err: &ProviderError) -> RetryClass {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryStep {
     pub number: u32,
+    /// 本次故障生效的上限（`cap_override` 与阶梯长度取小）。
+    pub max: u32,
     pub wait: Duration,
     pub incident_id: String,
     /// 本次故障的首次重试 —— 调用方只在此刻弹提示。
@@ -179,8 +187,8 @@ impl RetryEngine {
 
     /// 申请一次重试。预算耗尽返回 `None`（调用方走终态）。
     ///
-    /// `cap_override` 用于配置覆盖（例如首 token 重试次数由配置决定），
-    /// 仍然复用同一条阶梯。
+    /// `cap_override` 用于配置覆盖（系统设置里的每轮最大重试次数），
+    /// 仍然复用同一条阶梯，并统一受阶梯长度限制。
     pub fn next(
         &mut self,
         class: RetryClass,
@@ -211,6 +219,7 @@ impl RetryEngine {
             .unwrap_or_else(|| format!("{seed}:retry"));
         Some(RetryStep {
             number: self.attempts,
+            max: cap,
             wait: Duration::from_secs(RETRY_LADDER_SECS[index]),
             incident_id: incident,
             first: self.incident_attempts == 1,
@@ -233,7 +242,11 @@ mod tests {
 
     #[test]
     fn ladder_is_the_single_agreed_sequence() {
-        assert_eq!(RETRY_LADDER_SECS, [0, 2, 5, 10, 15, 30, 45, 60, 90]);
+        assert_eq!(
+            RETRY_LADDER_SECS,
+            [0, 2, 5, 10, 15, 30, 45, 60, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,]
+        );
+        assert_eq!(MAX_RETRY_ATTEMPTS, 20);
         assert!(
             RETRY_LADDER_SECS.windows(2).all(|w| w[0] <= w[1]),
             "阶梯必须非递减"
@@ -243,7 +256,7 @@ mod tests {
     #[test]
     fn engine_walks_the_shared_ladder_and_then_exhausts() {
         let mut engine = RetryEngine::new();
-        let waits: Vec<u64> = (0..9)
+        let waits: Vec<u64> = (0..RETRY_LADDER_SECS.len())
             .map(|_| {
                 engine
                     .next(RetryClass::StreamDrop, "m1", None)
@@ -254,7 +267,7 @@ mod tests {
             .collect();
         assert_eq!(waits, RETRY_LADDER_SECS.to_vec());
         assert!(engine.next(RetryClass::StreamDrop, "m1", None).is_none());
-        assert_eq!(engine.attempts(), 9);
+        assert_eq!(engine.attempts(), 20);
     }
 
     #[test]
@@ -289,6 +302,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.incident_id, "turn-1-r1:retry");
         assert_eq!(first.number, 1);
+        assert_eq!(first.max, 20);
         assert_eq!(engine.incident_attempts(), 1);
 
         // 重连产出新内容后关闭上一张故障卡，保留本轮总预算上限。
@@ -306,8 +320,8 @@ mod tests {
         assert_eq!(engine.incident_attempts(), 1);
         assert_eq!(engine.attempts(), 2);
 
-        // 预算上限仍按本轮累计 attempts 封顶（9 次），不会被 close_incident 无限续命。
-        for _ in 0..7 {
+        // 预算上限仍按本轮累计 attempts 封顶（20 次），不会被 close_incident 无限续命。
+        for _ in 0..18 {
             assert!(engine
                 .next(RetryClass::StreamDrop, "turn-1-r1", None)
                 .is_some());
@@ -320,11 +334,11 @@ mod tests {
     #[test]
     fn class_caps_use_the_same_ladder() {
         for (class, cap) in [
-            (RetryClass::OpenTransient, 9),
-            (RetryClass::StreamDrop, 9),
-            (RetryClass::Stall, 9),
-            (RetryClass::FirstToken, 6),
-            (RetryClass::EmptyResponse, 6),
+            (RetryClass::OpenTransient, 20),
+            (RetryClass::StreamDrop, 20),
+            (RetryClass::Stall, 20),
+            (RetryClass::FirstToken, 20),
+            (RetryClass::EmptyResponse, 20),
             (RetryClass::RateLimited, 5),
             (RetryClass::Overflow, 3),
             (RetryClass::Truncated, 2),
@@ -352,9 +366,9 @@ mod tests {
             assert!(engine.next(RetryClass::FirstToken, "s", Some(6)).is_some());
         }
         assert!(engine.next(RetryClass::FirstToken, "s", Some(6)).is_none());
-        // 配置给得再大也不能超过阶梯长度。
+        // 配置给得再大也不能超过阶梯长度（20）。
         let mut engine = RetryEngine::new();
-        for _ in 0..9 {
+        for _ in 0..20 {
             assert!(engine.next(RetryClass::FirstToken, "s", Some(99)).is_some());
         }
         assert!(engine.next(RetryClass::FirstToken, "s", Some(99)).is_none());

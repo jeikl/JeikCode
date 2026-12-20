@@ -133,9 +133,9 @@ pub struct CodingAgentConfig {
     /// Unified transport + three-phase content clocks (TTFT / transition / sliding).
     /// Resolved from `[coding]` + env by [`resolve_timeout_policy`].
     pub timeouts: jeikcode_kernel::timeouts::TimeoutPolicy,
-    /// How many times the round is re-issued after a first-token timeout.
+    /// Max auto-retries per round across all ladder retry classes.
     /// Config `[coding] first_token_timeout_retries`; env
-    /// `JEIKCODE_FIRST_TOKEN_RETRIES` wins. Default 6.
+    /// `JEIKCODE_FIRST_TOKEN_RETRIES` wins. Default 20.
     pub first_token_timeout_retries: u32,
     /// Liveness: max wait for a driver approval response before it degrades to deny.
     /// `Some(d)` ⇒ fail-closed after `d` — for HEADLESS / no-human drivers where a never-
@@ -330,7 +330,7 @@ pub struct CodingRuntimeConfig {
     pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     /// Unified transport + three-phase content clocks.
     pub timeouts: jeikcode_kernel::timeouts::TimeoutPolicy,
-    /// How many times the round is re-issued after a first-token timeout.
+    /// Max auto-retries per round across all ladder retry classes.
     pub first_token_timeout_retries: u32,
     pub subagent_config: Option<Arc<jeikcode_config::config::Config>>,
     /// When true, a `max_rounds` hit becomes an interactive continue/stop
@@ -891,7 +891,7 @@ impl CodingAgentConfig {
             working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir.into()),
             context_window: 128_000,
             timeouts: TimeoutPolicy::production(),
-            first_token_timeout_retries: 6,
+            first_token_timeout_retries: 20,
             request_timeout: Some(Duration::from_secs(300)),
             max_continuations: 50,
             round_cap_checkpoint: false,

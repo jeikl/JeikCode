@@ -1797,7 +1797,7 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'settings.procStreamTransitionTitle': 'Thời gian chờ chuyển pha tối đa',
   'settings.procStreamTransitionDesc': 'Dùng cho các pha chuẩn bị dài hoặc chuyển giai đoạn, như tạo lời gọi công cụ lớn sau suy luận hoặc nội dung',
   'settings.procStreamSlidingTitle': 'Cửa sổ trượt khi truyền luồng',
-  'settings.procStreamRetriesTitle': 'Số lần thử lại khi quá hạn token đầu',
+  'settings.procStreamRetriesTitle': 'Số lần thử lại tối đa mỗi vòng',
   'settings.procWebSearchProviderTitle': 'Nhà cung cấp web_search',
   'settings.procWebSearchProviderDesc': 'Chọn nhà cung cấp tìm kiếm cho công cụ web_search',
   'settings.procWebSearchApiKeyTitle': 'Khóa API',

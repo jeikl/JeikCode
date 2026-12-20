@@ -813,13 +813,13 @@ async fn empty_response_exhaustion_fails_visibly() {
     }
 
     assert_eq!(
-        retry_notices, 6,
-        "the dedicated budget is 6 visible retries"
+        retry_notices, 20,
+        "the unified per-round budget is 20 visible retries"
     );
     let calls = received.lock().unwrap().len();
     assert_eq!(
-        calls, 7,
-        "1 initial empty open + 6 retries = 7 chat_stream calls; got {calls}"
+        calls, 21,
+        "1 initial empty open + 20 retries = 21 chat_stream calls; got {calls}"
     );
     assert!(
         error_msg

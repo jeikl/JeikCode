@@ -124,10 +124,10 @@ async fn stream_timeout_reconnects_then_recovers() {
 
 // ── (1b) STREAM TIMEOUT → EXHAUST RETRIES → CLEAN-FAIL ───────────────────────
 //
-// PENDS FOREVER on every attempt. The kernel walks the unified ladder (9
+// PENDS FOREVER on every attempt. The kernel walks the unified ladder (20
 // attempts) then clean-fails: on_error + Error (mentions timeout) +
 // TurnComplete — never looping forever, never a bogus success. Virtual time
-// keeps the full 257s ladder instant.
+// keeps the full 1247s ladder instant.
 #[tokio::test(start_paused = true)]
 async fn stream_timeout_exhausts_retries_then_fails() {
     let reg = ToolRegistry::new();
@@ -145,8 +145,9 @@ async fn stream_timeout_exhausts_retries_then_fails() {
 
     handle.commands.send(send("go")).unwrap();
 
-    // Virtual time: the unified ladder (0+2+5+10+15+30+45+60+90s) auto-advances.
-    let (notices, error_msg, completed) = tokio::time::timeout(Duration::from_secs(600), async {
+    // Virtual time: the unified ladder (0+2+5+10+15+30+45+60+90×11 = 1247s)
+    // auto-advances.
+    let (notices, error_msg, completed) = tokio::time::timeout(Duration::from_secs(1800), async {
         let mut notices = 0;
         let mut error_msg: Option<String> = None;
         let mut completed = false;
@@ -175,7 +176,7 @@ async fn stream_timeout_exhausts_retries_then_fails() {
         completed,
         "after exhausting retries the turn must clean-fail with TurnComplete"
     );
-    assert_eq!(notices, 9, "每次重试都发一条进度（同一 id 原地更新）");
+    assert_eq!(notices, 20, "每次重试都发一条进度（同一 id 原地更新）");
     assert!(
         error_msg.as_deref().is_some_and(|m| m.contains("timeout")),
         "the exhausted timeout must surface as an Error mentioning 'timeout'; got {error_msg:?}"
@@ -498,7 +499,7 @@ async fn retry_incidents_settle_same_event_id_on_exhaustion_and_recovery() {
             _ => {}
         }
     }
-    assert_eq!(exhausted_events.len(), 10, "9 次活跃重试 + 1 次终态收口");
+    assert_eq!(exhausted_events.len(), 21, "20 次活跃重试 + 1 次终态收口");
     let first_id = exhausted_events[0].event_id.clone();
     assert!(
         exhausted_events.iter().all(|n| n.event_id == first_id),
@@ -507,7 +508,7 @@ async fn retry_incidents_settle_same_event_id_on_exhaustion_and_recovery() {
     let last = exhausted_events.last().unwrap();
     assert_eq!(last.status, NoticeStatus::Settled);
     assert_eq!(last.severity, NoticeSeverity::Error);
-    assert_eq!(last.revision, 10);
+    assert_eq!(last.revision, 21);
 
     // (2) 恢复成功：复用同一 event_id 收口为 Info / Settled。
     let mut handle2 = Agent::builder()

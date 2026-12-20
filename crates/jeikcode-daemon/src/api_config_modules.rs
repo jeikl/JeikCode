@@ -312,7 +312,7 @@ fn apply_runtime_patch_to_config(
             cfg.coding.streaming_sliding_secs = v.max(1);
         }
         if let Some(v) = coding.first_token_timeout_retries {
-            cfg.coding.first_token_timeout_retries = v.min(100);
+            cfg.coding.first_token_timeout_retries = v.min(20);
         }
     }
     if let Some(subagent) = patch.subagent {

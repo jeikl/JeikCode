@@ -434,8 +434,8 @@ async fn timeout_reason() {
     handle.commands.send(send("go")).unwrap();
 
     // Virtual time: a partial-response stall walks the unified ladder
-    // (0+2+5+10+15+30+45+60+90 = 257s) before clean-failing with Timeout.
-    let reason = tokio::time::timeout(Duration::from_secs(300), async {
+    // (0+2+5+10+15+30+45+60+90×11 = 1247s) before clean-failing with Timeout.
+    let reason = tokio::time::timeout(Duration::from_secs(1800), async {
         let mut reason: Option<StopReason> = None;
         while let Some(ev) = handle.events.recv().await {
             if let AgentEvent::TurnComplete { reason: r } = ev {

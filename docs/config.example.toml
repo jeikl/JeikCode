@@ -184,11 +184,11 @@ mode = "follow_system"
 # =============================================================================
 [coding]
 connect_timeout_secs = 10 # 模型通信、web_fetch 与 web_search 共用的 TCP/TLS 建连超时
-open_timeout_secs = 180
-ttft_secs = 180
+open_timeout_secs = 240
+ttft_secs = 240
 transition_secs = 360
 streaming_sliding_secs = 360
-first_token_timeout_retries = 6
+first_token_timeout_retries = 20 # 每轮最大自动重试次数（默认 20；0 禁用）
 # 当输入达到模型上下文预算的该比例时触发自动压缩（默认 0.88；可在 WebUI 设置或 /compact threshold 调整）。
 compact_threshold = 0.88
 

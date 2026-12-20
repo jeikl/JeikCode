@@ -1783,7 +1783,7 @@ export const es: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': 'Tiempo máximo de cambio de fase',
   'settings.procStreamTransitionDesc': 'Cubre preparaciones largas y cambios de fase, como llamadas de herramientas grandes tras pensamiento o texto',
   'settings.procStreamSlidingTitle': 'Ventana de inactividad del flujo',
-  'settings.procStreamRetriesTitle': 'Reintentos por tiempo límite del primer token',
+  'settings.procStreamRetriesTitle': 'Máximo de reintentos por ronda',
   'settings.procWebSearchProviderTitle': 'Proveedor de web_search',
   'settings.procWebSearchProviderDesc': 'Buscador externo usado por la herramienta integrada web_search',
   'settings.procWebSearchApiKeyTitle': 'Clave API',

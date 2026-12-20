@@ -368,11 +368,11 @@ export class MockSettingsStore {
     mcp_session_idle_ttl_secs: 600,
     coding: {
       connect_timeout_secs: 10,
-      open_timeout_secs: 180,
-      ttft_secs: 180,
+      open_timeout_secs: 240,
+      ttft_secs: 240,
       transition_secs: 360,
       streaming_sliding_secs: 360,
-      first_token_timeout_retries: 6,
+      first_token_timeout_retries: 20,
     },
     subagent: {
       max_rounds: 300,

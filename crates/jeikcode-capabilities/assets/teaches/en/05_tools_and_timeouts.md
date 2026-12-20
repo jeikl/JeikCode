@@ -58,11 +58,11 @@ provider = "exa"                # Web search backend: "exa" (default) or "duckdu
 ```toml
 [coding]
 connect_timeout_secs = 10       # Shared TCP/TLS connection timeout for model transport, web_fetch, and web_search
-open_timeout_secs = 180         # HTTP response header (TTFB) timeout; does not truncate streaming body
-ttft_secs = 180                 # Time to first thinking/content/tool token (alias first_token_timeout_secs)
+open_timeout_secs = 240         # HTTP response header (TTFB) timeout; does not truncate streaming body
+ttft_secs = 240                 # Time to first thinking/content/tool token (alias first_token_timeout_secs)
 transition_secs = 360           # Max timeout for phase transitions and long preparations (giant tool calls or next output)
 streaming_sliding_secs = 360    # Sliding window between consecutive content tokens
-first_token_timeout_retries = 6 # Automatic retry attempts upon first token timeout
+first_token_timeout_retries = 20 # Max auto-retry attempts per round (default 20; 0 disables)
 compact_threshold = 0.88        # Auto high-water compaction fraction (default 0.88; >= 1.0 disables fraction trigger)
 ```
 

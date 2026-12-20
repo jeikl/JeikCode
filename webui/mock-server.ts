@@ -3913,7 +3913,7 @@ export function mockApiPlugin(): Plugin {
                   Number.isFinite(body.coding.first_token_timeout_retries)
                 ) {
                   cur.coding.first_token_timeout_retries = Math.min(
-                    100,
+                    20,
                     Math.max(0, Math.round(body.coding.first_token_timeout_retries)),
                   );
                 }

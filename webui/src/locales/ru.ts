@@ -1783,7 +1783,7 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.procStreamTransitionTitle': 'Макс. таймаут смены фазы',
   'settings.procStreamTransitionDesc': 'Действует при длительной подготовке и смене фаз, например перед крупным вызовом инструмента после размышлений или текста',
   'settings.procStreamSlidingTitle': 'Окно ожидания потока',
-  'settings.procStreamRetriesTitle': 'Повторы при таймауте первого токена',
+  'settings.procStreamRetriesTitle': 'Максимум повторов за раунд',
   'settings.procWebSearchProviderTitle': 'Поставщик web_search',
   'settings.procWebSearchProviderDesc': 'Внешний поисковый движок, используемый встроенным инструментом web_search',
   'settings.procWebSearchApiKeyTitle': 'Ключ API',
