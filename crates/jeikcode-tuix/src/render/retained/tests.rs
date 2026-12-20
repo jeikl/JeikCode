@@ -6159,8 +6159,8 @@ fn retained_markdown_inline_styles_via_vterm() {
     );
     assert_eq!(
         code_cell.fg,
-        Some(Color::AnsiValue(141)),
-        "inline code cell must carry the reasoning-purple fallback fg: {:?}",
+        Some(Color::AnsiValue(115)),
+        "inline code cell must carry the jade-teal fallback fg: {:?}",
         code_cell
     );
 }

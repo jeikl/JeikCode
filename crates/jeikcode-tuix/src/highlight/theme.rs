@@ -109,18 +109,18 @@ pub fn md_heading_open() -> &'static str {
 /// Close heading: bold off + fg default (SGR 22;39). Theme-invariant.
 pub const MD_HEADING_CLOSE: &str = "\x1b[22;39m";
 
-/// Inline code — NOT bold. Bold + bright cyan made every `` `code` `` span in
-/// dense prose flare (and rendered harshly on terminals that don't soften
-/// bright cyan); weight is reserved for `**bold**`. Color alone marks it as
-/// code, calmly and consistently across terminals.
-/// `dark`: bright cyan (matches headings, minus the bold).
-/// `light`: standard magenta (SGR 35) — distinct from headings, readable on white.
+/// Inline code — NOT bold. Weight is reserved for `**bold**` prose, and color
+/// alone marks code spans calmly without purple/magenta glare. Uses a refined
+/// jade-teal distinct from amber reasoning, blue tools/headings, and green
+/// success.
+/// `dark`: soft jade (#7dd3c0 / xterm 115).
+/// `light`: deep teal (#0f766e / xterm 23), readable on white.
 pub fn md_inline_code_open() -> &'static str {
     match (is_light(), crate::render::theme::truecolor_enabled()) {
-        (true, true) => "\x1b[38;2;109;40;217m",
-        (true, false) => "\x1b[38;5;92m",
-        (false, true) => "\x1b[38;2;192;132;252m",
-        (false, false) => "\x1b[38;5;141m",
+        (true, true) => "\x1b[38;2;15;118;110m",
+        (true, false) => "\x1b[38;5;23m",
+        (false, true) => "\x1b[38;2;125;211;192m",
+        (false, false) => "\x1b[38;5;115m",
     }
 }
 
@@ -197,8 +197,8 @@ mod tests {
     }
 
     #[test]
-    fn dark_md_inline_code_is_reasoning_purple_not_bold() {
-        with_dark(|| assert_eq!(md_inline_code_open(), "\x1b[38;5;141m"));
+    fn dark_md_inline_code_is_jade_not_bold() {
+        with_dark(|| assert_eq!(md_inline_code_open(), "\x1b[38;5;115m"));
     }
 
     #[test]
@@ -212,8 +212,8 @@ mod tests {
     }
 
     #[test]
-    fn light_md_inline_code_is_deep_purple() {
-        with_light(|| assert_eq!(md_inline_code_open(), "\x1b[38;5;92m"));
+    fn light_md_inline_code_is_deep_teal() {
+        with_light(|| assert_eq!(md_inline_code_open(), "\x1b[38;5;23m"));
     }
 
     #[test]

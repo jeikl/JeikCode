@@ -1303,8 +1303,8 @@ fn render_inline(line: &str, caps: TerminalCaps) -> String {
                     inner.push(p);
                 }
                 if closed && !inner.is_empty() {
-                    // Bright cyan, NOT bold (SGR 96 — see `md_inline_code_open`).
-                    // Bold + bright cyan made every span flare in dense prose and
+                    // Jade/teal, NOT bold (see `md_inline_code_open`).
+                    // Bold made every span flare in dense prose and
                     // rendered harshly on terminals that don't soften bright cyan;
                     // color alone marks it as code, weight is reserved for **bold**
                     // prose. It's a 16-colour SGR interpreted by the terminal's own
