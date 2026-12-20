@@ -2399,6 +2399,42 @@ export function mergeOlderMessages<
 }
 
 /**
+ * 渲染窗口 ∪ 全量缓存中的「更早历史」。
+ *
+ * 折叠渲染后 `messagesRef` 只持有尾窗（窗口起点即 historyOffset），而 `messageCacheRef`
+ * 仍持有整张全量画布。把窗口写回缓存/提交 L2 时绝不能只用窗口覆盖缓存，否则更早历史被
+ * 静默截断；但也不能整张并集无条件复活窗口内的旧行——窗口内是权威（含删除/回溯/改写），
+ * 缓存只允许补**严格早于窗口头部**的行。
+ */
+export function unionOlderHistory<
+  T extends { id?: string; sourceIndex?: number; seq?: number; role?: string; parts?: MsgPart[]; ts?: number },
+>(
+  windowRows: T[],
+  cached: T[] | null | undefined,
+): T[] {
+  if (!Array.isArray(windowRows) || windowRows.length === 0) {
+    return Array.isArray(cached) && cached.length > 0 ? cached : (windowRows ?? []);
+  }
+  if (!Array.isArray(cached) || cached.length === 0 || cached === windowRows) return windowRows;
+  let head: number | null = null;
+  for (const row of windowRows) {
+    const idx = row?.sourceIndex;
+    if (typeof idx !== 'number' || !Number.isFinite(idx)) continue;
+    if (head === null || idx < head) head = idx;
+  }
+  // 窗口没有任何绝对下标（全新本地画布）：无法判定什么是“更早”，保持窗口原样。
+  if (head === null) return windowRows;
+  const older: T[] = [];
+  for (const row of cached) {
+    const idx = row?.sourceIndex;
+    if (typeof idx !== 'number' || !Number.isFinite(idx)) continue;
+    if (idx < head) older.push(row);
+  }
+  if (older.length === 0) return windowRows;
+  return mergeOlderMessages(windowRows, older);
+}
+
+/**
  * 无下标行的流式身份：角色 + 工具调用序列 + 文本/思考拼接。
  *
  * 没有 `id`、也没有绝对下标的行只可能是「尚未落盘」或「旧缓存」。同一条直播行在

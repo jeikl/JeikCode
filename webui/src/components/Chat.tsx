@@ -177,6 +177,7 @@ import { isCanvasEventAction, reduceCanvasEvent, type CanvasEventAction } from '
 import type { CanvasRecord as Message } from '../lib/canvas/records';
 import { beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForSessionOrigin } from '../lib/modeSwitch';
 import { buildTurnNavItems, buildTurnNavItemsFromOutline, canLoadOlder, compactTurnNavText, computeEffectiveHasOlder, filterTurnNavItems, fullerOutline, hasOlderVisibleMessages, historyCursorFor, mergeServerWithLocalOutline, remainingUnloadedTurns, removeOutlineRowsById, resolveActiveTurnId, turnNavId, turnNavScrollTop, visibleOlderRemainingCount } from '../lib/turnNav';
+import { foldCanvasTailWindow, snapOlderPageStart } from '../lib/canvasTailWindow';
 import { randomUUID } from '../lib/randomId';
 import {
   dispatchSystemNotification,
@@ -452,6 +453,7 @@ import {
   paintUserMessage,
   placeRecoveredTurnUsers,
   mergeOlderMessages,
+  unionOlderHistory,
   cachedHeadIsContiguous,
   resolveHistoryOffset,
   stampUserClientInputId,
@@ -922,7 +924,7 @@ export function Chat({
     const stamped = stampLastAssistantElapsed(messagesRef.current, totalElapsed, now, { overwrite: true });
     messagesRef.current = stamped;
     if (targetId) {
-      messageCacheRef.current.set(targetId, stamped);
+      messageCacheRef.current.set(targetId, unionOlderHistory(stamped, messageCacheRef.current.get(targetId)));
     }
     setMessages({ type: 'replace', rows: stamped });
   }
@@ -3200,7 +3202,8 @@ export function Chat({
     if (!settled.archive) return;
     const next = placeArchivedTodos(messagesRef.current, settled.archive, doc?.revision ?? null);
     messagesRef.current = next;
-    messageCacheRef.current.set(sid, next);
+    // 折叠渲染时 messagesRef 只是窗口：补回缓存里更早的历史，不能整张覆盖。
+    messageCacheRef.current.set(sid, unionOlderHistory(next, messageCacheRef.current.get(sid)));
     writeLiveTodo(sid, settled.next);
     // 归档会把 todo 面板从输入区搬进正文：高度变化必须走阅读锚点事务，
     // 否则浏览器按像素保留 scrollTop，滚动条会自己跳到中间。
@@ -4156,7 +4159,7 @@ export function Chat({
     if (withIndex.length === 0) return;
     const placed = placeRecoveredTurnUsers(base, withIndex, accepted.before);
     if (placed === base) return;
-    messageCacheRef.current.set(sessionId, placed);
+    messageCacheRef.current.set(sessionId, unionOlderHistory(placed, messageCacheRef.current.get(sessionId)));
     if (activeIdRef.current === sessionId) {
       messagesRef.current = placed;
       setMessages({ type: 'replace', rows: placed });
@@ -4807,6 +4810,65 @@ export function Chat({
     }
   }
 
+  /**
+   * 把全量画布折成默认尾窗（对齐后端 `tail=N` 的轮次边界规则）。
+   *
+   * 缓存（L1/L2）始终保留全量历史；切回会话时只把「最近一窗」送进渲染，
+   * 窗口起点同步写回分页游标；向上展开时由 `loadOlderMessages` 直接从缓存切片补齐。
+   */
+  function foldCachedCanvasForRender(
+    sid: string,
+    full: Message[],
+    outline?: SessionTurnOutline[] | null,
+  ): { rows: Message[]; offset: number; hasOlder: boolean; folded: boolean } {
+    const turns = outline && outline.length > 0
+      ? outline
+      : (turnOutlineBySessionRef.current.get(sid) ?? []);
+    const folded = foldCanvasTailWindow(full, HISTORY_PAGE, { turns });
+    const firstTurnIdx = turns[0]?.index ?? 0;
+    const hasOlder = folded.folded || hasOlderVisibleMessages({
+      offset: folded.offset,
+      firstTurnIndex: firstTurnIdx,
+      canvasHasFirstTurn: folded.rows.some(
+        (m) => typeof m.sourceIndex === 'number' && m.sourceIndex <= firstTurnIdx,
+      ),
+      oldestSeq: folded.rows[0]?.seq,
+    });
+    return { rows: folded.rows, offset: folded.offset, hasOlder, folded: folded.folded };
+  }
+
+  /**
+   * 活动画布（渲染窗口）→ L1 全量缓存：窗口内以渲染层为权威（含删除/回溯/改写），
+   * 只从缓存补回严格早于窗口头部的历史。折叠渲染后 `messagesRef` 只剩尾窗，
+   * 直接 `set(sid, messagesRef.current)` 会把缓存截断成窗口，统一走这里。
+   */
+  function cacheActiveCanvasPreservingOlder(sid: string): Message[] {
+    const cached = messageCacheRef.current.get(sid);
+    const next = unionOlderHistory(messagesRef.current, cached);
+    if (next !== cached) messageCacheRef.current.set(sid, next);
+    return next;
+  }
+
+  /**
+   * 回溯/截断后的缓存合成：窗口内以截断后的窗口为准，缓存只保留严格早于截断点的历史。
+   * 窗口被截空时（截在窗口头部提问上）用截断点绝对下标取缓存里的更早部分。
+   */
+  function unionAfterTruncate(
+    sid: string,
+    windowAfter: Message[],
+    cutAbsIndex?: number,
+  ): Message[] {
+    if (windowAfter.length > 0) return unionOlderHistory(windowAfter, messageCacheRef.current.get(sid));
+    const cached = messageCacheRef.current.get(sid);
+    if (!Array.isArray(cached) || cached.length === 0) return windowAfter;
+    if (typeof cutAbsIndex === 'number' && Number.isFinite(cutAbsIndex)) {
+      return cached.filter(
+        (m) => typeof m.sourceIndex === 'number' && Number.isFinite(m.sourceIndex) && m.sourceIndex < cutAbsIndex,
+      );
+    }
+    return [];
+  }
+
   /** 记录某会话已见过的最大 revision（只许前进）。 */
   function noteCacheRevision(sid: string | null | undefined, revision?: number | null) {
     if (!sid || typeof revision !== 'number' || !Number.isFinite(revision)) return;
@@ -4833,9 +4895,13 @@ export function Chat({
     },
     todoEpochAtPull?: number,
   ): { messages: Message[]; keptUnpersistedTail: boolean } {
-    const canvas = activeIdRef.current === sid
-      ? messagesRef.current
-      : (messageCacheRef.current.get(sid) ?? []);
+    const cachedCanvas = messageCacheRef.current.get(sid);
+    const activeWindow = activeIdRef.current === sid ? messagesRef.current : undefined;
+    // 折叠渲染后 messagesRef 只剩渲染窗口：合并基准必须是「窗口 ∪ L1 全量缓存」，
+    // 否则磁盘尾部对账会把整张全量缓存截断成窗口。
+    const canvas = activeWindow
+      ? unionOlderHistory(activeWindow, cachedCanvas)
+      : (cachedCanvas ?? []);
     // 关键根因防线：若版本发生跃迁（离开期间在别处执行了编辑/删除/回溯/分支截断），
     // 或者当前画布与磁盘切片之间存在因果断层（例如画布停在开场白 a，而磁盘切片从 222 开始），
     // 本地旧历史必须作废，绝不能把已删除/已回溯的旧消息重新拼回！直接以磁盘权威切片为基准！
@@ -4884,12 +4950,18 @@ export function Chat({
     // 对账可能把画布裁回尾部窗口：游标必须随之归位，否则更早的提问会变成死链。
     resyncHistoryCursor(sid, clean, meta.turns);
     if (activeIdRef.current === sid) {
-      messagesRef.current = clean;
+      // 对账后渲染层仍只拿默认折叠尾窗（对齐后端 tail=N）；全量留在 clean 与 L1/L2。
+      const renderWindow = foldCachedCanvasForRender(sid, clean, mergedTurnsForCatchUp);
+      messagesRef.current = renderWindow.rows;
       // 磁盘对账会整表替换画布：锚定阅读位置，避免终态时滚动条跳走。
       timelineFollowRef.current?.beginSwap();
       commitActiveTodosIntoLastAssistant();
-      setMessages({ type: 'replace', rows: clean });
+      setMessages({ type: 'replace', rows: renderWindow.rows });
       timelineFollowRef.current?.endSwap();
+      historyOffsetRef.current = renderWindow.offset;
+      setHasOlder(renderWindow.hasOlder);
+      historyOffsetBySessionRef.current.set(sid, renderWindow.offset);
+      hasOlderBySessionRef.current.set(sid, renderWindow.hasOlder);
       if (meta.turns && meta.turns.length > 0) {
         // Even on a causal gap, the disk outline may be a tail window that
         // predates the current pending steer. Merge unconditionally: identity
@@ -5192,7 +5264,7 @@ export function Chat({
         if (stillActive === null || stillActive) return;
         {
           transitionChatRecovery({ type: 'authoritative_terminal' });
-          const loadedDone = messagesRef.current;
+          const loadedDone = unionOlderHistory(messagesRef.current, messageCacheRef.current.get(loadId));
           messageCacheRef.current.set(loadId, loadedDone);
           commitActiveTodosIntoLastAssistant();
           // 回空闲态重新待机,让下一个 API turn 仍能被推到(watch 中途死掉时
@@ -6209,7 +6281,8 @@ export function Chat({
             cached = stampLastAssistantElapsed(cached, Date.now() - turnStartedAtRef.current, undefined, { overwrite: true });
           }
         }
-        messageCacheRef.current.set(prevId, cached);
+        // 折叠渲染时 leavingMessages 只是窗口：补回 L1 里更早的历史，绝不把全量缓存截断成窗口。
+        messageCacheRef.current.set(prevId, unionOlderHistory(cached, messageCacheRef.current.get(prevId)));
       } else if (prevId) {
         if (turnStartedAtRef.current != null) {
           turnStartedAtBySessionRef.current.set(prevId, turnStartedAtRef.current);
@@ -6432,12 +6505,21 @@ export function Chat({
         sessionId ? activeTodosBySessionRef.current.get(sessionId) ?? null : null,
       );
       timelineFollow.reset();
-      if (cached && cached.length > 0) {
+      // 切回会话一律回到默认折叠尾窗（对齐后端 tail=N 的轮次边界）：
+      // L1/L2 仍保留全量画布，只把最近一窗送进渲染，避免每次切回重画整张 DOM。
+      const cachedWindow = cached && cached.length > 0
+        ? foldCachedCanvasForRender(
+            sessionId || '',
+            cached,
+            sessionId ? turnOutlineBySessionRef.current.get(sessionId) : undefined,
+          )
+        : null;
+      if (cached && cachedWindow) {
         const cleanCached = cached;
         if (sessionId) messageCacheRef.current.set(sessionId, cleanCached);
 
-        messagesRef.current = cleanCached;
-        setMessages({ type: 'replace', rows: cleanCached });
+        messagesRef.current = cachedWindow.rows;
+        setMessages({ type: 'replace', rows: cachedWindow.rows });
         canvasReadySessionIdRef.current = sessionId;
         flushPreMountStreamBuffer(sessionId);
         pinTimelineToBottom();
@@ -6474,23 +6556,32 @@ export function Chat({
       setTurnNavQuery('');
       setActiveTurnId(null);
       turnNavPinUntilRef.current = 0;
-      const cachedOffset = sessionId ? (historyOffsetBySessionRef.current.get(sessionId) ?? 0) : 0;
+      const cachedOffset = cachedWindow
+        ? cachedWindow.offset
+        : sessionId ? (historyOffsetBySessionRef.current.get(sessionId) ?? 0) : 0;
       const cachedTotal = sessionId ? (historyTotalBySessionRef.current.get(sessionId) ?? 0) : 0;
       const cachedOutline = sessionId ? turnOutlineBySessionRef.current.get(sessionId) : undefined;
       const firstTurnIdx = cachedOutline?.[0]?.index ?? 0;
-      const cachedHasOlder = sessionId
-        ? hasOlderVisibleMessages({
-            offset: cachedOffset,
-            firstTurnIndex: firstTurnIdx,
-            canvasHasFirstTurn: cached?.some((m) => typeof m.sourceIndex === 'number' && m.sourceIndex <= firstTurnIdx),
-            // 身份优先：优先用画布首行的 seq 对账，而不是缓存里粘着的 hasOlder。
-            oldestSeq: cached?.[0]?.seq,
-          })
-        : false;
+      const cachedHasOlder = cachedWindow
+        ? cachedWindow.hasOlder
+        : sessionId
+          ? hasOlderVisibleMessages({
+              offset: cachedOffset,
+              firstTurnIndex: firstTurnIdx,
+              canvasHasFirstTurn: cached?.some((m) => typeof m.sourceIndex === 'number' && m.sourceIndex <= firstTurnIdx),
+              // 身份优先：优先用画布首行的 seq 对账，而不是缓存里粘着的 hasOlder。
+              oldestSeq: cached?.[0]?.seq,
+            })
+          : false;
       setHasOlder(cachedHasOlder);
       setLoadingOlder(false);
       historyOffsetRef.current = cachedOffset;
       historyTotalRef.current = cachedTotal;
+      if (sessionId && cachedWindow) {
+        // 折叠后游标必须指向渲染窗口头部，否则「加载更早」入口与分页对齐会错位。
+        historyOffsetBySessionRef.current.set(sessionId, cachedOffset);
+        hasOlderBySessionRef.current.set(sessionId, cachedHasOlder);
+      }
       pendingJumpIdRef.current = null;
       const nextOutline = fullerOutline(
         cachedOutline,
@@ -6543,8 +6634,16 @@ export function Chat({
       const cleanCached = cached;
       messageCacheRef.current.set(sessionId, cleanCached);
 
-      messagesRef.current = cleanCached;
-      setMessages({ type: 'replace', rows: cleanCached });
+      const cachedTurns = turnOutlineBySessionRef.current.get(sessionId);
+      if (cachedTurns && cachedTurns.length > 0) {
+        setTurnOutline(cachedTurns);
+      }
+      // 切回一律恢复默认折叠尾窗：全量画布留在 L1，只把最近一窗（对齐后端
+      // tail=N 轮次边界）送进渲染；向上展开由 loadOlderMessages 从缓存切片补齐。
+      const cachedWindow = foldCachedCanvasForRender(sessionId, cleanCached, cachedTurns);
+
+      messagesRef.current = cachedWindow.rows;
+      setMessages({ type: 'replace', rows: cachedWindow.rows });
       canvasReadySessionIdRef.current = sessionId;
       flushPreMountStreamBuffer(sessionId);
       if (scrollRef.current) {
@@ -6552,18 +6651,12 @@ export function Chat({
       }
       timelineFollow.jump();
 
-      const cachedTurns = turnOutlineBySessionRef.current.get(sessionId);
-      if (cachedTurns && cachedTurns.length > 0) {
-        setTurnOutline(cachedTurns);
-      }
-      const firstTurnIdx = cachedTurns?.[0]?.index ?? 0;
-
-      const savedOffset = historyOffsetBySessionRef.current.get(sessionId) ?? 0;
+      const savedOffset = cachedWindow.offset;
       const savedTotal = historyTotalBySessionRef.current.get(sessionId) ?? 0;
       const savedHasOlder =
-        hasOlderVisibleMessages({ offset: savedOffset, firstTurnIndex: firstTurnIdx, canvasHasFirstTurn: cached?.some((m) => typeof m.sourceIndex === 'number' && m.sourceIndex <= firstTurnIdx) }) ||
+        cachedWindow.hasOlder ||
         (hasOlderBySessionRef.current.get(sessionId) === true) ||
-        (activeSession?.id === sessionId && (activeSession.message_count ?? 0) > cached.length);
+        (activeSession?.id === sessionId && (activeSession.message_count ?? 0) > cleanCached.length);
       historyOffsetRef.current = savedOffset;
       historyTotalRef.current = savedTotal;
       setHasOlder(savedHasOlder);
@@ -6669,21 +6762,28 @@ export function Chat({
             if (!messageCacheRef.current.has(earlySid)) {
               const clean = idb.messages;
               messageCacheRef.current.set(earlySid, clean);
-              messagesRef.current = clean;
-              setMessages({ type: 'replace', rows: clean });
+              const earlyOutline = idb.turns && idb.turns.length > 0
+                ? fullerOutline(idb.turns, turnOutlineBySessionRef.current.get(earlySid))
+                : (turnOutlineBySessionRef.current.get(earlySid) ?? []);
+              // L2 里存的是全量画布：首屏同样只渲染默认折叠尾窗（对齐后端 tail=N）。
+              const earlyWindow = foldCachedCanvasForRender(earlySid, clean, earlyOutline);
+              messagesRef.current = earlyWindow.rows;
+              setMessages({ type: 'replace', rows: earlyWindow.rows });
               setLoading(false);
               noteCacheRevision(earlySid, idb.revision);
               if (idb.projectHash) {
                 projectHashBySessionRef.current.set(earlySid, idb.projectHash);
               }
-              if (idb.turns && idb.turns.length > 0) {
-                const nextOutline = fullerOutline(
-                  idb.turns,
-                  turnOutlineBySessionRef.current.get(earlySid),
-                );
-                turnOutlineBySessionRef.current.set(earlySid, nextOutline);
-                setTurnOutline(nextOutline);
+              if (earlyOutline.length > 0) {
+                turnOutlineBySessionRef.current.set(earlySid, earlyOutline);
+                setTurnOutline(earlyOutline);
               }
+              historyOffsetRef.current = earlyWindow.offset;
+              historyTotalRef.current = idb.historyTotal ?? clean.length;
+              setHasOlder(earlyWindow.hasOlder);
+              historyOffsetBySessionRef.current.set(earlySid, earlyWindow.offset);
+              historyTotalBySessionRef.current.set(earlySid, idb.historyTotal ?? clean.length);
+              hasOlderBySessionRef.current.set(earlySid, earlyWindow.hasOlder);
               if (scrollRef.current) {
                 scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
               }
@@ -6710,11 +6810,17 @@ export function Chat({
           typeof cursorSeq === 'number' &&
           idb.lastSeq < cursorSeq;
         if (idb && !cacheSeqBehind && idb.messages.length > 0 && activeIdRef.current === loadId && sessionGenerationRef.current === loadGeneration) {
+          const cachedTurns = stripUnbackedProvisionalTurns(idb.turns, idb.messages) ?? [];
+          const idbOutline = cachedTurns.length > 0
+            ? fullerOutline(cachedTurns, turnOutlineBySessionRef.current.get(loadId))
+            : (turnOutlineBySessionRef.current.get(loadId) ?? []);
+          // L2 保存的是全量画布：首屏同样只渲染默认折叠尾窗（对齐后端 tail=N）。
+          const idbWindow = foldCachedCanvasForRender(loadId, idb.messages, idbOutline);
           if (!messageCacheRef.current.has(loadId)) {
             const cleanIdbMessages = idb.messages;
             messageCacheRef.current.set(loadId, cleanIdbMessages);
-            messagesRef.current = cleanIdbMessages;
-            setMessages({ type: 'replace', rows: cleanIdbMessages });
+            messagesRef.current = idbWindow.rows;
+            setMessages({ type: 'replace', rows: idbWindow.rows });
             setLoading(false);
             noteCacheRevision(loadId, idb.revision);
             if (scrollRef.current) {
@@ -6722,27 +6828,20 @@ export function Chat({
             }
             timelineFollow.jump();
           }
-          const cachedTurns = stripUnbackedProvisionalTurns(idb.turns, idb.messages) ?? [];
           if (cachedTurns.length > 0) {
-            const nextOutline = fullerOutline(
-              cachedTurns,
-              turnOutlineBySessionRef.current.get(loadId),
-            );
+            const nextOutline = idbOutline;
             turnOutlineRef.current = nextOutline;
             turnOutlineBySessionRef.current.set(loadId, nextOutline);
             setTurnOutline(nextOutline);
           }
-          if (idb.historyOffset !== undefined) {
-            const diskOffset = idb.historyOffset;
-            const diskTotal = idb.historyTotal ?? (idb.messages.length + diskOffset);
-            const firstTurnIdx = idb.turns?.[0]?.index ?? 0;
-            const olderExists = hasOlderVisibleMessages({ offset: diskOffset, firstTurnIndex: firstTurnIdx });
-            historyOffsetRef.current = diskOffset;
+          if (idb.historyOffset !== undefined || idbWindow.folded) {
+            const diskTotal = idb.historyTotal ?? (idb.messages.length + (idb.historyOffset ?? 0));
+            historyOffsetRef.current = idbWindow.offset;
             historyTotalRef.current = diskTotal;
-            setHasOlder(olderExists);
-            historyOffsetBySessionRef.current.set(loadId, diskOffset);
+            setHasOlder(idbWindow.hasOlder);
+            historyOffsetBySessionRef.current.set(loadId, idbWindow.offset);
             historyTotalBySessionRef.current.set(loadId, diskTotal);
-            hasOlderBySessionRef.current.set(loadId, olderExists);
+            hasOlderBySessionRef.current.set(loadId, idbWindow.hasOlder);
           }
           // 缓存里的待办只能做「服务端快照尚未到达」的首屏垫底。
           // 关键：绝不能把 cachedTodoRevision 写进 todoStampBySessionRef —— 那个 map
@@ -7016,6 +7115,21 @@ export function Chat({
             let displayMessages: Message[] = canUseCache ? currentCached! : loaded;
 
             if (canUseCache) {
+              // 缓存分支里 displayMessages 是全量合并后的画布；渲染层只上默认折叠尾窗，
+              // 全量仍留在 L1/L2，向上展开从缓存切片补齐。
+              const applyRenderWindow = (full: Message[]) => {
+                const renderWindow = foldCachedCanvasForRender(
+                  loadId,
+                  full,
+                  turnOutlineBySessionRef.current.get(loadId),
+                );
+                messagesRef.current = renderWindow.rows;
+                setMessages({ type: 'replace', rows: renderWindow.rows });
+                historyOffsetRef.current = renderWindow.offset;
+                setHasOlder(renderWindow.hasOlder);
+                historyOffsetBySessionRef.current.set(loadId, renderWindow.offset);
+                hasOlderBySessionRef.current.set(loadId, renderWindow.hasOlder);
+              };
               // A finished session's disk tail is authoritative. ALWAYS splice it
               // into the cached head when the server says idle: the cache may be
               // a complete answer from an earlier visit, yet miss every turn that
@@ -7028,18 +7142,16 @@ export function Chat({
                 // 不会先 splice，避免当前提问被窗口判断丢掉、只剩上一轮和孤立回答。
                 const rescued = mergeAuthoritativeTail(loaded, currentCached!, diskOffset);
                 displayMessages = rescued;
-                messagesRef.current = displayMessages;
                 messageCacheRef.current.set(loadId, displayMessages);
-                setMessages({ type: 'replace', rows: displayMessages });
+                applyRenderWindow(displayMessages);
               } else {
                 // 运行中：缓存可能停在很久以前（离开期间 B 又跑完了多个回合，其中还包括
                 // 限流/断链等异常后的重试）。此时绝不能“只用缓存”—— 磁盘尾部必须增量并入，
                 // 否则回来后只剩当前正在渲染的尾巴，中间整段消失。
                 // 缓存里未落盘的当前回合行由 `mergeAuthoritativeTail` 以 overlay tail 保留。
                 displayMessages = mergeAuthoritativeTail(loaded, currentCached!, diskOffset);
-                messagesRef.current = displayMessages;
                 messageCacheRef.current.set(loadId, displayMessages);
-                setMessages({ type: 'replace', rows: displayMessages });
+                applyRenderWindow(displayMessages);
                 // Never resurrect a stream cursor from L2: it belongs to a previous
                 // page document and may sit ahead of a partially flushed canvas.
                 // A new document must replay from the server and dedupe by identity;
@@ -7085,7 +7197,7 @@ export function Chat({
                 todoRevision: sessionResult.value.todos_revision ?? 0,
                 turns: turnOutlineBySessionRef.current.get(loadId) ?? sessionResult.value.turns,
                 tokenUsage: sessionResult.value.token_usage,
-                historyOffset: effectiveOffset,
+                historyOffset: historyOffsetRef.current,
                 historyTotal: totalOnDisk,
                 revision: sessionResult.value.revision,
               });
@@ -8329,7 +8441,7 @@ export function Chat({
     });
     const currentSid = sessionId ?? activeIdRef.current;
     if (currentSid) {
-      messageCacheRef.current.set(currentSid, messagesRef.current);
+      cacheActiveCanvasPreservingOlder(currentSid);
       scheduleCanvasCacheSave();
     }
   }
@@ -9558,12 +9670,13 @@ export function Chat({
         follow?.endSwap();
         const normalizedNext = messagesRef.current;
         if (sid) {
-          messageCacheRef.current.set(sid, normalizedNext);
+          const cachedNext = unionOlderHistory(normalizedNext, messageCacheRef.current.get(sid));
+          messageCacheRef.current.set(sid, cachedNext);
           const ph = activeSession?.project_hash || projectHashBySessionRef.current.get(sid) || viewedProjectHashRef.current || '';
           if (ph) {
             const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(sid) ?? []);
             commitCanvasCache(ph, sid, {
-              messages: normalizedNext,
+              messages: cachedNext,
               todos: activeTodosRef.current,
               turns: currentOutline,
               tokenUsage: cachedTokenUsageFor(sid),
@@ -9791,23 +9904,45 @@ export function Chat({
     try {
       const reqOffset = Math.max(0, Math.min(index, prevOffset));
       const reqLimit = Math.max(HISTORY_PAGE, prevOffset - reqOffset);
-      const detail = opts?.recordId && index >= prevOffset
-        ? await pullSession({ projectHash, sessionId: sid, mode: 'jump', around: opts.recordId })
-        : await pullSession({
-            projectHash,
-            sessionId: sid,
-            mode: 'older',
-            offset: reqOffset,
-            limit: reqLimit,
-          });
-      if (
-        activeIdRef.current !== sid ||
-        sessionGenerationRef.current !== generation
-      ) return false;
-      const older = sessionMessagesToDisplay(detail.messages, detail.offset ?? reqOffset);
-      const newOffset = detail.offset ?? reqOffset;
-      const newTotal = detail.message_count ?? historyTotalRef.current;
-      const firstTurnIdx = detail.turns?.[0]?.index ?? (turnOutlineRef.current[0]?.index ?? 0);
+      // 有全量缓存时直接切出缓存里的 [目标..窗口起点) 区间，不请求后端；
+      // 起点与后端 offset+limit 分页同一边界规则（回退到轮次提问起点）。
+      let older: Message[] | null = null;
+      let newOffset = reqOffset;
+      let newTotal = historyTotalRef.current;
+      let detailTurns: SessionTurnOutline[] | null = null;
+      let detailRevision: number | undefined;
+      const cachedFull = messageCacheRef.current.get(sid);
+      if (cachedFull && cachedFull.length > 0) {
+        const snapped = snapOlderPageStart(cachedFull, reqOffset, { turns: turnOutlineRef.current });
+        const fromCache = cachedFull.filter(
+          (m) => typeof m.sourceIndex === 'number' && m.sourceIndex >= snapped && m.sourceIndex < prevOffset,
+        );
+        if (fromCache.length > 0) {
+          older = fromCache;
+          newOffset = Math.min(...fromCache.map((m) => m.sourceIndex!));
+        }
+      }
+      if (!older) {
+        const detail = opts?.recordId && index >= prevOffset
+          ? await pullSession({ projectHash, sessionId: sid, mode: 'jump', around: opts.recordId })
+          : await pullSession({
+              projectHash,
+              sessionId: sid,
+              mode: 'older',
+              offset: reqOffset,
+              limit: reqLimit,
+            });
+        if (
+          activeIdRef.current !== sid ||
+          sessionGenerationRef.current !== generation
+        ) return false;
+        older = sessionMessagesToDisplay(detail.messages, detail.offset ?? reqOffset);
+        newOffset = detail.offset ?? reqOffset;
+        newTotal = detail.message_count ?? historyTotalRef.current;
+        detailTurns = detail.turns ?? null;
+        detailRevision = detail.revision;
+      }
+      const firstTurnIdx = detailTurns?.[0]?.index ?? (turnOutlineRef.current[0]?.index ?? 0);
       const nextOffsetValue = Math.min(prevOffset, newOffset);
       const olderExists = hasOlderVisibleMessages({
         offset: nextOffsetValue,
@@ -9821,22 +9956,22 @@ export function Chat({
       historyOffsetBySessionRef.current.set(sid, nextOffsetValue);
       historyTotalBySessionRef.current.set(sid, newTotal);
       hasOlderBySessionRef.current.set(sid, olderExists);
-      if (detail.turns && detail.turns.length > 0) {
-        const mergedTurns = mergeServerWithLocalOutline(detail.turns, turnOutlineRef.current);
+      if (detailTurns && detailTurns.length > 0) {
+        const mergedTurns = mergeServerWithLocalOutline(detailTurns, turnOutlineRef.current);
         turnOutlineBySessionRef.current.set(sid, mergedTurns);
         setTurnOutline(mergedTurns);
       }
       // 大纲定位与向前翻页统一走 `older` 增量合并，保留画布上已有的全部后续回合与在途流式内容，
       // 严禁使用 `replace` 将画布替换成单轮切片导致其它内容全部消失！
       setMessages({ type: 'older', rows: older });
-      messageCacheRef.current.set(sid, messagesRef.current);
+      cacheActiveCanvasPreservingOlder(sid);
       const payload = canvasCachePayload(sid);
       commitCanvasCache(projectHash, sid, {
         messages: payload.messages,
-        turns: detail.turns,
+        turns: detailTurns ?? undefined,
         historyOffset: payload.offset,
         historyTotal: payload.total,
-        revision: detail.revision,
+        revision: detailRevision,
       });
       await new Promise<void>((resolve) => {
         requestAnimationFrame(() => resolve());
@@ -10032,7 +10167,7 @@ export function Chat({
       const appended = sessionMessagesToDisplay(rows, detail.offset ?? 0);
       if (appended.length === 0) return true;
       setMessages({ type: 'older', rows: appended });
-      const next = messagesRef.current;
+      const next = unionOlderHistory(messagesRef.current, messageCacheRef.current.get(sid));
       messageCacheRef.current.set(sid, next);
       const nextTotal = total >= 0 ? total : knownTotal + appended.length;
       historyTotalRef.current = nextTotal;
@@ -10158,7 +10293,7 @@ export function Chat({
       if (filled.length === 0) return; // 已到磁盘开头
       const before = messagesRef.current.length;
       setMessages({ type: 'older', rows: filled });
-      messageCacheRef.current.set(sid, messagesRef.current);
+      cacheActiveCanvasPreservingOlder(sid);
       // 大缺口可能跨多轮：只有真的还在增长时才继续，否则立即退出。
       if (messagesRef.current.length === before) return;
     }
@@ -10214,8 +10349,10 @@ export function Chat({
       void deleteSessionCache(projectHash, id);
     }
     if (cachedFull && cachedFull.length > 0) {
+      // 与后端 before_seq 分页同一边界规则：候选起点落在某一轮中间时回退到该轮提问行。
+      const snappedOffset = snapOlderPageStart(cachedFull, nextOffset, { turns: turnOutlineRef.current });
       const cachedOlder = cachedFull.filter(
-        (m) => typeof m.sourceIndex === 'number' && m.sourceIndex >= nextOffset && m.sourceIndex < prevOffset,
+        (m) => typeof m.sourceIndex === 'number' && m.sourceIndex >= snappedOffset && m.sourceIndex < prevOffset,
       );
       if (cachedOlder.length > 0) {
         const earliest = Math.min(...cachedOlder.map((m) => m.sourceIndex!));
@@ -10340,10 +10477,12 @@ export function Chat({
         historyOffsetBySessionRef.current.set(id, 0);
         return;
       }
-      messageCacheRef.current.set(id, next);
+      // 折叠渲染后 next 只是窗口 ∪ 新页：用 L1 里更早的历史合成全量再落缓存。
+      const fullNext = unionOlderHistory(next, messageCacheRef.current.get(id));
+      messageCacheRef.current.set(id, fullNext);
         if (projectHash) {
           commitCanvasCache(projectHash, id, {
-            messages: next,
+            messages: fullNext,
             turns: detail.turns,
             historyOffset: newOffset,
             historyTotal: newTotal,
@@ -10823,7 +10962,7 @@ export function Chat({
                 });
                 const currentSid = sessionId ?? activeIdRef.current;
                 if (currentSid) {
-                  messageCacheRef.current.set(currentSid, messagesRef.current);
+                  cacheActiveCanvasPreservingOlder(currentSid);
                   scheduleCanvasCacheSave();
                 }
               }
@@ -10963,7 +11102,7 @@ export function Chat({
     });
     const currentSid = sessionId ?? activeIdRef.current;
     if (currentSid) {
-      messageCacheRef.current.set(currentSid, messagesRef.current);
+      cacheActiveCanvasPreservingOlder(currentSid);
     }
   }
 
@@ -10974,7 +11113,7 @@ export function Chat({
     const rlId = eventId || (targetId ? `rl-${targetId}` : `rl-${randomUUID()}`);
     setMessages({ type: 'rate_limited', text, targetId, id: rlId, ...(eventId ? { eventId } : {}) });
     const currentSid = sessionId ?? activeIdRef.current;
-    if (currentSid) messageCacheRef.current.set(currentSid, messagesRef.current);
+    if (currentSid) cacheActiveCanvasPreservingOlder(currentSid);
   }
 
   function flushPendingAnchoredNoticesFor(sid?: string) {
@@ -10997,7 +11136,7 @@ export function Chat({
     if (dispatched) {
       const cacheSid = sessionId ?? activeIdRef.current;
       if (cacheSid) {
-        messageCacheRef.current.set(cacheSid, messagesRef.current);
+        cacheActiveCanvasPreservingOlder(cacheSid);
         scheduleCanvasCacheSave();
       }
     }
@@ -11020,7 +11159,7 @@ export function Chat({
     }
     setMessages(systemNoticeActionFromWire(event));
     if (noticeSid) {
-      messageCacheRef.current.set(noticeSid, messagesRef.current);
+      cacheActiveCanvasPreservingOlder(noticeSid);
       scheduleCanvasCacheSave();
     }
   }
@@ -11647,7 +11786,7 @@ export function Chat({
           : messagesRef.current)
       : [];
     const messages = active
-      ? (cached && cached.length > 0 ? mergeOlderMessages(display, cached) : display)
+      ? (cached && cached.length > 0 ? unionOlderHistory(display, cached) : display)
       : (cached ?? []);
     return {
       messages,
@@ -11875,7 +12014,7 @@ export function Chat({
               messageId: event.message_id,
             });
             const echoSid = sessionId ?? activeIdRef.current;
-            if (echoSid) messageCacheRef.current.set(echoSid, messagesRef.current);
+            if (echoSid) cacheActiveCanvasPreservingOlder(echoSid);
           }
           break;
         }
@@ -12050,7 +12189,7 @@ export function Chat({
           turnUserAnchorBySessionRef.current.set(activeIdRef.current, event.message_id);
         }
         const identifiedSid = sessionId ?? activeIdRef.current;
-        if (identifiedSid) messageCacheRef.current.set(identifiedSid, messagesRef.current);
+        if (identifiedSid) cacheActiveCanvasPreservingOlder(identifiedSid);
         break;
       }
 
@@ -12773,7 +12912,7 @@ export function Chat({
         if (doneSid && donePh) {
           const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(doneSid) ?? []);
           commitCanvasCache(donePh, doneSid, {
-            messages: messagesRef.current,
+            messages: unionOlderHistory(messagesRef.current, messageCacheRef.current.get(doneSid)),
             todos: activeTodosRef.current,
             turns: currentOutline,
             tokenUsage: cachedTokenUsageFor(doneSid),
@@ -13116,7 +13255,7 @@ export function Chat({
         });
         const noticeSid = event.session_id ?? activeIdRef.current ?? sessionId;
         if (noticeSid) {
-          messageCacheRef.current.set(noticeSid, messagesRef.current);
+          cacheActiveCanvasPreservingOlder(noticeSid);
           scheduleCanvasCacheSave();
         }
         break;
@@ -13143,7 +13282,7 @@ export function Chat({
         });
         const evSid = activeIdRef.current ?? sessionId;
         if (evSid) {
-          messageCacheRef.current.set(evSid, messagesRef.current);
+          cacheActiveCanvasPreservingOlder(evSid);
           scheduleCanvasCacheSave();
           void refreshSessionTasks(evSid);
         }
@@ -13670,8 +13809,8 @@ export function Chat({
     }
     // 仅更新内存态缓存，不在 POST /chat 尚未受理之前提前写入 IndexedDB；
     // 真正持久化推迟到服务端 202 受理后再落盘，防止失败/409 后刷新产生幽灵用户气泡。
-    const next = messagesRef.current;
     const targetSid = sessionId ?? activeIdRef.current;
+    const next = unionOlderHistory(messagesRef.current, messageCacheRef.current.get(targetSid ?? ''));
     if (targetSid) {
       messageCacheRef.current.set(targetSid, next);
     }
@@ -13810,7 +13949,7 @@ export function Chat({
         if (stillViewingTurn) {
           activeIdRef.current = effectiveSid;
           loadedForRef.current = effectiveSid;
-          messageCacheRef.current.set(effectiveSid, messagesRef.current);
+          cacheActiveCanvasPreservingOlder(effectiveSid);
           // 新会话首发：屏幕上已经画好了乐观提问，画布就是就绪态。
           // 必须在这里落定 canvasReady 并冲刷预挂载队列 —— 否则后续推流帧会一直
           // 压在 preMountStreamBuffer 里，直到终态磁盘对账才一次性倒出，表现就是
@@ -13826,7 +13965,7 @@ export function Chat({
           if (acceptedPh) {
             const currentOutline = turnOutlineRef.current.length > 0 ? turnOutlineRef.current : (turnOutlineBySessionRef.current.get(effectiveSid) ?? []);
             commitCanvasCache(acceptedPh, effectiveSid, {
-              messages: messagesRef.current,
+              messages: unionOlderHistory(messagesRef.current, messageCacheRef.current.get(effectiveSid)),
               todos: activeTodosRef.current,
               turns: currentOutline,
               tokenUsage: cachedTokenUsageFor(effectiveSid),
@@ -13936,8 +14075,8 @@ export function Chat({
             if (cleanLast.trim() === text.trim()) removeRows.add(userTail);
           }
           setMessages({ type: 'removeWhere', predicate: (row) => removeRows.has(row) });
-          const next = messagesRef.current;
           const currentSid = boundSessionId || turnOwnerSid || activeIdRef.current;
+          const next = unionOlderHistory(messagesRef.current, messageCacheRef.current.get(currentSid ?? ''));
           if (currentSid) {
             messageCacheRef.current.set(currentSid, next);
             const ph = activeSession?.project_hash || projectHashBySessionRef.current.get(currentSid) || '';
@@ -14717,8 +14856,8 @@ export function Chat({
     const normalizedNext = messagesRef.current;
     const sid = activeIdRef.current ?? sessionId;
     if (sid) {
-      // 仅更新内存画布缓存：未获服务端受理前绝不落盘 IndexedDB，防止失败后刷新残余气泡。
-      messageCacheRef.current.set(sid, normalizedNext);
+      // 折叠渲染时窗口只是片段：补回缓存里更早的历史，不能把全量缓存截断成窗口。
+      messageCacheRef.current.set(sid, unionOlderHistory(normalizedNext, messageCacheRef.current.get(sid)));
     }
     timelineFollow.jump();
   }
@@ -15047,7 +15186,7 @@ export function Chat({
           row.role === 'user' && (row.id === requestId || row.clientInputId === requestId),
       });
       if (currentSid) {
-        messageCacheRef.current.set(currentSid, messagesRef.current);
+        cacheActiveCanvasPreservingOlder(currentSid);
       }
       const card: QueuedMessage = { ...q, kind: 'queue', forceSend: true, clientInputId: requestId };
       if (currentSid) {
@@ -15546,7 +15685,8 @@ export function Chat({
           (!!userMsg.id && m.id === userMsg.id) || m.sourceIndex === userSourceIndex;
         setMessages({ type: 'truncate_match', match: userMatches });
         nextMessages = messagesRef.current;
-        messageCacheRef.current.set(sid, nextMessages);
+        const fullAfterTruncate = unionAfterTruncate(sid, nextMessages, userSourceIndex);
+        messageCacheRef.current.set(sid, fullAfterTruncate);
         // 权威反向灌入缓存
         const baseOutline = turnOutlineRef.current.length > 0
           ? turnOutlineRef.current
@@ -15560,7 +15700,7 @@ export function Chat({
         turnOutlineBySessionRef.current.set(sid, filteredTurns);
         setTurnOutline(filteredTurns);
         commitCanvasCache(effectiveHash, sid, {
-          messages: nextMessages ?? messagesRef.current,
+          messages: fullAfterTruncate,
           todos: activeTodosRef.current,
           turns: filteredTurns,
           tokenUsage: cachedTokenUsageFor(sid),
@@ -16288,7 +16428,7 @@ export function Chat({
     if (sid && effectiveHash) {
       // 回落到输入框 = 物理回退这一轮：清单回退到这些动作发生之前（不是全清）。
       resyncTodosAfterMutation(sid);
-      messageCacheRef.current.set(sid, rolledBackMsgs);
+      messageCacheRef.current.set(sid, unionAfterTruncate(sid, rolledBackMsgs, sourceIndex));
       const filteredOutline = turnOutlineRef.current.filter(
         (t) => t.index !== sourceIndex && t.index < sourceIndex,
       );

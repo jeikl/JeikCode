@@ -16,6 +16,7 @@ import {
   sameTurnAssistantIndex,
   placeRecoveredTurnUsers,
   mergeOlderMessages,
+  unionOlderHistory,
   cachedHeadIsContiguous,
   resolveHistoryOffset,
   spliceAuthoritativeDiskTail,
@@ -2578,5 +2579,27 @@ test('cachedHeadIsContiguous 在长回合包含大量无 sourceIndex 流式工�
     true,
     '流式工具行的原始记录跨度足以衔接 diskOffset=40，不得误判为断层',
   );
+});
+
+test('unionOlderHistory 折叠窗口∪缓存：窗口内以窗口为权威，只补严格更早的缓存历史', () => {
+  const cached = [
+    { id: 'q1', role: 'user', sourceIndex: 1, parts: [{ kind: 'text' as const, text: 'q1' }] },
+    { id: 'a1', role: 'assistant', sourceIndex: 2, parts: [] },
+    { id: 'q2', role: 'user', sourceIndex: 4, parts: [{ kind: 'text' as const, text: 'q2' }] },
+    { id: 'a2', role: 'assistant', sourceIndex: 5, parts: [] },
+  ];
+  // 窗口 = [q2, a2]（头部绝对下标 4）
+  const merged = unionOlderHistory([cached[2]!, cached[3]!], cached);
+  assert.deepEqual(merged.map((m) => m.id), ['q1', 'a1', 'q2', 'a2']);
+
+  // 窗口内删除了一行（a2 改过正文）：窗口版本必须胜出，且不得被缓存旧版覆盖
+  const winEdited = [{ ...cached[3]!, parts: [{ kind: 'text' as const, text: 'new' }] }];
+  const mergedEdited = unionOlderHistory(winEdited, cached);
+  assert.deepEqual(mergedEdited.map((m) => m.id), ['q1', 'a1', 'q2', 'a2']);
+  assert.equal((mergedEdited[3]!.parts[0] as { text?: string }).text, 'new');
+
+  // 窗口行没有绝对下标（全本地新画布）→ 不凭缓存猜测“更早”
+  const localOnly = [{ id: 'local', role: 'user', parts: [] }];
+  assert.equal(unionOlderHistory(localOnly, cached), localOnly);
 });
 
