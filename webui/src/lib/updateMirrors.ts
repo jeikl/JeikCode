@@ -19,10 +19,10 @@ export interface UpdateMirrorProbe {
 }
 
 export const BUILTIN_UPDATE_MIRRORS: UpdateMirrorItem[] = [
-  { url: 'https://v4.gh-proxy.org', preferred: true },
+  { url: 'https://g.blfrp.cn', preferred: true },
+  { url: 'https://v4.gh-proxy.org' },
   { url: 'https://gh-proxy.org' },
   { url: 'https://v6.gh-proxy.org' },
-  { url: 'https://g.blfrp.cn' },
 ];
 
 export const DEFAULT_CHINA_MIRROR = BUILTIN_UPDATE_MIRRORS[0].url;

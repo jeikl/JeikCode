@@ -19,8 +19,8 @@
 #   JEIKCODE_PREFIX              CLI/TUI install dir (default: /usr/local/bin if writable, else ~/.local/bin)
 #   JEIKCODE_MIRROR              unified mirror for manifests, CLI/TUI binaries, and desktop installers.
 #                                Supports:
-#                                  1) GitHub proxy prefix: https://v4.gh-proxy.org
-#                                  2) URL template:        https://v4.gh-proxy.org/{url}
+#                                  1) GitHub proxy prefix: https://g.blfrp.cn
+#                                  2) URL template:        https://g.blfrp.cn/{url}
 #                                  3) Releases root:       https://mirror.example.cn/jeikcode/releases
 #   JEIKCODE_INSTALL_MODE        auto (default) | tui | cli | desktop | both
 #   JEIKCODE_INSTALL_DESKTOP     1/0 boolean override when JEIKCODE_INSTALL_MODE is unset

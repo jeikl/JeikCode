@@ -46,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# باستخدام بادئة وكيل GitHub (مثل v4.gh-proxy.org)
-curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
+# باستخدام بادئة وكيل GitHub (مثل g.blfrp.cn)
+curl -fsSL https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://g.blfrp.cn sh
 
 # أو باستخدام مرآة Releases مخصّصة
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -56,8 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# باستخدام بادئة وكيل GitHub (مثل v4.gh-proxy.org)
-$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# باستخدام بادئة وكيل GitHub (مثل g.blfrp.cn)
+$env:JEIKCODE_MIRROR="https://g.blfrp.cn"; irm https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # أو باستخدام مرآة Releases مخصّصة
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
@@ -69,10 +69,10 @@ $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw
 
 | رابط المرآة | الوصف |
 |---|---|
-| `https://v4.gh-proxy.org` | المفضل |
+| `https://g.blfrp.cn` | المفضل |
+| `https://v4.gh-proxy.org` | مرآة بديلة |
 | `https://gh-proxy.org` | مرآة بديلة |
 | `https://v6.gh-proxy.org` | مرآة بديلة |
-| `https://g.blfrp.cn` | مرآة بديلة |
 
 </InstallMirrorPresets>
 

@@ -13,7 +13,7 @@
 
 ### 下載來源、鏡像持久化與停止更新
 
-- **下載來源切換與測速**：在更新視窗中可直接切換**全球**與**中國大陸**下載來源，對內建鏡像（`https://v4.gh-proxy.org` 首選、`https://gh-proxy.org`、`https://v6.gh-proxy.org`、`https://g.blfrp.cn`）與自訂鏡像自動測速並持久記憶。
+- **下載來源切換與測速**：在更新視窗中可直接切換**全球**與**中國大陸**下載來源，對內建鏡像（`https://g.blfrp.cn` 首選、`https://v4.gh-proxy.org`、`https://gh-proxy.org`、`https://v6.gh-proxy.org`）與自訂鏡像自動測速並持久記憶。
 - **統一鏡像路由**：版本檢查、更新公告與歷史版本、通知公告、清單與安裝包下載全部優先使用所選鏡像，失敗時自動回退官方來源。
 - **停止更新**：下載過程中（包含停留在 0%）可隨時點擊**停止更新**，立即中止傳輸、清理不完整暫存檔案並恢復切換下載來源。
 - **安裝後自動寫入設定**：使用 `-Mirror`、`--mirror` 或 `JEIKCODE_MIRROR` 透過鏡像安裝時，指令碼會自動在 `~/.jeikcode/config.toml` 頂層寫入 `update_region`、`update_mirror` 與 `update_custom_mirrors`，WebUI、桌面版、TUI（`/update`）與 CLI（`up`、`down`、`update`）統一共用。

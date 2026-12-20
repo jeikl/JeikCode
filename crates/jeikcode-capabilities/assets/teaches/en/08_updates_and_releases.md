@@ -42,7 +42,7 @@ Configure at the top level of `~/.jeikcode/config.toml`:
 update_region = "global"
 
 # Active Mainland China mirror base URL (used when update_region = "china")
-update_mirror = "https://v4.gh-proxy.org"
+update_mirror = "https://g.blfrp.cn"
 
 # Custom mirror base URLs (auto-populated during mirrored installs or in settings)
 update_custom_mirrors = []

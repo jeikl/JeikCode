@@ -46,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
 ```bash
-# 使用 GitHub 代理前綴（例如 v4.gh-proxy.org）
-curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
+# 使用 GitHub 代理前綴（例如 g.blfrp.cn）
+curl -fsSL https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://g.blfrp.cn sh
 
 # 或使用自訂 Releases 根鏡像
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -56,8 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows（PowerShell）**
 
 ```powershell
-# 使用 GitHub 代理前綴（例如 v4.gh-proxy.org）
-$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# 使用 GitHub 代理前綴（例如 g.blfrp.cn）
+$env:JEIKCODE_MIRROR="https://g.blfrp.cn"; irm https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # 或使用自訂 Releases 根鏡像
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikCode/JeikCode/main/scripts/install.ps1 | iex
@@ -69,10 +69,10 @@ $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw
 
 | 鏡像網址 | 說明 |
 |---|---|
-| `https://v4.gh-proxy.org` | 首選 |
+| `https://g.blfrp.cn` | 首選 |
+| `https://v4.gh-proxy.org` | 備用鏡像 |
 | `https://gh-proxy.org` | 備用鏡像 |
 | `https://v6.gh-proxy.org` | 備用鏡像 |
-| `https://g.blfrp.cn` | 備用鏡像 |
 
 </InstallMirrorPresets>
 

@@ -42,7 +42,7 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 update_region = "global"
 
 # 中国大陆镜像基础地址（当 update_region = "china" 时生效）
-update_mirror = "https://v4.gh-proxy.org"
+update_mirror = "https://g.blfrp.cn"
 
 # 自定义镜像地址列表（可选，通过镜像脚本安装或界面添加时自动写入）
 update_custom_mirrors = []

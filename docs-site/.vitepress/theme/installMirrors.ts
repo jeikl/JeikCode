@@ -12,10 +12,10 @@ export interface MirrorProbeState {
 }
 
 export const BUILTIN_INSTALL_MIRRORS: MirrorPreset[] = [
-  { url: 'https://v4.gh-proxy.org', preferred: true },
+  { url: 'https://g.blfrp.cn', preferred: true },
+  { url: 'https://v4.gh-proxy.org' },
   { url: 'https://gh-proxy.org' },
   { url: 'https://v6.gh-proxy.org' },
-  { url: 'https://g.blfrp.cn' },
 ]
 
 export const DEFAULT_CHINA_MIRROR = BUILTIN_INSTALL_MIRRORS[0].url

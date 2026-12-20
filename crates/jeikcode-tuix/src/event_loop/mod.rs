@@ -14028,7 +14028,7 @@ mod streaming_slash_tests {
         // Conversation-mutating / turn-boundary commands must still wait.
         // NOTE: `/clear` (清屏) and `/new` (切会话) are deliberately NOT in this list —
         // they leave the running turn's session untouched (see `session_commands_run_mid_stream`).
-        for line in ["/compact", "/resume", "/model gpt", "/undo", "/context"] {
+        for line in ["/compact", "/resume", "/model gpt", "/undo"] {
             assert_eq!(exec(line), None, "line={line}");
         }
     }

@@ -13,7 +13,7 @@
 
 ### 下载源、镜像持久化与停止更新
 
-- **下载源切换与测速**：在更新弹窗中可直接切换**全球**与**中国大陆**下载源，对内置推荐镜像（`https://v4.gh-proxy.org` 首选、`https://gh-proxy.org`、`https://v6.gh-proxy.org`、`https://g.blfrp.cn`）及自定义镜像自动测速并记忆选择。
+- **下载源切换与测速**：在更新弹窗中可直接切换**全球**与**中国大陆**下载源，对内置推荐镜像（`https://g.blfrp.cn` 首选、`https://v4.gh-proxy.org`、`https://gh-proxy.org`、`https://v6.gh-proxy.org`）及自定义镜像自动测速并记忆选择。
 - **统一镜像路由**：版本检查、更新公告与历史版本、通知公告、清单与安装包下载全部优先走所选镜像，异常时自动回退官方源。
 - **停止更新**：下载过程中（即使停在 0%）可随时点击**停止更新**，强制终止传输、清理暂存不完整文件并恢复下载源切换。
 - **安装即自动写入配置**：通过 `-Mirror`、`--mirror` 或 `JEIKCODE_MIRROR` 完成镜像安装后，脚本会自动在 `~/.jeikcode/config.toml` 顶部持久化写入 `update_region`、`update_mirror` 与 `update_custom_mirrors`，WebUI、桌面端、TUI（`/update`）与 CLI（`up`、`down`、`update`）全局共用。

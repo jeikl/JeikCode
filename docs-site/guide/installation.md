@@ -46,8 +46,8 @@ Set `JEIKCODE_MIRROR` (supports a GitHub proxy prefix, a `{url}` template, or a 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# Using a GitHub proxy prefix (e.g. v4.gh-proxy.org)
-curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
+# Using a GitHub proxy prefix (e.g. g.blfrp.cn)
+curl -fsSL https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://g.blfrp.cn sh
 
 # Or using a custom Releases mirror root
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -56,8 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# Using a GitHub proxy prefix (e.g. v4.gh-proxy.org)
-$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Using a GitHub proxy prefix (e.g. g.blfrp.cn)
+$env:JEIKCODE_MIRROR="https://g.blfrp.cn"; irm https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # Or using a custom Releases mirror root
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
@@ -69,10 +69,10 @@ $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw
 
 | Mirror | Role |
 |---|---|
-| `https://v4.gh-proxy.org` | Preferred |
+| `https://g.blfrp.cn` | Preferred |
+| `https://v4.gh-proxy.org` | Mirror |
 | `https://gh-proxy.org` | Mirror |
 | `https://v6.gh-proxy.org` | Mirror |
-| `https://g.blfrp.cn` | Mirror |
 
 </InstallMirrorPresets>
 

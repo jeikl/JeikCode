@@ -73,12 +73,12 @@ const FALLBACK_UPDATE_DOWNLOAD_BASE: &str = "https://github.com/jeikl/JeikCode/r
 const HOSTED_DESKTOP_DOWNLOAD_URL: &str = "https://github.com/jeikl/JeikCode/releases";
 
 pub const BUILTIN_UPDATE_MIRRORS: &[&str] = &[
+    "https://g.blfrp.cn",
     "https://v4.gh-proxy.org",
     "https://gh-proxy.org",
     "https://v6.gh-proxy.org",
-    "https://g.blfrp.cn",
 ];
-pub const DEFAULT_CHINA_MIRROR: &str = "https://v4.gh-proxy.org";
+pub const DEFAULT_CHINA_MIRROR: &str = "https://g.blfrp.cn";
 const HOSTED_RELAY_URL: &str = "";
 const HOSTED_TRUSTED_DOMAINS: &[&str] = &[];
 /// Prefix for CodingPlan provider keys. User-visible: it is the selection id in

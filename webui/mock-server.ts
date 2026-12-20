@@ -318,7 +318,7 @@ type MockUpdateSourceState = {
 function loadMockUpdateSourceState(): MockUpdateSourceState {
   const fallback: MockUpdateSourceState = {
     region: 'global',
-    mirror: 'https://v4.gh-proxy.org',
+    mirror: 'https://g.blfrp.cn',
     custom_mirrors: [],
   };
   try {

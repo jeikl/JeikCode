@@ -46,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
 ```bash
-# GitHub プロキシ接頭辞を使用（例: v4.gh-proxy.org）
-curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
+# GitHub プロキシ接頭辞を使用（例: g.blfrp.cn）
+curl -fsSL https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://g.blfrp.cn sh
 
 # または独自の Releases ルートミラーを使用
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -56,8 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows（PowerShell）**
 
 ```powershell
-# GitHub プロキシ接頭辞を使用（例: v4.gh-proxy.org）
-$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# GitHub プロキシ接頭辞を使用（例: g.blfrp.cn）
+$env:JEIKCODE_MIRROR="https://g.blfrp.cn"; irm https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # または独自の Releases ルートミラーを使用
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
@@ -69,10 +69,10 @@ $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw
 
 | ミラー URL | 備考 |
 |---|---|
-| `https://v4.gh-proxy.org` | 推奨 |
+| `https://g.blfrp.cn` | 推奨 |
+| `https://v4.gh-proxy.org` | 予備ミラー |
 | `https://gh-proxy.org` | 予備ミラー |
 | `https://v6.gh-proxy.org` | 予備ミラー |
-| `https://g.blfrp.cn` | 予備ミラー |
 
 </InstallMirrorPresets>
 

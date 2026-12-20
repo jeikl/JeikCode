@@ -1927,7 +1927,7 @@ search_secs = 60
         // 模拟安装脚本已写入更新频道与镜像，尚无任何资产文件且存在一个 0 字节提示词占位文件
         fs::write(
             home.join("config.toml"),
-            "[update]\nchannel = \"beta\"\ndownload_mirror = \"https://v4.gh-proxy.org\"\n",
+            "[update]\nchannel = \"beta\"\ndownload_mirror = \"https://g.blfrp.cn\"\n",
         )
         .unwrap();
         fs::create_dir_all(home.join("prompts")).unwrap();
@@ -1947,7 +1947,7 @@ search_secs = 60
             toml::from_str(&fs::read_to_string(home.join("config.toml")).unwrap()).unwrap();
         assert_eq!(
             merged_cfg["update"]["download_mirror"].as_str(),
-            Some("https://v4.gh-proxy.org")
+            Some("https://g.blfrp.cn")
         );
         assert!(merged_cfg.get("language").is_none());
 

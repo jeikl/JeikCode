@@ -46,8 +46,8 @@ Chỉ cần đặt `JEIKCODE_MIRROR` (tự động hỗ trợ tiền tố proxy 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# Dùng tiền tố proxy GitHub (ví dụ v4.gh-proxy.org)
-curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
+# Dùng tiền tố proxy GitHub (ví dụ g.blfrp.cn)
+curl -fsSL https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://g.blfrp.cn sh
 
 # Hoặc dùng mirror Releases riêng
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -56,8 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# Dùng tiền tố proxy GitHub (ví dụ v4.gh-proxy.org)
-$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Dùng tiền tố proxy GitHub (ví dụ g.blfrp.cn)
+$env:JEIKCODE_MIRROR="https://g.blfrp.cn"; irm https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # Hoặc dùng mirror Releases riêng
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
@@ -69,10 +69,10 @@ $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw
 
 | Địa chỉ mirror | Ghi chú |
 |---|---|
-| `https://v4.gh-proxy.org` | Ưu tiên |
+| `https://g.blfrp.cn` | Ưu tiên |
+| `https://v4.gh-proxy.org` | Mirror dự phòng |
 | `https://gh-proxy.org` | Mirror dự phòng |
 | `https://v6.gh-proxy.org` | Mirror dự phòng |
-| `https://g.blfrp.cn` | Mirror dự phòng |
 
 </InstallMirrorPresets>
 

@@ -46,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# GitHub 프록시 접두사 사용 (예: v4.gh-proxy.org)
-curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
+# GitHub 프록시 접두사 사용 (예: g.blfrp.cn)
+curl -fsSL https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://g.blfrp.cn sh
 
 # 또는 자체 Releases 루트 미러 사용
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -56,8 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# GitHub 프록시 접두사 사용 (예: v4.gh-proxy.org)
-$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# GitHub 프록시 접두사 사용 (예: g.blfrp.cn)
+$env:JEIKCODE_MIRROR="https://g.blfrp.cn"; irm https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # 또는 자체 Releases 루트 미러 사용
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
@@ -69,10 +69,10 @@ $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw
 
 | 미러 URL | 설명 |
 |---|---|
-| `https://v4.gh-proxy.org` | 기본 추천 |
+| `https://g.blfrp.cn` | 기본 추천 |
+| `https://v4.gh-proxy.org` | 보조 미러 |
 | `https://gh-proxy.org` | 보조 미러 |
 | `https://v6.gh-proxy.org` | 보조 미러 |
-| `https://g.blfrp.cn` | 보조 미러 |
 
 </InstallMirrorPresets>
 

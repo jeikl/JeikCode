@@ -46,8 +46,8 @@ Eine einzige Variable `JEIKCODE_MIRROR` unterstützt GitHub-Proxy-Präfixe, `{ur
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# Mit GitHub-Proxy-Präfix (z. B. v4.gh-proxy.org)
-curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
+# Mit GitHub-Proxy-Präfix (z. B. g.blfrp.cn)
+curl -fsSL https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://g.blfrp.cn sh
 
 # Oder mit eigenem Releases-Mirror
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -56,8 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# Mit GitHub-Proxy-Präfix (z. B. v4.gh-proxy.org)
-$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Mit GitHub-Proxy-Präfix (z. B. g.blfrp.cn)
+$env:JEIKCODE_MIRROR="https://g.blfrp.cn"; irm https://g.blfrp.cn/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # Oder mit eigenem Releases-Mirror
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
@@ -69,10 +69,10 @@ $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw
 
 | Spiegelserver-URL | Hinweis |
 |---|---|
-| `https://v4.gh-proxy.org` | Bevorzugt |
+| `https://g.blfrp.cn` | Bevorzugt |
+| `https://v4.gh-proxy.org` | Alternativer Spiegelserver |
 | `https://gh-proxy.org` | Alternativer Spiegelserver |
 | `https://v6.gh-proxy.org` | Alternativer Spiegelserver |
-| `https://g.blfrp.cn` | Alternativer Spiegelserver |
 
 </InstallMirrorPresets>
 
