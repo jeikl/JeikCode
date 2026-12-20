@@ -1299,10 +1299,12 @@ pub async fn compact_snapshot_with_context(
             jeikcode_kernel::message::estimate_history_tokens(&conversation.messages) as usize
         });
     let estimated_tokens_after = report.committed.then(|| {
+        // 此路径不持有挂载工具目录，传 0（只做历史比例校准，不假设固定开销）。
         jeikcode_kernel::message::estimate_post_compaction_prompt_tokens(
             used_tokens as usize,
             history_before_est,
             history_after_est,
+            0,
             report.bytes_before,
             report.bytes_after,
         )

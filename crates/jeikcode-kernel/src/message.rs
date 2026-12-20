@@ -673,52 +673,65 @@ impl Message {
         }
     }
 
-    /// Approximate token count for this message — a byte heuristic (~4 bytes/token;
-    /// images ≈ 1600 tokens each). Used ONLY as a FALLBACK for context-pressure when
-    /// the provider omits a usage report (e.g. a gateway that returns an empty 200, or
-    /// drops the usage chunk emitted after `finish_reason`). The EXACT prompt total
-    /// always comes from the provider's usage when present; this keeps utilization —
-    /// and thus auto-compaction — tracking when it is absent (without it, a non-
-    /// reporting provider records utilization 0.0 forever and never compacts).
-    /// Mirrors the legacy estimate heuristic (see `jeikcode-coding`'s telemetry copy).
+    /// Approximate token count for this message — a language-aware heuristic
+    /// (ASCII runs count at 4 chars/token; every NON-ASCII char counts as one token;
+    /// images ≈ 1600 tokens each) plus small per-message / per-tool-call envelopes.
+    /// `bytes/4` alone underestimates CJK-heavy history by ~15-25% (measured on live
+    /// sessions: MAPE 4.8% and a −25K systematic bias vs 2.8% / −4.6K for this
+    /// weight), which is what inflated the post-compaction "fixed overhead" estimate.
+    /// Used ONLY as a FALLBACK for context-pressure when the provider omits a usage
+    /// report (e.g. a gateway that returns an empty 200, or drops the usage chunk
+    /// emitted after `finish_reason`). The EXACT prompt total always comes from the
+    /// provider's usage when present; this keeps utilization — and thus
+    /// auto-compaction — tracking when it is absent (without it, a non-reporting
+    /// provider records utilization 0.0 forever and never compacts).
     pub fn estimate_tokens(&self) -> u32 {
         self.estimate_tokens_for_wire(true)
     }
 
     /// 按发包策略估算当前消息的 token 数；`include_reasoning = false` 时剔除不上线的 `reasoning`。
+    /// 口径：ASCII 按 4 字符/token，非 ASCII（CJK 等）按 1 字符/token —— 相比 bytes/4 口径
+    /// 更贴近 provider 实测 prompt（中文/代码混合历史不再系统性低估 ~15%）。
     pub fn estimate_tokens_for_wire(&self, include_reasoning: bool) -> u32 {
         // Images dominate when present (vision ≈ 1600 tok each).
         if !self.images.is_empty() {
             return ((self.text.len() / 4).max(1) + self.images.len() * 1600 + 4) as u32;
         }
-        let reasoning_len = if include_reasoning {
-            self.reasoning.as_ref().map_or(0, |r| r.len())
-        } else {
-            0
-        };
-        let byte_count = if self.role == Role::Tool {
-            self.text.len() + 10 // tool result + small wrapper overhead
-        } else if !self.tool_calls.is_empty() {
-            let calls: usize = self
-                .tool_calls
-                .iter()
-                .map(|tc| tc.name.len() + tc.arguments.len() + 20)
-                .sum();
-            self.text.len() + calls + reasoning_len
-        } else {
-            self.text.len()
-        };
-        ((byte_count / 4).max(1) + 4) as u32
+        let mut ascii: usize = 0;
+        let mut non_ascii: usize = 0;
+        {
+            let mut add = |text: &str| {
+                for ch in text.chars() {
+                    if ch.is_ascii() {
+                        ascii += 1;
+                    } else {
+                        non_ascii += 1;
+                    }
+                }
+            };
+            add(&self.text);
+            for call in &self.tool_calls {
+                add(&call.name);
+                add(&call.arguments);
+            }
+            if include_reasoning {
+                if let Some(reasoning) = &self.reasoning {
+                    add(reasoning);
+                }
+            }
+        }
+        // Per-call / tool-result envelopes mirror the legacy byte heuristic's overheads.
+        let overhead = self.tool_calls.len() * 20 + if self.role == Role::Tool { 10 } else { 0 };
+        ((ascii.div_ceil(4) + non_ascii + overhead).max(1) + 4) as u32
     }
 
-    /// Conservative token estimate for bounded TAIL deltas only. ASCII runs count at
-    /// 4 chars/token; every NON-ASCII char counts as a full token, because CJK is
-    /// ~0.6–1 token/char while `bytes/4` underestimates it by roughly 2×.
+    /// 保守 token 估算：与 [`Self::estimate_tokens_for_wire`] 同权（ASCII 4 字符/token、
+    /// 非 ASCII 1 字符/token），每条非 tool 消息再多留 1 token 封装余量，结果恒 ≥ 常规估算。
+    /// 仅用于「实测锚点之后的尾部增量」等必须取上界的场合。
     ///
-    /// Never sum this over a whole prompt to anchor the output budget: on CJK/reasoning
-    /// heavy histories it can overestimate by ~1.7× and collapse `max_tokens` to `1`
-    /// even when the provider-measured prompt is ~57% of the window. Use the provider's
-    /// measured anchor plus this estimator only for messages appended after it.
+    /// 不要把整段历史都按这个口径当输出预算锚点：在 CJK 真实为 ~0.6 token/char 的
+    /// tokenizer 上，整段求和会高估 ~1.7× 并把 `max_tokens` 压成 `1`（即使 provider
+    /// 实测 prompt 只占窗口 ~57%）。输出预算请用 provider 实测锚点 + 只估尾部增量。
     pub fn estimate_tokens_conservative(&self) -> u32 {
         self.estimate_tokens_conservative_for_wire(true)
     }
@@ -905,10 +918,16 @@ pub fn estimate_history_tokens(messages: &[Message]) -> u32 {
         .fold(0u32, |acc, t| acc.saturating_add(t))
 }
 
-/// Estimate the prompt size right after compaction while preserving the fixed
-/// non-history prompt overhead (tool definitions / provider scaffolding):
-/// `fixed = measured_prompt_before - estimated_history_before`,
-/// `after = fixed + estimated_history_after`.
+/// Estimate the prompt size right after compaction:
+/// `after = fixed + k * estimated_history_after`, where
+/// - `fixed` is the caller-supplied non-history prompt overhead (mounted tool
+///   definitions + provider scaffolding). It must NOT be derived as
+///   `measured_prompt_before - estimated_history_before`: that subtraction turns
+///   whatever the history estimator mis-estimated into a bogus "fixed overhead"
+///   (observed live: 144K instead of the real ~13K tool-defs estimate);
+/// - `k = (measured_prompt_before - fixed) / estimated_history_before` is the
+///   measured over/under-estimation ratio of the history estimator on the CURRENT
+///   (pre-compaction) content, clamped to [0.8, 1.25].
 ///
 /// Falls back to byte-ratio scaling when no provider-measured prompt or history
 /// baseline is available.
@@ -916,12 +935,19 @@ pub fn estimate_post_compaction_prompt_tokens(
     measured_prompt_before: usize,
     history_before_est: usize,
     history_after_est: usize,
+    tool_defs_est: usize,
     bytes_before: usize,
     bytes_after: usize,
 ) -> usize {
     if measured_prompt_before > 0 && history_before_est > 0 {
-        let fixed = measured_prompt_before.saturating_sub(history_before_est);
-        return fixed.saturating_add(history_after_est);
+        let fixed = tool_defs_est.min(measured_prompt_before);
+        let measured_history = measured_prompt_before.saturating_sub(fixed);
+        let ratio = if measured_history > 0 {
+            (measured_history as f64 / history_before_est as f64).clamp(0.8, 1.25)
+        } else {
+            1.0
+        };
+        return fixed.saturating_add((history_after_est as f64 * ratio).round() as usize);
     }
     let before = if measured_prompt_before > 0 {
         measured_prompt_before
@@ -2521,8 +2547,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conservative_estimate_counts_cjk_as_full_tokens() {
-        // 100 ASCII chars ≈ 25 tokens; 100 CJK chars ≈ 100 tokens (not ~75).
+    fn cjk_weighted_estimate_counts_each_char_as_a_token() {
+        // 400 ASCII chars ≈ 100 tokens; 100 CJK chars ≈ 100 tokens (not ~75, the old
+        // bytes/4 result — that bias inflated the post-compaction fixed overhead).
         let ascii = Message::user(&"a".repeat(400));
         let cjk = Message::user(&"中".repeat(100));
         let ascii_est = ascii.estimate_tokens() as i64;
@@ -2532,14 +2559,19 @@ mod tests {
             "ASCII must estimate the same in both estimators (4 chars/token): \
              {ascii_est} vs {ascii_cons}"
         );
-        let conservative = cjk.estimate_tokens_conservative();
+        let cjk_est = cjk.estimate_tokens();
         assert!(
-            conservative >= 100,
-            "each CJK char must count as at least one token; got {conservative}"
+            cjk_est >= 100,
+            "each CJK char must count as at least one token; got {cjk_est}"
         );
         assert!(
-            conservative > cjk.estimate_tokens(),
-            "the byte estimate must be the smaller one for CJK"
+            cjk_est > (cjk.text.len() / 4) as u32,
+            "weighted estimate must exceed the legacy bytes/4 value for CJK"
+        );
+        let conservative = cjk.estimate_tokens_conservative();
+        assert!(
+            conservative >= cjk_est,
+            "conservative estimator must never be smaller: {conservative} vs {cjk_est}"
         );
     }
 
@@ -4031,18 +4063,55 @@ mod post_compaction_estimate_tests {
 
     #[test]
     fn preserves_fixed_non_history_overhead() {
-        // measured 100k, history estimate before/after 80k/20k => fixed 20k
-        // corrected post-compaction prompt = 20k fixed + 20k history = 40k.
+        // measured 100k, tool-defs fixed 20k, history estimates before/after 80k/20k:
+        // k = (100k - 20k) / 80k = 1.0 => 20k fixed + 20k history = 40k.
         assert_eq!(
-            estimate_post_compaction_prompt_tokens(100_000, 80_000, 20_000, 400_000, 80_000),
+            estimate_post_compaction_prompt_tokens(
+                100_000, 80_000, 20_000, 20_000, 400_000, 80_000
+            ),
             40_000
         );
     }
 
     #[test]
+    fn scales_history_by_observed_estimator_ratio() {
+        // History estimator was 25% low before compaction (measured 100k vs est 80k,
+        // no tool defs): the same bias is projected onto the post-compaction history.
+        assert_eq!(
+            estimate_post_compaction_prompt_tokens(100_000, 80_000, 10_000, 0, 400_000, 80_000),
+            12_500
+        );
+    }
+
+    #[test]
+    fn estimator_bias_is_not_absorbed_into_fixed_overhead() {
+        // Live epoch-22 numbers: measured 907,406, history before 763k / after 193.5k,
+        // tool defs 12,948. The old subtraction formula reported 337.8K; explicit fixed
+        // overhead + ratio-calibrated history lands at ~239.8K.
+        let est = estimate_post_compaction_prompt_tokens(
+            907_406, 763_000, 193_500, 12_948, 3_926_749, 775_494,
+        );
+        assert!((239_000..=240_500).contains(&est), "got {est}");
+    }
+
+    #[test]
+    fn clamps_extreme_estimator_ratio() {
+        // Wildly underestimated history: k clamps to 1.25 => 12k + 1.25 * 90k.
+        let low = estimate_post_compaction_prompt_tokens(
+            900_000, 90_000, 90_000, 12_000, 400_000, 80_000,
+        );
+        assert_eq!(low, 12_000 + 112_500);
+        // Wildly overestimated history: k clamps to 0.8 => 12k + 0.8 * 50k.
+        let high = estimate_post_compaction_prompt_tokens(
+            90_000, 500_000, 50_000, 12_000, 400_000, 80_000,
+        );
+        assert_eq!(high, 12_000 + 40_000);
+    }
+
+    #[test]
     fn falls_back_to_byte_ratio_without_anchor() {
         assert_eq!(
-            estimate_post_compaction_prompt_tokens(0, 0, 0, 40_000, 20_000),
+            estimate_post_compaction_prompt_tokens(0, 0, 0, 0, 40_000, 20_000),
             5_000
         );
     }

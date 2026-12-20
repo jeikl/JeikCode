@@ -2694,6 +2694,9 @@ impl RunningAgent {
         let wire_messages = convo.model_history();
         let history_before_est = crate::message::estimate_history_tokens(&convo.messages) as usize;
         let tool_defs = self.tools.defs();
+        // 固定非历史开销（工具定义 + provider 脚手架）：显式取挂载目录的缓存估算，
+        // 不能用 `measured - history_est` 减法反推（会把历史估算误差误记成 fixed）。
+        let tool_defs_est = self.tools.snapshot().defs_token_estimate() as usize;
         let effective_options = pinned
             .chat_options
             .clone()
@@ -2833,6 +2836,7 @@ impl RunningAgent {
                 used_tokens as usize,
                 history_before_est,
                 history_after_est,
+                tool_defs_est,
                 report.bytes_before,
                 report.bytes_after,
             );
@@ -2870,6 +2874,7 @@ impl RunningAgent {
                 used_tokens as usize,
                 history_before_est,
                 history_after_est,
+                tool_defs_est,
                 report.bytes_before,
                 report.bytes_after,
             ))
