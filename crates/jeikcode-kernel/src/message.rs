@@ -1573,8 +1573,19 @@ impl Conversation {
     }
 
     /// 以上一次模型实测用量为锚点，叠加锚点之后新增消息的保守估算，避免长工具返回导致严重低估。
-    /// 若最近一次压缩锚点晚于该实测助手消息（说明实测值来自压缩前）或实测值为 0，则回退到当前全量消息保守估算。
-    pub fn anchored_context_tokens(&self, include_reasoning: bool) -> Option<(u32, u32)> {
+    ///
+    /// 锚点口径与 opencode / pi 一致：取该次响应的**上下文占用**（`prompt + completion`，
+    /// 这条 assistant 的输出会进入下一次请求）。旧实现用 `used_tokens`（仅 prompt）会漏掉
+    /// 最后一条回复本身（常常正好 1~2K）。以下情况回退到整段历史（wire-forwarded 消息）的
+    /// 加权估算 + `tool_defs_est`（挂载工具定义估算）：
+    /// - 实测 meta 已被标 stale（压缩后按比例缩放的估算值，不再是权威）；
+    /// - 实测值为 0（provider 未回报 usage）；
+    /// - 锚点之后出现了更新的压缩锚点（`<!-- jeikcode:anchor v1 -->`，实测值来自压缩前）。
+    pub fn anchored_context_tokens(
+        &self,
+        include_reasoning: bool,
+        tool_defs_est: u32,
+    ) -> Option<(u32, u32)> {
         let (asst_idx, meta) = self
             .messages
             .iter()
@@ -1582,12 +1593,14 @@ impl Conversation {
             .rev()
             .filter(|(_, m)| m.role == Role::Assistant)
             .find_map(|(idx, m)| m.meta.as_ref().map(|meta| (idx, meta)))?;
-        let base_used = if meta.used_tokens > 0 {
-            meta.used_tokens
+        let base_used = if meta.anchor_stale {
+            // 压缩后的实测 meta 已被缩放为估算值，不能再当权威锚点。
+            0
         } else if meta.tokens.prompt > 0 {
             meta.tokens.prompt.saturating_add(meta.tokens.completion)
         } else {
-            0
+            // Provider 未回报 usage 时 used_tokens 是估算值，仅作兜底。
+            meta.used_tokens
         };
         let has_newer_anchor = self.messages[asst_idx + 1..].iter().any(|m| {
             m.role == Role::User && m.synthetic && m.text.starts_with("<!-- jeikcode:anchor v1 -->")
@@ -1595,11 +1608,14 @@ impl Conversation {
         let total = if base_used == 0 || has_newer_anchor {
             self.messages
                 .iter()
+                .filter(|m| m.is_wire_forwarded())
                 .map(|m| m.estimate_tokens_for_wire(include_reasoning))
                 .fold(0u32, u32::saturating_add)
+                .saturating_add(tool_defs_est)
         } else {
             let trailing: u32 = self.messages[asst_idx + 1..]
                 .iter()
+                .filter(|m| m.is_wire_forwarded())
                 .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
                 .fold(0u32, u32::saturating_add);
             base_used.saturating_add(trailing)
@@ -4022,7 +4038,7 @@ mod tests {
     #[test]
     fn anchored_context_tokens_adds_trailing_and_falls_back_after_newer_anchor() {
         let mut c = Conversation::new();
-        assert!(c.anchored_context_tokens(true).is_none());
+        assert!(c.anchored_context_tokens(true, 0).is_none());
 
         c.push(Message::system("sys"));
         c.push(Message::user("run checks"));
@@ -4037,7 +4053,9 @@ mod tests {
         let expected_trailing = tool_msg.estimate_tokens_conservative_for_wire(true);
         c.push(tool_msg);
 
-        let (win, total) = c.anchored_context_tokens(true).expect("has assistant meta");
+        let (win, total) = c
+            .anchored_context_tokens(true, 0)
+            .expect("has assistant meta");
         assert_eq!(win, 262_000);
         assert_eq!(total, 180_000 + expected_trailing);
 
@@ -4050,10 +4068,78 @@ mod tests {
             .iter()
             .map(|m| m.estimate_tokens_for_wire(true))
             .fold(0u32, u32::saturating_add);
-        let (win2, total2) = c.anchored_context_tokens(true).expect("still finds meta");
+        let (win2, total2) = c
+            .anchored_context_tokens(true, 0)
+            .expect("still finds meta");
         assert_eq!(win2, 262_000);
         assert_eq!(total2, expected_full);
         assert!(total2 < 180_000);
+    }
+
+    #[test]
+    fn anchored_context_tokens_uses_prompt_plus_completion_anchor() {
+        // Provider-measured anchor = the response's context occupancy (prompt + completion).
+        // `used_tokens` is prompt-only; using it would drop the last reply (the 1-2K gap).
+        let mut c = Conversation::new();
+        c.push(Message::system("sys"));
+        c.push(Message::user("q"));
+        let mut a1 = Message::assistant("answer", vec![]);
+        a1.meta = Some(MessageMeta {
+            ctx_window: 1_000_000,
+            used_tokens: 100_000,
+            tokens: TokenUsage {
+                prompt: 100_000,
+                completion: 2_500,
+                cached: 0,
+            },
+            ..Default::default()
+        });
+        c.push(a1);
+        let (win, total) = c.anchored_context_tokens(true, 12_000).expect("has meta");
+        assert_eq!(win, 1_000_000);
+        assert_eq!(
+            total, 102_500,
+            "anchor must be prompt + completion, not used_tokens"
+        );
+    }
+
+    #[test]
+    fn anchored_context_tokens_falls_back_when_meta_is_stale() {
+        // After compaction the surviving assistant meta is a scaled estimate (anchor_stale).
+        // It must not anchor the watermark: fall back to the whole-history estimate plus tool defs.
+        let mut c = Conversation::new();
+        c.push(Message::system("sys"));
+        c.push(Message::user("q"));
+        let mut a1 = Message::assistant("answer", vec![]);
+        a1.meta = Some(MessageMeta {
+            ctx_window: 1_000_000,
+            used_tokens: 500_000,
+            tokens: TokenUsage {
+                prompt: 500_000,
+                completion: 2_000,
+                cached: 0,
+            },
+            anchor_stale: true,
+            ..Default::default()
+        });
+        c.push(a1);
+        let mut diag = Message::user("display only diagnostic");
+        diag.internal_origin = Some(TURN_DIAGNOSTIC_ORIGIN.into());
+        c.push(diag);
+
+        let expected_full: u32 = c
+            .messages
+            .iter()
+            .filter(|m| m.is_wire_forwarded())
+            .map(|m| m.estimate_tokens_for_wire(true))
+            .fold(0u32, u32::saturating_add);
+        let tool_defs_est = 12_000;
+        let (win, total) = c
+            .anchored_context_tokens(true, tool_defs_est)
+            .expect("still finds meta");
+        assert_eq!(win, 1_000_000);
+        assert_eq!(total, expected_full + tool_defs_est);
+        assert!(total < 500_000, "stale anchor must not leak into the total");
     }
 }
 

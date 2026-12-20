@@ -2481,9 +2481,12 @@ impl RunningAgent {
         let thresh = self.effective_compact_threshold()?;
         let runtime_cfg = self.effective_compaction_config();
         let include_reasoning = !self.provider.excludes_reasoning_history();
-        // 以最近一次实测用量为锚点并叠加后续新增消息（如刚返回的超长工具结果），
-        // 避免长工具输出阶段仅看旧 `used_tokens` 而低估真实压力；无实测时回退保守估算。
-        let (recorded_window, mut used) = convo.anchored_context_tokens(include_reasoning)?;
+        // 统一口径（与中回合 `estimate_wire_prompt_tokens` 一致）：最近一次实测锚点
+        // （prompt + completion）叠加锚点之后新增消息的保守估算；无锚点（首次 / 压缩后 /
+        // 到期）时回退整段历史加权估算 + 挂载工具定义估算。
+        let tool_defs_est = self.tools.snapshot().defs_token_estimate() as u32;
+        let (recorded_window, mut used) =
+            convo.anchored_context_tokens(include_reasoning, tool_defs_est)?;
         // 仅在前端配置为 `precompute`（预压缩）模式下，任务边界计入即将入队的新用户消息估算值，
         // 使刚好跨过标准水位时在新消息入队前 0ms 换入，紫线干净平铺在两轮之间；`legacy` 保持原生节奏。
         if at_turn_boundary && self.is_precompute_mode() {
@@ -2546,14 +2549,17 @@ impl RunningAgent {
         trigger: &CompactTrigger,
     ) -> (u32, u32, f32) {
         let include_reasoning = !self.provider.excludes_reasoning_history();
+        let tool_defs_est = self.tools.snapshot().defs_token_estimate() as u32;
         let (recorded_window, mut used_tokens) = convo
-            .anchored_context_tokens(include_reasoning)
+            .anchored_context_tokens(include_reasoning, tool_defs_est)
             .unwrap_or_else(|| {
                 let est = convo
                     .messages
                     .iter()
+                    .filter(|m| m.is_wire_forwarded())
                     .map(|m| m.estimate_tokens_for_wire(include_reasoning))
-                    .fold(0u32, u32::saturating_add);
+                    .fold(0u32, u32::saturating_add)
+                    .saturating_add(tool_defs_est);
                 (0, est)
             });
         let live_window = self.provider.context_window();
