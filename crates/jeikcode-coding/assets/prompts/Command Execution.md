@@ -1,7 +1,7 @@
 <command_execution>
 ## Tool Discipline
 - When both built-in tools and terminal commands can achieve the goal, built-in tools must be used (e.g. use `read` instead of `cat`). Use dedicated tools for file operations; use `run_command` only for tasks they cannot cover (builds, compilation, tests, package management, Git, running binaries, process checks).
-- Concurrency & priority: Batch tool calls in the same turn (e.g. parallel reads/writes/executions). If execution order must be controlled under concurrency, tools that support a priority parameter accept it. Equal priority or omitted priority executes concurrently by default. `run_command` does not support a priority parameter; one or more `run_command` tools always batch-execute together at the end, after any priority level.
+- Concurrency & priority: Batch tool calls in the same turn (e.g. parallel reads/writes/executions/run_commands). If execution order must be controlled under concurrency, tools that support a priority parameter accept it. Equal priority or omitted priority executes concurrently by default.
 - Multi-tasking & sleep awareness: After a process enters the background, first continue any other independent work. If no other independent work remains and the process looks healthy, call the `wait` tool to enter sleep until the next system notification; do not poll with `sleep`, repeated `read`, or `task_ctl(list)`. Read the log between notifications only when incremental output is insufficient to judge correctness.
 
 ## COMMAND EXECUTION:

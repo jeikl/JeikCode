@@ -2259,7 +2259,7 @@ mod tests {
         names.push("web_fetch");
         let mounted = reg.mount(&names);
 
-        let gated_tools = ["edit", "write", "todo_write"];
+        let gated_tools = ["edit", "write"];
         for name in gated_tools {
             let tool = mounted
                 .get(name)
@@ -2282,27 +2282,47 @@ mod tests {
             );
         }
 
+        // Wave priority without cross-wave gating: todo_write.
+        let todo = mounted
+            .get("todo_write")
+            .unwrap_or_else(|| panic!("todo_write missing"));
+        let todo_schema = todo.parameters_schema();
+        let todo_props = &todo_schema["properties"];
+        assert_eq!(todo_props["priority"]["type"], "integer");
+        assert_eq!(todo_props["priority"]["minimum"], 0);
+        assert_eq!(todo_props["priority"]["default"], 0);
+        assert!(
+            todo_props.get("require_prior_success").is_none(),
+            "todo_write must NOT expose require_prior_success"
+        );
+        assert!(!todo.is_terminal_wave("{}"));
+
+        // Read-only / exploration tools never expose scheduling params: they always
+        // run concurrently at the default wave priority.
         #[allow(unused_mut)]
-        let mut readonly_priority_tools = vec!["read", "grep", "glob"];
+        let mut readonly_tools = vec!["read", "grep", "glob"];
         #[cfg(feature = "codeintel")]
-        readonly_priority_tools.push("code_explore");
+        readonly_tools.push("code_explore");
         #[cfg(feature = "web")]
-        readonly_priority_tools.push("web_fetch");
-        for name in readonly_priority_tools {
+        readonly_tools.push("web_fetch");
+        for name in readonly_tools {
             let tool = mounted
                 .get(name)
                 .unwrap_or_else(|| panic!("{name} missing"));
             let schema = tool.parameters_schema();
             let props = &schema["properties"];
-            assert_eq!(props["priority"]["type"], "integer", "{name} priority type");
-            assert_eq!(
-                props["priority"]["minimum"], 0,
-                "{name} priority minimum must be 0"
+            assert!(
+                props.get("priority").is_none(),
+                "{name} must NOT expose priority"
             );
-            assert_eq!(props["priority"]["default"], 0, "{name} priority default");
             assert!(
                 props.get("require_prior_success").is_none(),
                 "{name} must NOT expose require_prior_success"
+            );
+            assert_eq!(
+                tool.execution_priority(r#"{"priority":5}"#),
+                0,
+                "{name} must ignore priority args"
             );
             assert!(
                 !tool.is_terminal_wave("{}"),

@@ -477,15 +477,10 @@ impl Tool for CodeExploreTool {
                     "default": 12,
                     "maximum": 30,
                     "description": "Maximum number of files to render source code from (default: 12, max: 30)."
-                },
-                "priority": crate::tools::priority_schema_property()
+                }
             },
             "required": ["query", "path"]
         })
-    }
-
-    fn execution_priority(&self, args: &str) -> i32 {
-        crate::tools::parse_execution_priority(args)
     }
 
     fn read_only_hint(&self) -> bool {
@@ -4260,14 +4255,14 @@ mod tests {
     }
 
     #[test]
-    fn schema_and_scheduling_hooks_expose_priority_without_require_prior_success() {
+    fn schema_hides_scheduling_params_for_explore() {
         let tool = CodeExploreTool::new(Arc::new(CodeIndex::new()));
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
-        assert_eq!(props["priority"]["type"], "integer");
+        assert!(props.get("priority").is_none());
         assert!(props.get("require_prior_success").is_none());
         let args = r#"{"query":"x","path":".","priority":9}"#;
-        assert_eq!(tool.execution_priority(args), 9);
+        assert_eq!(tool.execution_priority(args), 0);
         assert!(
             !tool.require_prior_success(r#"{"query":"x","path":".","require_prior_success":true}"#)
         );

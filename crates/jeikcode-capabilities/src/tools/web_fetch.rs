@@ -82,14 +82,10 @@ impl Tool for WebFetchTool {
         json!({
             "type": "object",
             "properties": {
-                "url": { "type": "string", "description": "The http(s) URL to fetch." },
-                "priority": super::priority_schema_property()
+                "url": { "type": "string", "description": "The http(s) URL to fetch." }
             },
             "required": ["url"]
         })
-    }
-    fn execution_priority(&self, args: &str) -> i32 {
-        super::parse_execution_priority(args)
     }
     // read-only fetch; SSRF guards block the dangerous targets → Safe.
     async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
@@ -980,13 +976,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_and_scheduling_hooks_expose_priority_without_require_prior_success() {
+    fn schema_hides_scheduling_params_for_web_fetch() {
         let schema = WebFetchTool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
-        assert_eq!(props["priority"]["type"], "integer");
+        assert!(props.get("priority").is_none());
         assert!(props.get("require_prior_success").is_none());
         let args = r#"{"url":"https://example.com","priority":6}"#;
-        assert_eq!(WebFetchTool.execution_priority(args), 6);
+        assert_eq!(WebFetchTool.execution_priority(args), 0);
         assert!(!WebFetchTool.require_prior_success(
             r#"{"url":"https://example.com","require_prior_success":true}"#
         ));

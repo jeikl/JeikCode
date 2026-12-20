@@ -111,14 +111,10 @@ impl Tool for GlobTool {
                     "type": "boolean",
                     "default": false,
                     "description": "Include non-sensitive paths filtered by ignore files."
-                },
-                "priority": super::priority_schema_property()
+                }
             },
             "required": ["pattern"]
         })
-    }
-    fn execution_priority(&self, args: &str) -> i32 {
-        super::parse_execution_priority(args)
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -1504,20 +1500,23 @@ mod tests {
 
     #[tokio::test]
     async fn anti_blind_scan_defenses_schema_cancel_and_sensitive_badge() {
-        // C4: 4 个业务参数 + priority（只读工具不再暴露 require_prior_success）
+        // C4: 4 个业务参数（只读工具不暴露调度参数）
         let schema = GlobTool::new().parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
-            5,
-            "glob schema must expose exactly 5 params: {props:?}"
+            4,
+            "glob schema must expose exactly 4 params: {props:?}"
         );
-        for k in ["pattern", "path", "limit", "include_ignored", "priority"] {
+        for k in ["pattern", "path", "limit", "include_ignored"] {
             assert!(props.contains_key(k), "missing {k}");
         }
+        assert!(props.get("priority").is_none());
         assert!(props.get("require_prior_success").is_none());
-        let priority_args = r#"{"pattern":"*.rs","priority":4}"#;
-        assert_eq!(GlobTool::new().execution_priority(priority_args), 4);
+        assert_eq!(
+            GlobTool::new().execution_priority(r#"{"pattern":"*.rs","priority":4}"#),
+            0
+        );
         assert!(!GlobTool::new()
             .require_prior_success(r#"{"pattern":"*.rs","require_prior_success":true}"#));
 

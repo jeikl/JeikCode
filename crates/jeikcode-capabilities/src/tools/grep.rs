@@ -529,8 +529,7 @@ impl Tool for GrepTool {
                     "type": "boolean",
                     "default": false,
                     "description": "Include non-sensitive ignored paths; sensitive paths are never included."
-                },
-                "priority": super::priority_schema_property()
+                }
             },
             "required": ["pattern"]
         })
@@ -539,9 +538,6 @@ impl Tool for GrepTool {
     /// skip the generic ArtifactMiddleware fold / kernel re-cap to avoid double-fold.
     fn never_truncate_result(&self) -> bool {
         true
-    }
-    fn execution_priority(&self, args: &str) -> i32 {
-        super::parse_execution_priority(args)
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -3514,16 +3510,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_schema_10_params_and_adaptive_artifact_spill_over_20kib() {
-        // 9 个业务参数 + priority；context/is_regex/type/max_results 从 schema 移除，旧名仅底层静默兼容。
+    async fn grep_schema_9_params_and_adaptive_artifact_spill_over_20kib() {
+        // 9 个业务参数；context/is_regex/type/max_results 从 schema 移除，旧名仅底层静默兼容。
         let tool = GrepTool::new();
         assert!(tool.never_truncate_result());
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
-            10,
-            "grep schema must expose 10 params: {props:?}"
+            9,
+            "grep schema must expose 9 params: {props:?}"
         );
         for k in [
             "pattern",
@@ -3535,7 +3531,6 @@ mod tests {
             "literal",
             "case_insensitive",
             "include_ignored",
-            "priority",
         ] {
             assert!(props.contains_key(k), "missing {k}");
         }
@@ -3543,9 +3538,12 @@ mod tests {
         assert!(props.get("context").is_none());
         assert!(props.get("is_regex").is_none());
         assert!(props.get("max_results").is_none());
+        assert!(props.get("priority").is_none());
         assert!(props.get("require_prior_success").is_none());
-        let priority_args = r#"{"pattern":"x","priority":-3}"#;
-        assert_eq!(tool.execution_priority(priority_args), -3);
+        assert_eq!(
+            tool.execution_priority(r#"{"pattern":"x","priority":-3}"#),
+            0
+        );
         assert!(!tool.require_prior_success(r#"{"pattern":"x","require_prior_success":true}"#));
 
         // N3: > 20 KiB 自适应双模降级落盘 ArtifactStore，返回分布表 + 样本 + artifact:// 句柄

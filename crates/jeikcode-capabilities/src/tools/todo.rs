@@ -2187,9 +2187,6 @@ impl Tool for TodoTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn require_prior_success(&self, args: &str) -> bool {
-        super::parse_require_prior_success(args)
-    }
     fn coalesce_group_key(&self, args: &str) -> Option<String> {
         let v = serde_json::from_str::<serde_json::Value>(args).ok()?;
         if v.get("todos").is_some() && v.get("actions").and_then(|a| a.as_array()).is_none() {
@@ -2263,8 +2260,7 @@ impl Tool for TodoTool {
                     "type": "boolean",
                     "description": "Clear the entire checklist; use only when the user explicitly asks."
                 },
-                "priority": super::priority_schema_property(),
-                "require_prior_success": super::require_prior_success_schema_property()
+                "priority": super::priority_schema_property()
             }
         })
     }
@@ -2325,10 +2321,10 @@ impl Tool for TodoTool {
 
         // 1. Read-only query: an empty object (or only scheduling keys) echoes the current list.
         // `list=true` and `action=list` stay accepted for legacy transcripts.
-        let is_query_list = v.as_object().is_some_and(|o| {
-            o.keys()
-                .all(|k| matches!(k.as_str(), "priority" | "require_prior_success"))
-        }) || v.get("list").is_some()
+        let is_query_list = v
+            .as_object()
+            .is_some_and(|o| o.keys().all(|k| k == "priority"))
+            || v.get("list").is_some()
             || v.get("action").and_then(|a| a.as_str()) == Some("list")
             || matches!(
                 v.get("actions").and_then(|a| a.as_array()).map(Vec::as_slice),
@@ -4076,16 +4072,7 @@ mod tests {
         let props = s["properties"].as_object().expect("properties object");
         let mut roots: Vec<&str> = props.keys().map(String::as_str).collect();
         roots.sort_unstable();
-        assert_eq!(
-            roots,
-            vec![
-                "clear",
-                "plan",
-                "priority",
-                "require_prior_success",
-                "update"
-            ]
-        );
+        assert_eq!(roots, vec!["clear", "plan", "priority", "update"]);
 
         let plan_items = s["properties"]["plan"]["items"]["properties"]
             .as_object()
@@ -5110,11 +5097,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn todo_query_accepts_priority_and_require_prior_success_only() {
+    async fn todo_query_accepts_priority_only() {
         let t = TodoTool::new();
-        let args = r#"{"priority":-1,"require_prior_success":true}"#;
+        let args = r#"{"priority":-1}"#;
         assert_eq!(t.execution_priority(args), -1);
-        assert!(t.require_prior_success(args));
+        assert!(!t.require_prior_success(r#"{"require_prior_success":true}"#));
 
         let r = t.execute(args, &ctx()).await;
         assert!(!r.is_error, "{}", r.content);

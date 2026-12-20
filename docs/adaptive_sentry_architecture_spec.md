@@ -42,13 +42,14 @@ CLI / TUI / daemon / WebUI / ACP
 
 ### 2.2 对外参数边界
 
-- 带 `priority` 参数的 8 个工具：
-  - 带门控写工具：`edit`、`write`、`todo_write`（同时暴露 `require_prior_success`）。
-  - 只读工具：`read`、`grep`、`glob`；启用对应 feature 时的 `code_explore`、`web_fetch`。
+- 带 `priority` 参数的 3 个工具：`edit`、`write`、`todo_write`。
+  - 带门控写工具：`edit`、`write`（同时暴露 `require_prior_success`）。
+  - 更新清单工具：`todo_write`（仅 `priority`，不暴露 `require_prior_success`）。
 - 以上工具的 `priority` Schema 统一为：
   - `type: "integer"`、`minimum: 0`、`default: 0`；
   - 数值越大越先执行。
-- `require_prior_success` 仅在 `edit`、`write`、`todo_write` 暴露。
+- `require_prior_success` 仅在 `edit`、`write` 暴露。
+- 只读/探索工具（`read`、`grep`、`glob`，以及启用对应 feature 时的 `code_explore`、`web_fetch`）不暴露 `priority` 与 `require_prior_success`，内核按默认优先级 `0` 参与同波并发。
 - `run_command` 与 `wait`：
   - `run_command` 和 `wait` 覆写 `is_terminal_wave() == true`；
   - `run_command` 覆写 `execution_priority() == -1`、`require_prior_success() == false`；

@@ -527,14 +527,10 @@ impl Tool for ReadFileTool {
                 "max_matches": {
                     "type": "integer",
                     "description": "Maximum matches to show (default: all)."
-                },
-                "priority": super::priority_schema_property()
+                }
             },
             "required": ["path"]
         })
-    }
-    fn execution_priority(&self, args: &str) -> i32 {
-        super::parse_execution_priority(args)
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -2340,25 +2336,20 @@ mod tests {
             "external schema must not expose key_string: {schema_str}"
         );
 
-        // Schema properties must not contain any "default" keys (defaults live at execution layer),
-        // except the shared scheduling parameter whose schema factory declares it explicitly.
+        // Schema properties must not contain any "default" keys (defaults live at execution layer).
         if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
             assert!(
-                props.get("require_prior_success").is_none(),
-                "read-only read schema must NOT expose require_prior_success: {props:?}"
+                props.get("priority").is_none() && props.get("require_prior_success").is_none(),
+                "read-only read schema must NOT expose scheduling params: {props:?}"
             );
             for (field, val) in props {
-                if field == "priority" {
-                    continue;
-                }
                 assert!(
                     val.get("default").is_none(),
                     "property '{field}' in parameters_schema must NOT have a default field"
                 );
             }
         }
-        let priority_args = r#"{"path":"x","priority":-2}"#;
-        assert_eq!(tool.execution_priority(priority_args), -2);
+        assert_eq!(tool.execution_priority(r#"{"path":"x","priority":-2}"#), 0);
         assert!(!tool.require_prior_success(r#"{"path":"x","require_prior_success":true}"#));
 
         // Verify cross-crate prompt files consistency when available
