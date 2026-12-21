@@ -29,7 +29,7 @@ pub const SHELL_SUMMARY_KEY: &str = "summary";
 pub const SHELL_SUMMARY_ALIASES: &[&str] = &["decripiton", "description"];
 /// Canonical working-directory argument key + accepted aliases.
 pub const SHELL_CWD_KEY: &str = "cwd";
-pub const SHELL_CWD_ALIASES: &[&str] = &["workdir", "working_dir"];
+pub const SHELL_CWD_ALIASES: &[&str] = &["workdir", "working_dir", "workingdirectory"];
 
 /// Find a string value under a JSON object key matching `lowercase` exactly or
 /// case-insensitively (e.g. `CommandLine` / `commandline` / `Command`).
@@ -79,6 +79,85 @@ pub fn extract_shell_cwd_value(value: &serde_json::Value) -> Option<String> {
     candidates.push(SHELL_CWD_KEY);
     candidates.extend(SHELL_CWD_ALIASES.iter().copied());
     json_string_alias(value, &candidates)
+}
+
+/// Collapse one logical field's canonical key and compatibility aliases into a
+/// single canonical key. Some models emit BOTH the canonical key and an alias
+/// (e.g. `{"CommandLine":"true","command":"..."}`); because the tool's serde
+/// struct aliases both names to one field, leaving both makes serde reject the
+/// call as a duplicate field. Canonical wins when present; otherwise the first
+/// string-valued alias is promoted.
+pub(crate) fn collapse_alias_field_keys(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    canonical: &str,
+    aliases: &[&str],
+) -> bool {
+    let candidates: Vec<&str> = std::iter::once(canonical)
+        .chain(aliases.iter().copied())
+        .collect();
+    let keys: Vec<String> = object.keys().cloned().collect();
+    let alias_keys: Vec<String> = keys
+        .iter()
+        .filter(|key| {
+            key.as_str() != canonical
+                && candidates
+                    .iter()
+                    .any(|candidate| key.eq_ignore_ascii_case(candidate))
+        })
+        .cloned()
+        .collect();
+
+    // 非空 canonical 字符串优先；删除所有别名，避免 serde alias 重复字段。
+    let canonical_is_usable = object
+        .get(canonical)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|text| !text.is_empty());
+    if canonical_is_usable {
+        let mut changed = false;
+        for key in alias_keys {
+            object.remove(&key);
+            changed = true;
+        }
+        return changed;
+    }
+
+    // canonical 缺失或为空时，按优先级提升首个非空字符串别名。
+    for candidate in &candidates {
+        let chosen = keys
+            .iter()
+            .find(|key| {
+                key.as_str() != canonical
+                    && key.eq_ignore_ascii_case(candidate)
+                    && object
+                        .get(key.as_str())
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+            })
+            .cloned();
+        if let Some(chosen) = chosen {
+            let value = object.remove(&chosen);
+            for key in alias_keys {
+                if key != chosen {
+                    object.remove(&key);
+                }
+            }
+            if let Some(value) = value {
+                object.insert(canonical.to_string(), value);
+            }
+            return true;
+        }
+    }
+
+    // 没有可用别名值时，只要 canonical 存在就清掉冲突别名，仍保留原本的类型错误或空值提示。
+    if object.contains_key(canonical) {
+        let mut changed = false;
+        for key in alias_keys {
+            object.remove(&key);
+            changed = true;
+        }
+        return changed;
+    }
+    false
 }
 
 /// Extract the shell command string from a tool call's raw args, honoring the
@@ -146,5 +225,79 @@ mod tests {
         assert_eq!(extract_shell_command(r#"{"cwd":"/tmp"}"#), None);
         assert_eq!(extract_shell_command("not json"), None);
         assert_eq!(extract_shell_command(r#"{"cmd":123}"#), None);
+    }
+
+    #[test]
+    fn collapses_duplicate_alias_keys_into_canonical_field() {
+        let mut value = serde_json::json!({
+            "CommandLine": "true",
+            "command": "cargo check",
+            "cmd": "ignored",
+            "cwd": "E:/code/jeikcode",
+            "workingDirectory": "ignored"
+        });
+        let object = value.as_object_mut().unwrap();
+        assert!(super::collapse_alias_field_keys(
+            object,
+            super::SHELL_COMMAND_KEY,
+            super::SHELL_COMMAND_ALIASES
+        ));
+        assert!(super::collapse_alias_field_keys(
+            object,
+            super::SHELL_CWD_KEY,
+            super::SHELL_CWD_ALIASES
+        ));
+        assert_eq!(value["command"], "cargo check");
+        assert_eq!(value["cwd"], "E:/code/jeikcode");
+        assert!(value.get("CommandLine").is_none());
+        assert!(value.get("cmd").is_none());
+        assert!(value.get("workingDirectory").is_none());
+        assert_eq!(value.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn promotes_alias_when_canonical_field_is_absent() {
+        let mut value = serde_json::json!({
+            "CommandLine": "cargo check",
+            "workdir": "E:/code/jeikcode"
+        });
+        let object = value.as_object_mut().unwrap();
+        assert!(super::collapse_alias_field_keys(
+            object,
+            super::SHELL_COMMAND_KEY,
+            super::SHELL_COMMAND_ALIASES
+        ));
+        assert!(super::collapse_alias_field_keys(
+            object,
+            super::SHELL_CWD_KEY,
+            super::SHELL_CWD_ALIASES
+        ));
+        assert_eq!(value["command"], "cargo check");
+        assert_eq!(value["cwd"], "E:/code/jeikcode");
+        assert!(value.get("CommandLine").is_none());
+        assert!(value.get("workdir").is_none());
+
+        // canonical 存在但为空字符串时，也要提升别名里的真实命令。
+        let mut empty_canonical = serde_json::json!({
+            "command": "",
+            "commandLine": "cargo test",
+            "cwd": "",
+            "workdir": "E:/code/jeikcode"
+        });
+        let object = empty_canonical.as_object_mut().unwrap();
+        assert!(super::collapse_alias_field_keys(
+            object,
+            super::SHELL_COMMAND_KEY,
+            super::SHELL_COMMAND_ALIASES
+        ));
+        assert!(super::collapse_alias_field_keys(
+            object,
+            super::SHELL_CWD_KEY,
+            super::SHELL_CWD_ALIASES
+        ));
+        assert_eq!(empty_canonical["command"], "cargo test");
+        assert_eq!(empty_canonical["cwd"], "E:/code/jeikcode");
+        assert!(empty_canonical.get("commandLine").is_none());
+        assert!(empty_canonical.get("workdir").is_none());
     }
 }

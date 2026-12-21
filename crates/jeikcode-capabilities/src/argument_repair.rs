@@ -285,33 +285,22 @@ fn repair_and_route_shell_args(tool_name: &str, args: &str) -> String {
     };
     let mut changed = false;
 
-    // 1. 协议无关/跨平台的命令字段自愈（兼容 cmd / CommandLine / Command 等别名）。
+    // 1. 协议无关/跨平台的命令与工作目录字段自愈（兼容 cmd / CommandLine / Command 等别名）。
     //    别名集合定义在 `shell_names`，与门禁/策略/展示共用同一真源。
-    if !object.contains_key(crate::shell_names::SHELL_COMMAND_KEY) {
-        let candidates = std::iter::once(crate::shell_names::SHELL_COMMAND_KEY)
-            .chain(crate::shell_names::SHELL_COMMAND_ALIASES.iter().copied());
-        let mut found: Option<(String, String)> = None;
-        'command_alias: for candidate in candidates {
-            for (key, value) in object.iter() {
-                if key != crate::shell_names::SHELL_COMMAND_KEY
-                    && key.eq_ignore_ascii_case(candidate)
-                    && value.is_string()
-                {
-                    if let Some(cmd) = value.as_str() {
-                        found = Some((key.clone(), cmd.to_string()));
-                        break 'command_alias;
-                    }
-                }
-            }
-        }
-        if let Some((key, cmd)) = found {
-            object.remove(&key);
-            object.insert(
-                crate::shell_names::SHELL_COMMAND_KEY.into(),
-                serde_json::Value::String(cmd),
-            );
-            changed = true;
-        }
+    //    即使 canonical 字段已存在，也要删除同义别名，否则 serde alias 会报 duplicate field。
+    if crate::shell_names::collapse_alias_field_keys(
+        object,
+        crate::shell_names::SHELL_COMMAND_KEY,
+        crate::shell_names::SHELL_COMMAND_ALIASES,
+    ) {
+        changed = true;
+    }
+    if crate::shell_names::collapse_alias_field_keys(
+        object,
+        crate::shell_names::SHELL_CWD_KEY,
+        crate::shell_names::SHELL_CWD_ALIASES,
+    ) {
+        changed = true;
     }
 
     // 1b. summary 兼容别名（含常见拼写错误 decripiton / description）归一化。
@@ -2900,6 +2889,43 @@ mod tests {
         assert_eq!(value["summary"], "看工作区");
         assert!(value.get("commandline").is_none());
         assert!(value.get("description").is_none());
+    }
+
+    #[test]
+    fn shell_repair_drops_alias_keys_when_canonical_command_already_exists() {
+        // 复现 deepseek-v4.1-flash-command 的真实错误参数：模型同时发出
+        // CommandLine 与 canonical command，bash Args 的 serde alias 会报 duplicate field。
+        let input = r#"{"CommandLine":"true","command":"sed -n '300,420p' crates/jeikcode-tuix/src/modals/session_picker.rs","cwd":"E:/code/jeikcode","workdir":"ignored","summary":"查看 SessionPicker Enter 选择逻辑"}"#;
+        let out = repair_and_route_shell_args("run_command", input);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            value["command"],
+            "sed -n '300,420p' crates/jeikcode-tuix/src/modals/session_picker.rs"
+        );
+        assert_eq!(value["cwd"], "E:/code/jeikcode");
+        assert!(value.get("CommandLine").is_none());
+        assert!(value.get("workdir").is_none());
+
+        let lower = r#"{"commandLine":"cd E:/code/jeikcode","command":"grep -n \"on_submit();\" crates/jeikcode-tuix/src/event_loop/mod.rs","cwd":"E:/code/jeikcode"}"#;
+        let out = repair_and_route_shell_args("run_command", lower);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            value["command"],
+            "grep -n \"on_submit();\" crates/jeikcode-tuix/src/event_loop/mod.rs"
+        );
+        assert!(value.get("commandLine").is_none());
+
+        let alias_only = r#"{"commandLine":"cargo test"}"#;
+        let out = repair_and_route_shell_args("bash", alias_only);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["command"], "cargo test");
+        assert!(value.get("commandLine").is_none());
+
+        let empty_canonical = r#"{"command":"","commandLine":"cargo test"}"#;
+        let out = repair_and_route_shell_args("run_command", empty_canonical);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["command"], "cargo test");
+        assert!(value.get("commandLine").is_none());
     }
 
     #[test]
