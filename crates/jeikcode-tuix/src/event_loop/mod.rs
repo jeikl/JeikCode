@@ -69,14 +69,25 @@ fn apply_startup_bypass(
 }
 
 fn runtime_user_input(text: String, images: Vec<ImageContent>) -> jeikcode_coding::UserInput {
+    runtime_user_input_with_id(text, images, None)
+}
+
+fn runtime_user_input_with_id(
+    text: String,
+    images: Vec<ImageContent>,
+    existing_id: Option<String>,
+) -> jeikcode_coding::UserInput {
     // Every TUI-originated prompt gets a caller-minted persisted message id so
     // WebUI can correlate InputAccepted/User with the persisted UserMessage
     // instead of falling back to text/outline heuristics (which duplicated or
     // swallowed quick consecutive prompts).
+    let id = existing_id
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("u-{}", uuid::Uuid::new_v4()));
     jeikcode_coding::UserInput {
         text,
         images,
-        id: Some(format!("u-{}", uuid::Uuid::new_v4())),
+        id: Some(id),
         display_text: None,
     }
 }
@@ -87,45 +98,140 @@ pub(crate) fn runtime_is_sleeping(ctx: &LoopCtx) -> bool {
         .is_some_and(|handle| handle.is_held_turn_sleeping())
 }
 
-fn runtime_phase_busy(ctx: &LoopCtx) -> bool {
-    ctx.runtime
-        .active_handle_for_registry()
-        .is_some_and(|handle| {
-            matches!(
-                handle.status().phase,
-                jeikcode_coding::RuntimePhase::InTurn
-                    | jeikcode_coding::RuntimePhase::WaitingApproval
-                    | jeikcode_coding::RuntimePhase::Reconfiguring
-            )
-        })
+fn record_local_echo_id(
+    ids: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    id: &str,
+) {
+    const LOCAL_ECHO_ID_CAP: usize = 256;
+    if id.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = ids.lock() {
+        if queue.iter().any(|existing| existing == id) {
+            return;
+        }
+        while queue.len() >= LOCAL_ECHO_ID_CAP {
+            queue.pop_front();
+        }
+        queue.push_back(id.to_string());
+    }
 }
 
-/// Submit an in-turn steer. Unlike a fresh turn, a steer must never publish
-/// `InputAccepted` (even if runtime status hasn't flipped to InTurn yet): its
-/// sole cross-view truth is `SteerPending` → kernel `Steered`.
-fn submit_foreground_steer_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInput) -> bool {
-    let ok = ctx
+/// Submit an in-turn / sleeping steer through the shared `InProcessSessionHost`
+/// so it performs the exact same durable admit + `submit_steer_with_held_state`
+/// + settlement pipeline as WebUI's steer card 「转向」 (`urgent: false`) or
+/// 「立即发送」 (`urgent: true`).
+fn submit_foreground_steer_runtime(
+    ctx: &mut LoopCtx,
+    input: jeikcode_coding::UserInput,
+    urgent: bool,
+) -> jeikcode_daemon::session_host::SteerAck {
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient, SteerAck};
+    let cid = input
+        .id
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("u-{}", uuid::Uuid::new_v4()));
+    let mut input = input;
+    input.id = Some(cid.clone());
+    if let Some(handle) = ctx.runtime.active_handle_for_registry() {
+        record_local_echo_id(&ctx.local_input_echo_ids, &cid);
+        let session_id = ctx.current_session.id.clone();
+        let working_dir = ctx.working_dir.clone();
+        let ack = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(
+                    InProcessSessionHost::new().submit_steer(
+                        &session_id,
+                        &working_dir,
+                        &handle,
+                        input,
+                        urgent,
+                    ),
+                )
+            })
+        } else {
+            SteerAck::Rejected {
+                reason: crate::i18n::t(crate::i18n::Msg::CmdProviderUnavailable).into_owned(),
+            }
+        };
+        if matches!(ack, SteerAck::Rejected { .. }) {
+            if let Ok(mut queue) = ctx.local_input_echo_ids.lock() {
+                if let Some(pos) = queue.iter().position(|existing| existing == &cid) {
+                    queue.remove(pos);
+                }
+            }
+        } else {
+            promote_pending_first_turn_default_model(ctx);
+        }
+        return ack;
+    }
+    // Deferred 启动期尚无 handle 时保留回退。
+    if ctx
         .runtime
         .dispatch(jeikcode_coding::DriverCommand::Submit(input))
-        .is_ok();
-    if ok {
+        .is_ok()
+    {
         promote_pending_first_turn_default_model(ctx);
+        SteerAck::SteerPending {
+            client_input_id: cid,
+            turn_id: 0,
+        }
+    } else {
+        SteerAck::Rejected {
+            reason: crate::i18n::t(crate::i18n::Msg::CmdProviderUnavailable).into_owned(),
+        }
     }
-    ok
 }
 
 fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInput) -> bool {
-    // Callers use this helper only for fresh turns (steers go through
-    // submit_foreground_steer_runtime). Do not infer from runtime status:
-    // status can lag one event-loop turn on cold start, which used to swallow
-    // the InputAccepted echo for a fast second prompt.
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient, SubmitAck};
+    let cid = input
+        .id
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("u-{}", uuid::Uuid::new_v4()));
+    let mut input = input;
+    input.id = Some(cid.clone());
     let echo = input.clone();
-    let ok = ctx
-        .runtime
-        .dispatch(jeikcode_coding::DriverCommand::Submit(input))
-        .is_ok();
+    let ok = if let Some(handle) = ctx.runtime.active_handle_for_registry() {
+        record_local_echo_id(&ctx.local_input_echo_ids, &cid);
+        let session_id = ctx.current_session.id.clone();
+        let working_dir = ctx.working_dir.clone();
+        let ack = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(InProcessSessionHost::new().submit_turn(
+                    &session_id,
+                    &working_dir,
+                    &handle,
+                    input,
+                ))
+            })
+        } else {
+            SubmitAck::Rejected {
+                reason: "runtime unavailable".into(),
+            }
+        };
+        let accepted = !matches!(ack, SubmitAck::Rejected { .. });
+        if !accepted {
+            if let Ok(mut queue) = ctx.local_input_echo_ids.lock() {
+                if let Some(pos) = queue.iter().position(|existing| existing == &cid) {
+                    queue.remove(pos);
+                }
+            }
+        }
+        accepted
+    } else {
+        let dispatched = ctx
+            .runtime
+            .dispatch(jeikcode_coding::DriverCommand::Submit(input))
+            .is_ok();
+        if dispatched {
+            record_local_input_in_registry(ctx, &echo);
+        }
+        dispatched
+    };
     if ok {
-        record_local_input_in_registry(ctx, &echo);
         mirror_live_user_message(
             &mut ctx.current_session,
             echo.text.clone(),
@@ -144,18 +250,11 @@ fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInpu
 }
 
 /// Record a TUI-local submission as a registry `InputAccepted` view event.
-/// Without hub binding `native_live::submit` is bypassed, so this keeps the L2
-/// replay journal complete for a later mid-turn `/webui` attach (and for an
-/// already-running registry-backed WebUI).
+/// Used only as fallback for deferred runtimes without a bound handle.
 pub(crate) fn record_local_input_in_registry(ctx: &LoopCtx, input: &jeikcode_coding::UserInput) {
     use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
     if let Some(id) = input.id.as_ref() {
-        if let Ok(mut ids) = ctx.local_input_echo_ids.lock() {
-            if ids.len() >= 64 {
-                ids.clear();
-            }
-            ids.insert(id.clone());
-        }
+        record_local_echo_id(&ctx.local_input_echo_ids, id);
     }
     let session_id = ctx.current_session.id.clone();
     let reg = SessionRuntimeRegistry::global();
@@ -196,33 +295,43 @@ pub(crate) fn record_local_steer_cancelled_in_registry(
     );
 }
 
-/// Publish a TUI-originated mid-turn steer as a pending steer view event so
-/// other views (WebUI) can immediately show the same “steer requested” card
-/// before the kernel folds it at the next round boundary.
-pub(crate) fn record_local_steer_pending_in_registry(
+fn enqueue_queued_in_host(
     ctx: &LoopCtx,
-    input: &jeikcode_coding::UserInput,
+    id: &str,
+    text: &str,
+    display_text: &str,
+    images: &[ImageContent],
 ) {
-    use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
-    let session_id = ctx.current_session.id.clone();
-    let reg = SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
-    if let Some(handle) = ctx.runtime.active_handle_for_registry() {
-        let _ = reg.bind_handle(
-            &session_id,
-            handle,
-            Some(ctx.foreground_runtime_id.as_u64()),
-        );
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
     }
-    let _ = reg.push_view_event(
-        &session_id,
-        SessionViewEvent::SteerPending {
-            text: input.text.clone(),
-            display_text: input.display_text.clone(),
-            images: input.images.clone(),
-            client_input_id: input.id.clone(),
-        },
-    );
+    let sid = ctx.current_session.id.clone();
+    let input = jeikcode_coding::UserInput {
+        text: text.to_string(),
+        images: images.to_vec(),
+        id: Some(id.to_string()),
+        display_text: Some(display_text.to_string()),
+    };
+    tokio::task::block_in_place(|| {
+        let _ = tokio::runtime::Handle::current()
+            .block_on(InProcessSessionHost::new().enqueue_queued_input(&sid, input));
+    });
+}
+
+fn retire_queued_in_host(ctx: &LoopCtx, id: Option<&str>) {
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    let Some(cid) = id.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let sid = ctx.current_session.id.clone();
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current()
+            .block_on(InProcessSessionHost::new().retire_queued_input(&sid, cid));
+    });
 }
 
 fn reload_runtime_provider(ctx: &LoopCtx) -> Result<(), jeikcode_coding::RuntimeUnavailable> {
@@ -2064,6 +2173,7 @@ mod submit_hold_tests {
     fn interrupt_staging_preserves_fifo_and_existing_type_ahead() {
         fn queued(text: &str, marker: usize) -> crate::state::QueuedMessage {
             crate::state::QueuedMessage {
+                id: None,
                 text: text.into(),
                 images: Vec::new(),
                 image_markers: vec![marker],
@@ -3671,7 +3781,7 @@ pub struct LoopCtx {
     /// `InputAccepted` echo must not be rendered a second time by the TUI's
     /// own view bridge.
     pub(crate) local_input_echo_ids:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     pub config: Config,
     pub model_name: String,
     pub(crate) provider_selection_mode: crate::ProviderSelectionMode,
@@ -8630,6 +8740,8 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
     let mut diag_heartbeat = tokio::time::interval(Duration::from_secs(1));
     diag_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     diag_heartbeat.tick().await;
+    let mut tasks_changed_rx =
+        jeikcode_capabilities::tools::bash_runtime::subscribe_tasks_changed();
 
     // Last emitted integer percent for the /upgrade download line.
     // Gate on change so we don't spam the renderer with a progress
@@ -8709,6 +8821,27 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 handle_input(&mut app, &mut ctx, renderer, ev)?;
             }
 
+            changed_sid = tasks_changed_rx.recv() => {
+                if let Ok(sid) = changed_sid {
+                    if sid == ctx.current_session.id {
+                        refresh_task_board(&mut app.state, &ctx);
+                        let mut modal_redraw = false;
+                        if let Some(modal) = app.active_modal.as_mut() {
+                            modal_redraw = modal.tick(&app.state, &ctx);
+                        }
+                        if modal_redraw {
+                            if let Some(modal) = app.active_modal.as_ref() {
+                                modal.draw(&app.buf, &app.state, &ctx, renderer);
+                            }
+                        } else if matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none() {
+                            redraw_idle_preserving_menu(&app, &ctx, renderer);
+                        } else if matches!(app.state.phase, UiPhase::Streaming) && app.active_modal.is_none() {
+                            draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
+                        }
+                    }
+                }
+            }
+
             _ = diag_heartbeat.tick() => {
                 crate::trace::set_phase(&format!("{:?}", app.state.phase));
                 crate::trace::set_prompt(input_priority);
@@ -8718,11 +8851,11 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     "stage=heartbeat {}",
                     crate::trace::kbd()
                 );
-                let old_ids: Vec<String> = app
+                let old_ids: Vec<(String, Option<String>, u64)> = app
                     .state
                     .task_board
                     .iter()
-                    .map(|task| task.task_id.clone())
+                    .map(|task| (task.task_id.clone(), task.input_owner.clone(), task.owner_epoch))
                     .collect();
                 refresh_task_board(&mut app.state, &ctx);
                 let todo_changed =
@@ -8734,11 +8867,11 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     &mut app.buf,
                     renderer,
                 );
-                let new_ids: Vec<String> = app
+                let new_ids: Vec<(String, Option<String>, u64)> = app
                     .state
                     .task_board
                     .iter()
-                    .map(|task| task.task_id.clone())
+                    .map(|task| (task.task_id.clone(), task.input_owner.clone(), task.owner_epoch))
                     .collect();
                 let mut modal_redraw = false;
                 if let Some(modal) = app.active_modal.as_mut() {
@@ -8975,9 +9108,10 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             &mut app.queue_drain_authorized,
                         ) {
                             crate::tuix_trace!("QUE", "pop_front remaining={}", app.message_queue.len());
+                            retire_queued_in_host(&ctx, queued.id.as_deref());
                             if submit_foreground_runtime(
                                 &mut ctx,
-                                runtime_user_input(queued.text, queued.images),
+                                runtime_user_input_with_id(queued.text, queued.images, queued.id),
                             ) {
                                 app.state.on_submit();
                             } else {
@@ -9094,6 +9228,27 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 handle_input(&mut app, &mut ctx, renderer, ev)?;
             }
 
+            changed_sid = tasks_changed_rx.recv() => {
+                if let Ok(sid) = changed_sid {
+                    if sid == ctx.current_session.id {
+                        refresh_task_board(&mut app.state, &ctx);
+                        let mut modal_redraw = false;
+                        if let Some(modal) = app.active_modal.as_mut() {
+                            modal_redraw = modal.tick(&app.state, &ctx);
+                        }
+                        if modal_redraw {
+                            if let Some(modal) = app.active_modal.as_ref() {
+                                modal.draw(&app.buf, &app.state, &ctx, renderer);
+                            }
+                        } else if matches!(app.state.phase, UiPhase::Idle) && app.active_modal.is_none() {
+                            redraw_idle_preserving_menu(&app, &ctx, renderer);
+                        } else if matches!(app.state.phase, UiPhase::Streaming) && app.active_modal.is_none() {
+                            draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
+                        }
+                    }
+                }
+            }
+
             _ = diag_heartbeat.tick() => {
                 crate::trace::set_phase(&format!("{:?}", app.state.phase));
                 crate::trace::set_prompt(input_priority);
@@ -9103,11 +9258,11 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     "stage=heartbeat {}",
                     crate::trace::kbd()
                 );
-                let old_ids: Vec<String> = app
+                let old_ids: Vec<(String, Option<String>, u64)> = app
                     .state
                     .task_board
                     .iter()
-                    .map(|task| task.task_id.clone())
+                    .map(|task| (task.task_id.clone(), task.input_owner.clone(), task.owner_epoch))
                     .collect();
                 refresh_task_board(&mut app.state, &ctx);
                 let todo_changed =
@@ -9119,11 +9274,11 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                     &mut app.buf,
                     renderer,
                 );
-                let new_ids: Vec<String> = app
+                let new_ids: Vec<(String, Option<String>, u64)> = app
                     .state
                     .task_board
                     .iter()
-                    .map(|task| task.task_id.clone())
+                    .map(|task| (task.task_id.clone(), task.input_owner.clone(), task.owner_epoch))
                     .collect();
                 let mut modal_redraw = false;
                 if let Some(modal) = app.active_modal.as_mut() {
@@ -9348,9 +9503,10 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             &mut app.queue_drain_authorized,
                         ) {
                             crate::tuix_trace!("QUE", "pop_front remaining={}", app.message_queue.len());
+                            retire_queued_in_host(&ctx, queued.id.as_deref());
                             if submit_foreground_runtime(
                                 &mut ctx,
-                                runtime_user_input(queued.text, queued.images),
+                                runtime_user_input_with_id(queued.text, queued.images, queued.id),
                             ) {
                                 app.state.on_submit();
                             } else {
@@ -11221,6 +11377,9 @@ fn handle_input(
             renderer.scroll_body(delta);
         }
         InputEvent::MouseDown { column, row } => {
+            if handle_mouse_task_row_click(app, ctx, renderer, column, row) {
+                return Ok(());
+            }
             if handle_mouse_panel_down(app, ctx, column, row) {
                 redraw_after_panel_mouse(app, ctx, renderer);
                 return Ok(());
@@ -11469,7 +11628,10 @@ fn handle_input(
                 // prompt captures mid-turn (Streaming) and legitimately needs
                 // Ctrl+C to cancel the turn, not quit; the Idle gate excludes it.
                 // Mirrors the non-capturing Ctrl+C guard just below.
-                if matches!(app.state.phase, UiPhase::Idle) && is_ctrl_letter(code, modifiers, 'c')
+                let allow_ctrl_c = app.active_modal.as_ref().is_some_and(|m| m.allows_ctrl_c());
+                if matches!(app.state.phase, UiPhase::Idle)
+                    && !allow_ctrl_c
+                    && is_ctrl_letter(code, modifiers, 'c')
                 {
                     app.active_modal = None;
                     arm_shutdown_watchdog(ctx);
@@ -11616,6 +11778,17 @@ fn handle_input(
                 // insert a literal `v`. On HarmonyOS surface the file-path
                 // hint once (clipboard is unreadable there).
                 show_ohos_paste_hint_once(app, ctx, renderer);
+                return Ok(());
+            }
+
+            if !ctx.is_plain_renderer
+                && app.active_modal.is_none()
+                && is_ctrl_letter(code, modifiers, 'g')
+            {
+                refresh_task_board(&mut app.state, ctx);
+                let modal = crate::modals::TasksModal::open_waiting_pty(&app.state);
+                crate::modals::Modal::draw(&modal, &app.buf, &app.state, ctx, renderer);
+                app.active_modal = Some(Box::new(modal));
                 return Ok(());
             }
 
@@ -11914,6 +12087,49 @@ fn apply_panel_scroll(app: &mut App, geom: &MousePanelGeometry, new_start: usize
             app.state.tasks_scroll = clamped as isize;
         }
     }
+}
+
+fn handle_mouse_task_row_click(
+    app: &mut App,
+    ctx: &mut LoopCtx,
+    renderer: &mut dyn Renderer,
+    column: u16,
+    row: u16,
+) -> bool {
+    if ctx.is_plain_renderer {
+        return false;
+    }
+    let col = column as usize;
+    let row = row as usize;
+    let geoms = mouse_panel_geometries(app, ctx);
+    let Some(geom) = geoms.iter().find(|g| g.kind == MousePanelKind::Tasks) else {
+        return false;
+    };
+    let in_body = row >= geom.body_top
+        && row < geom.body_top.saturating_add(geom.track_rows)
+        && col >= geom.col_start
+        && col < geom.col_end;
+    if !in_body {
+        return false;
+    }
+    let has_scrollbar = geom.max_start > 0;
+    if has_scrollbar && col == geom.scrollbar_col {
+        return false;
+    }
+    let task_idx = geom.scroll_start + row.saturating_sub(geom.body_top);
+    let Some(task_id) = app
+        .state
+        .task_board
+        .get(task_idx)
+        .map(|task| task.task_id.clone())
+    else {
+        return false;
+    };
+    refresh_task_board(&mut app.state, ctx);
+    let modal = crate::modals::TasksModal::open_attach(&task_id, &app.state);
+    crate::modals::Modal::draw(&modal, &app.buf, &app.state, ctx, renderer);
+    app.active_modal = Some(Box::new(modal));
+    true
 }
 
 fn handle_mouse_panel_down(app: &mut App, ctx: &LoopCtx, column: u16, row: u16) -> bool {
@@ -13373,6 +13589,7 @@ fn handle_idle_key(
                     };
                     let pending = crate::state::PendingSteer {
                         message: crate::state::QueuedMessage {
+                            id: steer_input.id.clone(),
                             text: steer_input.text.clone(),
                             images: steer_input.images.clone(),
                             image_markers: kept_markers.clone(),
@@ -13380,13 +13597,21 @@ fn handle_idle_key(
                         display_text: line.clone(),
                         message_id: steer_input.id.clone(),
                     };
-                    if submit_foreground_steer_runtime(ctx, steer_input.clone()) {
-                        record_local_steer_pending_in_registry(ctx, &steer_input);
-                        app.state.on_steer_sent(pending);
-                    } else {
-                        renderer.render(UiLine::Error(
-                            crate::i18n::t(crate::i18n::Msg::CmdProviderUnavailable).into_owned(),
-                        ));
+                    match submit_foreground_steer_runtime(ctx, steer_input.clone(), false) {
+                        jeikcode_daemon::session_host::SteerAck::SteerPending { .. } => {
+                            app.state.on_steer_sent(pending);
+                        }
+                        jeikcode_daemon::session_host::SteerAck::WokeHeldTurn { .. } => {
+                            app.state.sleeping = false;
+                            renderer.render(UiLine::UserWithAttachments {
+                                text: expanded.clone(),
+                                attachments: kept_markers.clone(),
+                            });
+                            renderer.flush();
+                        }
+                        jeikcode_daemon::session_host::SteerAck::Rejected { reason } => {
+                            renderer.render(UiLine::Error(reason));
+                        }
                     }
                     app.buf.text.clear();
                     app.buf.cursor = 0;
@@ -13452,7 +13677,10 @@ fn handle_idle_key(
                         // runtime reaches Available (ProviderChanged / startup done)
                         // rather than dropping it with a "provider unavailable" error.
                         crate::tuix_trace!("QUE", "hold first submit until provider ready");
+                        let queued_id = format!("u-{}", uuid::Uuid::new_v4());
+                        enqueue_queued_in_host(&ctx, &queued_id, &expanded, &line, &images);
                         app.message_queue.push_back(crate::state::QueuedMessage {
+                            id: Some(queued_id),
                             text: expanded,
                             images,
                             image_markers: kept_markers,
@@ -13754,9 +13982,9 @@ mod midturn_submit_route_tests {
 
     #[test]
     fn local_input_echo_id_is_consumed_once() {
-        use std::collections::HashSet;
+        use std::collections::VecDeque;
         use std::sync::{Arc, Mutex};
-        let ids = Arc::new(Mutex::new(HashSet::from(["u-local".to_string()])));
+        let ids = Arc::new(Mutex::new(VecDeque::from(["u-local".to_string()])));
         let mut input = jeikcode_coding::UserInput::from("hello");
         input.id = Some("u-local".into());
         let view = jeikcode_coding::session_runtime_registry::SessionViewEvent::InputAccepted {
@@ -13765,6 +13993,18 @@ mod midturn_submit_route_tests {
         };
         assert!(super::consume_local_input_echo_id(&ids, Some(&view)));
         assert!(!super::consume_local_input_echo_id(&ids, Some(&view)));
+    }
+
+    #[test]
+    fn format_spinner_label_shows_sleeping_instead_of_thinking_word() {
+        let mut state = crate::state::UiState::new();
+        state.sleeping = true;
+        let label = super::format_spinner_label(&state, 0);
+        let expected = crate::i18n::t(crate::i18n::Msg::Sleeping).into_owned();
+        assert!(
+            label.starts_with(&expected),
+            "expected sleeping label starting with {expected:?}, got {label:?}"
+        );
     }
 
     #[test]
@@ -15017,18 +15257,41 @@ fn withdraw_pending_steer_to_draft(
     } else {
         pending.display_text.clone()
     };
-    let _ = ctx
-        .runtime
-        .dispatch(jeikcode_coding::DriverCommand::CancelSteer {
-            text: Some(display_text.clone()),
-            message_id: pending.message_id.clone(),
-        });
-    record_local_steer_cancelled_in_registry(
-        ctx,
-        Some(pending.message.text.clone()),
-        Some(display_text.clone()),
-        pending.message_id.clone(),
-    );
+    let handled_by_host = match (
+        ctx.runtime.active_handle_for_registry(),
+        pending.message_id.as_deref(),
+        tokio::runtime::Handle::try_current(),
+    ) {
+        (Some(handle), Some(cid), Ok(rt)) if !cid.trim().is_empty() => {
+            use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+            let sid = ctx.current_session.id.clone();
+            let wd = ctx.working_dir.clone();
+            let text_opt = Some(pending.message.text.clone());
+            let disp_opt = Some(display_text.clone());
+            tokio::task::block_in_place(|| {
+                let _ = rt.block_on(
+                    InProcessSessionHost::new()
+                        .cancel_steer(&sid, &wd, &handle, cid, text_opt, disp_opt),
+                );
+            });
+            true
+        }
+        _ => false,
+    };
+    if !handled_by_host {
+        let _ = ctx
+            .runtime
+            .dispatch(jeikcode_coding::DriverCommand::CancelSteer {
+                text: Some(display_text.clone()),
+                message_id: pending.message_id.clone(),
+            });
+        record_local_steer_cancelled_in_registry(
+            ctx,
+            Some(pending.message.text.clone()),
+            Some(display_text.clone()),
+            pending.message_id.clone(),
+        );
+    }
     app.buf.restore_cancelled_text(display_text);
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -15119,8 +15382,8 @@ fn streaming_executable_slash(line: &str) -> Option<(String, String)> {
     {
         return Some((cmd.to_ascii_lowercase(), String::new()));
     }
-    if cmd.eq_ignore_ascii_case("bg") && arg.trim().is_empty() {
-        return Some(("bg".to_string(), String::new()));
+    if matches!(cmd.to_ascii_lowercase().as_str(), "bg" | "tasks") && arg.trim().is_empty() {
+        return Some((cmd.to_ascii_lowercase(), String::new()));
     }
     if matches!(cmd.to_ascii_lowercase().as_str(), "quit" | "exit") && arg.trim().is_empty() {
         return Some((cmd.to_ascii_lowercase(), String::new()));
@@ -15751,20 +16014,29 @@ fn handle_streaming_key(
                     };
                     let pending = crate::state::PendingSteer {
                         message: crate::state::QueuedMessage {
+                            id: steer_input.id.clone(),
                             text: steer_input.text.clone(),
                             images: steer_input.images.clone(),
-                            image_markers: q_markers,
+                            image_markers: q_markers.clone(),
                         },
                         display_text: line,
                         message_id: steer_input.id.clone(),
                     };
-                    if submit_foreground_steer_runtime(ctx, steer_input.clone()) {
-                        record_local_steer_pending_in_registry(ctx, &steer_input);
-                        app.state.on_steer_sent(pending);
-                    } else {
-                        renderer.render(UiLine::Error(
-                            crate::i18n::t(crate::i18n::Msg::CmdProviderUnavailable).into_owned(),
-                        ));
+                    match submit_foreground_steer_runtime(ctx, steer_input.clone(), false) {
+                        jeikcode_daemon::session_host::SteerAck::SteerPending { .. } => {
+                            app.state.on_steer_sent(pending);
+                        }
+                        jeikcode_daemon::session_host::SteerAck::WokeHeldTurn { .. } => {
+                            app.state.sleeping = false;
+                            renderer.render(UiLine::UserWithAttachments {
+                                text: pending.message.text,
+                                attachments: q_markers,
+                            });
+                            renderer.flush();
+                        }
+                        jeikcode_daemon::session_host::SteerAck::Rejected { reason } => {
+                            renderer.render(UiLine::Error(reason));
+                        }
                     }
                 }
                 _ => {
@@ -15778,7 +16050,10 @@ fn handle_streaming_key(
                             attachments: q_markers.clone(),
                         });
                     }
+                    let queued_id = format!("u-{}", uuid::Uuid::new_v4());
+                    enqueue_queued_in_host(&ctx, &queued_id, &expanded, &line, &q_images);
                     app.message_queue.push_back(crate::state::QueuedMessage {
+                        id: Some(queued_id),
                         text: expanded,
                         images: q_images,
                         image_markers: q_markers,
@@ -19058,6 +19333,9 @@ fn project_kernel_event(
             server_message,
         }),
         Kernel::Steered { count, inputs } => Some(AgentEvent::Steered { count, inputs }),
+        Kernel::UserMessage { message_id, .. } => {
+            Some(AgentEvent::UserMessageIdentified { message_id })
+        }
         Kernel::Cancelled
         | Kernel::Request { .. }
         | Kernel::Snapshot { .. }
@@ -22484,7 +22762,8 @@ fn event_ends_reasoning_segment(ev: &AgentEvent) -> bool {
             | AgentEvent::VisibleSystemEvent { .. }
             | AgentEvent::Warning(_)
             | AgentEvent::RateLimited { .. }
-            | AgentEvent::UserEcho(_)
+            | AgentEvent::UserEcho { .. }
+            | AgentEvent::UserMessageIdentified { .. }
             | AgentEvent::Steered { .. }
             | AgentEvent::TurnComplete { .. }
             | AgentEvent::TurnCancelled { .. }
@@ -24727,13 +25006,24 @@ fn handle_agent_event(
             }
         }
         AgentEvent::ConversationRestored { .. } | AgentEvent::ConversationRestoreFailed { .. } => {}
-        AgentEvent::UserEcho(text) => {
+        AgentEvent::UserEcho { text, .. } => {
             let markers = image_markers_in_order(&text);
             renderer.render(UiLine::UserWithAttachments {
                 text,
                 attachments: markers,
             });
             renderer.flush();
+        }
+        AgentEvent::UserMessageIdentified { message_id } => {
+            // 安全网：当内核直接落盘并广播 UserMessage（如休眠唤醒 / 断线重连）而没有先发 Steered 时，
+            // 仅按精确 message_id 清理本地对应的 pending_steer 卡片。
+            if let Some(confirmed) = state.on_user_message_identified(&message_id) {
+                renderer.render(UiLine::UserWithAttachments {
+                    text: confirmed.message.text,
+                    attachments: confirmed.message.image_markers,
+                });
+                renderer.flush();
+            }
         }
         AgentEvent::SharedRequestResolved { request_id, kind } => {
             // The live hub publishes this only after the runtime accepted a peer's
@@ -24894,12 +25184,21 @@ fn handle_agent_event(
             text,
             display_text,
             images,
+            client_input_id,
         } => {
-            state.on_remote_steer_pending(text, display_text, images);
+            state.on_remote_steer_pending(text, display_text, images, client_input_id);
             renderer.flush();
         }
-        AgentEvent::SteerCancelled { text, display_text } => {
-            state.on_remote_steer_cancelled(text.as_deref(), display_text.as_deref());
+        AgentEvent::SteerCancelled {
+            text,
+            display_text,
+            client_input_id,
+        } => {
+            state.on_remote_steer_cancelled(
+                text.as_deref(),
+                display_text.as_deref(),
+                client_input_id.as_deref(),
+            );
             renderer.flush();
         }
     }
@@ -25106,8 +25405,18 @@ pub(crate) fn mirror_live_ui_event(
 ) {
     use crate::event_loop::ui_event::UiEvent;
     match event {
-        UiEvent::UserEcho(text) => {
-            mirror_live_user_message(session, text.clone(), None, Vec::new(), None);
+        UiEvent::UserEcho {
+            text,
+            id,
+            display_text,
+        } => {
+            mirror_live_user_message(
+                session,
+                text.clone(),
+                display_text.clone(),
+                Vec::new(),
+                id.clone(),
+            );
         }
         UiEvent::Steered { inputs, .. } => {
             for input in inputs {
@@ -25125,17 +25434,39 @@ pub(crate) fn mirror_live_ui_event(
 }
 
 pub(crate) fn consume_local_input_echo_id(
-    ids: &std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    ids: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     view: Option<&jeikcode_coding::session_runtime_registry::SessionViewEvent>,
 ) -> bool {
     use jeikcode_coding::session_runtime_registry::SessionViewEvent;
-    match view {
+    let id = match view {
         Some(SessionViewEvent::InputAccepted {
             client_input_id: Some(id),
             ..
-        }) => ids.lock().map(|mut set| set.remove(id)).unwrap_or(false),
-        _ => false,
-    }
+        })
+        | Some(SessionViewEvent::SteerPending {
+            client_input_id: Some(id),
+            ..
+        }) => Some(id.as_str()),
+        Some(SessionViewEvent::Steered {
+            client_input_ids,
+            woke_held_turn: true,
+            ..
+        }) if client_input_ids.len() == 1 => client_input_ids[0].as_deref(),
+        _ => None,
+    };
+    let Some(id) = id else {
+        return false;
+    };
+    ids.lock()
+        .map(|mut queue| {
+            if let Some(pos) = queue.iter().position(|existing| existing == id) {
+                queue.remove(pos);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
 }
 
 pub(crate) fn apply_session_snapshot(
@@ -26141,6 +26472,9 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
                 promoted: is_promoted,
                 command: task.command.clone(),
                 meta,
+                pty: task.pty,
+                input_owner: task.input_owner.clone(),
+                owner_epoch: task.owner_epoch,
             });
         }
         Some(crate::render::TasksPanelView {
@@ -26414,6 +26748,14 @@ fn format_spinner_label(state: &UiState, queue_len: usize) -> String {
         let mut out = base.into_owned();
         if let Some(d) = state.turn_elapsed().or_else(|| state.phase_elapsed()) {
             out.push_str(&format!(" · {}", crate::render::fmt_turn_elapsed(d)));
+        }
+        return out;
+    }
+    if state.sleeping {
+        let base = crate::i18n::t(crate::i18n::Msg::Sleeping);
+        let mut out = format!("{base}{}", state.ellipsis());
+        if let Some(d) = state.turn_elapsed().or_else(|| state.phase_elapsed()) {
+            out.push_str(&format!(" ({})", crate::render::fmt_turn_elapsed(d)));
         }
         return out;
     }

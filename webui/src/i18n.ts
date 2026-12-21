@@ -1926,6 +1926,7 @@ const zh = {
   'tasks.ptyTakingOver': '接管中...',
   'tasks.ptyTakeoverFailed': '接管输入失败',
   'tasks.ptyInputLocked': 'Agent 正在接管此终端，需等待 Agent 交接输入',
+  'tasks.ptyOwnerChanged': '发送前输入控制权已交回 Agent，未发送，请确认后重试。',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '下次脉冲 {time}',
@@ -3876,6 +3877,7 @@ Please prioritize the user's comment intent and identity. If review is not requi
   'tasks.ptyTakingOver': 'Taking input...',
   'tasks.ptyTakeoverFailed': 'Failed to take input control',
   'tasks.ptyInputLocked': 'Agent is taking over this terminal; wait for Agent to hand input to you',
+  'tasks.ptyOwnerChanged': 'Input control returned to Agent before sending; nothing was sent.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Next pulse in {time}',

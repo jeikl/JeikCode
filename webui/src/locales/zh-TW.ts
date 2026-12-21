@@ -1838,6 +1838,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': '接管中...',
   'tasks.ptyTakeoverFailed': '接管輸入失敗',
   'tasks.ptyInputLocked': 'Agent 正在接管此終端，需等待 Agent 交接輸入',
+  'tasks.ptyOwnerChanged': '傳送前輸入控制權已交回 Agent，未傳送，請確認後重試。',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '下次脈衝 {time}',

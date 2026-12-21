@@ -31,6 +31,10 @@ pub enum RuntimeActivity {
     Starting,
     Ready,
     Running,
+    /// Held-turn wait suspension (`wait` / `wait(pty_to_user=true)`).
+    Sleeping,
+    /// Automatic or manual context compaction in progress.
+    Compacting,
     WaitingApproval,
     WaitingUserInput,
     Reconfiguring,
@@ -44,6 +48,8 @@ impl RuntimeActivity {
         matches!(
             self,
             Self::Running
+                | Self::Sleeping
+                | Self::Compacting
                 | Self::WaitingApproval
                 | Self::WaitingUserInput
                 | Self::Starting
@@ -60,9 +66,22 @@ impl RuntimeActivity {
     pub fn is_live_turn(self) -> bool {
         matches!(
             self,
-            Self::Running | Self::WaitingApproval | Self::WaitingUserInput
+            Self::Running
+                | Self::Sleeping
+                | Self::Compacting
+                | Self::WaitingApproval
+                | Self::WaitingUserInput
         )
     }
+}
+
+/// Result of [`SessionRuntimeRegistry::subscribe_since`].
+pub struct SubscribeSinceOutcome {
+    pub replay: Vec<SequencedSessionEvent>,
+    pub rx: broadcast::Receiver<SequencedSessionEvent>,
+    pub resync_required: bool,
+    pub oldest_seq: u64,
+    pub latest_seq: u64,
 }
 
 /// Outcome of [`SessionRuntimeRegistry::open_or_attach`].
@@ -106,6 +125,8 @@ pub enum SessionViewEvent {
         inputs: Vec<jeikcode_kernel::event::SteeredInput>,
         client_input_ids: Vec<Option<String>>,
         anchor_message_id: Option<String>,
+        /// True when this steer woke a held-turn sleep (no kernel `AgentEvent::Steered`).
+        woke_held_turn: bool,
     },
     /// A steer intent accepted by another view (e.g. a WebUI steer card)
     /// waiting to fold into the running turn.
@@ -177,6 +198,11 @@ struct LiveInner {
     /// Recent agent-observation fingerprints. An observer echoing the journal
     /// back (A,B,A,B…) is dropped before it can peg a core.
     recent_runtime_keys: VecDeque<String>,
+    /// Bounded recent `InputAccepted` ids to make view publication strictly idempotent.
+    recent_input_ids: VecDeque<String>,
+    recent_input_set: HashSet<String>,
+    /// Active pending steer ids not yet folded (`Steered`) or cancelled (`SteerCancelled`).
+    pending_steer_ids: HashSet<String>,
     /// Monotonic LRU access stamp updated on attach/event/command for idle eviction.
     last_touched_seq: u64,
 }
@@ -217,7 +243,56 @@ impl LiveInner {
             event_tx,
             pending_request: None,
             recent_runtime_keys: VecDeque::new(),
+            recent_input_ids: VecDeque::new(),
+            recent_input_set: HashSet::new(),
+            pending_steer_ids: HashSet::new(),
             last_touched_seq: touch_seq,
+        }
+    }
+
+    /// Returns `true` when `view` is a duplicate of an already-recorded view event
+    /// identified by `client_input_id`.
+    fn deduplicate_view(&mut self, view: &SessionViewEvent) -> bool {
+        const RECENT_INPUT_CAP: usize = 256;
+        match view {
+            SessionViewEvent::InputAccepted {
+                client_input_id: Some(id),
+                ..
+            } if !id.is_empty() => {
+                if self.recent_input_set.contains(id) {
+                    return true;
+                }
+                if self.recent_input_ids.len() >= RECENT_INPUT_CAP {
+                    if let Some(evicted) = self.recent_input_ids.pop_front() {
+                        self.recent_input_set.remove(&evicted);
+                    }
+                }
+                self.recent_input_ids.push_back(id.clone());
+                self.recent_input_set.insert(id.clone());
+                false
+            }
+            SessionViewEvent::SteerPending {
+                client_input_id: Some(id),
+                ..
+            } if !id.is_empty() => !self.pending_steer_ids.insert(id.clone()),
+            SessionViewEvent::Steered {
+                client_input_ids, ..
+            } => {
+                for id in client_input_ids.iter().flatten() {
+                    if !id.is_empty() {
+                        self.pending_steer_ids.remove(id);
+                    }
+                }
+                false
+            }
+            SessionViewEvent::SteerCancelled {
+                client_input_id: Some(id),
+                ..
+            } if !id.is_empty() => {
+                self.pending_steer_ids.remove(id);
+                false
+            }
+            _ => false,
         }
     }
 
@@ -449,6 +524,22 @@ fn activity_from_runtime_event(
         | CodingRuntimeEvent::Agent(AgentEvent::ToolStarted { .. })
         | CodingRuntimeEvent::Agent(AgentEvent::ToolResult { .. })
         | CodingRuntimeEvent::Agent(AgentEvent::Reasoning(_)) => RuntimeActivity::Running,
+        CodingRuntimeEvent::TurnSleepChanged { sleeping: true } => RuntimeActivity::Sleeping,
+        CodingRuntimeEvent::TurnSleepChanged { sleeping: false } => {
+            if previous == RuntimeActivity::Sleeping {
+                RuntimeActivity::Running
+            } else {
+                previous
+            }
+        }
+        CodingRuntimeEvent::CompactionStarted { .. } => RuntimeActivity::Compacting,
+        CodingRuntimeEvent::CompactionFinished { .. } => {
+            if previous == RuntimeActivity::Compacting {
+                RuntimeActivity::Running
+            } else {
+                previous
+            }
+        }
         CodingRuntimeEvent::Request(request) => {
             if request.kind
                 == jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
@@ -1056,6 +1147,9 @@ impl SessionRuntimeRegistry {
                 inner.pending_request = None;
             }
         }
+        if inner.deduplicate_view(&view) {
+            return false;
+        }
         inner.push_view(view);
         true
     }
@@ -1101,6 +1195,9 @@ impl SessionRuntimeRegistry {
                 return false;
             }
             inner.pending_request = None;
+        }
+        if inner.deduplicate_view(&view) {
+            return false;
         }
         inner.push_view_for_instance(expected_runtime_instance_id, expected_generation, view);
         true
@@ -1277,6 +1374,100 @@ impl SessionRuntimeRegistry {
             }
             Err(other) => Err(other),
         }
+    }
+
+    /// Subscribe using a single monotonic `registry_seq` cursor and report
+    /// explicit `resync_required` if the journal ring buffer evicted events
+    /// after `after_sequence`.
+    pub fn subscribe_since(
+        &self,
+        key: &SessionKey,
+        working_dir: PathBuf,
+        after_sequence: Option<u64>,
+    ) -> Result<SubscribeSinceOutcome, RegistryError> {
+        match self.subscribe_since_existing(key, after_sequence) {
+            Ok(outcome) => Ok(outcome),
+            Err(RegistryError::UnknownSession { .. }) => {
+                self.open_or_attach(key.clone(), working_dir)?;
+                self.subscribe_since_existing(key, after_sequence)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Authoritative sequence bounds `(oldest_seq, latest_seq)` and active
+    /// pending steer ids for `open_session` snapshot handshakes.
+    pub fn open_snapshot_meta(&self, key: &SessionKey) -> Option<(u64, u64, Vec<String>)> {
+        let guard = self
+            .entry_shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let inner = guard.get(key)?;
+        let oldest_seq = inner
+            .journal
+            .front()
+            .map(|e| e.sequence)
+            .unwrap_or(inner.next_sequence);
+        let latest_seq = inner.next_sequence.saturating_sub(1);
+        let mut pending: Vec<String> = inner.pending_steer_ids.iter().cloned().collect();
+        pending.sort();
+        Some((oldest_seq, latest_seq, pending))
+    }
+
+    /// Reserve the next monotonic session sequence number so daemon `/chat`
+    /// operations and registry-backed watches share one sequence space.
+    pub fn allocate_shared_seq(&self, key: &SessionKey, working_dir: PathBuf) -> u64 {
+        let _ = self.open_or_attach(key.clone(), working_dir);
+        let mut guard = self
+            .entry_shard(key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(inner) = guard.get_mut(key) else {
+            return 0;
+        };
+        let seq = inner.next_sequence;
+        inner.next_sequence = inner.next_sequence.wrapping_add(1);
+        seq
+    }
+
+    fn subscribe_since_existing(
+        &self,
+        key: &SessionKey,
+        after_sequence: Option<u64>,
+    ) -> Result<SubscribeSinceOutcome, RegistryError> {
+        let guard = self
+            .entry_shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let inner = guard.get(key).ok_or(RegistryError::UnknownSession {
+            session_id: key.clone(),
+        })?;
+        let oldest_seq = inner
+            .journal
+            .front()
+            .map(|e| e.sequence)
+            .unwrap_or(inner.next_sequence);
+        let latest_seq = inner.next_sequence.saturating_sub(1);
+        let resync_required = after_sequence
+            .is_some_and(|after| !inner.journal.is_empty() && after.saturating_add(1) < oldest_seq);
+        let replay: Vec<_> = if resync_required {
+            Vec::new()
+        } else {
+            inner
+                .journal
+                .iter()
+                .filter(|e| after_sequence.is_none_or(|after| e.sequence > after))
+                .cloned()
+                .collect()
+        };
+        let rx = inner.event_tx.subscribe();
+        Ok(SubscribeSinceOutcome {
+            replay,
+            rx,
+            resync_required,
+            oldest_seq,
+            latest_seq,
+        })
     }
 
     pub fn release_if_idle(&self, key: &SessionKey) -> bool {
@@ -1970,5 +2161,121 @@ mod tests {
             assert_eq!(inner.meta.paused_since_ms, None);
             assert_eq!(inner.meta.accumulated_paused_ms, 0);
         }
+    }
+
+    #[test]
+    fn turn_sleep_and_compaction_update_activity_and_live_turn() {
+        use crate::runtime::{CodingRuntimeEvent, CompactTrigger, CompactionCompletion};
+
+        assert!(RuntimeActivity::Sleeping.is_busy());
+        assert!(RuntimeActivity::Sleeping.is_live_turn());
+        assert!(RuntimeActivity::Compacting.is_busy());
+        assert!(RuntimeActivity::Compacting.is_live_turn());
+
+        let act = activity_from_runtime_event(
+            &CodingRuntimeEvent::TurnSleepChanged { sleeping: true },
+            RuntimeActivity::Running,
+        );
+        assert_eq!(act, RuntimeActivity::Sleeping);
+        let woke = activity_from_runtime_event(
+            &CodingRuntimeEvent::TurnSleepChanged { sleeping: false },
+            act,
+        );
+        assert_eq!(woke, RuntimeActivity::Running);
+
+        let compacting = activity_from_runtime_event(
+            &CodingRuntimeEvent::CompactionStarted {
+                trigger: CompactTrigger::Manual { focus: None },
+            },
+            RuntimeActivity::Running,
+        );
+        assert_eq!(compacting, RuntimeActivity::Compacting);
+        let finished = activity_from_runtime_event(
+            &CodingRuntimeEvent::CompactionFinished {
+                completion: CompactionCompletion::Interrupted {
+                    trigger: CompactTrigger::Manual { focus: None },
+                    reason: crate::runtime::CompactionInterruption::RuntimeReconfigured,
+                },
+            },
+            compacting,
+        );
+        assert_eq!(finished, RuntimeActivity::Running);
+    }
+
+    #[test]
+    fn push_view_deduplicates_input_accepted_and_pending_steers_by_id() {
+        let reg = SessionRuntimeRegistry::new();
+        let sid: SessionKey = "s-dedup".into();
+        reg.open_or_attach(sid.clone(), PathBuf::from("/p"))
+            .unwrap();
+
+        let mut input = UserInput::from("hello");
+        input.id = Some("u-1".into());
+        assert!(reg.push_view_event(
+            &sid,
+            SessionViewEvent::InputAccepted {
+                input: input.clone(),
+                client_input_id: Some("u-1".into()),
+            }
+        ));
+        assert!(!reg.push_view_event(
+            &sid,
+            SessionViewEvent::InputAccepted {
+                input,
+                client_input_id: Some("u-1".into()),
+            }
+        ));
+
+        assert!(reg.push_view_event(
+            &sid,
+            SessionViewEvent::SteerPending {
+                text: "steer".into(),
+                display_text: Some("steer".into()),
+                images: Vec::new(),
+                client_input_id: Some("st-1".into()),
+            }
+        ));
+        assert!(!reg.push_view_event(
+            &sid,
+            SessionViewEvent::SteerPending {
+                text: "steer".into(),
+                display_text: Some("steer".into()),
+                images: Vec::new(),
+                client_input_id: Some("st-1".into()),
+            }
+        ));
+        // Closing via Steered clears pending id so replays are clean.
+        assert!(reg.push_view_event(
+            &sid,
+            SessionViewEvent::Steered {
+                count: 1,
+                inputs: Vec::new(),
+                client_input_ids: vec![Some("st-1".into())],
+                anchor_message_id: None,
+                woke_held_turn: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn subscribe_since_reports_resync_required_on_eviction() {
+        let reg = SessionRuntimeRegistry::new();
+        let sid: SessionKey = "s-resync".into();
+        reg.open_or_attach(sid.clone(), PathBuf::from("/p"))
+            .unwrap();
+        for i in 0..(JOURNAL_CAP + 5) {
+            reg.push_view_event(&sid, SessionViewEvent::CommandOutput(format!("m-{i}")));
+        }
+        let outcome = reg
+            .subscribe_since(&sid, PathBuf::from("/p"), Some(0))
+            .unwrap();
+        assert!(outcome.resync_required);
+        assert!(outcome.replay.is_empty());
+
+        let cont = reg
+            .subscribe_since(&sid, PathBuf::from("/p"), Some(outcome.latest_seq))
+            .unwrap();
+        assert!(!cont.resync_required);
+        assert!(cont.replay.is_empty());
     }
 }

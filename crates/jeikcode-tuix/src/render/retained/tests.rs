@@ -7581,6 +7581,9 @@ fn todo_and_background_tasks_render_side_by_side_when_wide() {
             promoted: true,
             command: "sleep 240".into(),
             meta: "12s / 30m".into(),
+            pty: false,
+            input_owner: None,
+            owner_epoch: 0,
         }],
     });
 

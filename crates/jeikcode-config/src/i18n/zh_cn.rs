@@ -1523,6 +1523,18 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::TasksAttachUnavailable => "仅运行中的 PTY 任务支持终端输入".into(),
         Msg::TasksPtyAgentControlled => "Agent 正在接管此终端，需等待 Agent 交接输入".into(),
         Msg::TasksAttachInputLabel => "输入".into(),
+        Msg::Sleeping => "休眠中".into(),
+        Msg::TasksPtyWaitingBadge => "等你输入".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} 个终端等待输入 · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab 切换终端 · Enter 发送 · Ctrl+C 发送中断 · Ctrl+H 显隐 · Esc 返回".into()
+        }
+        Msg::TasksPtyOwnerChanged => "输入控制权已交回 AI，未发送；按 Esc 返回。".into(),
+        Msg::TasksPtyExited => "终端进程已退出。".into(),
+        Msg::TasksPtyMaskOn => "掩码".into(),
+        Msg::TasksPtyMaskOff => "明文".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 终止 {id}").into(),
         Msg::TasksKilled { id } => format!("已终止 {id}").into(),
         Msg::TasksKilling { id } => format!("已向 {id} 发送终止信号").into(),

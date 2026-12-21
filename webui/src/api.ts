@@ -805,6 +805,7 @@ export interface TaskLogResponse {
   next_after_line: number;
   running: boolean;
   input_owner?: 'agent' | 'user';
+  owner_epoch?: number;
 }
 
 export interface TaskKillResponse {
@@ -6258,20 +6259,65 @@ export interface TaskInputOwnerResponse {
   task_id?: string;
   session_id?: string;
   input_owner?: 'agent' | 'user';
+  owner_epoch?: number;
   error?: string;
+}
+
+export class TaskInputConflictError extends Error {
+  readonly code: 'owner_changed' | 'input_locked_by_agent';
+  readonly currentEpoch?: number;
+  readonly currentOwner?: 'agent' | 'user';
+
+  constructor(
+    code: 'owner_changed' | 'input_locked_by_agent',
+    message: string,
+    currentEpoch?: number,
+    currentOwner?: 'agent' | 'user',
+  ) {
+    super(message);
+    this.name = 'TaskInputConflictError';
+    this.code = code;
+    this.currentEpoch = currentEpoch;
+    this.currentOwner = currentOwner;
+  }
 }
 
 /** Send user input to a user-owned (handoff) PTY task. */
 export async function sendSessionTaskInput(
   taskId: string,
   data: string,
-): Promise<TaskInputResponse> {
+  opts?: { expectedOwnerEpoch?: number },
+): Promise<TaskInputResponse & { owner_epoch?: number }> {
   const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/input`, {
     method: 'POST',
     headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ data }),
+    body: JSON.stringify({
+      data,
+      ...(typeof opts?.expectedOwnerEpoch === 'number'
+        ? { expected_owner_epoch: opts.expectedOwnerEpoch }
+        : {}),
+    }),
   });
-  if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  if (!resp.ok) {
+    if (resp.status === 409) {
+      const body = await resp.json().catch(() => null) as {
+        error?: string;
+        current_epoch?: number;
+        current_owner?: 'agent' | 'user';
+      } | null;
+      if (body?.error === 'owner_changed' || body?.error === 'input_locked_by_agent') {
+        throw new TaskInputConflictError(
+          body.error,
+          body.error,
+          typeof body.current_epoch === 'number' ? body.current_epoch : undefined,
+          body.current_owner === 'agent' || body.current_owner === 'user'
+            ? body.current_owner
+            : undefined,
+        );
+      }
+    }
+    throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  }
   return resp.json();
 }
 

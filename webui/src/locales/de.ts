@@ -1838,6 +1838,7 @@ export const de: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': 'Übernahme...',
   'tasks.ptyTakeoverFailed': 'Übernahme der Eingabe fehlgeschlagen',
   'tasks.ptyInputLocked': 'Der Agent übernimmt dieses Terminal; warte, bis der Agent die Eingabe übergibt',
+  'tasks.ptyOwnerChanged': 'Die Eingabesteuerung ging vor dem Senden an den Agenten zurück; nichts wurde gesendet.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Nächster Puls in {time}',

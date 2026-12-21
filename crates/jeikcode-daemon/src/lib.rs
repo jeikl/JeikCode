@@ -76,6 +76,7 @@ pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
 pub mod permission_bridge;
+pub mod session_host;
 mod terminal_session;
 pub mod webui;
 
@@ -5273,10 +5274,17 @@ impl ActiveChatRegistry {
     /// of an `/chat` ActiveChatOperation (e.g. a TUI-owned live turn observed
     /// by WebUI via the shared runtime registry).
     pub(crate) async fn next_session_frame_seq(&self, session_id: &str) -> u64 {
+        let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        let key = session_id.to_string();
+        let working_dir = reg
+            .lookup(&key)
+            .map(|entry| entry.working_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let shared = reg.allocate_shared_seq(&key, working_dir);
         let sess_shard = active_chat_shard_idx(session_id);
         let mut sess = self.shards.sessions[sess_shard].write().await;
-        let entry = sess.session_seq.entry(session_id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let entry = sess.session_seq.entry(key).or_insert(0);
+        *entry = (*entry).max(shared);
         *entry
     }
 
@@ -10940,6 +10948,8 @@ struct TaskLogResponse {
     running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_owner: Option<String>,
+    #[serde(default)]
+    owner_epoch: u64,
 }
 
 fn find_bash_runtime_for_session(
@@ -11526,6 +11536,8 @@ async fn session_view_stream(
 struct TaskInputPayload {
     #[serde(default)]
     data: String,
+    #[serde(default)]
+    expected_owner_epoch: Option<u64>,
 }
 
 /// POST /tasks/:id/input - send user input to any live persistent PTY task.
@@ -11549,61 +11561,60 @@ async fn post_session_task_input(
         )
             .into_response();
     }
-    let Some((session_id, rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+    let Some((session_id, _rt, _live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "task not found" })),
         )
             .into_response();
     };
-    if live.background_kind().is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "task is not in background"
-            })),
+    match jeikcode_capabilities::tools::bash_runtime::write_user_stdin_for_task_checked(
+        &trimmed,
+        payload.expected_owner_epoch,
+        &payload.data,
+    ) {
+        Ok(owner_epoch) => Json(serde_json::json!({
+            "ok": true,
+            "task_id": trimmed,
+            "session_id": session_id,
+            "owner_epoch": owner_epoch,
+        }))
+        .into_response(),
+        Err(jeikcode_capabilities::tools::bash_runtime::WriteUserStdinError::NotFound(_)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "task not found" })),
         )
-            .into_response();
-    }
-    let Some(pty) = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "task is not a PTY task"
-            })),
-        )
-            .into_response();
-    };
-    let input_allowed = live.background_kind()
-        == Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
-        || pty.user_input_takeover();
-    if !input_allowed {
-        return (
+            .into_response(),
+        Err(jeikcode_capabilities::tools::bash_runtime::WriteUserStdinError::LockedByAgent {
+            current_epoch,
+            ..
+        }) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "input_locked_by_agent"
+                "error": "input_locked_by_agent",
+                "current_epoch": current_epoch,
+                "current_owner": "agent",
             })),
         )
-            .into_response();
-    }
-    match pty.write_stdin_user(&payload.data) {
-        Ok(()) => {
-            if let Some(coord) = rt.coordinator() {
-                coord.note_pty_activity(&trimmed);
-            }
+            .into_response(),
+        Err(jeikcode_capabilities::tools::bash_runtime::WriteUserStdinError::OwnerChanged {
+            current_epoch,
+            current_owner,
+            ..
+        }) => (
+            StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "ok": true,
-                "task_id": trimmed,
-                "session_id": session_id
-            }))
-            .into_response()
-        }
-        Err(error) => (
+                "ok": false,
+                "error": "owner_changed",
+                "current_epoch": current_epoch,
+                "current_owner": current_owner,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": error })),
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
         )
             .into_response(),
     }
@@ -11729,7 +11740,9 @@ async fn get_session_task_log(
             live.current_phase(),
             jeikcode_capabilities::tools::bash_runtime::LiveTaskPhase::DrainingExit
         ) && live.stop_origin().is_none();
-        let input_owner = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed).map(|pty| {
+        let pty_opt = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed);
+        let owner_epoch = pty_opt.as_ref().map_or(0, |pty| pty.owner_epoch());
+        let input_owner = pty_opt.map(|pty| {
             if live.background_kind() == Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
                 || pty.user_input_takeover()
             {
@@ -11759,6 +11772,7 @@ async fn get_session_task_log(
                 next_after_line,
                 running,
                 input_owner,
+                owner_epoch,
             })
             .into_response();
         }
@@ -11794,6 +11808,7 @@ async fn get_session_task_log(
             next_after_line,
             running,
             input_owner,
+            owner_epoch,
         })
         .into_response();
     }
@@ -11849,6 +11864,7 @@ async fn get_session_task_log(
         next_after_line,
         running: false,
         input_owner: None,
+        owner_epoch: 0,
     })
     .into_response()
 }
@@ -14654,6 +14670,8 @@ fn collect_runtime_session_rows() -> Vec<RuntimeSessionRow> {
             RuntimeActivity::Starting => "starting",
             RuntimeActivity::Ready => "ready",
             RuntimeActivity::Running => "running",
+            RuntimeActivity::Sleeping => "sleeping",
+            RuntimeActivity::Compacting => "compacting",
             RuntimeActivity::WaitingApproval => "waiting_approval",
             RuntimeActivity::WaitingUserInput => "waiting_user_input",
             RuntimeActivity::Reconfiguring => "reconfiguring",
@@ -24486,15 +24504,27 @@ struct PreparedChatWatch {
     head_json: Vec<String>,
     rx: mpsc::UnboundedReceiver<(u64, ChatEvent)>,
     operation_id: Option<String>,
+    pump_cancel: Option<CancellationToken>,
+}
+
+struct WatchCancelGuard(Option<CancellationToken>);
+
+impl Drop for WatchCancelGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
 }
 
 fn registry_watch_turn_active(handle: &jeikcode_coding::CodingRuntimeHandle) -> bool {
-    matches!(
-        handle.status().phase,
-        jeikcode_coding::RuntimePhase::InTurn
-            | jeikcode_coding::RuntimePhase::WaitingApproval
-            | jeikcode_coding::RuntimePhase::Reconfiguring
-    )
+    handle.is_held_turn_sleeping()
+        || matches!(
+            handle.status().phase,
+            jeikcode_coding::RuntimePhase::InTurn
+                | jeikcode_coding::RuntimePhase::WaitingApproval
+                | jeikcode_coding::RuntimePhase::Reconfiguring
+        )
 }
 
 fn project_registry_event_to_chat(
@@ -24548,6 +24578,7 @@ fn project_registry_event_to_chat(
                 inputs,
                 client_input_ids,
                 anchor_message_id,
+                ..
             } => vec![ChatEvent::Steered {
                 count,
                 inputs,
@@ -24638,30 +24669,15 @@ fn project_registry_event_to_chat(
     }
 }
 
-fn registry_watch_cursors() -> &'static std::sync::Mutex<HashMap<String, (u64, u64)>> {
-    static CURSORS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u64, u64)>>> =
-        std::sync::OnceLock::new();
-    CURSORS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn record_registry_watch_cursor(session_id: &str, registry_seq: u64, watch_seq: u64) {
-    let mut guard = registry_watch_cursors()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if guard.len() > 256 {
-        guard.clear();
-    }
-    guard.insert(session_id.to_string(), (registry_seq, watch_seq));
-}
-
 /// Attach `/chat/watch` to a runtime owned by another view (TUI / hub).
-/// Returns the projected in-flight replay head and whether a turn is running.
+/// Uses the single monotonic `registry_seq` directly (no global cursor table)
+/// and signals explicit `ChatEvent::Resync` if the journal evicted past `after_seq`.
 async fn attach_registry_chat_watch(
     state: &AppState,
     session_id: &str,
     tx: mpsc::UnboundedSender<(u64, ChatEvent)>,
     after_seq: Option<u64>,
-) -> Option<(Vec<(u64, ChatEvent)>, bool)> {
+) -> Option<(Vec<(u64, ChatEvent)>, bool, CancellationToken)> {
     let handle = crate::native_live::existing_runner_handle(session_id)?;
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
     let working_dir = match reg.lookup(&session_id.to_string()) {
@@ -24669,29 +24685,22 @@ async fn attach_registry_chat_watch(
         None => state.project.read().await.working_dir.clone(),
     };
     crate::native_live::register_runtime_handle(session_id, &working_dir, handle.clone());
-    let (replay, mut rx) = reg
-        .subscribe_or_empty(&session_id.to_string(), working_dir, None)
+    let outcome = reg
+        .subscribe_since(&session_id.to_string(), working_dir, after_seq)
         .ok()?;
+    let cancel = CancellationToken::new();
     let running = registry_watch_turn_active(&handle);
-    // Honor the client watch cursor: if the reconnect names the exact watch seq
-    // we last produced for this session, skip registry events already covered.
-    let skip_through_registry_seq = after_seq.and_then(|after| {
-        let guard = registry_watch_cursors()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard
-            .get(session_id)
-            .copied()
-            .filter(|(_, watch_seq)| *watch_seq == after)
-            .map(|(reg_seq, _)| reg_seq)
-    });
-    // The registry journal keeps the previous turn's terminal event after the
-    // journal is cleared on TurnFinished/RuntimeStopped. Replaying that stale
-    // terminal to an idle standby watcher (`after_seq=-1`) makes WebUI treat a
-    // finished TUI turn as a fresh `done`: repeated end notifications/sound,
-    // `/sessions` + runtime/tasks/queue refetch storms and a tight idle-watch
-    // reconnect loop. Only replay the CURRENT active turn; idle watchers just
-    // receive the authoritative `state` frame and wait for the next turn.
+    if outcome.resync_required {
+        let skipped = outcome
+            .oldest_seq
+            .saturating_sub(after_seq.unwrap_or(0).saturating_add(1));
+        let _ = tx.send((outcome.latest_seq, ChatEvent::Resync { skipped }));
+        return Some((Vec::new(), running, cancel));
+    }
+    let replay = outcome.replay;
+    let mut rx = outcome.rx;
+    // The registry journal keeps the previous turn's terminal event until a
+    // new turn overwrites it; only replay events belonging to the active turn.
     let replay_after_terminal = replay
         .iter()
         .rposition(|sequenced| {
@@ -24711,18 +24720,10 @@ async fn attach_registry_chat_watch(
         let started_at_ms = reg
             .lookup(&session_id.to_string())
             .and_then(|entry| entry.turn_started_at_ms);
-        // The registry journal stores raw Agent/View observations (one per
-        // streamed delta). Replaying those literally made a newly opened WebUI
-        // rebuild TUI history chunk-by-chunk and inflate token/telemetry state.
-        // Coalesce adjacent text/reasoning/tool-output frames, then emit one
-        // ordered replay batch (same policy as the `/chat` ReplayLog).
         let mut coalesced: Vec<(u64, ChatEvent)> = Vec::new();
         let mut stamped_root_user = false;
         for sequenced in replay.into_iter().skip(replay_after_terminal) {
             let registry_seq = sequenced.sequence;
-            if skip_through_registry_seq.is_some_and(|skip| registry_seq <= skip) {
-                continue;
-            }
             for mut chat_event in
                 project_registry_event_to_chat(&mut projector, session_id, sequenced)
             {
@@ -24735,17 +24736,18 @@ async fn attach_registry_chat_watch(
                 push_coalesced_registry_replay(&mut coalesced, registry_seq, chat_event);
             }
         }
-        for (registry_seq, chat_event) in coalesced {
-            let seq = state.active_chats.next_session_frame_seq(session_id).await;
-            record_registry_watch_cursor(session_id, registry_seq, seq);
-            replay_head.push((seq, chat_event));
-        }
+        // Directly emit authoritative `registry_seq` — single sequence space across tabs.
+        replay_head.extend(coalesced);
     }
-    let chats = state.active_chats.clone();
     let sid = session_id.to_string();
+    let pump_cancel = cancel.clone();
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            let next = tokio::select! {
+                _ = pump_cancel.cancelled() => return,
+                ev = rx.recv() => ev,
+            };
+            match next {
                 Ok(sequenced) => {
                     let registry_seq = sequenced.sequence;
                     let mut terminal = false;
@@ -24756,25 +24758,23 @@ async fn attach_registry_chat_watch(
                             chat_event,
                             ChatEvent::Done { .. } | ChatEvent::Error { .. } | ChatEvent::Stopped
                         );
-                        let seq = chats.next_session_frame_seq(&sid).await;
-                        record_registry_watch_cursor(&sid, registry_seq, seq);
-                        if tx.send((seq, chat_event)).is_err() {
+                        if tx.send((registry_seq, chat_event)).is_err() {
                             return;
                         }
                     }
                     if terminal {
-                        // Match a live /chat operation: close this SSE so the
-                        // browser reconnects its standby watcher (which will
-                        // re-attach here for the next TUI-initiated turn).
                         return;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    let _ = tx.send((0, ChatEvent::Resync { skipped }));
+                    return;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
         }
     });
-    Some((replay_head, running))
+    Some((replay_head, running, cancel))
 }
 
 async fn prepare_chat_watch(
@@ -24803,6 +24803,7 @@ async fn prepare_chat_watch(
     //   缺省           → 全量补发（无游标兜底，前端按身份幂等收敛）
     let mut replay_head: Vec<(u64, ChatEvent)> = Vec::new();
     let mut handshake: Vec<String> = Vec::new();
+    let mut pump_cancel: Option<CancellationToken> = None;
     // Prefer atomic snapshot+subscribe when a turn is live so a mid-stream
     // browser refresh gets the full thinking/text/tool history, not only
     // deltas after reconnect. Idle standby watchers skip this so a leftover
@@ -24954,7 +24955,7 @@ async fn prepare_chat_watch(
                     // No /chat operation owns this session. If a TUI / shared
                     // runtime is live here, relay its turn through the same
                     // ChatEvent wire instead of waiting for a /chat admit.
-                    if let Some((head, running_now)) = attach_registry_chat_watch(
+                    if let Some((head, running_now, cancel)) = attach_registry_chat_watch(
                         state,
                         &session_id,
                         tx.clone(),
@@ -24962,6 +24963,7 @@ async fn prepare_chat_watch(
                     )
                     .await
                     {
+                        pump_cancel = Some(cancel);
                         replay_head.extend(head);
                         handshake.push(chat_watch_state_json(&session_id, running_now));
                     } else if rx.is_empty() {
@@ -25000,7 +25002,7 @@ async fn prepare_chat_watch(
                 spawn_chat_watch_bus_pump(session_id.clone(), bus_rx, tx);
             }
             WatchOutcome::Standby => {
-                if let Some((head, running_now)) = attach_registry_chat_watch(
+                if let Some((head, running_now, cancel)) = attach_registry_chat_watch(
                     state,
                     &session_id,
                     tx.clone(),
@@ -25008,6 +25010,7 @@ async fn prepare_chat_watch(
                 )
                 .await
                 {
+                    pump_cancel = Some(cancel);
                     replay_head.extend(head);
                     handshake.push(chat_watch_state_json(&session_id, running_now));
                 }
@@ -25053,6 +25056,7 @@ async fn prepare_chat_watch(
         head_json,
         rx,
         operation_id: watch_operation_id,
+        pump_cancel,
     })
 }
 
@@ -25114,7 +25118,9 @@ async fn chat_watch(
 
     let (sse_tx, sse_rx) = mpsc::channel::<Arc<str>>(1024);
     let mut raw_rx = prepared.rx;
+    let pump_cancel_guard = WatchCancelGuard(prepared.pump_cancel);
     tokio::spawn(async move {
+        let _pump_cancel_guard = pump_cancel_guard;
         let mut cached_wire: Option<Arc<std::sync::Mutex<SharedChatWireCache>>> = None;
         while let Some((seq, event)) = raw_rx.recv().await {
             let is_resync = matches!(event, ChatEvent::Resync { .. });
@@ -25428,7 +25434,9 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                 let live_sid = prepared.session_id.clone();
                                 let live_op_id = prepared.operation_id.clone();
                                 let chats = state.active_chats.clone();
+                                let pump_cancel_guard = WatchCancelGuard(prepared.pump_cancel);
                                 let handle = tokio::spawn(async move {
+                                    let _pump_cancel_guard = pump_cancel_guard;
                                     // 把全量回放头移入异步订阅任务内部背压发送：不阻塞 ws_receiver，也不会因 >1024 帧瞬时 try_send 爆队列而假断流
                                     for head in head_json {
                                         let frame = wrap_chat_ws_frame(&sid_json, &head);
@@ -28767,7 +28775,10 @@ async fn chat_steer(
         })
         .collect();
     let steer_display_text = (!steer_reference_text.is_empty()).then(|| req.message.clone());
-    let outcome: Result<(), String> = if let Some(tx) =
+    let steer_text_for_settle = steer_text.clone();
+    let steer_images_for_settle = steer_images.clone();
+    let steer_display_for_settle = steer_display_text.clone();
+    let outcome: Result<live_api::SteerOutcome, String> = if let Some(tx) =
         state.active_chats.steer_sender(&req.session_id).await
     {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -28808,7 +28819,48 @@ async fn chat_steer(
         Err("no active turn to steer".into())
     };
     match outcome {
-        Ok(()) => {
+        Ok(live_api::SteerOutcome::WokeHeldTurn) => {
+            // 唤醒休眠 held_turn 时内核不发 AgentEvent::Steered，立即结算持久卡片并广播闭合事件。
+            let steered_input = jeikcode_kernel::event::SteeredInput {
+                text: steer_text_for_settle,
+                images: steer_images_for_settle,
+                message_id: req.client_input_id.clone(),
+                display_text: steer_display_for_settle,
+            };
+            settle_runtime_steer_fold(
+                &req.session_id,
+                std::slice::from_ref(&steered_input),
+                vec![req.client_input_id.clone()],
+                None,
+            )
+            .await;
+            crate::publish_global(crate::GlobalWireEvent::Activity {
+                session_id: req.session_id.clone(),
+                running: true,
+                terminal: None,
+                status: None,
+            });
+            publish_session_view(
+                &state,
+                &req.session_id,
+                jeikcode_coding::session_runtime_registry::SessionViewEvent::Steered {
+                    count: 1,
+                    inputs: vec![steered_input],
+                    client_input_ids: vec![req.client_input_id.clone()],
+                    anchor_message_id: None,
+                    woke_held_turn: true,
+                },
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(ChatSteerResponse {
+                    accepted: true,
+                    error: None,
+                }),
+            )
+        }
+        Ok(live_api::SteerOutcome::Steered) => {
             if let Some(client_id) = req.client_input_id.as_deref() {
                 mark_input_submitted_async(&req.session_id, client_id).await;
                 update_chat_queue_steer_state_with_chats(
@@ -32253,6 +32305,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     use axum::routing::{patch, put};
     crate::logging::init_process_file_logging("jeikcode-daemon.log", "jeikcode-daemon");
     let _ = crate::api_update::bootstrap_initial_assets_on_startup();
+    crate::session_host::spawn_tasks_changed_bridge();
 
     let ServerOpts {
         host,

@@ -1485,6 +1485,20 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             "Agent đang tiếp quản terminal này; hãy đợi Agent bàn giao quyền nhập".into()
         }
         Msg::TasksAttachInputLabel => "Nhập".into(),
+        Msg::Sleeping => "Đang ngủ".into(),
+        Msg::TasksPtyWaitingBadge => "chờ nhập".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} thiết bị đầu cuối chờ nhập · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab chuyển · Enter gửi · Ctrl+C ^C · Ctrl+H ẩn/hiện · Esc quay lại".into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "Quyền nhập đã trả về AI trước khi gửi; nhấn Esc để quay lại.".into()
+        }
+        Msg::TasksPtyExited => "Tiến trình đầu cuối đã thoát.".into(),
+        Msg::TasksPtyMaskOn => "đã che".into(),
+        Msg::TasksPtyMaskOff => "hiển thị".into(),
         Msg::TasksKillHint { id } => format!("Nhấn k lần nữa để dừng {id}").into(),
         Msg::TasksKilled { id } => format!("Đã dừng {id}").into(),
         Msg::TasksKilling { id } => format!("Đã gửi tín hiệu dừng tới {id}").into(),

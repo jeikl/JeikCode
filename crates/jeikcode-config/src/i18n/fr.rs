@@ -353,6 +353,21 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "La saisie terminal est disponible uniquement pour les tâches PTY en cours".into(),
         Msg::TasksPtyAgentControlled => "L'agent prend le contrôle de ce terminal ; attendez que l'agent vous cède la saisie".into(),
         Msg::TasksAttachInputLabel => "Saisie".into(),
+        Msg::Sleeping => "En veille".into(),
+        Msg::TasksPtyWaitingBadge => "saisie".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} terminal en attente de saisie · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab changer · Enter envoyer · Ctrl+C ^C · Ctrl+H masquer · Esc retour"
+                .into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "Le contrôle de saisie est revenu à l'IA avant l'envoi ; appuyez sur Esc.".into()
+        }
+        Msg::TasksPtyExited => "Le processus du terminal s'est terminé.".into(),
+        Msg::TasksPtyMaskOn => "masqué".into(),
+        Msg::TasksPtyMaskOff => "clair".into(),
         Msg::TasksKillHint { id } => format!("Appuyez de nouveau sur k pour arrêter {id}").into(),
         Msg::TasksKilled { id } => format!("{id} arrêtée").into(),
         Msg::TasksKilling { id } => format!("Signal d'arrêt envoyé à {id}").into(),

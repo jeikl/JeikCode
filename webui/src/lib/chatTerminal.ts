@@ -468,7 +468,13 @@ type CanvasPart = {
   text?: string;
   tool?: { id?: string; output?: string; status?: string };
 };
-type CanvasMessage = { role: string; id?: string; parts: CanvasPart[]; ts?: number };
+type CanvasMessage = {
+  role: string;
+  id?: string;
+  clientInputId?: string;
+  parts: CanvasPart[];
+  ts?: number;
+};
 
 /** The optimistic user row painted by send-now / a queued send. */
 export interface PaintedUserRow {
@@ -623,7 +629,34 @@ export function userMessageAlreadyOnCanvas(
   _userTs?: number,
   messageId?: string,
 ): boolean {
-  return !!messageId && messages.some((message) => message.id === messageId);
+  return (
+    !!messageId &&
+    messages.some(
+      (message) =>
+        message.role === 'user' &&
+        (message.id === messageId || message.clientInputId === messageId),
+    )
+  );
+}
+
+/**
+ * 前台 `handleEvent` 与后台 `applyEventToSessionCache` 共用的用户帧幂等准入判断。
+ * - 已按 `id` 或 `clientInputId` 出现在画布上 -> 拒绝重复绘制；
+ * - 无关联 ID 的历史回放帧无法与磁盘行对账 -> 拒绝盲目追加。
+ */
+export function shouldAcceptUserFrame(opts: {
+  messages: CanvasMessage[];
+  knownUserId?: string;
+  isReplay: boolean;
+}): boolean {
+  const { messages, knownUserId, isReplay } = opts;
+  if (knownUserId && userMessageAlreadyOnCanvas(messages, '', undefined, knownUserId)) {
+    return false;
+  }
+  if (isReplay && !knownUserId) {
+    return false;
+  }
+  return true;
 }
 
 /** The newest row is a user prompt that does not yet have assistant text,

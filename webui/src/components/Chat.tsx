@@ -387,6 +387,7 @@ import {
   queueCardAlreadyDelivered,
   queueCardAlreadyOnCanvas,
   queueCardPresentInOutline,
+  shouldAcceptUserFrame,
   findPendingSelfEchoIndex,
   dropSnapshotDuplicates,
   mergeAuthoritativeTail,
@@ -11441,8 +11442,11 @@ export function Chat({
       const knownUserId = event.message_id ?? event.client_input_id;
       noteTurnOperation(targetSid, knownUserId);
       if (
-        knownUserId &&
-        msgs.some((m) => m.role === 'user' && (m.id === knownUserId || m.clientInputId === knownUserId))
+        !shouldAcceptUserFrame({
+          messages: msgs,
+          knownUserId,
+          isReplay: false,
+        })
       ) {
         return;
       }
@@ -11455,6 +11459,16 @@ export function Chat({
         .reverse()
         .find((turn) => outlineMatchesPrompt(turn, event.content, knownUserId));
       if (outlineHit && outlineHit.index < bgOffset) {
+        return;
+      }
+      // 与前台 handleEvent 保持同一幂等契约：无关联 ID 的历史回放帧无法与磁盘行对账，禁止盲目追加。
+      if (
+        !shouldAcceptUserFrame({
+          messages: msgs,
+          knownUserId,
+          isReplay: userReplay,
+        })
+      ) {
         return;
       }
       if (!userReplay) {
@@ -12041,13 +12055,14 @@ export function Chat({
         // `client_input_id` 判重时，缺该字段的回放帧会把旧提问叠加到编辑后的行下面。
         const knownUserId = event.message_id ?? event.client_input_id;
         if (
-          knownUserId
-          && messagesRef.current.some(
-            (m) => m.role === 'user' && (m.id === knownUserId || m.clientInputId === knownUserId),
-          )
+          !shouldAcceptUserFrame({
+            messages: messagesRef.current,
+            knownUserId,
+            isReplay: false,
+          })
         ) {
           // 乐观气泡或去重回声仍证明服务端已受理当前操作；此前被取消的 guard 必须解除。
-          if (!userReplay && echoedSid) beginTokenTurn(echoedSid, knownUserId);
+          if (!userReplay && echoedSid) beginTokenTurn(echoedSid, knownUserId!);
           break;
         }
         const userTs =
@@ -12085,7 +12100,15 @@ export function Chat({
         // so keep deferring to disk. Id-bearing frames that reached here were
         // not on the canvas (e.g. a fast in-flight prompt not persisted yet) and
         // must be painted instead of silently swallowed.
-        if (userReplay && !knownUserId) break;
+        if (
+          !shouldAcceptUserFrame({
+            messages: messagesRef.current,
+            knownUserId,
+            isReplay: userReplay,
+          })
+        ) {
+          break;
+        }
         if (!userReplay) {
           const userDelta = estimateTextTokens(userText);
           lastUserTokensRef.current = userDelta;

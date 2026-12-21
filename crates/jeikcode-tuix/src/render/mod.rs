@@ -782,6 +782,12 @@ pub struct TaskRowView {
     pub command: String,
     /// Pre-formatted timing/pulse meta (e.g. `12s / 30m` or `1m05s`).
     pub meta: String,
+    /// True when backed by a persistent PTY session.
+    pub pty: bool,
+    /// Effective PTY input owner (`"user"` | `"agent"`).
+    pub input_owner: Option<String>,
+    /// Monotonic ownership epoch for optimistic stdin writes.
+    pub owner_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

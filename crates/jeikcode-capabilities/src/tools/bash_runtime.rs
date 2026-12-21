@@ -145,8 +145,15 @@ impl LiveBash {
     pub fn promote_to_background(&self, kind: TaskKind, log_path: impl Into<String>) {
         *self.log_path.write().unwrap_or_else(|e| e.into_inner()) = Some(log_path.into());
         let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*phase, LiveTaskPhase::DrainingExit) {
+        let promoted = if !matches!(*phase, LiveTaskPhase::DrainingExit) {
             *phase = LiveTaskPhase::Background(kind);
+            true
+        } else {
+            false
+        };
+        drop(phase);
+        if promoted && !self.session_id.trim().is_empty() {
+            notify_tasks_changed(&self.session_id);
         }
     }
 
@@ -501,18 +508,22 @@ impl BashRuntimeState {
     }
 
     pub fn register_live_bash(&self, entry: Arc<LiveBash>) {
+        let sid = entry.session_id.clone();
         self.registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(entry);
+        if !sid.trim().is_empty() {
+            notify_tasks_changed(&sid);
+        }
     }
 
     pub fn unregister_live_bash(&self, pid: u32) {
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        let removed_ids: Vec<String> = reg
+        let removed_entries: Vec<(String, String)> = reg
             .iter()
             .filter(|e| e.pid == pid)
-            .map(|e| e.task_id.clone())
+            .map(|e| (e.task_id.clone(), e.session_id.clone()))
             .collect();
         reg.retain(|e| e.pid != pid);
         drop(reg);
@@ -523,7 +534,7 @@ impl BashRuntimeState {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&pid);
         }
-        if !removed_ids.is_empty() {
+        if !removed_entries.is_empty() {
             let mut totals = self
                 .last_pulse_totals
                 .lock()
@@ -532,9 +543,13 @@ impl BashRuntimeState {
                 .pty_pulse_cursors
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for tid in removed_ids {
+            let mut notified_sessions = std::collections::HashSet::new();
+            for (tid, sid) in removed_entries {
                 totals.remove(&tid);
                 pty_cursors.remove(&tid);
+                if !sid.trim().is_empty() && notified_sessions.insert(sid.clone()) {
+                    notify_tasks_changed(&sid);
+                }
             }
         }
     }
@@ -561,13 +576,14 @@ impl BashRuntimeState {
                     hard_limit_secs: e.hard_limit_secs,
                     started_at_ms: e.started_at_ms,
                     pty: pty.is_some(),
-                    input_owner: pty.map(|session| {
+                    input_owner: pty.as_ref().map(|session| {
                         if kind == TaskKind::UserHandoff || session.user_input_takeover() {
                             "user".to_string()
                         } else {
                             "agent".to_string()
                         }
                     }),
+                    owner_epoch: pty.as_ref().map_or(0, |session| session.owner_epoch()),
                 })
             })
             .collect()
@@ -1047,6 +1063,135 @@ pub struct ActiveBackgroundTask {
     /// user_handoff or after explicit user takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_owner: Option<String>,
+    /// Monotonic epoch incremented each time effective PTY input ownership flips.
+    #[serde(default)]
+    pub owner_epoch: u64,
+}
+
+fn tasks_changed_tx() -> &'static tokio::sync::broadcast::Sender<String> {
+    static TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::broadcast::channel(256).0)
+}
+
+/// Broadcast that a session's background tasks or PTY ownership changed.
+/// Both daemon (`publish_tasks_changed`) and TUI subscribe to this single signal.
+pub fn notify_tasks_changed(session_id: &str) {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = tasks_changed_tx().send(trimmed.to_string());
+}
+
+/// Subscribe to live task/PTY-ownership changes across all sessions in-process.
+pub fn subscribe_tasks_changed() -> tokio::sync::broadcast::Receiver<String> {
+    tasks_changed_tx().subscribe()
+}
+
+/// Structured failure reasons for checked PTY user stdin writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteUserStdinError {
+    BadRequest(String),
+    NotFound(String),
+    NotBackground(String),
+    NotPty(String),
+    LockedByAgent {
+        task_id: String,
+        current_epoch: u64,
+    },
+    OwnerChanged {
+        task_id: String,
+        current_epoch: u64,
+        current_owner: String,
+    },
+    WriteFailed(String),
+}
+
+impl std::fmt::Display for WriteUserStdinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(msg)
+            | Self::NotFound(msg)
+            | Self::NotBackground(msg)
+            | Self::NotPty(msg)
+            | Self::WriteFailed(msg) => f.write_str(msg),
+            Self::LockedByAgent { task_id, .. } => write!(
+                f,
+                "task `{task_id}` is controlled by AI; take over input before sending"
+            ),
+            Self::OwnerChanged {
+                task_id,
+                current_owner,
+                ..
+            } => write!(
+                f,
+                "task `{task_id}` input owner changed to `{current_owner}` before send"
+            ),
+        }
+    }
+}
+
+/// Snapshot of a task's live PTY output for interactive attach views.
+#[derive(Clone, Debug)]
+pub struct LivePtyOutputSnapshot {
+    pub text: String,
+    pub running: bool,
+    pub input_owner: Option<String>,
+    pub owner_epoch: u64,
+    pub output_tail_for_mask: String,
+}
+
+/// Read live output directly from `PtySession::output_since` when available,
+/// falling back to the tail of `log_path` if the PTY buffer is unavailable.
+pub fn read_live_pty_output(task_id: &str, max_bytes: usize) -> Option<LivePtyOutputSnapshot> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let found = find_session_runtime_owning_task(target);
+    let pty = crate::tools::bash_pty::lookup(target);
+    let (running, kind, log_path) = match found {
+        Some((_sid, _state, live)) => (true, live.background_kind(), live.log_path()),
+        None => (false, None, None),
+    };
+    let input_owner = pty.as_ref().map(|session| {
+        if kind == Some(TaskKind::UserHandoff) || session.user_input_takeover() {
+            "user".to_string()
+        } else {
+            "agent".to_string()
+        }
+    });
+    let owner_epoch = pty.as_ref().map_or(0, |session| session.owner_epoch());
+    let (text, tail_for_mask) = if let Some(session) = pty.as_ref() {
+        let slice = session.output_since(None, max_bytes);
+        let text = slice.data;
+        let tail_start = text.len().saturating_sub(512);
+        let mut safe_start = tail_start;
+        while safe_start < text.len() && !text.is_char_boundary(safe_start) {
+            safe_start += 1;
+        }
+        (text.clone(), text[safe_start..].to_string())
+    } else if let Some(path) = log_path.as_deref().filter(|p| !p.is_empty()) {
+        let bytes = std::fs::read(path).ok()?;
+        let start = bytes.len().saturating_sub(max_bytes);
+        let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+        let tail_start = text.len().saturating_sub(512);
+        let mut safe_start = tail_start;
+        while safe_start < text.len() && !text.is_char_boundary(safe_start) {
+            safe_start += 1;
+        }
+        (text.clone(), text[safe_start..].to_string())
+    } else {
+        return None;
+    };
+    Some(LivePtyOutputSnapshot {
+        text,
+        running,
+        input_owner,
+        owner_epoch,
+        output_tail_for_mask: tail_for_mask,
+    })
 }
 
 /// 读取指定会话名下仍在后台运行的命令快照（按运行态隔离，供压缩 `<background-work>`、`<back_process>` 与看板共用）。
@@ -1055,35 +1200,66 @@ pub fn active_background_tasks_for_session(session_id: &str) -> Vec<ActiveBackgr
         .unwrap_or_default()
 }
 
+/// Write user input into a live persistent PTY task with optional optimistic
+/// `expected_owner_epoch` verification to prevent racing with auto-release.
+pub fn write_user_stdin_for_task_checked(
+    task_id: &str,
+    expected_owner_epoch: Option<u64>,
+    data: &str,
+) -> Result<u64, WriteUserStdinError> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return Err(WriteUserStdinError::BadRequest(
+            "task_id is required".to_string(),
+        ));
+    }
+    if data.is_empty() {
+        return Err(WriteUserStdinError::BadRequest(
+            "input data must not be empty".to_string(),
+        ));
+    }
+    let Some((_session_id, state, live)) = find_session_runtime_owning_task(target) else {
+        return Err(WriteUserStdinError::NotFound(format!(
+            "task `{target}` not found or not running"
+        )));
+    };
+    let kind = live.background_kind().ok_or_else(|| {
+        WriteUserStdinError::NotBackground(format!("task `{target}` is not in background"))
+    })?;
+    let pty = crate::tools::bash_pty::lookup(target)
+        .ok_or_else(|| WriteUserStdinError::NotPty(format!("task `{target}` is not a PTY task")))?;
+    let current_epoch = pty.owner_epoch();
+    let can_input = kind == TaskKind::UserHandoff || pty.user_input_takeover();
+    let current_owner = if can_input { "user" } else { "agent" };
+    if let Some(expected) = expected_owner_epoch {
+        if current_epoch != expected {
+            return Err(WriteUserStdinError::OwnerChanged {
+                task_id: target.to_string(),
+                current_epoch,
+                current_owner: current_owner.to_string(),
+            });
+        }
+    }
+    if !can_input {
+        return Err(WriteUserStdinError::LockedByAgent {
+            task_id: target.to_string(),
+            current_epoch,
+        });
+    }
+    pty.write_stdin_user(data)
+        .map_err(WriteUserStdinError::WriteFailed)?;
+    if let Some(coord) = state.coordinator() {
+        coord.note_pty_activity(target);
+    }
+    Ok(pty.owner_epoch())
+}
+
 /// Write user input into a live persistent PTY task (service or handoff).
 /// Non-PTY tasks reject user input.
 pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String> {
-    let target = task_id.trim();
-    if target.is_empty() {
-        return Err("task_id is required".to_string());
-    }
-    if data.is_empty() {
-        return Err("input data must not be empty".to_string());
-    }
-    let Some((_session_id, _state, live)) = find_session_runtime_owning_task(target) else {
-        return Err(format!("task `{target}` not found or not running"));
-    };
-    let kind = live
-        .background_kind()
-        .ok_or_else(|| format!("task `{target}` is not in background"))?;
-    let pty = crate::tools::bash_pty::lookup(target)
-        .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
-    let can_input = kind == TaskKind::UserHandoff || pty.user_input_takeover();
-    if !can_input {
-        return Err(format!(
-            "task `{target}` is controlled by AI; take over input before sending"
-        ));
-    }
-    pty.write_stdin_user(data)?;
-    if let Some(coord) = _state.coordinator() {
-        coord.note_pty_activity(target);
-    }
-    Ok(())
+    write_user_stdin_for_task_checked(task_id, None, data)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 /// Apply input-owner takeover to a live PTY task owned by `runtime`.
@@ -1103,9 +1279,19 @@ pub fn set_user_input_takeover_for_runtime(
         .ok_or_else(|| format!("task `{target}` is not in background"))?;
     let pty = crate::tools::bash_pty::lookup(target)
         .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
-    pty.set_user_input_takeover(user_owned);
+    let (changed, _epoch) = pty.set_user_input_takeover(user_owned);
     if let Some(coord) = runtime.coordinator() {
         coord.set_pty_input_owner(target, user_owned);
+    }
+    if changed {
+        let sid = if !live.session_id.trim().is_empty() {
+            Some(live.session_id.clone())
+        } else {
+            runtime.session_id()
+        };
+        if let Some(sid) = sid {
+            notify_tasks_changed(&sid);
+        }
     }
     Ok(if user_owned { "user" } else { "agent" })
 }

@@ -269,6 +269,19 @@ impl<W: Write + Send> RetainedRenderer<W> {
             &self.style_bold(Role::Brand),
         );
         push_str_cells(&mut head, &header, &self.style_bold(Role::ProcessMeta));
+        let waiting_pty_count = view
+            .rows
+            .iter()
+            .filter(|task| task.pty && task.input_owner.as_deref() == Some("user"))
+            .count();
+        if waiting_pty_count > 0 {
+            let hint = crate::i18n::t(crate::i18n::Msg::TasksPtyWaitingHint {
+                count: waiting_pty_count,
+            })
+            .into_owned();
+            push_str_cells(&mut head, "  ·  ", &self.style_for(Role::FoldMuted));
+            push_str_cells(&mut head, &hint, &self.style_bold(Role::Warning));
+        }
         rows.push(head);
 
         let shown = view.rows.len().min(Self::MAX_TASK_PANEL_ROWS);
@@ -311,11 +324,26 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 &self.style_bold(tone),
             );
             let meta = task.meta.trim();
+            let waiting_user = task.pty && task.input_owner.as_deref() == Some("user");
+            let badge = if waiting_user {
+                format!(
+                    " [{}]",
+                    crate::i18n::t(crate::i18n::Msg::TasksPtyWaitingBadge)
+                )
+            } else {
+                String::new()
+            };
+            let badge_w = crate::width::display_width(&badge);
             let meta_w = crate::width::display_width(meta);
-            let cmd_budget = rule_width.saturating_sub(PAD_COL + 4 + meta_w + 2).max(8);
+            let cmd_budget = rule_width
+                .saturating_sub(PAD_COL + 4 + meta_w + badge_w + 2)
+                .max(8);
             let cmd =
                 crate::width::truncate_with_ellipsis(&task.command.replace('\n', " "), cmd_budget);
             push_str_cells(&mut row, &cmd, &self.style_for(Role::FoldFg));
+            if waiting_user {
+                push_str_cells(&mut row, &badge, &self.style_bold(Role::Warning));
+            }
             if !meta.is_empty() {
                 push_str_cells(&mut row, "  ", &pad);
                 push_str_cells(&mut row, meta, &self.style_for(Role::ProcessMeta));

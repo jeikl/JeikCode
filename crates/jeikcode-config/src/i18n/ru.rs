@@ -356,6 +356,21 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "Ввод в терминал доступен только для запущенных PTY-задач".into(),
         Msg::TasksPtyAgentControlled => "Агент принимает этот терминал; дождитесь, пока агент передаст вам ввод".into(),
         Msg::TasksAttachInputLabel => "Ввод".into(),
+        Msg::Sleeping => "Спящий режим".into(),
+        Msg::TasksPtyWaitingBadge => "ждёт ввода".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("Терминалов ждёт ввода: {count} · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab переключить · Enter отправить · Ctrl+C ^C · Ctrl+H скрыть · Esc назад"
+                .into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "Управление вводом вернулось к ИИ до отправки; нажмите Esc.".into()
+        }
+        Msg::TasksPtyExited => "Процесс терминала завершился.".into(),
+        Msg::TasksPtyMaskOn => "скрыто".into(),
+        Msg::TasksPtyMaskOff => "открыто".into(),
         Msg::TasksKillHint { id } => format!("Нажмите k ещё раз, чтобы остановить {id}").into(),
         Msg::TasksKilled { id } => format!("Задача {id} остановлена").into(),
         Msg::TasksKilling { id } => format!("Сигнал остановки отправлен задаче {id}").into(),

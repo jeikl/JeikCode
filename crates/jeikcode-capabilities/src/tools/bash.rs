@@ -2118,6 +2118,20 @@ fn spawn_pty_monitor(
                     let max_wait =
                         pending_since.elapsed() >= Duration::from_millis(PTY_UPDATE_MAX_WAIT_MS);
                     if quiet || max_wait {
+                        // User input is complete once this intermediate update is emitted;
+                        // release control BEFORE emitting TaskUpdate/TasksChanged so no
+                        // subscriber observes a stale `input_owner = "user"` snapshot.
+                        let auto_released =
+                            user_owned && !legacy_handoff && pending_update_from_user;
+                        if auto_released {
+                            let (changed, _) = session.set_user_input_takeover(false);
+                            if let Some(coord) = runtime.coordinator() {
+                                coord.set_pty_input_owner(&live.task_id, false);
+                            }
+                            if changed && !live.session_id.trim().is_empty() {
+                                crate::tools::bash_runtime::notify_tasks_changed(&live.session_id);
+                            }
+                        }
                         let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);
                         let elapsed = live.started_at.elapsed().as_secs();
                         let log_path = live.log_path();
@@ -2132,15 +2146,16 @@ fn spawn_pty_monitor(
                             )
                         {
                             if let Some(coord) = runtime.coordinator() {
+                                let effective_owner = if user_owned && !auto_released {
+                                    "user"
+                                } else {
+                                    "agent"
+                                };
                                 let event = jeikcode_kernel::task_coordinator::InterruptEvent {
                                     task_id: live.task_id.clone(),
                                     kind: task_kind,
                                     pty: true,
-                                    input_owner: Some(if user_owned {
-                                        "user".to_string()
-                                    } else {
-                                        "agent".to_string()
-                                    }),
+                                    input_owner: Some(effective_owner.to_string()),
                                     event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
                                     command: live.command.clone(),
                                     exit_code: None,
@@ -2152,15 +2167,6 @@ fn spawn_pty_monitor(
                                     is_terminal: false,
                                 };
                                 coord.push_task_update(vec![event]).await;
-                            }
-                        }
-                        // User input is complete once the intermediate update is emitted;
-                        // return control to the agent automatically. A pending update
-                        // armed before takeover must not release the user's ownership.
-                        if user_owned && !legacy_handoff && pending_update_from_user {
-                            session.set_user_input_takeover(false);
-                            if let Some(coord) = runtime.coordinator() {
-                                coord.set_pty_input_owner(&live.task_id, false);
                             }
                         }
                         pending_update_since = None;

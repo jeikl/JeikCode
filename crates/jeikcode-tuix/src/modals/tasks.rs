@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
+use zeroize::Zeroizing;
 
 use super::{Modal, ModalAction};
 use crate::event_loop::{Buffer, LoopCtx};
@@ -12,6 +14,7 @@ use crate::state::UiState;
 
 const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
 
+#[derive(Clone)]
 enum View {
     List,
     Log {
@@ -33,11 +36,21 @@ enum View {
         scroll: usize,
         missing: bool,
         follow: bool,
-        input: String,
+        input: Zeroizing<String>,
+        /// Character cursor offset inside `input` for full in-line editing.
+        cursor: usize,
         status: Option<String>,
         /// Service PTY: detaching with an empty draft hands input back to AI;
         /// a non-empty draft keeps user takeover and is restored on re-attach.
         release_to_agent: bool,
+        /// Current authoritative owner (`"user"` | `"agent"`) and epoch.
+        input_owner: Option<String>,
+        owner_epoch: u64,
+        running: bool,
+        /// Tail output snapshot used to auto-detect password/secret prompts.
+        output_tail_for_mask: String,
+        /// Optional explicit toggle (`Ctrl+H`) overriding automatic masking.
+        mask_override: Option<bool>,
     },
 }
 
@@ -46,8 +59,9 @@ pub struct TasksModal {
     selected: usize,
     pending_kill: Option<String>,
     status: Option<String>,
-    last_list_ids: Vec<String>,
-    attach_draft: Option<(String, String)>,
+    last_list_sig: Vec<(String, Option<String>, u64)>,
+    /// 按 task_id 隔离保存未发送草稿，支持在多个 PTY 终端间用 Tab 无损切换。
+    attach_drafts: HashMap<String, Zeroizing<String>>,
 }
 
 impl TasksModal {
@@ -57,9 +71,159 @@ impl TasksModal {
             selected: 0,
             pending_kill: None,
             status: None,
-            last_list_ids: Vec::new(),
-            attach_draft: None,
+            last_list_sig: Vec::new(),
+            attach_drafts: HashMap::new(),
         }
+    }
+
+    /// Directly open a specific task's attach view (e.g., clicking a footer task row).
+    pub fn open_attach(task_id: &str, state: &UiState) -> Self {
+        let mut modal = Self::open();
+        if let Some(task) = state.task_board.iter().find(|t| t.task_id == task_id) {
+            if task.pty {
+                modal.enter_attach_for(task);
+            } else {
+                let (lines, missing) = Self::read_log_tail(&task.log_path);
+                modal.view = View::Log {
+                    task_id: task.task_id.clone(),
+                    command: task.command.clone(),
+                    log_path: task.log_path.clone(),
+                    lines,
+                    scroll: 0,
+                    missing,
+                    follow: true,
+                };
+            }
+        }
+        modal
+    }
+
+    /// Jump straight to the first PTY waiting for user input (e.g., `Ctrl+G`),
+    /// otherwise open the task list.
+    pub fn open_waiting_pty(state: &UiState) -> Self {
+        let waiting = state
+            .task_board
+            .iter()
+            .find(|t| {
+                t.pty
+                    && (t.kind == jeikcode_kernel::tool::TaskKind::UserHandoff
+                        || t.input_owner.as_deref() == Some("user"))
+            })
+            .or_else(|| state.task_board.iter().find(|t| t.pty));
+        if let Some(task) = waiting {
+            if task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff
+                || task.input_owner.as_deref() == Some("user")
+            {
+                return Self::open_attach(&task.task_id, state);
+            }
+        }
+        Self::open()
+    }
+
+    fn ordered_pty_tasks(
+        state: &UiState,
+    ) -> Vec<&jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask> {
+        let mut ptys: Vec<_> = state.task_board.iter().filter(|t| t.pty).collect();
+        ptys.sort_by_key(|t| {
+            let waiting = t.kind == jeikcode_kernel::tool::TaskKind::UserHandoff
+                || t.input_owner.as_deref() == Some("user");
+            (!waiting, t.started_at_ms)
+        });
+        ptys
+    }
+
+    fn read_attach_output(
+        task_id: &str,
+        log_path: &str,
+    ) -> (Vec<String>, bool, bool, Option<String>, u64, String) {
+        if let Some(snap) = jeikcode_capabilities::tools::bash_runtime::read_live_pty_output(
+            task_id,
+            MAX_LOG_TAIL_BYTES as usize,
+        ) {
+            let lines = Self::split_output_lines(&snap.text);
+            return (
+                lines,
+                false,
+                snap.running,
+                snap.input_owner,
+                snap.owner_epoch,
+                snap.output_tail_for_mask,
+            );
+        }
+        let (lines, missing) = Self::read_log_tail(log_path);
+        let tail = lines
+            .iter()
+            .rev()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        (lines, missing, false, None, 0, tail)
+    }
+
+    fn split_output_lines(text: &str) -> Vec<String> {
+        let normalized = text.replace("\r\n", "\n");
+        let mut out = Vec::new();
+        for raw_line in normalized.split('\n') {
+            // 兼容进度条 CR 覆盖输出，只保留每行最后一段可见帧。
+            let visible = raw_line.rsplit('\r').next().unwrap_or(raw_line);
+            out.push(visible.to_string());
+        }
+        if out.len() > 1 && out.last().is_some_and(|last| last.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
+    fn enter_attach_for(
+        &mut self,
+        task: &jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask,
+    ) {
+        let is_handoff = task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff;
+        let input = self
+            .attach_drafts
+            .get(&task.task_id)
+            .cloned()
+            .unwrap_or_else(|| Zeroizing::new(String::new()));
+        let cursor = input.chars().count();
+        let (lines, missing, running, live_owner, live_epoch, tail) =
+            Self::read_attach_output(&task.task_id, &task.log_path);
+        let owner = live_owner.or_else(|| task.input_owner.clone());
+        let epoch = if live_epoch > 0 {
+            live_epoch
+        } else {
+            task.owner_epoch
+        };
+        let status = if !running {
+            Some(t(Msg::TasksPtyExited).into_owned())
+        } else if !is_handoff && owner.as_deref() != Some("user") {
+            Some(t(Msg::TasksPtyAgentControlled).into_owned())
+        } else {
+            None
+        };
+        self.view = View::Attach {
+            task_id: task.task_id.clone(),
+            command: task.command.clone(),
+            log_path: task.log_path.clone(),
+            lines,
+            scroll: 0,
+            missing,
+            follow: true,
+            input,
+            cursor,
+            status,
+            release_to_agent: !is_handoff,
+            input_owner: owner,
+            owner_epoch: epoch,
+            running,
+            output_tail_for_mask: tail,
+            mask_override: None,
+        };
+        self.pending_kill = None;
+        self.status = None;
     }
 
     fn close(renderer: &mut dyn Renderer) -> ModalAction {
@@ -286,8 +450,14 @@ impl TasksModal {
                 missing,
                 follow,
                 input,
+                cursor,
                 status,
                 release_to_agent: _,
+                input_owner,
+                owner_epoch: _,
+                running,
+                output_tail_for_mask,
+                mask_override,
             } => {
                 let title = DiffPanelRow::new(vec![
                     DiffPanelSpan::new(
@@ -303,6 +473,39 @@ impl TasksModal {
                     ),
                 ]);
                 let mut rows = Vec::new();
+                let ptys = Self::ordered_pty_tasks(state);
+                if !ptys.is_empty() {
+                    let mut tab_spans = Vec::new();
+                    for (idx, pty) in ptys.iter().enumerate() {
+                        if idx > 0 {
+                            tab_spans.push(DiffPanelSpan::new("  ", DiffPanelTone::Muted));
+                        }
+                        let active = pty.task_id == *task_id;
+                        let waiting = pty.kind == jeikcode_kernel::tool::TaskKind::UserHandoff
+                            || pty.input_owner.as_deref() == Some("user");
+                        let short_id = if pty.task_id.len() > 12 {
+                            &pty.task_id[..12]
+                        } else {
+                            pty.task_id.as_str()
+                        };
+                        let label = if waiting {
+                            format!("[{short_id}:{}]", t(Msg::TasksPtyWaitingBadge))
+                        } else {
+                            format!("[{short_id}]")
+                        };
+                        let tone = if active {
+                            DiffPanelTone::Highlight
+                        } else if waiting {
+                            DiffPanelTone::Warning
+                        } else {
+                            DiffPanelTone::Muted
+                        };
+                        let span = DiffPanelSpan::new(label, tone);
+                        tab_spans.push(if active { span.bold() } else { span });
+                    }
+                    rows.push(DiffPanelRow::new(tab_spans));
+                }
+                let output_cap = content_cap.saturating_sub(rows.len()).max(1);
                 if *missing {
                     rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
                         t(Msg::TasksLogMissing),
@@ -314,7 +517,7 @@ impl TasksModal {
                         DiffPanelTone::Muted,
                     )]));
                 } else {
-                    let window = content_cap.saturating_sub(1).max(1);
+                    let window = output_cap.saturating_sub(1).max(1);
                     let max_scroll = lines.len().saturating_sub(window);
                     if *follow {
                         *scroll = max_scroll;
@@ -344,11 +547,41 @@ impl TasksModal {
                         )]));
                     }
                 }
+                let auto_masked = jeikcode_capabilities::tools::bash_pty::looks_sensitive_input(
+                    input.as_str(),
+                    output_tail_for_mask,
+                );
+                let masked = mask_override.unwrap_or(auto_masked);
+                let displayed_input = if masked {
+                    let chars = input.chars().count();
+                    let cur = (*cursor).min(chars);
+                    format!("{}|{}", "•".repeat(cur), "•".repeat(chars - cur))
+                } else {
+                    let chars: Vec<char> = input.chars().collect();
+                    let cur = (*cursor).min(chars.len());
+                    let before: String = chars[..cur].iter().collect();
+                    let after: String = chars[cur..].iter().collect();
+                    format!("{before}|{after}")
+                };
+                let mask_label = if masked {
+                    t(Msg::TasksPtyMaskOn)
+                } else {
+                    t(Msg::TasksPtyMaskOff)
+                };
+                let owner_hint = if !*running {
+                    t(Msg::TasksPtyExited).into_owned()
+                } else if input_owner.as_deref() == Some("user") {
+                    t(Msg::SystemEventOwnerUser).into_owned()
+                } else {
+                    t(Msg::SystemEventOwnerAgent).into_owned()
+                };
                 let mut footer = format!(
-                    "{}: {}_  {}",
+                    "{} ({}): {}  [{}]  {}",
                     t(Msg::TasksAttachInputLabel),
-                    input,
-                    t(Msg::TasksAttachHint)
+                    mask_label,
+                    displayed_input,
+                    owner_hint,
+                    t(Msg::TasksPtyTabHint)
                 );
                 if let Some(status) = status.as_deref().filter(|s| !s.trim().is_empty()) {
                     footer.push_str(" · ");
@@ -425,7 +658,7 @@ impl Modal for TasksModal {
                         }
                     }
                     KeyCode::Char('t') if len > 0 => {
-                        if let Some(task) = state.task_board.get(self.selected) {
+                        if let Some(task) = state.task_board.get(self.selected).cloned() {
                             if task.pty {
                                 let is_handoff =
                                     task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff;
@@ -435,27 +668,7 @@ impl Modal for TasksModal {
                                     self.status =
                                         Some(t(Msg::TasksPtyAgentControlled).into_owned());
                                 } else {
-                                    let input = self
-                                        .attach_draft
-                                        .as_ref()
-                                        .filter(|(id, _)| id == &task.task_id)
-                                        .map(|(_, draft)| draft.clone())
-                                        .unwrap_or_default();
-                                    let (lines, missing) = Self::read_log_tail(&task.log_path);
-                                    self.view = View::Attach {
-                                        task_id: task.task_id.clone(),
-                                        command: task.command.clone(),
-                                        log_path: task.log_path.clone(),
-                                        lines,
-                                        scroll: 0,
-                                        missing,
-                                        follow: true,
-                                        input,
-                                        status: None,
-                                        release_to_agent: !is_handoff,
-                                    };
-                                    self.pending_kill = None;
-                                    self.status = None;
+                                    self.enter_attach_for(&task);
                                 }
                             } else {
                                 self.status = Some(t(Msg::TasksAttachUnavailable).into_owned());
@@ -466,12 +679,11 @@ impl Modal for TasksModal {
                         if let Some(task) = state.task_board.get(self.selected) {
                             let id = task.task_id.clone();
                             if self.pending_kill.as_deref() == Some(id.as_str()) {
-                                let _ = jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
-                                    &ctx.current_session.id,
-                                    jeikcode_kernel::task_coordinator::CancelScope::SingleTask(
-                                        id.clone(),
-                                    ),
-                                );
+                                use jeikcode_daemon::session_host::{
+                                    InProcessSessionHost, SessionClient,
+                                };
+                                let _ = InProcessSessionHost::new()
+                                    .kill_task(&ctx.current_session.id, &id);
                                 crate::event_loop::refresh_task_board(state, ctx);
                                 let still_there =
                                     state.task_board.iter().any(|task| task.task_id == id);
@@ -498,21 +710,74 @@ impl Modal for TasksModal {
                 task_id,
                 command,
                 log_path,
-                lines,
+                mut lines,
                 mut scroll,
-                missing,
+                mut missing,
                 mut follow,
                 mut input,
+                mut cursor,
                 mut status,
                 release_to_agent,
+                mut input_owner,
+                mut owner_epoch,
+                mut running,
+                mut output_tail_for_mask,
+                mut mask_override,
             } => {
-                let content_cap = (Self::window_size().1 as usize).saturating_sub(4).max(1);
+                use jeikcode_daemon::session_host::{
+                    InProcessSessionHost, SessionClient, WriteStdinAck,
+                };
+                let content_cap = (Self::window_size().1 as usize).saturating_sub(5).max(1);
                 let page = content_cap.saturating_sub(1).max(1);
                 let max_scroll = lines.len().saturating_sub(page);
                 let mut back = false;
+                let mut switch_target: Option<
+                    jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask,
+                > = None;
+                let host = InProcessSessionHost::new();
+                let char_len = input.chars().count();
+                if cursor > char_len {
+                    cursor = char_len;
+                }
+                let char_to_byte = |s: &str, idx: usize| -> usize {
+                    s.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(s.len())
+                };
                 match code {
                     KeyCode::Esc => {
                         back = true;
+                    }
+                    KeyCode::Left => {
+                        cursor = cursor.saturating_sub(1);
+                    }
+                    KeyCode::Right => {
+                        cursor = (cursor + 1).min(input.chars().count());
+                    }
+                    KeyCode::Home => {
+                        cursor = 0;
+                    }
+                    KeyCode::End => {
+                        cursor = input.chars().count();
+                    }
+                    KeyCode::Delete => {
+                        let len_chars = input.chars().count();
+                        if cursor < len_chars {
+                            let start = char_to_byte(input.as_str(), cursor);
+                            let end = char_to_byte(input.as_str(), cursor + 1);
+                            input.replace_range(start..end, "");
+                        }
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        let ptys = Self::ordered_pty_tasks(state);
+                        if ptys.len() > 1 {
+                            let cur_idx =
+                                ptys.iter().position(|p| p.task_id == task_id).unwrap_or(0);
+                            let next_idx = if matches!(code, KeyCode::Tab) {
+                                (cur_idx + 1) % ptys.len()
+                            } else {
+                                (cur_idx + ptys.len() - 1) % ptys.len()
+                            };
+                            switch_target = Some(ptys[next_idx].clone());
+                        }
                     }
                     KeyCode::Up => {
                         scroll = scroll.saturating_sub(1);
@@ -531,52 +796,119 @@ impl Modal for TasksModal {
                         follow = scroll >= max_scroll;
                     }
                     KeyCode::Enter => {
-                        let mut data = input.clone();
+                        let mut data = Zeroizing::new(input.as_str().to_string());
                         data.push('\n');
-                        match jeikcode_capabilities::tools::bash_runtime::write_user_stdin_for_task(
-                            &task_id, &data,
-                        ) {
-                            Ok(()) => {
+                        match host.write_task_stdin(&task_id, Some(owner_epoch), data.as_str()) {
+                            WriteStdinAck::Ok { .. } => {
                                 input.clear();
+                                cursor = 0;
+                                self.attach_drafts.remove(&task_id);
                                 status = None;
+                                let (nl, nm, nr, no, ne, nt) =
+                                    Self::read_attach_output(&task_id, &log_path);
+                                lines = nl;
+                                missing = nm;
+                                running = nr;
+                                if no.is_some() {
+                                    input_owner = no;
+                                }
+                                owner_epoch = ne;
+                                output_tail_for_mask = nt;
                             }
-                            Err(error) => status = Some(error),
+                            WriteStdinAck::OwnerChanged {
+                                current_epoch,
+                                current_owner,
+                            } => {
+                                owner_epoch = current_epoch;
+                                input_owner = Some(current_owner);
+                                status = Some(t(Msg::TasksPtyOwnerChanged).into_owned());
+                            }
+                            WriteStdinAck::LockedByAgent { current_epoch } => {
+                                owner_epoch = current_epoch;
+                                input_owner = Some("agent".to_string());
+                                status = Some(t(Msg::TasksPtyAgentControlled).into_owned());
+                            }
+                            WriteStdinAck::TaskExited => {
+                                running = false;
+                                status = Some(t(Msg::TasksPtyExited).into_owned());
+                            }
+                            WriteStdinAck::Failed { reason } => status = Some(reason),
                         }
                     }
                     KeyCode::Backspace => {
-                        input.pop();
+                        if cursor > 0 {
+                            let start = char_to_byte(input.as_str(), cursor - 1);
+                            let end = char_to_byte(input.as_str(), cursor);
+                            input.replace_range(start..end, "");
+                            cursor -= 1;
+                        }
                     }
                     KeyCode::Char(c) if _mods.contains(KeyModifiers::CONTROL) => {
                         if c.eq_ignore_ascii_case(&'c') {
-                            match jeikcode_capabilities::tools::bash_runtime::write_user_stdin_for_task(
-                                &task_id, "\u{3}",
-                            ) {
-                                Ok(()) => status = Some("^C sent".to_string()),
-                                Err(error) => status = Some(error),
+                            match host.write_task_stdin(&task_id, Some(owner_epoch), "\u{3}") {
+                                WriteStdinAck::Ok {
+                                    owner_epoch: new_epoch,
+                                } => {
+                                    owner_epoch = new_epoch;
+                                    status = Some("^C sent".to_string());
+                                }
+                                WriteStdinAck::OwnerChanged {
+                                    current_epoch,
+                                    current_owner,
+                                } => {
+                                    owner_epoch = current_epoch;
+                                    input_owner = Some(current_owner);
+                                    status = Some(t(Msg::TasksPtyOwnerChanged).into_owned());
+                                }
+                                WriteStdinAck::LockedByAgent { current_epoch } => {
+                                    owner_epoch = current_epoch;
+                                    input_owner = Some("agent".to_string());
+                                    status = Some(t(Msg::TasksPtyAgentControlled).into_owned());
+                                }
+                                WriteStdinAck::TaskExited => {
+                                    running = false;
+                                    status = Some(t(Msg::TasksPtyExited).into_owned());
+                                }
+                                WriteStdinAck::Failed { reason } => status = Some(reason),
                             }
+                        } else if c.eq_ignore_ascii_case(&'h') {
+                            let auto_masked =
+                                jeikcode_capabilities::tools::bash_pty::looks_sensitive_input(
+                                    input.as_str(),
+                                    &output_tail_for_mask,
+                                );
+                            let cur = mask_override.unwrap_or(auto_masked);
+                            mask_override = Some(!cur);
                         }
                     }
-                    KeyCode::Char(c) => {
-                        input.push(c);
+                    KeyCode::Char(c)
+                        if crate::input::key_action::typable_char(code, _mods) == Some(c) =>
+                    {
+                        let byte_pos = char_to_byte(input.as_str(), cursor);
+                        input.insert(byte_pos, c);
+                        cursor += 1;
                     }
                     _ => {}
                 }
-                if back {
+                if let Some(target) = switch_target {
+                    if input.is_empty() {
+                        self.attach_drafts.remove(&task_id);
+                    } else {
+                        self.attach_drafts.insert(task_id.clone(), input);
+                    }
+                    self.enter_attach_for(&target);
+                } else if back {
                     if release_to_agent {
                         if input.trim().is_empty() {
-                            let _ = jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_task(
-                                &task_id, false,
-                            );
-                            if self
-                                .attach_draft
-                                .as_ref()
-                                .is_some_and(|(id, _)| id == &task_id)
-                            {
-                                self.attach_draft = None;
-                            }
+                            let _ = host.set_task_input_owner(&task_id, false);
+                            self.attach_drafts.remove(&task_id);
                         } else {
-                            self.attach_draft = Some((task_id.clone(), input.clone()));
+                            self.attach_drafts.insert(task_id.clone(), input);
                         }
+                    } else if input.is_empty() {
+                        self.attach_drafts.remove(&task_id);
+                    } else {
+                        self.attach_drafts.insert(task_id.clone(), input);
                     }
                     self.view = View::List;
                 } else {
@@ -589,8 +921,14 @@ impl Modal for TasksModal {
                         missing,
                         follow,
                         input,
+                        cursor,
                         status,
                         release_to_agent,
+                        input_owner,
+                        owner_epoch,
+                        running,
+                        output_tail_for_mask,
+                        mask_override,
                     };
                 }
             }
@@ -658,54 +996,12 @@ impl Modal for TasksModal {
 
     fn draw(&self, _buf: &Buffer, state: &UiState, _ctx: &LoopCtx, renderer: &mut dyn Renderer) {
         let mut copy = Self {
-            view: match &self.view {
-                View::List => View::List,
-                View::Attach {
-                    task_id,
-                    command,
-                    log_path,
-                    lines,
-                    scroll,
-                    missing,
-                    follow,
-                    input,
-                    status,
-                    release_to_agent,
-                } => View::Attach {
-                    task_id: task_id.clone(),
-                    command: command.clone(),
-                    log_path: log_path.clone(),
-                    lines: lines.clone(),
-                    scroll: *scroll,
-                    missing: *missing,
-                    follow: *follow,
-                    input: input.clone(),
-                    status: status.clone(),
-                    release_to_agent: *release_to_agent,
-                },
-                View::Log {
-                    task_id,
-                    command,
-                    log_path,
-                    lines,
-                    scroll,
-                    missing,
-                    follow,
-                } => View::Log {
-                    task_id: task_id.clone(),
-                    command: command.clone(),
-                    log_path: log_path.clone(),
-                    lines: lines.clone(),
-                    scroll: *scroll,
-                    missing: *missing,
-                    follow: *follow,
-                },
-            },
+            view: self.view.clone(),
             selected: self.selected,
             pending_kill: self.pending_kill.clone(),
             status: self.status.clone(),
-            last_list_ids: self.last_list_ids.clone(),
-            attach_draft: self.attach_draft.clone(),
+            last_list_sig: self.last_list_sig.clone(),
+            attach_drafts: self.attach_drafts.clone(),
         };
         copy.redraw(state, renderer);
     }
@@ -713,29 +1009,27 @@ impl Modal for TasksModal {
     fn tick(&mut self, state: &UiState, _ctx: &LoopCtx) -> bool {
         match &mut self.view {
             View::List => {
-                let ids: Vec<String> = state
+                let sig: Vec<(String, Option<String>, u64)> = state
                     .task_board
                     .iter()
-                    .map(|task| task.task_id.clone())
+                    .map(|task| {
+                        (
+                            task.task_id.clone(),
+                            task.input_owner.clone(),
+                            task.owner_epoch,
+                        )
+                    })
                     .collect();
-                if ids == self.last_list_ids {
+                if sig == self.last_list_sig {
                     return false;
                 }
-                self.last_list_ids = ids;
+                self.last_list_sig = sig;
                 if self.selected >= state.task_board.len() {
                     self.selected = state.task_board.len().saturating_sub(1);
                 }
                 true
             }
             View::Log {
-                log_path,
-                lines,
-                scroll,
-                missing,
-                follow,
-                ..
-            }
-            | View::Attach {
                 log_path,
                 lines,
                 scroll,
@@ -757,6 +1051,55 @@ impl Modal for TasksModal {
                 *scroll = lines.len().saturating_sub(page);
                 true
             }
+            View::Attach {
+                task_id,
+                log_path,
+                lines,
+                scroll,
+                missing,
+                follow,
+                status,
+                release_to_agent,
+                input_owner,
+                owner_epoch,
+                running,
+                output_tail_for_mask,
+                ..
+            } => {
+                let (new_lines, new_missing, new_running, new_owner, new_epoch, new_tail) =
+                    Self::read_attach_output(task_id, log_path);
+                let mut changed = false;
+                if new_running != *running {
+                    *running = new_running;
+                    changed = true;
+                    if !new_running {
+                        *status = Some(t(Msg::TasksPtyExited).into_owned());
+                    }
+                }
+                if new_owner != *input_owner || new_epoch != *owner_epoch {
+                    let was_user = input_owner.as_deref() == Some("user");
+                    let now_user = new_owner.as_deref() == Some("user");
+                    *input_owner = new_owner;
+                    *owner_epoch = new_epoch;
+                    changed = true;
+                    if *release_to_agent && was_user && !now_user && *running {
+                        *status = Some(t(Msg::TasksPtyOwnerChanged).into_owned());
+                    }
+                }
+                if new_tail != *output_tail_for_mask {
+                    *output_tail_for_mask = new_tail;
+                    changed = true;
+                }
+                if *follow && (new_lines != *lines || new_missing != *missing) {
+                    *lines = new_lines;
+                    *missing = new_missing;
+                    let content_cap = (Self::window_size().1 as usize).saturating_sub(5).max(1);
+                    let page = content_cap.saturating_sub(1).max(1);
+                    *scroll = lines.len().saturating_sub(page);
+                    changed = true;
+                }
+                changed
+            }
         }
     }
 
@@ -768,13 +1111,24 @@ impl Modal for TasksModal {
         _ctx: &mut LoopCtx,
         _renderer: &mut dyn Renderer,
     ) -> Result<ModalAction> {
-        if let View::Attach { input, .. } = &mut self.view {
-            input.push_str(text);
+        if let View::Attach { input, cursor, .. } = &mut self.view {
+            let cur = (*cursor).min(input.chars().count());
+            let byte_pos = input
+                .char_indices()
+                .nth(cur)
+                .map(|(b, _)| b)
+                .unwrap_or(input.len());
+            input.insert_str(byte_pos, text);
+            *cursor = cur + text.chars().count();
         }
         Ok(ModalAction::Continue)
     }
 
     fn captures_all_keys(&self) -> bool {
         true
+    }
+
+    fn allows_ctrl_c(&self) -> bool {
+        matches!(self.view, View::Attach { .. })
     }
 }

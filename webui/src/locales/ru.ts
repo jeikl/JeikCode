@@ -1838,6 +1838,7 @@ export const ru: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': 'Перехват ввода...',
   'tasks.ptyTakeoverFailed': 'Не удалось взять ввод',
   'tasks.ptyInputLocked': 'Агент принимает этот терминал; дождитесь, пока агент передаст вам ввод',
+  'tasks.ptyOwnerChanged': 'Управление вводом вернулось к агенту до отправки; данные не отправлены.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Следующий импульс через {time}',

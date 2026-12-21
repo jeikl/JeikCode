@@ -775,7 +775,7 @@ pub async fn run(
     let file_index_root = working_dir.clone();
     let ctx = LoopCtx {
         local_input_echo_ids: std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::HashSet::new(),
+            std::collections::VecDeque::new(),
         )),
         config,
         model_name,

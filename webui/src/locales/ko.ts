@@ -1838,6 +1838,7 @@ export const ko: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': '인계 중...',
   'tasks.ptyTakeoverFailed': '입력 인계 실패',
   'tasks.ptyInputLocked': '에이전트가 이 터미널을 인계하는 중입니다. 에이전트가 입력을 넘겨줄 때까지 기다리세요',
+  'tasks.ptyOwnerChanged': '전송 전에 입력 제어권이 에이전트로 돌아가 전송되지 않았습니다.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '다음 펄스까지 {time}',

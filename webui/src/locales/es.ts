@@ -1838,6 +1838,7 @@ export const es: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': 'Tomando entrada...',
   'tasks.ptyTakeoverFailed': 'No se pudo tomar la entrada',
   'tasks.ptyInputLocked': 'El agente está tomando este terminal; espera a que el agente te ceda la entrada',
+  'tasks.ptyOwnerChanged': 'El control de entrada volvió al agente antes de enviar; no se envió nada.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Próximo pulso en {time}',

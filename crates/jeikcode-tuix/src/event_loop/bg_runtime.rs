@@ -318,7 +318,7 @@ impl BackgroundSlots {
                     .push(RuntimeEventPayload::Ui(event.clone()));
                 false
             }
-            AgentEvent::UserEcho(_) => {
+            AgentEvent::UserEcho { .. } => {
                 bg.buffered_events
                     .push(RuntimeEventPayload::Ui(event.clone()));
                 false
@@ -1732,7 +1732,11 @@ mod tests {
             .unwrap();
         manager.apply_background_event(
             RuntimeId::new(2),
-            RuntimeEventPayload::Ui(AgentEvent::UserEcho("question".into())),
+            RuntimeEventPayload::Ui(AgentEvent::UserEcho {
+                text: "question".into(),
+                id: None,
+                display_text: None,
+            }),
         );
         manager.apply_background_event(
             RuntimeId::new(2),

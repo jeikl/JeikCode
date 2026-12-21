@@ -364,6 +364,18 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "僅執行中的 PTY 任務支援終端輸入".into(),
         Msg::TasksPtyAgentControlled => "Agent 正在接管此終端，需等待 Agent 交接輸入".into(),
         Msg::TasksAttachInputLabel => "輸入".into(),
+        Msg::Sleeping => "休眠中".into(),
+        Msg::TasksPtyWaitingBadge => "等待輸入".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} 個終端機等待輸入 · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab 切換終端機 · Enter 傳送 · Ctrl+C 傳送中斷 · Ctrl+H 顯隱 · Esc 返回".into()
+        }
+        Msg::TasksPtyOwnerChanged => "輸入控制權已交回 AI，未傳送；按 Esc 返回。".into(),
+        Msg::TasksPtyExited => "終端機程序已結束。".into(),
+        Msg::TasksPtyMaskOn => "遮罩".into(),
+        Msg::TasksPtyMaskOff => "明文".into(),
         Msg::TasksKillHint { id } => format!("再按一次 k 終止 {id}").into(),
         Msg::TasksKilled { id } => format!("已終止 {id}").into(),
         Msg::TasksKilling { id } => format!("已向 {id} 傳送終止訊號").into(),

@@ -349,6 +349,20 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "터미널 입력은 실행 중인 PTY 작업에서만 사용할 수 있습니다".into(),
         Msg::TasksPtyAgentControlled => "Agent가 이 터미널을 인계하는 중입니다. Agent가 입력을 넘겨줄 때까지 기다리세요".into(),
         Msg::TasksAttachInputLabel => "입력".into(),
+        Msg::Sleeping => "절전 중".into(),
+        Msg::TasksPtyWaitingBadge => "입력 대기".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("터미널 {count}개 입력 대기 · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab 전환 · Enter 전송 · Ctrl+C ^C · Ctrl+H 가리기 · Esc 뒤로".into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "전송 전에 입력 제어권이 AI로 돌아갔습니다. Esc로 돌아가세요.".into()
+        }
+        Msg::TasksPtyExited => "터미널 프로세스가 종료되었습니다.".into(),
+        Msg::TasksPtyMaskOn => "가림".into(),
+        Msg::TasksPtyMaskOff => "표시".into(),
         Msg::TasksKillHint { id } => format!("k를 한 번 더 눌러 {id} 종료").into(),
         Msg::TasksKilled { id } => format!("{id} 종료됨").into(),
         Msg::TasksKilling { id } => format!("{id}에 종료 신호를 보냈습니다").into(),

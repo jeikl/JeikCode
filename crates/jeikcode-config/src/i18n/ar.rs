@@ -351,6 +351,20 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "إدخال الطرفية متاح فقط لمهام PTY قيد التشغيل".into(),
         Msg::TasksPtyAgentControlled => "الوكيل يتولى هذا الطرفية؛ انتظر حتى يسلم الوكيل الإدخال إليك".into(),
         Msg::TasksAttachInputLabel => "الإدخال".into(),
+        Msg::Sleeping => "في وضع السكون".into(),
+        Msg::TasksPtyWaitingBadge => "إدخال".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} طرفية بانتظار الإدخال · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab تبديل · Enter إرسال · Ctrl+C ^C · Ctrl+H إخفاء · Esc رجوع".into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "عاد التحكم في الإدخال إلى الذكاء الاصطناعي قبل الإرسال؛ اضغط Esc للعودة.".into()
+        }
+        Msg::TasksPtyExited => "انتهت عملية الطرفية.".into(),
+        Msg::TasksPtyMaskOn => "مخفي".into(),
+        Msg::TasksPtyMaskOff => "مرئي".into(),
         Msg::TasksKillHint { id } => format!("اضغط k مرة أخرى لإيقاف {id}").into(),
         Msg::TasksKilled { id } => format!("تم إيقاف {id}").into(),
         Msg::TasksKilling { id } => format!("تم إرسال إشارة الإيقاف إلى {id}").into(),

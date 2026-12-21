@@ -352,6 +352,20 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "端末入力は実行中の PTY タスクでのみ利用可能です".into(),
         Msg::TasksPtyAgentControlled => "Agent がこの端末を引き受けています。Agent が入力を引き渡すまでお待ちください".into(),
         Msg::TasksAttachInputLabel => "入力".into(),
+        Msg::Sleeping => "スリープ中".into(),
+        Msg::TasksPtyWaitingBadge => "入力待ち".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} 件の端末が入力待ち · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab 切替 · Enter 送信 · Ctrl+C ^C · Ctrl+H 表示切替 · Esc 戻る".into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "送信前に入力制御が AI に戻りました。Esc で戻ってください。".into()
+        }
+        Msg::TasksPtyExited => "端末プロセスは終了しました。".into(),
+        Msg::TasksPtyMaskOn => "マスク".into(),
+        Msg::TasksPtyMaskOff => "平文".into(),
         Msg::TasksKillHint { id } => format!("もう一度 k を押して {id} を停止").into(),
         Msg::TasksKilled { id } => format!("{id} を停止しました").into(),
         Msg::TasksKilling { id } => format!("{id} に停止シグナルを送信しました").into(),

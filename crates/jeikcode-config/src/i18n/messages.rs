@@ -2073,6 +2073,16 @@ pub enum Msg<'a> {
     TasksAttachUnavailable,
     TasksPtyAgentControlled,
     TasksAttachInputLabel,
+    Sleeping,
+    TasksPtyWaitingBadge,
+    TasksPtyWaitingHint {
+        count: usize,
+    },
+    TasksPtyTabHint,
+    TasksPtyOwnerChanged,
+    TasksPtyExited,
+    TasksPtyMaskOn,
+    TasksPtyMaskOff,
     TasksKillHint {
         id: &'a str,
     },

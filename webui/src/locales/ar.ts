@@ -1838,6 +1838,7 @@ export const ar: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': 'جارٍ الاستلام...',
   'tasks.ptyTakeoverFailed': 'فشل استلام الإدخال',
   'tasks.ptyInputLocked': 'الوكيل يتولى هذا الطرفية؛ انتظر حتى يسلم الوكيل الإدخال إليك',
+  'tasks.ptyOwnerChanged': 'عاد التحكم في الإدخال إلى الوكيل قبل الإرسال؛ لم يُرسل شيء.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'النبضة التالية بعد {time}',

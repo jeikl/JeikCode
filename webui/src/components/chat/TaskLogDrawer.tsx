@@ -3,6 +3,7 @@ import { Check, Copy, ScrollText, X } from 'lucide-react';
 import {
   getSessionTaskLog,
   sendSessionTaskInput,
+  TaskInputConflictError,
   TaskLogCleanedError,
 } from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
@@ -60,6 +61,7 @@ export function TaskLogPanelView({
   const lockedByAgent = task.pty === true && running && inputOwner === 'agent';
   const inputOwnerRef = useRef(inputOwner);
   inputOwnerRef.current = inputOwner;
+  const ownerEpochRef = useRef<number | undefined>(undefined);
 
   const nextLineRef = useRef(0);
   const runningRef = useRef(false);
@@ -95,17 +97,42 @@ export function TaskLogPanelView({
     if (!text.trim() || inputSending || !running) return;
     setInputSending(true);
     setInputError(null);
-    void sendSessionTaskInput(task.taskId, text.endsWith('\n') ? text : `${text}\n`)
-      .then(() => {
+    void sendSessionTaskInput(
+      task.taskId,
+      text.endsWith('\n') ? text : `${text}\n`,
+      { expectedOwnerEpoch: ownerEpochRef.current },
+    )
+      .then((res) => {
+        if (typeof res.owner_epoch === 'number') {
+          ownerEpochRef.current = res.owner_epoch;
+        }
         setUserInput('');
         window.setTimeout(() => inputRef.current?.focus(), 0);
       })
       .catch((err) => {
+        if (err instanceof TaskInputConflictError) {
+          if (typeof err.currentEpoch === 'number') {
+            ownerEpochRef.current = err.currentEpoch;
+          }
+          if (err.currentOwner === 'agent' || err.currentOwner === 'user') {
+            setInputOwner(err.currentOwner);
+          } else {
+            setInputOwner('agent');
+          }
+          setInputError(
+            err.code === 'owner_changed'
+              ? t('tasks.ptyOwnerChanged')
+              : t('tasks.ptyInputLocked'),
+          );
+          return;
+        }
         const message = err instanceof Error ? err.message : '';
         setInputError(
           message.includes('input_locked_by_agent')
             ? t('tasks.ptyInputLocked')
-            : message || t('tasks.ptySendFailed'),
+            : message.includes('owner_changed')
+              ? t('tasks.ptyOwnerChanged')
+              : message || t('tasks.ptySendFailed'),
         );
       })
       .finally(() => {
@@ -194,6 +221,7 @@ export function TaskLogPanelView({
     setInputSending(false);
     setInputError(null);
     setInputOwner(task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'));
+    ownerEpochRef.current = undefined;
     atBottomRef.current = true;
     followRef.current?.reset();
     nextLineRef.current = 0;
@@ -217,6 +245,9 @@ export function TaskLogPanelView({
         setRunning((prev) => (prev !== res.running ? res.running : prev));
         if (res.input_owner === 'agent' || res.input_owner === 'user') {
           setInputOwner((prev) => (prev !== res.input_owner ? res.input_owner! : prev));
+        }
+        if (typeof res.owner_epoch === 'number') {
+          ownerEpochRef.current = res.owner_epoch;
         }
         runningRef.current = res.running;
         if (res.lines.length > 0) {

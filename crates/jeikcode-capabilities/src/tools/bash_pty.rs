@@ -216,7 +216,7 @@ fn escape_input_preview(input: &str, max_chars: usize) -> String {
     out
 }
 
-fn looks_sensitive_input(input: &str, output_tail: &str) -> bool {
+pub fn looks_sensitive_input(input: &str, output_tail: &str) -> bool {
     let out_lower = output_tail.to_ascii_lowercase();
     const PROMPT_HINTS: &[&str] = &[
         "password",
@@ -307,6 +307,8 @@ struct SessionInner {
     closed: AtomicBool,
     /// True after the user explicitly takes input control of an agent-owned PTY.
     user_input_takeover: AtomicBool,
+    /// Monotonic epoch incremented every time effective input ownership flips.
+    owner_epoch: AtomicU64,
     pulse_baseline_ready: AtomicBool,
     agent_input_bytes: AtomicU64,
     user_input_bytes: AtomicU64,
@@ -366,10 +368,20 @@ impl PtySession {
         self.inner.user_input_takeover.load(Ordering::SeqCst)
     }
 
-    pub fn set_user_input_takeover(&self, taken: bool) {
-        self.inner
-            .user_input_takeover
-            .store(taken, Ordering::SeqCst);
+    pub fn owner_epoch(&self) -> u64 {
+        self.inner.owner_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Flip takeover flag and bump `owner_epoch` iff it actually changed.
+    /// Returns `(changed, current_epoch)`.
+    pub fn set_user_input_takeover(&self, taken: bool) -> (bool, u64) {
+        let prev = self.inner.user_input_takeover.swap(taken, Ordering::SeqCst);
+        if prev != taken {
+            let next = self.inner.owner_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            (true, next)
+        } else {
+            (false, self.owner_epoch())
+        }
     }
 
     pub fn mark_pulse_baseline_ready(&self) {
@@ -699,6 +711,7 @@ pub fn spawn_pty_builder(
         exit_rx,
         closed: AtomicBool::new(false),
         user_input_takeover: AtomicBool::new(false),
+        owner_epoch: AtomicU64::new(0),
         pulse_baseline_ready: AtomicBool::new(false),
         agent_input_bytes: AtomicU64::new(0),
         user_input_bytes: AtomicU64::new(0),

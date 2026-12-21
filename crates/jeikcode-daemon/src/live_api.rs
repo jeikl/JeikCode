@@ -1512,9 +1512,13 @@ async fn drain_cancelled_turn(
 async fn submit_as_new_turn(
     handle: &jeikcode_coding::CodingRuntimeHandle,
     events: &mut ChatTurnEventSource,
-    input: jeikcode_coding::UserInput,
+    mut input: jeikcode_coding::UserInput,
     cancel: &CancellationToken,
 ) -> Result<u64, String> {
+    // 身份契约：重试必须携带同一持久 id，避免无 id 请求在忙态重试时写入多条重复消息。
+    if input.id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+        input.id = Some(format!("u-{}", uuid::Uuid::new_v4()));
+    }
     for _ in 0..4 {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
@@ -1542,6 +1546,15 @@ async fn submit_as_new_turn(
     Err("could not start a new turn after stopping the previous one".into())
 }
 
+/// Structured outcome of steering into an active or held-turn runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteerOutcome {
+    /// Folded/queued into an active `run_turn` (kernel will emit `AgentEvent::Steered`).
+    Steered,
+    /// Woke a sleeping `held_turn` (kernel emits `UserMessage`, NO `AgentEvent::Steered`).
+    WokeHeldTurn,
+}
+
 /// One queued WebUI steer waiting for the running `/chat` turn to fold it in.
 pub(crate) struct PendingChatSteer {
     pub text: String,
@@ -1551,7 +1564,7 @@ pub(crate) struct PendingChatSteer {
     pub client_input_id: Option<String>,
     /// 是否立即打断当前输出/未提升前台命令并强制注入。
     pub urgent: bool,
-    pub done: tokio::sync::oneshot::Sender<Result<(), String>>,
+    pub done: tokio::sync::oneshot::Sender<Result<SteerOutcome, String>>,
 }
 
 /// Control signal for steering or canceling steer in the active `/chat` turn.
@@ -1564,9 +1577,10 @@ pub(crate) enum ChatSteerSignal {
     },
 }
 
-/// Submit into an already-running turn. A `Started` receipt means the turn had
-/// already ended and this call opened a new one — cancel that accident so a
-/// steer never becomes a surprise extra turn.
+/// Submit into an already-running (or sleeping held-turn) turn and report whether
+/// it woke a held turn. A `Started` receipt means the turn had already ended and
+/// this call opened a new one — cancel that accident so a steer never becomes a
+/// surprise extra turn.
 pub(crate) async fn steer_into_running_turn(
     handle: &jeikcode_coding::CodingRuntimeHandle,
     text: String,
@@ -1574,8 +1588,8 @@ pub(crate) async fn steer_into_running_turn(
     client_input_id: Option<String>,
     display_text: Option<String>,
     urgent: bool,
-) -> Result<(), String> {
-    if !phase_blocks_new_turn(handle.status().phase) {
+) -> Result<SteerOutcome, String> {
+    if !phase_blocks_new_turn(handle.status().phase) && !handle.is_held_turn_sleeping() {
         return Err("turn is not running".into());
     }
     let input = jeikcode_coding::UserInput {
@@ -1584,14 +1598,12 @@ pub(crate) async fn steer_into_running_turn(
         id: client_input_id,
         display_text,
     };
-    let receipt = if urgent {
-        handle.urgent_submit(input).await
-    } else {
-        handle.submit(input).await
-    };
-    match receipt {
-        Ok(jeikcode_coding::SubmitReceipt::Steered { .. }) => Ok(()),
-        Ok(jeikcode_coding::SubmitReceipt::Started { .. }) => {
+    match handle.submit_steer_with_held_state(input, urgent).await {
+        Ok((jeikcode_coding::SubmitReceipt::Steered { .. }, true)) => {
+            Ok(SteerOutcome::WokeHeldTurn)
+        }
+        Ok((jeikcode_coding::SubmitReceipt::Steered { .. }, false)) => Ok(SteerOutcome::Steered),
+        Ok((jeikcode_coding::SubmitReceipt::Started { .. }, _)) => {
             let _ = handle.cancel().await;
             Err("turn already finished".into())
         }
@@ -3499,6 +3511,7 @@ fn project_registry_event(
                 inputs,
                 client_input_ids,
                 anchor_message_id,
+                ..
             } => crate::live_hub::LiveViewEvent::Steered {
                 count,
                 inputs,

@@ -865,6 +865,8 @@ impl ContextSnapshot {
 /// drops attachments.
 #[derive(Debug, Clone)]
 pub struct QueuedMessage {
+    /// Persistent caller-minted identity assigned at enqueue time (never late-minted on drain).
+    pub id: Option<String>,
     pub text: String,
     pub images: Vec<jeikcode_kernel::message::ImageContent>,
     pub image_markers: Vec<usize>,
@@ -2177,16 +2179,27 @@ impl UiState {
     /// Another view (e.g. WebUI steer card) admitted a steer that is waiting to
     /// fold into the running turn. Surface it in the same pending panel as a
     /// local steer until the kernel confirms or it is withdrawn.
+    /// Identity-first dedup: prefers `client_input_id` when present.
     pub fn on_remote_steer_pending(
         &mut self,
         text: String,
         display_text: Option<String>,
         images: Vec<jeikcode_kernel::message::ImageContent>,
+        client_input_id: Option<String>,
     ) {
         let display = display_text
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| text.clone());
-        if self
+        let id = client_input_id.filter(|v| !v.trim().is_empty());
+        if let Some(ref incoming_id) = id {
+            if self
+                .pending_steers
+                .iter()
+                .any(|pending| pending.message_id.as_deref() == Some(incoming_id.as_str()))
+            {
+                return;
+            }
+        } else if self
             .pending_steers
             .iter()
             .any(|pending| pending.display_text == display || pending.message.text == text)
@@ -2195,28 +2208,57 @@ impl UiState {
         }
         self.pending_steers.push_back(PendingSteer {
             message: QueuedMessage {
+                id: id.clone(),
                 text,
                 images,
                 image_markers: Vec::new(),
             },
             display_text: display,
-            message_id: None,
+            message_id: id,
         });
     }
 
     /// Remove a remote steer that was withdrawn/requeued before folding.
-    pub fn on_remote_steer_cancelled(&mut self, text: Option<&str>, display_text: Option<&str>) {
-        let Some(index) = self.pending_steers.iter().position(|pending| {
-            display_text.is_some_and(|display| pending.display_text == display)
-                || text.is_some_and(|text| {
-                    pending.message.text == text
-                        || strip_steer_envelope_for_tui(&pending.message.text)
-                            == strip_steer_envelope_for_tui(text)
-                })
-        }) else {
+    /// Identity-first match: prefers `client_input_id` when present.
+    pub fn on_remote_steer_cancelled(
+        &mut self,
+        text: Option<&str>,
+        display_text: Option<&str>,
+        client_input_id: Option<&str>,
+    ) {
+        let cid = client_input_id.filter(|v| !v.trim().is_empty());
+        let found = if let Some(id) = cid {
+            self.pending_steers
+                .iter()
+                .position(|pending| pending.message_id.as_deref() == Some(id))
+        } else {
+            self.pending_steers.iter().position(|pending| {
+                display_text.is_some_and(|display| pending.display_text == display)
+                    || text.is_some_and(|text| {
+                        pending.message.text == text
+                            || strip_steer_envelope_for_tui(&pending.message.text)
+                                == strip_steer_envelope_for_tui(text)
+                    })
+            })
+        };
+        let Some(index) = found else {
             return;
         };
         self.pending_steers.remove(index);
+    }
+
+    /// ID-exact cleanup safety net when a persisted `UserMessage` arrives
+    /// without a preceding `AgentEvent::Steered` (e.g. waking a held turn).
+    pub fn on_user_message_identified(&mut self, message_id: &str) -> Option<PendingSteer> {
+        let trimmed = message_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let idx = self
+            .pending_steers
+            .iter()
+            .position(|pending| pending.message_id.as_deref() == Some(trimmed))?;
+        self.pending_steers.remove(idx)
     }
 
     /// The kernel confirmed one or more steered prompts. Return locally-owned
@@ -2232,6 +2274,7 @@ impl UiState {
     /// owned locally (and therefore already rendered when the steer was sent).
     /// Unmatched inputs came from another view (e.g. WebUI) and still need a
     /// user-message row in the TUI transcript.
+    /// Identity-first matching: always prefers exact `message_id` over text.
     pub fn on_steered_matched(
         &mut self,
         inputs: &[jeikcode_kernel::event::SteeredInput],
@@ -2239,18 +2282,49 @@ impl UiState {
         let mut confirmed = Vec::new();
         let mut matched = vec![false; inputs.len()];
         for (idx, input) in inputs.iter().enumerate() {
-            let input_clean = input
-                .display_text
+            let found_idx = if let Some(mid) = input
+                .message_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| strip_steer_envelope_for_tui(&input.text));
-            let found_idx = self.pending_steers.iter().position(|pending| {
-                let pending_clean = strip_steer_envelope_for_tui(&pending.message.text);
-                (pending_clean == input_clean
-                    || pending.message.text.trim() == input.text.trim()
-                    || input.text.contains(pending_clean))
-                    && (input.images.is_empty() || pending.message.images == input.images)
+            {
+                self.pending_steers
+                    .iter()
+                    .position(|pending| pending.message_id.as_deref() == Some(mid))
+            } else {
+                None
+            }
+            .or_else(|| {
+                let input_clean = input
+                    .display_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| strip_steer_envelope_for_tui(&input.text));
+                if input
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                {
+                    // 若双方均有 ID 但不相等，禁止按文本误认领；仅兼容旧无 ID 本地条目。
+                    return self.pending_steers.iter().position(|pending| {
+                        pending.message_id.is_none() && {
+                            let pending_clean = strip_steer_envelope_for_tui(&pending.message.text);
+                            (pending_clean == input_clean
+                                || pending.message.text.trim() == input.text.trim()
+                                || input.text.contains(pending_clean))
+                                && (input.images.is_empty()
+                                    || pending.message.images == input.images)
+                        }
+                    });
+                }
+                self.pending_steers.iter().position(|pending| {
+                    let pending_clean = strip_steer_envelope_for_tui(&pending.message.text);
+                    (pending_clean == input_clean
+                        || pending.message.text.trim() == input.text.trim()
+                        || input.text.contains(pending_clean))
+                        && (input.images.is_empty() || pending.message.images == input.images)
+                })
             });
             if let Some(i) = found_idx {
                 matched[idx] = true;
@@ -3460,6 +3534,7 @@ mod tests {
     #[test]
     fn queued_message_carries_images() {
         let q = QueuedMessage {
+            id: None,
             text: "hi".into(),
             images: vec![jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
@@ -3745,6 +3820,7 @@ mod tests {
         fn pending(text: &str) -> PendingSteer {
             PendingSteer {
                 message: QueuedMessage {
+                    id: None,
                     text: text.to_owned(),
                     images: Vec::new(),
                     image_markers: Vec::new(),
@@ -3845,8 +3921,18 @@ mod tests {
     #[test]
     fn remote_steer_pending_panel_tracks_fold_and_cancel() {
         let mut st = UiState::new();
-        st.on_remote_steer_pending("turn left".into(), Some("turn left".into()), Vec::new());
-        st.on_remote_steer_pending("turn left".into(), Some("turn left".into()), Vec::new());
+        st.on_remote_steer_pending(
+            "turn left".into(),
+            Some("turn left".into()),
+            Vec::new(),
+            Some("m-steer".into()),
+        );
+        st.on_remote_steer_pending(
+            "turn left".into(),
+            Some("turn left".into()),
+            Vec::new(),
+            Some("m-steer".into()),
+        );
         assert_eq!(
             st.pending_steers.len(),
             1,
@@ -3862,8 +3948,13 @@ mod tests {
         assert_eq!(confirmed.len(), 1);
         assert!(st.pending_steers.is_empty());
 
-        st.on_remote_steer_pending("cancel me".into(), Some("cancel me".into()), Vec::new());
-        st.on_remote_steer_cancelled(None, Some("cancel me"));
+        st.on_remote_steer_pending(
+            "cancel me".into(),
+            Some("cancel me".into()),
+            Vec::new(),
+            Some("m-cancel".into()),
+        );
+        st.on_remote_steer_cancelled(None, Some("cancel me"), Some("m-cancel"));
         assert!(st.pending_steers.is_empty());
     }
 
@@ -3871,6 +3962,7 @@ mod tests {
     fn on_steered_matched_marks_only_local_steers() {
         let pending = |text: &str| PendingSteer {
             message: QueuedMessage {
+                id: None,
                 text: text.to_owned(),
                 images: Vec::new(),
                 image_markers: Vec::new(),
@@ -3950,6 +4042,7 @@ mod tests {
         // A mid-turn steer is the same task: it must not reset the stopwatch.
         s.on_steer_sent(PendingSteer {
             message: QueuedMessage {
+                id: None,
                 text: "steer".into(),
                 images: Vec::new(),
                 image_markers: Vec::new(),
@@ -4005,6 +4098,7 @@ mod tests {
             started_at_ms: 0,
             pty: false,
             input_owner: None,
+            owner_epoch: 0,
         };
         let mut st = UiState::new();
         st.apply_task_snapshot(vec![
@@ -4020,5 +4114,28 @@ mod tests {
 
         st.on_session_replaced();
         assert!(st.task_board.is_empty());
+    }
+
+    #[test]
+    fn user_message_identified_clears_only_matching_id() {
+        let mut st = UiState::new();
+        st.on_remote_steer_pending(
+            "a".into(),
+            Some("a".into()),
+            Vec::new(),
+            Some("id-a".into()),
+        );
+        st.on_remote_steer_pending(
+            "b".into(),
+            Some("b".into()),
+            Vec::new(),
+            Some("id-b".into()),
+        );
+        assert!(st.on_user_message_identified("id-missing").is_none());
+        assert_eq!(st.pending_steers.len(), 2);
+        let removed = st.on_user_message_identified("id-a").unwrap();
+        assert_eq!(removed.message_id.as_deref(), Some("id-a"));
+        assert_eq!(st.pending_steers.len(), 1);
+        assert_eq!(st.pending_steers[0].message_id.as_deref(), Some("id-b"));
     }
 }

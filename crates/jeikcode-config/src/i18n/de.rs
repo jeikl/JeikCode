@@ -356,6 +356,22 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "Terminale Eingabe ist nur für laufende PTY-Aufgaben verfügbar".into(),
         Msg::TasksPtyAgentControlled => "Der Agent übernimmt dieses Terminal; warte, bis der Agent die Eingabe übergibt".into(),
         Msg::TasksAttachInputLabel => "Eingabe".into(),
+        Msg::Sleeping => "Schlafmodus".into(),
+        Msg::TasksPtyWaitingBadge => "Eingabe".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} Terminal wartet auf Eingabe · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab wechseln · Enter senden · Ctrl+C ^C · Ctrl+H maskieren · Esc zurück"
+                .into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "Eingabesteuerung wurde vor dem Senden an die KI zurückgegeben; Esc für zurück."
+                .into()
+        }
+        Msg::TasksPtyExited => "Terminalprozess wurde beendet.".into(),
+        Msg::TasksPtyMaskOn => "maskiert".into(),
+        Msg::TasksPtyMaskOff => "Klartext".into(),
         Msg::TasksKillHint { id } => format!("Erneut k drücken, um {id} zu beenden").into(),
         Msg::TasksKilled { id } => format!("{id} beendet").into(),
         Msg::TasksKilling { id } => format!("Stoppsignal an {id} gesendet").into(),

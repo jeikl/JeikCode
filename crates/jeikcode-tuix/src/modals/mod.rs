@@ -167,6 +167,13 @@ pub trait Modal: Send {
         false
     }
 
+    /// Whether this modal intentionally consumes `Ctrl+C` even while `Idle`
+    /// (for example, `TasksModal::View::Attach` forwarding `^C` to a live PTY
+    /// instead of arming the TUI quit watchdog). Default: `false`.
+    fn allows_ctrl_c(&self) -> bool {
+        false
+    }
+
     /// Mid-turn overlays such as `/sessions` must not steal keys from a
     /// blocking prompt (tool approval / user-input / round-cap). Password
     /// prompts stay on top. Default: yield (`true`).

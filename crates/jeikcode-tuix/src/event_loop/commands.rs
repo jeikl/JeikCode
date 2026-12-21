@@ -222,7 +222,12 @@ fn project_registry_view_event(
                 return None;
             }
             let echo = super::echo_text_with_image_markers(input.text, input.images.len());
-            super::ui_event::UiEvent::UserEcho(echo)
+            let display_text = input.display_text.filter(|s| !s.trim().is_empty());
+            super::ui_event::UiEvent::UserEcho {
+                text: echo,
+                id: client_input_id,
+                display_text,
+            }
         }
         SessionViewEvent::RequestResolved { request_id, kind } => {
             super::ui_event::UiEvent::SharedRequestResolved { request_id, kind }
@@ -231,18 +236,35 @@ fn project_registry_view_event(
             text,
             display_text,
             images,
-            ..
+            client_input_id,
         } => super::ui_event::UiEvent::SteerPending {
             text,
             display_text,
             images,
+            client_input_id,
         },
         SessionViewEvent::SteerCancelled {
-            text, display_text, ..
-        } => super::ui_event::UiEvent::SteerCancelled { text, display_text },
-        // Folded steers arrive through the authoritative runtime `Steered`
-        // event directly on the shared handle.
-        SessionViewEvent::Steered { .. } | SessionViewEvent::CommandOutput(_) => return None,
+            text,
+            display_text,
+            client_input_id,
+        } => super::ui_event::UiEvent::SteerCancelled {
+            text,
+            display_text,
+            client_input_id,
+        },
+        // 唤醒休眠 held_turn 的 Steered 事件内核不会再发一次，必须由视图桥透传；
+        // 普通回合内折叠仍以共享 handle 上的权威内核 Steered 事件为准。
+        SessionViewEvent::Steered {
+            count,
+            inputs,
+            woke_held_turn: true,
+            ..
+        } => super::ui_event::UiEvent::Steered { count, inputs },
+        SessionViewEvent::Steered {
+            woke_held_turn: false,
+            ..
+        }
+        | SessionViewEvent::CommandOutput(_) => return None,
     })
 }
 
@@ -285,13 +307,16 @@ fn attach_observer_runtime(
         session.working_dir.clone()
     };
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(key.clone(), working_dir);
+    let _ = reg.open_or_attach(key.clone(), working_dir.clone());
     let _ = reg.bind_handle(&key, handle.clone(), Some(runtime_id.as_u64()));
     let local_input_echo_ids = ctx.local_input_echo_ids.clone();
     tokio::spawn(async move {
-        let Ok((replay, mut rx)) = reg.subscribe(&key, None) else {
+        use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+        let Ok(outcome) = InProcessSessionHost::new().subscribe(&key, &working_dir, None) else {
             return;
         };
+        let replay = outcome.replay;
+        let mut rx = outcome.rx;
         // Replay the in-flight turn so selecting an already-running session
         // shows current user prompt, streamed text/tools, todos and any
         // pending approval/steer card instead of a blank Streaming view.
@@ -592,13 +617,7 @@ pub(crate) fn open_catalog_session_view(
     adopt_session_as_view(ctx, state, session)?;
     sync_session_config_authority(state, ctx);
     crate::modals::session_picker::replay_session(renderer, state, &ctx.current_session, true);
-    let short_id = ctx.current_session.short_id().to_string();
-    renderer.render(UiLine::CommandOutput(
-        t(Msg::SessionSwitched {
-            short_id: &short_id,
-        })
-        .into_owned(),
-    ));
+    // 与 WebUI 左侧会话栏切换保持一致：干净切换，不追加「已切换至会话…」提示行。
     renderer.flush();
     Ok(())
 }
@@ -692,16 +711,15 @@ pub(crate) fn restart_foreground_view_bridge(ctx: &mut LoopCtx) {
         // replay+live registry task.
         return;
     }
-    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
     let session_id = ctx.current_session.id.clone();
     let working_dir = ctx.working_dir.clone();
     let event_tx = ctx.runtime_event_tx.clone();
     let runtime_id = ctx.foreground_runtime_id;
-    let reg = SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(session_id.clone(), working_dir.clone());
-    let Ok((_replay, mut rx)) = reg.subscribe_or_empty(&session_id, working_dir, None) else {
+    let Ok(outcome) = InProcessSessionHost::new().subscribe(&session_id, &working_dir, None) else {
         return;
     };
+    let mut rx = outcome.rx;
     let local_input_echo_ids = ctx.local_input_echo_ids.clone();
     ctx.foreground_view_task = Some(tokio::spawn(async move {
         loop {
@@ -853,13 +871,7 @@ pub(crate) fn apply_resume_outcome(
         &mut ctx.foreground_replay_events,
         filter_resume_replay_events(outcome.replay_events),
     );
-    let short_id = ctx.current_session.short_id().to_string();
-    renderer.render(UiLine::CommandOutput(
-        t(Msg::SessionSwitched {
-            short_id: &short_id,
-        })
-        .into_owned(),
-    ));
+    // 与 WebUI 左侧会话栏切换保持一致：干净切换，不追加「已切换至会话…」提示行。
     renderer.flush();
     sync_session_runtime_registry(ctx, state);
     restore_turn_clock_fallback_if_missing(state, outcome.resumed_turn_started_at_ms);
@@ -906,7 +918,11 @@ fn foreground_turn_replay_events(state: &UiState) -> Vec<bg_runtime::RuntimeEven
     let mut events = Vec::new();
     if let Some(message) = state.last_submitted_message.as_ref() {
         events.push(bg_runtime::RuntimeEventPayload::Ui(
-            crate::event_loop::ui_event::UiEvent::UserEcho(message.clone()),
+            crate::event_loop::ui_event::UiEvent::UserEcho {
+                text: message.clone(),
+                id: None,
+                display_text: None,
+            },
         ));
     }
     if !state.response_finalized && !state.last_assistant_response.is_empty() {
@@ -1055,7 +1071,10 @@ mod bg_live_guard_tests {
         assert!(matches!(
             events.as_slice(),
             [
-                RuntimeEventPayload::Ui(crate::event_loop::ui_event::UiEvent::UserEcho(user)),
+                RuntimeEventPayload::Ui(crate::event_loop::ui_event::UiEvent::UserEcho {
+                    text: user,
+                    ..
+                }),
                 RuntimeEventPayload::Ui(crate::event_loop::ui_event::UiEvent::TextDelta(answer)),
             ] if user == "question" && answer == "partial answer"
         ));
@@ -1413,23 +1432,7 @@ fn submit_agent_text(ctx: &mut LoopCtx, text: String) -> bool {
         id: Some(format!("u-{}", uuid::Uuid::new_v4())),
         display_text: Some(text),
     };
-    let echo = input.clone();
-    let ok = ctx
-        .runtime
-        .dispatch(jeikcode_coding::DriverCommand::Submit(input))
-        .is_ok();
-    if ok {
-        super::record_local_input_in_registry(ctx, &echo);
-        super::mirror_live_user_message(
-            &mut ctx.current_session,
-            echo.text.clone(),
-            echo.display_text.clone(),
-            echo.images.clone(),
-            echo.id.clone(),
-        );
-        super::promote_pending_first_turn_default_model(ctx);
-    }
-    ok
+    super::submit_foreground_runtime(ctx, input)
 }
 
 pub(super) fn execute_slash_command(
@@ -2291,7 +2294,7 @@ fn execute_slash_command_impl(
         }
         "tasks" => {
             crate::event_loop::refresh_task_board(state, ctx);
-            if ctx.is_plain_renderer || !matches!(state.phase, crate::state::UiPhase::Idle) {
+            if ctx.is_plain_renderer {
                 let mut out = t(Msg::TasksModalTitle).into_owned();
                 if state.task_board.is_empty() {
                     out.push_str(&format!("\n  {}", t(Msg::TasksModalEmpty)));
@@ -2303,7 +2306,8 @@ fn execute_slash_command_impl(
                 renderer.render(UiLine::CommandOutput(out));
                 renderer.flush();
             } else {
-                *active_modal = Some(Box::new(crate::modals::TasksModal::open()));
+                // 允许在 Streaming/Sleeping 态打开任务面板，以便及时接管 `wait(pty_to_user=true)` 终端。
+                *active_modal = Some(Box::new(crate::modals::TasksModal::open_waiting_pty(state)));
             }
         }
         "process" => {
@@ -2895,7 +2899,11 @@ fn execute_slash_command_impl(
             ctx.bg_manager.apply_background_event(
                 runtime_id,
                 bg_runtime::RuntimeEventPayload::Ui(
-                    crate::event_loop::ui_event::UiEvent::UserEcho(task.to_string()),
+                    crate::event_loop::ui_event::UiEvent::UserEcho {
+                        text: task.to_string(),
+                        id: None,
+                        display_text: None,
+                    },
                 ),
             );
             renderer.render(UiLine::CommandOutput(

@@ -1852,6 +1852,7 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'tasks.ptyTakingOver': 'Đang tiếp quản...',
   'tasks.ptyTakeoverFailed': 'Không thể tiếp quản nhập liệu',
   'tasks.ptyInputLocked': 'Agent đang tiếp quản terminal này; hãy đợi Agent bàn giao quyền nhập',
+  'tasks.ptyOwnerChanged': 'Quyền nhập đã trả về Agent trước khi gửi; nội dung chưa được gửi.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Xung tiếp theo sau {time}',

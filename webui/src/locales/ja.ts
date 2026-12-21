@@ -1838,6 +1838,7 @@ export const ja: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': '引継ぎ中...',
   'tasks.ptyTakeoverFailed': '入力の引継ぎに失敗',
   'tasks.ptyInputLocked': 'エージェントがこの端末を引き受けています。エージェントが入力を引き渡すまでお待ちください',
+  'tasks.ptyOwnerChanged': '送信前に入力制御がエージェントへ戻ったため送信されませんでした。',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': '次のパルスまで {time}',

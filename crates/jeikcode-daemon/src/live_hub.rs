@@ -2008,6 +2008,7 @@ pub(crate) fn live_view_from_session_view(
             inputs,
             client_input_ids,
             anchor_message_id,
+            ..
         } => LiveViewEvent::Steered {
             count,
             inputs,
@@ -2063,6 +2064,7 @@ fn session_view_from_live(
             inputs: inputs.clone(),
             client_input_ids: client_input_ids.clone(),
             anchor_message_id: anchor_message_id.clone(),
+            woke_held_turn: false,
         }),
         LiveViewEvent::SteerPending {
             text,

@@ -1559,6 +1559,20 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             "Agent is taking over this terminal; wait for Agent to hand input to you".into()
         }
         Msg::TasksAttachInputLabel => "Input".into(),
+        Msg::Sleeping => "Sleeping".into(),
+        Msg::TasksPtyWaitingBadge => "input".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} terminal waiting for input · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab switch · Enter send · Ctrl+C ^C · Ctrl+H mask · Esc back".into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "Input control returned to AI before sending; press Esc to go back.".into()
+        }
+        Msg::TasksPtyExited => "Terminal process has exited.".into(),
+        Msg::TasksPtyMaskOn => "masked".into(),
+        Msg::TasksPtyMaskOff => "plain".into(),
         Msg::TasksKillHint { id } => format!("Press k again to kill {id}").into(),
         Msg::TasksKilled { id } => format!("Killed {id}").into(),
         Msg::TasksKilling { id } => format!("Stop signal sent to {id}").into(),

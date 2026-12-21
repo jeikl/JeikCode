@@ -1838,6 +1838,7 @@ export const fr: Record<keyof typeof en, string> = {
   'tasks.ptyTakingOver': 'Prise de saisie...',
   'tasks.ptyTakeoverFailed': 'Échec de la prise de saisie',
   'tasks.ptyInputLocked': 'L’agent prend le contrôle de ce terminal ; attendez que l’agent vous cède la saisie',
+  'tasks.ptyOwnerChanged': 'Le contrôle de saisie est revenu à l’agent avant l’envoi ; rien n’a été envoyé.',
   'tasks.elapsedLimit': '{elapsed} / {mins}m',
 
   'tasks.nextPulse': 'Prochain pulse dans {time}',

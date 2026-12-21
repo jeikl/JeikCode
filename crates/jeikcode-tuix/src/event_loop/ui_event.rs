@@ -171,7 +171,15 @@ pub enum UiEvent {
         ctx_name: String,
         system_prompt: String,
     },
-    UserEcho(String),
+    UserEcho {
+        text: String,
+        id: Option<String>,
+        display_text: Option<String>,
+    },
+    /// Authoritative kernel persistence identity emitted for a real user prompt.
+    UserMessageIdentified {
+        message_id: String,
+    },
     /// Another live view answered a runtime-owned interactive request. The TUI
     /// uses this driver-local terminal to dismiss only the matching panel; it
     /// is presentation coordination, not a second runtime request terminal.
@@ -197,11 +205,13 @@ pub enum UiEvent {
         text: String,
         display_text: Option<String>,
         images: Vec<ImageContent>,
+        client_input_id: Option<String>,
     },
     /// Another view withdrew/requeued a pending steer before it folded.
     SteerCancelled {
         text: Option<String>,
         display_text: Option<String>,
+        client_input_id: Option<String>,
     },
 }
 

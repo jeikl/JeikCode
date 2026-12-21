@@ -353,6 +353,20 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksAttachUnavailable => "La entrada de terminal solo está disponible para tareas PTY en ejecución".into(),
         Msg::TasksPtyAgentControlled => "El agente está tomando este terminal; espera a que el agente te ceda la entrada".into(),
         Msg::TasksAttachInputLabel => "Entrada".into(),
+        Msg::Sleeping => "En espera".into(),
+        Msg::TasksPtyWaitingBadge => "entrada".into(),
+        Msg::TasksPtyWaitingHint { count } => {
+            format!("{count} terminal esperando entrada · Ctrl+G").into()
+        }
+        Msg::TasksPtyTabHint => {
+            "Tab/Shift+Tab cambiar · Enter enviar · Ctrl+C ^C · Ctrl+H ocultar · Esc volver".into()
+        }
+        Msg::TasksPtyOwnerChanged => {
+            "El control de entrada volvió a la IA antes de enviar; pulsa Esc.".into()
+        }
+        Msg::TasksPtyExited => "El proceso del terminal ha finalizado.".into(),
+        Msg::TasksPtyMaskOn => "oculto".into(),
+        Msg::TasksPtyMaskOff => "visible".into(),
         Msg::TasksKillHint { id } => format!("Pulsa k de nuevo para detener {id}").into(),
         Msg::TasksKilled { id } => format!("{id} detenida").into(),
         Msg::TasksKilling { id } => format!("Señal de parada enviada a {id}").into(),
