@@ -4,7 +4,8 @@
 //! - TUI 忙态/休眠态默认发送等价于 WebUI「创建 steer 卡片并点击转向（`urgent: false`）」，
 //!   `Esc` 急发等价于 WebUI「立即发送（`urgent: true`）」。
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jeikcode_capabilities::tools::bash_runtime::{
@@ -13,9 +14,12 @@ use jeikcode_capabilities::tools::bash_runtime::{
 use jeikcode_coding::session_runtime_registry::{
     RuntimeActivity, SessionRuntimeRegistry, SessionViewEvent, SubscribeSinceOutcome,
 };
-use jeikcode_coding::{CodingRuntimeHandle, SubmitReceipt, UserInput};
+use jeikcode_coding::{
+    CodingRuntimeHandle, DriverCommand, LocalContextInput, RuntimeMode, SubmitReceipt, UserInput,
+};
 use jeikcode_kernel::event::{RequestId, SteeredInput};
 use jeikcode_kernel::task_coordinator::CancelScope;
+use jeikcode_kernel::tool::TaskKind;
 use serde::{Deserialize, Serialize};
 
 /// 会话打开/切换/重连时的权威快照元数据（单一 `registry_seq` 基准）。
@@ -76,6 +80,7 @@ pub struct TaskView {
     pub pty: bool,
     pub input_owner: Option<String>,
     pub owner_epoch: u64,
+    pub kind: TaskKind,
     pub is_handoff: bool,
 }
 
@@ -90,7 +95,8 @@ impl From<&ActiveBackgroundTask> for TaskView {
             pty: task.pty,
             input_owner: task.input_owner.clone(),
             owner_epoch: task.owner_epoch,
-            is_handoff: task.kind == jeikcode_kernel::tool::TaskKind::UserHandoff,
+            kind: task.kind,
+            is_handoff: task.kind == TaskKind::UserHandoff,
         }
     }
 }
@@ -135,7 +141,6 @@ pub trait SessionClient: Send + Sync {
         &self,
         session_id: &str,
         working_dir: &Path,
-        handle: &CodingRuntimeHandle,
         input: UserInput,
     ) -> SubmitAck;
 
@@ -143,7 +148,6 @@ pub trait SessionClient: Send + Sync {
         &self,
         session_id: &str,
         working_dir: &Path,
-        handle: &CodingRuntimeHandle,
         input: UserInput,
         urgent: bool,
     ) -> SteerAck;
@@ -152,20 +156,59 @@ pub trait SessionClient: Send + Sync {
         &self,
         session_id: &str,
         working_dir: &Path,
-        handle: &CodingRuntimeHandle,
         client_input_id: &str,
         text: Option<String>,
         display_text: Option<String>,
     ) -> Result<(), String>;
 
-    async fn cancel_turn(&self, handle: &CodingRuntimeHandle) -> Result<(), String>;
+    async fn cancel_turn(&self, session_id: &str) -> Result<(), String>;
 
     async fn respond_request(
         &self,
-        handle: &CodingRuntimeHandle,
+        session_id: &str,
         request_id: RequestId,
         value: serde_json::Value,
     ) -> Result<(), String>;
+
+    async fn set_mode(&self, session_id: &str, mode: RuntimeMode) -> Result<(), String>;
+
+    async fn compact(&self, session_id: &str, focus: Option<String>) -> Result<(), String>;
+
+    fn start_goal(&self, session_id: &str, condition: String) -> Result<(), String>;
+
+    fn pause_goal(&self, session_id: &str) -> Result<(), String>;
+
+    fn stop_goal(&self, session_id: &str) -> Result<(), String>;
+
+    fn queue_local_context(&self, session_id: &str, input: LocalContextInput)
+        -> Result<(), String>;
+
+    async fn shutdown_session(&self, session_id: &str) -> Result<(), String>;
+
+    fn has_live_runner(&self, session_id: &str) -> bool;
+
+    fn set_session_activity(&self, session_id: &str, working_dir: &Path, activity: RuntimeActivity);
+
+    fn retain_sessions(&self, keep: &HashSet<String>);
+
+    fn session_id_for_runtime_id(&self, runtime_id: u64) -> Option<String>;
+
+    fn publish_view_event(&self, session_id: &str, working_dir: &Path, event: SessionViewEvent);
+
+    fn publish_command_output(&self, session_id: &str, working_dir: &Path, text: String);
+
+    fn provider_fingerprint(
+        &self,
+        config: &jeikcode_config::config::Config,
+        provider_name: &str,
+    ) -> Result<String, String>;
+
+    fn register_embedded_session(
+        &self,
+        session_id: String,
+        working_dir: PathBuf,
+        provider_fingerprint: Option<String>,
+    );
 
     async fn enqueue_queued_input(
         &self,
@@ -199,6 +242,58 @@ pub struct InProcessSessionHost;
 impl InProcessSessionHost {
     pub const fn new() -> Self {
         Self
+    }
+
+    /// 进程内桥接：将本地持有的运行时句柄登记到注册表（不泄漏进 `SessionClient` trait）。
+    pub fn bind_local_handle(
+        &self,
+        session_id: &str,
+        working_dir: &Path,
+        handle: CodingRuntimeHandle,
+        runtime_id: Option<u64>,
+    ) -> bool {
+        let reg = SessionRuntimeRegistry::global();
+        let key = session_id.to_string();
+        let _ = reg.open_or_attach(key.clone(), working_dir.to_path_buf());
+        reg.bind_handle(&key, handle, runtime_id)
+    }
+
+    /// 进程内桥接：向注册表推送本地运行时观察事件（不泄漏进 `SessionClient` trait）。
+    pub fn publish_local_runtime_event(
+        &self,
+        session_id: &str,
+        working_dir: &Path,
+        handle: Option<CodingRuntimeHandle>,
+        runtime_id: Option<u64>,
+        generation: u64,
+        event: jeikcode_coding::CodingRuntimeEvent,
+    ) {
+        let reg = SessionRuntimeRegistry::global();
+        let key = session_id.to_string();
+        let _ = reg.open_or_attach(key.clone(), working_dir.to_path_buf());
+        if let Some(handle) = handle {
+            let instance_id = handle.instance_id().to_string();
+            if reg.bind_handle(&key, handle, runtime_id) {
+                let _ = reg.push_runtime_event_for_runtime(&key, &instance_id, generation, event);
+            }
+            return;
+        }
+        let _ = reg.push_runtime_event(&key, generation, event);
+    }
+
+    /// 进程内桥接：查询指定会话的注册表元数据，供 TUI 同步时钟使用。
+    pub fn lookup_turn_clock(&self, session_id: &str) -> Option<(Option<u64>, Option<u64>, u64)> {
+        let entry = SessionRuntimeRegistry::global().lookup(&session_id.to_string())?;
+        entry.activity.is_live_turn().then_some((
+            entry.turn_started_at_ms,
+            entry.paused_since_ms,
+            entry.accumulated_paused_ms,
+        ))
+    }
+
+    /// 进程内桥接：获取已有共享运行时句柄（不泄漏进 `SessionClient` trait）。
+    pub fn existing_runner_handle(&self, session_id: &str) -> Option<CodingRuntimeHandle> {
+        crate::native_live::existing_runner_handle(session_id)
     }
 }
 
@@ -248,6 +343,11 @@ fn queue_item_from_user_input(
         created_at: Some(now_ms),
         force_send: None,
     }
+}
+
+fn resolve_handle(session_id: &str) -> Result<CodingRuntimeHandle, String> {
+    crate::native_live::existing_runner_handle(session_id)
+        .ok_or_else(|| format!("session {session_id} has no live runtime handle"))
 }
 
 fn publish_view(
@@ -312,9 +412,12 @@ impl SessionClient for InProcessSessionHost {
         &self,
         session_id: &str,
         working_dir: &Path,
-        handle: &CodingRuntimeHandle,
         input: UserInput,
     ) -> SubmitAck {
+        let handle = match resolve_handle(session_id) {
+            Ok(h) => h,
+            Err(reason) => return SubmitAck::Rejected { reason },
+        };
         let (input, client_input_id) = ensure_client_input_id(input);
         let echo_input = input.clone();
         match handle.submit_steer_with_held_state(input, false).await {
@@ -322,7 +425,7 @@ impl SessionClient for InProcessSessionHost {
                 publish_view(
                     session_id,
                     working_dir,
-                    handle,
+                    &handle,
                     SessionViewEvent::InputAccepted {
                         input: echo_input,
                         client_input_id: Some(client_input_id.clone()),
@@ -351,7 +454,7 @@ impl SessionClient for InProcessSessionHost {
                     publish_view(
                         session_id,
                         working_dir,
-                        handle,
+                        &handle,
                         SessionViewEvent::Steered {
                             count: 1,
                             inputs: vec![steered_input],
@@ -364,7 +467,7 @@ impl SessionClient for InProcessSessionHost {
                     publish_view(
                         session_id,
                         working_dir,
-                        handle,
+                        &handle,
                         SessionViewEvent::SteerPending {
                             text: echo_input.text,
                             display_text: echo_input.display_text,
@@ -395,10 +498,13 @@ impl SessionClient for InProcessSessionHost {
         &self,
         session_id: &str,
         working_dir: &Path,
-        handle: &CodingRuntimeHandle,
         input: UserInput,
         urgent: bool,
     ) -> SteerAck {
+        let handle = match resolve_handle(session_id) {
+            Ok(h) => h,
+            Err(reason) => return SteerAck::Rejected { reason },
+        };
         let (input, client_input_id) = ensure_client_input_id(input);
         let display_text = input
             .display_text
@@ -461,7 +567,7 @@ impl SessionClient for InProcessSessionHost {
                         publish_view(
                             session_id,
                             working_dir,
-                            handle,
+                            &handle,
                             SessionViewEvent::Steered {
                                 count: 1,
                                 inputs: vec![steered_input],
@@ -474,7 +580,7 @@ impl SessionClient for InProcessSessionHost {
                         publish_view(
                             session_id,
                             working_dir,
-                            handle,
+                            &handle,
                             SessionViewEvent::InputAccepted {
                                 input: echo_input,
                                 client_input_id: Some(client_input_id.clone()),
@@ -506,7 +612,7 @@ impl SessionClient for InProcessSessionHost {
                     publish_view(
                         session_id,
                         working_dir,
-                        handle,
+                        &handle,
                         SessionViewEvent::SteerPending {
                             text: echo_input.text,
                             display_text: echo_input.display_text,
@@ -536,7 +642,7 @@ impl SessionClient for InProcessSessionHost {
                 publish_view(
                     session_id,
                     working_dir,
-                    handle,
+                    &handle,
                     SessionViewEvent::SteerCancelled {
                         text: Some(echo_input.text),
                         display_text: echo_input.display_text,
@@ -554,11 +660,11 @@ impl SessionClient for InProcessSessionHost {
         &self,
         session_id: &str,
         working_dir: &Path,
-        handle: &CodingRuntimeHandle,
         client_input_id: &str,
         text: Option<String>,
         display_text: Option<String>,
     ) -> Result<(), String> {
+        let handle = resolve_handle(session_id)?;
         handle
             .cancel_steer(text.clone(), Some(client_input_id.to_string()))
             .await
@@ -572,7 +678,7 @@ impl SessionClient for InProcessSessionHost {
         publish_view(
             session_id,
             working_dir,
-            handle,
+            &handle,
             SessionViewEvent::SteerCancelled {
                 text,
                 display_text,
@@ -582,20 +688,130 @@ impl SessionClient for InProcessSessionHost {
         Ok(())
     }
 
-    async fn cancel_turn(&self, handle: &CodingRuntimeHandle) -> Result<(), String> {
-        handle.cancel().await.map_err(|err| err.to_string())
+    async fn cancel_turn(&self, session_id: &str) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .cancel()
+            .await
+            .map_err(|err| err.to_string())
     }
 
     async fn respond_request(
         &self,
-        handle: &CodingRuntimeHandle,
+        session_id: &str,
         request_id: RequestId,
         value: serde_json::Value,
     ) -> Result<(), String> {
-        handle
+        resolve_handle(session_id)?
             .respond(request_id, value)
             .await
             .map_err(|err| err.to_string())
+    }
+
+    async fn set_mode(&self, session_id: &str, mode: RuntimeMode) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .set_mode(mode)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn compact(&self, session_id: &str, focus: Option<String>) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .compact(focus)
+            .map_err(|err| err.to_string())
+    }
+
+    fn start_goal(&self, session_id: &str, condition: String) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .dispatch(DriverCommand::StartGoal(condition))
+            .map_err(|err| err.to_string())
+    }
+
+    fn pause_goal(&self, session_id: &str) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .dispatch(DriverCommand::PauseGoal)
+            .map_err(|err| err.to_string())
+    }
+
+    fn stop_goal(&self, session_id: &str) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .dispatch(DriverCommand::StopGoal)
+            .map_err(|err| err.to_string())
+    }
+
+    fn queue_local_context(
+        &self,
+        session_id: &str,
+        input: LocalContextInput,
+    ) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .dispatch(DriverCommand::QueueLocalContext(input))
+            .map_err(|err| err.to_string())
+    }
+
+    async fn shutdown_session(&self, session_id: &str) -> Result<(), String> {
+        resolve_handle(session_id)?
+            .shutdown()
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn has_live_runner(&self, session_id: &str) -> bool {
+        crate::native_live::existing_runner_handle(session_id).is_some()
+    }
+
+    fn set_session_activity(
+        &self,
+        session_id: &str,
+        working_dir: &Path,
+        activity: RuntimeActivity,
+    ) {
+        let reg = SessionRuntimeRegistry::global();
+        let key = session_id.to_string();
+        if reg
+            .open_or_attach(key.clone(), working_dir.to_path_buf())
+            .is_ok()
+            && reg.activity(&key) != Some(activity)
+        {
+            reg.set_activity(&key, activity);
+        }
+    }
+
+    fn retain_sessions(&self, keep: &HashSet<String>) {
+        SessionRuntimeRegistry::global().retain_sessions(keep);
+    }
+
+    fn session_id_for_runtime_id(&self, runtime_id: u64) -> Option<String> {
+        SessionRuntimeRegistry::global().session_id_for_runtime_id(runtime_id)
+    }
+
+    fn publish_view_event(&self, session_id: &str, working_dir: &Path, event: SessionViewEvent) {
+        crate::native_live::publish_view_event_for_session(session_id, working_dir, event);
+    }
+
+    fn publish_command_output(&self, session_id: &str, working_dir: &Path, text: String) {
+        crate::native_live::publish_command_output_for_session(session_id, working_dir, text);
+    }
+
+    fn provider_fingerprint(
+        &self,
+        config: &jeikcode_config::config::Config,
+        provider_name: &str,
+    ) -> Result<String, String> {
+        crate::native_live::provider_fingerprint(config, provider_name)
+    }
+
+    fn register_embedded_session(
+        &self,
+        session_id: String,
+        working_dir: PathBuf,
+        provider_fingerprint: Option<String>,
+    ) {
+        crate::native_live::register_registry_embedded_session(
+            session_id,
+            working_dir,
+            provider_fingerprint,
+        );
     }
 
     async fn enqueue_queued_input(

@@ -97,6 +97,20 @@ pub fn isolated_config() -> IsolatedHome {
     IsolatedHome::new()
 }
 
+/// Process-wide one-shot `JEIKCODE_HOME` redirection for `#[ctor]` test isolation
+/// so leaf UI crates can isolate tests without depending on `jeikcode-kernel`.
+pub fn isolate_home() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("JEIKCODE_HOME").is_some() {
+            return;
+        }
+        let dir = unique_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("JEIKCODE_HOME", &dir);
+    });
+}
+
 fn unique_dir() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);

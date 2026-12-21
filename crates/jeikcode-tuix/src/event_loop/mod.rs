@@ -138,17 +138,21 @@ fn submit_foreground_steer_runtime(
         record_local_echo_id(&ctx.local_input_echo_ids, &cid);
         let session_id = ctx.current_session.id.clone();
         let working_dir = ctx.working_dir.clone();
+        let host = InProcessSessionHost::new();
+        let _ = host.bind_local_handle(
+            &session_id,
+            &working_dir,
+            handle,
+            Some(ctx.foreground_runtime_id.as_u64()),
+        );
         let ack = if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(
-                    InProcessSessionHost::new().submit_steer(
-                        &session_id,
-                        &working_dir,
-                        &handle,
-                        input,
-                        urgent,
-                    ),
-                )
+                tokio::runtime::Handle::current().block_on(host.submit_steer(
+                    &session_id,
+                    &working_dir,
+                    input,
+                    urgent,
+                ))
             })
         } else {
             SteerAck::Rejected {
@@ -198,12 +202,18 @@ fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInpu
         record_local_echo_id(&ctx.local_input_echo_ids, &cid);
         let session_id = ctx.current_session.id.clone();
         let working_dir = ctx.working_dir.clone();
+        let host = InProcessSessionHost::new();
+        let _ = host.bind_local_handle(
+            &session_id,
+            &working_dir,
+            handle,
+            Some(ctx.foreground_runtime_id.as_u64()),
+        );
         let ack = if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(InProcessSessionHost::new().submit_turn(
+                tokio::runtime::Handle::current().block_on(host.submit_turn(
                     &session_id,
                     &working_dir,
-                    &handle,
                     input,
                 ))
             })
@@ -251,23 +261,28 @@ fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInpu
 
 /// Record a TUI-local submission as a registry `InputAccepted` view event.
 /// Used only as fallback for deferred runtimes without a bound handle.
-pub(crate) fn record_local_input_in_registry(ctx: &LoopCtx, input: &jeikcode_coding::UserInput) {
-    use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
+pub(crate) fn record_local_input_in_registry(
+    ctx: &LoopCtx,
+    input: &jeikcode_daemon::protocol::UserInput,
+) {
+    use jeikcode_daemon::protocol::SessionViewEvent;
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
     if let Some(id) = input.id.as_ref() {
         record_local_echo_id(&ctx.local_input_echo_ids, id);
     }
     let session_id = ctx.current_session.id.clone();
-    let reg = SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
+    let host = InProcessSessionHost::new();
     if let Some(handle) = ctx.runtime.active_handle_for_registry() {
-        let _ = reg.bind_handle(
+        let _ = host.bind_local_handle(
             &session_id,
+            &ctx.working_dir,
             handle,
             Some(ctx.foreground_runtime_id.as_u64()),
         );
     }
-    let _ = reg.push_view_event(
+    host.publish_view_event(
         &session_id,
+        &ctx.working_dir,
         SessionViewEvent::InputAccepted {
             input: input.clone(),
             client_input_id: input.id.clone(),
@@ -281,12 +296,11 @@ pub(crate) fn record_local_steer_cancelled_in_registry(
     display_text: Option<String>,
     client_input_id: Option<String>,
 ) {
-    use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
-    let session_id = ctx.current_session.id.clone();
-    let reg = SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
-    let _ = reg.push_view_event(
-        &session_id,
+    use jeikcode_daemon::protocol::SessionViewEvent;
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    InProcessSessionHost::new().publish_view_event(
+        &ctx.current_session.id,
+        &ctx.working_dir,
         SessionViewEvent::SteerCancelled {
             text,
             display_text,
@@ -15221,11 +15235,11 @@ fn withdraw_pending_steer_to_draft(
             let wd = ctx.working_dir.clone();
             let text_opt = Some(pending.message.text.clone());
             let disp_opt = Some(display_text.clone());
+            let host = InProcessSessionHost::new();
+            let _ =
+                host.bind_local_handle(&sid, &wd, handle, Some(ctx.foreground_runtime_id.as_u64()));
             tokio::task::block_in_place(|| {
-                let _ = rt.block_on(
-                    InProcessSessionHost::new()
-                        .cancel_steer(&sid, &wd, &handle, cid, text_opt, disp_opt),
-                );
+                let _ = rt.block_on(host.cancel_steer(&sid, &wd, cid, text_opt, disp_opt));
             });
             true
         }
@@ -16073,10 +16087,12 @@ enum ApprovalChoice {
 }
 
 fn publish_local_request_resolved(ctx: &LoopCtx, id: u64, kind: &str) {
-    jeikcode_daemon::native_live::publish_view_event_for_session(
+    use jeikcode_daemon::protocol::SessionViewEvent;
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    InProcessSessionHost::new().publish_view_event(
         &ctx.current_session.id,
         &ctx.working_dir,
-        jeikcode_coding::session_runtime_registry::SessionViewEvent::RequestResolved {
+        SessionViewEvent::RequestResolved {
             request_id: id,
             kind: kind.to_string(),
         },
@@ -21360,7 +21376,7 @@ fn publish_registry_runtime_event(
     runtime_id: bg_runtime::RuntimeId,
     event: &bg_runtime::RuntimeEventPayload,
 ) {
-    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
 
     let (generation, coding) = match event {
         bg_runtime::RuntimeEventPayload::SequencedNative(envelope) => {
@@ -21373,13 +21389,12 @@ fn publish_registry_runtime_event(
         _ => return,
     };
 
+    let host = InProcessSessionHost::new();
     let session_id = if runtime_id == ctx.foreground_runtime_id {
         ctx.current_session.id.clone()
     } else if let Some(id) = ctx.bg_manager.session_id_for_runtime(runtime_id) {
         id
-    } else if let Some(id) =
-        SessionRuntimeRegistry::global().session_id_for_runtime_id(runtime_id.as_u64())
-    {
+    } else if let Some(id) = host.session_id_for_runtime_id(runtime_id.as_u64()) {
         id
     } else {
         return;
@@ -21393,26 +21408,19 @@ fn publish_registry_runtime_event(
             .unwrap_or_else(|| ctx.working_dir.clone())
     };
 
-    let reg = SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(session_id.clone(), working_dir);
     let handle = if runtime_id == ctx.foreground_runtime_id {
         ctx.runtime.active_handle_for_registry()
     } else {
         ctx.bg_manager.handle_for_runtime(runtime_id)
     };
-    if let Some(handle) = handle {
-        let runtime_instance_id = handle.instance_id().to_string();
-        if reg.bind_handle(&session_id, handle, Some(runtime_id.as_u64())) {
-            let _ = reg.push_runtime_event_for_runtime(
-                &session_id,
-                &runtime_instance_id,
-                generation,
-                coding,
-            );
-        }
-        return;
-    }
-    let _ = reg.push_runtime_event(&session_id, generation, coding);
+    host.publish_local_runtime_event(
+        &session_id,
+        &working_dir,
+        handle,
+        Some(runtime_id.as_u64()),
+        generation,
+        coding,
+    );
 }
 
 fn retry_pending_session_projections(
@@ -24475,17 +24483,19 @@ fn handle_agent_event(
             let display = format!("/{}", line.trim().trim_start_matches('/'));
             match commands::run_remote_command(ctx, state, &line) {
                 Some(txt) => {
+                    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
                     renderer.render(UiLine::CommandOutput(format!("（手机端执行 {display}）")));
                     renderer.render(UiLine::CommandOutput(txt.clone()));
                     renderer.flush();
-                    jeikcode_daemon::native_live::publish_command_output_for_session(
+                    InProcessSessionHost::new().publish_command_output(
                         &ctx.current_session.id,
                         &ctx.working_dir,
                         format!("{display}\n{txt}"),
                     );
                 }
                 None => {
-                    jeikcode_daemon::native_live::publish_command_output_for_session(
+                    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+                    InProcessSessionHost::new().publish_command_output(
                         &ctx.current_session.id,
                         &ctx.working_dir,
                         format!(

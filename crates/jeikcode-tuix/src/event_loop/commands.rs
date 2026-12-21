@@ -295,7 +295,9 @@ fn attach_observer_runtime(
     ctx: &mut LoopCtx,
     session: Session,
 ) -> Option<(bg_runtime::RuntimeId, super::RuntimeEndpoint, Session)> {
-    let handle = jeikcode_daemon::native_live::existing_runner_handle(&session.id)?;
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    let host = InProcessSessionHost::new();
+    let handle = host.existing_runner_handle(&session.id)?;
     let runtime_id = ctx.bg_manager.allocate_runtime_id();
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let control =
@@ -306,9 +308,7 @@ fn attach_observer_runtime(
     } else {
         session.working_dir.clone()
     };
-    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(key.clone(), working_dir.clone());
-    let _ = reg.bind_handle(&key, handle.clone(), Some(runtime_id.as_u64()));
+    let _ = host.bind_local_handle(&key, &working_dir, handle, Some(runtime_id.as_u64()));
     let local_input_echo_ids = ctx.local_input_echo_ids.clone();
     tokio::spawn(async move {
         use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
@@ -904,19 +904,16 @@ pub(crate) fn stop_foreground_view_bridge(ctx: &mut LoopCtx) {
 }
 
 pub(crate) fn sync_turn_clock_from_registry(state: &mut crate::state::UiState, session_id: &str) {
-    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
-    let meta = SessionRuntimeRegistry::global().lookup(&session_id.to_string());
-    if let Some(entry) = meta.filter(|entry| entry.activity.is_live_turn()) {
-        state.sync_authoritative_turn_clock(
-            entry.turn_started_at_ms,
-            entry.paused_since_ms,
-            entry.accumulated_paused_ms,
-        );
+    if let Some((started, paused, accumulated)) =
+        jeikcode_daemon::session_host::InProcessSessionHost::new().lookup_turn_clock(session_id)
+    {
+        state.sync_authoritative_turn_clock(started, paused, accumulated);
     }
 }
 
 pub(crate) fn sync_session_runtime_registry(ctx: &LoopCtx, state: &mut UiState) {
-    use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
+    use jeikcode_daemon::protocol::RuntimeActivity;
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
     use std::collections::HashSet;
 
     let selected_running = matches!(
@@ -930,46 +927,36 @@ pub(crate) fn sync_session_runtime_registry(ctx: &LoopCtx, state: &mut UiState) 
     let selected_dir = ctx.working_dir.clone();
     let others = ctx.bg_manager.live_runner_bindings();
 
-    let reg = SessionRuntimeRegistry::global();
+    let host = InProcessSessionHost::new();
     let mut keep = HashSet::new();
     keep.insert(selected_id.clone());
-    if reg
-        .open_or_attach(selected_id.clone(), selected_dir.clone())
-        .is_ok()
-    {
-        let activity = if selected_running {
+    let activity = if selected_running {
+        RuntimeActivity::Running
+    } else {
+        RuntimeActivity::Ready
+    };
+    host.set_session_activity(&selected_id, &selected_dir, activity);
+    if let Some(handle) = ctx.runtime.active_handle_for_registry() {
+        let _ = host.bind_local_handle(
+            &selected_id,
+            &selected_dir,
+            handle,
+            Some(ctx.foreground_runtime_id.as_u64()),
+        );
+    }
+    for (session_id, working_dir, running, runtime_id, handle) in others {
+        keep.insert(session_id.clone());
+        let activity = if running {
             RuntimeActivity::Running
         } else {
             RuntimeActivity::Ready
         };
-        if reg.activity(&selected_id) != Some(activity) {
-            reg.set_activity(&selected_id, activity);
-        }
-        if let Some(handle) = ctx.runtime.active_handle_for_registry() {
-            reg.bind_handle(
-                &selected_id,
-                handle,
-                Some(ctx.foreground_runtime_id.as_u64()),
-            );
+        host.set_session_activity(&session_id, &working_dir, activity);
+        if let Some(handle) = handle {
+            let _ = host.bind_local_handle(&session_id, &working_dir, handle, Some(runtime_id));
         }
     }
-    for (session_id, working_dir, running, runtime_id, handle) in others {
-        keep.insert(session_id.clone());
-        if reg.open_or_attach(session_id.clone(), working_dir).is_ok() {
-            let activity = if running {
-                RuntimeActivity::Running
-            } else {
-                RuntimeActivity::Ready
-            };
-            if reg.activity(&session_id) != Some(activity) {
-                reg.set_activity(&session_id, activity);
-            }
-            if let Some(handle) = handle {
-                reg.bind_handle(&session_id, handle, Some(runtime_id));
-            }
-        }
-    }
-    reg.retain_sessions(&keep);
+    host.retain_sessions(&keep);
     // Restore the shared turn stopwatch after a session switch / runtime
     // bind — local `Instant` resets at 0 on switch, while WebUI reads the same
     // registry clock via `/chat/runtime`.
@@ -1443,20 +1430,20 @@ pub(crate) fn attach_live_runtime(
         renderer.render(UiLine::CommandOutput(t(Msg::SessionShared).into_owned()));
         return Ok(());
     }
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    let host = InProcessSessionHost::new();
     let provider_selection = live_provider_selection(&ctx.config)?;
-    let provider_fingerprint =
-        jeikcode_daemon::native_live::provider_fingerprint(&ctx.config, &provider_selection)?;
+    let provider_fingerprint = host.provider_fingerprint(&ctx.config, &provider_selection)?;
     let session_id = ctx.current_session.id.to_string();
-    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-    let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
     if let Some(handle) = ctx.runtime.active_handle_for_registry() {
-        let _ = reg.bind_handle(
+        let _ = host.bind_local_handle(
             &session_id,
+            &ctx.working_dir,
             handle,
             Some(ctx.foreground_runtime_id.as_u64()),
         );
     }
-    jeikcode_daemon::native_live::register_registry_embedded_session(
+    host.register_embedded_session(
         session_id,
         ctx.working_dir.clone(),
         Some(provider_fingerprint),
@@ -1610,7 +1597,8 @@ pub(super) fn execute_slash_command(
     let result =
         execute_slash_command_impl(cmd, arg, state, ctx, &mut cap, active_modal, setup_pending);
     if !cap.captured.is_empty() {
-        jeikcode_daemon::native_live::publish_command_output_for_session(
+        use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+        InProcessSessionHost::new().publish_command_output(
             &ctx.current_session.id,
             &ctx.working_dir,
             format!("/{}\n{}", cmd.trim_start_matches('/'), cap.captured),

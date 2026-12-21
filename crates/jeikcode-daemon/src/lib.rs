@@ -47,6 +47,7 @@ pub mod legacy_convert;
 pub mod live_hub;
 pub mod logging;
 pub mod native_live;
+pub mod protocol;
 mod provider_activity;
 pub mod remote_tls;
 mod runtime_host;

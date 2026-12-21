@@ -7,7 +7,7 @@
 #[cfg(test)]
 #[ctor::ctor]
 fn _isolate_jeikcode_home() {
-    jeikcode_kernel::test_support::isolate_home();
+    jeikcode_config::test_util::isolate_home();
 }
 
 pub mod commands;
