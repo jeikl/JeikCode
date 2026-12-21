@@ -1673,37 +1673,45 @@ impl<W: Write + Send> RetainedRenderer<W> {
             (block, width)
         };
 
-        // ---- Compose: mascot | tips (up to 3 columns when space permits), else stacked ----
+        // ---- Compose: mascot | tips, with height-aware fallback ----
+        // Leave at least four footer rows (input box borders + input + status).
+        let max_welcome_rows = (self.screen.height() as usize).saturating_sub(4).max(1);
         let gap = 4usize;
-        let left_w = if show_mascot {
-            PAD_COL + mascot_w
-        } else {
-            PAD_COL
-        };
+        let left_w = PAD_COL + mascot_w;
         let tips_col = left_w + gap;
-        let mut beside_rows: Option<Vec<Vec<Cell>>> = None;
-        if show_mascot {
-            for ncols in (2..=max_tip_cols).rev() {
-                let cols = columns_for_n(ncols);
-                if cols.len() < 2 {
-                    continue;
+        // Fixed rows: brand + blank separator + cwd/model + trailing blank.
+        let fixed_rows = rows.len() + below.len() + 1;
+
+        let mut beside_choice: Option<(Vec<Vec<Cell>>, usize)> = None;
+        if !left.is_empty() {
+            let avail_block_rows = max_welcome_rows.saturating_sub(fixed_rows);
+            if left.len() <= avail_block_rows {
+                for ncols in (2..=max_tip_cols).rev() {
+                    let cols = columns_for_n(ncols);
+                    if cols.len() < 2 {
+                        continue;
+                    }
+                    let (block, width) = build_multi_col_block(&cols);
+                    if content_w >= tips_col + width && block.len() <= avail_block_rows {
+                        beside_choice = Some((block, tips_col));
+                        break;
+                    }
                 }
-                let (block, width) = build_multi_col_block(&cols);
-                if content_w >= tips_col + width {
-                    beside_rows = Some(block);
-                    break;
+                if beside_choice.is_none()
+                    && content_w >= tips_col + single_block_w
+                    && single_col_block.len() <= avail_block_rows
+                {
+                    beside_choice = Some((single_col_block.clone(), tips_col));
                 }
-            }
-            if beside_rows.is_none() && content_w >= tips_col + single_block_w {
-                beside_rows = Some(single_col_block.clone());
             }
         }
-        if let Some(right_rows) = beside_rows {
+
+        if let Some((right_rows, left_col_w)) = beside_choice {
             let n = left.len().max(right_rows.len());
             for i in 0..n {
                 let mut row = left.get(i).cloned().unwrap_or_default();
                 let cur_w = row_width(&row);
-                for _ in cur_w..tips_col {
+                for _ in cur_w..left_col_w {
                     row.push(Cell::blank());
                 }
                 if let Some(rrow) = right_rows.get(i) {
@@ -1714,22 +1722,51 @@ impl<W: Write + Send> RetainedRenderer<W> {
             // cwd/model below the whole multi-column block.
             rows.extend(below);
         } else {
-            // stacked: mascot (if any), then cwd/model, then tips (indented).
-            rows.extend(left);
-            rows.extend(below);
-            let mut stacked_rows = single_col_block.clone();
-            for ncols in (2..=max_tip_cols).rev() {
-                let cols = columns_for_n(ncols);
-                if cols.len() < 2 {
+            // Stacked: try keeping the mascot, then drop it if height is tight,
+            // then trim the tip list as a last resort so the brand row survives.
+            let mut chosen: Option<(Vec<Vec<Cell>>, bool)> = None;
+            for m in [!left.is_empty(), false] {
+                let mascot_h = if m { left.len() } else { 0 };
+                if fixed_rows + mascot_h > max_welcome_rows {
                     continue;
                 }
-                let (block, width) = build_multi_col_block(&cols);
-                if width <= content_w {
-                    stacked_rows = block;
+                let avail = max_welcome_rows - fixed_rows - mascot_h;
+                for ncols in (2..=max_tip_cols).rev() {
+                    let cols = columns_for_n(ncols);
+                    if cols.len() < 2 {
+                        continue;
+                    }
+                    let (block, width) = build_multi_col_block(&cols);
+                    if width <= content_w && block.len() <= avail {
+                        chosen = Some((block, m));
+                        break;
+                    }
+                }
+                if chosen.is_none()
+                    && single_block_w <= content_w
+                    && single_col_block.len() <= avail
+                {
+                    chosen = Some((single_col_block.clone(), m));
+                }
+                if chosen.is_some() {
                     break;
                 }
             }
-            for rrow in &mut stacked_rows {
+            let (stacked_rows, use_mascot) = chosen.unwrap_or_else(|| {
+                let avail = max_welcome_rows.saturating_sub(fixed_rows);
+                let mut trimmed = Vec::new();
+                if avail >= 1 {
+                    trimmed.push(heading_row.clone());
+                    let take = avail.saturating_sub(1).min(tip_rows.len());
+                    trimmed.extend(tip_rows.iter().take(take).cloned());
+                }
+                (trimmed, false)
+            });
+            if use_mascot {
+                rows.extend(left);
+            }
+            rows.extend(below);
+            for rrow in &mut { stacked_rows } {
                 clamp_cell_row(rrow, content_w);
                 let mut row = Vec::new();
                 push_str_cells(&mut row, &" ".repeat(PAD_COL), &CellStyle::default());
