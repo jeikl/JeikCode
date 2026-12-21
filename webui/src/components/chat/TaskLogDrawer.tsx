@@ -161,6 +161,10 @@ export function TaskLogPanelView({
     const releaseSelection = () => {
       pointerSelectingRef.current = false;
       pointerDownPosRef.current = null;
+      const el = scrollerRef.current;
+      if (!el || hasSelectionInsideScroller()) return;
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
+      if (atBottom) followRef.current?.jump({ smooth: false });
     };
     window.addEventListener('pointerup', releaseSelection);
     window.addEventListener('pointercancel', releaseSelection);
@@ -217,8 +221,8 @@ export function TaskLogPanelView({
         runningRef.current = res.running;
         if (res.lines.length > 0) {
           const cleanedLines = res.lines.map(cleanTaskLogLine);
-          // 用户在选中复制日志期间暂停自动贴底，避免流式新行拉扯视口与选区。
-          if (pointerSelectingRef.current || hasSelectionInsideScroller()) {
+          // 仅真正选中文本时暂停自动贴底；普通点击/聚焦不应永久打断追尾。
+          if (hasSelectionInsideScroller()) {
             followRef.current?.pause();
           }
           setLines((prev) => (isInitial ? cleanedLines : [...prev, ...cleanedLines]));

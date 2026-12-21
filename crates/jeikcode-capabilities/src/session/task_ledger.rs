@@ -147,6 +147,11 @@ pub fn read_log_tail_bounded(log_path: &str, max_bytes: usize) -> String {
 }
 
 /// 分页读取日志文件指定行区间，返回 `(lines, total_lines, next_after_line)`。
+///
+/// Progress bars (curl/pipe output) rewrite the same line with lone `\r`
+/// without emitting `\n`. Treat lone `\r` as a line boundary too (while CRLF
+/// counts as one break) so each progress update becomes a new incrementally
+/// fetchable line instead of mutating an already-consumed line forever.
 pub fn read_log_lines_page(
     log_path: &str,
     after_line: u64,
@@ -156,21 +161,40 @@ pub fn read_log_lines_page(
     if trimmed.is_empty() || trimmed == "-" {
         return (Vec::new(), 0, 0);
     }
-    let Ok(file) = File::open(trimmed) else {
+    let Ok(bytes) = fs::read(trimmed) else {
         return (Vec::new(), 0, 0);
     };
-    let reader = BufReader::new(file);
+    let text = String::from_utf8_lossy(&bytes);
     let cap = limit.clamp(1, 2000);
     let mut out = Vec::new();
     let mut total = 0u64;
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    let mut emit = |line: String| {
         total = total.saturating_add(1);
         if total > after_line && out.len() < cap {
             out.push(line);
         }
+    };
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    emit(std::mem::take(&mut cur));
+                } else if !cur.is_empty() {
+                    // Lone CR is an in-place progress rewrite. It creates a new
+                    // fetchable line only when it follows visible content; a
+                    // bare CR right after LF just positions the cursor.
+                    emit(std::mem::take(&mut cur));
+                }
+            }
+            '\n' => emit(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        emit(cur);
     }
     let next_after = if out.is_empty() {
         total
@@ -747,5 +771,26 @@ mod tests {
 
         fs::remove_file(&log_path).unwrap();
         assert!(read_log_lines_page_if_exists(log_path.to_str().unwrap(), 0, 50).is_none());
+    }
+
+    #[test]
+    fn task_log_page_splits_cr_progress_updates_for_live_follow() {
+        let dir = TempDir::new().unwrap();
+        let log_path = dir.path().join("progress.log");
+        fs::write(&log_path, "start\r10%\r20%\r\nnext\n").unwrap();
+        let path = log_path.to_str().unwrap();
+        assert_eq!(
+            read_log_lines_page(path, 0, 50),
+            (
+                vec!["start".into(), "10%".into(), "20%".into(), "next".into()],
+                4,
+                4
+            )
+        );
+        // A progress update appended as a lone CR must advance the line cursor.
+        let mut file = OpenOptions::new().append(true).open(&log_path).unwrap();
+        file.write_all(b"\r30%").unwrap();
+        file.flush().unwrap();
+        assert_eq!(read_log_lines_page(path, 4, 50), (vec!["30%".into()], 5, 5));
     }
 }
