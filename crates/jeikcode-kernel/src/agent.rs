@@ -3459,6 +3459,8 @@ impl RunningAgent {
                 turn_root_message_id.clone(),
             );
         }
+        let steer_echo = (kind == PromptKind::User && is_steer)
+            .then(|| (text.clone(), images.clone(), raw_display_text.clone()));
         let mut message = match kind {
             PromptKind::User => {
                 let mut msg = Message::user_with_images(text, images);
@@ -3497,6 +3499,19 @@ impl RunningAgent {
         // continuations are host-driven, not user turns — never announced.
         if kind == PromptKind::User {
             if let Some(message_id) = convo.messages.last().and_then(|message| message.id.clone()) {
+                // 通过 drain_pending 或 held_turn 唤醒的 steer 同样先发出 Steered 再发出 UserMessage，
+                // 让上游投影器在更新 anchor 之前即可用前一条可见消息作为 anchor_message_id。
+                if let Some((s_text, s_images, s_display_text)) = steer_echo {
+                    self.rt.emit(AgentEvent::Steered {
+                        count: 1,
+                        inputs: vec![crate::event::SteeredInput {
+                            text: s_text,
+                            images: s_images,
+                            message_id: Some(message_id.clone()),
+                            display_text: s_display_text,
+                        }],
+                    });
+                }
                 let turn_ordinal = convo.messages[..convo.messages.len().saturating_sub(1)]
                     .iter()
                     .filter(|message| {
@@ -3711,27 +3726,17 @@ impl RunningAgent {
         // back to the pending deque so the user's prompt is NOT silently lost.
         for s in steer.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             queued_continuations += 1;
-            pending.push_back(match (s.display_text, s.message_id) {
-                (Some(display_text), message_id) => AgentCommand::SendUserPrompt {
-                    text: s.text,
-                    images: s.images,
-                    message_id,
-                    context: None,
-                    context_system_event: None,
-                    extra_context_system_events: Vec::new(),
-                    display_text: Some(display_text),
-                    is_steer: false,
-                    turn_root_message_id: s.turn_root_message_id,
-                },
-                (None, Some(message_id)) => AgentCommand::SendMessageWithId {
-                    text: s.text,
-                    images: s.images,
-                    message_id,
-                },
-                (None, None) => AgentCommand::SendMessage {
-                    text: s.text,
-                    images: s.images,
-                },
+            // 统一以 SendUserPrompt { is_steer: true } 保留转向来源，避免回合末落入 pending 后丢失 steer 语义。
+            pending.push_back(AgentCommand::SendUserPrompt {
+                text: s.text,
+                images: s.images,
+                message_id: s.message_id,
+                context: None,
+                context_system_event: None,
+                extra_context_system_events: Vec::new(),
+                display_text: s.display_text,
+                is_steer: true,
+                turn_root_message_id: s.turn_root_message_id,
             });
         }
         if !shutdown && queued_continuations > 0 {

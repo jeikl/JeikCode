@@ -4255,13 +4255,19 @@ impl ActiveChatRegistry {
         let stop_gate = Arc::new(Mutex::new(false));
         let seq_base = if let Some(sid) = session_id.as_deref() {
             let sess_shard = active_chat_shard_idx(sid);
-            self.shards.sessions[sess_shard]
+            let local_seq = self.shards.sessions[sess_shard]
                 .read()
                 .await
                 .session_seq
                 .get(sid)
                 .copied()
-                .unwrap_or(0)
+                .unwrap_or(0);
+            let registry_seq =
+                jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                    .open_snapshot_meta(&sid.to_string())
+                    .map(|(_, latest, _)| latest)
+                    .unwrap_or(0);
+            local_seq.max(registry_seq)
         } else {
             0
         };
@@ -5236,13 +5242,16 @@ impl ActiveChatRegistry {
                 .and_then(|u| u.client_input_id.clone())
         });
         let aliases = op.aliases.clone();
+        let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
         for alias in aliases {
             let sess_shard = active_chat_shard_idx(&alias);
-            self.shards.sessions[sess_shard]
-                .write()
-                .await
-                .session_terminal
-                .insert(alias, (seq, terminal.clone(), client_op_id.clone()));
+            let mut sess = self.shards.sessions[sess_shard].write().await;
+            let entry = sess.session_seq.entry(alias.clone()).or_insert(0);
+            *entry = (*entry).max(seq);
+            sess.session_terminal
+                .insert(alias.clone(), (seq, terminal.clone(), client_op_id.clone()));
+            drop(sess);
+            reg.advance_shared_seq(&alias, seq);
         }
     }
 
@@ -7247,8 +7256,12 @@ impl ReplayLog {
     }
 
     fn push(&mut self, event: ChatEvent) -> u64 {
-        self.next_seq = self.next_seq.saturating_add(1);
-        let seq = self.next_seq;
+        let seq = self.next_seq.saturating_add(1);
+        self.push_at(seq, event)
+    }
+
+    fn push_at(&mut self, seq: u64, event: ChatEvent) -> u64 {
+        self.next_seq = self.next_seq.max(seq);
         // SystemNotice 必须按 event_id 在整段缓冲内原位合并：重试过程往往夹杂 TextDelta/ToolCall，
         // 若仅检查 last_mut()，非相邻的进度修订会在重连回放时再次吐出多张卡。
         let coalesced = match &event {
@@ -7485,85 +7498,6 @@ impl ReplayLog {
 
 fn push_chat_replay(log: &mut ReplayLog, event: ChatEvent) -> u64 {
     log.push(event)
-}
-
-fn push_coalesced_registry_replay(
-    buf: &mut Vec<(u64, ChatEvent)>,
-    registry_seq: u64,
-    event: ChatEvent,
-) {
-    let merged = match (buf.last_mut(), &event) {
-        (
-            Some((
-                prev_reg_seq,
-                ChatEvent::TextDelta {
-                    content: prev,
-                    message_id: pm,
-                    part_id: pp,
-                    part_rev: pr,
-                    ..
-                },
-            )),
-            ChatEvent::TextDelta {
-                content,
-                message_id,
-                part_id,
-                part_rev,
-                ..
-            },
-        ) if pm == message_id && pp == part_id => {
-            prev.push_str(content);
-            if part_rev.is_some() {
-                *pr = *part_rev;
-            }
-            *prev_reg_seq = registry_seq;
-            true
-        }
-        (
-            Some((
-                prev_reg_seq,
-                ChatEvent::ReasoningDelta {
-                    content: prev,
-                    message_id: pm,
-                    part_id: pp,
-                    part_rev: pr,
-                    ..
-                },
-            )),
-            ChatEvent::ReasoningDelta {
-                content,
-                message_id,
-                part_id,
-                part_rev,
-                ..
-            },
-        ) if pm == message_id && pp == part_id => {
-            prev.push_str(content);
-            if part_rev.is_some() {
-                *pr = *part_rev;
-            }
-            *prev_reg_seq = registry_seq;
-            true
-        }
-        (
-            Some((
-                prev_reg_seq,
-                ChatEvent::ToolOutputChunk {
-                    id: prev_id,
-                    chunk: prev,
-                },
-            )),
-            ChatEvent::ToolOutputChunk { id, chunk },
-        ) if prev_id == id => {
-            prev.push_str(chunk);
-            *prev_reg_seq = registry_seq;
-            true
-        }
-        _ => false,
-    };
-    if !merged {
-        buf.push((registry_seq, event));
-    }
 }
 
 fn push_chat_replay_legacy(buf: &mut Vec<ChatEvent>, event: ChatEvent) {
@@ -21332,41 +21266,7 @@ impl ChatRuntimeProjector {
                 Vec::new()
             }
             CodingRuntimeEvent::Request(request) => {
-                use jeikcode_capabilities::tools::{
-                    request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
-                };
-
-                if request.kind == REQUEST_USER_INPUT_KIND {
-                    return vec![ChatEvent::UserInputRequest {
-                        session_id: permission_session_id.to_string(),
-                        request_id: request.id,
-                        payload: request.payload,
-                    }];
-                }
-                if request.kind != APPROVAL_KIND {
-                    return Vec::new();
-                }
-                let approval_id = request
-                    .payload
-                    .get("approval_id")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                if approval_id.is_empty() {
-                    return Vec::new();
-                }
-                let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload)
-                else {
-                    return Vec::new();
-                };
-                vec![ChatEvent::PermissionRequest {
-                    session_id: permission_session_id.to_string(),
-                    approval_id,
-                    tool_name: approval.tool,
-                    reason: "Requires approval".into(),
-                    call_id: approval.call_id,
-                    arguments: approval.args,
-                }]
+                return project_runtime_request(request, permission_session_id);
             }
             CodingRuntimeEvent::CompactionFinished {
                 completion: CompactionCompletion::Completed(outcome),
@@ -23623,10 +23523,6 @@ pub(crate) async fn process_chat_request(
     };
     // 模型切换旁路账本复用同一会话存储管理器；工具指标由 SessionTraceHook 在统一底座落盘。
     let switch_metrics_manager = NativeSessionManager::for_project(&working_dir);
-    let opening_client_input_id = active_chats
-        .admitted_user_message(&operation_id)
-        .await
-        .and_then(|admitted| admitted.client_input_id);
 
     while let Some(event) = runtime_event_rx.recv().await {
         for mut chat_event in projector.project_runtime(event, &perm_session_key) {
@@ -23646,47 +23542,6 @@ pub(crate) async fn process_chat_request(
                         .await;
                     *client_input_ids = ids;
                     *timestamps = ts;
-                }
-            }
-            // Natural turn-end steer drain (`drain_pending`): the kernel emits
-            // `UserMessage` (`UserIdentified`) without `Steered`. Synthesize
-            // `Steered` from the durable input record so remote observers that
-            // do not hold the local queue card still paint the steered bubble.
-            if let ChatEvent::UserIdentified { ref message_id, .. } = chat_event {
-                if opening_client_input_id.as_deref() != Some(message_id.as_str()) {
-                    if let Some(steered_input) =
-                        jeikcode_capabilities::session::inputs::list_global(&perm_session_key)
-                            .into_iter()
-                            .rev()
-                            .find(|item| item.id == *message_id && item.delivery == "steer")
-                    {
-                        let k_input = jeikcode_kernel::event::SteeredInput {
-                            text: steered_input.text,
-                            images: steered_input.images,
-                            message_id: Some(message_id.clone()),
-                            display_text: None,
-                        };
-                        let inputs_slice = std::slice::from_ref(&k_input);
-                        let (ids, ts) = active_chats
-                            .take_steer_metadata_for_inputs(&operation_id, 1, inputs_slice)
-                            .await;
-                        let effective_ts = if ts.first().copied().flatten().is_some() {
-                            ts
-                        } else {
-                            vec![(steered_input.created_at > 0).then_some(steered_input.created_at)]
-                        };
-                        let _ = event_tx.send(ChatEvent::Steered {
-                            count: 1,
-                            inputs: vec![k_input],
-                            client_input_ids: if ids.is_empty() {
-                                vec![Some(message_id.clone())]
-                            } else {
-                                ids
-                            },
-                            timestamps: effective_ts,
-                            anchor_message_id: projector.current_message_id.clone(),
-                        });
-                    }
                 }
             }
             if matches!(
@@ -24540,39 +24395,9 @@ fn project_registry_event_to_chat(
     let Some(runtime) = sequenced.runtime else {
         return Vec::new();
     };
-    use jeikcode_capabilities::tools::{
-        request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
-    };
     use jeikcode_coding::CodingRuntimeEvent;
     match runtime {
-        CodingRuntimeEvent::Request(request) if request.kind == APPROVAL_KIND => {
-            let approval_id = request
-                .payload
-                .get("approval_id")
-                .and_then(|value| value.as_str())
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| request.id.to_string());
-            let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload) else {
-                return Vec::new();
-            };
-            vec![ChatEvent::PermissionRequest {
-                session_id: session_id.to_string(),
-                approval_id,
-                tool_name: approval.tool,
-                reason: "Requires approval".into(),
-                call_id: approval.call_id,
-                arguments: approval.args,
-            }]
-        }
-        CodingRuntimeEvent::Request(request) if request.kind == REQUEST_USER_INPUT_KIND => {
-            vec![ChatEvent::UserInputRequest {
-                session_id: session_id.to_string(),
-                request_id: request.id,
-                payload: request.payload,
-            }]
-        }
-        CodingRuntimeEvent::Request(_) => Vec::new(),
+        CodingRuntimeEvent::Request(request) => project_runtime_request(request, session_id),
         runtime => {
             let mut events = projector.project_runtime(runtime, session_id);
             for event in &mut events {
@@ -24595,6 +24420,44 @@ fn project_registry_event_to_chat(
             events
         }
     }
+}
+
+/// `/chat` 与注册表观察者共享的运行时交互请求投影，保证 `approval_id` 缺失时一致回退到 `request.id`。
+fn project_runtime_request(
+    request: jeikcode_coding::RuntimeRequest,
+    session_id: &str,
+) -> Vec<ChatEvent> {
+    use jeikcode_capabilities::tools::{
+        request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
+    };
+    if request.kind == REQUEST_USER_INPUT_KIND {
+        return vec![ChatEvent::UserInputRequest {
+            session_id: session_id.to_string(),
+            request_id: request.id,
+            payload: request.payload,
+        }];
+    }
+    if request.kind != APPROVAL_KIND {
+        return Vec::new();
+    }
+    let approval_id = request
+        .payload
+        .get("approval_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| request.id.to_string());
+    let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload) else {
+        return Vec::new();
+    };
+    vec![ChatEvent::PermissionRequest {
+        session_id: session_id.to_string(),
+        approval_id,
+        tool_name: approval.tool,
+        reason: "Requires approval".into(),
+        call_id: approval.call_id,
+        arguments: approval.args,
+    }]
 }
 
 /// Attach `/chat/watch` to a runtime owned by another view (TUI / hub).
@@ -24648,7 +24511,7 @@ async fn attach_registry_chat_watch(
         let started_at_ms = reg
             .lookup(&session_id.to_string())
             .and_then(|entry| entry.turn_started_at_ms);
-        let mut coalesced: Vec<(u64, ChatEvent)> = Vec::new();
+        let mut replay_log = ReplayLog::new(0);
         let mut stamped_root_user = false;
         for sequenced in replay.into_iter().skip(replay_after_terminal) {
             let registry_seq = sequenced.sequence;
@@ -24661,15 +24524,17 @@ async fn attach_registry_chat_watch(
                         stamped_root_user = true;
                     }
                 }
-                push_coalesced_registry_replay(&mut coalesced, registry_seq, chat_event);
+                replay_log.push_at(registry_seq, chat_event);
             }
         }
         // Directly emit authoritative `registry_seq` — single sequence space across tabs.
-        replay_head.extend(coalesced);
+        replay_head.extend(replay_log.events);
     }
     let sid = session_id.to_string();
     let pump_cancel = cancel.clone();
     tokio::spawn(async move {
+        let mut terminal_seen = false;
+        let mut last_seq = 0u64;
         loop {
             let next = tokio::select! {
                 _ = pump_cancel.cancelled() => return,
@@ -24678,11 +24543,11 @@ async fn attach_registry_chat_watch(
             match next {
                 Ok(sequenced) => {
                     let registry_seq = sequenced.sequence;
-                    let mut terminal = false;
+                    last_seq = last_seq.max(registry_seq);
                     for chat_event in
                         project_registry_event_to_chat(&mut projector, &sid, sequenced)
                     {
-                        terminal |= matches!(
+                        terminal_seen |= matches!(
                             chat_event,
                             ChatEvent::Done { .. } | ChatEvent::Error { .. } | ChatEvent::Stopped
                         );
@@ -24690,7 +24555,7 @@ async fn attach_registry_chat_watch(
                             return;
                         }
                     }
-                    if terminal {
+                    if terminal_seen {
                         return;
                     }
                 }
@@ -24698,7 +24563,25 @@ async fn attach_registry_chat_watch(
                     let _ = tx.send((0, ChatEvent::Resync { skipped }));
                     return;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    if running && !terminal_seen {
+                        for timing in projector.drain_unfinished_tool_timings() {
+                            let _ = tx.send((last_seq, timing));
+                        }
+                        if let Some(tail) = projector.finish() {
+                            let _ = tx.send((last_seq, tail));
+                        }
+                        let _ = tx.send((
+                            last_seq,
+                            ChatEvent::Error {
+                                message: "runtime stream closed before turn completed".into(),
+                                message_id: projector.notice_anchor(),
+                                event_id: None,
+                            },
+                        ));
+                    }
+                    return;
+                }
             }
         }
     });

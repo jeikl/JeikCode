@@ -2417,7 +2417,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
-use futures::stream::StreamExt;
 use serde::Serialize;
 
 // ============================================================================
@@ -4968,7 +4967,7 @@ pub(crate) async fn live_reasoning_effort(
     let mut previous_thinking_type = None;
     let mut previous_thinking_budget = None;
     let mut provider_missing = false;
-    let commit = match store.update(|config| {
+    let _commit = match store.update(|config| {
         target = requested
             .clone()
             .or_else(|| config.effective_model_selection())

@@ -1430,6 +1430,21 @@ impl SessionRuntimeRegistry {
         seq
     }
 
+    /// 推进共享序列号下界，保证 `/chat` 回合写入的帧序号不会被后续观察者回退或碰撞。
+    pub fn advance_shared_seq(&self, key: &SessionKey, min_seq: u64) {
+        let mut guard = self
+            .entry_shard(key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(inner) = guard.get_mut(key) else {
+            return;
+        };
+        let next = min_seq.saturating_add(1);
+        if inner.next_sequence < next {
+            inner.next_sequence = next;
+        }
+    }
+
     fn subscribe_since_existing(
         &self,
         key: &SessionKey,
