@@ -441,6 +441,7 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipTokens => "xem mức dùng ngữ cảnh".into(),
         Msg::WelcomeTipCtrlT => "chuyển mức độ suy nghĩ".into(),
         Msg::WelcomeTipPageKeys => "lật trang danh sách todo".into(),
+        Msg::WelcomeTipTaskPageKeys => "lật trang danh sách tác vụ".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Cường độ suy luận".into(),
         Msg::InitCodeGraphTitle => "Xây dựng đồ thị mã".into(),
         Msg::InitCodeGraphBody => "Hãy chắc chắn thư mục hiện tại không phải thư mục gốc quá lớn (như /root, ổ C hoặc kho tổng hợp nhiều dự án không liên quan), nếu không sẽ gây nhiễu và tiêu tốn tài nguyên nghiêm trọng.".into(),

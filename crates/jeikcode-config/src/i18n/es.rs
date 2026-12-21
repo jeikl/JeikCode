@@ -376,6 +376,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipTokens => "ver uso del contexto".into(),
         Msg::WelcomeTipCtrlT => "cambiar la intensidad de razonamiento".into(),
         Msg::WelcomeTipPageKeys => "paginar la lista de tareas".into(),
+        Msg::WelcomeTipTaskPageKeys => "paginar la lista de tareas activas".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Intensidad de razonamiento".into(),
         Msg::InitCodeGraphTitle => "Construir grafo de código".into(),
         Msg::InitCodeGraphBody => "Comprueba que el directorio actual no sea una raíz demasiado grande (/root, raíz de C: o un gran directorio con varios proyectos no relacionados), de lo contrario generará mucho ruido y un consumo de rendimiento elevado.".into(),

@@ -1625,7 +1625,15 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // flow into additional columns using the empty right-hand space.
         const TIPS_PER_COLUMN: usize = 4;
         const TIPS_COL_GAP: usize = 4;
-        let tip_columns: Vec<&[Vec<Cell>]> = tip_rows.chunks(TIPS_PER_COLUMN).collect();
+        let max_tip_cols = tip_rows.len().div_ceil(TIPS_PER_COLUMN);
+        let columns_for_n = |ncols: usize| -> Vec<&[Vec<Cell>]> {
+            if ncols == max_tip_cols {
+                tip_rows.chunks(TIPS_PER_COLUMN).collect()
+            } else {
+                let per_col = tip_rows.len().div_ceil(ncols.max(1)).max(1);
+                tip_rows.chunks(per_col).collect()
+            }
+        };
 
         let mut single_col_block: Vec<Vec<Cell>> = Vec::with_capacity(tip_rows.len() + 1);
         single_col_block.push(heading_row.clone());
@@ -1675,8 +1683,12 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let tips_col = left_w + gap;
         let mut beside_rows: Option<Vec<Vec<Cell>>> = None;
         if show_mascot {
-            for ncols in (2..=tip_columns.len()).rev() {
-                let (block, width) = build_multi_col_block(&tip_columns[..ncols]);
+            for ncols in (2..=max_tip_cols).rev() {
+                let cols = columns_for_n(ncols);
+                if cols.len() < 2 {
+                    continue;
+                }
+                let (block, width) = build_multi_col_block(&cols);
                 if content_w >= tips_col + width {
                     beside_rows = Some(block);
                     break;
@@ -1706,8 +1718,12 @@ impl<W: Write + Send> RetainedRenderer<W> {
             rows.extend(left);
             rows.extend(below);
             let mut stacked_rows = single_col_block.clone();
-            for ncols in (2..=tip_columns.len()).rev() {
-                let (block, width) = build_multi_col_block(&tip_columns[..ncols]);
+            for ncols in (2..=max_tip_cols).rev() {
+                let cols = columns_for_n(ncols);
+                if cols.len() < 2 {
+                    continue;
+                }
+                let (block, width) = build_multi_col_block(&cols);
                 if width <= content_w {
                     stacked_rows = block;
                     break;

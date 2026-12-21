@@ -372,6 +372,7 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipTokens => "컨텍스트 사용량 보기".into(),
         Msg::WelcomeTipCtrlT => "사고 강도 전환".into(),
         Msg::WelcomeTipPageKeys => "Todo 목록 페이지 이동".into(),
+        Msg::WelcomeTipTaskPageKeys => "작업 목록 페이지 이동".into(),
         Msg::ProviderPanelFieldReasoningEffort => "추론 강도".into(),
         Msg::InitCodeGraphTitle => "코드 그래프 구축".into(),
         Msg::InitCodeGraphBody => "현재 디렉터리가 /root, C 드라이브 루트 또는 관련 없는 여러 프로젝트가 섞인 거대한 루트가 아닌지 확인하세요. 그렇지 않으면 노이즈와 성능 저하가 심각해집니다.".into(),

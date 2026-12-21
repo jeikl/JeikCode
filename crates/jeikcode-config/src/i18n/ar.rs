@@ -374,6 +374,7 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipTokens => "عرض استخدام السياق".into(),
         Msg::WelcomeTipCtrlT => "تبديل شدة التفكير".into(),
         Msg::WelcomeTipPageKeys => "تصفح قائمة المهام صفحة بصفحة".into(),
+        Msg::WelcomeTipTaskPageKeys => "تصفح قائمة المهام النشطة صفحة بصفحة".into(),
         Msg::ProviderPanelFieldReasoningEffort => "قوة التفكير".into(),
         Msg::InitCodeGraphTitle => "بناء رسم الكود".into(),
         Msg::InitCodeGraphBody => "تأكد من أن الدليل الحالي ليس جذرًا ضخمًا (مثل /root أو جذر القرص C: أو دليل كبير يضم عدة مشاريع غير مترابطة)، وإلا فسيسبب ضوضاء واستهلاكًا كبيرًا للأداء.".into(),

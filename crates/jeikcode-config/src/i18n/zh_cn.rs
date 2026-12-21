@@ -444,6 +444,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipTokens => "查看上下文占用".into(),
         Msg::WelcomeTipCtrlT => "切换思考强度".into(),
         Msg::WelcomeTipPageKeys => "Todo 列表翻页".into(),
+        Msg::WelcomeTipTaskPageKeys => "任务列表翻页".into(),
         Msg::ProviderPanelFieldReasoningEffort => "思考强度".into(),
         Msg::InitCodeGraphTitle => "构建代码图谱".into(),
         Msg::InitCodeGraphBody => "请确认当前目录不是一个很大的根目录（比如 /root、C 盘根目录或超级大型混合多个不属于同一项目的根目录），否则会引起极大的噪音和性能消耗。".into(),

@@ -524,6 +524,8 @@ pub enum Msg<'a> {
     WelcomeTipCtrlT,
     /// Welcome tip: PageUp/PageDown shortcut description (Todo list paging).
     WelcomeTipPageKeys,
+    /// Welcome tip: Ctrl+PageUp/PageDown shortcut description (Task list paging).
+    WelcomeTipTaskPageKeys,
 
     // ── Slash-command high-frequency messages ──
     CmdSwitchedPlanMode,

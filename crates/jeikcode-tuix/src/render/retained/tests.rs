@@ -13776,6 +13776,7 @@ fn welcome_wide_uses_multi_tip_columns_with_curated_recommendations() {
         "/language",
         "Ctrl+T",
         "PageUp/Down",
+        "Ctrl+PgUp/PgDn",
     ] {
         assert!(
             joined.contains(cmd),
@@ -13802,6 +13803,10 @@ fn welcome_wide_uses_multi_tip_columns_with_curated_recommendations() {
     assert!(
         models_row.contains("/sessions"),
         "second tip column should share the /modelsadd row: {models_row:?}"
+    );
+    assert!(
+        models_row.contains("Ctrl+PgUp/PgDn"),
+        "third tip column second row should share the /modelsadd row: {models_row:?}"
     );
     let tokens_row = rows
         .iter()

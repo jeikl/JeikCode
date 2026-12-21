@@ -11619,22 +11619,10 @@ fn handle_input(
                 return Ok(());
             }
 
-            if handle_todo_panel_scroll(&mut app.state, code, modifiers) {
-                match app.state.phase {
-                    UiPhase::Idle => {
-                        redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
-                        renderer.flush_deferred();
-                    }
-                    UiPhase::Streaming => draw_spinner_now(
-                        &mut app.state,
-                        &app.buf,
-                        ctx,
-                        renderer,
-                        app.message_queue.len(),
-                        app.menu.selected,
-                    ),
-                    _ => {}
-                }
+            if handle_todo_panel_scroll(&mut app.state, code, modifiers)
+                || handle_tasks_panel_scroll(&mut app.state, code, modifiers)
+            {
+                redraw_footer_after_scroll(app, ctx, renderer);
                 return Ok(());
             }
             if let Some(handled) = handle_scroll_key(code, modifiers, renderer, &app.buf) {
@@ -11985,6 +11973,59 @@ fn redraw_after_panel_mouse(app: &mut App, ctx: &mut LoopCtx, renderer: &mut dyn
         ),
         _ => {}
     }
+}
+
+fn redraw_footer_after_scroll(app: &mut App, ctx: &mut LoopCtx, renderer: &mut dyn Renderer) {
+    match app.state.phase {
+        UiPhase::Idle => {
+            redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
+            renderer.flush_deferred();
+        }
+        UiPhase::Streaming => draw_spinner_now(
+            &mut app.state,
+            &app.buf,
+            ctx,
+            renderer,
+            app.message_queue.len(),
+            app.menu.selected,
+        ),
+        _ => {}
+    }
+}
+
+/// Ctrl+PageUp/PageDown scroll the footer task/process panel when it overflows.
+fn handle_tasks_panel_scroll(
+    state: &mut UiState,
+    code: crossterm::event::KeyCode,
+    modifiers: crossterm::event::KeyModifiers,
+) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if !modifiers.contains(KeyModifiers::CONTROL)
+        || modifiers.contains(KeyModifiers::ALT)
+        || modifiers.contains(KeyModifiers::SHIFT)
+    {
+        return false;
+    }
+    if !matches!(state.phase, UiPhase::Idle | UiPhase::Streaming) {
+        return false;
+    }
+    const VISIBLE: usize = 3;
+    let len = state.task_board.len();
+    if len <= VISIBLE {
+        return false;
+    }
+    let max_start = (len - VISIBLE) as isize;
+    let before = state.tasks_scroll;
+    match code {
+        KeyCode::PageUp => {
+            state.tasks_scroll = (state.tasks_scroll - 1).clamp(0, max_start);
+        }
+        KeyCode::PageDown => {
+            state.tasks_scroll = (state.tasks_scroll + 1).clamp(0, max_start);
+        }
+        _ => return false,
+    }
+    state.tasks_scroll != before
 }
 
 /// PageUp/PageDown scroll the footer todo panel when it overflows. Returns

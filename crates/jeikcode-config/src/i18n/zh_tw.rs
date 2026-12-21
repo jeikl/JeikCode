@@ -387,6 +387,7 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipTokens => "檢視上下文佔用".into(),
         Msg::WelcomeTipCtrlT => "切換思考強度".into(),
         Msg::WelcomeTipPageKeys => "Todo 列表翻頁".into(),
+        Msg::WelcomeTipTaskPageKeys => "任務列表翻頁".into(),
         Msg::ProviderPanelFieldReasoningEffort => "思考強度".into(),
         Msg::InitCodeGraphTitle => "構建程式碼圖譜".into(),
         Msg::InitCodeGraphBody => "請確認目前目錄不是一個很大的根目錄（例如 /root、C 槽根目錄或超級大型混合多個不屬於同一專案的根目錄），否則會引起極大的噪音和效能消耗。".into(),

@@ -455,6 +455,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipTokens => "view context usage".into(),
         Msg::WelcomeTipCtrlT => "cycle thinking effort".into(),
         Msg::WelcomeTipPageKeys => "page the todo list".into(),
+        Msg::WelcomeTipTaskPageKeys => "page the task list".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Reasoning effort".into(),
         Msg::InitCodeGraphTitle => "Build Code Graph".into(),
         Msg::InitCodeGraphBody => "Please confirm the current directory is not a huge root directory (such as /root, C: drive root, or a massive directory mixing multiple unrelated projects); otherwise it can cause severe noise and performance overhead.".into(),
