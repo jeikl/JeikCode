@@ -197,11 +197,7 @@ impl TasksModal {
         } else {
             task.owner_epoch
         };
-        let status = if !running {
-            Some(t(Msg::TasksPtyExited).into_owned())
-        } else {
-            None
-        };
+        let status = None;
         self.view = View::Attach {
             task_id: task.task_id.clone(),
             command: task.command.clone(),
@@ -501,7 +497,7 @@ impl TasksModal {
                 follow,
                 input,
                 cursor,
-                status,
+                status: _,
                 release_to_agent: _,
                 input_owner,
                 owner_epoch: _,
@@ -678,12 +674,6 @@ impl TasksModal {
                     status_spans.push(DiffPanelSpan::new(
                         format!("  {}", t(Msg::TasksPtyLockedHint)),
                         DiffPanelTone::Muted,
-                    ));
-                }
-                if let Some(status_text) = status.as_deref().filter(|s| !s.trim().is_empty()) {
-                    status_spans.push(DiffPanelSpan::new(
-                        format!(" · {status_text}"),
-                        DiffPanelTone::Warning,
                     ));
                 }
                 renderer.render(UiLine::PtyPanel {
@@ -934,7 +924,7 @@ impl Modal for TasksModal {
                             } => {
                                 owner_epoch = current_epoch;
                                 input_owner = Some(current_owner);
-                                status = Some(t(Msg::TasksPtyOwnerChanged).into_owned());
+                                status = None;
                             }
                             WriteStdinAck::LockedByAgent { current_epoch } => {
                                 owner_epoch = current_epoch;
@@ -943,7 +933,7 @@ impl Modal for TasksModal {
                             }
                             WriteStdinAck::TaskExited => {
                                 running = false;
-                                status = Some(t(Msg::TasksPtyExited).into_owned());
+                                status = None;
                             }
                             WriteStdinAck::Failed { reason } => status = Some(reason),
                         }
@@ -971,7 +961,7 @@ impl Modal for TasksModal {
                                 } => {
                                     owner_epoch = current_epoch;
                                     input_owner = Some(current_owner);
-                                    status = Some(t(Msg::TasksPtyOwnerChanged).into_owned());
+                                    status = None;
                                 }
                                 WriteStdinAck::LockedByAgent { current_epoch } => {
                                     owner_epoch = current_epoch;
@@ -980,7 +970,7 @@ impl Modal for TasksModal {
                                 }
                                 WriteStdinAck::TaskExited => {
                                     running = false;
-                                    status = Some(t(Msg::TasksPtyExited).into_owned());
+                                    status = None;
                                 }
                                 WriteStdinAck::Failed { reason } => status = Some(reason),
                             }
@@ -1173,7 +1163,6 @@ impl Modal for TasksModal {
                 missing,
                 follow,
                 status,
-                release_to_agent,
                 input_owner,
                 owner_epoch,
                 running,
@@ -1187,18 +1176,16 @@ impl Modal for TasksModal {
                     *running = new_running;
                     changed = true;
                     if !new_running {
-                        *status = Some(t(Msg::TasksPtyExited).into_owned());
+                        // 退出状态已由左侧徽标展示，不再追加重复的黄色说明文字。
+                        *status = None;
                     }
                 }
                 if new_owner != *input_owner || new_epoch != *owner_epoch {
-                    let was_user = input_owner.as_deref() == Some("user");
-                    let now_user = new_owner.as_deref() == Some("user");
                     *input_owner = new_owner;
                     *owner_epoch = new_epoch;
                     changed = true;
-                    if *release_to_agent && was_user && !now_user && *running {
-                        *status = Some(t(Msg::TasksPtyOwnerChanged).into_owned());
-                    }
+                    // 控制权切换已由左侧 [用户]/[Agent] 徽标体现，同时清空旧状态提示。
+                    *status = None;
                 }
                 if new_tail != *output_tail_for_mask {
                     *output_tail_for_mask = new_tail;
@@ -1360,6 +1347,25 @@ mod tests {
         assert!(status_text.contains("[Agent]"));
         assert!(!status_text.contains("Agent 正在接管"));
         assert!(!status_text.contains("输入 ("));
+        drop(emitted);
+        if let View::Attach { status, .. } = &mut modal.view {
+            *status = Some("write failed".into());
+        }
+        modal.redraw(&state, &mut renderer);
+        let emitted = renderer.0.lock().unwrap();
+        let panel = emitted
+            .iter()
+            .rev()
+            .find_map(|line| match line {
+                UiLine::PtyPanel { status, .. } => Some(status),
+                _ => None,
+            })
+            .expect("expected PtyPanel render");
+        let status_text: String = panel.spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            !status_text.contains("write failed"),
+            "View::Attach status bar must not render trailing yellow status text: {status_text:?}"
+        );
     }
 
     #[test]
