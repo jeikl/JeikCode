@@ -69,10 +69,14 @@ fn apply_startup_bypass(
 }
 
 fn runtime_user_input(text: String, images: Vec<ImageContent>) -> jeikcode_coding::UserInput {
+    // Every TUI-originated prompt gets a caller-minted persisted message id so
+    // WebUI can correlate InputAccepted/User with the persisted UserMessage
+    // instead of falling back to text/outline heuristics (which duplicated or
+    // swallowed quick consecutive prompts).
     jeikcode_coding::UserInput {
         text,
         images,
-        id: None,
+        id: Some(format!("u-{}", uuid::Uuid::new_v4())),
         display_text: None,
     }
 }
@@ -96,28 +100,41 @@ fn runtime_phase_busy(ctx: &LoopCtx) -> bool {
         })
 }
 
+/// Submit an in-turn steer. Unlike a fresh turn, a steer must never publish
+/// `InputAccepted` (even if runtime status hasn't flipped to InTurn yet): its
+/// sole cross-view truth is `SteerPending` → kernel `Steered`.
+fn submit_foreground_steer_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInput) -> bool {
+    let ok = ctx
+        .runtime
+        .dispatch(jeikcode_coding::DriverCommand::Submit(input))
+        .is_ok();
+    if ok {
+        promote_pending_first_turn_default_model(ctx);
+    }
+    ok
+}
+
 fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInput) -> bool {
-    // Only a new-turn submit is a user-echo input; in-turn submits are
-    // steers and fold via the kernel's authoritative `Steered` event.
-    let record_echo = !runtime_phase_busy(ctx);
+    // Callers use this helper only for fresh turns (steers go through
+    // submit_foreground_steer_runtime). Do not infer from runtime status:
+    // status can lag one event-loop turn on cold start, which used to swallow
+    // the InputAccepted echo for a fast second prompt.
     let echo = input.clone();
     let ok = ctx
         .runtime
         .dispatch(jeikcode_coding::DriverCommand::Submit(input))
         .is_ok();
     if ok {
-        if record_echo {
-            record_local_input_in_registry(ctx, &echo);
-            mirror_live_user_message(
-                &mut ctx.current_session,
-                echo.text.clone(),
-                echo.display_text.clone(),
-                echo.images.clone(),
-                echo.id.clone(),
-            );
-            ctx.bg_manager
-                .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
-        }
+        record_local_input_in_registry(ctx, &echo);
+        mirror_live_user_message(
+            &mut ctx.current_session,
+            echo.text.clone(),
+            echo.display_text.clone(),
+            echo.images.clone(),
+            echo.id.clone(),
+        );
+        ctx.bg_manager
+            .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
         // WebUI parity: the first message of a new/empty session applies the
         // model selected for it as the global default immediately, regardless
         // of whether the turn later succeeds or fails.
@@ -132,6 +149,14 @@ fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInpu
 /// already-running registry-backed WebUI).
 pub(crate) fn record_local_input_in_registry(ctx: &LoopCtx, input: &jeikcode_coding::UserInput) {
     use jeikcode_coding::session_runtime_registry::{SessionRuntimeRegistry, SessionViewEvent};
+    if let Some(id) = input.id.as_ref() {
+        if let Ok(mut ids) = ctx.local_input_echo_ids.lock() {
+            if ids.len() >= 64 {
+                ids.clear();
+            }
+            ids.insert(id.clone());
+        }
+    }
     let session_id = ctx.current_session.id.clone();
     let reg = SessionRuntimeRegistry::global();
     let _ = reg.open_or_attach(session_id.clone(), ctx.working_dir.clone());
@@ -3642,6 +3667,11 @@ impl AuthObservation {
 }
 
 pub struct LoopCtx {
+    /// Client input ids submitted locally by this TUI whose registry
+    /// `InputAccepted` echo must not be rendered a second time by the TUI's
+    /// own view bridge.
+    pub(crate) local_input_echo_ids:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub config: Config,
     pub model_name: String,
     pub(crate) provider_selection_mode: crate::ProviderSelectionMode,
@@ -13334,7 +13364,7 @@ fn handle_idle_key(
                         display_text: line.clone(),
                         message_id: steer_input.id.clone(),
                     };
-                    if submit_foreground_runtime(ctx, steer_input.clone()) {
+                    if submit_foreground_steer_runtime(ctx, steer_input.clone()) {
                         record_local_steer_pending_in_registry(ctx, &steer_input);
                         app.state.on_steer_sent(pending);
                     } else {
@@ -13425,8 +13455,15 @@ fn handle_idle_key(
                         redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
                         renderer.flush();
                     } else {
-                        let submitted =
-                            submit_foreground_runtime(ctx, runtime_user_input(expanded, images));
+                        let submitted = submit_foreground_runtime(
+                            ctx,
+                            jeikcode_coding::UserInput {
+                                text: expanded,
+                                images,
+                                id: Some(format!("u-{}", uuid::Uuid::new_v4())),
+                                display_text: Some(line.clone()),
+                            },
+                        );
                         if submitted {
                             app.state.on_submit();
                         } else {
@@ -13688,6 +13725,30 @@ mod midturn_submit_route_tests {
     fn midturn_submit_steers_native_runtime() {
         assert_eq!(midturn_submit_route(true), SubmitRoute::SteerNow);
         assert_eq!(midturn_submit_route(false), SubmitRoute::SendIdle);
+    }
+
+    #[test]
+    fn runtime_user_input_mints_unique_persistent_ids() {
+        let first = super::runtime_user_input("first".into(), Vec::new());
+        let second = super::runtime_user_input("second".into(), Vec::new());
+        assert!(first.id.as_deref().is_some_and(|id| id.starts_with("u-")));
+        assert!(second.id.as_deref().is_some_and(|id| id.starts_with("u-")));
+        assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn local_input_echo_id_is_consumed_once() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+        let ids = Arc::new(Mutex::new(HashSet::from(["u-local".to_string()])));
+        let mut input = jeikcode_coding::UserInput::from("hello");
+        input.id = Some("u-local".into());
+        let view = jeikcode_coding::session_runtime_registry::SessionViewEvent::InputAccepted {
+            input,
+            client_input_id: Some("u-local".into()),
+        };
+        assert!(super::consume_local_input_echo_id(&ids, Some(&view)));
+        assert!(!super::consume_local_input_echo_id(&ids, Some(&view)));
     }
 
     #[test]
@@ -15681,7 +15742,7 @@ fn handle_streaming_key(
                         display_text: line,
                         message_id: steer_input.id.clone(),
                     };
-                    if submit_foreground_runtime(ctx, steer_input.clone()) {
+                    if submit_foreground_steer_runtime(ctx, steer_input.clone()) {
                         record_local_steer_pending_in_registry(ctx, &steer_input);
                         app.state.on_steer_sent(pending);
                     } else {
@@ -25044,6 +25105,20 @@ pub(crate) fn mirror_live_ui_event(
             }
         }
         _ => {}
+    }
+}
+
+pub(crate) fn consume_local_input_echo_id(
+    ids: &std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    view: Option<&jeikcode_coding::session_runtime_registry::SessionViewEvent>,
+) -> bool {
+    use jeikcode_coding::session_runtime_registry::SessionViewEvent;
+    match view {
+        Some(SessionViewEvent::InputAccepted {
+            client_input_id: Some(id),
+            ..
+        }) => ids.lock().map(|mut set| set.remove(id)).unwrap_or(false),
+        _ => false,
     }
 }
 

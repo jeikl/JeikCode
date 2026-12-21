@@ -287,6 +287,7 @@ fn attach_observer_runtime(
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
     let _ = reg.open_or_attach(key.clone(), working_dir);
     let _ = reg.bind_handle(&key, handle.clone(), Some(runtime_id.as_u64()));
+    let local_input_echo_ids = ctx.local_input_echo_ids.clone();
     tokio::spawn(async move {
         let Ok((replay, mut rx)) = reg.subscribe(&key, None) else {
             return;
@@ -295,6 +296,9 @@ fn attach_observer_runtime(
         // shows current user prompt, streamed text/tools, todos and any
         // pending approval/steer card instead of a blank Streaming view.
         for sequenced in replay {
+            if super::consume_local_input_echo_id(&local_input_echo_ids, sequenced.view.as_ref()) {
+                continue;
+            }
             for payload in observer_event_to_payload(sequenced, true) {
                 if event_tx.send(payload).is_err() {
                     return;
@@ -304,6 +308,12 @@ fn attach_observer_runtime(
         loop {
             match rx.recv().await {
                 Ok(sequenced) => {
+                    if super::consume_local_input_echo_id(
+                        &local_input_echo_ids,
+                        sequenced.view.as_ref(),
+                    ) {
+                        continue;
+                    }
                     for payload in observer_event_to_payload(sequenced, false) {
                         if event_tx.send(payload).is_err() {
                             return;
@@ -692,10 +702,17 @@ pub(crate) fn restart_foreground_view_bridge(ctx: &mut LoopCtx) {
     let Ok((_replay, mut rx)) = reg.subscribe_or_empty(&session_id, working_dir, None) else {
         return;
     };
+    let local_input_echo_ids = ctx.local_input_echo_ids.clone();
     ctx.foreground_view_task = Some(tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(sequenced) => {
+                    if super::consume_local_input_echo_id(
+                        &local_input_echo_ids,
+                        sequenced.view.as_ref(),
+                    ) {
+                        continue;
+                    }
                     let Some(view) = sequenced.view else {
                         continue;
                     };
@@ -1390,17 +1407,26 @@ pub(crate) fn submit_agent_turn(ctx: &mut LoopCtx, state: &mut UiState, text: St
 }
 
 fn submit_agent_text(ctx: &mut LoopCtx, text: String) -> bool {
-    let input = jeikcode_coding::UserInput::from(text);
+    let input = jeikcode_coding::UserInput {
+        text: text.clone(),
+        images: Vec::new(),
+        id: Some(format!("u-{}", uuid::Uuid::new_v4())),
+        display_text: Some(text),
+    };
     let echo = input.clone();
-    let record_echo = !super::runtime_phase_busy(ctx);
     let ok = ctx
         .runtime
         .dispatch(jeikcode_coding::DriverCommand::Submit(input))
         .is_ok();
     if ok {
-        if record_echo {
-            super::record_local_input_in_registry(ctx, &echo);
-        }
+        super::record_local_input_in_registry(ctx, &echo);
+        super::mirror_live_user_message(
+            &mut ctx.current_session,
+            echo.text.clone(),
+            echo.display_text.clone(),
+            echo.images.clone(),
+            echo.id.clone(),
+        );
         super::promote_pending_first_turn_default_model(ctx);
     }
     ok

@@ -12081,35 +12081,41 @@ export function Chat({
           break;
         }
         // 回放只恢复画面；指标必须来自本轮实时帧或磁盘权威投影。
-        if (userReplay) break;
-        const userDelta = estimateTextTokens(userText);
-        lastUserTokensRef.current = userDelta;
-        beginTokenTurn(targetSidForUser, knownUserId ?? event.client_input_id ?? `remote:${userTs}`);
-        const prevUserTokens = tokensRef.current;
-        if (prevUserTokens || userDelta > 0) {
-          applyLocalTokenDelta({
-            prompt: (prevUserTokens?.prompt ?? 0) + userDelta,
-            completion: prevUserTokens?.completion ?? 0,
-            total: (prevUserTokens?.total ?? 0) + userDelta,
-            reasoning: 0,
-            tool: 0,
-            body: 0,
-            turn_completion: 0,
-            turn_billable: 0,
-            round_reasoning: 0,
-            round_tool: 0,
-            round_body: 0,
-            settled_request_id: null,
-            turn_id: null,
-          });
+        // Legacy no-id replay frames cannot be correlated with the disk canvas,
+        // so keep deferring to disk. Id-bearing frames that reached here were
+        // not on the canvas (e.g. a fast in-flight prompt not persisted yet) and
+        // must be painted instead of silently swallowed.
+        if (userReplay && !knownUserId) break;
+        if (!userReplay) {
+          const userDelta = estimateTextTokens(userText);
+          lastUserTokensRef.current = userDelta;
+          beginTokenTurn(targetSidForUser, knownUserId ?? event.client_input_id ?? `remote:${userTs}`);
+          const prevUserTokens = tokensRef.current;
+          if (prevUserTokens || userDelta > 0) {
+            applyLocalTokenDelta({
+              prompt: (prevUserTokens?.prompt ?? 0) + userDelta,
+              completion: prevUserTokens?.completion ?? 0,
+              total: (prevUserTokens?.total ?? 0) + userDelta,
+              reasoning: 0,
+              tool: 0,
+              body: 0,
+              turn_completion: 0,
+              turn_billable: 0,
+              round_reasoning: 0,
+              round_tool: 0,
+              round_body: 0,
+              settled_request_id: null,
+              turn_id: null,
+            });
+          }
+          const turnIndex = nextTurnNavIndex();
+          rememberTurnOutline(
+            userText,
+            turnIndex,
+            nextOutlineOrdinal(),
+            event.message_id ?? event.client_input_id,
+          );
         }
-        const turnIndex = nextTurnNavIndex();
-        rememberTurnOutline(
-          userText,
-          turnIndex,
-          nextOutlineOrdinal(),
-          event.message_id ?? event.client_input_id,
-        );
         setMessages({
           type: 'user',
           text: userText,
