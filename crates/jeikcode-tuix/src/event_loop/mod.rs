@@ -408,32 +408,6 @@ fn deactivate_runtime_provider(ctx: &LoopCtx) -> Result<(), jeikcode_coding::Run
     )
 }
 
-pub(crate) fn deactivate_runtime_provider_after_logout(
-    ctx: &mut LoopCtx,
-) -> Result<bool, jeikcode_coding::RuntimeUnavailable> {
-    let auth = AuthObservation::read();
-    let availability = ctx.runtime.ui_availability();
-    if availability == RuntimeUiAvailability::Starting
-        && provider_requires_jeikcode_auth(&ctx.config)
-    {
-        // Reconcile again once startup settles; the provider may have been
-        // assembled from credentials that disappeared during construction.
-        ctx.observed_auth = None;
-        return Ok(false);
-    }
-    if !should_deactivate_for_missing_auth(&ctx.config, availability) {
-        commit_auth_observation(&mut ctx.observed_auth, auth, true);
-        return Ok(false);
-    }
-    if let Err(error) = deactivate_runtime_provider(ctx) {
-        commit_auth_observation(&mut ctx.observed_auth, auth, false);
-        return Err(error);
-    }
-    commit_auth_observation(&mut ctx.observed_auth, auth, true);
-    ctx.pending_provider_deactivation = true;
-    Ok(true)
-}
-
 /// Encode raw RGBA pixel data as a PNG image in memory.
 fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let expected = (width as usize)
@@ -15155,26 +15129,6 @@ pub(crate) fn set_default_provider_and_reload(
     true
 }
 
-/// Apply the config `/login` just persisted (fresh CodingPlan claim) to the
-/// running session. Passes `adopt_active_edits = true` (same as `/reload`): a
-/// successful `/login` re-claims models and rewrites the ACTIVE provider's own
-/// settings — notably `context_window` — so the running conversation MUST adopt
-/// them, otherwise the merge keeps the stale runtime copy and the footer window
-/// (e.g. `/100k`) never updates to the model's real window until the user runs
-/// `/reload` manually. When the active provider's config actually changed this
-/// triggers an async provider reload whose completion projects the new window.
-pub(crate) fn apply_persisted_config(
-    ctx: &mut LoopCtx,
-    config: Config,
-    revision: ConfigRevision,
-    renderer: &mut dyn Renderer,
-) {
-    if let Err(error) = reconcile_persisted_config(ctx, ConfigSnapshot { config, revision }, true) {
-        renderer.render(UiLine::Error(error.to_string()));
-        renderer.flush();
-    }
-}
-
 /// On Ctrl+C / Esc during streaming, pull the running message back
 /// into the input buffer so the user can edit and resend without
 /// re-typing. Also drops any type-ahead queue entries: a user
@@ -19541,18 +19495,6 @@ pub(crate) fn ui_lines_for_system_event(
         });
     }
     out
-}
-
-/// Single-line compatibility wrapper for callers/tests that only need the
-/// first rendered line.
-pub(crate) fn ui_line_for_system_event(
-    meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
-    raw_text: &str,
-) -> UiLine {
-    ui_lines_for_system_event(meta, raw_text, None)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| UiLine::Muted(String::new()))
 }
 
 #[cfg(test)]

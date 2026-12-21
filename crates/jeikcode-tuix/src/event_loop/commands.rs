@@ -21,6 +21,8 @@
 
 use std::path::{Path, PathBuf};
 
+use jeikcode_daemon::session_host::SessionClient;
+
 use super::{
     bg_runtime, provider_transition_pending, reload_persisted_config, request_context_stats_render,
     save_and_reload, save_language_and_reload, update_config_and_reload, ConfigReloadSelection,
@@ -295,7 +297,7 @@ fn attach_observer_runtime(
     ctx: &mut LoopCtx,
     session: Session,
 ) -> Option<(bg_runtime::RuntimeId, super::RuntimeEndpoint, Session)> {
-    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    use jeikcode_daemon::session_host::InProcessSessionHost;
     let host = InProcessSessionHost::new();
     let handle = host.existing_runner_handle(&session.id)?;
     let runtime_id = ctx.bg_manager.allocate_runtime_id();
@@ -1430,7 +1432,7 @@ pub(crate) fn attach_live_runtime(
         renderer.render(UiLine::CommandOutput(t(Msg::SessionShared).into_owned()));
         return Ok(());
     }
-    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    use jeikcode_daemon::session_host::InProcessSessionHost;
     let host = InProcessSessionHost::new();
     let provider_selection = live_provider_selection(&ctx.config)?;
     let provider_fingerprint = host.provider_fingerprint(&ctx.config, &provider_selection)?;
@@ -1605,409 +1607,6 @@ pub(super) fn execute_slash_command(
         );
     }
     result
-}
-
-/// 中继客户端 oss 下载地址。
-/// 对应 github.com/JeikCode/JeikCode/jeikcode_jeikcode/jeikcode-relay-release 仓库的 Release。
-const RELAY_CLIENT_DOWNLOAD_BASE: &str = "https://github.com/JeikCode/JeikCode/jeikcode_jeikcode/jeikcode-relay-release/releases/download";
-
-/// relay-client 版本清单地址。
-const RELAY_MANIFEST_URL: &str = "https://raw.github.com/JeikCode/JeikCode/jeikcode_jeikcode/jeikcode-relay-release/raw/main/relay-latest.json";
-
-/// 兜底版本号（远端清单获取失败时使用，与 release 版本保持一致）。
-const FALLBACK_RELAY_VERSION: &str = "v0.1.0";
-
-/// 兜底版本的 sha256 和 size（远端清单获取失败时使用）。
-/// 各平台值从 relay-latest.json 同步。
-const FALLBACK_BINARIES: &[(&str, &str, u64)] = &[
-    (
-        "aarch64-macos",
-        "a3eb823821cc29526371aa11f0f03f08e0fe9089300d3d7e81b19d0d848ca78a",
-        4577584,
-    ),
-    (
-        "x86_64-macos",
-        "eb77bd0e6f46ec6dbe8f7dcbafe814d3d0992ca26e5c6b05182349aa6f59ad03",
-        4916448,
-    ),
-    (
-        "x86_64-linux",
-        "37725dfd94ab58efe619b6f8e087db40c9a456b6d87c075c409c9a2ce83e0e94",
-        5263216,
-    ),
-    (
-        "aarch64-linux",
-        "e63d374daf27f7743fc28624bdd4fcfae04d011566bd42175291df5f4abcbd7d",
-        4661464,
-    ),
-    (
-        "x86_64-win",
-        "9819fad219bb743af036a134ff903de8c2469bcffe7a655548c2229edb5f398e",
-        5683344,
-    ),
-];
-
-/// relay-client 版本清单结构。
-#[derive(serde::Deserialize)]
-struct RelayManifest {
-    version: String,
-    binaries: std::collections::BTreeMap<String, RelayBinaryEntry>,
-}
-
-#[derive(serde::Deserialize)]
-struct RelayBinaryEntry {
-    sha256: String,
-    size: u64,
-}
-
-/// 获取 relay-client 远端版本清单。
-async fn fetch_relay_manifest() -> Result<RelayManifest, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("jeikcode/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
-
-    let resp = client
-        .get(RELAY_MANIFEST_URL)
-        .send()
-        .await
-        .map_err(|e| format!("获取版本清单失败：{e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("获取版本清单返回 HTTP {}", resp.status().as_u16()));
-    }
-
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取版本清单失败：{e}"))?;
-    let manifest: RelayManifest =
-        serde_json::from_str(&body).map_err(|e| format!("解析版本清单失败：{e}"))?;
-
-    Ok(manifest)
-}
-
-/// 检测当前平台对应的目标标识，用于构建下载文件名。
-/// 格式：{arch}-{os}，与 Release 实际文件名一致。
-fn relay_client_target() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "aarch64-macos",
-        ("macos", "x86_64") => "x86_64-macos",
-        ("linux", "x86_64") => "x86_64-linux",
-        ("linux", "aarch64") => "aarch64-linux",
-        ("windows", "x86_64") => "x86_64-win",
-        _ => "unknown",
-    }
-}
-
-/// 根据平台名构建下载文件名（含版本号，Windows 加 .exe 后缀）。
-fn relay_client_filename(target: &str, version: &str) -> String {
-    if target.starts_with("x86_64-win") {
-        format!("jeikcode-relay-client-{}-{}.exe", version, target)
-    } else {
-        format!("jeikcode-relay-client-{}-{}", version, target)
-    }
-}
-
-/// 字节数组转小写 hex 字符串。
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{:02x}", b));
-    }
-    out
-}
-
-/// 解析 semver 版本号 `vMAJOR.MINOR.PATCH`，返回 (major, minor, patch)。
-/// 无法解析时返回 None。
-fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
-    let s = s.trim().strip_prefix('v')?.split('-').next()?;
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ))
-}
-
-/// 判断 latest 是否比 current 新（semver 比较）。
-fn is_newer_version(latest: &str, current: &str) -> bool {
-    match (parse_version(latest), parse_version(current)) {
-        (Some(a), Some(b)) => a > b,
-        _ => latest.trim() != current.trim(),
-    }
-}
-
-/// 解析 relay-client 二进制路径。优先级：
-/// 1. `JEIKCODE_RELAY_CLIENT_BIN` 环境变量 —— 开发者/特殊部署覆盖。
-/// 2. 与 jeikcode 自身可执行文件同目录 —— 安装包捆绑分发。
-fn resolve_relay_client_bin() -> Option<String> {
-    // 1) 显式环境变量覆盖（非空才采纳）。
-    if let Ok(p) = std::env::var("JEIKCODE_RELAY_CLIENT_BIN") {
-        if !p.is_empty() && std::path::Path::new(&p).is_file() {
-            return Some(p);
-        }
-    }
-
-    // 2) 与自身同目录。Windows 带 .exe 后缀；命中文件才返回绝对路径。
-    let exe_name = if cfg!(windows) {
-        "jeikcode-relay-client.exe"
-    } else {
-        "jeikcode-relay-client"
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(sibling) = exe.parent().map(|dir| dir.join(exe_name)) {
-            if sibling.is_file() {
-                return Some(sibling.to_string_lossy().into_owned());
-            }
-        }
-    }
-
-    None
-}
-
-/// relay-client 的缓存目录：`$JEIKCODE_HOME/bin`。
-///
-/// 走 `Config::config_dir()` 而不是硬拼 `~/.jeikcode`：设了 `$JEIKCODE_HOME`
-/// 时,下载的二进制本该和其它数据落在同一棵树里 —— 否则 `uninstall` 扫不到它,
-/// 而且提示语指的目录和实际写入的目录会对不上。
-fn relay_client_cache_dir() -> PathBuf {
-    jeikcode_config::config::Config::config_dir().join("bin")
-}
-
-/// 确保 relay-client 二进制可用。
-/// 先尝试本地查找（环境变量 → 同目录 → 缓存），都不存在则自动下载到缓存目录。
-fn ensure_relay_client_bin() -> Result<String, String> {
-    // 先尝试环境变量和同目录
-    if let Some(bin) = resolve_relay_client_bin() {
-        return Ok(bin);
-    }
-
-    let bare_name = if cfg!(windows) {
-        "jeikcode-relay-client.exe"
-    } else {
-        "jeikcode-relay-client"
-    };
-
-    let cache_dir = relay_client_cache_dir();
-    let cache_path = cache_dir.join(bare_name);
-    let version_path = cache_dir.join(".version");
-
-    // 缓存已存在 → 直接使用
-    if cache_path.is_file() {
-        return Ok(cache_path.to_string_lossy().into_owned());
-    }
-
-    // 跳过下载标志
-    if std::env::var("JEIKCODE_RELAY_CLIENT_SKIP_DOWNLOAD").is_ok_and(|v| v == "1") {
-        return Err(format!(
-            "自动下载已禁用（JEIKCODE_RELAY_CLIENT_SKIP_DOWNLOAD=1），\
-             请手动将 relay-client 放入 {} 目录",
-            cache_dir.display()
-        ));
-    }
-
-    // 检测平台
-    let target = relay_client_target();
-    if target == "unknown" {
-        return Err(format!(
-            "不支持的平台：{}/{}。请手动编译 relay-client 并放到 {} 中",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            cache_dir.display()
-        ));
-    }
-
-    // 6) 获取远端版本清单（含最新版本号 + sha256）
-    let manifest = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(fetch_relay_manifest())
-    });
-    let manifest = match manifest {
-        Ok(m) => m,
-        Err(_) => {
-            // 清单获取失败 → 使用兜底版本
-            // 有缓存且版本不低于兜底版本 → 直接用缓存
-            if cache_path.is_file() {
-                if let Ok(ref ver) = std::fs::read_to_string(&version_path) {
-                    let ver = ver.trim();
-                    // 兜底版本作为最低要求，用 semver 比对
-                    if !is_newer_version(FALLBACK_RELAY_VERSION, ver) {
-                        return Ok(cache_path.to_string_lossy().into_owned());
-                    }
-                }
-                // 缓存版本低于兜底版本 → 继续走兜底下载
-            }
-            // 构造兜底 manifest
-            let mut fallback_binaries = std::collections::BTreeMap::new();
-            for (platform, sha256, size) in FALLBACK_BINARIES {
-                fallback_binaries.insert(
-                    platform.to_string(),
-                    RelayBinaryEntry {
-                        sha256: sha256.to_string(),
-                        size: *size,
-                    },
-                );
-            }
-            RelayManifest {
-                version: FALLBACK_RELAY_VERSION.to_string(),
-                binaries: fallback_binaries,
-            }
-        }
-    };
-
-    // 7) 检查缓存版本是否最新
-    let cached_version = std::fs::read_to_string(&version_path).ok();
-    if let Some(ref ver) = cached_version {
-        let ver = ver.trim();
-        if !is_newer_version(&manifest.version, ver) && cache_path.is_file() {
-            return Ok(cache_path.to_string_lossy().into_owned());
-        }
-    }
-
-    // 8) 获取当前平台的 binary entry
-    let entry = match manifest.binaries.get(target) {
-        Some(e) => e,
-        None => {
-            return Err(format!(
-                "版本 {} 不支持当前平台 {}",
-                manifest.version, target
-            ));
-        }
-    };
-
-    // 9) 自动下载 + SHA256 校验
-    let filename = relay_client_filename(target, &manifest.version);
-    let url = format!(
-        "{}/{}/{}",
-        RELAY_CLIENT_DOWNLOAD_BASE, manifest.version, filename
-    );
-
-    // 使用 block_in_place 执行异步下载（当前在同步上下文中）
-    let download_result = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(download_relay_client(
-            &url,
-            &cache_path,
-            &entry.sha256,
-            entry.size,
-        ))
-    });
-
-    match download_result {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o755));
-            }
-            // 写入缓存版本号
-            let _ = std::fs::write(&version_path, manifest.version.as_bytes());
-            Ok(cache_path.to_string_lossy().into_owned())
-        }
-        Err(e) => {
-            let msg = format!(
-                "自动下载 relay-client 失败：{}\n\
-                 \n\
-                 安全下载：\n\
-                 1. 打开浏览器访问\n\
-                    https://github.com/JeikCode/JeikCode/jeikcode_jeikcode/jeikcode-relay-release/releases\n\
-                 2. 下载对应平台的 binary\n\
-                 3. 保存到 {cache}/jeikcode-relay-client\n\
-                 4. chmod +x {cache}/jeikcode-relay-client\n\
-                 5. /app 重试\n\
-                 \n\
-                 快速安装：\n\
-                 curl -fsSL https://raw.github.com/JeikCode/JeikCode/jeikcode_jeikcode/jeikcode-relay-release/raw/main/scripts/install.sh | sh\n\
-                 && /app 重试",
-                e,
-                cache = cache_dir.display()
-            );
-            Err(msg)
-        }
-    }
-}
-
-/// 从指定 URL 下载 relay-client 二进制到缓存路径。
-/// 使用 GitCode OAuth token 进行鉴权，下载完成后校验 SHA256 和文件大小。
-async fn download_relay_client(
-    url: &str,
-    dest: &std::path::Path,
-    expected_sha256: &str,
-    expected_size: u64,
-) -> Result<(), String> {
-    use futures::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
-    // SHA256 计算
-    use sha2::{Digest, Sha256};
-
-    // 确保缓存目录存在
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败：{e}"))?;
-    }
-
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("jeikcode/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
-
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("下载请求失败：{e}（请检查网络连接）"))?;
-
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("下载鉴权失败（HTTP 401），请检查 Release 是否公开可访问".to_string());
-    }
-    if !resp.status().is_success() {
-        return Err(format!(
-            "下载返回 HTTP {}（Release 可能不存在或无权访问）",
-            resp.status().as_u16()
-        ));
-    }
-
-    // 流式下载 + SHA256 累积
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| format!("创建文件失败：{e}"))?;
-    let mut hasher = Sha256::new();
-    let mut written: u64 = 0;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("读取下载流失败：{e}"))?;
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("写入文件失败：{e}"))?;
-        written += chunk.len() as u64;
-    }
-    file.flush().await.map_err(|e| format!("刷盘失败：{e}"))?;
-    drop(file);
-
-    // 校验文件大小
-    if expected_size > 0 && written != expected_size {
-        let _ = std::fs::remove_file(dest);
-        return Err(format!(
-            "文件大小不匹配：预期 {} 字节，实际下载 {} 字节",
-            expected_size, written
-        ));
-    }
-
-    // 校验 SHA256
-    let got = hex_encode(&hasher.finalize());
-    if !got.eq_ignore_ascii_case(expected_sha256) {
-        let _ = std::fs::remove_file(dest);
-        return Err(format!(
-            "SHA256 校验失败：\n  预期: {}\n  实际: {}",
-            expected_sha256, got
-        ));
-    }
-
-    Ok(())
 }
 
 fn execute_slash_command_impl(
@@ -2196,11 +1795,27 @@ fn execute_slash_command_impl(
         }
         "plan" => {
             state.agent_mode = AgentMode::Plan;
-            ctx.runtime
-                .dispatch(jeikcode_coding::DriverCommand::SetMode(
-                    jeikcode_coding::RuntimeMode::Plan,
-                ))
-                .ok();
+            let host = jeikcode_daemon::session_host::InProcessSessionHost::new();
+            let sid = ctx.current_session.id.clone();
+            let handled = tokio::runtime::Handle::try_current()
+                .ok()
+                .filter(|_| host.has_live_runner(&sid))
+                .is_some_and(|rt| {
+                    use jeikcode_daemon::session_host::SessionClient;
+                    tokio::task::block_in_place(|| {
+                        rt.block_on(
+                            host.set_mode(&sid, jeikcode_daemon::protocol::RuntimeMode::Plan),
+                        )
+                    })
+                    .is_ok()
+                });
+            if !handled {
+                ctx.runtime
+                    .dispatch(jeikcode_coding::DriverCommand::SetMode(
+                        jeikcode_coding::RuntimeMode::Plan,
+                    ))
+                    .ok();
+            }
             jeikcode_daemon::live_set_mode(AgentMode::Plan);
             renderer.render(UiLine::CommandOutput(
                 t(Msg::CmdSwitchedPlanMode).into_owned(),
@@ -2210,11 +1825,27 @@ fn execute_slash_command_impl(
         "build" => {
             state.agent_mode = AgentMode::Build;
             state.build_badge_visible = true;
-            ctx.runtime
-                .dispatch(jeikcode_coding::DriverCommand::SetMode(
-                    jeikcode_coding::RuntimeMode::Build,
-                ))
-                .ok();
+            let host = jeikcode_daemon::session_host::InProcessSessionHost::new();
+            let sid = ctx.current_session.id.clone();
+            let handled = tokio::runtime::Handle::try_current()
+                .ok()
+                .filter(|_| host.has_live_runner(&sid))
+                .is_some_and(|rt| {
+                    use jeikcode_daemon::session_host::SessionClient;
+                    tokio::task::block_in_place(|| {
+                        rt.block_on(
+                            host.set_mode(&sid, jeikcode_daemon::protocol::RuntimeMode::Build),
+                        )
+                    })
+                    .is_ok()
+                });
+            if !handled {
+                ctx.runtime
+                    .dispatch(jeikcode_coding::DriverCommand::SetMode(
+                        jeikcode_coding::RuntimeMode::Build,
+                    ))
+                    .ok();
+            }
             jeikcode_daemon::live_set_mode(AgentMode::Build);
             renderer.render(UiLine::CommandOutput(
                 t(Msg::CmdSwitchedBuildMode).into_owned(),
@@ -2223,11 +1854,27 @@ fn execute_slash_command_impl(
         }
         "auto" => {
             state.agent_mode = AgentMode::Auto;
-            ctx.runtime
-                .dispatch(jeikcode_coding::DriverCommand::SetMode(
-                    jeikcode_coding::RuntimeMode::Auto,
-                ))
-                .ok();
+            let host = jeikcode_daemon::session_host::InProcessSessionHost::new();
+            let sid = ctx.current_session.id.clone();
+            let handled = tokio::runtime::Handle::try_current()
+                .ok()
+                .filter(|_| host.has_live_runner(&sid))
+                .is_some_and(|rt| {
+                    use jeikcode_daemon::session_host::SessionClient;
+                    tokio::task::block_in_place(|| {
+                        rt.block_on(
+                            host.set_mode(&sid, jeikcode_daemon::protocol::RuntimeMode::Auto),
+                        )
+                    })
+                    .is_ok()
+                });
+            if !handled {
+                ctx.runtime
+                    .dispatch(jeikcode_coding::DriverCommand::SetMode(
+                        jeikcode_coding::RuntimeMode::Auto,
+                    ))
+                    .ok();
+            }
             jeikcode_daemon::live_set_mode(AgentMode::Auto);
             renderer.render(UiLine::CommandOutput(
                 t(Msg::CmdSwitchedAutoMode).into_owned(),
@@ -2948,11 +2595,23 @@ fn execute_slash_command_impl(
                         ) => unreachable!("drop_slot cannot return a resume error"),
                     };
                     if matches!(dropped.state, bg_runtime::RuntimeState::Running) {
-                        if let Some(endpoint) = dropped.endpoint.as_ref() {
-                            endpoint
-                                .native
-                                .dispatch(jeikcode_coding::DriverCommand::Cancel)
-                                .ok();
+                        let host = jeikcode_daemon::session_host::InProcessSessionHost::new();
+                        let sid = dropped.session.id.clone();
+                        let handled = tokio::runtime::Handle::try_current()
+                            .ok()
+                            .filter(|_| host.has_live_runner(&sid))
+                            .is_some_and(|rt| {
+                                use jeikcode_daemon::session_host::SessionClient;
+                                tokio::task::block_in_place(|| rt.block_on(host.cancel_turn(&sid)))
+                                    .is_ok()
+                            });
+                        if !handled {
+                            if let Some(endpoint) = dropped.endpoint.as_ref() {
+                                endpoint
+                                    .native
+                                    .dispatch(jeikcode_coding::DriverCommand::Cancel)
+                                    .ok();
+                            }
                         }
                     }
                     let short_id = dropped.session.short_id().to_string();
@@ -3636,9 +3295,13 @@ fn execute_slash_command_impl(
                     renderer.flush();
                 }
                 "clear" | "stop" | "off" | "reset" | "none" | "cancel" => {
-                    ctx.runtime
-                        .dispatch(jeikcode_coding::DriverCommand::StopGoal)
-                        .ok();
+                    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+                    let host = InProcessSessionHost::new();
+                    if host.stop_goal(&ctx.current_session.id).is_err() {
+                        ctx.runtime
+                            .dispatch(jeikcode_coding::DriverCommand::StopGoal)
+                            .ok();
+                    }
                     state.goal_condition = None;
                     state.goal_round = 0;
                     state.goal_started_at = None;
@@ -3657,12 +3320,17 @@ fn execute_slash_command_impl(
                     // Treat the entire trimmed input as the condition.
                     // (Empty input is unreachable here — `head` would be ""
                     // and the `"" | "status"` arm above would have matched.)
+                    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
                     let condition = trimmed.to_owned();
-                    if ctx
-                        .runtime
-                        .dispatch(jeikcode_coding::DriverCommand::StartGoal(condition.clone()))
-                        .is_err()
-                    {
+                    let host = InProcessSessionHost::new();
+                    let dispatched = host
+                        .start_goal(&ctx.current_session.id, condition.clone())
+                        .is_ok()
+                        || ctx
+                            .runtime
+                            .dispatch(jeikcode_coding::DriverCommand::StartGoal(condition.clone()))
+                            .is_ok();
+                    if !dispatched {
                         renderer.render(UiLine::Error(t(Msg::CmdProviderUnavailable).into_owned()));
                         renderer.flush();
                         return Ok(());

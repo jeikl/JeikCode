@@ -1248,10 +1248,6 @@ pub fn parse_bg_command(arg: &str) -> BgCommand {
         .unwrap_or(BgCommand::Help)
 }
 
-pub fn render_bg_help() -> String {
-    t(Msg::BgHelp).into_owned()
-}
-
 pub fn render_bg_list(slots: &BackgroundSlots) -> String {
     if slots.is_empty() {
         return t(Msg::BgListEmpty).into_owned();
