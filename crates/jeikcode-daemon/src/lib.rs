@@ -5944,12 +5944,6 @@ fn build_session_config_view(
         .and_then(|m| m.preferred_model.clone())
         .or_else(|| crate::native_live::get_session_draft_provider(sid))
         .or_else(|| {
-            crate::native_live::binding()
-                .ok()
-                .filter(|binding| binding.session_id == sid)
-                .map(|binding| binding.provider)
-        })
-        .or_else(|| {
             config
                 .as_ref()
                 .and_then(|cfg| cfg.effective_model_selection())
@@ -10210,9 +10204,6 @@ fn catalog_entry_with_project(
 fn active_catalog_location(
     entries: &[jeikcode_capabilities::session::CatalogEntry],
 ) -> Option<jeikcode_capabilities::session::CatalogLocation> {
-    if let Ok(binding) = crate::native_live::binding() {
-        return resolve_active_catalog_location(entries, &binding.session_id, &binding.working_dir);
-    }
     let session_id = crate::native_live::live_view_session_id()?;
     let working_dir = crate::native_live::embedded_working_dir()?;
     resolve_active_catalog_location(entries, &session_id, &working_dir)
@@ -10239,17 +10230,6 @@ fn resolve_active_catalog_location(
         id: entry.id.clone(),
         project_bucket: entry.project_bucket.clone(),
     })
-}
-
-fn binding_targets_catalog_location(
-    entries: &[jeikcode_capabilities::session::CatalogEntry],
-    binding: &crate::live_hub::LiveBinding,
-    project_bucket: &str,
-    session_id: &str,
-) -> bool {
-    binding.session_id == session_id
-        && resolve_active_catalog_location(entries, session_id, &binding.working_dir)
-            .is_some_and(|location| location.project_bucket == project_bucket)
 }
 
 fn catalog_entry_is_visible(
@@ -10722,53 +10702,6 @@ async fn change_dir(
     // Fold case to the on-disk truth (Windows, bucket-safe) so a `/cd` with a
     // differently-cased path doesn't leave the footer/new sessions drifting.
     let new_path = normalize_working_dir_case(new_path);
-
-    // When a native live runtime is attached, it is the working-directory
-    // owner. Reject the HTTP mutation if the runtime cannot accept the same
-    // transition; otherwise the UI state and the executing runtime diverge.
-    if let Ok(previous_binding) = crate::native_live::binding() {
-        if let Err(error) = crate::native_live::change_directory(new_path.clone()).await {
-            return Json(ChangeDirResponse {
-                success: false,
-                message: format!("Runtime rejected directory change: {error:?}"),
-                current_dir: project.working_dir.clone(),
-                project_hash: hash_path(&project.working_dir),
-            });
-        }
-        if let Some(session_id) = req
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|session_id| !session_id.is_empty())
-        {
-            if let Err(error) = crate::live_api::live_switch_session(session_id.to_string()).await {
-                let rollback_error = match crate::native_live::change_directory(
-                    previous_binding.working_dir.clone(),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        crate::live_api::live_switch_session(previous_binding.session_id.clone())
-                            .await
-                            .err()
-                            .map(|error| format!("session restore failed: {error:?}"))
-                    }
-                    Err(error) => Some(format!("directory restore failed: {error:?}")),
-                };
-                return Json(ChangeDirResponse {
-                        success: false,
-                        message: match rollback_error {
-                            Some(rollback) => format!(
-                                "Runtime rejected session switch: {error:?}; rollback failed: {rollback}"
-                            ),
-                            None => format!("Runtime rejected session switch: {error:?}"),
-                        },
-                        current_dir: project.working_dir.clone(),
-                        project_hash: hash_path(&project.working_dir),
-                    });
-            }
-        }
-    }
 
     // Update state
     update_project_state(&mut project, &new_path);
@@ -11958,7 +11891,6 @@ async fn get_session_freshness(
         .await
         .iter()
         .any(|sid| sid == &id)
-        || crate::native_live::live_running_session_id().as_deref() == Some(id.as_str())
         || jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
             .live_turn_session_ids()
             .iter()
@@ -12136,7 +12068,6 @@ async fn get_session_detail(
 ) -> impl IntoResponse {
     let active_ids = state.active_chats.active_session_ids().await;
     let turn_running = active_ids.iter().any(|sid| sid == &id)
-        || crate::native_live::live_running_session_id().as_deref() == Some(id.as_str())
         || jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
             .live_turn_session_ids()
             .iter()
@@ -14647,9 +14578,6 @@ async fn collect_active_chat_ids(state: &AppState) -> Vec<String> {
         .await
         .into_iter()
         .collect();
-    if let Some(live_id) = crate::native_live::live_running_session_id() {
-        ids.insert(live_id);
-    }
     for id in SessionRuntimeRegistry::global().live_turn_session_ids() {
         ids.insert(id);
     }
@@ -28957,7 +28885,7 @@ fn collect_session_external_runtime(session_id: &str) -> SessionExternalRuntime 
     use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
 
     SessionExternalRuntime {
-        live_running: crate::native_live::live_running_session_id().as_deref() == Some(session_id),
+        live_running: false,
         registry_live: SessionRuntimeRegistry::global()
             .live_turn_session_ids()
             .iter()
@@ -29957,17 +29885,7 @@ pub(crate) async fn reload_capabilities_and_live_runtime_status(
             *state.mcp_registry.write().await = registry;
         }
     }
-    match crate::native_live::binding() {
-        Ok(_) => match crate::native_live::reload_capabilities().await {
-            Ok(_) => (true, false),
-            Err(crate::live_hub::HubError::ActiveTurn) => {
-                jeikcode_capabilities::config_reload::request_config_reload();
-                (false, true)
-            }
-            Err(_) => (false, false),
-        },
-        Err(_) => (true, false),
-    }
+    (true, false)
 }
 
 pub(crate) async fn reload_skills_and_live_runtime(state: &AppState) -> bool {
@@ -36400,27 +36318,6 @@ mod tests {
             resolve_active_catalog_location(&entries, "resumed-session", &working_dir).unwrap();
 
         assert_eq!(location.project_bucket, historical_bucket);
-        let binding = crate::live_hub::LiveBinding {
-            id: 1,
-            runtime_instance_id: "runtime-1".into(),
-            generation: 1,
-            session_id: "resumed-session".into(),
-            working_dir,
-            provider: String::new(),
-            provider_fingerprint: String::new(),
-        };
-        assert!(binding_targets_catalog_location(
-            &entries,
-            &binding,
-            historical_bucket,
-            "resumed-session"
-        ));
-        assert!(!binding_targets_catalog_location(
-            &entries,
-            &binding,
-            "ffffffffffffffff",
-            "resumed-session"
-        ));
     }
 
     #[test]

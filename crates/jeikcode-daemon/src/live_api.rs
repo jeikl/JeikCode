@@ -453,9 +453,7 @@ fn live_current_mode_wire() -> String {
 
 /// Coding Runtime 是工作目录的唯一运行时所有者；未绑定时使用 daemon 项目状态。
 fn live_current_working_dir(fallback: &Path) -> std::path::PathBuf {
-    crate::native_live::binding()
-        .map(|binding| binding.working_dir)
-        .unwrap_or_else(|_| fallback.to_path_buf())
+    fallback.to_path_buf()
 }
 
 /// Event source for one `/chat` turn. Owned runtimes expose the native event
@@ -678,19 +676,7 @@ async fn reassemble_observed_provider_if_needed(
     let key = session_id.to_string();
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
     let cached_fp = reg.provider_fingerprint(&key);
-    let execution = crate::native_live::join_for_provider(Some(session_id)).ok();
-    let already = execution
-        .as_ref()
-        .map(|join| {
-            !provider_reload_required(
-                &join.binding.provider,
-                &join.binding.provider_fingerprint,
-                &next.provider_name,
-                &requested_fp,
-            )
-        })
-        .or_else(|| cached_fp.map(|fp| fp == requested_fp))
-        .unwrap_or(false);
+    let already = cached_fp.is_some_and(|fp| fp == requested_fp);
     if already {
         return Ok(());
     }
@@ -811,20 +797,6 @@ pub fn live_set_mode_for_session(session_id: Option<&str>, mode: ApprovalMode) {
             });
         }
     }
-    if let Ok(binding) = crate::native_live::binding() {
-        let affects_binding = match target {
-            Some(sid) => binding.session_id == sid,
-            None => true,
-        };
-        if affects_binding {
-            let _ = crate::native_live::publish_unsequenced(
-                &binding,
-                jeikcode_coding::CodingRuntimeEvent::ModeChanged {
-                    mode: native_runtime_mode(mode),
-                },
-            );
-        }
-    }
     crate::publish_global(crate::GlobalWireEvent::SessionMode {
         session_id: target.map(str::to_string),
         mode: mode.wire().to_string(),
@@ -938,9 +910,6 @@ pub async fn live_switch_session(
 
 /// 当前生效的 provider 名由绑定 runtime 投影；未绑定时才回退共享启动默认。
 fn live_current_provider() -> String {
-    if let Ok(binding) = crate::native_live::binding() {
-        return binding.provider;
-    }
     Config::load(&Config::default_path())
         .map(|c| c.default_provider)
         .unwrap_or_default()
@@ -2444,12 +2413,9 @@ async fn drive_prepared_chat_turn(
 
 use crate::AppState;
 use axum::{
-    extract::{Extension, State},
+    extract::State,
     http::StatusCode,
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse, Json,
-    },
+    response::{IntoResponse, Json},
 };
 use futures::stream::StreamExt;
 use serde::Serialize;
@@ -3426,450 +3392,6 @@ fn provider_reload_required(
     active != requested || active_fingerprint != requested_fingerprint
 }
 
-/// GET /live 查询参数。`session_id` 可选：提供时绑定到该 native session。
-#[derive(serde::Deserialize, Default)]
-pub(crate) struct LiveStreamQuery {
-    #[serde(default)]
-    pub session_id: Option<String>,
-}
-
-pub(crate) async fn live_stream(
-    State(state): State<AppState>,
-    axum::extract::Query(q): axum::extract::Query<LiveStreamQuery>,
-) -> impl IntoResponse {
-    let working_dir = { state.project.read().await.working_dir.clone() };
-    let wd = live_current_working_dir(&working_dir);
-    let sid = parse_session_id(q.session_id);
-
-    if let Some(session_id) = sid.clone() {
-        if crate::native_live::should_use_registry_for_session(&session_id) {
-            return live_stream_from_registry(wd, session_id)
-                .await
-                .into_response();
-        }
-    }
-
-    let mode = live_session_approval_mode_async(sid.as_deref()).await;
-    let join = match crate::native_live::ensure_headless_runtime(
-        wd.clone(),
-        live_current_provider(),
-        native_runtime_mode(mode),
-        sid,
-    )
-    .await
-    {
-        Ok(join) => join,
-        Err(error) => {
-            // Embedded TUI bound to another session — fall back to registry view.
-            if let Some(session_id) = parse_session_id_from_embedded_mismatch(&error) {
-                return live_stream_from_registry(wd, session_id)
-                    .await
-                    .into_response();
-            }
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": error })),
-            )
-                .into_response();
-        }
-    };
-    live_stream_from_hub_join(join).await.into_response()
-}
-
-fn parse_session_id_from_embedded_mismatch(error: &str) -> Option<String> {
-    // "embedded runtime is bound to session \"A\", requested \"B\""
-    let marker = "requested \"";
-    let start = error.find(marker)? + marker.len();
-    let rest = &error[start..];
-    let end = rest.find('"')?;
-    let id = &rest[..end];
-    if id.is_empty() {
-        None
-    } else {
-        Some(id.to_string())
-    }
-}
-
-fn project_registry_event(
-    projector: &mut NativeLiveWireProjector,
-    sequenced: jeikcode_coding::session_runtime_registry::SequencedSessionEvent,
-) -> Option<LiveWireEvent> {
-    use jeikcode_coding::session_runtime_registry::SessionViewEvent;
-    let runtime_instance_id = sequenced.runtime_instance_id.clone();
-    let generation = sequenced.generation;
-    if let Some(view) = sequenced.view {
-        let live = match view {
-            SessionViewEvent::InputAccepted {
-                input,
-                client_input_id,
-            } => crate::live_hub::LiveViewEvent::InputAccepted {
-                input,
-                client_input_id,
-            },
-            SessionViewEvent::Steered {
-                count,
-                inputs,
-                client_input_ids,
-                anchor_message_id,
-                ..
-            } => crate::live_hub::LiveViewEvent::Steered {
-                count,
-                inputs,
-                client_input_ids,
-                anchor_message_id,
-            },
-            SessionViewEvent::SteerPending {
-                text,
-                display_text,
-                images,
-                client_input_id,
-            } => crate::live_hub::LiveViewEvent::SteerPending {
-                text,
-                display_text,
-                images,
-                client_input_id,
-            },
-            SessionViewEvent::SteerCancelled {
-                text,
-                display_text,
-                client_input_id,
-            } => crate::live_hub::LiveViewEvent::SteerCancelled {
-                text,
-                display_text,
-                client_input_id,
-            },
-            SessionViewEvent::CommandOutput(text) => {
-                crate::live_hub::LiveViewEvent::CommandOutput(text)
-            }
-            SessionViewEvent::RequestResolved { request_id, kind } => {
-                crate::live_hub::LiveViewEvent::RequestResolved { request_id, kind }
-            }
-        };
-        return projector.project_at_generation(runtime_instance_id.as_deref(), generation, live);
-    }
-    sequenced.runtime.and_then(|runtime| {
-        projector.project_at_generation(
-            runtime_instance_id.as_deref(),
-            generation,
-            crate::live_hub::LiveViewEvent::Runtime(runtime),
-        )
-    })
-}
-
-async fn live_stream_from_registry(
-    working_dir: std::path::PathBuf,
-    session_id: String,
-) -> axum::response::Response {
-    let sid_clone = session_id.clone();
-    let wd_clone = working_dir.clone();
-    let prep = crate::spawn_blocking_isolated(move || {
-        let mut snapshot =
-            match crate::native_live::registry_session_snapshot(&wd_clone, &sid_clone) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return Err((StatusCode::NOT_FOUND, error)),
-            };
-        // `/live` is another resume entrypoint: a `/chat` crash checkpoint must be
-        // overlaid here too, before the snapshot becomes the runtime prefix.
-        if let Some(partial) = jeikcode_capabilities::session::partial::load_global(&sid_clone) {
-            let _ = crate::overlay_partial_stream(&mut snapshot.messages, &partial);
-        }
-        let bucket = jeikcode_capabilities::session::SessionManager::project_hash(&wd_clone);
-        let session_name = match crate::legacy_convert::load_catalog_session_view_in_project(
-            &bucket, &sid_clone,
-        ) {
-            Ok(Some(session)) => session.meta.name,
-            Ok(None) => String::new(),
-            Err(error) => return Err((StatusCode::NOT_FOUND, error.to_string())),
-        };
-        let snapshot_count = snapshot.messages.len();
-        let (snapshot_offset, snapshot_tail) = snapshot_tail(&snapshot.messages);
-        let mut snapshot_messages: Vec<crate::MessageInfo> = snapshot_tail
-            .iter()
-            .map(crate::MessageInfo::from_kernel)
-            .collect();
-        crate::stamp_turn_elapsed_on_last_assistants(&mut snapshot_messages, &[]);
-        crate::attach_display_images(&mut snapshot_messages, &wd_clone, &sid_clone);
-        Ok((
-            snapshot_messages,
-            snapshot_count,
-            snapshot_offset,
-            session_name,
-        ))
-    })
-    .await;
-
-    let (snapshot_messages, snapshot_count, snapshot_offset, session_name) = match prep {
-        Ok(Ok(data)) => data,
-        Ok(Err((status, error))) => {
-            return (status, Json(serde_json::json!({ "error": error }))).into_response();
-        }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("snapshot task panicked: {error}") })),
-            )
-                .into_response();
-        }
-    };
-
-    let project_hash = crate::hash_path(&working_dir);
-    let provider = live_current_provider();
-    let (tx, out_rx) = mpsc::channel::<LiveWireEvent>(1024);
-    // Snapshot + replay head is emitted ahead of the live bus and tagged
-    // `replay: true`; only those frames may be de-duplicated client-side.
-    let mut head: Vec<LiveWireEvent> = Vec::new();
-    head.push(LiveWireEvent::Snapshot {
-        messages: snapshot_messages,
-        message_count: snapshot_count,
-        offset: snapshot_offset,
-        session_id: session_id.clone(),
-        session_name,
-        project_hash,
-        provider,
-        mode: live_current_mode_wire(),
-        working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir)
-            .to_string_lossy()
-            .to_string(),
-    });
-
-    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-    let (replay, mut rx) = match reg.subscribe_or_empty(&session_id, working_dir.clone(), None) {
-        Ok(pair) => pair,
-        Err(error) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": error.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let mut projector = NativeLiveWireProjector {
-        session_id: session_id.clone(),
-        ..Default::default()
-    };
-    for sequenced in replay {
-        if let Some(w) = project_registry_event(&mut projector, sequenced) {
-            head.push(w);
-        }
-    }
-
-    let sid_log = session_id.clone();
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(sequenced) => {
-                    if let Some(w) = project_registry_event(&mut projector, sequenced) {
-                        match tx.try_send(w) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                tracing::warn!(
-                                    session_id = %sid_log,
-                                    "closing lagging registry /live stream subscriber"
-                                );
-                                break;
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let _ = tx.try_send(LiveWireEvent::Error {
-                        message: format!(
-                            "registry live stream lagged by {skipped} events; reconnect"
-                        ),
-                    });
-                    break;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-
-    let head_stream = futures::stream::iter(head).map(|wire| {
-        let frame = live_wire_frame_json(&wire, true);
-        log_live_frame_size(&wire, frame.len());
-        Ok::<_, std::convert::Infallible>(Event::default().data(frame))
-    });
-    let live_stream = tokio_stream::wrappers::ReceiverStream::new(out_rx).map(|wire| {
-        Ok::<_, std::convert::Infallible>(Event::default().data(live_wire_frame_json(&wire, false)))
-    });
-    let stream = head_stream.chain(live_stream);
-    let mut resp = Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(std::time::Duration::from_secs(15))
-                .text("ping"),
-        )
-        .into_response();
-    resp.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-cache, no-transform"),
-    );
-    resp.headers_mut().insert(
-        axum::http::HeaderName::from_static("x-accel-buffering"),
-        axum::http::HeaderValue::from_static("no"),
-    );
-    resp
-}
-
-async fn live_stream_from_hub_join(join: crate::live_hub::LiveJoin) -> axum::response::Response {
-    let snapshot_wd = join.binding.working_dir.clone();
-    let sid_clone = join.binding.session_id.clone();
-    let wd_clone = snapshot_wd.clone();
-    let snapshot_arc = std::sync::Arc::clone(&join.snapshot);
-    let prep = crate::spawn_blocking_isolated(move || {
-        let mut snapshot = (*snapshot_arc).clone();
-        // `/live` is another resume entrypoint: overlay any per-token checkpoint from
-        // a crashed `/chat` turn before handing the snapshot to the runtime.
-        if let Some(partial) = jeikcode_capabilities::session::partial::load_global(&sid_clone) {
-            let _ = crate::overlay_partial_stream(&mut snapshot.messages, &partial);
-        }
-        let bucket = jeikcode_capabilities::session::SessionManager::project_hash(&wd_clone);
-        let session_name = match crate::legacy_convert::load_catalog_session_view_in_project(
-            &bucket, &sid_clone,
-        ) {
-            Ok(Some(session)) => session.meta.name,
-            Ok(None) => String::new(),
-            Err(error) => return Err((StatusCode::NOT_FOUND, error.to_string())),
-        };
-        let snapshot_count = snapshot.messages.len();
-        let (snapshot_offset, snapshot_tail) = snapshot_tail(&snapshot.messages);
-        let mut snapshot_messages: Vec<crate::MessageInfo> = snapshot_tail
-            .iter()
-            .map(crate::MessageInfo::from_kernel)
-            .collect();
-        crate::stamp_turn_elapsed_on_last_assistants(&mut snapshot_messages, &[]);
-        // Re-attach display-only images (VL-preprocessed originals) so a refresh — which
-        // rebuilds from the kernel snapshot (image stripped) — shows the thumbnail, not the
-        // "missing image" placeholder. Same sidecar the HTTP session-load path reads.
-        crate::attach_display_images(&mut snapshot_messages, &wd_clone, &sid_clone);
-        Ok((
-            snapshot_messages,
-            snapshot_count,
-            snapshot_offset,
-            session_name,
-        ))
-    })
-    .await;
-
-    let (snapshot_messages, snapshot_count, snapshot_offset, session_name) = match prep {
-        Ok(Ok(data)) => data,
-        Ok(Err((status, error))) => {
-            return (status, Json(serde_json::json!({ "error": error }))).into_response();
-        }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("snapshot task panicked: {error}") })),
-            )
-                .into_response();
-        }
-    };
-
-    let project_hash = crate::hash_path(&snapshot_wd);
-    let (tx, out_rx) = mpsc::channel::<LiveWireEvent>(1024);
-    // Snapshot + replay head is emitted ahead of the live bus and tagged
-    // `replay: true`; only those frames may be de-duplicated client-side.
-    let mut head: Vec<LiveWireEvent> = Vec::new();
-    head.push(LiveWireEvent::Snapshot {
-        messages: snapshot_messages,
-        message_count: snapshot_count,
-        offset: snapshot_offset,
-        session_id: join.binding.session_id.clone(),
-        session_name,
-        project_hash,
-        provider: join.binding.provider.clone(),
-        mode: live_current_mode_wire(),
-        working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&snapshot_wd)
-            .to_string_lossy()
-            .to_string(),
-    });
-    // 连上来的第一帧携带权威运行状态：客户端不靠 replay 是否恰好包含终态，
-    // 也不靠轮询。重试中/已结束都能在重连时立即收敛。
-    head.push(LiveWireEvent::State {
-        running: join.turn_active,
-        stop_reason: None,
-        message: None,
-    });
-    let mut projector = NativeLiveWireProjector {
-        session_id: join.binding.session_id.clone(),
-        ..Default::default()
-    };
-    let runtime_instance_id = join.binding.runtime_instance_id.clone();
-    for observation in join.replay {
-        if let Some(w) = projector.project_at_generation(
-            Some(&runtime_instance_id),
-            observation.generation,
-            observation.event,
-        ) {
-            head.push(w);
-        }
-    }
-    let binding_id = join.binding.id;
-    let sid_log = join.binding.session_id.clone();
-    let mut rx = join.receiver;
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(observation) if observation.binding_id == binding_id => {
-                    if let Some(w) = projector.project_at_generation(
-                        Some(&runtime_instance_id),
-                        observation.generation,
-                        observation.event,
-                    ) {
-                        match tx.try_send(w) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                tracing::warn!(
-                                    session_id = %sid_log,
-                                    "closing lagging hub /live stream subscriber"
-                                );
-                                break;
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
-                }
-                Ok(_) => break,
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let _ = tx.try_send(LiveWireEvent::Error {
-                        message: format!("live stream lagged by {skipped} events; reconnect"),
-                    });
-                    break;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-
-    let head_stream = futures::stream::iter(head).map(|wire| {
-        let frame = live_wire_frame_json(&wire, true);
-        log_live_frame_size(&wire, frame.len());
-        Ok::<_, std::convert::Infallible>(Event::default().data(frame))
-    });
-    let live_stream = tokio_stream::wrappers::ReceiverStream::new(out_rx).map(|wire| {
-        Ok::<_, std::convert::Infallible>(Event::default().data(live_wire_frame_json(&wire, false)))
-    });
-    let stream = head_stream.chain(live_stream);
-    let mut resp = Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(std::time::Duration::from_secs(15))
-                .text("ping"),
-        )
-        .into_response();
-    resp.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-cache, no-transform"),
-    );
-    resp.headers_mut().insert(
-        axum::http::HeaderName::from_static("x-accel-buffering"),
-        axum::http::HeaderValue::from_static("no"),
-    );
-    resp
-}
-
 #[derive(serde::Deserialize)]
 pub(crate) struct LiveMessageReq {
     pub message: String,
@@ -4099,338 +3621,6 @@ async fn preprocess_live_caption(
     .await
 }
 
-pub(crate) async fn live_message(
-    State(state): State<AppState>,
-    Extension(_client_mode): Extension<crate::SessionMode>,
-    Json(req): Json<LiveMessageReq>,
-) -> impl IntoResponse {
-    let working_dir = { state.project.read().await.working_dir.clone() };
-    let sid = parse_session_id(req.session_id);
-    let requested_provider = req.provider.clone();
-    let bootstrap_provider = requested_provider
-        .clone()
-        .unwrap_or_else(live_current_provider);
-    if !bootstrap_provider.trim().is_empty() {
-        let acc = jeikcode_config::ConfigStore::default_store()
-            .read()
-            .ok()
-            .and_then(|snap| {
-                snap.config
-                    .logical_models()
-                    .get(&bootstrap_provider)
-                    .map(|m| m.account.clone())
-            });
-        crate::provider_activity::record_model_used(acc.as_deref(), &bootstrap_provider);
-    }
-
-    // Multi-view: if this session is live in the registry but not the hub
-    // binding, submit through the registry handle so TUI-owned sessions stay
-    // reachable from WebUI/--host without rebinding the hub.
-    if let Some(session_id) = sid.clone() {
-        if crate::native_live::should_use_registry_for_session(&session_id) {
-            let wd = if let Some(draft_dir) =
-                crate::native_live::session_draft_working_dir(&session_id)
-            {
-                draft_dir
-            } else {
-                let sid_lookup = session_id.clone();
-                if let Ok(Ok(Some(resolved))) = crate::spawn_blocking_isolated(move || {
-                    crate::resolve_session_by_id(&sid_lookup)
-                })
-                .await
-                {
-                    PathBuf::from(resolved.meta.working_dir)
-                } else {
-                    live_current_working_dir(&working_dir)
-                }
-            };
-            let registry =
-                jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-            if registry.handle(&session_id).is_none() {
-                let mode = live_session_approval_mode_async(Some(&session_id)).await;
-                if let Err(error) = crate::native_live::ensure_registry_runner(
-                    wd.clone(),
-                    bootstrap_provider.clone(),
-                    native_runtime_mode(mode),
-                    session_id.clone(),
-                )
-                .await
-                {
-                    return Json(serde_json::json!({ "accepted": false, "error": error }));
-                }
-            }
-            // Mirror the hub-execution path: when the request carries an explicit
-            // `provider` that differs from the registry-bound one, reassemble the
-            // handle's provider before submitting. Without this, a session whose
-            // runner was spawned on an earlier model keeps using that model
-            // even after `postLiveProvider` persisted `preferred_model` to the
-            // session metadata. Mirroring `live_provider`'s rejection semantics,
-            // an active turn short-circuits with `active_turn: true` so the
-            // client can revert its optimistic selection and prompt the user to
-            // stop the turn first.
-            if let Some(requested) = requested_provider.as_deref() {
-                if let Some(handle) = registry.handle(&session_id) {
-                    let reload_config = jeikcode_config::ConfigStore::default_store()
-                        .read()
-                        .map(|s| s.config)
-                        .unwrap_or_else(|_| {
-                            Config::load(&Config::default_path()).unwrap_or_default()
-                        });
-                    if !reload_config.selection_exists(requested) {
-                        return Json(serde_json::json!({
-                            "accepted": false,
-                            "error": format!("provider {requested:?} not found"),
-                        }));
-                    }
-                    let requested_fingerprint =
-                        match crate::native_live::session_provider_fingerprint(
-                            &reload_config,
-                            requested,
-                            &wd,
-                            Some(&session_id),
-                        ) {
-                            Ok(fp) => fp,
-                            Err(error) => {
-                                return Json(serde_json::json!({
-                                    "accepted": false,
-                                    "error": error,
-                                }));
-                            }
-                        };
-                    let needs_reload = registry
-                        .provider_fingerprint(&session_id)
-                        .as_deref()
-                        .map(|bound| bound != requested_fingerprint.as_str())
-                        .unwrap_or(true);
-                    if needs_reload {
-                        use jeikcode_coding::runtime::RuntimePhase;
-                        match handle.status().phase {
-                            RuntimePhase::InTurn | RuntimePhase::WaitingApproval => {
-                                return Json(serde_json::json!({
-                                    "accepted": false,
-                                    "active_turn": true,
-                                    "error": "a turn is running; stop it before switching the model",
-                                }));
-                            }
-                            _ => {}
-                        }
-                        let runtime_config = session_live_runtime_config(
-                            &reload_config,
-                            requested,
-                            &wd,
-                            Some(&session_id),
-                        );
-                        let next =
-                            crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
-                        if let Err(error) = handle.reassemble_provider(next).await {
-                            let active_turn = matches!(
-                                error,
-                                jeikcode_coding::runtime::RuntimeError::Busy
-                                    | jeikcode_coding::runtime::RuntimeError::Unavailable
-                            );
-                            return Json(serde_json::json!({
-                                "accepted": false,
-                                "active_turn": active_turn,
-                                "error": format!("registry provider reload rejected: {error:?}"),
-                            }));
-                        }
-                        registry.set_provider_fingerprint(
-                            &session_id,
-                            Some(requested_fingerprint.clone()),
-                        );
-                    }
-                }
-            }
-            if registry.handle(&session_id).is_some() {
-                let original_images: Vec<ImageContent> = req
-                    .images
-                    .into_iter()
-                    .map(|image| ImageContent {
-                        media_type: image.media_type,
-                        data: image.data,
-                        origin: Some(jeikcode_kernel::message::ImageOriginMeta::user_input()),
-                    })
-                    .collect();
-                let provider_name = requested_provider.unwrap_or_else(live_current_provider);
-                let runtime_text = preprocess_live_caption(
-                    &req.message,
-                    &original_images,
-                    Some(&provider_name),
-                    Some(&session_id),
-                    &wd,
-                )
-                .await;
-                stash_vl_display_images_async(&wd, &session_id, &runtime_text, &original_images)
-                    .await;
-                let (runtime_input, echo_input) =
-                    split_live_inputs(req.message, original_images, runtime_text);
-                return match crate::native_live::submit_via_registry(
-                    &session_id,
-                    runtime_input,
-                    echo_input,
-                    req.client_input_id,
-                )
-                .await
-                {
-                    Ok(jeikcode_coding::SubmitReceipt::Started {
-                        generation,
-                        turn_id,
-                    }) => Json(serde_json::json!({
-                        "accepted": true,
-                        "disposition": "started",
-                        "generation": generation,
-                        "turn_id": turn_id,
-                    })),
-                    Ok(jeikcode_coding::SubmitReceipt::Steered {
-                        generation,
-                        turn_id,
-                    }) => Json(serde_json::json!({
-                        "accepted": true,
-                        "disposition": "steered",
-                        "generation": generation,
-                        "turn_id": turn_id,
-                    })),
-                    Err(error) => Json(serde_json::json!({
-                        "accepted": false,
-                        "error": error,
-                    })),
-                };
-            }
-        }
-    }
-
-    let mode = live_session_approval_mode_async(sid.as_deref()).await;
-    let join = match crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
-        bootstrap_provider,
-        native_runtime_mode(mode),
-        sid,
-    )
-    .await
-    {
-        Ok(join) => join,
-        Err(error) => {
-            return Json(serde_json::json!({ "accepted": false, "error": error }));
-        }
-    };
-    let active_provider = join.binding.provider.clone();
-    let mut provider_name = active_provider.clone();
-    if let Some(requested_provider) = requested_provider {
-        let config = match Config::load(&Config::default_path()) {
-            Ok(config) => config,
-            Err(error) => {
-                return Json(serde_json::json!({
-                    "accepted": false,
-                    "error": format!("load provider config failed: {error}"),
-                }));
-            }
-        };
-        if !config.selection_exists(&requested_provider) {
-            return Json(serde_json::json!({
-                "accepted": false,
-                "error": format!("provider {requested_provider:?} not found"),
-            }));
-        }
-        let requested_fingerprint = match crate::native_live::session_provider_fingerprint(
-            &config,
-            &requested_provider,
-            &join.binding.working_dir,
-            Some(&join.binding.session_id),
-        ) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
-                return Json(serde_json::json!({ "accepted": false, "error": error }));
-            }
-        };
-        if provider_reload_required(
-            &active_provider,
-            &join.binding.provider_fingerprint,
-            &requested_provider,
-            &requested_fingerprint,
-        ) {
-            let runtime_config = session_chat_runtime_config(
-                &config,
-                &requested_provider,
-                &join.binding.working_dir,
-                Some(&join.binding.session_id),
-            );
-            let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
-            if let Err(error) =
-                crate::native_live::reload_provider(&join.binding, next, requested_fingerprint)
-                    .await
-            {
-                // Same active-turn flag as /live/provider so the client can tell the
-                // user to stop the turn rather than showing a raw error.
-                let active_turn = matches!(error, crate::live_hub::HubError::ActiveTurn);
-                return Json(serde_json::json!({
-                    "accepted": false,
-                    "active_turn": active_turn,
-                    "error": format!("provider reload rejected: {error:?}"),
-                }));
-            }
-        }
-        provider_name = requested_provider;
-    }
-    let original_images: Vec<ImageContent> = req
-        .images
-        .into_iter()
-        .map(|image| ImageContent {
-            media_type: image.media_type,
-            data: image.data,
-            origin: Some(jeikcode_kernel::message::ImageOriginMeta::user_input()),
-        })
-        .collect();
-    let runtime_text = preprocess_live_caption(
-        &req.message,
-        &original_images,
-        Some(&provider_name),
-        Some(&join.binding.session_id),
-        &join.binding.working_dir,
-    )
-    .await;
-    // VL preprocessing produced a caption ⇒ the runtime strips the image from the
-    // conversation (it must never re-enter model context — see estimate_tokens). Stash the
-    // originals in the display-only sidecar so a page refresh re-attaches the thumbnail.
-    stash_vl_display_images_async(
-        &join.binding.working_dir,
-        &join.binding.session_id,
-        &runtime_text,
-        &original_images,
-    )
-    .await;
-    let (runtime_input, echo_input) = split_live_inputs(req.message, original_images, runtime_text);
-    match crate::native_live::submit_confirmed_with_echo(
-        runtime_input,
-        echo_input,
-        req.client_input_id,
-    )
-    .await
-    {
-        Ok(jeikcode_coding::SubmitReceipt::Started {
-            generation,
-            turn_id,
-        }) => Json(serde_json::json!({
-            "accepted": true,
-            "disposition": "started",
-            "generation": generation,
-            "turn_id": turn_id,
-        })),
-        Ok(jeikcode_coding::SubmitReceipt::Steered {
-            generation,
-            turn_id,
-        }) => Json(serde_json::json!({
-            "accepted": true,
-            "disposition": "steered",
-            "generation": generation,
-            "turn_id": turn_id,
-        })),
-        Err(error) => Json(serde_json::json!({
-            "accepted": false,
-            "error": format!("live submit rejected: {error:?}"),
-        })),
-    }
-}
-
 /// Split a submitted live message into the input fed to the model (`runtime`) vs the
 /// input echoed to the live view (`echo`). BOTH keep the user's original image: the
 /// runtime conversation must carry it so the image PERSISTS and reappears after a page
@@ -4464,36 +3654,6 @@ fn split_live_inputs(
             display_text: None,
         },
     )
-}
-
-/// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
-#[derive(serde::Deserialize, Default)]
-pub(crate) struct LiveStopReq {
-    #[serde(default)]
-    pub session_id: Option<String>,
-}
-
-pub(crate) async fn live_stop(
-    axum::extract::Query(q): axum::extract::Query<LiveStopReq>,
-) -> impl IntoResponse {
-    let session_id = parse_session_id(q.session_id);
-    let accepted = if let Some(ref session_id) = session_id {
-        if crate::native_live::prefer_registry_live_stream(&session_id) {
-            crate::native_live::cancel_via_registry(&session_id).is_ok()
-        } else {
-            crate::native_live::cancel_confirmed().await.is_ok()
-        }
-    } else {
-        crate::native_live::cancel_confirmed().await.is_ok()
-    };
-    if let Some(ref sid) = session_id {
-        jeikcode_capabilities::tools::task::cancel_subagents_for_session(sid);
-        jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
-            sid,
-            jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
-        );
-    }
-    Json(serde_json::json!({ "accepted": accepted }))
 }
 
 #[derive(serde::Deserialize)]
@@ -4600,7 +3760,6 @@ async fn try_queue_runtime_switch(
     working_dir: &std::path::Path,
     session_id: Option<&str>,
     registry_managed: bool,
-    hub_binding: Option<&crate::live_hub::LiveBinding>,
 ) -> QueueRuntimeSwitchOutcome {
     if !crate::api_config::runtime_model_switch_enabled() {
         return QueueRuntimeSwitchOutcome::Deferred;
@@ -4630,9 +3789,6 @@ async fn try_queue_runtime_switch(
             jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
                 .set_provider_fingerprint(&sid.to_string(), None);
         }
-        if let Some(binding) = hub_binding {
-            crate::native_live::clear_hub_provider_fingerprint(binding);
-        }
         return QueueRuntimeSwitchOutcome::Queued;
     }
     QueueRuntimeSwitchOutcome::Deferred
@@ -4651,71 +3807,8 @@ pub(crate) async fn reload_or_queue_session_provider(
     let sid_key = session_id.to_string();
     let mut queued = false;
     let mut deferred = false;
-    let mut hub_handled = false;
 
-    if let Ok(join) = crate::native_live::join_for_provider(Some(session_id)) {
-        if join.binding.session_id == session_id {
-            let runtime_config = session_chat_runtime_config(
-                config,
-                target,
-                &join.binding.working_dir,
-                Some(session_id),
-            );
-            let fingerprint = crate::native_live::session_provider_fingerprint(
-                config,
-                target,
-                &join.binding.working_dir,
-                Some(session_id),
-            )?;
-            match crate::native_live::reload_provider(
-                &join.binding,
-                crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
-                fingerprint.clone(),
-            )
-            .await
-            {
-                Ok(_) => {
-                    hub_handled = true;
-                    if crate::native_live::existing_runner_handle(session_id).is_some() {
-                        registry.set_provider_fingerprint(&sid_key, Some(fingerprint));
-                    }
-                }
-                Err(crate::live_hub::HubError::ActiveTurn) => {
-                    hub_handled = true;
-                    let (handle, registry_managed) =
-                        match crate::native_live::existing_runner_handle(session_id) {
-                            Some(handle) => (Some(handle), true),
-                            None => (state.active_chats.runtime_handle(session_id).await, false),
-                        };
-                    let Some(handle) = handle else {
-                        return Ok((false, true));
-                    };
-                    match try_queue_runtime_switch(
-                        &handle,
-                        config,
-                        target,
-                        &join.binding.working_dir,
-                        Some(session_id),
-                        registry_managed,
-                        Some(&join.binding),
-                    )
-                    .await
-                    {
-                        QueueRuntimeSwitchOutcome::Queued => queued = true,
-                        QueueRuntimeSwitchOutcome::Deferred => deferred = true,
-                    }
-                }
-                Err(
-                    crate::live_hub::HubError::StaleBinding
-                    | crate::live_hub::HubError::Unbound
-                    | crate::live_hub::HubError::RuntimeUnavailable,
-                ) => {}
-                Err(other) => return Err(format!("provider reload rejected: {other:?}")),
-            }
-        }
-    }
-
-    if !hub_handled {
+    {
         let (handle, registry_managed) =
             match crate::native_live::existing_runner_handle(session_id) {
                 Some(handle) => (Some(handle), true),
@@ -4739,7 +3832,6 @@ pub(crate) async fn reload_or_queue_session_provider(
                     session_wd,
                     Some(session_id),
                     registry_managed,
-                    None,
                 )
                 .await
                 {
@@ -4772,7 +3864,6 @@ pub(crate) async fn reload_or_queue_session_provider(
                             session_wd,
                             Some(session_id),
                             registry_managed,
-                            None,
                         )
                         .await
                         {
@@ -4798,7 +3889,6 @@ async fn try_queue_active_runtime_switch(
     working_dir: &std::path::Path,
     session_id: Option<&str>,
     registry_managed: bool,
-    hub_binding: Option<&crate::live_hub::LiveBinding>,
 ) -> Json<serde_json::Value> {
     match try_queue_runtime_switch(
         handle,
@@ -4807,7 +3897,6 @@ async fn try_queue_active_runtime_switch(
         working_dir,
         session_id,
         registry_managed,
-        hub_binding,
     )
     .await
     {
@@ -4944,108 +4033,7 @@ pub(crate) async fn live_provider(
         }
     };
 
-    let join = match crate::native_live::join_for_provider(requested_session_id.as_deref()) {
-        Ok(join) => Some(join),
-        Err(crate::live_hub::HubError::Unbound | crate::live_hub::HubError::StaleBinding) => None,
-        Err(error) => {
-            let active_turn = matches!(error, crate::live_hub::HubError::ActiveTurn);
-            return Json(serde_json::json!({
-                "ok": false,
-                "active_turn": active_turn,
-                "error": format!("provider session rejected: {error:?}"),
-            }));
-        }
-    };
-
-    if let Some(join) = join {
-        if !provider_reload_required(
-            &join.binding.provider,
-            &join.binding.provider_fingerprint,
-            &req.provider,
-            &requested_fingerprint,
-        ) {
-            persist_selection();
-            return model_config_ok(requested_session_id.as_deref(), &requested_provider, false);
-        }
-        let runtime_config = session_chat_runtime_config(
-            &config,
-            &req.provider,
-            &join.binding.working_dir,
-            requested_session_id.as_deref(),
-        );
-        match crate::native_live::reload_provider(
-            &join.binding,
-            crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
-            requested_fingerprint.clone(),
-        )
-        .await
-        {
-            Ok(_) => {
-                if let Some(sid) = requested_session_id.as_deref() {
-                    if crate::native_live::existing_runner_handle(sid).is_some() {
-                        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
-                            .set_provider_fingerprint(
-                                &sid.to_string(),
-                                Some(requested_fingerprint.clone()),
-                            );
-                    }
-                }
-                persist_selection();
-                return model_config_ok(
-                    requested_session_id.as_deref(),
-                    &requested_provider,
-                    false,
-                );
-            }
-            // A turn is running: reassembling the provider would hard-kill it and drop
-            // the interrupted turn's context. With `runtime_model_switch` enabled the
-            // user asked to keep this turn alive and switch at the NEXT model round
-            // (same conversation); otherwise the selection stays deferred to the next
-            // turn exactly as before.
-            Err(crate::live_hub::HubError::ActiveTurn) => {
-                if let Some(sid) = requested_session_id.as_deref() {
-                    let (handle, registry_managed) =
-                        match crate::native_live::existing_runner_handle(sid) {
-                            Some(handle) => (Some(handle), true),
-                            None => (state.active_chats.runtime_handle(sid).await, false),
-                        };
-                    if let Some(handle) = handle {
-                        persist_selection();
-                        return try_queue_active_runtime_switch(
-                            &handle,
-                            &config,
-                            &req.provider,
-                            &requested_provider,
-                            &join.binding.working_dir,
-                            Some(sid),
-                            registry_managed,
-                            Some(&join.binding),
-                        )
-                        .await;
-                    }
-                }
-                persist_selection();
-                return model_config_ok(requested_session_id.as_deref(), &requested_provider, true);
-            }
-            // View identity drifted from the execution session (e.g. `/webui`
-            // landing switched the hub VIEW). Reload the unique handle below.
-            Err(
-                crate::live_hub::HubError::StaleBinding
-                | crate::live_hub::HubError::Unbound
-                | crate::live_hub::HubError::RuntimeUnavailable,
-            ) => {}
-            Err(error) => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("provider reload rejected: {error:?}"),
-                }));
-            }
-        }
-    }
-
-    // Hub VIEW is on another session (or unbound), but this process still owns
-    // a session runtime — either via `SessionRuntimeRegistry` (TUI / shared view)
-    // or directly inside `ActiveChatRegistry` (pure WebUI `/chat` turn).
+    // Hub VIEW 已退役；本进程只经 `SessionRuntimeRegistry` 或 `ActiveChatRegistry` 定位唯一运行时。
     let (handle, registry_managed) = match requested_session_id
         .as_deref()
         .and_then(crate::native_live::existing_runner_handle)
@@ -5096,7 +4084,6 @@ pub(crate) async fn live_provider(
                 &session_wd,
                 requested_session_id.as_deref(),
                 registry_managed,
-                None,
             )
             .await;
         }
@@ -5137,7 +4124,6 @@ pub(crate) async fn live_provider(
                 &session_wd,
                 requested_session_id.as_deref(),
                 registry_managed,
-                None,
             )
             .await
         }
@@ -5193,15 +4179,6 @@ async fn apply_live_mode(mode: ApprovalMode) -> bool {
 
 async fn apply_live_mode_scoped(session_id: Option<&str>, mode: ApprovalMode) -> bool {
     live_set_mode_for_session(session_id, mode);
-    if let Ok(binding) = crate::native_live::binding() {
-        let affects_binding = match session_id {
-            Some(sid) => binding.session_id == sid,
-            None => true,
-        };
-        if affects_binding {
-            let _ = crate::native_live::set_mode(native_runtime_mode(mode)).await;
-        }
-    }
     // Registry-backed runners (background sessions / detached turns) own their own
     // `mode` gate. A remote switch must reach the EXACT session's running handle,
     // even while this daemon's live binding is projecting another transcript.
@@ -5313,17 +4290,6 @@ async fn clear_pending_permissions_on_auto(state: &AppState, scope: Option<&str>
                 .pending_permissions
                 .deliver_all(PermissionDecision::AllowOnce);
             let mut cleared_ids = std::collections::HashSet::new();
-            if let Ok(binding) = crate::native_live::binding() {
-                let sid = binding.session_id.clone();
-                if cleared_ids.insert(sid.clone()) {
-                    let _ = crate::spawn_blocking_isolated(move || {
-                        jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
-                            &sid,
-                        );
-                    })
-                    .await;
-                }
-            }
             for entry in jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
                 .list_all()
             {
@@ -5398,14 +4364,6 @@ async fn reapply_per_session_modes() {
             .await;
             let _ = handle.set_mode(native_runtime_mode(mode)).await;
         }
-    }
-    if let Ok(binding) = crate::native_live::binding() {
-        let mode = live_session_approval_mode_in_dir_async(
-            binding.working_dir.clone(),
-            binding.session_id.clone(),
-        )
-        .await;
-        let _ = crate::native_live::set_mode(native_runtime_mode(mode)).await;
     }
 }
 
@@ -5785,10 +4743,7 @@ pub(crate) async fn patch_session_request_params(
 
     // Editing another provider's row only persists it for later use. Never
     // disturb the model that is currently running in this session.
-    let active_provider = crate::native_live::live_binding()
-        .filter(|binding| binding.session_id == sid)
-        .map(|binding| binding.provider)
-        .or_else(|| crate::native_live::get_session_draft_provider(sid))
+    let active_provider = crate::native_live::get_session_draft_provider(sid)
         .or_else(|| {
             manager
                 .read_meta(sid)
@@ -6076,104 +5031,6 @@ pub(crate) async fn live_reasoning_effort(
                 .into_response();
         }
     };
-    let config = commit.snapshot.config.clone();
-
-    if let Ok(binding) = crate::native_live::binding() {
-        // 仅当当前绑定会话正使用目标模型且未设置会话级覆写时才重载/排队，避免误切其他模型。
-        let inherits_global = {
-            let mgr =
-                jeikcode_capabilities::session::SessionManager::for_project(&binding.working_dir);
-            let meta_override = mgr
-                .read_meta(&binding.session_id)
-                .ok()
-                .is_some_and(|m| m.reasoning_effort.is_some() || m.thinking_budget.is_some());
-            let draft_override = crate::native_live::get_session_draft_effort(&binding.session_id)
-                .is_some_and(|(e, b)| e.is_some() || b.is_some());
-            !meta_override && !draft_override
-        };
-        if binding.provider == target && inherits_global {
-            let runtime_config = session_chat_runtime_config(
-                &config,
-                &target,
-                &binding.working_dir,
-                Some(&binding.session_id),
-            );
-            let reload_result = match crate::native_live::session_provider_fingerprint(
-                &config,
-                &target,
-                &binding.working_dir,
-                Some(&binding.session_id),
-            ) {
-                Ok(fingerprint) => {
-                    crate::native_live::reload_provider(
-                        &binding,
-                        crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
-                        fingerprint,
-                    )
-                    .await
-                }
-                Err(error) => Err(crate::live_hub::HubError::RuntimeRejected(error)),
-            };
-            if let Err(error) = reload_result {
-                match error {
-                    crate::live_hub::HubError::ActiveTurn => {
-                        let (handle, registry_managed) =
-                            match crate::native_live::existing_runner_handle(&binding.session_id) {
-                                Some(handle) => (Some(handle), true),
-                                None => (
-                                    state.active_chats.runtime_handle(&binding.session_id).await,
-                                    false,
-                                ),
-                            };
-                        if let Some(handle) = handle {
-                            match try_queue_runtime_switch(
-                                &handle,
-                                &config,
-                                &target,
-                                &binding.working_dir,
-                                Some(&binding.session_id),
-                                registry_managed,
-                                Some(&binding),
-                            )
-                            .await
-                            {
-                                QueueRuntimeSwitchOutcome::Queued => queued = true,
-                                QueueRuntimeSwitchOutcome::Deferred => deferred = true,
-                            }
-                        } else {
-                            deferred = true;
-                        }
-                    }
-                    other => {
-                        // 真正的拒绝：完整回滚所有被改写的 provider 思考配置字段。
-                        let rollback_error =
-                            match store.update_if_revision(&commit.snapshot.revision, |config| {
-                                config.update_selection_reasoning(&target, |r| {
-                                    *r.reasoning_effort = previous_effort.clone();
-                                    *r.thinking_enabled = previous_thinking_enabled;
-                                    *r.thinking_type = previous_thinking_type.clone();
-                                    *r.thinking_budget = previous_thinking_budget;
-                                });
-                                Ok(())
-                            }) {
-                                Ok(Some(_)) | Ok(None) => None,
-                                Err(error) => Some(error.to_string()),
-                            };
-                        return Json(serde_json::json!({
-                            "ok": false,
-                            "error": match rollback_error {
-                                Some(rollback) => format!(
-                                    "provider reload rejected: {other:?}; config rollback failed: {rollback}"
-                                ),
-                                None => format!("provider reload rejected: {other:?}"),
-                            },
-                        }))
-                        .into_response();
-                    }
-                }
-            }
-        }
-    }
 
     // 思考强度/预算是“模型参数”：所有实例的下拉框与会话缓存必须跟着变。
     crate::publish_model_config(
@@ -6240,30 +5097,16 @@ pub(crate) async fn live_permission(
         _ => jeikcode_capabilities::tools::ApprovalResponse::deny(),
     };
     let value = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
-    let accepted = if crate::native_live::prefer_registry_live_stream(session_id) {
-        crate::native_live::resolve_via_registry_confirmed(
-            session_id,
-            runtime_instance_id,
-            req.generation,
-            req.request_id,
-            value,
-            jeikcode_capabilities::tools::APPROVAL_KIND,
-        )
-        .await
-        .is_ok()
-    } else if crate::native_live::live_execution_session_id().as_deref() == Some(session_id) {
-        crate::native_live::respond_confirmed_for_runtime(
-            runtime_instance_id,
-            req.generation,
-            req.request_id,
-            jeikcode_capabilities::tools::APPROVAL_KIND,
-            value,
-        )
-        .await
-        .is_ok()
-    } else {
-        false
-    };
+    let accepted = crate::native_live::resolve_via_registry_confirmed(
+        session_id,
+        runtime_instance_id,
+        req.generation,
+        req.request_id,
+        value,
+        jeikcode_capabilities::tools::APPROVAL_KIND,
+    )
+    .await
+    .is_ok();
 
     // The live permission route deliberately has no daemon-level persistence side effect.
     // Caller-provided tool metadata must not update MCP/config policy directly.
@@ -6388,20 +5231,14 @@ pub(crate) async fn live_user_input(
     let session_id = parse_session_id(req.session_id.clone());
     let request_id = req.request_id;
     let value = req.into_response_value();
-    let result = if let Some(session_id) = session_id
-        .as_ref()
-        .filter(|id| crate::native_live::prefer_registry_live_stream(id))
-    {
-        crate::native_live::resolve_via_registry(
+    let result = match session_id.as_ref() {
+        Some(session_id) => crate::native_live::resolve_via_registry(
             session_id,
             request_id,
             value,
             jeikcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND,
-        )
-    } else {
-        crate::native_live::respond_confirmed(request_id, value)
-            .await
-            .map_err(|error| format!("{error:?}"))
+        ),
+        None => Err("missing session_id".to_string()),
     };
     match result {
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })).into_response(),
@@ -6450,15 +5287,9 @@ pub(crate) async fn live_cancel(
     axum::extract::Query(q): axum::extract::Query<LiveCancelReq>,
 ) -> impl IntoResponse {
     let session_id = parse_session_id(q.session_id);
-    let cancelled = if let Some(session_id) = session_id {
-        if crate::native_live::prefer_registry_live_stream(&session_id) {
-            crate::native_live::cancel_via_registry(&session_id).is_ok()
-        } else {
-            crate::native_live::cancel_confirmed().await.is_ok()
-        }
-    } else {
-        crate::native_live::cancel_confirmed().await.is_ok()
-    };
+    let cancelled = session_id
+        .as_deref()
+        .is_some_and(|sid| crate::native_live::cancel_via_registry(sid).is_ok());
     Json(serde_json::json!({ "cancelled": cancelled }))
 }
 
@@ -6467,9 +5298,7 @@ pub(crate) async fn live_cancel(
 /// `NativeLiveWireProjector`（CompactionFinished → Warning）回流到各视图。
 /// 返回 `{"accepted": bool}`：false 表示当前没有绑定的实时运行时（无可压缩对象）。
 pub(crate) async fn live_compact(State(_state): State<AppState>) -> impl IntoResponse {
-    let accepted =
-        crate::native_live::dispatch(jeikcode_coding::DriverCommand::Compact(None)).is_ok();
-    Json(serde_json::json!({ "accepted": accepted }))
+    Json(serde_json::json!({ "accepted": false }))
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -6503,17 +5332,7 @@ pub(crate) async fn live_mcp_trust(
             if working_dir == daemon_dir {
                 *state.mcp_registry.write().await = new_registry;
             }
-            let (reloaded, deferred, ok) = match crate::native_live::binding() {
-                Ok(_) => match crate::native_live::reload_capabilities().await {
-                    Ok(_) => (true, false, true),
-                    Err(crate::live_hub::HubError::ActiveTurn) => {
-                        jeikcode_capabilities::config_reload::request_config_reload();
-                        (false, true, true)
-                    }
-                    Err(_) => (false, false, false),
-                },
-                Err(_) => (true, false, true),
-            };
+            let (reloaded, deferred, ok) = (true, false, true);
             crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
                 working_dir: Some(jeikcode_capabilities::pathnorm::to_display(&working_dir)),
             });
