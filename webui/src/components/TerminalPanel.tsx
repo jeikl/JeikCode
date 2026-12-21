@@ -608,6 +608,57 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
 
         term.open(el);
 
+        // xterm v6 can attach its wheel listener only for some mouse modes and
+        // otherwise scrolls its own viewport instead of forwarding to the PTY.
+        // When the app explicitly requested SGR mouse tracking (?1002h/?1006h,
+        // e.g. JeikCode TUI footer task/todo panels), forward wheel ticks as
+        // SGR mouse reports ourselves so those panels scroll inside WebUI's
+        // right-side terminal just like in Windows Terminal/PowerShell.
+        const forwardSgrWheel = (ev: WheelEvent) => {
+          if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+          if (Math.abs(ev.deltaY) < 0.5) return;
+          if (term.modes.mouseTrackingMode === 'none') return;
+          let encoding = '';
+          try {
+            encoding = String(
+              (term as unknown as {
+                _core?: { coreMouseService?: { activeEncoding?: string } };
+              })._core?.coreMouseService?.activeEncoding || '',
+            );
+          } catch {}
+          if (encoding !== 'SGR') return;
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          const screenEl = term.element?.querySelector('.xterm-screen') as HTMLElement | null;
+          const rect = (screenEl || term.element)?.getBoundingClientRect();
+          let col = 1;
+          let row = 1;
+          if (rect && rect.width > 0 && rect.height > 0) {
+            col = Math.max(
+              1,
+              Math.min(term.cols, Math.floor(((ev.clientX - rect.left) / rect.width) * term.cols) + 1),
+            );
+            row = Math.max(
+              1,
+              Math.min(term.rows, Math.floor(((ev.clientY - rect.top) / rect.height) * term.rows) + 1),
+            );
+          }
+          const button = ev.deltaY < 0 ? 64 : 65;
+          const seq = `\x1b[<${button};${col};${row}M`;
+          const cur = termMap.current.get(tabId);
+          if (cur?.ws && cur.ws.readyState === WebSocket.OPEN) {
+            cur.ws.send(seq);
+            return;
+          }
+          try {
+            term.input(seq, true);
+          } catch {}
+        };
+        term.element?.addEventListener('wheel', forwardSgrWheel, {
+          capture: true,
+          passive: false,
+        });
+
         let resizeTimer: ReturnType<typeof setTimeout> | null = null;
         let fitting = false;
 

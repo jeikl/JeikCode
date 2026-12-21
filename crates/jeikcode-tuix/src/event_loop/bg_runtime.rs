@@ -134,6 +134,9 @@ pub struct ForegroundRuntime {
     /// Runtime-owned project directory. `Session::working_dir` is persisted
     /// display metadata and can be stale after legacy migrations.
     pub working_dir: PathBuf,
+    /// Shared turn stopwatch start (epoch ms) for a running foreground turn.
+    /// Preserved while parked so switching back never resets the timer to 0s.
+    pub turn_started_at_ms: Option<u64>,
 }
 
 pub struct BackgroundSlot {
@@ -143,6 +146,7 @@ pub struct BackgroundSlot {
     /// Physical project bucket owned by this runtime.
     pub working_dir: PathBuf,
     pub state: RuntimeState,
+    pub turn_started_at_ms: Option<u64>,
     pub created_at: u64,
     pub summary: String,
     /// Presentation events observed after this runtime left the foreground.
@@ -166,6 +170,7 @@ impl BackgroundSlot {
             endpoint: self.endpoint,
             session: self.session,
             working_dir: self.working_dir,
+            turn_started_at_ms: self.turn_started_at_ms,
         }
     }
 }
@@ -377,6 +382,7 @@ impl BackgroundSlots {
             working_dir: session.working_dir.clone(),
             session,
             state,
+            turn_started_at_ms: None,
             created_at: 0,
             buffered_events: Vec::new(),
             pending_session_change: None,
@@ -391,6 +397,7 @@ pub struct ResumeOutcome {
     pub resumed_runtime_id: RuntimeId,
     pub resumed_endpoint: RuntimeEndpoint,
     pub resumed_state: RuntimeState,
+    pub resumed_turn_started_at_ms: Option<u64>,
     pub replay_events: Vec<RuntimeEventPayload>,
     pub previous_foreground_slot: Option<usize>,
 }
@@ -473,6 +480,7 @@ impl BgRuntimeManager {
                 endpoint: Some(endpoint),
                 session,
                 working_dir,
+                turn_started_at_ms: None,
             },
             backgrounds: BackgroundSlots::new(MAX_BACKGROUND_SLOTS),
             next_runtime_id: runtime_id.0,
@@ -520,18 +528,24 @@ impl BgRuntimeManager {
         self.foreground.working_dir = working_dir;
     }
 
+    pub fn set_foreground_turn_clock(&mut self, turn_started_at_ms: Option<u64>) {
+        self.foreground.turn_started_at_ms = turn_started_at_ms;
+    }
+
     pub fn set_foreground_runtime(
         &mut self,
         runtime_id: RuntimeId,
         endpoint: RuntimeEndpoint,
         session: Session,
         working_dir: PathBuf,
+        turn_started_at_ms: Option<u64>,
     ) {
         self.foreground = ForegroundRuntime {
             runtime_id,
             endpoint: Some(endpoint),
             session,
             working_dir,
+            turn_started_at_ms,
         };
     }
 
@@ -574,6 +588,7 @@ impl BgRuntimeManager {
                 endpoint: Some(new_endpoint),
                 session: new_session,
                 working_dir: new_working_dir,
+                turn_started_at_ms: None,
             },
         );
         let summary = session_summary(&old.session);
@@ -583,6 +598,7 @@ impl BgRuntimeManager {
             session: old.session,
             working_dir: old.working_dir,
             state: current_state,
+            turn_started_at_ms: old.turn_started_at_ms,
             created_at: current_timestamp(),
             summary,
             buffered_events: replay_events,
@@ -606,6 +622,7 @@ impl BgRuntimeManager {
             session,
             working_dir,
             state,
+            turn_started_at_ms: None,
             created_at: current_timestamp(),
             summary,
             buffered_events: Vec::new(),
@@ -764,6 +781,7 @@ impl BgRuntimeManager {
 
         let mut resumed = self.backgrounds.slots.remove(index);
         let resumed_state = resumed.state;
+        let resumed_turn_started_at_ms = resumed.turn_started_at_ms;
         let pending_request = resumed.pending_request.take();
         let mut replay_events = std::mem::take(&mut resumed.buffered_events);
         if let Some(request) = pending_request {
@@ -782,6 +800,7 @@ impl BgRuntimeManager {
                 session: old_foreground.session,
                 working_dir: old_foreground.working_dir,
                 state: current_state,
+                turn_started_at_ms: old_foreground.turn_started_at_ms,
                 created_at: current_timestamp(),
                 summary,
                 buffered_events: Vec::new(),
@@ -799,6 +818,7 @@ impl BgRuntimeManager {
             resumed_runtime_id: self.foreground.runtime_id,
             resumed_endpoint,
             resumed_state,
+            resumed_turn_started_at_ms,
             replay_events,
             previous_foreground_slot,
         })
@@ -960,7 +980,18 @@ impl BgRuntimeManager {
             event => event,
         };
         let terminal = match event {
-            RuntimeEventPayload::Ui(event) => self.backgrounds.apply_event_to_slot(slot, &event),
+            RuntimeEventPayload::Ui(event) => {
+                if let Some(bg) = self.backgrounds.slot_mut_for_runtime_id(runtime_id) {
+                    super::mirror_live_ui_event(&mut bg.session, &event);
+                }
+                let terminal = self.backgrounds.apply_event_to_slot(slot, &event);
+                if terminal {
+                    if let Some(bg) = self.backgrounds.slot_mut_for_runtime_id(runtime_id) {
+                        bg.turn_started_at_ms = None;
+                    }
+                }
+                terminal
+            }
             RuntimeEventPayload::Native(CodingRuntimeEvent::WorkingDirectoryChanged(
                 working_dir,
             )) => {
@@ -994,6 +1025,7 @@ impl BgRuntimeManager {
             }
             RuntimeEventPayload::Native(CodingRuntimeEvent::Agent(event)) => {
                 if let Some(bg) = self.backgrounds.slot_mut_for_runtime_id(runtime_id) {
+                    super::mirror_live_kernel_event(&mut bg.session, &event);
                     if !matches!(
                         &event,
                         jeikcode_kernel::event::AgentEvent::Cancelled
@@ -1042,6 +1074,7 @@ impl BgRuntimeManager {
                             );
                             bg.summary = session_summary(&bg.session);
                             bg.state = background_state_for_stop_reason(reason);
+                            bg.turn_started_at_ms = None;
                         }
                         jeikcode_coding::TurnCompletion::SnapshotUnavailable { error, .. } => {
                             bg.state = RuntimeState::Error;
@@ -1114,6 +1147,7 @@ impl BgRuntimeManager {
                 endpoint: Some(test_endpoint()),
                 session,
                 working_dir,
+                turn_started_at_ms: None,
             },
             backgrounds: BackgroundSlots::new(MAX_BACKGROUND_SLOTS),
             next_runtime_id: 1,
@@ -1150,6 +1184,7 @@ impl BgRuntimeManager {
             session,
             working_dir,
             state,
+            turn_started_at_ms: None,
             created_at: 0,
             summary,
             buffered_events: Vec::new(),

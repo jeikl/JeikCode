@@ -108,6 +108,15 @@ fn submit_foreground_runtime(ctx: &mut LoopCtx, input: jeikcode_coding::UserInpu
     if ok {
         if record_echo {
             record_local_input_in_registry(ctx, &echo);
+            mirror_live_user_message(
+                &mut ctx.current_session,
+                echo.text.clone(),
+                echo.display_text.clone(),
+                echo.images.clone(),
+                echo.id.clone(),
+            );
+            ctx.bg_manager
+                .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
         }
         // WebUI parity: the first message of a new/empty session applies the
         // model selected for it as the global default immediately, regardless
@@ -19994,6 +20003,7 @@ fn handle_runtime_event(
             }
             match event {
                 CodingRuntimeEvent::Agent(event) => {
+                    mirror_live_kernel_event(&mut ctx.current_session, &event);
                     if let Some(event) = project_kernel_event(event, ctx) {
                         handle_agent_event(
                             event,
@@ -22678,6 +22688,9 @@ fn handle_agent_event(
     reasoning_buffer: &mut String,
     buf: &mut Buffer,
 ) {
+    // Keep the TUI-shaped live snapshot in sync with user echoes/steers so a
+    // session switch replays the current turn exactly once.
+    mirror_live_ui_event(&mut ctx.current_session, &ev);
     // Any foreground event means the stream is alive — refresh the stall clock so
     // the spinner only warns "network may be down" after genuine silence.
     state.note_stream_activity();
@@ -24882,6 +24895,158 @@ fn persist_current_session(
     true
 }
 
+/// Record a user-visible prompt into the TUI-shaped session snapshot (deduped
+/// against the recent tail so local submit + UserEcho cannot double-append).
+pub(crate) fn mirror_live_user_message(
+    session: &mut crate::session::Session,
+    text: String,
+    display_text: Option<String>,
+    images: Vec<jeikcode_kernel::message::ImageContent>,
+    id: Option<String>,
+) {
+    use jeikcode_kernel::message::{Message, Role};
+    let duplicate = session.messages.last().is_some_and(|m| {
+        m.role == Role::User
+            && ((id.is_some() && m.id == id)
+                || (!text.is_empty() && m.text == text)
+                || (display_text.is_some() && m.display_text == display_text))
+    });
+    if duplicate {
+        return;
+    }
+    let mut msg = Message::user(text);
+    msg.display_text = display_text;
+    msg.images = images;
+    msg.id = id;
+    session.messages.push(msg);
+    session.touch();
+}
+
+fn mirror_live_attach_tool_call(
+    session: &mut crate::session::Session,
+    call: jeikcode_kernel::tool::ToolCall,
+) {
+    use jeikcode_kernel::message::{Message, Role};
+    let exists = session
+        .messages
+        .iter()
+        .rev()
+        .take(16)
+        .any(|m| m.tool_calls.iter().any(|existing| existing.id == call.id));
+    if exists {
+        return;
+    }
+    if let Some(last) = session.messages.last_mut() {
+        if last.role == Role::Assistant && last.meta.is_none() {
+            last.tool_calls.push(call);
+            session.touch();
+            return;
+        }
+    }
+    session.messages.push(Message::assistant("", vec![call]));
+    session.touch();
+}
+
+/// Keep the TUI presentation snapshot close to the live kernel conversation so
+/// switching sessions mid-turn replays the in-flight turn once, in order
+/// (user → assistant prose → tool calls/results), without relying on synthetic
+/// replay events that could be dropped or duplicated.
+pub(crate) fn mirror_live_kernel_event(
+    session: &mut crate::session::Session,
+    event: &jeikcode_kernel::event::AgentEvent,
+) {
+    use jeikcode_kernel::event::AgentEvent as Kernel;
+    use jeikcode_kernel::message::{Message, Role};
+    match event {
+        Kernel::AssistantMessage { message_id } => {
+            let mut msg = Message::assistant("", Vec::new());
+            msg.id = Some(message_id.clone());
+            session.messages.push(msg);
+            session.touch();
+        }
+        Kernel::TextDelta(delta) => {
+            if delta.is_empty() {
+                return;
+            }
+            if let Some(last) = session.messages.last_mut() {
+                if last.role == Role::Assistant && last.meta.is_none() {
+                    last.text.push_str(delta);
+                    session.touch();
+                    return;
+                }
+            }
+            session
+                .messages
+                .push(Message::assistant(delta.clone(), Vec::new()));
+            session.touch();
+        }
+        Kernel::ToolBatchStarted { calls, .. } => {
+            for call in calls {
+                mirror_live_attach_tool_call(
+                    session,
+                    jeikcode_kernel::tool::ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
+                );
+            }
+        }
+        Kernel::ToolStarted { call } => {
+            mirror_live_attach_tool_call(session, call.clone());
+        }
+        Kernel::ToolResult { result } => {
+            let already = session.messages.iter().rev().take(16).any(|m| {
+                m.role == Role::Tool && m.tool_call_id.as_deref() == Some(result.call_id.as_str())
+            });
+            if !already {
+                session.messages.push(Message::tool_result(
+                    result.call_id.clone(),
+                    result.content.clone(),
+                    result.is_error,
+                ));
+                session.touch();
+            }
+        }
+        Kernel::Steered { inputs, .. } => {
+            for input in inputs {
+                mirror_live_user_message(
+                    session,
+                    input.text.clone(),
+                    input.display_text.clone(),
+                    input.images.clone(),
+                    input.message_id.clone(),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn mirror_live_ui_event(
+    session: &mut crate::session::Session,
+    event: &crate::event_loop::ui_event::UiEvent,
+) {
+    use crate::event_loop::ui_event::UiEvent;
+    match event {
+        UiEvent::UserEcho(text) => {
+            mirror_live_user_message(session, text.clone(), None, Vec::new(), None);
+        }
+        UiEvent::Steered { inputs, .. } => {
+            for input in inputs {
+                mirror_live_user_message(
+                    session,
+                    input.text.clone(),
+                    input.display_text.clone(),
+                    input.images.clone(),
+                    input.message_id.clone(),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn apply_session_snapshot(
     session: &mut crate::session::Session,
     snapshot: jeikcode_kernel::message::SessionSnapshot,
@@ -24962,7 +25127,10 @@ fn is_synthetic_user_text(text: &str) -> bool {
 
 #[cfg(test)]
 mod session_naming_tests {
-    use super::{apply_session_snapshot, is_synthetic_user_text};
+    use super::{
+        apply_session_snapshot, is_synthetic_user_text, mirror_live_kernel_event,
+        mirror_live_user_message,
+    };
     use crate::session::Session;
     use jeikcode_kernel::message::{Message, Role, SessionSnapshot};
 
@@ -24985,6 +25153,63 @@ mod session_naming_tests {
         }
         all.extend(messages);
         SessionSnapshot::new(all)
+    }
+
+    #[test]
+    fn mirror_live_kernel_events_builds_current_turn_snapshot() {
+        let mut session =
+            crate::session::Session::default_session(std::path::PathBuf::from("/tmp/p"));
+        mirror_live_user_message(
+            &mut session,
+            "hello".into(),
+            Some("hello".into()),
+            Vec::new(),
+            Some("u-1".into()),
+        );
+        mirror_live_kernel_event(
+            &mut session,
+            &jeikcode_kernel::event::AgentEvent::AssistantMessage {
+                message_id: "a-1".into(),
+            },
+        );
+        mirror_live_kernel_event(
+            &mut session,
+            &jeikcode_kernel::event::AgentEvent::TextDelta("working".into()),
+        );
+        mirror_live_kernel_event(
+            &mut session,
+            &jeikcode_kernel::event::AgentEvent::ToolStarted {
+                call: jeikcode_kernel::tool::ToolCall {
+                    id: "c-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"a.rs\"}".into(),
+                },
+            },
+        );
+        mirror_live_kernel_event(
+            &mut session,
+            &jeikcode_kernel::event::AgentEvent::ToolResult {
+                result: jeikcode_kernel::tool::ToolResult {
+                    call_id: "c-1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    ..Default::default()
+                },
+            },
+        );
+        let roles: Vec<_> = session.messages.iter().map(|m| m.role.clone()).collect();
+        assert_eq!(
+            roles,
+            vec![
+                jeikcode_kernel::message::Role::User,
+                jeikcode_kernel::message::Role::Assistant,
+                jeikcode_kernel::message::Role::Tool,
+            ]
+        );
+        assert_eq!(session.messages[1].text, "working");
+        assert_eq!(session.messages[1].tool_calls.len(), 1);
+        assert_eq!(session.messages[1].tool_calls[0].id, "c-1");
+        assert_eq!(session.messages[2].tool_call_id.as_deref(), Some("c-1"));
     }
 
     #[test]

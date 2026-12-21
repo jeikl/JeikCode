@@ -375,7 +375,15 @@ fn sync_session_config_authority(state: &mut UiState, ctx: &mut LoopCtx) {
     let _ = super::sync_authority_session_config(state, ctx);
 }
 
-fn sync_bg_foreground(ctx: &mut LoopCtx) {
+fn ui_turn_clock_started_at_ms(state: &UiState) -> Option<u64> {
+    state.turn_clock_started_at_ms.or_else(|| {
+        let elapsed = state.turn_elapsed()?;
+        let now = u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0);
+        Some(now.saturating_sub(u64::try_from(elapsed.as_millis()).unwrap_or(0)))
+    })
+}
+
+fn sync_bg_foreground(ctx: &mut LoopCtx, turn_started_at_ms: Option<u64>) {
     ctx.bg_manager.set_foreground_runtime(
         ctx.foreground_runtime_id,
         super::RuntimeEndpoint {
@@ -383,6 +391,7 @@ fn sync_bg_foreground(ctx: &mut LoopCtx) {
         },
         ctx.current_session.clone(),
         ctx.working_dir.clone(),
+        turn_started_at_ms,
     );
 }
 
@@ -460,7 +469,7 @@ fn adopt_session_as_view(
         return Ok(());
     }
     ctx.pending_first_turn_default_model = None;
-    sync_bg_foreground(ctx);
+    sync_bg_foreground(ctx, ui_turn_clock_started_at_ms(state));
     if ctx.bg_manager.slot_for_session_id(&session.id).is_some() {
         let outcome = ctx
             .bg_manager
@@ -475,8 +484,15 @@ fn adopt_session_as_view(
         ctx.runtime = outcome.resumed_endpoint.native;
         ctx.foreground_runtime_id = outcome.resumed_runtime_id;
         ctx.current_session = outcome.resumed_session;
-        apply_resumed_runtime_state(state, outcome.resumed_state);
-        schedule_resumed_runtime_replay(&mut ctx.foreground_replay_events, outcome.replay_events);
+        apply_resumed_runtime_state(
+            state,
+            outcome.resumed_state,
+            outcome.resumed_turn_started_at_ms,
+        );
+        schedule_resumed_runtime_replay(
+            &mut ctx.foreground_replay_events,
+            filter_resume_replay_events(outcome.replay_events),
+        );
         ctx.pending_runtime_request_id = None;
         sync_session_runtime_registry(ctx, state);
         sync_session_config_authority(state, ctx);
@@ -501,7 +517,7 @@ fn adopt_session_as_view(
             })
             .into_owned());
         }
-        let old_replay_events = foreground_turn_replay_events(state);
+        let old_replay_events = Vec::new();
         let (runtime_id, endpoint, session) = attach_or_spawn_runtime(ctx, session);
         let old_state = foreground_state_from_ui(state);
         ctx.bg_manager
@@ -542,6 +558,7 @@ fn adopt_session_as_view(
         endpoint.clone(),
         session.clone(),
         working_dir,
+        None,
     );
     bind_observer_foreground(ctx, state, runtime_id, endpoint, session);
     crate::tuix_trace!(
@@ -595,13 +612,48 @@ fn ensure_bg_foreground_switch_allowed(
     }
 }
 
-fn apply_resumed_runtime_state(state: &mut UiState, runtime_state: bg_runtime::RuntimeState) {
+fn apply_resumed_runtime_state(
+    state: &mut UiState,
+    runtime_state: bg_runtime::RuntimeState,
+    turn_started_at_ms: Option<u64>,
+) {
     state.on_session_replaced();
     if matches!(runtime_state, bg_runtime::RuntimeState::Running) {
         state.on_submit();
+        if let Some(started) = turn_started_at_ms {
+            state.sync_authoritative_turn_clock(Some(started), None, 0);
+        }
     } else {
         state.on_turn_complete();
     }
+}
+
+/// Rebuilt live snapshots already contain streamed text/tool rows; replaying
+/// the raw presentation events after `replay_session` would duplicate or
+/// reorder them. Keep only metadata and the pending interactive request.
+fn filter_resume_replay_events(
+    events: Vec<bg_runtime::RuntimeEventPayload>,
+) -> Vec<bg_runtime::RuntimeEventPayload> {
+    fn keep_native(event: &jeikcode_coding::CodingRuntimeEvent) -> bool {
+        matches!(
+            event,
+            jeikcode_coding::CodingRuntimeEvent::Request(_)
+                | jeikcode_coding::CodingRuntimeEvent::SessionNameSuggested { .. }
+                | jeikcode_coding::CodingRuntimeEvent::SessionTitleSeeded { .. }
+                | jeikcode_coding::CodingRuntimeEvent::NextPromptSuggested { .. }
+                | jeikcode_coding::CodingRuntimeEvent::CompactionFinished { .. }
+        )
+    }
+    events
+        .into_iter()
+        .filter(|event| match event {
+            bg_runtime::RuntimeEventPayload::Native(event) => keep_native(event),
+            bg_runtime::RuntimeEventPayload::SequencedNative(envelope) => {
+                keep_native(&envelope.event)
+            }
+            _ => false,
+        })
+        .collect()
 }
 
 fn schedule_resumed_runtime_replay(
@@ -673,11 +725,19 @@ pub(crate) fn sync_turn_clock_from_registry(state: &mut crate::state::UiState, s
     use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
     let meta = SessionRuntimeRegistry::global().lookup(&session_id.to_string());
     if let Some(entry) = meta.filter(|entry| entry.activity.is_live_turn()) {
-        state.sync_authoritative_turn_clock(
-            entry.turn_started_at_ms,
-            entry.paused_since_ms,
-            entry.accumulated_paused_ms,
-        );
+        // Never replace a preserved earlier turn start with a later registry
+        // timestamp created by an activity toggle on session switch.
+        let preserve_earlier = state
+            .turn_clock_started_at_ms
+            .zip(entry.turn_started_at_ms)
+            .is_some_and(|(mine, registry)| mine < registry);
+        if !preserve_earlier {
+            state.sync_authoritative_turn_clock(
+                entry.turn_started_at_ms,
+                entry.paused_since_ms,
+                entry.accumulated_paused_ms,
+            );
+        }
     }
 }
 
@@ -774,9 +834,16 @@ pub(crate) fn apply_resume_outcome(
     ctx.foreground_runtime_id = outcome.resumed_runtime_id;
     ctx.current_session = outcome.resumed_session;
     ctx.pending_first_turn_default_model = None;
-    apply_resumed_runtime_state(state, outcome.resumed_state);
+    apply_resumed_runtime_state(
+        state,
+        outcome.resumed_state,
+        outcome.resumed_turn_started_at_ms,
+    );
     crate::modals::session_picker::replay_session(renderer, state, &ctx.current_session, true);
-    schedule_resumed_runtime_replay(&mut ctx.foreground_replay_events, outcome.replay_events);
+    schedule_resumed_runtime_replay(
+        &mut ctx.foreground_replay_events,
+        filter_resume_replay_events(outcome.replay_events),
+    );
     let short_id = ctx.current_session.short_id().to_string();
     renderer.render(UiLine::CommandOutput(
         t(Msg::SessionSwitched {
@@ -801,7 +868,7 @@ pub(crate) fn attach_background_session_by_id(
         crate::modals::session_picker::replay_session(renderer, state, &ctx.current_session, true);
         return Ok(());
     }
-    sync_bg_foreground(ctx);
+    sync_bg_foreground(ctx, ui_turn_clock_started_at_ms(state));
     let outcome = ctx
         .bg_manager
         .resume_session_by_id(session_id, foreground_state_from_ui(state))
@@ -862,8 +929,9 @@ mod bg_live_guard_tests {
 
     use super::{
         apply_resumed_runtime_state, command_output_should_mirror,
-        ensure_bg_foreground_switch_allowed, finalize_background_submission,
-        foreground_turn_replay_events, schedule_resumed_runtime_replay,
+        ensure_bg_foreground_switch_allowed, filter_resume_replay_events,
+        finalize_background_submission, foreground_turn_replay_events,
+        schedule_resumed_runtime_replay,
     };
     use crate::event_loop::bg_runtime::{BgRuntimeManager, RuntimeEventPayload, RuntimeState};
     use crate::session::Session;
@@ -923,13 +991,44 @@ mod bg_live_guard_tests {
         state.on_turn_complete();
         state.footer_command_output = Some("old session cost".into());
 
-        apply_resumed_runtime_state(&mut state, RuntimeState::Running);
+        apply_resumed_runtime_state(&mut state, RuntimeState::Running, Some(1_700_000_000_000));
 
         assert_eq!(state.phase, UiPhase::Streaming);
         assert!(
             state.footer_command_output.is_none(),
             "resuming another foreground runtime must drop the old session report"
         );
+        assert!(
+            state
+                .turn_elapsed()
+                .is_some_and(|elapsed| elapsed >= std::time::Duration::from_secs(1)),
+            "resuming a running session must restore the saved turn clock, not restart at 0s"
+        );
+    }
+
+    #[test]
+    fn resume_replay_drops_visual_events_already_in_snapshot() {
+        let events = vec![
+            RuntimeEventPayload::Ui(crate::event_loop::ui_event::UiEvent::TextDelta(
+                "duplicate".into(),
+            )),
+            RuntimeEventPayload::Native(jeikcode_coding::CodingRuntimeEvent::Agent(
+                jeikcode_kernel::event::AgentEvent::TextDelta("duplicate".into()),
+            )),
+            RuntimeEventPayload::Native(
+                jeikcode_coding::CodingRuntimeEvent::SessionNameSuggested {
+                    name: "kept title".into(),
+                },
+            ),
+        ];
+        let kept = filter_resume_replay_events(events);
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(
+            &kept[0],
+            RuntimeEventPayload::Native(
+                jeikcode_coding::CodingRuntimeEvent::SessionNameSuggested { name }
+            ) if name == "kept title"
+        ));
     }
 
     #[test]
