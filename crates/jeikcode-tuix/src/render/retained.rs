@@ -774,6 +774,8 @@ pub struct RetainedRenderer<W: Write + Send> {
     /// here until a `\n` boundary, at which point the completed
     /// physical line is appended to `body_lines`.
     assistant_line_buf: String,
+    /// Last sanitized terminal title emitted by the TUI (without marker).
+    last_title: Option<String>,
     /// Line-buffer for streaming reasoning text.
     reasoning_line_buf: String,
     /// True when the initial `+ Thought` header was rendered for the current reasoning segment.

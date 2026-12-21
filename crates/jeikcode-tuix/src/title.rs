@@ -14,6 +14,11 @@ use crate::state::UiPhase;
 /// narrow, so keep this modest; the ellipsis counts toward the budget.
 const MAX_TITLE_CHARS: usize = 40;
 
+/// Zero-width marker appended to the OSC window title while the TUI owns the
+/// terminal. WebUI's xterm terminal watches title updates to know when wheel
+/// events should be routed to the TUI panels instead of its scrollback.
+pub(crate) const TUI_TITLE_MARKER: &str = "\u{2063}";
+
 /// True when `name` is still a placeholder (no real content yet): empty,
 /// the literal `default`, an auto `session-<ts>`, or a legacy `[...]`
 /// synthetic name. Kept local because it is a TUI display concern.

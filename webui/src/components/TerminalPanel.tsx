@@ -277,6 +277,9 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         lastSentCols?: number;
         lastSentRows?: number;
         syncCursor?: TerminalSyncCursor;
+        tuiActive?: boolean;
+        innerWheelArmed?: boolean;
+        wheelAbort?: AbortController;
       }
     >
   >(new Map());
@@ -608,25 +611,64 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
 
         term.open(el);
 
-        // xterm v6 can attach its wheel listener only for some mouse modes and
-        // otherwise scrolls its own viewport instead of forwarding to the PTY.
-        // When the app explicitly requested SGR mouse tracking (?1002h/?1006h,
-        // e.g. JeikCode TUI footer task/todo panels), forward wheel ticks as
-        // SGR mouse reports ourselves so those panels scroll inside WebUI's
-        // right-side terminal just like in Windows Terminal/PowerShell.
+        // System ConPTY consumes DECSET 1002/1006, so xterm.js never enters
+        // mouse tracking for a Windows TUI. The TUI encodes ownership in an
+        // invisible zero-width suffix on its OSC title (U+2063); watch it
+        // here. Clicking inside the terminal arms inner-panel wheel routing;
+        // clicking elsewhere returns wheel to xterm's native scrollback.
+        term.onTitleChange((title: string) => {
+          const cur = termMap.current.get(tabId);
+          if (cur) cur.tuiActive = title.includes('\u2063');
+        });
+
+        const wheelAbort = new AbortController();
+        el.addEventListener(
+          'pointerdown',
+          (ev) => {
+            const target = ev.target;
+            const cur = termMap.current.get(tabId);
+            if (
+              cur?.tuiActive &&
+              target instanceof Node &&
+              term.element?.contains(target)
+            ) {
+              cur.innerWheelArmed = true;
+            }
+          },
+          { capture: true, signal: wheelAbort.signal },
+        );
+        document.addEventListener(
+          'pointerdown',
+          (ev) => {
+            const cur = termMap.current.get(tabId);
+            if (!cur) return;
+            const target = ev.target;
+            if (!(target instanceof Node) || !term.element?.contains(target)) {
+              cur.innerWheelArmed = false;
+            }
+          },
+          { capture: true, signal: wheelAbort.signal },
+        );
+
         const forwardSgrWheel = (ev: WheelEvent) => {
           if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
           if (Math.abs(ev.deltaY) < 0.5) return;
-          if (term.modes.mouseTrackingMode === 'none') return;
-          let encoding = '';
-          try {
-            encoding = String(
-              (term as unknown as {
-                _core?: { coreMouseService?: { activeEncoding?: string } };
-              })._core?.coreMouseService?.activeEncoding || '',
-            );
-          } catch {}
-          if (encoding !== 'SGR') return;
+          const current = termMap.current.get(tabId);
+          const tuiActive = Boolean(current?.tuiActive);
+          const xtermMouseActive = term.modes.mouseTrackingMode !== 'none';
+          if (!tuiActive && !xtermMouseActive) return;
+          if (!current?.innerWheelArmed) {
+            if (!xtermMouseActive) return;
+            // Keep outer terminal/xterm scrollback usable even if xterm saw
+            // an old mouse mode or ConPTY passed one through.
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            const steps = Math.max(1, Math.min(10, Math.round(Math.abs(ev.deltaY) / 40) || 1));
+            try {
+              term.scrollLines(ev.deltaY < 0 ? -steps : steps);
+            } catch {}
+            return;
+          }
           ev.preventDefault();
           ev.stopImmediatePropagation();
           const screenEl = term.element?.querySelector('.xterm-screen') as HTMLElement | null;
@@ -723,7 +765,19 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         });
         ro.observe(el);
 
-        record = { term, fitAddon, container: el, ws: null, ro, layoutSync, lastSentCols: 0, lastSentRows: 0 };
+        record = {
+          term,
+          fitAddon,
+          container: el,
+          ws: null,
+          ro,
+          layoutSync,
+          lastSentCols: 0,
+          lastSentRows: 0,
+          tuiActive: false,
+          innerWheelArmed: false,
+          wheelAbort,
+        };
         termMap.current.set(tabId, record);
 
         measureAndFit();
@@ -914,6 +968,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
           const validIds = new Set(enriched.map((t: TerminalTab) => t.id));
           for (const [id, rec] of termMap.current.entries()) {
             if (!validIds.has(id)) {
+              try { rec.wheelAbort?.abort(); } catch {}
               try { rec.ro?.disconnect(); } catch {}
               try { rec.ws?.close(); } catch {}
               try { rec.term.dispose(); } catch {}
@@ -933,6 +988,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         } else {
           // 后端当前没有终端时保持空列表，不再自动新建并触发 30 条 PTY 复活
           for (const [id, record] of termMap.current.entries()) {
+            try { record.wheelAbort?.abort(); } catch {}
             try { record.ro?.disconnect(); } catch {}
             try { record.ws?.close(); } catch {}
             try { record.term.dispose(); } catch {}
@@ -1100,6 +1156,9 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
     const record = termMap.current.get(tabId);
     if (record) {
       try {
+        record.wheelAbort?.abort();
+      } catch {}
+      try {
         record.ro?.disconnect();
       } catch {}
       try {
@@ -1136,6 +1195,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
     tabs.forEach((tab) => {
       const record = termMap.current.get(tab.id);
       if (record) {
+        try { record.wheelAbort?.abort(); } catch {}
         try { record.ro?.disconnect(); } catch {}
         try { record.ws?.close(); } catch {}
         try { record.term.dispose(); } catch {}

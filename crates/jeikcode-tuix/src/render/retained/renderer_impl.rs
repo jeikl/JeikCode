@@ -1,3 +1,20 @@
+impl<W: Write + Send> RetainedRenderer<W> {
+    /// Emit an OSC 0 title update. While the TUI owns the terminal we append a
+    /// zero-width marker so WebUI's xterm shell can distinguish a live TUI
+    /// (wheel should target its panels after a click) from a plain shell
+    /// (wheel must keep scrolling xterm scrollback natively).
+    fn emit_title(&mut self, title: &str, active: bool) {
+        let safe: String = title.chars().filter(|c| !c.is_control()).collect();
+        let marker = if active {
+            crate::title::TUI_TITLE_MARKER
+        } else {
+            ""
+        };
+        let _ = write!(self.out, "\x1b]0;{safe}{marker}\x07");
+        let _ = self.out.flush();
+    }
+}
+
 impl<W: Write + Send> Renderer for RetainedRenderer<W> {
     fn render(&mut self, line: UiLine) {
         // Record permanent body content so a width change can reflow the
@@ -1279,6 +1296,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         // Disable mouse capture (button-event + SGR coordinates) so the
         // terminal returns to default mouse behavior when jeikcode exits.
         let _ = self.out.write_all(b"\x1b[?1006l\x1b[?1002l");
+        if let Some(title) = self.last_title.clone() {
+            self.emit_title(&title, false);
+        }
         let _ = self.out.flush();
         // Drain any pending frame before exit so the user sees the
         // latest widget state (typically a final prompt or an error
@@ -1324,6 +1344,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
     }
 
     fn reset(&mut self) {
+        if let Some(title) = self.last_title.clone() {
+            self.emit_title(&title, true);
+        }
         // Terminal-side wipe + full state reset. `body_lines` is
         // also dropped so post-reset the screen truly starts clean
         // (old transcript stays in the terminal's own scrollback).
@@ -1487,14 +1510,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
     }
 
     fn set_title(&mut self, title: String) {
-        // Route through `self.out` so the OSC bytes stay ordered with the
-        // BufWriter's body writes (no raw-stdout interleave). `execute!`
-        // flushes. crossterm's `SetTitle` emits an OSC sequence on unix and
-        // calls `SetConsoleTitleW` on Windows, so this reaches conhost /
-        // Windows Terminal tabs too — the whole point of owning the title.
-        // Not wrapped in a DECSET-2026 envelope: a title update touches no
-        // cell of the display rect, so it's safe to land any time.
-        let _ = crossterm::execute!(&mut self.out, crossterm::terminal::SetTitle(title));
+        let safe: String = title.chars().filter(|c| !c.is_control()).collect();
+        self.last_title = Some(safe.clone());
+        self.emit_title(&safe, true);
     }
 
     fn clear_screen(&mut self) {
@@ -1514,22 +1532,26 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         // SGR first, then button-event. Mouse mode must be off before
         // raw_mode is disabled, so the child process sees the terminal with
         // mouse disabled.
-        let _ = self.out.write_all(b"\x1b[?1006l\x1b[?1002l"); // Position cursor at the top of where the footer (input box +
-                                                               // status + menu) used to be, then clear from there to end of
-                                                               // screen. Without this, cursor stays wherever the last paint
-                                                               // left it — usually inside the footer area — and the child's
-                                                               // first stdout write lands ON TOP of footer rows, with later
-                                                               // writes scrolling existing body content up through the
-                                                               // overlap. Symptom: `/login`'s OAuth URL printed at row 1
-                                                               // overlapping prior scrollback ("Press ESC to cancelh lines?"
-                                                               // — our line glued onto an old conversation row).
-                                                               //
-                                                               // Sequence: release DECSTBM, CUP to (body_bottom+1, col 1),
-                                                               // ED 0 (cursor → end of screen), enable autowrap. After this
-                                                               // the child writes into a clean rectangle below the body,
-                                                               // and as it produces more lines the terminal scrolls naturally
-                                                               // (no scroll region active, autowrap on) — which is exactly
-                                                               // the cooked-mode shell experience users expect.
+        let _ = self.out.write_all(b"\x1b[?1006l\x1b[?1002l");
+        if let Some(title) = self.last_title.clone() {
+            self.emit_title(&title, false);
+        }
+        // Position cursor at the top of where the footer (input box +
+        // status + menu) used to be, then clear from there to end of
+        // screen. Without this, cursor stays wherever the last paint
+        // left it — usually inside the footer area — and the child's
+        // first stdout write lands ON TOP of footer rows, with later
+        // writes scrolling existing body content up through the
+        // overlap. Symptom: `/login`'s OAuth URL printed at row 1
+        // overlapping prior scrollback ("Press ESC to cancelh lines?"
+        // — our line glued onto an old conversation row).
+        //
+        // Sequence: release DECSTBM, CUP to (body_bottom+1, col 1),
+        // ED 0 (cursor → end of screen), enable autowrap. After this
+        // the child writes into a clean rectangle below the body,
+        // and as it produces more lines the terminal scrolls naturally
+        // (no scroll region active, autowrap on) — which is exactly
+        // the cooked-mode shell experience users expect.
         let body_bottom = self.body_bottom_row();
         let position_row = body_bottom.saturating_add(1);
         let seq = format!("\x1b[r\x1b[{};1H\x1b[J\x1b[?7h", position_row);
@@ -1649,6 +1671,9 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         // Re-enable mouse capture after an external subprocess (suspend_for_external
         // disabled it so OAuth/shell had a clean terminal).
         let _ = self.out.write_all(b"\x1b[?1002h\x1b[?1006h");
+        if let Some(title) = self.last_title.clone() {
+            self.emit_title(&title, true);
+        }
         let _ = self.out.flush();
         crate::tuix_trace!("FOC", "stage=external_resume_end owner=tui");
     }

@@ -29,6 +29,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             suppress_auto_copy: false,
             auto_copy_enabled: false,
             assistant_line_buf: String::new(),
+            last_title: None,
             reasoning_line_buf: String::new(),
             reasoning_header_emitted: false,
             live_reasoning_row: None,

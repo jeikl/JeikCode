@@ -310,7 +310,7 @@ impl Drop for TerminalGuard {
 /// stack), so this stays unconditional and we needn't thread the
 /// `kbd_flags_pushed` state out of `TerminalGuard`.
 pub(crate) fn panic_restore_sequence() -> &'static [u8] {
-    b"\x1b[?1006l\x1b[?1002l\x1b[?1004l\x1b[<1u\x1b[?25h\x1b[?7h\x1b[r\x1b[?2004l\r\n"
+    b"\x1b]0;\x07\x1b[?1006l\x1b[?1002l\x1b[?1004l\x1b[<1u\x1b[?25h\x1b[?7h\x1b[r\x1b[?2004l\r\n"
 }
 
 /// Emit [`panic_restore_sequence`] to stdout and flush. Best-effort

@@ -7093,6 +7093,25 @@ fn batch_child_tool_names_use_tool_accent_color() {
     assert_eq!(vterm.cell_at(row, col).fg, expected);
 }
 
+#[test]
+fn tui_title_emits_active_marker_and_shutdown_clears_it() {
+    let (mut r, buf) = new_capturing(80, 24);
+    r.set_title("Demo session".into());
+    let active = String::from_utf8_lossy(&buf.lock().unwrap().clone()).into_owned();
+    assert!(
+        active.contains("\x1b]0;Demo session\u{2063}\x07"),
+        "active title must carry invisible TUI marker: {active:?}"
+    );
+    buf.lock().unwrap().clear();
+    r.shutdown();
+    let after = String::from_utf8_lossy(&buf.lock().unwrap().clone()).into_owned();
+    assert!(
+        after.contains("\x1b]0;Demo session\x07"),
+        "shutdown must restore marker-free title: {after:?}"
+    );
+    assert!(!after.contains('\u{2063}'));
+}
+
 /// Live-group flow:
 /// 1. ToolGroupRender pushes header + 3 child rows
 /// 2. ToolGroupChildUpdate on the MIDDLE child rewrites that row
