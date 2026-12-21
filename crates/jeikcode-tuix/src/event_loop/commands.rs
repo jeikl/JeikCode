@@ -484,17 +484,14 @@ fn adopt_session_as_view(
         ctx.runtime = outcome.resumed_endpoint.native;
         ctx.foreground_runtime_id = outcome.resumed_runtime_id;
         ctx.current_session = outcome.resumed_session;
-        apply_resumed_runtime_state(
-            state,
-            outcome.resumed_state,
-            outcome.resumed_turn_started_at_ms,
-        );
+        apply_resumed_runtime_state(state, outcome.resumed_state);
         schedule_resumed_runtime_replay(
             &mut ctx.foreground_replay_events,
             filter_resume_replay_events(outcome.replay_events),
         );
         ctx.pending_runtime_request_id = None;
         sync_session_runtime_registry(ctx, state);
+        restore_turn_clock_fallback_if_missing(state, outcome.resumed_turn_started_at_ms);
         sync_session_config_authority(state, ctx);
         restart_foreground_view_bridge(ctx);
         crate::tuix_trace!(
@@ -612,19 +609,26 @@ fn ensure_bg_foreground_switch_allowed(
     }
 }
 
-fn apply_resumed_runtime_state(
-    state: &mut UiState,
-    runtime_state: bg_runtime::RuntimeState,
-    turn_started_at_ms: Option<u64>,
-) {
+fn apply_resumed_runtime_state(state: &mut UiState, runtime_state: bg_runtime::RuntimeState) {
     state.on_session_replaced();
     if matches!(runtime_state, bg_runtime::RuntimeState::Running) {
         state.on_submit();
-        if let Some(started) = turn_started_at_ms {
-            state.sync_authoritative_turn_clock(Some(started), None, 0);
-        }
     } else {
         state.on_turn_complete();
+    }
+}
+
+/// Registry is the single source of truth for a live turn's stopwatch. Only
+/// when the registry entry has no epoch (evicted/legacy/not yet mirrored) do
+/// we fall back to the foreground-slot snapshot carried across session park.
+fn restore_turn_clock_fallback_if_missing(
+    state: &mut UiState,
+    saved_turn_started_at_ms: Option<u64>,
+) {
+    if state.turn_clock_started_at_ms.is_none() {
+        if let Some(started) = saved_turn_started_at_ms {
+            state.sync_authoritative_turn_clock(Some(started), None, 0);
+        }
     }
 }
 
@@ -725,19 +729,11 @@ pub(crate) fn sync_turn_clock_from_registry(state: &mut crate::state::UiState, s
     use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
     let meta = SessionRuntimeRegistry::global().lookup(&session_id.to_string());
     if let Some(entry) = meta.filter(|entry| entry.activity.is_live_turn()) {
-        // Never replace a preserved earlier turn start with a later registry
-        // timestamp created by an activity toggle on session switch.
-        let preserve_earlier = state
-            .turn_clock_started_at_ms
-            .zip(entry.turn_started_at_ms)
-            .is_some_and(|(mine, registry)| mine < registry);
-        if !preserve_earlier {
-            state.sync_authoritative_turn_clock(
-                entry.turn_started_at_ms,
-                entry.paused_since_ms,
-                entry.accumulated_paused_ms,
-            );
-        }
+        state.sync_authoritative_turn_clock(
+            entry.turn_started_at_ms,
+            entry.paused_since_ms,
+            entry.accumulated_paused_ms,
+        );
     }
 }
 
@@ -834,11 +830,7 @@ pub(crate) fn apply_resume_outcome(
     ctx.foreground_runtime_id = outcome.resumed_runtime_id;
     ctx.current_session = outcome.resumed_session;
     ctx.pending_first_turn_default_model = None;
-    apply_resumed_runtime_state(
-        state,
-        outcome.resumed_state,
-        outcome.resumed_turn_started_at_ms,
-    );
+    apply_resumed_runtime_state(state, outcome.resumed_state);
     crate::modals::session_picker::replay_session(renderer, state, &ctx.current_session, true);
     schedule_resumed_runtime_replay(
         &mut ctx.foreground_replay_events,
@@ -853,6 +845,7 @@ pub(crate) fn apply_resume_outcome(
     ));
     renderer.flush();
     sync_session_runtime_registry(ctx, state);
+    restore_turn_clock_fallback_if_missing(state, outcome.resumed_turn_started_at_ms);
     sync_session_config_authority(state, ctx);
     restart_foreground_view_bridge(ctx);
 }
@@ -931,7 +924,7 @@ mod bg_live_guard_tests {
         apply_resumed_runtime_state, command_output_should_mirror,
         ensure_bg_foreground_switch_allowed, filter_resume_replay_events,
         finalize_background_submission, foreground_turn_replay_events,
-        schedule_resumed_runtime_replay,
+        restore_turn_clock_fallback_if_missing, schedule_resumed_runtime_replay,
     };
     use crate::event_loop::bg_runtime::{BgRuntimeManager, RuntimeEventPayload, RuntimeState};
     use crate::session::Session;
@@ -991,18 +984,19 @@ mod bg_live_guard_tests {
         state.on_turn_complete();
         state.footer_command_output = Some("old session cost".into());
 
-        apply_resumed_runtime_state(&mut state, RuntimeState::Running, Some(1_700_000_000_000));
+        apply_resumed_runtime_state(&mut state, RuntimeState::Running);
 
         assert_eq!(state.phase, UiPhase::Streaming);
         assert!(
             state.footer_command_output.is_none(),
             "resuming another foreground runtime must drop the old session report"
         );
+        restore_turn_clock_fallback_if_missing(&mut state, Some(1_700_000_000_000));
         assert!(
             state
                 .turn_elapsed()
                 .is_some_and(|elapsed| elapsed >= std::time::Duration::from_secs(1)),
-            "resuming a running session must restore the saved turn clock, not restart at 0s"
+            "missing registry epoch must fall back to the parked turn clock instead of 0s"
         );
     }
 
