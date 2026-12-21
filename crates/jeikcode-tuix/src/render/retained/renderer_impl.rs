@@ -1668,9 +1668,8 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
             }
         }
         let _ = self.out.flush();
-        // Re-enable mouse capture after an external subprocess (suspend_for_external
-        // disabled it so OAuth/shell had a clean terminal).
-        let _ = self.out.write_all(b"\x1b[?1002h\x1b[?1006h");
+        // Mouse capture stays disabled after resume (outer terminal scrollback
+        // owns wheel input). Only restore the active TUI title marker.
         if let Some(title) = self.last_title.clone() {
             self.emit_title(&title, true);
         }

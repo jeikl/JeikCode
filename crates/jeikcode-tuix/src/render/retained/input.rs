@@ -7,11 +7,10 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // the jeikcode session transcript. `\x1b[3J` only affects scrollback;
         // it does not touch the visible screen rows.
         //
-        // Enable button-event + SGR mouse coordinates so the TUI can handle
-        // wheel scrolling and scrollbar click/drag in its own footer panels
-        // (Tasks / Processes). Text selection uses the terminal's Shift+drag
-        // override while mouse capture is active.
-        let _ = out.write_all(b"\x1b[3J\x1b[?1002h\x1b[?1006h");
+        // Keep mouse capture OFF so the host terminal / WebUI xterm owns
+        // wheel scrollback globally (outer transcript always scrolls). Inner
+        // footer panels no longer consume wheel events.
+        let _ = out.write_all(b"\x1b[3J");
         let _ = out.flush();
         Self {
             out,

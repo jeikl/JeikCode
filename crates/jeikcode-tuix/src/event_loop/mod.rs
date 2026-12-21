@@ -11215,13 +11215,10 @@ fn handle_input(
     );
 
     match ev {
-        InputEvent::MouseScroll { delta, column, row } => {
-            if !handle_mouse_panel_wheel(app, ctx, column, row, delta) {
-                renderer.scroll_body(delta);
-            } else {
-                redraw_after_panel_mouse(app, ctx, renderer);
-                return Ok(());
-            }
+        InputEvent::MouseScroll { delta, .. } => {
+            // Unified policy: wheel always scrolls the outer transcript /
+            // terminal scrollback. Footer panels are not wheel-scrollable.
+            renderer.scroll_body(delta);
         }
         InputEvent::MouseDown { column, row } => {
             if handle_mouse_panel_down(app, ctx, column, row) {
@@ -11929,28 +11926,6 @@ fn apply_panel_scroll(app: &mut App, geom: &MousePanelGeometry, new_start: usize
             app.state.tasks_scroll = clamped as isize;
         }
     }
-}
-
-fn handle_mouse_panel_wheel(
-    app: &mut App,
-    ctx: &LoopCtx,
-    column: u16,
-    row: u16,
-    delta: i32,
-) -> bool {
-    let col = column as usize;
-    let row = row as usize;
-    let geoms = mouse_panel_geometries(app, ctx);
-    let Some(geom) = geoms.iter().find(|g| {
-        col >= g.col_start && col < g.col_end && row >= g.area_top && row < g.area_bottom
-    }) else {
-        return false;
-    };
-    let step = if delta < 0 { -1isize } else { 1isize };
-    let next = (geom.scroll_start as isize + step).clamp(0, geom.max_start as isize) as usize;
-    let before = geom.scroll_start;
-    apply_panel_scroll(app, geom, next);
-    before != next || step != 0
 }
 
 fn handle_mouse_panel_down(app: &mut App, ctx: &LoopCtx, column: u16, row: u16) -> bool {

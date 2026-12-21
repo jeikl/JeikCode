@@ -9584,22 +9584,22 @@ fn retained_message_marks_decremented_on_drain() {
 }
 
 #[test]
-fn retained_with_writer_enables_mouse_capture() {
-    // Footer panels (Tasks / Processes) scroll via mouse wheel and scrollbar
-    // click/drag, which requires button-event + SGR coordinate reporting.
+fn retained_with_writer_keeps_mouse_capture_off_for_outer_scrollback() {
+    // Unified wheel policy: the host terminal / xterm owns scrollback, so
+    // TUI must not capture mouse reports at startup.
     let buf = Arc::new(Mutex::new(Vec::new()));
     let sink = CapturingSink(buf.clone());
     let r = RetainedRenderer::with_writer(sink, caps_with_color(), 80, 24);
     let startup = buf.lock().unwrap().clone();
     let s = String::from_utf8_lossy(&startup);
     assert!(
-        s.contains("\x1b[?1002h"),
-        "startup must enable button-event tracking: {:?}",
+        !s.contains("\x1b[?1002h"),
+        "startup must NOT enable button-event tracking: {:?}",
         s
     );
     assert!(
-        s.contains("\x1b[?1006h"),
-        "startup must enable SGR mouse coords: {:?}",
+        !s.contains("\x1b[?1006h"),
+        "startup must NOT enable SGR mouse coords: {:?}",
         s
     );
     drop(r);
@@ -9642,7 +9642,7 @@ fn retained_suspend_disables_mouse_capture() {
 }
 
 #[test]
-fn retained_resume_reenables_mouse_capture() {
+fn retained_resume_keeps_mouse_capture_off() {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let sink = CapturingSink(buf.clone());
     let mut r = RetainedRenderer::with_writer(sink, caps_with_color(), 80, 24);
@@ -9652,13 +9652,13 @@ fn retained_resume_reenables_mouse_capture() {
     let bytes = buf.lock().unwrap().clone();
     let s = String::from_utf8_lossy(&bytes);
     assert!(
-        s.contains("\x1b[?1002h"),
-        "resume must re-enable button-event tracking: {:?}",
+        !s.contains("\x1b[?1002h"),
+        "resume must NOT re-enable button-event tracking: {:?}",
         s
     );
     assert!(
-        s.contains("\x1b[?1006h"),
-        "resume must re-enable SGR mouse coords: {:?}",
+        !s.contains("\x1b[?1006h"),
+        "resume must NOT re-enable SGR mouse coords: {:?}",
         s
     );
 }

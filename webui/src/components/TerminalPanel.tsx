@@ -277,9 +277,6 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         lastSentCols?: number;
         lastSentRows?: number;
         syncCursor?: TerminalSyncCursor;
-        tuiActive?: boolean;
-        innerWheelArmed?: boolean;
-        wheelAbort?: AbortController;
       }
     >
   >(new Map());
@@ -611,92 +608,22 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
 
         term.open(el);
 
-        // System ConPTY consumes DECSET 1002/1006, so xterm.js never enters
-        // mouse tracking for a Windows TUI. The TUI encodes ownership in an
-        // invisible zero-width suffix on its OSC title (U+2063); watch it
-        // here. Clicking inside the terminal arms inner-panel wheel routing;
-        // clicking elsewhere returns wheel to xterm's native scrollback.
-        term.onTitleChange((title: string) => {
-          const cur = termMap.current.get(tabId);
-          if (cur) cur.tuiActive = title.includes('\u2063');
-        });
-
-        const wheelAbort = new AbortController();
-        el.addEventListener(
-          'pointerdown',
-          (ev) => {
-            const target = ev.target;
-            const cur = termMap.current.get(tabId);
-            if (
-              cur?.tuiActive &&
-              target instanceof Node &&
-              term.element?.contains(target)
-            ) {
-              cur.innerWheelArmed = true;
-            }
-          },
-          { capture: true, signal: wheelAbort.signal },
-        );
-        document.addEventListener(
-          'pointerdown',
-          (ev) => {
-            const cur = termMap.current.get(tabId);
-            if (!cur) return;
-            const target = ev.target;
-            if (!(target instanceof Node) || !term.element?.contains(target)) {
-              cur.innerWheelArmed = false;
-            }
-          },
-          { capture: true, signal: wheelAbort.signal },
-        );
-
-        const forwardSgrWheel = (ev: WheelEvent) => {
+        // Unified policy: wheel always scrolls the outer terminal/xterm
+        // scrollback. Inner TUI panels are not wheel-scrollable. If xterm
+        // still has a stale mouse mode enabled, bypass its mouse report and
+        // scroll the viewport ourselves so outer scrolling never gets eaten.
+        const forwardOuterWheel = (ev: WheelEvent) => {
           if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
           if (Math.abs(ev.deltaY) < 0.5) return;
-          const current = termMap.current.get(tabId);
-          const tuiActive = Boolean(current?.tuiActive);
-          const xtermMouseActive = term.modes.mouseTrackingMode !== 'none';
-          if (!tuiActive && !xtermMouseActive) return;
-          if (!current?.innerWheelArmed) {
-            if (!xtermMouseActive) return;
-            // Keep outer terminal/xterm scrollback usable even if xterm saw
-            // an old mouse mode or ConPTY passed one through.
-            ev.preventDefault();
-            ev.stopImmediatePropagation();
-            const steps = Math.max(1, Math.min(10, Math.round(Math.abs(ev.deltaY) / 40) || 1));
-            try {
-              term.scrollLines(ev.deltaY < 0 ? -steps : steps);
-            } catch {}
-            return;
-          }
+          if (term.modes.mouseTrackingMode === 'none') return;
           ev.preventDefault();
           ev.stopImmediatePropagation();
-          const screenEl = term.element?.querySelector('.xterm-screen') as HTMLElement | null;
-          const rect = (screenEl || term.element)?.getBoundingClientRect();
-          let col = 1;
-          let row = 1;
-          if (rect && rect.width > 0 && rect.height > 0) {
-            col = Math.max(
-              1,
-              Math.min(term.cols, Math.floor(((ev.clientX - rect.left) / rect.width) * term.cols) + 1),
-            );
-            row = Math.max(
-              1,
-              Math.min(term.rows, Math.floor(((ev.clientY - rect.top) / rect.height) * term.rows) + 1),
-            );
-          }
-          const button = ev.deltaY < 0 ? 64 : 65;
-          const seq = `\x1b[<${button};${col};${row}M`;
-          const cur = termMap.current.get(tabId);
-          if (cur?.ws && cur.ws.readyState === WebSocket.OPEN) {
-            cur.ws.send(seq);
-            return;
-          }
+          const steps = Math.max(1, Math.min(10, Math.round(Math.abs(ev.deltaY) / 40) || 1));
           try {
-            term.input(seq, true);
+            term.scrollLines(ev.deltaY < 0 ? -steps : steps);
           } catch {}
         };
-        term.element?.addEventListener('wheel', forwardSgrWheel, {
+        term.element?.addEventListener('wheel', forwardOuterWheel, {
           capture: true,
           passive: false,
         });
@@ -774,9 +701,6 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
           layoutSync,
           lastSentCols: 0,
           lastSentRows: 0,
-          tuiActive: false,
-          innerWheelArmed: false,
-          wheelAbort,
         };
         termMap.current.set(tabId, record);
 
@@ -968,7 +892,6 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
           const validIds = new Set(enriched.map((t: TerminalTab) => t.id));
           for (const [id, rec] of termMap.current.entries()) {
             if (!validIds.has(id)) {
-              try { rec.wheelAbort?.abort(); } catch {}
               try { rec.ro?.disconnect(); } catch {}
               try { rec.ws?.close(); } catch {}
               try { rec.term.dispose(); } catch {}
@@ -988,7 +911,6 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         } else {
           // 后端当前没有终端时保持空列表，不再自动新建并触发 30 条 PTY 复活
           for (const [id, record] of termMap.current.entries()) {
-            try { record.wheelAbort?.abort(); } catch {}
             try { record.ro?.disconnect(); } catch {}
             try { record.ws?.close(); } catch {}
             try { record.term.dispose(); } catch {}
@@ -1156,9 +1078,6 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
     const record = termMap.current.get(tabId);
     if (record) {
       try {
-        record.wheelAbort?.abort();
-      } catch {}
-      try {
         record.ro?.disconnect();
       } catch {}
       try {
@@ -1195,7 +1114,6 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
     tabs.forEach((tab) => {
       const record = termMap.current.get(tab.id);
       if (record) {
-        try { record.wheelAbort?.abort(); } catch {}
         try { record.ro?.disconnect(); } catch {}
         try { record.ws?.close(); } catch {}
         try { record.term.dispose(); } catch {}
