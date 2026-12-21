@@ -21,10 +21,13 @@ import {
   canUseStreamMux,
   isMuxFallbackActive,
   muxStreamGlobalEvents,
+  muxSubscribeTaskLog,
   muxWatchChatSession,
   runSseGlobalLeader,
   waitUntilVisible,
+  type TaskLogPushFrame,
 } from './lib/streamMux.ts';
+export { canUseStreamMux, isMuxFallbackActive, type TaskLogPushFrame };
 
 // Serve / webui bootstrap: `/?token=<uuid>` is handed off via HttpOnly cookie
 // AND left visible on first paint so we can stash it for Authorization.
@@ -6237,9 +6240,13 @@ export async function getSessionTasks(
   return data;
 }
 
-/** 终止单个活跃后台任务并广播看板失效通知。 */
-export async function killSessionTask(taskId: string): Promise<TaskKillResponse> {
-  const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/kill`, {
+/** 终止单个活跃后台任务并广播看板失效通知（可选校验所属会话）。 */
+export async function killSessionTask(
+  taskId: string,
+  sessionId?: string,
+): Promise<TaskKillResponse> {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+  const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/kill${qs}`, {
     method: 'POST',
     headers: authHeaders(),
   });
@@ -6286,7 +6293,7 @@ export class TaskInputConflictError extends Error {
 export async function sendSessionTaskInput(
   taskId: string,
   data: string,
-  opts?: { expectedOwnerEpoch?: number },
+  opts?: { expectedOwnerEpoch?: number; sessionId?: string },
 ): Promise<TaskInputResponse & { owner_epoch?: number }> {
   const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/input`, {
     method: 'POST',
@@ -6296,6 +6303,7 @@ export async function sendSessionTaskInput(
       ...(typeof opts?.expectedOwnerEpoch === 'number'
         ? { expected_owner_epoch: opts.expectedOwnerEpoch }
         : {}),
+      ...(opts?.sessionId ? { session_id: opts.sessionId } : {}),
     }),
   });
   if (!resp.ok) {
@@ -6325,11 +6333,15 @@ export async function sendSessionTaskInput(
 export async function setSessionTaskInputOwner(
   taskId: string,
   owner: 'agent' | 'user',
+  sessionId?: string,
 ): Promise<TaskInputOwnerResponse> {
   const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/input-owner`, {
     method: 'POST',
     headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner }),
+    body: JSON.stringify({
+      owner,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
   return resp.json();
@@ -6346,10 +6358,27 @@ export class TaskLogCleanedError extends Error {
   }
 }
 
-/** 分页读取后台任务日志文件（禁止直传任意路径，仅按 task_id 寻址）。 */
+/** 通过 `/stream/ws` 复用通道按 `(sessionId, taskId)` 实时订阅任务日志，避免空轮询。 */
+export function subscribeSessionTaskLog(opts: {
+  sessionId: string;
+  taskId: string;
+  afterLine: number;
+  onFrame: (frame: TaskLogPushFrame) => void;
+  onDrop: (err?: Error) => void;
+}): () => void {
+  return muxSubscribeTaskLog(getToken, opts);
+}
+
+/** 分页读取后台任务日志文件（禁止直传任意路径，仅按 task_id 寻址，默认带 15s 超时保护）。 */
 export async function getSessionTaskLog(
   taskId: string,
-  opts?: { afterLine?: number; limit?: number; sessionId?: string; signal?: AbortSignal },
+  opts?: {
+    afterLine?: number;
+    limit?: number;
+    sessionId?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
 ): Promise<TaskLogResponse> {
   const q = new URLSearchParams();
   if (opts?.afterLine != null) q.set('after_line', String(opts.afterLine));
@@ -6357,10 +6386,36 @@ export async function getSessionTaskLog(
   if (opts?.sessionId) q.set('session_id', opts.sessionId);
   const qs = q.toString();
   const path = `/tasks/${encodeURIComponent(taskId)}/log`;
-  const resp = await apiFetch(qs ? `${path}?${qs}` : path, {
-    headers: authHeaders(),
-    signal: opts?.signal,
-  });
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
+  const reqCtrl = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => reqCtrl.abort();
+  if (opts?.signal) {
+    if (opts.signal.aborted) reqCtrl.abort();
+    else opts.signal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+  const timeoutId =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          reqCtrl.abort();
+        }, timeoutMs)
+      : null;
+  let resp: Response;
+  try {
+    resp = await apiFetch(qs ? `${path}?${qs}` : path, {
+      headers: authHeaders(),
+      signal: reqCtrl.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`);
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (opts?.signal) opts.signal.removeEventListener('abort', onOuterAbort);
+  }
   if (!resp.ok) {
     let body: { code?: unknown; error?: unknown; log_path?: unknown } | null = null;
     try {

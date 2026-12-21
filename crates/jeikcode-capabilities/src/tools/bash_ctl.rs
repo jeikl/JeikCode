@@ -289,7 +289,9 @@ async fn wait_for_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::bash_runtime::{new_terminal_channel, LiveBash, LiveTaskPhase, StopOrigin};
+    use crate::tools::bash_runtime::{
+        new_log_rev_channel, new_terminal_channel, LiveBash, LiveTaskPhase, StopOrigin,
+    };
     use jeikcode_kernel::tool::ProgressSink;
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -327,6 +329,7 @@ mod tests {
             progress: ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
             stdout_log_pending: std::sync::Mutex::new(String::new()),
             stderr_log_pending: std::sync::Mutex::new(String::new()),
         });

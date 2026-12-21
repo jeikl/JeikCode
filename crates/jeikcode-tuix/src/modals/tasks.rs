@@ -47,6 +47,8 @@ enum View {
         input_owner: Option<String>,
         owner_epoch: u64,
         running: bool,
+        /// Monotonic live log/state revision used to skip idle `tick()` reads.
+        last_log_rev: u64,
         /// Tail output snapshot used to auto-detect password/secret prompts.
         output_tail_for_mask: String,
         /// Optional explicit toggle (`Ctrl+H`) overriding automatic masking.
@@ -135,7 +137,7 @@ impl TasksModal {
     fn read_attach_output(
         task_id: &str,
         log_path: &str,
-    ) -> (Vec<String>, bool, bool, Option<String>, u64, String) {
+    ) -> (Vec<String>, bool, bool, Option<String>, u64, u64, String) {
         if let Some(snap) = jeikcode_capabilities::tools::bash_runtime::read_live_pty_output(
             task_id,
             MAX_LOG_TAIL_BYTES as usize,
@@ -147,6 +149,7 @@ impl TasksModal {
                 snap.running,
                 snap.input_owner,
                 snap.owner_epoch,
+                snap.log_rev,
                 snap.output_tail_for_mask,
             );
         }
@@ -161,7 +164,7 @@ impl TasksModal {
             .rev()
             .collect::<Vec<_>>()
             .join("\n");
-        (lines, missing, false, None, 0, tail)
+        (lines, missing, false, None, 0, 0, tail)
     }
 
     fn split_output_lines(text: &str) -> Vec<String> {
@@ -189,7 +192,7 @@ impl TasksModal {
             .cloned()
             .unwrap_or_else(|| Zeroizing::new(String::new()));
         let cursor = input.chars().count();
-        let (lines, missing, running, live_owner, live_epoch, tail) =
+        let (lines, missing, running, live_owner, live_epoch, log_rev, tail) =
             Self::read_attach_output(&task.task_id, &task.log_path);
         let owner = live_owner.or_else(|| task.input_owner.clone());
         let epoch = if live_epoch > 0 {
@@ -213,6 +216,7 @@ impl TasksModal {
             input_owner: owner,
             owner_epoch: epoch,
             running,
+            last_log_rev: log_rev,
             output_tail_for_mask: tail,
             mask_override: None,
         };
@@ -502,6 +506,7 @@ impl TasksModal {
                 input_owner,
                 owner_epoch: _,
                 running,
+                last_log_rev: _,
                 output_tail_for_mask,
                 mask_override,
             } => {
@@ -823,6 +828,7 @@ impl Modal for TasksModal {
                 mut input_owner,
                 mut owner_epoch,
                 mut running,
+                mut last_log_rev,
                 mut output_tail_for_mask,
                 mut mask_override,
             } => {
@@ -887,16 +893,44 @@ impl Modal for TasksModal {
                         follow = false;
                     }
                     KeyCode::Down => {
+                        let was_follow = follow;
                         scroll = scroll.saturating_add(1).min(max_scroll);
                         follow = scroll >= max_scroll;
+                        if !was_follow && follow {
+                            let (nl, nm, nr, no, ne, nrev, nt) =
+                                Self::read_attach_output(&task_id, &log_path);
+                            lines = nl;
+                            missing = nm;
+                            running = nr;
+                            if no.is_some() {
+                                input_owner = no;
+                            }
+                            owner_epoch = ne;
+                            last_log_rev = nrev;
+                            output_tail_for_mask = nt;
+                        }
                     }
                     KeyCode::PageUp => {
                         scroll = scroll.saturating_sub(page);
                         follow = false;
                     }
                     KeyCode::PageDown => {
+                        let was_follow = follow;
                         scroll = scroll.saturating_add(page).min(max_scroll);
                         follow = scroll >= max_scroll;
+                        if !was_follow && follow {
+                            let (nl, nm, nr, no, ne, nrev, nt) =
+                                Self::read_attach_output(&task_id, &log_path);
+                            lines = nl;
+                            missing = nm;
+                            running = nr;
+                            if no.is_some() {
+                                input_owner = no;
+                            }
+                            owner_epoch = ne;
+                            last_log_rev = nrev;
+                            output_tail_for_mask = nt;
+                        }
                     }
                     KeyCode::Enter if input_enabled => {
                         let mut data = Zeroizing::new(input.as_str().to_string());
@@ -907,7 +941,7 @@ impl Modal for TasksModal {
                                 cursor = 0;
                                 self.attach_drafts.remove(&task_id);
                                 status = None;
-                                let (nl, nm, nr, no, ne, nt) =
+                                let (nl, nm, nr, no, ne, nrev, nt) =
                                     Self::read_attach_output(&task_id, &log_path);
                                 lines = nl;
                                 missing = nm;
@@ -916,6 +950,7 @@ impl Modal for TasksModal {
                                     input_owner = no;
                                 }
                                 owner_epoch = ne;
+                                last_log_rev = nrev;
                                 output_tail_for_mask = nt;
                             }
                             WriteStdinAck::OwnerChanged {
@@ -1031,6 +1066,7 @@ impl Modal for TasksModal {
                         input_owner,
                         owner_epoch,
                         running,
+                        last_log_rev,
                         output_tail_for_mask,
                         mask_override,
                     };
@@ -1166,12 +1202,28 @@ impl Modal for TasksModal {
                 input_owner,
                 owner_epoch,
                 running,
+                last_log_rev,
                 output_tail_for_mask,
                 ..
             } => {
-                let (new_lines, new_missing, new_running, new_owner, new_epoch, new_tail) =
+                // 先比对 live 签名；输出、归属、epoch 与运行状态均未变时直接跳过读取与拆分。
+                if let Some((sig_rev, sig_epoch, sig_running, sig_owner)) =
+                    jeikcode_capabilities::tools::bash_runtime::live_task_signature(task_id)
+                {
+                    if sig_rev == *last_log_rev
+                        && sig_epoch == *owner_epoch
+                        && sig_running == *running
+                        && sig_owner == *input_owner
+                    {
+                        return false;
+                    }
+                }
+                let (new_lines, new_missing, new_running, new_owner, new_epoch, new_rev, new_tail) =
                     Self::read_attach_output(task_id, log_path);
                 let mut changed = false;
+                if new_rev != *last_log_rev {
+                    *last_log_rev = new_rev;
+                }
                 if new_running != *running {
                     *running = new_running;
                     changed = true;
@@ -1278,6 +1330,7 @@ mod tests {
             input_owner: Some("user".into()),
             owner_epoch: 1,
             running: true,
+            last_log_rev: 0,
             output_tail_for_mask: String::new(),
             mask_override: None,
         };
@@ -1316,6 +1369,7 @@ mod tests {
             input_owner: Some("agent".into()),
             owner_epoch: 2,
             running: true,
+            last_log_rev: 0,
             output_tail_for_mask: String::new(),
             mask_override: None,
         };

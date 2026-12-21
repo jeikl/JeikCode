@@ -10914,6 +10914,27 @@ fn find_bash_runtime_owning_task(
     jeikcode_capabilities::tools::bash_runtime::find_session_runtime_owning_task(task_id)
 }
 
+/// 按会话严格隔离查找拥有 `task_id` 的活跃任务：传入 `session_id` 时仅检查该会话运行态，绝不越会话泄漏。
+fn find_bash_runtime_owning_task_in_session(
+    state: &AppState,
+    task_id: &str,
+    session_id: Option<&str>,
+) -> Option<(
+    String,
+    Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>,
+    Arc<jeikcode_capabilities::tools::bash_runtime::LiveBash>,
+)> {
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let rt = find_bash_runtime_for_session(state, sid)?;
+        let live = rt.find_live_bash_by_task_id(task_id)?;
+        if !live.session_id.trim().is_empty() && live.session_id != sid {
+            return None;
+        }
+        return Some((sid.to_string(), rt, live));
+    }
+    find_bash_runtime_owning_task(state, task_id)
+}
+
 fn lookup_task_log_in_ledger(
     ledger: &jeikcode_capabilities::session::SessionTaskLedger,
     task_id: &str,
@@ -11029,6 +11050,8 @@ fn lookup_persisted_task_log_path(
         if let Some(path) = lookup_task_log_in_session_history(&manager, sid, task_id) {
             return Some((sid.to_string(), path));
         }
+        // 已明确指定 session_id 时严格限定在目标会话内，禁止越会话全盘扫描其他桶。
+        return None;
     }
     let sessions_root = NativeSessionManager::sessions_root();
     let Ok(buckets) = std::fs::read_dir(&sessions_root) else {
@@ -11425,6 +11448,8 @@ struct TaskInputPayload {
     data: String,
     #[serde(default)]
     expected_owner_epoch: Option<u64>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 /// POST /tasks/:id/input - send user input to any live persistent PTY task.
@@ -11448,7 +11473,9 @@ async fn post_session_task_input(
         )
             .into_response();
     }
-    let Some((session_id, _rt, _live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+    let Some((session_id, _rt, _live)) =
+        find_bash_runtime_owning_task_in_session(&state, &trimmed, payload.session_id.as_deref())
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "task not found" })),
@@ -11511,6 +11538,14 @@ async fn post_session_task_input(
 struct TaskInputOwnerPayload {
     #[serde(default)]
     owner: String,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TaskSessionQuery {
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 /// POST /tasks/:id/input-owner - user takes PTY input from AI or returns it.
@@ -11541,7 +11576,9 @@ async fn post_session_task_input_owner(
         )
             .into_response();
     }
-    let Some((session_id, rt, _live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+    let Some((session_id, rt, _live)) =
+        find_bash_runtime_owning_task_in_session(&state, &trimmed, payload.session_id.as_deref())
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "task not found" })),
@@ -11575,6 +11612,7 @@ async fn post_session_task_input_owner(
 async fn kill_session_task(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
+    Query(query): Query<TaskSessionQuery>,
 ) -> impl IntoResponse {
     let trimmed = task_id.trim().to_string();
     if trimmed.is_empty() {
@@ -11584,7 +11622,9 @@ async fn kill_session_task(
         )
             .into_response();
     }
-    let Some((session_id, rt, _live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+    let Some((session_id, rt, _live)) =
+        find_bash_runtime_owning_task_in_session(&state, &trimmed, query.session_id.as_deref())
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "task not found" })),
@@ -11604,6 +11644,155 @@ async fn kill_session_task(
     .into_response()
 }
 
+enum TaskLogReadOutcome {
+    Page(TaskLogResponse),
+    Cleaned {
+        task_id: String,
+        session_id: String,
+        log_path: String,
+    },
+    NotFound,
+}
+
+async fn read_live_task_log_page(
+    session_id: String,
+    task_id: String,
+    live: &Arc<jeikcode_capabilities::tools::bash_runtime::LiveBash>,
+    after_line: u64,
+    limit: usize,
+) -> TaskLogResponse {
+    let log_path = live.log_path().unwrap_or_default();
+    let running = !matches!(
+        live.current_phase(),
+        jeikcode_capabilities::tools::bash_runtime::LiveTaskPhase::DrainingExit
+    ) && live.stop_origin().is_none();
+    let pty_opt = jeikcode_capabilities::tools::bash_pty::lookup(&task_id);
+    let owner_epoch = pty_opt.as_ref().map_or(0, |pty| pty.owner_epoch());
+    let input_owner = pty_opt.map(|pty| {
+        if live.background_kind() == Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
+            || pty.user_input_takeover()
+        {
+            "user".to_string()
+        } else {
+            "agent".to_string()
+        }
+    });
+    let disk_path = log_path.trim().to_string();
+    if !disk_path.is_empty() && std::path::Path::new(&disk_path).is_file() {
+        let disk_for_read = disk_path.clone();
+        let (lines, total_lines, next_after_line) = crate::spawn_blocking_isolated(move || {
+            jeikcode_capabilities::session::read_log_lines_page(&disk_for_read, after_line, limit)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), 0, after_line));
+        return TaskLogResponse {
+            task_id,
+            session_id,
+            log_path,
+            lines,
+            total_lines,
+            next_after_line,
+            running,
+            input_owner,
+            owner_epoch,
+        };
+    }
+    // 纯内存或文件尚未创建时从环形缓冲区读取对应行切片
+    let ring_snapshot: Vec<String> = {
+        let g = live.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().cloned().collect()
+    };
+    let emitted = live
+        .total_lines_emitted
+        .load(std::sync::atomic::Ordering::Acquire);
+    let total_lines = emitted.max(ring_snapshot.len() as u64);
+    let base_line = total_lines.saturating_sub(ring_snapshot.len() as u64);
+    let start_idx = after_line.saturating_sub(base_line) as usize;
+    let lines: Vec<String> = ring_snapshot
+        .into_iter()
+        .skip(start_idx)
+        .take(limit)
+        .collect();
+    let next_after_line = if lines.is_empty() {
+        total_lines
+    } else {
+        base_line
+            .saturating_add(start_idx as u64)
+            .saturating_add(lines.len() as u64)
+    };
+    TaskLogResponse {
+        task_id,
+        session_id,
+        log_path,
+        lines,
+        total_lines,
+        next_after_line,
+        running,
+        input_owner,
+        owner_epoch,
+    }
+}
+
+async fn read_task_log_outcome(
+    state: &AppState,
+    task_id: &str,
+    session_hint: Option<&str>,
+    after_line: u64,
+    limit: usize,
+) -> TaskLogReadOutcome {
+    if let Some((session_id, _rt, live)) =
+        find_bash_runtime_owning_task_in_session(state, task_id, session_hint)
+    {
+        return TaskLogReadOutcome::Page(
+            read_live_task_log_page(session_id, task_id.to_string(), &live, after_line, limit)
+                .await,
+        );
+    }
+
+    let fallback_wd = state.project.read().await.working_dir.clone();
+    let tid_lookup = task_id.to_string();
+    let hint_owned = session_hint.map(str::to_string);
+    let persisted = crate::spawn_blocking_isolated(move || {
+        lookup_persisted_task_log_path(&tid_lookup, hint_owned.as_deref(), &fallback_wd)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((session_id, log_path)) = persisted else {
+        return TaskLogReadOutcome::NotFound;
+    };
+    let disk_for_read = log_path.clone();
+    let page = crate::spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::read_log_lines_page_if_exists(
+            &disk_for_read,
+            after_line,
+            limit,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((lines, total_lines, next_after_line)) = page else {
+        return TaskLogReadOutcome::Cleaned {
+            task_id: task_id.to_string(),
+            session_id,
+            log_path,
+        };
+    };
+    TaskLogReadOutcome::Page(TaskLogResponse {
+        task_id: task_id.to_string(),
+        session_id,
+        log_path,
+        lines,
+        total_lines,
+        next_after_line,
+        running: false,
+        input_owner: None,
+        owner_epoch: 0,
+    })
+}
+
 /// GET /tasks/:id/log - 分页读取活跃或已持久化的后台任务日志（禁止接受前端直传任意路径）。
 async fn get_session_task_log(
     State(state): State<AppState>,
@@ -11620,140 +11809,32 @@ async fn get_session_task_log(
     }
     let after_line = query.after_line.unwrap_or(0);
     let limit = query.limit.unwrap_or(200).clamp(1, 2000);
-
-    if let Some((session_id, _rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) {
-        let log_path = live.log_path().unwrap_or_default();
-        let running = !matches!(
-            live.current_phase(),
-            jeikcode_capabilities::tools::bash_runtime::LiveTaskPhase::DrainingExit
-        ) && live.stop_origin().is_none();
-        let pty_opt = jeikcode_capabilities::tools::bash_pty::lookup(&trimmed);
-        let owner_epoch = pty_opt.as_ref().map_or(0, |pty| pty.owner_epoch());
-        let input_owner = pty_opt.map(|pty| {
-            if live.background_kind() == Some(jeikcode_kernel::tool::TaskKind::UserHandoff)
-                || pty.user_input_takeover()
-            {
-                "user".to_string()
-            } else {
-                "agent".to_string()
-            }
-        });
-        let disk_path = log_path.trim().to_string();
-        if !disk_path.is_empty() && std::path::Path::new(&disk_path).is_file() {
-            let disk_for_read = disk_path.clone();
-            let (lines, total_lines, next_after_line) = crate::spawn_blocking_isolated(move || {
-                jeikcode_capabilities::session::read_log_lines_page(
-                    &disk_for_read,
-                    after_line,
-                    limit,
-                )
-            })
-            .await
-            .unwrap_or_else(|_| (Vec::new(), 0, after_line));
-            return Json(TaskLogResponse {
-                task_id: trimmed,
-                session_id,
-                log_path,
-                lines,
-                total_lines,
-                next_after_line,
-                running,
-                input_owner,
-                owner_epoch,
-            })
-            .into_response();
-        }
-        // 纯内存或文件尚未创建时从环形缓冲区读取对应行切片
-        let ring_snapshot: Vec<String> = {
-            let g = live.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
-            g.iter().cloned().collect()
-        };
-        let emitted = live
-            .total_lines_emitted
-            .load(std::sync::atomic::Ordering::Acquire);
-        let total_lines = emitted.max(ring_snapshot.len() as u64);
-        let base_line = total_lines.saturating_sub(ring_snapshot.len() as u64);
-        let start_idx = after_line.saturating_sub(base_line) as usize;
-        let lines: Vec<String> = ring_snapshot
-            .into_iter()
-            .skip(start_idx)
-            .take(limit)
-            .collect();
-        let next_after_line = if lines.is_empty() {
-            total_lines
-        } else {
-            base_line
-                .saturating_add(start_idx as u64)
-                .saturating_add(lines.len() as u64)
-        };
-        return Json(TaskLogResponse {
-            task_id: trimmed,
+    match read_task_log_outcome(&state, &trimmed, query.session_id.as_deref(), after_line, limit)
+        .await
+    {
+        TaskLogReadOutcome::Page(page) => Json(page).into_response(),
+        TaskLogReadOutcome::Cleaned {
+            task_id,
             session_id,
             log_path,
-            lines,
-            total_lines,
-            next_after_line,
-            running,
-            input_owner,
-            owner_epoch,
-        })
-        .into_response();
-    }
-
-    let fallback_wd = state.project.read().await.working_dir.clone();
-    let tid_lookup = trimmed.clone();
-    let session_hint = query.session_id.clone();
-    let persisted = crate::spawn_blocking_isolated(move || {
-        lookup_persisted_task_log_path(&tid_lookup, session_hint.as_deref(), &fallback_wd)
-    })
-    .await
-    .ok()
-    .flatten();
-
-    let Some((session_id, log_path)) = persisted else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "ok": false, "code": "task_not_found", "error": "task not found" })),
-        )
-            .into_response();
-    };
-    let disk_for_read = log_path.clone();
-    let page = crate::spawn_blocking_isolated(move || {
-        jeikcode_capabilities::session::read_log_lines_page_if_exists(
-            &disk_for_read,
-            after_line,
-            limit,
-        )
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some((lines, total_lines, next_after_line)) = page else {
-        return (
+        } => (
             StatusCode::GONE,
             Json(serde_json::json!({
                 "ok": false,
                 "code": "log_cleaned",
-                "task_id": trimmed,
+                "task_id": task_id,
                 "session_id": session_id,
                 "log_path": log_path,
                 "error": "log file has been cleaned"
             })),
         )
-            .into_response();
-    };
-    Json(TaskLogResponse {
-        task_id: trimmed,
-        session_id,
-        log_path,
-        lines,
-        total_lines,
-        next_after_line,
-        running: false,
-        input_owner: None,
-        owner_epoch: 0,
-    })
-    .into_response()
+            .into_response(),
+        TaskLogReadOutcome::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "code": "task_not_found", "error": "task not found" })),
+        )
+            .into_response(),
+    }
 }
 
 /// GET /sessions/by-working-dir?working_dir=/path - List sessions for an explicit working directory
@@ -25046,6 +25127,16 @@ enum StreamWsClientCmd {
     Unwatch {
         session_id: String,
     },
+    SubscribeTaskLog {
+        session_id: String,
+        task_id: String,
+        #[serde(default)]
+        after_line: u64,
+    },
+    UnsubscribeTaskLog {
+        session_id: String,
+        task_id: String,
+    },
     Ping,
 }
 
@@ -25209,6 +25300,7 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
     });
 
     let mut watch_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut task_log_tasks: HashMap<(String, String), tokio::task::JoinHandle<()>> = HashMap::new();
     let mut watch_gen_counter: u64 = 0;
 
     loop {
@@ -25242,6 +25334,230 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                         if let Some(handle) = watch_tasks.remove(sid) {
                             handle.abort();
                         }
+                    }
+                    StreamWsClientCmd::UnsubscribeTaskLog {
+                        session_id,
+                        task_id,
+                    } => {
+                        let key = (session_id.trim().to_string(), task_id.trim().to_string());
+                        if let Some(handle) = task_log_tasks.remove(&key) {
+                            handle.abort();
+                        }
+                    }
+                    StreamWsClientCmd::SubscribeTaskLog {
+                        session_id,
+                        task_id,
+                        after_line,
+                    } => {
+                        let sid = session_id.trim().to_string();
+                        let tid = task_id.trim().to_string();
+                        if sid.is_empty() || tid.is_empty() {
+                            let sid_json =
+                                serde_json::to_string(&sid).unwrap_or_else(|_| "\"\"".to_string());
+                            let tid_json =
+                                serde_json::to_string(&tid).unwrap_or_else(|_| "\"\"".to_string());
+                            let ended = format!(
+                                r#"{{"channel":"task_log","session_id":{sid_json},"task_id":{tid_json},"ended":true,"reason":"invalid_request"}}"#
+                            );
+                            if !send_ws_frame_with_backpressure(
+                                &out_tx,
+                                &socket_cancel,
+                                WsMessage::Text(ended),
+                                "task-log-invalid",
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        let key = (sid.clone(), tid.clone());
+                        if let Some(prev) = task_log_tasks.remove(&key) {
+                            prev.abort();
+                        }
+                        let pump_out = out_tx.clone();
+                        let pump_cancel = socket_cancel.clone();
+                        let pump_state = state.clone();
+                        let handle = tokio::spawn(async move {
+                            const PAGE_LIMIT: usize = 400;
+                            let sid_json =
+                                serde_json::to_string(&sid).unwrap_or_else(|_| "\"\"".to_string());
+                            let tid_json =
+                                serde_json::to_string(&tid).unwrap_or_else(|_| "\"\"".to_string());
+                            let Some((_owner_sid, _rt, live)) =
+                                find_bash_runtime_owning_task_in_session(
+                                    &pump_state,
+                                    &tid,
+                                    Some(&sid),
+                                )
+                            else {
+                                // 非活跃任务仅按所属 session 一次性读取持久化快照，绝不轮询或越会话回退。
+                                let mut cursor = after_line;
+                                let mut sent_any = false;
+                                for _ in 0..50 {
+                                    match read_task_log_outcome(
+                                        &pump_state,
+                                        &tid,
+                                        Some(&sid),
+                                        cursor,
+                                        PAGE_LIMIT,
+                                    )
+                                    .await
+                                    {
+                                        TaskLogReadOutcome::Page(page) => {
+                                            let data = serde_json::to_string(&page)
+                                                .unwrap_or_else(|_| "{}".to_string());
+                                            let frame = format!(
+                                                r#"{{"channel":"task_log","session_id":{sid_json},"task_id":{tid_json},"data":{data}}}"#
+                                            );
+                                            if !send_ws_frame_with_backpressure(
+                                                &pump_out,
+                                                &pump_cancel,
+                                                WsMessage::Text(frame),
+                                                "task-log-static",
+                                            )
+                                            .await
+                                            {
+                                                return;
+                                            }
+                                            sent_any = true;
+                                            let prev_cursor = cursor;
+                                            cursor = cursor.max(page.next_after_line);
+                                            if page.lines.is_empty()
+                                                || cursor <= prev_cursor
+                                                || cursor >= page.total_lines
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        TaskLogReadOutcome::Cleaned { log_path, .. } => {
+                                            let lp_json = serde_json::to_string(&log_path)
+                                                .unwrap_or_else(|_| "\"\"".to_string());
+                                            let frame = format!(
+                                                r#"{{"channel":"task_log","session_id":{sid_json},"task_id":{tid_json},"code":"log_cleaned","log_path":{lp_json},"ended":true}}"#
+                                            );
+                                            let _ = send_ws_frame_with_backpressure(
+                                                &pump_out,
+                                                &pump_cancel,
+                                                WsMessage::Text(frame),
+                                                "task-log-cleaned",
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        TaskLogReadOutcome::NotFound => {
+                                            if !sent_any {
+                                                let frame = format!(
+                                                    r#"{{"channel":"task_log","session_id":{sid_json},"task_id":{tid_json},"code":"task_not_found","ended":true}}"#
+                                                );
+                                                let _ = send_ws_frame_with_backpressure(
+                                                    &pump_out,
+                                                    &pump_cancel,
+                                                    WsMessage::Text(frame),
+                                                    "task-log-not-found",
+                                                )
+                                                .await;
+                                            }
+                                            return;
+                                        }
+                                    }
+                                }
+                                let ended = format!(
+                                    r#"{{"channel":"task_log","session_id":{sid_json},"task_id":{tid_json},"ended":true}}"#
+                                );
+                                let _ = send_ws_frame_with_backpressure(
+                                    &pump_out,
+                                    &pump_cancel,
+                                    WsMessage::Text(ended),
+                                    "task-log-static-ended",
+                                )
+                                .await;
+                                return;
+                            };
+
+                            // 先订阅变更通道再读首帧快照，消除订阅窗口竞态；全程零定时器、零轮询。
+                            let mut rev_rx = live.subscribe_log_rev();
+                            let mut term_rx = live.subscribe_terminal();
+                            let mut cursor = after_line;
+                            let mut sent_initial = false;
+                            let mut last_total = 0u64;
+                            let mut last_running = true;
+                            let mut last_owner: Option<String> = None;
+                            let mut last_epoch = 0u64;
+                            loop {
+                                let page = read_live_task_log_page(
+                                    sid.clone(),
+                                    tid.clone(),
+                                    &live,
+                                    cursor,
+                                    PAGE_LIMIT,
+                                )
+                                .await;
+                                let changed = !sent_initial
+                                    || !page.lines.is_empty()
+                                    || page.total_lines != last_total
+                                    || page.running != last_running
+                                    || page.input_owner != last_owner
+                                    || page.owner_epoch != last_epoch;
+                                if changed {
+                                    let data = serde_json::to_string(&page)
+                                        .unwrap_or_else(|_| "{}".to_string());
+                                    let frame = format!(
+                                        r#"{{"channel":"task_log","session_id":{sid_json},"task_id":{tid_json},"data":{data}}}"#
+                                    );
+                                    if !send_ws_frame_with_backpressure(
+                                        &pump_out,
+                                        &pump_cancel,
+                                        WsMessage::Text(frame),
+                                        "task-log-live",
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                    sent_initial = true;
+                                    last_total = page.total_lines;
+                                    last_running = page.running;
+                                    last_owner = page.input_owner.clone();
+                                    last_epoch = page.owner_epoch;
+                                }
+                                let prev_cursor = cursor;
+                                cursor = cursor.max(page.next_after_line);
+                                if !page.lines.is_empty()
+                                    && cursor > prev_cursor
+                                    && cursor < page.total_lines
+                                {
+                                    continue;
+                                }
+                                if !page.running {
+                                    let ended = format!(
+                                        r#"{{"channel":"task_log","session_id":{sid_json},"task_id":{tid_json},"ended":true}}"#
+                                    );
+                                    let _ = send_ws_frame_with_backpressure(
+                                        &pump_out,
+                                        &pump_cancel,
+                                        WsMessage::Text(ended),
+                                        "task-log-live-ended",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                tokio::select! {
+                                    _ = pump_cancel.cancelled() => return,
+                                    rev_res = rev_rx.changed() => {
+                                        if rev_res.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    term_res = term_rx.changed() => {
+                                        if term_res.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        task_log_tasks.insert(key, handle);
                     }
                     StreamWsClientCmd::Watch {
                         session_id,
@@ -25389,6 +25705,9 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
 
     socket_cancel.cancel();
     for (_, handle) in watch_tasks {
+        handle.abort();
+    }
+    for (_, handle) in task_log_tasks {
         handle.abort();
     }
     global_task.abort();
@@ -41975,7 +42294,8 @@ mod adaptive_sentry_phase3_tests {
         PresentationFile, SessionMeta, ToolMetricRecord, ToolMetricStatus,
     };
     use jeikcode_capabilities::tools::bash_runtime::{
-        new_terminal_channel, BashRuntimeState, LiveBash, LiveTaskPhase, StopOrigin,
+        new_log_rev_channel, new_terminal_channel, BashRuntimeState, LiveBash, LiveTaskPhase,
+        StopOrigin,
     };
     use jeikcode_kernel::event::AgentEvent;
     use jeikcode_kernel::message::{Message as KernelMessage, SessionSnapshot};
@@ -42295,6 +42615,7 @@ mod adaptive_sentry_phase3_tests {
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
             stdout_log_pending: std::sync::Mutex::new(String::new()),
             stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
@@ -42328,6 +42649,7 @@ mod adaptive_sentry_phase3_tests {
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
             stdout_log_pending: std::sync::Mutex::new(String::new()),
             stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
@@ -42410,9 +42732,15 @@ mod adaptive_sentry_phase3_tests {
 
         // 3) POST /tasks/:id/kill 取消单任务并广播 GlobalWireEvent::TasksChanged
         let mut rx_global = crate::global_events().subscribe();
-        let kill_resp = kill_session_task(State(state.clone()), Path("job_live".into()))
-            .await
-            .into_response();
+        let kill_resp = kill_session_task(
+            State(state.clone()),
+            Path("job_live".into()),
+            Query(TaskSessionQuery {
+                session_id: Some(sid.to_string()),
+            }),
+        )
+        .await
+        .into_response();
         assert_eq!(kill_resp.status(), StatusCode::OK);
         assert!(live_fg.kill.is_cancelled());
         assert_eq!(live_fg.stop_origin(), Some(StopOrigin::User));
@@ -42548,5 +42876,74 @@ mod adaptive_sentry_phase3_tests {
         let found = find_bash_runtime_for_session(&state, sid)
             .expect("same-process bound runtime must be discovered via weak index");
         assert!(Arc::ptr_eq(&bound, &found));
+    }
+
+    #[tokio::test]
+    async fn task_log_session_isolation_rejects_cross_session_lookup() {
+        let home = tests::ScopedChatHome::new();
+        let state = tests::chat_test_state(&home);
+        let sid_a = "sess-isolation-a";
+        let sid_b = "sess-isolation-b";
+        let rt_a = Arc::new(BashRuntimeState::new());
+        let live_a = Arc::new(LiveBash {
+            task_id: "job_iso_a".into(),
+            pid: 9101,
+            session_id: sid_a.into(),
+            command: "echo secret-a".into(),
+            phase: std::sync::Mutex::new(LiveTaskPhase::Background(TaskKind::DetachedService)),
+            log_path: std::sync::RwLock::new(None),
+            total_lines_emitted: AtomicU64::new(0),
+            last_reported_line: AtomicU64::new(0),
+            hard_limit_secs: 60,
+            started_at_ms: 1_762_600_000_000,
+            stop_origin: AtomicU8::new(0),
+            timed_out: AtomicBool::new(false),
+            started_at: std::time::Instant::now(),
+            kill: tokio_util::sync::CancellationToken::new(),
+            early_promote: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::default(),
+            ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
+            stdout_log_pending: std::sync::Mutex::new(String::new()),
+            stderr_log_pending: std::sync::Mutex::new(String::new()),
+        });
+        live_a.push_log_line("secret line from session A");
+        rt_a.register_live_bash(live_a);
+        state
+            .session_bash_runtimes
+            .lock()
+            .unwrap()
+            .insert(sid_a.into(), Arc::clone(&rt_a));
+
+        let ok_resp = get_session_task_log(
+            State(state.clone()),
+            Path("job_iso_a".into()),
+            Query(TaskLogQuery {
+                after_line: Some(0),
+                limit: Some(50),
+                session_id: Some(sid_a.into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let cross_resp = get_session_task_log(
+            State(state.clone()),
+            Path("job_iso_a".into()),
+            Query(TaskLogQuery {
+                after_line: Some(0),
+                limit: Some(50),
+                session_id: Some(sid_b.into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(cross_resp.status(), StatusCode::NOT_FOUND);
+
+        assert!(
+            find_bash_runtime_owning_task_in_session(&state, "job_iso_a", Some(sid_b)).is_none()
+        );
     }
 }

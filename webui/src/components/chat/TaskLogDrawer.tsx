@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Check, Copy, ScrollText, X } from 'lucide-react';
 import {
+  canUseStreamMux,
   getSessionTaskLog,
+  isMuxFallbackActive,
   sendSessionTaskInput,
+  subscribeSessionTaskLog,
   TaskInputConflictError,
   TaskLogCleanedError,
+  type TaskLogResponse,
 } from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { tokenizeLogLine } from '../../lib/logLinks';
@@ -25,12 +29,13 @@ function cleanTaskLogLine(raw: string): string {
 
 /**
  * 零模型 Token 消耗的任务日志视图（内嵌右侧预览区标签页 / 可选独立抽屉复用）：
- * 通过 `GET /tasks/:id/log?after_line=...` 增量分页轮询，默认贴底自动追尾；上滑自动暂停，回到底部或点按钮恢复。
+ * 优先复用 `/stream/ws` 按 `(session_id, task_id)` 实时接收服务端事件驱动推送（零空轮询）；
+ * 仅在 WS 不可用或旧版 daemon 未响应时做一次性 `GET /tasks/:id/log` 快照兜底。
  */
 export function TaskLogPanelView({
   task,
   embedded = true,
-  active = true,
+  active: _active = true,
   reloadToken = 0,
   onClose,
 }: {
@@ -45,6 +50,7 @@ export function TaskLogPanelView({
   const [totalLines, setTotalLines] = useState(0);
   const [logPath, setLogPath] = useState('');
   const [running, setRunning] = useState(false);
+  const [statusLoaded, setStatusLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showJumpBtn, setShowJumpBtn] = useState(false);
@@ -57,10 +63,9 @@ export function TaskLogPanelView({
   const [inputOwner, setInputOwner] = useState<'agent' | 'user'>(
     task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'),
   );
-  const canSendUserInput = task.pty === true && running && inputOwner === 'user';
+  const canSendUserInput =
+    task.pty === true && inputOwner === 'user' && (running || !statusLoaded);
   const lockedByAgent = task.pty === true && running && inputOwner === 'agent';
-  const inputOwnerRef = useRef(inputOwner);
-  inputOwnerRef.current = inputOwner;
   const ownerEpochRef = useRef<number | undefined>(undefined);
 
   const nextLineRef = useRef(0);
@@ -100,7 +105,7 @@ export function TaskLogPanelView({
     void sendSessionTaskInput(
       task.taskId,
       text.endsWith('\n') ? text : `${text}\n`,
-      { expectedOwnerEpoch: ownerEpochRef.current },
+      { expectedOwnerEpoch: ownerEpochRef.current, sessionId: task.sessionId },
     )
       .then((res) => {
         if (typeof res.owner_epoch === 'number') {
@@ -205,13 +210,17 @@ export function TaskLogPanelView({
 
   useEffect(() => {
     let cancelled = false;
-    let pollTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+    let fallbackTimer: number | null = null;
+    let unsubscribeWs: (() => void) | null = null;
+    let receivedInitialFrame = false;
     const abort = new AbortController();
 
     setLines([]);
     setTotalLines(0);
     setLogPath(task.logPath ?? '');
     setRunning(false);
+    setStatusLoaded(false);
     setLoading(true);
     setErrorMsg(null);
     setCopied(false);
@@ -227,47 +236,64 @@ export function TaskLogPanelView({
     nextLineRef.current = 0;
     runningRef.current = false;
 
-    const fetchChunk = async (isInitial: boolean) => {
+    const applyPage = (res: TaskLogResponse, isInitial: boolean) => {
+      receivedInitialFrame = true;
+      if (fallbackTimer != null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      setLoading((prev) => (prev ? false : prev));
+      setStatusLoaded(true);
+      setErrorMsg((prev) => (prev !== null ? null : prev));
+      if (res.log_path) {
+        setLogPath((prev) => (prev !== res.log_path ? res.log_path! : prev));
+      }
+      setTotalLines((prev) => (prev !== res.total_lines ? res.total_lines : prev));
+      setRunning((prev) => (prev !== res.running ? res.running : prev));
+      if (res.input_owner === 'agent' || res.input_owner === 'user') {
+        setInputOwner((prev) => (prev !== res.input_owner ? res.input_owner! : prev));
+      }
+      if (typeof res.owner_epoch === 'number') {
+        ownerEpochRef.current = res.owner_epoch;
+      }
+      runningRef.current = res.running;
+      if (res.lines.length > 0) {
+        const cleanedLines = res.lines.map(cleanTaskLogLine);
+        // 仅真正选中文本时暂停自动贴底；普通点击/聚焦不应永久打断追尾。
+        if (hasSelectionInsideScroller()) {
+          followRef.current?.pause();
+        }
+        setLines((prev) => (isInitial ? cleanedLines : [...prev, ...cleanedLines]));
+      }
+      nextLineRef.current = Math.max(nextLineRef.current, res.next_after_line);
+    };
+
+    // 单次 HTTP 快照兜底（仅 WS 不可用或旧版 daemon 未响应首帧时执行一次，不再轮询）。
+    const fetchOneShotSnapshot = async () => {
+      let cursor = nextLineRef.current;
+      let isInitial = !receivedInitialFrame;
       try {
-        const res = await getSessionTaskLog(task.taskId, {
-          afterLine: nextLineRef.current,
-          limit: 400,
-          sessionId: task.sessionId,
-          signal: abort.signal,
-        });
-        if (cancelled) return;
-        setLoading((prev) => (prev ? false : prev));
-        setErrorMsg((prev) => (prev !== null ? null : prev));
-        if (res.log_path) {
-          setLogPath((prev) => (prev !== res.log_path ? res.log_path! : prev));
-        }
-        setTotalLines((prev) => (prev !== res.total_lines ? res.total_lines : prev));
-        setRunning((prev) => (prev !== res.running ? res.running : prev));
-        if (res.input_owner === 'agent' || res.input_owner === 'user') {
-          setInputOwner((prev) => (prev !== res.input_owner ? res.input_owner! : prev));
-        }
-        if (typeof res.owner_epoch === 'number') {
-          ownerEpochRef.current = res.owner_epoch;
-        }
-        runningRef.current = res.running;
-        if (res.lines.length > 0) {
-          const cleanedLines = res.lines.map(cleanTaskLogLine);
-          // 仅真正选中文本时暂停自动贴底；普通点击/聚焦不应永久打断追尾。
-          if (hasSelectionInsideScroller()) {
-            followRef.current?.pause();
+        for (let step = 0; step < 50 && !cancelled; step += 1) {
+          const res = await getSessionTaskLog(task.taskId, {
+            afterLine: cursor,
+            limit: 400,
+            sessionId: task.sessionId,
+            signal: abort.signal,
+            timeoutMs: 15_000,
+          });
+          if (cancelled) return;
+          applyPage(res, isInitial);
+          isInitial = false;
+          const prevCursor = cursor;
+          cursor = Math.max(cursor, res.next_after_line);
+          if (res.lines.length === 0 || cursor <= prevCursor || cursor >= res.total_lines) {
+            break;
           }
-          setLines((prev) => (isInitial ? cleanedLines : [...prev, ...cleanedLines]));
-        }
-        nextLineRef.current = Math.max(nextLineRef.current, res.next_after_line);
-        const hasBacklog = res.lines.length > 0 && res.next_after_line < res.total_lines;
-        if (active && (hasBacklog || res.running)) {
-          pollTimer = window.setTimeout(() => {
-            if (!cancelled) void fetchChunk(false);
-          }, hasBacklog ? 40 : inputOwnerRef.current === 'user' ? 400 : 1500);
         }
       } catch (err) {
         if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) return;
         setLoading(false);
+        setStatusLoaded(true);
         if (err instanceof TaskLogCleanedError) {
           if (err.logPath) setLogPath(err.logPath);
           setErrorMsg(t('tasks.drawerLogCleaned'));
@@ -277,14 +303,96 @@ export function TaskLogPanelView({
       }
     };
 
-    void fetchChunk(true);
+    const startWsSubscription = () => {
+      if (cancelled) return;
+      if (!task.sessionId || !canUseStreamMux() || isMuxFallbackActive()) {
+        void fetchOneShotSnapshot();
+        return;
+      }
+      if (!receivedInitialFrame && fallbackTimer == null) {
+        // 兼容旧版 daemon（可能忽略 subscribe_task_log）：超时未收首帧时单次拉取快照。
+        fallbackTimer = window.setTimeout(() => {
+          fallbackTimer = null;
+          if (!cancelled && !receivedInitialFrame) {
+            void fetchOneShotSnapshot();
+          }
+        }, 1200);
+      }
+      unsubscribeWs = subscribeSessionTaskLog({
+        sessionId: task.sessionId,
+        taskId: task.taskId,
+        afterLine: nextLineRef.current,
+        onFrame: (frame) => {
+          if (cancelled) return;
+          if (frame.code === 'log_cleaned') {
+            if (fallbackTimer != null) {
+              window.clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+            setLoading(false);
+            setStatusLoaded(true);
+            setRunning(false);
+            runningRef.current = false;
+            if (frame.log_path) setLogPath(frame.log_path);
+            setErrorMsg(t('tasks.drawerLogCleaned'));
+            return;
+          }
+          if (frame.code === 'task_not_found') {
+            if (fallbackTimer != null) {
+              window.clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+            setLoading(false);
+            setStatusLoaded(true);
+            setRunning(false);
+            runningRef.current = false;
+            setErrorMsg(t('tasks.drawerError'));
+            return;
+          }
+          if (frame.data) {
+            const wasInitial = !receivedInitialFrame;
+            applyPage(frame.data, wasInitial);
+          }
+          if (frame.ended && !receivedInitialFrame) {
+            if (fallbackTimer != null) {
+              window.clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+            setLoading(false);
+            setStatusLoaded(true);
+          }
+        },
+        onDrop: (err) => {
+          if (cancelled) return;
+          unsubscribeWs = null;
+          if (err && err.name === 'MuxUnavailableError') {
+            void fetchOneShotSnapshot();
+            return;
+          }
+          // 连接瞬断时仅在任务仍在运行时自动重订推送，绝不退回高频轮询。
+          if (!receivedInitialFrame || runningRef.current) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              if (!cancelled) startWsSubscription();
+            }, 1000);
+          }
+        },
+      });
+    };
+
+    startWsSubscription();
 
     return () => {
       cancelled = true;
       abort.abort();
-      if (pollTimer != null) window.clearTimeout(pollTimer);
+      if (reconnectTimer != null) window.clearTimeout(reconnectTimer);
+      if (fallbackTimer != null) window.clearTimeout(fallbackTimer);
+      if (unsubscribeWs) {
+        unsubscribeWs();
+        unsubscribeWs = null;
+      }
     };
-  }, [task.taskId, task.sessionId, reloadToken, active]);
+  }, [task.taskId, task.sessionId, reloadToken]);
 
   useEffect(() => {
     if (pointerSelectingRef.current || hasSelectionInsideScroller()) return;
@@ -409,8 +517,17 @@ export function TaskLogPanelView({
           </span>
           <span class={'task-log-drawer-kind kind-' + kindClass}>{kindLabel}</span>
 
-          <span class={'task-log-drawer-state' + (running ? ' is-live' : ' is-exited')}>
-            {running ? t('tasks.drawerLive') : t('tasks.drawerExited')}
+          <span
+            class={
+              'task-log-drawer-state' +
+              (running ? ' is-live' : statusLoaded ? ' is-exited' : '')
+            }
+          >
+            {!statusLoaded
+              ? t('tasks.drawerLoading')
+              : running
+                ? t('tasks.drawerLive')
+                : t('tasks.drawerExited')}
           </span>
           <span class="task-log-drawer-lines-count">
             {t('tasks.drawerLinesCount', { count: String(totalLines || lines.length) })}

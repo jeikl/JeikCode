@@ -10,8 +10,8 @@
 
 use super::bash_log::BackgroundLogWriter;
 use super::bash_runtime::{
-    classify_task_exit, new_terminal_channel, now_unix_ms, sample_process_vitals_ref,
-    BashRuntimeState, LiveBash, LiveTaskPhase, LogStream, StopOrigin,
+    classify_task_exit, new_log_rev_channel, new_terminal_channel, now_unix_ms,
+    sample_process_vitals_ref, BashRuntimeState, LiveBash, LiveTaskPhase, LogStream, StopOrigin,
 };
 use super::{err, ok};
 use async_trait::async_trait;
@@ -667,6 +667,7 @@ impl Tool for BashTool {
             progress: progress.clone(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
             stdout_log_pending: std::sync::Mutex::new(String::new()),
             stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
@@ -1917,6 +1918,7 @@ async fn launch_pty_background(
         progress: ctx.progress.clone(),
         ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
         terminal_tx: new_terminal_channel(),
+        log_rev_tx: new_log_rev_channel(),
         stdout_log_pending: std::sync::Mutex::new(String::new()),
         stderr_log_pending: std::sync::Mutex::new(String::new()),
     });
@@ -2064,8 +2066,11 @@ fn spawn_pty_monitor(
                 output_changed = true;
                 if let Some(writer) = bg_writer.as_mut() {
                     let _ = writer.append(&slice.data).await;
+                    let _ = writer.flush().await;
                 }
                 live.push_log_chunk(LogStream::Stdout, &slice.data);
+                // 即使输出末尾没有换行符（如 `>>> ` 提示符），也立刻唤醒实时日志订阅者。
+                live.bump_log_rev();
             }
             if !session.pulse_baseline_ready() {
                 seen_input_seq = session.input_seq();
@@ -2130,6 +2135,9 @@ fn spawn_pty_monitor(
                             }
                             if changed && !live.session_id.trim().is_empty() {
                                 crate::tools::bash_runtime::notify_tasks_changed(&live.session_id);
+                            }
+                            if changed {
+                                live.bump_log_rev();
                             }
                         }
                         let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);

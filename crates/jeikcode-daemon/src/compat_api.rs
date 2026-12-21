@@ -2461,7 +2461,7 @@ mod tests {
     #[test]
     fn http_disconnect_guard_keeps_promoted_foreground_and_detached_alive_on_disconnect() {
         use jeikcode_capabilities::tools::bash_runtime::{
-            new_terminal_channel, LiveBash, LiveTaskPhase,
+            new_log_rev_channel, new_terminal_channel, LiveBash, LiveTaskPhase,
         };
         use jeikcode_kernel::tool::{ProgressSink, TaskKind};
         use std::collections::VecDeque;
@@ -2494,6 +2494,7 @@ mod tests {
                 progress: ProgressSink::default(),
                 ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
                 terminal_tx: new_terminal_channel(),
+                log_rev_tx: new_log_rev_channel(),
                 stdout_log_pending: std::sync::Mutex::new(String::new()),
                 stderr_log_pending: std::sync::Mutex::new(String::new()),
             })

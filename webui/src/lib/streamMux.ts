@@ -51,8 +51,45 @@ let wsConsecutiveEmptyCloses = 0;
 let wsFallbackUntil = 0;
 let currentGetToken: () => string = () => '';
 
+export interface TaskLogPushFrame {
+  channel: 'task_log';
+  session_id: string;
+  task_id: string;
+  data?: {
+    task_id: string;
+    session_id: string;
+    log_path: string;
+    lines: string[];
+    total_lines: number;
+    next_after_line: number;
+    running: boolean;
+    input_owner?: 'agent' | 'user';
+    owner_epoch?: number;
+  };
+  code?: 'log_cleaned' | 'task_not_found';
+  log_path?: string;
+  ended?: boolean;
+  reason?: string;
+}
+
+type TaskLogSubscriber = {
+  key: string;
+  sessionId: string;
+  taskId: string;
+  afterLine: number;
+  onFrame: (frame: TaskLogPushFrame) => void;
+  onDrop: (err?: Error) => void;
+  subscribedOnWire: boolean;
+  settled: boolean;
+};
+
 const globalSubs = new Set<GlobalSubscriber>();
 const chatWatchers = new Map<string, ChatWatcher>();
+const taskLogSubs = new Map<string, TaskLogSubscriber>();
+
+function taskLogSubKey(sessionId: string, taskId: string): string {
+  return `${sessionId}\0${taskId}`;
+}
 
 const WS_HEARTBEAT_MS = 20_000;
 const WS_IDLE_TIMEOUT_MS = 30_000;
@@ -121,6 +158,19 @@ function syncWatcherOnWire(watcher: ChatWatcher) {
   }
 }
 
+function syncTaskLogSubOnWire(sub: TaskLogSubscriber) {
+  if (sub.settled || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!sub.subscribedOnWire) {
+    const sent = sendWsCmd({
+      op: 'subscribe_task_log',
+      session_id: sub.sessionId,
+      task_id: sub.taskId,
+      after_line: sub.afterLine,
+    });
+    if (sent) sub.subscribedOnWire = true;
+  }
+}
+
 function syncAllWatchersVisibility() {
   for (const watcher of chatWatchers.values()) {
     syncWatcherOnWire(watcher);
@@ -175,13 +225,14 @@ function forceResetMuxSocket(reason: string, errName?: string) {
   wsConnectStartedAt = 0;
   detachAndCloseSocket(stale, 4000, reason);
   settleAllWatchersWithDrop(reason);
+  settleAllTaskLogSubsWithDrop(reason, errName);
   const err = new Error(reason);
   if (errName) err.name = errName;
   notifyGlobalDrop(err);
 }
 
 function closeWsIfIdle() {
-  if (globalSubs.size === 0 && chatWatchers.size === 0 && ws) {
+  if (globalSubs.size === 0 && chatWatchers.size === 0 && taskLogSubs.size === 0 && ws) {
     stopWsTimers();
     const closing = ws;
     ws = null;
@@ -252,6 +303,17 @@ function settleAllWatchersWithDrop(reason: string) {
     } else {
       watcher.onReject(err);
     }
+  }
+}
+
+function settleAllTaskLogSubsWithDrop(reason: string, errName?: string) {
+  const err = new Error(reason);
+  if (errName) err.name = errName;
+  for (const [key, sub] of [...taskLogSubs.entries()]) {
+    taskLogSubs.delete(key);
+    if (sub.settled) continue;
+    sub.settled = true;
+    sub.onDrop(err);
   }
 }
 
@@ -335,6 +397,10 @@ function ensureMuxSocket(getToken: () => string): boolean {
       watcher.subscribedOnWire = false;
       syncWatcherOnWire(watcher);
     }
+    for (const sub of taskLogSubs.values()) {
+      sub.subscribedOnWire = false;
+      syncTaskLogSubOnWire(sub);
+    }
 
     if (wsPingTimer !== null) clearInterval(wsPingTimer);
     if (wsWatchdogTimer !== null) clearInterval(wsWatchdogTimer);
@@ -364,6 +430,10 @@ function ensureMuxSocket(getToken: () => string): boolean {
       channel?: string;
       event?: unknown;
       session_id?: string;
+      task_id?: string;
+      data?: TaskLogPushFrame['data'];
+      code?: TaskLogPushFrame['code'];
+      log_path?: string;
       ended?: boolean;
       reason?: string;
       error?: string;
@@ -382,6 +452,24 @@ function ensureMuxSocket(getToken: () => string): boolean {
         try {
           sub.onEvent(ev);
         } catch {}
+      }
+      return;
+    }
+
+    if (parsed.channel === 'task_log' && parsed.session_id && parsed.task_id) {
+      const key = taskLogSubKey(parsed.session_id, parsed.task_id);
+      const sub = taskLogSubs.get(key);
+      if (!sub || sub.settled) return;
+      if (parsed.data && typeof parsed.data.next_after_line === 'number') {
+        sub.afterLine = Math.max(sub.afterLine, parsed.data.next_after_line);
+      }
+      try {
+        sub.onFrame(parsed as TaskLogPushFrame);
+      } catch {}
+      if (parsed.ended) {
+        taskLogSubs.delete(key);
+        sub.settled = true;
+        closeWsIfIdle();
       }
       return;
     }
@@ -453,6 +541,7 @@ function ensureMuxSocket(getToken: () => string): boolean {
       const fallbackErr = new Error('ws_mux_unavailable');
       fallbackErr.name = 'MuxUnavailableError';
       settleAllWatchersWithDrop('ws_mux_unavailable');
+      settleAllTaskLogSubsWithDrop('ws_mux_unavailable', 'MuxUnavailableError');
       notifyGlobalDrop(fallbackErr);
       return;
     }
@@ -463,10 +552,75 @@ function ensureMuxSocket(getToken: () => string): boolean {
       }
     }
     settleAllWatchersWithDrop('ws_mux_closed');
+    settleAllTaskLogSubsWithDrop('ws_mux_closed');
     notifyGlobalDrop(new Error('ws_mux_closed'));
   };
 
   return true;
+}
+
+/**
+ * 通过复用 WebSocket 按 `(session_id, task_id)` 严格隔离订阅后台任务日志推送。
+ * 返回取消订阅函数；WS 不可用时立即调用 `onDrop(MuxUnavailableError)`。
+ */
+export function muxSubscribeTaskLog(
+  getToken: () => string,
+  opts: {
+    sessionId: string;
+    taskId: string;
+    afterLine: number;
+    onFrame: (frame: TaskLogPushFrame) => void;
+    onDrop: (err?: Error) => void;
+  },
+): () => void {
+  const key = taskLogSubKey(opts.sessionId, opts.taskId);
+  const existing = taskLogSubs.get(key);
+  if (existing && !existing.settled) {
+    existing.settled = true;
+    taskLogSubs.delete(key);
+    sendWsCmd({
+      op: 'unsubscribe_task_log',
+      session_id: existing.sessionId,
+      task_id: existing.taskId,
+    });
+  }
+  const sub: TaskLogSubscriber = {
+    key,
+    sessionId: opts.sessionId,
+    taskId: opts.taskId,
+    afterLine: Math.max(0, opts.afterLine),
+    onFrame: opts.onFrame,
+    onDrop: opts.onDrop,
+    subscribedOnWire: false,
+    settled: false,
+  };
+  taskLogSubs.set(key, sub);
+  if (!ensureMuxSocket(getToken)) {
+    taskLogSubs.delete(key);
+    sub.settled = true;
+    const err = new Error('ws_mux_unavailable');
+    err.name = 'MuxUnavailableError';
+    queueMicrotask(() => opts.onDrop(err));
+    return () => {};
+  }
+  if (ws && ws.readyState === WebSocket.OPEN && !wsConnecting) {
+    syncTaskLogSubOnWire(sub);
+  }
+  return () => {
+    const current = taskLogSubs.get(key);
+    if (current === sub) {
+      taskLogSubs.delete(key);
+      if (current.subscribedOnWire) {
+        sendWsCmd({
+          op: 'unsubscribe_task_log',
+          session_id: current.sessionId,
+          task_id: current.taskId,
+        });
+      }
+      closeWsIfIdle();
+    }
+    sub.settled = true;
+  };
 }
 
 /** 仅供单元测试重置模块级连接状态。 */

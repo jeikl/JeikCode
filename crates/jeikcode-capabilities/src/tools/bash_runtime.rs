@@ -63,6 +63,11 @@ pub fn new_terminal_channel() -> watch::Sender<Option<TaskTerminalOutcome>> {
     watch::channel(None::<TaskTerminalOutcome>).0
 }
 
+/// 构建 per-task 日志/状态修订号通道（`watch<u64>` 天然合并高频输出且不丢变更）。
+pub fn new_log_rev_channel() -> watch::Sender<u64> {
+    watch::channel(0u64).0
+}
+
 /// Which child stream a decoded log chunk came from. Used to keep partial
 /// lines separate so `total_lines_emitted` counts complete lines only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +100,8 @@ pub struct LiveBash {
     pub ring_buffer: Arc<Mutex<VecDeque<String>>>,
     /// 任务真实收口时写入终态；`task_ctl` 订阅该通道同步确认停止。
     pub terminal_tx: watch::Sender<Option<TaskTerminalOutcome>>,
+    /// 任务输出、阶段或输入归属变化时递增；供 WebUI `/stream/ws` 与 TUI `TasksModal` 事件驱动刷新。
+    pub log_rev_tx: watch::Sender<u64>,
     /// 半行缓冲：Chunk 解码可能把一行拆成多个片段，只有凑到 `\n` 才落一条
     /// 完整逻辑行，避免增量行数与区间虚高。
     pub stdout_log_pending: Mutex<String>,
@@ -128,6 +135,20 @@ impl LiveBash {
             reason,
             duration_secs,
         }));
+        self.bump_log_rev();
+    }
+
+    pub fn bump_log_rev(&self) {
+        self.log_rev_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    pub fn subscribe_log_rev(&self) -> watch::Receiver<u64> {
+        self.log_rev_tx.subscribe()
+    }
+
+    pub fn current_log_rev(&self) -> u64 {
+        *self.log_rev_tx.borrow()
     }
 
     pub fn current_phase(&self) -> LiveTaskPhase {
@@ -155,17 +176,25 @@ impl LiveBash {
         if promoted && !self.session_id.trim().is_empty() {
             notify_tasks_changed(&self.session_id);
         }
+        if promoted {
+            self.bump_log_rev();
+        }
     }
 
     /// 原子认领退出排空资格：首个调用方返回 `true`，后续重复进入返回 `false`。
     pub fn mark_draining_exit(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*phase, LiveTaskPhase::DrainingExit) {
+        let marked = if matches!(*phase, LiveTaskPhase::DrainingExit) {
             false
         } else {
             *phase = LiveTaskPhase::DrainingExit;
             true
+        };
+        drop(phase);
+        if marked {
+            self.bump_log_rev();
         }
+        marked
     }
 
     pub fn log_path(&self) -> Option<String> {
@@ -182,6 +211,8 @@ impl LiveBash {
             g.pop_front();
         }
         g.push_back(line.to_string());
+        drop(g);
+        self.bump_log_rev();
     }
 
     /// Feed a decoded output chunk into the logical-line splitter. Only complete
@@ -1140,6 +1171,33 @@ pub struct LivePtyOutputSnapshot {
     pub input_owner: Option<String>,
     pub owner_epoch: u64,
     pub output_tail_for_mask: String,
+    pub log_rev: u64,
+}
+
+/// 轻量变更签名 `(log_rev, owner_epoch, running, input_owner)`，供 TUI 在无变化时跳过重读与分行。
+pub fn live_task_signature(task_id: &str) -> Option<(u64, u64, bool, Option<String>)> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let found = find_session_runtime_owning_task(target);
+    let pty = crate::tools::bash_pty::lookup(target);
+    let (running, kind, log_rev) = match found {
+        Some((_sid, _state, live)) => (true, live.background_kind(), live.current_log_rev()),
+        None => (false, None, 0),
+    };
+    if !running && pty.is_none() {
+        return None;
+    }
+    let input_owner = pty.as_ref().map(|session| {
+        if kind == Some(TaskKind::UserHandoff) || session.user_input_takeover() {
+            "user".to_string()
+        } else {
+            "agent".to_string()
+        }
+    });
+    let owner_epoch = pty.as_ref().map_or(0, |session| session.owner_epoch());
+    Some((log_rev, owner_epoch, running, input_owner))
 }
 
 /// Read live output directly from `PtySession::output_since` when available,
@@ -1151,9 +1209,14 @@ pub fn read_live_pty_output(task_id: &str, max_bytes: usize) -> Option<LivePtyOu
     }
     let found = find_session_runtime_owning_task(target);
     let pty = crate::tools::bash_pty::lookup(target);
-    let (running, kind, log_path) = match found {
-        Some((_sid, _state, live)) => (true, live.background_kind(), live.log_path()),
-        None => (false, None, None),
+    let (running, kind, log_path, log_rev) = match found {
+        Some((_sid, _state, live)) => (
+            true,
+            live.background_kind(),
+            live.log_path(),
+            live.current_log_rev(),
+        ),
+        None => (false, None, None, 0),
     };
     let input_owner = pty.as_ref().map(|session| {
         if kind == Some(TaskKind::UserHandoff) || session.user_input_takeover() {
@@ -1191,6 +1254,7 @@ pub fn read_live_pty_output(task_id: &str, max_bytes: usize) -> Option<LivePtyOu
         input_owner,
         owner_epoch,
         output_tail_for_mask: tail_for_mask,
+        log_rev,
     })
 }
 
@@ -1284,6 +1348,7 @@ pub fn set_user_input_takeover_for_runtime(
         coord.set_pty_input_owner(target, user_owned);
     }
     if changed {
+        live.bump_log_rev();
         let sid = if !live.session_id.trim().is_empty() {
             Some(live.session_id.clone())
         } else {
@@ -1764,6 +1829,7 @@ mod tests {
             progress: ProgressSink::default(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
         })
     }
 

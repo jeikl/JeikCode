@@ -546,7 +546,9 @@ mod tests {
     #[test]
     #[cfg(feature = "tools")]
     fn reminder_state_is_runtime_scoped_for_active_tasks() {
-        use crate::tools::bash_runtime::{new_terminal_channel, LiveBash, LiveTaskPhase};
+        use crate::tools::bash_runtime::{
+            new_log_rev_channel, new_terminal_channel, LiveBash, LiveTaskPhase,
+        };
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
         let a = Arc::new(BashRuntimeState::new());
@@ -570,6 +572,7 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
             stdout_log_pending: std::sync::Mutex::new(String::new()),
             stderr_log_pending: std::sync::Mutex::new(String::new()),
         });
@@ -596,7 +599,9 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "tools")]
     async fn turn_start_appends_back_process_even_with_existing_date_and_skips_synthetic_wakeup() {
-        use crate::tools::bash_runtime::{new_terminal_channel, LiveBash, LiveTaskPhase};
+        use crate::tools::bash_runtime::{
+            new_log_rev_channel, new_terminal_channel, LiveBash, LiveTaskPhase,
+        };
         use jeikcode_kernel::task_coordinator::{SystemEventKind, SystemEventMeta};
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
@@ -622,6 +627,7 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             terminal_tx: new_terminal_channel(),
+            log_rev_tx: new_log_rev_channel(),
             stdout_log_pending: std::sync::Mutex::new(String::new()),
             stderr_log_pending: std::sync::Mutex::new(String::new()),
         });

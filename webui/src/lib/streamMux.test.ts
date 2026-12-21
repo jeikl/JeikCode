@@ -3,9 +3,11 @@ import { afterEach, beforeEach, test } from 'node:test';
 import {
   isMuxChatWatcherSubscribed,
   isMuxFallbackActive,
+  muxSubscribeTaskLog,
   muxWatchChatSession,
   probeMuxOnWakeup,
   resetStreamMuxForTest,
+  type TaskLogPushFrame,
 } from './streamMux.ts';
 
 class MockWebSocket {
@@ -228,4 +230,70 @@ test('connecting stall timeout and repeated empty closes trigger SSE fallback co
     await assert.rejects(attempt, /ws_mux_closed/);
   }
   assert.equal(isMuxFallbackActive(), true);
+});
+
+test('muxSubscribeTaskLog isolates subscriptions by session and task and unsubscribes cleanly', () => {
+  const framesA: TaskLogPushFrame[] = [];
+  const framesB: TaskLogPushFrame[] = [];
+  const drops: Array<string | undefined> = [];
+
+  const unsubA = muxSubscribeTaskLog(() => '', {
+    sessionId: 'sess-a',
+    taskId: 'job_1',
+    afterLine: 0,
+    onFrame: (f) => framesA.push(f),
+    onDrop: (err) => drops.push(err?.message),
+  });
+  const unsubB = muxSubscribeTaskLog(() => '', {
+    sessionId: 'sess-b',
+    taskId: 'job_1',
+    afterLine: 5,
+    onFrame: (f) => framesB.push(f),
+    onDrop: (err) => drops.push(err?.message),
+  });
+
+  const sock = MockWebSocket.instances[0]!;
+  sock.openFromServer();
+  assert.equal(
+    sock.sent.some((raw) => raw.includes('"op":"subscribe_task_log"') && raw.includes('"session_id":"sess-a"') && raw.includes('"task_id":"job_1"')),
+    true,
+  );
+  assert.equal(
+    sock.sent.some((raw) => raw.includes('"op":"subscribe_task_log"') && raw.includes('"session_id":"sess-b"') && raw.includes('"after_line":5')),
+    true,
+  );
+
+  sock.emitJson({
+    channel: 'task_log',
+    session_id: 'sess-a',
+    task_id: 'job_1',
+    data: {
+      lines: ['>>> '],
+      next_after_line: 1,
+      total_lines: 1,
+      running: true,
+      log_path: '',
+      truncated: false,
+      input_owner: 'user',
+      owner_epoch: 1,
+    },
+  });
+  assert.equal(framesA.length, 1);
+  assert.equal(framesB.length, 0);
+
+  unsubA();
+  assert.equal(
+    sock.sent.some((raw) => raw.includes('"op":"unsubscribe_task_log"') && raw.includes('"session_id":"sess-a"') && raw.includes('"task_id":"job_1"')),
+    true,
+  );
+
+  sock.emitJson({
+    channel: 'task_log',
+    session_id: 'sess-b',
+    task_id: 'job_1',
+    ended: true,
+  });
+  assert.equal(framesB.length, 1);
+  assert.deepEqual(drops, []);
+  unsubB();
 });

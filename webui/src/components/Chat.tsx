@@ -2568,7 +2568,7 @@ export function Chat({
       return next;
     });
     try {
-      await killSessionTask(taskId);
+      await killSessionTask(taskId, activeIdRef.current ?? sessionId ?? undefined);
       await refreshSessionTasks(activeIdRef.current ?? sessionId);
     } catch (err) {
       showToast(err instanceof Error && err.message ? err.message : t('common.error'), 'error');
