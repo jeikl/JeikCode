@@ -338,11 +338,8 @@ function buildReleaseSection({ root, tag, day, commits }) {
 
     const hasChinese = /[\u4e00-\u9fa5]/.test(changelogDetail);
     if (hasChinese) {
-      // 当前 CHANGELOG 章节主要为中文，尝试从 README.en.md 或 README.md 提取对应的英文段落
-      let enDetail = extractSectionFromMarkdown(path.join(root, 'README.en.md'), tag);
-      if (!enDetail) {
-        enDetail = extractSectionFromMarkdown(path.join(root, 'README.md'), tag);
-      }
+      // 当前 CHANGELOG 章节主要为中文，尝试从英文 README.md 提取对应的英文段落
+      const enDetail = extractSectionFromMarkdown(path.join(root, 'README.md'), tag);
       if (enDetail) {
         return `## ${tag} (${day})\n\n${enDetail}\n\n---\n\n${changelogDetail}`;
       }

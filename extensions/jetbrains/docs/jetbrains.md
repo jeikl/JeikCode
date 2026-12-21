@@ -111,7 +111,6 @@ Use `JeikCode: Open Changes` to inspect project changes that JeikCode can use du
 - If the daemon fails to start, configure a daemon binary path or install JeikCode separately.
 - If provider requests fail, verify the provider type, model, base URL, and API key.
 - If context is missing, check the context level and selected-text context settings.
-- If telemetry should be disabled, set `JEIKCODE_TELEMETRY=0`, `DO_NOT_TRACK=1`, or run `jeikcode telemetry disable`.
 
 ## Support
 

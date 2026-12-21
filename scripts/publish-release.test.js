@@ -149,14 +149,14 @@ test('buildReleaseSection preserves English block, separator, and Chinese block 
   assert.match(parts1[0], /Upstream HTTP\/2/);
   assert.match(parts1[1], /上游 HTTP\/2 协议/);
 
-  // 场景 2：CHANGELOG 只有中文，而 README.en.md 提供英文段落，自动组合为双语分段
+  // 场景 2：CHANGELOG 只有中文，而 README.md 提供英文段落，自动组合为双语分段
   const zhOnlyTag = 'v7.1.51';
   fs.appendFileSync(
     path.join(root, 'CHANGELOG.md'),
     `\n## ${zhOnlyTag} (2026-10-04)\n\n- **[桌面模型] 纯中文日志**: 修复空响应。\n`,
   );
   fs.writeFileSync(
-    path.join(root, 'README.en.md'),
+    path.join(root, 'README.md'),
     `# Readme\n\n### ${zhOnlyTag} (2026-10-04)\n\n- **[Desktop Models] Pure English notes**: Fix empty response.\n`,
   );
 
