@@ -125,14 +125,6 @@ export function shellModeParamsFromArgsObject(args: Record<string, unknown>): st
   if (runMode) out.push(`run_mode=${runMode}`);
   const shell = typeof args.shell === 'string' ? args.shell.trim() : '';
   if (shell && shell !== 'default') out.push(`shell=${shell}`);
-  const settle = args.settle_secs;
-  if (
-    typeof settle === 'number' &&
-    Number.isFinite(settle) &&
-    (runMode === 'service' || runMode === 'handoff')
-  ) {
-    out.push(`settle_secs=${settle}`);
-  }
   return out;
 }
 
@@ -1030,7 +1022,6 @@ const KEY_RANK: Record<string, number> = {
   shell: 30,
   run_mode: 31,
   background: 31,
-  settle_secs: 32,
   task_id: 33,
   reason: 34,
   mode: 35,

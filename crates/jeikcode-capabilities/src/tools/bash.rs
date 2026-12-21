@@ -75,6 +75,8 @@ pub const BashTool: BashTool = BashTool {
 const MAX_STREAM_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 /// 默认前台转后台阈值（秒）；实际生效值来自 `[tools.bash] wakeup_ladder_secs[0]`。
 const FOREGROUND_PROMOTE_SECS: u64 = 20;
+/// service / handoff / pty 启动观察窗口（秒）。
+const STARTUP_OBSERVATION_SECS: u64 = 3;
 
 #[inline]
 fn extend_capped(cap: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
@@ -146,8 +148,6 @@ struct Args {
     /// `background`; the canonical schema only advertises `run_mode`.
     #[serde(default)]
     background: Option<bool>,
-    #[serde(default = "default_settle_secs")]
-    settle_secs: Option<u64>,
     /// Legacy hidden field: old callers may still send `pty=true`; canonical
     /// schema exposes `run_mode="pty"` instead.
     #[serde(default)]
@@ -202,10 +202,6 @@ impl Args {
 
 fn parse_args(args: &str) -> Result<Args, serde_json::Error> {
     serde_json::from_str(args)
-}
-
-fn default_settle_secs() -> Option<u64> {
-    Some(3)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -272,11 +268,6 @@ impl Tool for BashTool {
                     "enum": ["one_shot", "service", "handoff", "pty"],
                     "default": "one_shot",
                     "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': long-lived agent-owned processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input for interaction; can be automatically taken over by you or receive input from the user."
-                },
-                "settle_secs": {
-                    "type": "integer",
-                    "default": 3,
-                    "description": "Startup observation window in seconds, used only with run_mode=\"service\", \"handoff\" or \"pty\" (default 3)."
                 },
                 "summary": {
                     "type": "string",
@@ -503,7 +494,7 @@ impl Tool for BashTool {
                 spawn_kind,
                 effective_command.clone(),
                 effective_cwd.clone(),
-                a.settle_secs.unwrap_or(3),
+                STARTUP_OBSERVATION_SECS,
                 builder,
                 ctx,
                 self.current_context_window(),
@@ -709,11 +700,11 @@ impl Tool for BashTool {
         };
 
         if is_service && !runtime.is_child_isolated() {
-            let settle_secs = a.settle_secs.unwrap_or(3).max(1);
-            let settle_deadline = Instant::now() + Duration::from_secs(settle_secs);
+            let observation_secs = STARTUP_OBSERVATION_SECS.max(1);
+            let observation_deadline = Instant::now() + Duration::from_secs(observation_secs);
             let mut startup_observation_cancelled = false;
 
-            while Instant::now() < settle_deadline {
+            while Instant::now() < observation_deadline {
                 tokio::select! {
                     biased;
                     _ = ctx.cancel.cancelled() => {
@@ -831,7 +822,7 @@ impl Tool for BashTool {
                             Err(_) => stderr_done = true,
                         }
                     }
-                    _ = tokio::time::sleep(settle_deadline.saturating_duration_since(Instant::now())) => {
+                    _ = tokio::time::sleep(observation_deadline.saturating_duration_since(Instant::now())) => {
                         break;
                     }
                 }
@@ -1891,7 +1882,7 @@ async fn launch_pty_background(
     task_kind: TaskKind,
     command: String,
     cwd: std::path::PathBuf,
-    settle_secs: u64,
+    startup_observation_secs: u64,
     builder: portable_pty::CommandBuilder,
     ctx: &ToolContext,
     context_window: u32,
@@ -1989,8 +1980,8 @@ async fn launch_pty_background(
         bg_writer,
     );
 
-    let settle = Duration::from_secs(settle_secs.min(10));
-    let deadline = Instant::now() + settle;
+    let startup_observation = Duration::from_secs(startup_observation_secs.min(10));
+    let deadline = Instant::now() + startup_observation;
     while Instant::now() < deadline && !session.is_closed() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -7879,10 +7870,6 @@ mod tests {
             props.get("pty").is_none(),
             "pty must be expressed as run_mode=\"pty\", not a boolean property"
         );
-        assert!(
-            props.get("settle_secs").is_some(),
-            "must advertise settle_secs parameter"
-        );
     }
 
     #[test]
@@ -7951,7 +7938,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_command_background_fast_failure_in_settle_period() {
+    async fn run_command_background_fast_failure_during_startup_observation() {
         let tool = BashTool;
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
@@ -7960,19 +7947,17 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         };
-        // exit 42 fails during settle period
+        // exit 42 fails during startup observation
         let args = if cfg!(windows) {
             serde_json::json!({
                 "command": "cmd /c exit 42",
                 "shell": "cmd",
-                "run_mode": "service",
-                "settle_secs": 1
+                "run_mode": "service"
             })
         } else {
             serde_json::json!({
                 "command": "exit 42",
-                "run_mode": "service",
-                "settle_secs": 1
+                "run_mode": "service"
             })
         }
         .to_string();
@@ -8031,9 +8016,8 @@ mod tests {
         };
         let python = if cfg!(windows) { "python" } else { "python3" };
         let args = serde_json::json!({
-            "command": format!("{python} -u -c \"import time; print('pty-integration-ok', flush=True); time.sleep(2)\""),
-            "run_mode": "pty",
-            "settle_secs": 1
+            "command": format!("{python} -u -c \"import time; print('pty-integration-ok', flush=True); time.sleep(6)\""),
+            "run_mode": "pty"
         })
         .to_string();
         let res = tool.execute(&args, &ctx).await;
@@ -8101,8 +8085,7 @@ mod tests {
         };
         let args = serde_json::json!({
             "command": "powershell -NoProfile -Command '$p = Start-Process -FilePath powershell.exe -ArgumentList \"-NoProfile\",\"-Command\",\"Start-Sleep 30\" -WindowStyle Hidden -PassThru; Write-Output $p.Id'",
-            "run_mode": "one_shot",
-            "settle_secs": 1
+            "run_mode": "one_shot"
         })
         .to_string();
         let res = tool.execute(&args, &ctx).await;
@@ -8142,8 +8125,7 @@ mod tests {
         let python = if cfg!(windows) { "python" } else { "python3" };
         let args = serde_json::json!({
             "command": format!("{python} -i -q"),
-            "run_mode": "pty",
-            "settle_secs": 0
+            "run_mode": "pty"
         })
         .to_string();
         let res = tool.execute(&args, &ctx).await;
@@ -8226,8 +8208,7 @@ mod tests {
         };
         let args = serde_json::json!({
             "command": "node pty-simulation.js",
-            "run_mode": "pty",
-            "settle_secs": 1
+            "run_mode": "pty"
         })
         .to_string();
         let res = tool.execute(&args, &ctx).await;
@@ -8308,7 +8289,7 @@ mod tests {
             progress: jeikcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         };
-        // Sleep command stays alive past 1s settle window
+        // Sleep command stays alive past the startup observation window
         let cmd = if cfg!(target_os = "windows") {
             "powershell -Command Start-Sleep -Seconds 10"
         } else {
@@ -8316,15 +8297,14 @@ mod tests {
         };
         let args = serde_json::json!({
             "command": cmd,
-            "run_mode": "service",
-            "settle_secs": 1
+            "run_mode": "service"
         })
         .to_string();
 
         let res = tool.execute(&args, &ctx).await;
         assert!(
             !res.is_error,
-            "must succeed past settle window: {:?}",
+            "must succeed past startup observation window: {:?}",
             res.content
         );
         assert!(
@@ -8417,8 +8397,7 @@ mod tests {
         };
         let args = serde_json::json!({
             "command": cmd,
-            "run_mode": "service",
-            "settle_secs": 5
+            "run_mode": "service"
         })
         .to_string();
 
@@ -9740,8 +9719,7 @@ mod tests {
             .execute(
                 &serde_json::json!({
                     "command": cmd,
-                    "run_mode": "service",
-                    "settle_secs": 1
+                    "run_mode": "service"
                 })
                 .to_string(),
                 &ctx(d.path()),

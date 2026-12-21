@@ -188,7 +188,6 @@ test('bash compact display shows lifecycle params beside the summary', () => {
       command: 'ls -la',
       run_mode: 'handoff',
       pty: true,
-      settle_secs: 3,
     }),
   );
   assert.deepEqual(display.description, [
@@ -200,8 +199,6 @@ test('bash compact display shows lifecycle params beside the summary', () => {
     { text: 'pty=true', tone: 'meta' },
     { text: ' ', tone: 'punct' },
     { text: 'run_mode=handoff', tone: 'meta' },
-    { text: ' ', tone: 'punct' },
-    { text: 'settle_secs=3', tone: 'meta' },
   ]);
 });
 

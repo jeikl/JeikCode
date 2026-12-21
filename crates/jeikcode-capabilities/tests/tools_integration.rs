@@ -492,7 +492,7 @@ async fn background_report_carries_actionable_pids_and_the_recipe_kills() {
 
     let out = bash
         .execute(
-            r#"{"command":"sleep 30","run_mode":"service","settle_secs":2,"summary":"service probe"}"#,
+            r#"{"command":"sleep 30","run_mode":"service","summary":"service probe"}"#,
             &ctx,
         )
         .await;

@@ -102,7 +102,6 @@ CLI / TUI / daemon / WebUI / ACP
 其他参数：
 
 - `shell`：`default`（POSIX bash / Git Bash）、`powershell`（Windows 原生 PowerShell）、`cmd`（仅 Windows）。
-- `settle_secs`：`service` / `handoff` / `pty` 的启动观察窗口，默认 `3` 秒。
 - Bash 工具不暴露单次调用 `timeout` 参数，硬上限来自 `[tools.bash] max_timeout_secs`。
 
 ### 3.2 配置默认值
@@ -568,7 +567,6 @@ paused_remaining = 用户接管暂停时保存的剩余时间
 | `[tools.bash] max_timeout_secs` | `3600` | 前台/后台命令硬上限；看板与预警动态读取实际 `hard_limit_secs` |
 | `[tools.bash] wakeup_ladder_secs` | `[60, 120, 240]` | `[转后台阈值, 首次巡检, 封顶巡检]`，归一化 `1..=270` 非递减 |
 | `[tools.bash] pty_pulse_interval_secs` | `30` | `5..=240`，agent-owned PTY 基础巡视间隔 |
-| `settle_secs` | `3` | `service` / `handoff` / `pty` 启动观察窗口 |
 | `run_mode` 默认 | `one_shot` | 公开枚举 `one_shot` / `service` / `handoff` / `pty` |
 | PTY 退避上限 | `240s` | 无增量按 base 递增，封顶 240s；真实活动重置 base |
 | `TaskLedger` 闭合尾日志 | `2048` 字节 | `MAX_CLOSED_TAIL_BYTES` |
