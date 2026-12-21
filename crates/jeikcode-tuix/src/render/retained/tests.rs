@@ -7032,6 +7032,67 @@ fn retained_middle_grow_then_shrink_leaves_no_ghost_rule() {
     );
 }
 
+#[test]
+fn batch_child_tool_names_use_tool_accent_color() {
+    use crate::render::ToolGroupChild;
+    let (mut r, buf) = new_capturing(100, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(100, 24);
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "batch-color".into(),
+        header: "● Running 2 edit calls".into(),
+        children: vec![
+            ToolGroupChild {
+                call_id: "c1".into(),
+                text: "  └ Edit(updateMirrors.ts) (+2 -2)".into(),
+            },
+            ToolGroupChild {
+                call_id: "c2".into(),
+                text: "  └ Bash echo hi".into(),
+            },
+        ],
+    });
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status: status_basic(),
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let expected = role(r.caps, Role::ToolName);
+    for (needle, name) in [("Edit(", "Edit"), ("Bash echo", "Bash")] {
+        let row = (0..24)
+            .find(|row| vterm.row_text(*row).contains(needle))
+            .unwrap_or_else(|| panic!("missing child row {needle}:\n{}", vterm.dump()));
+        let col = vterm.row_text(row).find(name).expect("name column");
+        assert_eq!(
+            vterm.cell_at(row, col).fg,
+            expected,
+            "{name} child tool name must use Role::ToolName blue: {}",
+            vterm.dump()
+        );
+    }
+    // Deferred Edit children settle through ToolGroupChildUpdate; keep the
+    // accent-blue name after the in-place rewrite too.
+    r.render(UiLine::ToolGroupChildUpdate {
+        batch_id: "batch-color".into(),
+        call_id: "c1".into(),
+        new_text: "  └ Edit(updateMirrors.ts) (+3 -1)".into(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let row = (0..24)
+        .find(|row| {
+            vterm
+                .row_text(*row)
+                .contains("Edit(updateMirrors.ts) (+3 -1)")
+        })
+        .expect("updated edit child row");
+    let col = vterm.row_text(row).find("Edit").expect("name column");
+    assert_eq!(vterm.cell_at(row, col).fg, expected);
+}
+
 /// Live-group flow:
 /// 1. ToolGroupRender pushes header + 3 child rows
 /// 2. ToolGroupChildUpdate on the MIDDLE child rewrites that row

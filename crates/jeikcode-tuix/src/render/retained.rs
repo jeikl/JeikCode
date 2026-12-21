@@ -1121,6 +1121,29 @@ impl<W: Write + Send> Drop for RetainedRenderer<W> {
 /// and the children to col 4, breaking visual alignment with the
 /// rest of the body which lives at col 0 (user messages, single
 /// tool calls).
+/// Detect a leading `ToolName(...)` / `ToolName: ...` prefix in a tool
+/// summary so the tool name can carry the accent-blue `Role::ToolName` style.
+fn leading_tool_name_prefix(s: &str) -> Option<(&str, &str)> {
+    let paren = s.find('(');
+    let colon = s.find(": ");
+    let idx = match (paren, colon) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let name = &s[..idx];
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if name.len() > 32
+        || !first.is_ascii_uppercase()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some((name, &s[idx..]))
+}
+
 fn build_one_row(text: &str, style: &CellStyle, screen_w: u16, unicode: bool) -> Vec<Cell> {
     let avail = (screen_w as usize).saturating_sub(PAD_COL);
     // Downgrade decorative glyphs (`●` header, `└` child branches) on non-unicode terminals.

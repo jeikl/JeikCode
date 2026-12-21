@@ -728,6 +728,15 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 } else {
                     format!("✗ {}", safe)
                 };
+                // Leading `ToolName(...)` / `ToolName: ...` summaries (single
+                // tool results and any structured result line) get the same
+                // accent-blue tool-name styling as call headers. Bare file
+                // names (e.g. edit results) and ordinary output stay muted.
+                let tool_name_prefix = if success {
+                    leading_tool_name_prefix(&body_str)
+                } else {
+                    None
+                };
                 // This handler builds cells directly (bypassing push_body_text), so
                 // downgrade the `✗` prefix + any glyphs in the summary here.
                 let body_str = crate::glyph::downgrade_glyphs(&body_str, self.caps.unicode_symbols)
@@ -804,7 +813,19 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                         let mut row = Vec::new();
                         let prefix = if first_visual { leaf } else { "    " };
                         push_str_cells(&mut row, prefix, &prefix_style);
-                        push_str_cells(&mut row, &chunk, line_style);
+                        if line_idx == 0 && chunk_idx == 0 {
+                            if let Some((name, rest)) =
+                                tool_name_prefix.and_then(|_| leading_tool_name_prefix(&chunk))
+                            {
+                                let name_style = self.style_bold(Role::ToolName);
+                                push_str_cells(&mut row, name, &name_style);
+                                push_str_cells(&mut row, rest, line_style);
+                            } else {
+                                push_str_cells(&mut row, &chunk, line_style);
+                            }
+                        } else {
+                            push_str_cells(&mut row, &chunk, line_style);
+                        }
                         if line_idx == 0 && chunk_idx == 0 {
                             if let Some((added, removed)) = diff_stats {
                                 push_str_cells(&mut row, " (", &summary_style);
