@@ -2009,7 +2009,7 @@ async fn launch_pty_background(
          - If the command needs automated interactive input to continue, send:\n\
            `task_ctl(action=\"write_stdin\", task_id=\"{task_id}\", data=\"...\")`\n\
          - If the user needs to take over input manually, call:\n\
-           `wait({{\"hand_to_user\": true, \"task_id\": \"{task_id}\"}})`\n\n\
+           `wait({{\"pty_to_user\": true, \"task_id\": \"{task_id}\"}})`\n\n\
          {scheduling}\n\
          --------------------------------------------------------------------------------"
     );
@@ -8145,19 +8145,19 @@ mod tests {
             let wait_tool = crate::tools::wait::WaitTool::with_runtime_state(Arc::clone(&runtime));
             let handed = wait_tool
                 .execute(
-                    &serde_json::json!({"hand_to_user": true, "task_id": task_id}).to_string(),
+                    &serde_json::json!({"pty_to_user": true, "task_id": task_id}).to_string(),
                     &ctx,
                 )
                 .await;
             assert!(
                 !handed.is_error,
-                "wait hand_to_user failed: {}",
+                "wait pty_to_user failed: {}",
                 handed.content
             );
             let session = crate::tools::bash_pty::lookup(&task_id).expect("pty session");
             assert!(
                 session.user_input_takeover(),
-                "hand_to_user must switch PTY to user takeover"
+                "pty_to_user must switch PTY to user takeover"
             );
             tokio::time::sleep(Duration::from_millis(1900)).await;
             assert!(

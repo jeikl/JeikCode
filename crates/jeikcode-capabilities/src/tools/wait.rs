@@ -18,8 +18,18 @@ use super::{err, ok};
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WaitArgs {
-    #[serde(default)]
-    hand_to_user: bool,
+    /// Backward-compatible aliases for old transcripts/callers and
+    /// model-hallucinated field spellings; the canonical schema only
+    /// advertises `pty_to_user`.
+    #[serde(
+        default,
+        alias = "hand_to_user",
+        alias = "handoff_to_user",
+        alias = "handoffToUser",
+        alias = "handToUser",
+        alias = "ptyToUser"
+    )]
+    pty_to_user: bool,
     #[serde(default)]
     task_id: Option<String>,
 }
@@ -57,14 +67,14 @@ impl Tool for WaitTool {
         json!({
             "type": "object",
             "properties": {
-                "hand_to_user": {
+                "pty_to_user": {
                     "type": "boolean",
                     "default": false,
                     "description": "Whether to hand this PTY terminal's input to the user for this wait; effective only when run_mode=\"pty\". Omitted or false: keep input under your own control, suitable for automation or when the user explicitly asks you to handle everything. true: hand the specified PTY to the user for input, suitable when the user must enter keys/secrets, input cannot be provided through CLI, or the user explicitly asks to type it themselves."
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "Effective only when run_mode=\"pty\". When hand_to_user=true, specifies the PTY task ID to hand to the user; may be omitted when only one PTY terminal has been started or when no PTY terminal exists."
+                    "description": "Effective only when run_mode=\"pty\". When pty_to_user=true, specifies the PTY task ID to hand to the user; may be omitted when only one PTY terminal has been started or when no PTY terminal exists."
                 }
             },
             "additionalProperties": false
@@ -101,7 +111,7 @@ impl Tool for WaitTool {
             }
         };
         let runtime = self.runtime_state();
-        if parsed.hand_to_user {
+        if parsed.pty_to_user {
             let pty_tasks: Vec<String> = runtime
                 .active_background_tasks()
                 .into_iter()
@@ -126,7 +136,7 @@ impl Tool for WaitTool {
                     1 => Some(pty_tasks[0].clone()),
                     _ => {
                         return err(
-                            "wait: multiple PTY tasks are active; specify task_id for hand_to_user=true.",
+                            "wait: multiple PTY tasks are active; specify task_id for pty_to_user=true.",
                         )
                     }
                 }
@@ -201,13 +211,30 @@ mod tests {
     }
 
     #[test]
+    fn wait_args_accepts_legacy_and_hallucinated_pty_to_user_aliases() {
+        for raw in [
+            r#"{"hand_to_user":true}"#,
+            r#"{"handoff_to_user":true}"#,
+            r#"{"handoffToUser":true}"#,
+            r#"{"handToUser":true}"#,
+            r#"{"ptyToUser":true}"#,
+        ] {
+            let parsed: WaitArgs = serde_json::from_str(raw).expect("alias parse ok");
+            assert!(parsed.pty_to_user, "{raw} must normalize to pty_to_user");
+        }
+        let canonical: WaitArgs =
+            serde_json::from_str(r#"{"pty_to_user":true}"#).expect("canonical parse ok");
+        assert!(canonical.pty_to_user);
+    }
+
+    #[test]
     fn wait_schema_exposes_optional_pty_handoff_fields() {
         let tool = WaitTool::with_runtime_state(Arc::new(BashRuntimeState::new()));
         assert_eq!(tool.name(), "wait");
         let schema = tool.parameters_schema();
         assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"]["hand_to_user"]["type"], "boolean");
-        assert_eq!(schema["properties"]["hand_to_user"]["default"], false);
+        assert_eq!(schema["properties"]["pty_to_user"]["type"], "boolean");
+        assert_eq!(schema["properties"]["pty_to_user"]["default"], false);
         assert_eq!(schema["properties"]["task_id"]["type"], "string");
         assert_eq!(schema["additionalProperties"], false);
         assert!(tool.suspends_turn_on_success());

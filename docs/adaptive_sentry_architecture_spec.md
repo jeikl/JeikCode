@@ -329,15 +329,15 @@ paused_remaining = 用户接管暂停时保存的剩余时间
 
 实现：`crates/jeikcode-capabilities/src/tools/bash.rs`（PTY 监控）、`bash_pty.rs`、`wait.rs`、`bash_ctl.rs`，Daemon 接口与 WebUI/TUI 组件。
 
-### 6.1 输入归属与 `wait(hand_to_user)`
+### 6.1 输入归属与 `wait(pty_to_user)`
 
 - PTY 默认由 `agent` 接管输入。
 - 只有 Agent 通过 `wait` 工具可以主动把输入权交给用户：
   ```json
-  { "hand_to_user": true, "task_id": "job_xxxxxxxx" }
+  { "pty_to_user": true, "task_id": "job_xxxxxxxx" }
   ```
 - `wait` Schema：
-  - `hand_to_user`：boolean，默认 `false`；仅在 `run_mode="pty"` 生效；
+  - `pty_to_user`：boolean，默认 `false`；仅在 `run_mode="pty"` 生效；
   - `task_id`：string；省略时在当前会话只有一个 PTY（或没有 PTY）时可省略；多个 PTY 必须指定；
   - `wait` 同时是 terminal wave 工具，成功后挂起 Turn（`suspends_turn_on_success`）。
 - 后端 `POST /tasks/:id/input-owner` 不允许用户主动设置 `owner="user"`（返回 `403 user_takeover_requires_agent_handoff`），只允许在用户接管后释放回 `agent`。
@@ -581,7 +581,7 @@ paused_remaining = 用户接管暂停时保存的剩余时间
 1. **波次**：`run_command` / `wait` 永远位于整批末波次；非终端负数优先级按 `i64` 整体保序平移，不颠倒顺序、不因 `i32::MIN` 溢出；8 个工具 `priority` Schema 均 `minimum: 0`。
 2. **退出单发**：`claim_task_exit` 保证一次任务退出只生成一张终结事件；取消、超时、外部强杀与自然退出按四象限归因。
 3. **held turn**：`StopReason::Stopped` 存在 waitable/中断时自动进入 held；`held_epoch` 防过期脉冲回灌；用户停止清 held 但不杀后台/PTY。
-4. **PTY 归属**：只有 `wait(hand_to_user=true)` / 初始 legacy handoff 可切为 user；接管期间暂停巡视并保留剩余时间；只有接管期间用户输入触发的 `TaskUpdate` 才自动归还 agent；失焦/刷新/空切换不改变归属。
+4. **PTY 归属**：只有 `wait(pty_to_user=true)` / 初始 legacy handoff 可切为 user；接管期间暂停巡视并保留剩余时间；只有接管期间用户输入触发的 `TaskUpdate` 才自动归还 agent；失焦/刷新/空切换不改变归属。
 5. **PTY 退避**：无增量按 base 递增至 240s；真实输入/输出重置 base；仅 ownership 切换不重置；会话不在 held 时脉冲不主动唤醒，过期脉冲在下一轮次补采。
 6. **停止作用域**：Turn 级停止保留 `PromotedForeground` / `DetachedService` / PTY 与输入归属；仅 `SingleTask` / `AllSessionTasks` 可终止持久任务；Windows 先终止后代再收口 `TerminateJobObject`，保护 console host 以避免 PowerShell `0xc0000142`。
 7. **系统事件**：系统事件消息不伪造 tool call；`turn_id` 单调递增、`turn_root_message_id` 独立分组；`user-wrap.md`/热折叠不被系统事件破坏；`<back_process>` 仅剥离尾部块，正文示例不误伤。
