@@ -378,6 +378,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TokensModalHint => "↑/↓ scrollen · PgUp/PgDn blättern · Esc schließen".into(),
         Msg::WelcomeTipTokens => "Kontextnutzung anzeigen".into(),
         Msg::WelcomeTipCtrlT => "Denkintensität wechseln".into(),
+        Msg::WelcomeTipPageKeys => "Todo-Liste seitenweise scrollen".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Denkintensität".into(),
         Msg::InitCodeGraphTitle => "Codegraph aufbauen".into(),
         Msg::InitCodeGraphBody => "Bitte sicherstellen, dass das aktuelle Verzeichnis kein sehr großes Wurzelverzeichnis ist (/root, Laufwerkswurzel C: oder ein großes Verzeichnis mit vielen unabhängigen Projekten), sonst entstehen starke Störsignale und hohe Leistungskosten.".into(),

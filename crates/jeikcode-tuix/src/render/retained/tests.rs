@@ -13749,7 +13749,7 @@ fn welcome_wide_has_mascot_and_pinned_provider() {
 }
 
 #[test]
-fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
+fn welcome_wide_uses_multi_tip_columns_with_curated_recommendations() {
     let (mut r, _c) = new_counting(140, 40);
     r.caps.colors = true;
     r.caps.unicode_symbols = true;
@@ -13775,6 +13775,7 @@ fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
         "/sessions",
         "/language",
         "Ctrl+T",
+        "PageUp/Down",
     ] {
         assert!(
             joined.contains(cmd),
@@ -13789,6 +13790,10 @@ fn welcome_wide_uses_two_tip_columns_with_curated_recommendations() {
     assert!(
         provider_row.contains("/new"),
         "second tip column should share the /provider row at 140 cols: {provider_row:?}"
+    );
+    assert!(
+        provider_row.contains("PageUp/Down"),
+        "third tip column should share the /provider row at 140 cols: {provider_row:?}"
     );
     let models_row = rows
         .iter()

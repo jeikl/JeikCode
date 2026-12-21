@@ -378,6 +378,7 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TokensModalHint => "↑/↓ прокрутка · PgUp/PgDn страница · Esc закрыть".into(),
         Msg::WelcomeTipTokens => "Просмотр использования контекста".into(),
         Msg::WelcomeTipCtrlT => "Переключить интенсивность мышления".into(),
+        Msg::WelcomeTipPageKeys => "Листать список задач".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Глубина размышлений".into(),
         Msg::InitCodeGraphTitle => "Построение графа кода".into(),
         Msg::InitCodeGraphBody => "Убедитесь, что текущий каталог не является огромным корневым каталогом (/root, корень диска C: или большой каталог со множеством несвязанных проектов), иначе это вызовет сильную зашумленность и нагрузку.".into(),

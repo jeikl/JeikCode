@@ -45,6 +45,10 @@ pub const TIPS: &[Tip] = &[
         cmd: "Ctrl+T",
         desc: Msg::WelcomeTipCtrlT,
     },
+    Tip {
+        cmd: "PageUp/Down",
+        desc: Msg::WelcomeTipPageKeys,
+    },
 ];
 
 /// Fixed recommendation list — cached indices are kept for replay parity.
@@ -84,7 +88,8 @@ mod tests {
                 "/new",
                 "/sessions",
                 "/language",
-                "Ctrl+T"
+                "Ctrl+T",
+                "PageUp/Down"
             ]
         );
     }

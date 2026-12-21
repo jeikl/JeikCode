@@ -375,6 +375,7 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TokensModalHint => "↑/↓ défiler · PgUp/PgDn page · Esc fermer".into(),
         Msg::WelcomeTipTokens => "voir l'utilisation du contexte".into(),
         Msg::WelcomeTipCtrlT => "changer l'intensité de réflexion".into(),
+        Msg::WelcomeTipPageKeys => "feuilleter la liste todo".into(),
         Msg::ProviderPanelFieldReasoningEffort => "Intensité de réflexion".into(),
         Msg::InitCodeGraphTitle => "Construire le graphe de code".into(),
         Msg::InitCodeGraphBody => "Vérifiez que le dossier courant n'est pas un répertoire racine trop vaste (/root, racine du lecteur C: ou un grand dossier mêlant plusieurs projets sans rapport), sinon cela produira du bruit et une surcharge importante.".into(),

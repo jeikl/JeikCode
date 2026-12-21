@@ -1621,56 +1621,51 @@ impl<W: Write + Send> RetainedRenderer<W> {
             })
             .collect();
 
-        // Four recommendation rows fit next to the 6-row mascot; the rest reuse
-        // the empty space to the right as a second column (rows-per-column = 4).
+        // Four recommendation rows fit next to the 6-row mascot; extra tips
+        // flow into additional columns using the empty right-hand space.
         const TIPS_PER_COLUMN: usize = 4;
         const TIPS_COL_GAP: usize = 4;
-        let col1_tips = &tip_rows[..tip_rows.len().min(TIPS_PER_COLUMN)];
-        let col2_tips = if tip_rows.len() > TIPS_PER_COLUMN {
-            &tip_rows[TIPS_PER_COLUMN..]
-        } else {
-            &[][..]
-        };
-        let col1_w = col1_tips
-            .iter()
-            .map(|r| row_width(r))
-            .max()
-            .unwrap_or(0)
-            .max(row_width(&heading_row));
-        let col2_w = col2_tips.iter().map(|r| row_width(r)).max().unwrap_or(0);
+        let tip_columns: Vec<&[Vec<Cell>]> = tip_rows.chunks(TIPS_PER_COLUMN).collect();
 
         let mut single_col_block: Vec<Vec<Cell>> = Vec::with_capacity(tip_rows.len() + 1);
         single_col_block.push(heading_row.clone());
         single_col_block.extend(tip_rows.iter().cloned());
         let single_block_w = single_col_block.iter().map(&row_width).max().unwrap_or(0);
 
-        let mut two_col_block: Vec<Vec<Cell>> = Vec::new();
-        let two_block_w = if col2_tips.is_empty() {
-            usize::MAX
-        } else {
-            two_col_block.push(heading_row.clone());
-            let rows_n = col1_tips.len().max(col2_tips.len());
+        let build_multi_col_block = |cols: &[&[Vec<Cell>]]| -> (Vec<Vec<Cell>>, usize) {
+            let mut block = Vec::new();
+            block.push(heading_row.clone());
+            let col_widths: Vec<usize> = cols
+                .iter()
+                .map(|col| col.iter().map(&row_width).max().unwrap_or(0))
+                .collect();
+            let rows_n = cols.iter().map(|col| col.len()).max().unwrap_or(0);
             for i in 0..rows_n {
                 let mut row = Vec::new();
-                if let Some(left) = col1_tips.get(i) {
-                    row.extend(left.clone());
-                }
-                let cur_w = row_width(&row);
-                for _ in cur_w..col1_w {
-                    row.push(Cell::blank());
-                }
-                if let Some(right) = col2_tips.get(i) {
-                    for _ in 0..TIPS_COL_GAP {
-                        row.push(Cell::blank());
+                for (ci, col) in cols.iter().enumerate() {
+                    let col_start = row_width(&row);
+                    if let Some(cells) = col.get(i) {
+                        row.extend(cells.clone());
                     }
-                    row.extend(right.clone());
+                    if ci + 1 < cols.len() {
+                        let target = col_start + col_widths[ci];
+                        let cur = row_width(&row);
+                        for _ in cur..target {
+                            row.push(Cell::blank());
+                        }
+                        for _ in 0..TIPS_COL_GAP {
+                            row.push(Cell::blank());
+                        }
+                    }
                 }
-                two_col_block.push(row);
+                block.push(row);
             }
-            col1_w + TIPS_COL_GAP + col2_w
+            let width =
+                col_widths.iter().sum::<usize>() + TIPS_COL_GAP * cols.len().saturating_sub(1);
+            (block, width)
         };
 
-        // ---- Compose: mascot | tips (two columns when space permits), else stacked ----
+        // ---- Compose: mascot | tips (up to 3 columns when space permits), else stacked ----
         let gap = 4usize;
         let left_w = if show_mascot {
             PAD_COL + mascot_w
@@ -1680,9 +1675,14 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let tips_col = left_w + gap;
         let mut beside_rows: Option<Vec<Vec<Cell>>> = None;
         if show_mascot {
-            if !two_col_block.is_empty() && content_w >= tips_col + two_block_w {
-                beside_rows = Some(two_col_block.clone());
-            } else if content_w >= tips_col + single_block_w {
+            for ncols in (2..=tip_columns.len()).rev() {
+                let (block, width) = build_multi_col_block(&tip_columns[..ncols]);
+                if content_w >= tips_col + width {
+                    beside_rows = Some(block);
+                    break;
+                }
+            }
+            if beside_rows.is_none() && content_w >= tips_col + single_block_w {
                 beside_rows = Some(single_col_block.clone());
             }
         }
@@ -1699,17 +1699,20 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 }
                 rows.push(row);
             }
-            // cwd/model below the whole two-column block.
+            // cwd/model below the whole multi-column block.
             rows.extend(below);
         } else {
             // stacked: mascot (if any), then cwd/model, then tips (indented).
             rows.extend(left);
             rows.extend(below);
-            let mut stacked_rows = if !two_col_block.is_empty() && two_block_w <= content_w {
-                two_col_block
-            } else {
-                single_col_block
-            };
+            let mut stacked_rows = single_col_block.clone();
+            for ncols in (2..=tip_columns.len()).rev() {
+                let (block, width) = build_multi_col_block(&tip_columns[..ncols]);
+                if width <= content_w {
+                    stacked_rows = block;
+                    break;
+                }
+            }
             for rrow in &mut stacked_rows {
                 clamp_cell_row(rrow, content_w);
                 let mut row = Vec::new();

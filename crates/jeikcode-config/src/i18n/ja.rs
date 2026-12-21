@@ -374,6 +374,7 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TokensModalHint => "↑/↓ スクロール · PgUp/PgDn ページ · Esc 閉じる".into(),
         Msg::WelcomeTipTokens => "コンテキスト使用量を表示".into(),
         Msg::WelcomeTipCtrlT => "思考強度を切り替え".into(),
+        Msg::WelcomeTipPageKeys => "Todo リストをページ送り".into(),
         Msg::ProviderPanelFieldReasoningEffort => "思考の強さ".into(),
         Msg::InitCodeGraphTitle => "コードグラフを構築".into(),
         Msg::InitCodeGraphBody => "現在のディレクトリが巨大なルート（/root、C ドライブ直下、無関係な複数プロジェクトを混在させた大規模ディレクトリなど）でないことを確認してください。ノイズや性能低下の原因になります。".into(),
