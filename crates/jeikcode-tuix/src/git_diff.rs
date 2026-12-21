@@ -593,6 +593,7 @@ fn is_binary_summary(summary: &str) -> bool {
 
 #[cfg(unix)]
 fn bytes_to_path(bytes: &[u8]) -> PathBuf {
+    use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     PathBuf::from(OsString::from_vec(bytes.to_vec()))
 }

@@ -1939,7 +1939,7 @@ mod env_write_guard_tests {
 
     const ALLOWED: [(&str, &str); 3] = [
         (
-            "crates/jeikcode-kernel/src/test_support.rs",
+            "crates/jeikcode-config/src/test_util.rs",
             "每测试进程一次的 isolate_home()（在任何测试解析路径之前）",
         ),
         (
