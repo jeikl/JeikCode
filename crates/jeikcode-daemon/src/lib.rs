@@ -7975,6 +7975,25 @@ mod registry_chat_watch_projection_tests {
     }
 
     #[test]
+    fn chat_approval_request_without_approval_id_is_dropped() {
+        let events = super::project_runtime_request(
+            jeikcode_coding::RuntimeRequest {
+                id: 77,
+                kind: jeikcode_capabilities::tools::APPROVAL_KIND.into(),
+                payload: serde_json::json!({
+                    "tool": "bash",
+                    "args": "{\"command\":\"ls\"}",
+                    "call_id": "call-1"
+                }),
+                snapshot: None,
+            },
+            "s-1",
+            false,
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn approval_request_without_approval_id_uses_request_id() {
         let mut projector = ChatRuntimeProjector::default();
         let events = project_registry_event_to_chat(
@@ -21267,7 +21286,8 @@ impl ChatRuntimeProjector {
                 Vec::new()
             }
             CodingRuntimeEvent::Request(request) => {
-                return project_runtime_request(request, permission_session_id);
+                // `/chat` 活跃回合只认 `pending_permissions` 精确 `approval_id`，禁止用 `request.id` 制造死卡。
+                return project_runtime_request(request, permission_session_id, false);
             }
             CodingRuntimeEvent::CompactionFinished {
                 completion: CompactionCompletion::Completed(outcome),
@@ -24398,7 +24418,7 @@ fn project_registry_event_to_chat(
     };
     use jeikcode_coding::CodingRuntimeEvent;
     match runtime {
-        CodingRuntimeEvent::Request(request) => project_runtime_request(request, session_id),
+        CodingRuntimeEvent::Request(request) => project_runtime_request(request, session_id, true),
         runtime => {
             let mut events = projector.project_runtime(runtime, session_id);
             for event in &mut events {
@@ -24423,10 +24443,13 @@ fn project_registry_event_to_chat(
     }
 }
 
-/// `/chat` 与注册表观察者共享的运行时交互请求投影，保证 `approval_id` 缺失时一致回退到 `request.id`。
+/// `/chat` 与注册表观察者共享的运行时交互请求投影。
+/// `allow_request_id_fallback` 仅对共享注册表观察者为 `true`（`chat_permission` 仅在无 `/chat`
+/// active_operation 时才会按 `request_id` 解析回退），`/chat` 活跃回合必须保持严格 `approval_id`。
 fn project_runtime_request(
     request: jeikcode_coding::RuntimeRequest,
     session_id: &str,
+    allow_request_id_fallback: bool,
 ) -> Vec<ChatEvent> {
     use jeikcode_capabilities::tools::{
         request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
@@ -24441,13 +24464,17 @@ fn project_runtime_request(
     if request.kind != APPROVAL_KIND {
         return Vec::new();
     }
-    let approval_id = request
+    let approval_id = match request
         .payload
         .get("approval_id")
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| request.id.to_string());
+    {
+        Some(id) => id,
+        None if allow_request_id_fallback => request.id.to_string(),
+        None => return Vec::new(),
+    };
     let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload) else {
         return Vec::new();
     };
