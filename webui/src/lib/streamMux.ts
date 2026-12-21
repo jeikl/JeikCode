@@ -83,9 +83,26 @@ type TaskLogSubscriber = {
   settled: boolean;
 };
 
+export interface SessionViewPushFrame {
+  channel: 'session_view';
+  session_id: string;
+  frame?: { type: 'view_snapshot' | 'view_delta'; [key: string]: unknown };
+  ended?: boolean;
+  reason?: string;
+}
+
+type SessionViewSubscriber = {
+  sessionId: string;
+  onFrame: (frame: NonNullable<SessionViewPushFrame['frame']>) => void;
+  onDrop: (err?: Error) => void;
+  subscribedOnWire: boolean;
+  settled: boolean;
+};
+
 const globalSubs = new Set<GlobalSubscriber>();
 const chatWatchers = new Map<string, ChatWatcher>();
 const taskLogSubs = new Map<string, TaskLogSubscriber>();
+const sessionViewSubs = new Map<string, SessionViewSubscriber>();
 
 function taskLogSubKey(sessionId: string, taskId: string): string {
   return `${sessionId}\0${taskId}`;
@@ -171,6 +188,17 @@ function syncTaskLogSubOnWire(sub: TaskLogSubscriber) {
   }
 }
 
+function syncSessionViewSubOnWire(sub: SessionViewSubscriber) {
+  if (sub.settled || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!sub.subscribedOnWire) {
+    const sent = sendWsCmd({
+      op: 'subscribe_session_view',
+      session_id: sub.sessionId,
+    });
+    if (sent) sub.subscribedOnWire = true;
+  }
+}
+
 function syncAllWatchersVisibility() {
   for (const watcher of chatWatchers.values()) {
     syncWatcherOnWire(watcher);
@@ -226,13 +254,20 @@ function forceResetMuxSocket(reason: string, errName?: string) {
   detachAndCloseSocket(stale, 4000, reason);
   settleAllWatchersWithDrop(reason);
   settleAllTaskLogSubsWithDrop(reason, errName);
+  settleAllSessionViewSubsWithDrop(reason, errName);
   const err = new Error(reason);
   if (errName) err.name = errName;
   notifyGlobalDrop(err);
 }
 
 function closeWsIfIdle() {
-  if (globalSubs.size === 0 && chatWatchers.size === 0 && taskLogSubs.size === 0 && ws) {
+  if (
+    globalSubs.size === 0 &&
+    chatWatchers.size === 0 &&
+    taskLogSubs.size === 0 &&
+    sessionViewSubs.size === 0 &&
+    ws
+  ) {
     stopWsTimers();
     const closing = ws;
     ws = null;
@@ -311,6 +346,17 @@ function settleAllTaskLogSubsWithDrop(reason: string, errName?: string) {
   if (errName) err.name = errName;
   for (const [key, sub] of [...taskLogSubs.entries()]) {
     taskLogSubs.delete(key);
+    if (sub.settled) continue;
+    sub.settled = true;
+    sub.onDrop(err);
+  }
+}
+
+function settleAllSessionViewSubsWithDrop(reason: string, errName?: string) {
+  const err = new Error(reason);
+  if (errName) err.name = errName;
+  for (const [sid, sub] of [...sessionViewSubs.entries()]) {
+    sessionViewSubs.delete(sid);
     if (sub.settled) continue;
     sub.settled = true;
     sub.onDrop(err);
@@ -401,6 +447,10 @@ function ensureMuxSocket(getToken: () => string): boolean {
       sub.subscribedOnWire = false;
       syncTaskLogSubOnWire(sub);
     }
+    for (const sub of sessionViewSubs.values()) {
+      sub.subscribedOnWire = false;
+      syncSessionViewSubOnWire(sub);
+    }
 
     if (wsPingTimer !== null) clearInterval(wsPingTimer);
     if (wsWatchdogTimer !== null) clearInterval(wsWatchdogTimer);
@@ -432,6 +482,7 @@ function ensureMuxSocket(getToken: () => string): boolean {
       session_id?: string;
       task_id?: string;
       data?: TaskLogPushFrame['data'];
+      frame?: SessionViewPushFrame['frame'];
       code?: TaskLogPushFrame['code'];
       log_path?: string;
       ended?: boolean;
@@ -469,6 +520,27 @@ function ensureMuxSocket(getToken: () => string): boolean {
       if (parsed.ended) {
         taskLogSubs.delete(key);
         sub.settled = true;
+        closeWsIfIdle();
+      }
+      return;
+    }
+
+    if (parsed.channel === 'session_view' && parsed.session_id) {
+      const sub = sessionViewSubs.get(parsed.session_id);
+      if (!sub || sub.settled) return;
+      if (
+        parsed.frame &&
+        typeof parsed.frame === 'object' &&
+        (parsed.frame.type === 'view_snapshot' || parsed.frame.type === 'view_delta')
+      ) {
+        try {
+          sub.onFrame(parsed.frame);
+        } catch {}
+      }
+      if (parsed.ended) {
+        sessionViewSubs.delete(parsed.session_id);
+        sub.settled = true;
+        sub.onDrop(new Error(parsed.reason || 'session_view_ended'));
         closeWsIfIdle();
       }
       return;
@@ -542,6 +614,7 @@ function ensureMuxSocket(getToken: () => string): boolean {
       fallbackErr.name = 'MuxUnavailableError';
       settleAllWatchersWithDrop('ws_mux_unavailable');
       settleAllTaskLogSubsWithDrop('ws_mux_unavailable', 'MuxUnavailableError');
+      settleAllSessionViewSubsWithDrop('ws_mux_unavailable', 'MuxUnavailableError');
       notifyGlobalDrop(fallbackErr);
       return;
     }
@@ -553,6 +626,7 @@ function ensureMuxSocket(getToken: () => string): boolean {
     }
     settleAllWatchersWithDrop('ws_mux_closed');
     settleAllTaskLogSubsWithDrop('ws_mux_closed');
+    settleAllSessionViewSubsWithDrop('ws_mux_closed');
     notifyGlobalDrop(new Error('ws_mux_closed'));
   };
 
@@ -615,6 +689,63 @@ export function muxSubscribeTaskLog(
           op: 'unsubscribe_task_log',
           session_id: current.sessionId,
           task_id: current.taskId,
+        });
+      }
+      closeWsIfIdle();
+    }
+    sub.settled = true;
+  };
+}
+
+/**
+ * 通过复用 WebSocket 按 `session_id` 订阅统一会话视图（`view_snapshot` / `view_delta`），
+ * 避免每个标签页独占一条 HTTP/1.1 `/sessions/:id/view` SSE 连接。
+ */
+export function muxSubscribeSessionView(
+  getToken: () => string,
+  opts: {
+    sessionId: string;
+    onFrame: (frame: NonNullable<SessionViewPushFrame['frame']>) => void;
+    onDrop: (err?: Error) => void;
+  },
+): () => void {
+  const sid = opts.sessionId;
+  const existing = sessionViewSubs.get(sid);
+  if (existing && !existing.settled) {
+    existing.settled = true;
+    sessionViewSubs.delete(sid);
+    sendWsCmd({
+      op: 'unsubscribe_session_view',
+      session_id: existing.sessionId,
+    });
+  }
+  const sub: SessionViewSubscriber = {
+    sessionId: sid,
+    onFrame: opts.onFrame,
+    onDrop: opts.onDrop,
+    subscribedOnWire: false,
+    settled: false,
+  };
+  sessionViewSubs.set(sid, sub);
+  if (!ensureMuxSocket(getToken)) {
+    sessionViewSubs.delete(sid);
+    sub.settled = true;
+    const err = new Error('ws_mux_unavailable');
+    err.name = 'MuxUnavailableError';
+    queueMicrotask(() => opts.onDrop(err));
+    return () => {};
+  }
+  if (ws && ws.readyState === WebSocket.OPEN && !wsConnecting) {
+    syncSessionViewSubOnWire(sub);
+  }
+  return () => {
+    const current = sessionViewSubs.get(sid);
+    if (current === sub) {
+      sessionViewSubs.delete(sid);
+      if (current.subscribedOnWire) {
+        sendWsCmd({
+          op: 'unsubscribe_session_view',
+          session_id: current.sessionId,
         });
       }
       closeWsIfIdle();

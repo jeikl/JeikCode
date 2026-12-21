@@ -11203,7 +11203,8 @@ async fn seed_session_view_from_state(state: &AppState, session_id: &str) {
     jeikcode_capabilities::session::view::publish_todo_snapshot(session_id);
     jeikcode_capabilities::session::view::publish_tasks_snapshot(session_id);
     crate::sync_session_config_view(session_id);
-    seed_session_usage_view(session_id);
+    let usage_sid = session_id.to_string();
+    let _ = crate::spawn_blocking_isolated(move || seed_session_usage_view(&usage_sid)).await;
     {
         let _claim_guard = queue_claim_lock_for_session(session_id).lock().await;
         ensure_session_queue_loaded(session_id).await;
@@ -11334,7 +11335,46 @@ fn seed_session_usage_view_with_manager(session_id: &str, manager: Option<&Nativ
     }
 }
 
-/// GET /sessions/:id/view — unified snapshot + delta stream for TUI/WebUI.
+fn format_session_view_frame_json<T: serde::Serialize>(frame_type: &str, payload: &T) -> String {
+    let mut value = serde_json::to_value(payload).unwrap_or_default();
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "type".to_string(),
+            serde_json::Value::String(frame_type.to_string()),
+        );
+    }
+    value.to_string()
+}
+
+async fn init_session_view_disk_watcher(
+    session_id: String,
+) -> (Option<Arc<NativeSessionManager>>, ((u64, u64), (u64, u64))) {
+    crate::spawn_blocking_isolated(move || {
+        let manager = NativeSessionManager::find_manager_for_session(&session_id).map(Arc::new);
+        let sig = session_view_disk_sig(&session_id, manager.as_deref());
+        (manager, sig)
+    })
+    .await
+    .unwrap_or((None, ((0, 0), (0, 0))))
+}
+
+async fn poll_session_view_disk_watcher(
+    session_id: String,
+    manager: Option<Arc<NativeSessionManager>>,
+    prev_sig: ((u64, u64), (u64, u64)),
+) -> ((u64, u64), (u64, u64)) {
+    crate::spawn_blocking_isolated(move || {
+        let next_sig = session_view_disk_sig(&session_id, manager.as_deref());
+        if next_sig != prev_sig {
+            seed_session_usage_view_with_manager(&session_id, manager.as_deref());
+        }
+        next_sig
+    })
+    .await
+    .unwrap_or(prev_sig)
+}
+
+/// GET /sessions/:id/view — unified snapshot + delta stream for TUI/WebUI (SSE fallback when WS is unavailable).
 async fn session_view_stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -11354,21 +11394,12 @@ async fn session_view_stream(
     seed_session_view_from_state(&state, &session_id).await;
     let auth = jeikcode_capabilities::session::view::global();
     let (snapshot, mut rx) = auth.subscribe_with_snapshot(&session_id);
-    let snapshot_json = {
-        let mut value = serde_json::to_value(&snapshot).unwrap_or_default();
-        if let Some(map) = value.as_object_mut() {
-            map.insert(
-                "type".to_string(),
-                serde_json::Value::String("view_snapshot".to_string()),
-            );
-        }
-        value.to_string()
-    };
+    let snapshot_json = format_session_view_frame_json("view_snapshot", &snapshot);
     let (sse_tx, sse_rx) = mpsc::channel::<Arc<str>>(256);
     let watch_session_id = session_id.clone();
     tokio::spawn(async move {
-        let watcher_manager = NativeSessionManager::find_manager_for_session(&watch_session_id);
-        let mut watcher_sig = session_view_disk_sig(&watch_session_id, watcher_manager.as_ref());
+        let (watcher_manager, mut watcher_sig) =
+            init_session_view_disk_watcher(watch_session_id.clone()).await;
         let mut telemetry_interval = tokio::time::interval(std::time::Duration::from_millis(750));
         telemetry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -11378,41 +11409,27 @@ async fn session_view_stream(
                         if delta.session_id != session_id {
                             continue;
                         }
-                        let mut value = serde_json::to_value(&delta).unwrap_or_default();
-                        if let Some(map) = value.as_object_mut() {
-                            map.insert(
-                                "type".to_string(),
-                                serde_json::Value::String("view_delta".to_string()),
-                            );
-                        }
-                        if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
+                        let payload = format_session_view_frame_json("view_delta", &delta);
+                        if sse_tx.send(Arc::from(payload)).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snapshot = auth.snapshot(&session_id);
-                        let mut value = serde_json::to_value(&snapshot).unwrap_or_default();
-                        if let Some(map) = value.as_object_mut() {
-                            map.insert(
-                                "type".to_string(),
-                                serde_json::Value::String("view_snapshot".to_string()),
-                            );
-                        }
-                        if sse_tx.send(Arc::from(value.to_string())).await.is_err() {
+                        let payload = format_session_view_frame_json("view_snapshot", &snapshot);
+                        if sse_tx.send(Arc::from(payload)).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
                 _ = telemetry_interval.tick() => {
-                    let next_sig = session_view_disk_sig(&watch_session_id, watcher_manager.as_ref());
-                    if next_sig != watcher_sig {
-                        watcher_sig = next_sig;
-                        seed_session_usage_view_with_manager(
-                            &watch_session_id,
-                            watcher_manager.as_ref(),
-                        );
-                    }
+                    watcher_sig = poll_session_view_disk_watcher(
+                        watch_session_id.clone(),
+                        watcher_manager.clone(),
+                        watcher_sig,
+                    )
+                    .await;
                 }
             }
         }
@@ -25137,6 +25154,12 @@ enum StreamWsClientCmd {
         session_id: String,
         task_id: String,
     },
+    SubscribeSessionView {
+        session_id: String,
+    },
+    UnsubscribeSessionView {
+        session_id: String,
+    },
     Ping,
 }
 
@@ -25301,6 +25324,7 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
 
     let mut watch_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut task_log_tasks: HashMap<(String, String), tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut session_view_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut watch_gen_counter: u64 = 0;
 
     loop {
@@ -25344,6 +25368,134 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                             handle.abort();
                         }
                     }
+                    StreamWsClientCmd::UnsubscribeSessionView { session_id } => {
+                        let sid = session_id.trim();
+                        if let Some(handle) = session_view_tasks.remove(sid) {
+                            handle.abort();
+                        }
+                    }
+                    StreamWsClientCmd::SubscribeSessionView { session_id } => {
+                        let sid = session_id.trim().to_string();
+                        if sid.is_empty() {
+                            let ended = r#"{"channel":"session_view","session_id":"","ended":true,"reason":"invalid_request"}"#.to_string();
+                            if !send_ws_frame_with_backpressure(
+                                &out_tx,
+                                &socket_cancel,
+                                WsMessage::Text(ended),
+                                "session-view-invalid",
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(prev) = session_view_tasks.remove(&sid) {
+                            prev.abort();
+                        }
+                        let pump_sid = sid.clone();
+                        let pump_out = out_tx.clone();
+                        let pump_cancel = socket_cancel.clone();
+                        let pump_state = state.clone();
+                        let handle = tokio::spawn(async move {
+                            let sid = pump_sid;
+                            let sid_json =
+                                serde_json::to_string(&sid).unwrap_or_else(|_| "\"\"".to_string());
+                            seed_session_view_from_state(&pump_state, &sid).await;
+                            let auth = jeikcode_capabilities::session::view::global();
+                            let (snapshot, mut rx) = auth.subscribe_with_snapshot(&sid);
+                            let snapshot_json =
+                                format_session_view_frame_json("view_snapshot", &snapshot);
+                            let frame = format!(
+                                r#"{{"channel":"session_view","session_id":{sid_json},"frame":{snapshot_json}}}"#
+                            );
+                            if !send_ws_frame_with_backpressure(
+                                &pump_out,
+                                &pump_cancel,
+                                WsMessage::Text(frame),
+                                "session-view-snapshot",
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            let (watcher_manager, mut watcher_sig) =
+                                init_session_view_disk_watcher(sid.clone()).await;
+                            let mut telemetry_interval =
+                                tokio::time::interval(std::time::Duration::from_millis(750));
+                            telemetry_interval
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            loop {
+                                tokio::select! {
+                                    _ = pump_cancel.cancelled() => break,
+                                    delta = rx.recv() => match delta {
+                                        Ok(delta) => {
+                                            if delta.session_id != sid {
+                                                continue;
+                                            }
+                                            let delta_json =
+                                                format_session_view_frame_json("view_delta", &delta);
+                                            let frame = format!(
+                                                r#"{{"channel":"session_view","session_id":{sid_json},"frame":{delta_json}}}"#
+                                            );
+                                            if !send_ws_frame_with_backpressure(
+                                                &pump_out,
+                                                &pump_cancel,
+                                                WsMessage::Text(frame),
+                                                "session-view-delta",
+                                            )
+                                            .await
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                            let snapshot = auth.snapshot(&sid);
+                                            let snapshot_json = format_session_view_frame_json(
+                                                "view_snapshot",
+                                                &snapshot,
+                                            );
+                                            let frame = format!(
+                                                r#"{{"channel":"session_view","session_id":{sid_json},"frame":{snapshot_json}}}"#
+                                            );
+                                            if !send_ws_frame_with_backpressure(
+                                                &pump_out,
+                                                &pump_cancel,
+                                                WsMessage::Text(frame),
+                                                "session-view-resync",
+                                            )
+                                            .await
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                            let ended = format!(
+                                                r#"{{"channel":"session_view","session_id":{sid_json},"ended":true,"reason":"closed"}}"#
+                                            );
+                                            let _ = send_ws_frame_with_backpressure(
+                                                &pump_out,
+                                                &pump_cancel,
+                                                WsMessage::Text(ended),
+                                                "session-view-closed",
+                                            )
+                                            .await;
+                                            break;
+                                        }
+                                    },
+                                    _ = telemetry_interval.tick() => {
+                                        watcher_sig = poll_session_view_disk_watcher(
+                                            sid.clone(),
+                                            watcher_manager.clone(),
+                                            watcher_sig,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        });
+                        session_view_tasks.insert(sid, handle);
+                    }
                     StreamWsClientCmd::SubscribeTaskLog {
                         session_id,
                         task_id,
@@ -25375,10 +25527,12 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                         if let Some(prev) = task_log_tasks.remove(&key) {
                             prev.abort();
                         }
+                        let pump_sid = sid.clone();
                         let pump_out = out_tx.clone();
                         let pump_cancel = socket_cancel.clone();
                         let pump_state = state.clone();
                         let handle = tokio::spawn(async move {
+                            let sid = pump_sid;
                             const PAGE_LIMIT: usize = 400;
                             let sid_json =
                                 serde_json::to_string(&sid).unwrap_or_else(|_| "\"\"".to_string());
@@ -25708,6 +25862,9 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
         handle.abort();
     }
     for (_, handle) in task_log_tasks {
+        handle.abort();
+    }
+    for (_, handle) in session_view_tasks {
         handle.abort();
     }
     global_task.abort();
@@ -42945,5 +43102,30 @@ mod adaptive_sentry_phase3_tests {
         assert!(
             find_bash_runtime_owning_task_in_session(&state, "job_iso_a", Some(sid_b)).is_none()
         );
+    }
+
+    #[test]
+    fn session_view_ws_command_and_frame_formatting() {
+        let sub: StreamWsClientCmd =
+            serde_json::from_str(r#"{"op":"subscribe_session_view","session_id":"s-1"}"#)
+                .expect("subscribe_session_view should deserialize");
+        assert!(matches!(
+            sub,
+            StreamWsClientCmd::SubscribeSessionView { ref session_id } if session_id == "s-1"
+        ));
+        let unsub: StreamWsClientCmd =
+            serde_json::from_str(r#"{"op":"unsubscribe_session_view","session_id":"s-1"}"#)
+                .expect("unsubscribe_session_view should deserialize");
+        assert!(matches!(
+            unsub,
+            StreamWsClientCmd::UnsubscribeSessionView { ref session_id } if session_id == "s-1"
+        ));
+        let framed = format_session_view_frame_json(
+            "view_snapshot",
+            &serde_json::json!({ "session_id": "s-1" }),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&framed).unwrap();
+        assert_eq!(parsed["type"], "view_snapshot");
+        assert_eq!(parsed["session_id"], "s-1");
     }
 }

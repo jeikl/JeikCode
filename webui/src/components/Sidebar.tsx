@@ -770,7 +770,7 @@ export function Sidebar({
     }, 30_000);
     return () => window.clearInterval(id);
   }, []);
-  // 活跃（正在运行 turn）的会话 id，来自 GET /chat/active；配合 5s 轮询，
+  // 活跃（正在运行 turn）的会话 id，来自 GET /chat/active；由全局事件流增量驱动更新，
   // 让「哪个会话正在执行」实时显示在侧栏行右侧的圈圈里。
   const [activeIds, setActiveIds] = useState<string[]>([]);
   const sessionListBodyRef = useRef<HTMLDivElement | null>(null);

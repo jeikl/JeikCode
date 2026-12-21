@@ -3841,6 +3841,7 @@ export function Chat({
   function ensureBackgroundFinishWatch() {
     if (backgroundFinishTimerRef.current != null) return;
     const tick = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const away = new Set<string>();
       for (const id of backgroundRunningSessionsRef.current) away.add(id);
       for (const id of localTurnSessionsRef.current) away.add(id);
@@ -5253,6 +5254,7 @@ export function Chat({
       detachedPollTimerRef.current = null;
     }
     const tick = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (
         activeIdRef.current !== loadId ||
         sessionGenerationRef.current !== loadGeneration
@@ -7847,6 +7849,7 @@ export function Chat({
     // 任何一次终帧丢失/断流/半开连接都不会再让停止按钮永久卡住：
     // 服务端权威状态一变为空闲，5 秒内自动复位并做一次磁盘对账。
     const busyWatchdog = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const sid = activeIdRef.current;
       if (!sid || !busyRef.current) return;
       if (

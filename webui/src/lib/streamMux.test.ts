@@ -3,10 +3,12 @@ import { afterEach, beforeEach, test } from 'node:test';
 import {
   isMuxChatWatcherSubscribed,
   isMuxFallbackActive,
+  muxSubscribeSessionView,
   muxSubscribeTaskLog,
   muxWatchChatSession,
   probeMuxOnWakeup,
   resetStreamMuxForTest,
+  type SessionViewPushFrame,
   type TaskLogPushFrame,
 } from './streamMux.ts';
 
@@ -295,5 +297,81 @@ test('muxSubscribeTaskLog isolates subscriptions by session and task and unsubsc
   });
   assert.equal(framesB.length, 1);
   assert.deepEqual(drops, []);
+  unsubB();
+});
+
+test('muxSubscribeSessionView routes snapshots/deltas per session, resubscribes on reconnect, and unsubscribes cleanly', () => {
+  const framesA: Array<NonNullable<SessionViewPushFrame['frame']>> = [];
+  const framesB: Array<NonNullable<SessionViewPushFrame['frame']>> = [];
+  const dropsA: Array<string | undefined> = [];
+  const dropsB: Array<string | undefined> = [];
+
+  const unsubA = muxSubscribeSessionView(() => '', {
+    sessionId: 'sess-view-a',
+    onFrame: (f) => framesA.push(f),
+    onDrop: (err) => dropsA.push(err?.message),
+  });
+  const unsubB = muxSubscribeSessionView(() => '', {
+    sessionId: 'sess-view-b',
+    onFrame: (f) => framesB.push(f),
+    onDrop: (err) => dropsB.push(err?.message),
+  });
+
+  const sock = MockWebSocket.instances[0]!;
+  sock.openFromServer();
+  assert.equal(
+    sock.sent.some((raw) => raw.includes('"op":"subscribe_session_view"') && raw.includes('"session_id":"sess-view-a"')),
+    true,
+  );
+  assert.equal(
+    sock.sent.some((raw) => raw.includes('"op":"subscribe_session_view"') && raw.includes('"session_id":"sess-view-b"')),
+    true,
+  );
+
+  sock.emitJson({
+    channel: 'session_view',
+    session_id: 'sess-view-a',
+    frame: { type: 'view_snapshot', session_id: 'sess-view-a', boot_id: 'b1' },
+  });
+  sock.emitJson({
+    channel: 'session_view',
+    session_id: 'sess-view-b',
+    frame: { type: 'view_delta', session_id: 'sess-view-b', section: 'tasks' },
+  });
+  assert.equal(framesA.length, 1);
+  assert.equal(framesA[0]?.type, 'view_snapshot');
+  assert.equal(framesB.length, 1);
+  assert.equal(framesB[0]?.type, 'view_delta');
+
+  unsubA();
+  assert.equal(
+    sock.sent.some((raw) => raw.includes('"op":"unsubscribe_session_view"') && raw.includes('"session_id":"sess-view-a"')),
+    true,
+  );
+
+  sock.emitJson({
+    channel: 'session_view',
+    session_id: 'sess-view-a',
+    frame: { type: 'view_delta', session_id: 'sess-view-a', section: 'tasks' },
+  });
+  assert.equal(framesA.length, 1);
+
+  sock.close();
+  assert.deepEqual(dropsA, []);
+  assert.deepEqual(dropsB, ['ws_mux_closed']);
+
+  // 重连后新建订阅应重新在新的 socket 上发送 subscribe_session_view
+  const unsubC = muxSubscribeSessionView(() => '', {
+    sessionId: 'sess-view-c',
+    onFrame: () => {},
+    onDrop: () => {},
+  });
+  const sock2 = MockWebSocket.instances[1]!;
+  sock2.openFromServer();
+  assert.equal(
+    sock2.sent.some((raw) => raw.includes('"op":"subscribe_session_view"') && raw.includes('"session_id":"sess-view-c"')),
+    true,
+  );
+  unsubC();
   unsubB();
 });

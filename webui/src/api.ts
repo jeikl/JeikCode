@@ -21,6 +21,7 @@ import {
   canUseStreamMux,
   isMuxFallbackActive,
   muxStreamGlobalEvents,
+  muxSubscribeSessionView,
   muxSubscribeTaskLog,
   muxWatchChatSession,
   runSseGlobalLeader,
@@ -6443,22 +6444,112 @@ export type SessionViewFrame =
   | ({ type: 'view_snapshot' } & SessionViewSnapshot)
   | ({ type: 'view_delta' } & SessionViewDelta);
 
+const SESSION_VIEW_WS_INIT_TIMEOUT_MS = 1500;
+
 /**
  * Subscribe to the unified session view stream (snapshot first, then deltas).
- * Reconnects automatically until the signal aborts; the caller's store rejects
- * older revisions and resets on a new boot_id.
+ * Prefers the multiplexed `/stream/ws` socket so multi-tab browsing never
+ * exhausts the browser's HTTP/1.1 per-origin 6-connection pool; falls back to
+ * visibility-gated SSE only when WS is unavailable or ignored by older daemons.
  */
 export async function watchSessionView(
   sessionId: string,
   onFrame: (frame: SessionViewFrame) => void,
   signal?: AbortSignal,
 ): Promise<void> {
+  if (canUseStreamMux() && !isMuxFallbackActive()) {
+    const wsOutcome = await new Promise<'fallback_sse' | 'retry_ws' | 'aborted'>((resolve) => {
+      let settled = false;
+      let sawInitial = false;
+      let initTimer: ReturnType<typeof setTimeout> | null = null;
+      let unsub: (() => void) | null = null;
+      const cleanup = () => {
+        if (initTimer !== null) {
+          clearTimeout(initTimer);
+          initTimer = null;
+        }
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (unsub) {
+          const fn = unsub;
+          unsub = null;
+          fn();
+        }
+      };
+      const finish = (outcome: 'fallback_sse' | 'retry_ws' | 'aborted') => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(outcome);
+      };
+      const onAbort = () => finish('aborted');
+      if (signal?.aborted) {
+        finish('aborted');
+        return;
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      initTimer = setTimeout(() => {
+        // 兼容旧版 daemon（忽略 subscribe_session_view）：超时未收首帧时降级到可见性门控 SSE。
+        if (!sawInitial) finish('fallback_sse');
+      }, SESSION_VIEW_WS_INIT_TIMEOUT_MS);
+      unsub = muxSubscribeSessionView(getToken, {
+        sessionId,
+        onFrame: (frame) => {
+          sawInitial = true;
+          if (initTimer !== null) {
+            clearTimeout(initTimer);
+            initTimer = null;
+          }
+          onFrame(frame as unknown as SessionViewFrame);
+        },
+        onDrop: (err) => {
+          if (err?.name === 'MuxUnavailableError') {
+            finish('fallback_sse');
+            return;
+          }
+          finish('retry_ws');
+        },
+      });
+    });
+    if (wsOutcome === 'aborted' || signal?.aborted) {
+      const error = new Error('session view aborted');
+      error.name = 'AbortError';
+      throw error;
+    }
+    if (wsOutcome === 'retry_ws') {
+      return;
+    }
+  }
+
   while (!signal?.aborted) {
+    // SSE 兜底模式下，后台标签页主动让出 HTTP/1.1 连接池槽位，切回前台再恢复。
+    if (typeof document !== 'undefined' && document.hidden) {
+      await waitUntilVisible(signal);
+      if (signal?.aborted) break;
+      if (canUseStreamMux() && !isMuxFallbackActive()) {
+        return;
+      }
+    }
     let sawAny = false;
+    let hiddenPaused = false;
+    const streamAbort = new AbortController();
+    const onParentAbort = () => streamAbort.abort();
+    if (signal) {
+      if (signal.aborted) streamAbort.abort();
+      else signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        hiddenPaused = true;
+        streamAbort.abort();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     try {
       const resp = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/view`, {
         headers: authHeaders(),
-        signal,
+        signal: streamAbort.signal,
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
       if (!resp.body) throw new Error('session view stream has no body');
@@ -6497,6 +6588,9 @@ export async function watchSessionView(
         }
       }
     } catch (err: any) {
+      if (hiddenPaused && !signal?.aborted) {
+        continue;
+      }
       if (err?.name === 'AbortError' || signal?.aborted) {
         const error = new Error('session view aborted');
         error.name = 'AbortError';
@@ -6505,11 +6599,20 @@ export async function watchSessionView(
       // Network/HTTP error: hand control back to the caller for backoff. A
       // 404 on older daemons is terminal (legacy polling fallback takes over).
       throw err;
+    } finally {
+      if (signal) signal.removeEventListener('abort', onParentAbort);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     }
     if (signal?.aborted) {
       const error = new Error('session view aborted');
       error.name = 'AbortError';
       throw error;
+    }
+    // 退避重连前若 WS 冷却已过，直接返回让外层切回 `/stream/ws` 复用通道。
+    if (canUseStreamMux() && !isMuxFallbackActive()) {
+      return;
     }
     // Clean stream end (server reconnect / keepalive reset): reconnect promptly.
     await new Promise((resolve) => setTimeout(resolve, sawAny ? 400 : 200));
