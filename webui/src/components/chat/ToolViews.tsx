@@ -87,8 +87,12 @@ export function ToolGroupSummaryBar({
           </span>
         )}
         {incompleteCount > 0 && (
-          <span class="tool-group-badge warning">
-            {incompleteCount} {t('tool.incomplete')}
+          <span
+            class="tool-group-badge warning"
+            title={`${incompleteCount} ${t('tool.incomplete')}`}
+            aria-label={`${incompleteCount} ${t('tool.incomplete')}`}
+          >
+            {incompleteCount}
           </span>
         )}
       </span>

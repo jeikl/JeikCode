@@ -285,8 +285,12 @@ function ProcessSummaryBadges({
         </span>
       )}
       {summary.incompleteCount > 0 && (
-        <span class="tool-group-badge warning">
-          {summary.incompleteCount} {t('tool.incomplete')}
+        <span
+          class="tool-group-badge warning"
+          title={`${summary.incompleteCount} ${t('tool.incomplete')}`}
+          aria-label={`${summary.incompleteCount} ${t('tool.incomplete')}`}
+        >
+          {summary.incompleteCount}
         </span>
       )}
     </span>
