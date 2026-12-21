@@ -1275,7 +1275,7 @@ impl ProviderPanel {
     ) -> Option<String> {
         let preset = form.preset();
         // A fully-custom provider requires a name (it becomes the account id).
-        let mut base_id = sanitize_account_name(form.name.trim());
+        let base_id = sanitize_account_name(form.name.trim());
         if base_id.is_empty() {
             return None;
         }

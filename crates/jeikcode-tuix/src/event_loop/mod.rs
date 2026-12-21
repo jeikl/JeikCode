@@ -2170,53 +2170,6 @@ mod submit_hold_tests {
     }
 
     #[test]
-    fn interrupt_staging_preserves_fifo_and_existing_type_ahead() {
-        fn queued(text: &str, marker: usize) -> crate::state::QueuedMessage {
-            crate::state::QueuedMessage {
-                id: None,
-                text: text.into(),
-                images: Vec::new(),
-                image_markers: vec![marker],
-            }
-        }
-        let mut pending = VecDeque::from([
-            crate::state::PendingSteer {
-                message: queued("pending-1", 1),
-                display_text: "pending-1".into(),
-                message_id: None,
-            },
-            crate::state::PendingSteer {
-                message: queued("pending-2", 2),
-                display_text: "pending-2".into(),
-                message_id: None,
-            },
-        ]);
-        let mut queue = VecDeque::from([queued("queued-3", 3)]);
-
-        assert!(stage_pending_steers(&mut pending, &mut queue));
-        assert!(pending.is_empty());
-        assert_eq!(
-            queue
-                .iter()
-                .map(|message| (message.text.as_str(), message.image_markers.as_slice()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("pending-1", &[1][..]),
-                ("pending-2", &[2][..]),
-                ("queued-3", &[3][..]),
-            ]
-        );
-    }
-
-    #[test]
-    fn failed_cancel_never_authorizes_interrupt_staging() {
-        assert!(!should_stage_interrupt(false, true, true));
-        assert!(!should_stage_interrupt(true, false, true));
-        assert!(!should_stage_interrupt(true, true, false));
-        assert!(should_stage_interrupt(true, true, true));
-    }
-
-    #[test]
     fn abnormal_terminal_revokes_drain_and_clears_all_queued_work() {
         let mut queue = VecDeque::from(["next", "later"]);
         let mut authorized = true;
@@ -15314,41 +15267,6 @@ fn withdraw_pending_steer_to_draft(
     true
 }
 
-/// Preserve pending steers across the kernel's cancel-time steer-buffer clear.
-/// Returns true when Esc should use interrupt-and-send semantics instead of
-/// restoring the cancelled prompt into the editor.
-fn stage_pending_steers_for_interrupt(app: &mut App) -> bool {
-    if !stage_pending_steers(&mut app.state.pending_steers, &mut app.message_queue) {
-        return false;
-    }
-    app.queue_drain_authorized = false;
-    app.interrupt_drain_pending = true;
-    // The current turn is intentionally being abandoned in favor of the
-    // pending messages; do not restore its original prompt over the draft.
-    app.state.last_submitted_message = None;
-    true
-}
-
-fn stage_pending_steers(
-    pending_steers: &mut VecDeque<crate::state::PendingSteer>,
-    message_queue: &mut VecDeque<crate::state::QueuedMessage>,
-) -> bool {
-    if pending_steers.is_empty() {
-        return false;
-    }
-    let mut replay = pending_steers
-        .drain(..)
-        .map(|pending| pending.message)
-        .collect::<VecDeque<_>>();
-    replay.append(message_queue);
-    *message_queue = replay;
-    true
-}
-
-fn should_stage_interrupt(send_ok: bool, bare_esc: bool, has_pending: bool) -> bool {
-    send_ok && bare_esc && has_pending
-}
-
 /// Slash commands allowed to EXECUTE while a turn is running. Everything else is
 /// blocked with the "disabled while a turn is running" hint. Returns the
 /// `(command, args)` to run, or `None` to fall through to the block/queue.
@@ -21309,6 +21227,20 @@ fn handle_runtime_event(
             }
         }
         bg_runtime::RuntimeEventPayload::Driver(
+            bg_runtime::DriverEvent::ObserverResyncRequired { session_id },
+        ) => {
+            if ctx.current_session.id == session_id {
+                crate::modals::session_picker::replay_session(
+                    renderer,
+                    state,
+                    &ctx.current_session,
+                    true,
+                );
+                refresh_task_board(state, ctx);
+                renderer.flush();
+            }
+        }
+        bg_runtime::RuntimeEventPayload::Driver(
             bg_runtime::DriverEvent::SessionCatalogLoaded {
                 working_dir,
                 result,
@@ -24971,7 +24903,6 @@ fn handle_agent_event(
                 .map(|t| t.elapsed().as_millis() as u64)
                 .unwrap_or(0);
             if total > 0 {
-                let check = "✓";
                 let summary = if failed == 0 {
                     format!(
                         "↳ SubAgent Completed · {}/{} ok · {} wall",

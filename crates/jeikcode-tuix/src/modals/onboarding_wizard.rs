@@ -495,7 +495,7 @@ impl OnboardingWizard {
     /// the world. The Modal::handle_key wrapper (Task 6) calls this,
     /// then performs the i18n / config / flag side effects based on
     /// the returned `PureOutcome`.
-    pub(super) fn handle_key_pure(&mut self, code: KeyCode, mods: KeyModifiers) -> PureOutcome {
+    pub(super) fn handle_key_pure(&mut self, code: KeyCode, _mods: KeyModifiers) -> PureOutcome {
         use Step::*;
         match (self.step, code) {
             // Confirm

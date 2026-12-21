@@ -22,9 +22,9 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    apply_persisted_config, bg_runtime, provider_transition_pending, reload_persisted_config,
-    request_context_stats_render, save_and_reload, save_language_and_reload,
-    update_config_and_reload, ConfigReloadSelection, LoopCtx, PersistedConfigReload,
+    bg_runtime, provider_transition_pending, reload_persisted_config, request_context_stats_render,
+    save_and_reload, save_language_and_reload, update_config_and_reload, ConfigReloadSelection,
+    LoopCtx, PersistedConfigReload,
 };
 use crate::event_loop::Buffer as InputBuffer;
 use crate::i18n::{t, Msg};
@@ -315,12 +315,14 @@ fn attach_observer_runtime(
         let Ok(outcome) = InProcessSessionHost::new().subscribe(&key, &working_dir, None) else {
             return;
         };
+        let mut last_seq = outcome.latest_seq;
         let replay = outcome.replay;
         let mut rx = outcome.rx;
         // Replay the in-flight turn so selecting an already-running session
         // shows current user prompt, streamed text/tools, todos and any
         // pending approval/steer card instead of a blank Streaming view.
         for sequenced in replay {
+            last_seq = last_seq.max(sequenced.sequence);
             if super::consume_local_input_echo_id(&local_input_echo_ids, sequenced.view.as_ref()) {
                 continue;
             }
@@ -333,6 +335,7 @@ fn attach_observer_runtime(
         loop {
             match rx.recv().await {
                 Ok(sequenced) => {
+                    last_seq = last_seq.max(sequenced.sequence);
                     if super::consume_local_input_echo_id(
                         &local_input_echo_ids,
                         sequenced.view.as_ref(),
@@ -345,7 +348,50 @@ fn attach_observer_runtime(
                         }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    match recover_observer_after_lag(&key, &working_dir, last_seq) {
+                        LagRecovery::Replayed {
+                            replay,
+                            rx: next_rx,
+                            latest_seq,
+                        } => {
+                            rx = next_rx;
+                            last_seq = last_seq.max(latest_seq);
+                            for sequenced in replay {
+                                last_seq = last_seq.max(sequenced.sequence);
+                                if super::consume_local_input_echo_id(
+                                    &local_input_echo_ids,
+                                    sequenced.view.as_ref(),
+                                ) {
+                                    continue;
+                                }
+                                for payload in observer_event_to_payload(sequenced, false) {
+                                    if event_tx.send(payload).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        LagRecovery::Resync {
+                            rx: next_rx,
+                            latest_seq,
+                        } => {
+                            rx = next_rx;
+                            last_seq = last_seq.max(latest_seq);
+                            if event_tx
+                                .send(bg_runtime::RuntimeEventPayload::Driver(
+                                    bg_runtime::DriverEvent::ObserverResyncRequired {
+                                        session_id: key.clone(),
+                                    },
+                                ))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        LagRecovery::Closed => break,
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -704,6 +750,44 @@ fn schedule_resumed_runtime_replay(
 /// authoritative for activity; the TUI only owns ViewBinding + local endpoints).
 /// The foreground view bridge subscribes to the session registry feed so WebUI
 /// input/steer/request events reach the TUI without a single LiveViewHub binding.
+enum LagRecovery {
+    Replayed {
+        replay: Vec<jeikcode_coding::session_runtime_registry::SequencedSessionEvent>,
+        rx: tokio::sync::broadcast::Receiver<
+            jeikcode_coding::session_runtime_registry::SequencedSessionEvent,
+        >,
+        latest_seq: u64,
+    },
+    Resync {
+        rx: tokio::sync::broadcast::Receiver<
+            jeikcode_coding::session_runtime_registry::SequencedSessionEvent,
+        >,
+        latest_seq: u64,
+    },
+    Closed,
+}
+
+fn recover_observer_after_lag(session_id: &str, working_dir: &Path, last_seq: u64) -> LagRecovery {
+    use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+    let Ok(outcome) =
+        InProcessSessionHost::new().subscribe(session_id, working_dir, Some(last_seq))
+    else {
+        return LagRecovery::Closed;
+    };
+    if outcome.resync_required {
+        LagRecovery::Resync {
+            rx: outcome.rx,
+            latest_seq: outcome.latest_seq,
+        }
+    } else {
+        LagRecovery::Replayed {
+            replay: outcome.replay,
+            rx: outcome.rx,
+            latest_seq: outcome.latest_seq,
+        }
+    }
+}
+
 pub(crate) fn restart_foreground_view_bridge(ctx: &mut LoopCtx) {
     stop_foreground_view_bridge(ctx);
     if ctx.runtime.is_shared_observer() {
@@ -719,12 +803,14 @@ pub(crate) fn restart_foreground_view_bridge(ctx: &mut LoopCtx) {
     let Ok(outcome) = InProcessSessionHost::new().subscribe(&session_id, &working_dir, None) else {
         return;
     };
+    let mut last_seq = outcome.latest_seq;
     let mut rx = outcome.rx;
     let local_input_echo_ids = ctx.local_input_echo_ids.clone();
     ctx.foreground_view_task = Some(tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(sequenced) => {
+                    last_seq = last_seq.max(sequenced.sequence);
                     if super::consume_local_input_echo_id(
                         &local_input_echo_ids,
                         sequenced.view.as_ref(),
@@ -747,7 +833,64 @@ pub(crate) fn restart_foreground_view_bridge(ctx: &mut LoopCtx) {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    match recover_observer_after_lag(&session_id, &working_dir, last_seq) {
+                        LagRecovery::Replayed {
+                            replay,
+                            rx: next_rx,
+                            latest_seq,
+                        } => {
+                            rx = next_rx;
+                            last_seq = last_seq.max(latest_seq);
+                            for sequenced in replay {
+                                last_seq = last_seq.max(sequenced.sequence);
+                                if super::consume_local_input_echo_id(
+                                    &local_input_echo_ids,
+                                    sequenced.view.as_ref(),
+                                ) {
+                                    continue;
+                                }
+                                let Some(view) = sequenced.view else {
+                                    continue;
+                                };
+                                let Some(ui_event) = project_registry_view_event(view, false)
+                                else {
+                                    continue;
+                                };
+                                if event_tx
+                                    .send(bg_runtime::RuntimeEvent {
+                                        runtime_id,
+                                        event: bg_runtime::RuntimeEventPayload::Ui(ui_event),
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        LagRecovery::Resync {
+                            rx: next_rx,
+                            latest_seq,
+                        } => {
+                            rx = next_rx;
+                            last_seq = last_seq.max(latest_seq);
+                            if event_tx
+                                .send(bg_runtime::RuntimeEvent {
+                                    runtime_id,
+                                    event: bg_runtime::RuntimeEventPayload::Driver(
+                                        bg_runtime::DriverEvent::ObserverResyncRequired {
+                                            session_id: session_id.clone(),
+                                        },
+                                    ),
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        LagRecovery::Closed => break,
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

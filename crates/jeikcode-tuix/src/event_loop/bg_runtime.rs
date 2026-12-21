@@ -80,6 +80,10 @@ pub enum DriverEvent {
         working_dir: PathBuf,
         result: Result<Vec<crate::session::SessionMeta>, String>,
     },
+    /// 观察者订阅发生 Lagged 且日志已被淘汰时，通知主循环重新拉取权威会话快照。
+    ObserverResyncRequired {
+        session_id: String,
+    },
 }
 
 pub fn spawn_event_forwarder(
