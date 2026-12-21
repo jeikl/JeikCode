@@ -18,6 +18,13 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 self.screen
                     .draw_row(overlay.y as usize + dy, overlay.x as usize, row);
             }
+            // 模态自带输入框时由 overlay 接管硬件光标；否则保持隐藏。
+            if let Some((row, col)) = overlay.cursor {
+                self.screen.set_cursor(row, col);
+                self.screen.set_cursor_visible(true);
+            } else {
+                self.screen.set_cursor_visible(false);
+            }
         }
     }
 
@@ -92,7 +99,124 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // only when the fixed-height panel can't fit below the body.
         let body_bottom = self.body_bottom_row() as usize;
         let y = body_bottom.min(screen_h.saturating_sub(cells.len())) as u16;
-        ModalOverlayState { cells, x: 0, y }
+        ModalOverlayState {
+            cells,
+            x: 0,
+            y,
+            cursor: None,
+        }
+    }
+
+    /// Build the interactive PTY attach overlay by directly reusing the main
+    /// TUI composer's multi-line wrapping, windowing, prompt chevron, border
+    /// rules, and real terminal hardware cursor.
+    pub(super) fn build_pty_panel_overlay(
+        &self,
+        title: &DiffPanelRow,
+        rows: &[DiffPanelRow],
+        composer: &crate::render::ModalComposerBox,
+        status: &DiffPanelRow,
+        _win_width: u16,
+        win_height: u16,
+    ) -> ModalOverlayState {
+        let width = (self.screen.width() as usize).max(1);
+        let screen_h = (self.screen.height() as usize).max(1);
+        let make_row = |src: &DiffPanelRow| -> Vec<Cell> {
+            let mut target = vec![Cell::blank(); width];
+            self.paint_diff_panel_row(&mut target, src);
+            target
+        };
+        let blank_row = || vec![Cell::blank(); width];
+
+        let panel_h = (win_height as usize).clamp(1, screen_h);
+        // 固定框线共 5 行：面板顶边框、标题、输入框上边框、输入框下边框、状态栏。
+        const FIXED_CHROME: usize = 5;
+        // 扩高多行输入框时至少保留 1 行终端输出区域（极矮终端退化为单行输入）。
+        let max_composer_rows = panel_h
+            .saturating_sub(FIXED_CHROME + 1)
+            .clamp(1, MAX_INPUT_ROWS);
+
+        let (top_rule, middle_rows_cells, bot_rule, cursor_rel) = if composer.locked {
+            let mut locked_row = Vec::with_capacity(width);
+            push_str_cells(
+                &mut locked_row,
+                self.caps.prompt_chevron(),
+                &self.style_for(Role::Muted),
+            );
+            Self::pad_row_to_width(&mut locked_row, width, CellStyle::default());
+            (
+                self.build_rule_row_with_role(width, Role::Muted),
+                vec![locked_row],
+                self.build_input_bot_rule_with_role(width, 0, Role::Muted),
+                None,
+            )
+        } else {
+            let (safe, cursor_byte) = crate::render::sanitize_composer_text_and_cursor(
+                &composer.text,
+                composer.cursor_char,
+            );
+            let (lines, cursor_row, cursor_col) =
+                self.wrap_composer_text(&safe, cursor_byte, width);
+            let (view_start, middle_len, cursor_row_in_view) =
+                Self::window_composer_lines(&lines, cursor_row, max_composer_rows);
+            let middle_rows_cells: Vec<Vec<Cell>> = lines[view_start..view_start + middle_len]
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let mut row = self.build_middle_row(line, view_start + i == 0, false);
+                    Self::pad_row_to_width(&mut row, width, CellStyle::default());
+                    row
+                })
+                .collect();
+            let hidden_rows = lines.len() - middle_len;
+            let cursor_rel = composer
+                .cursor_char
+                .map(|_| (cursor_row_in_view, 2 + cursor_col));
+            (
+                self.build_rule_row(width, false),
+                middle_rows_cells,
+                self.build_input_bot_rule(width, hidden_rows, false),
+                cursor_rel,
+            )
+        };
+
+        let content_cap = panel_h.saturating_sub(FIXED_CHROME + middle_rows_cells.len());
+
+        let mut cells: Vec<Vec<Cell>> = Vec::with_capacity(panel_h);
+        cells.push(self.build_rule_row_with_role(width, Role::Muted));
+        cells.push(make_row(title));
+        let mut used = 0usize;
+        for row in rows.iter().take(content_cap) {
+            cells.push(make_row(row));
+            used += 1;
+        }
+        for _ in used..content_cap {
+            cells.push(blank_row());
+        }
+        cells.push(top_rule);
+        cells.extend(middle_rows_cells);
+        cells.push(bot_rule);
+        cells.push(make_row(status));
+        cells.truncate(panel_h);
+
+        let body_bottom = self.body_bottom_row() as usize;
+        let y = body_bottom.min(screen_h.saturating_sub(cells.len())) as u16;
+        // 面板顶边框(0) + 标题(1) + 内容区(content_cap) + 输入框上边框(1) = +3。
+        let composer_middle_top = y as usize + 3 + content_cap;
+        let cursor = cursor_rel.and_then(|(row_off, col_off)| {
+            let abs_row = composer_middle_top + row_off;
+            if abs_row >= y as usize + cells.len() || width == 0 {
+                return None;
+            }
+            let abs_col = col_off.min(width.saturating_sub(1));
+            Some(((abs_row + 1) as u16, (abs_col + 1) as u16))
+        });
+        ModalOverlayState {
+            cells,
+            x: 0,
+            y,
+            cursor,
+        }
     }
 
     /// Paint one `/diff` row into a pre-sized, full-width blank `target`. The

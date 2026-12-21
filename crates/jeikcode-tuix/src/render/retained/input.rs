@@ -233,6 +233,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // (`paint_footer`'s `suppress_cursor`). Everywhere else the input
         // box is editable — restore DECTCEM so type-ahead stays visible.
         // A TUI-local command (e.g. `/init`) keeps the composer editable.
+        if self.modal_overlay.is_some() {
+            return;
+        }
         if self
             .inflight_tool
             .as_ref()
@@ -456,19 +459,24 @@ impl<W: Write + Send> RetainedRenderer<W> {
             for row in &new_rows {
                 self.body_lines.push(row.clone());
             }
-            for (i, row) in new_rows.iter().enumerate() {
-                let r = first + i as u16;
-                let seq = format!("\x1b[{};1H\x1b[2K", r);
-                let _ = self.out.write_all(seq.as_bytes());
-                let bytes = serialize_row(row);
-                let _ = self.out.write_all(&bytes);
+            if self.modal_overlay.is_none() {
+                for (i, row) in new_rows.iter().enumerate() {
+                    let r = first + i as u16;
+                    let seq = format!("\x1b[{};1H\x1b[2K", r);
+                    let _ = self.out.write_all(seq.as_bytes());
+                    let bytes = serialize_row(row);
+                    let _ = self.out.write_all(&bytes);
+                }
+                // Direct CUPs above left the hardware cursor on the strip
+                // (often row 1 when the viewport is short). Re-anchor NOW —
+                // do not wait for the 5ms coalesce paint, and do NOT dirty:
+                // a follow-up `render_diff` would emit `CSI ? 2026 h` /
+                // `CSI ? 25 l` on every live-tail chunk and wedge stdin.
+                self.park_physical_cursor();
+            } else {
+                self.body_screen_synced = false;
+                self.dirty = true;
             }
-            // Direct CUPs above left the hardware cursor on the strip
-            // (often row 1 when the viewport is short). Re-anchor NOW —
-            // do not wait for the 5ms coalesce paint, and do NOT dirty:
-            // a follow-up `render_diff` would emit `CSI ? 2026 h` /
-            // `CSI ? 25 l` on every live-tail chunk and wedge stdin.
-            self.park_physical_cursor();
             // DO NOT erase the footer here. This used to emit
             // `\x1b[{bottom+1};1H\x1b[0J` (ED 0) to wipe everything below
             // the inflight strip — i.e. the whole input box — on EVERY
@@ -525,15 +533,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
         true
     }
 
-    pub(super) fn build_rule_row(&self, rule_width: usize, shell: bool) -> Vec<Cell> {
+    pub(super) fn build_rule_row_with_role(&self, rule_width: usize, role: Role) -> Vec<Cell> {
         let mut row = Vec::with_capacity(rule_width);
-        // `!` shell mode tints the box rules jeikcode brand-purple so the whole
-        // input frame reads as "this runs in the shell, not the agent".
-        let border = self.style_for(if shell {
-            Role::Shell
-        } else {
-            Role::InputBorder
-        });
+        let border = self.style_for(role);
         for _ in 0..rule_width {
             row.push(Cell {
                 ch: '─',
@@ -542,6 +544,62 @@ impl<W: Write + Send> RetainedRenderer<W> {
             });
         }
         row
+    }
+
+    pub(super) fn build_rule_row(&self, rule_width: usize, shell: bool) -> Vec<Cell> {
+        // `!` shell mode tints the box rules jeikcode brand-purple so the whole
+        // input frame reads as "this runs in the shell, not the agent".
+        self.build_rule_row_with_role(
+            rule_width,
+            if shell {
+                Role::Shell
+            } else {
+                Role::InputBorder
+            },
+        )
+    }
+
+    /// Wrap composer text with the shared prompt-chevron column reserve
+    /// (including JediTerm's extra trailing safety column) and locate the cursor.
+    pub(super) fn wrap_composer_text(
+        &self,
+        safe: &str,
+        cursor_byte: usize,
+        width: usize,
+    ) -> (Vec<String>, usize, usize) {
+        // "> " / "❯ " prompt prefix is 2 display cols; text fills the rest. On
+        // JediTerm reserve ONE extra trailing column so wide glyphs never trigger
+        // host soft-wrap duplication.
+        let prefix_and_reserve = if self.caps.jediterm { 3 } else { 2 };
+        let text_budget = width.saturating_sub(prefix_and_reserve);
+        let (mut lines, cursor_row, cursor_col) = if text_budget == 0 {
+            (vec![String::new()], 0usize, 0usize)
+        } else {
+            crate::width::wrap_with_cursor(safe, text_budget, cursor_byte)
+        };
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        (lines, cursor_row, cursor_col)
+    }
+
+    /// Compute the visible slice `(view_start, middle_rows, cursor_row_in_view)`
+    /// for a wrapped multi-line composer box capped to `max_rows`.
+    pub(super) fn window_composer_lines(
+        lines: &[String],
+        cursor_row: usize,
+        max_rows: usize,
+    ) -> (usize, usize, usize) {
+        let view_start = if lines.len() > max_rows {
+            cursor_row
+                .saturating_sub(max_rows.saturating_sub(1))
+                .min(lines.len() - max_rows)
+        } else {
+            0
+        };
+        let middle_rows = (lines.len() - view_start).min(max_rows);
+        let cursor_row_in_view = cursor_row.saturating_sub(view_start);
+        (view_start, middle_rows, cursor_row_in_view)
     }
 
     /// Top-rule variant that may overlay a session-name pill on the

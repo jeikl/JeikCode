@@ -26,9 +26,8 @@ use jeikcode_capabilities::memory::MemoryHook;
 
 use jeikcode_capabilities::session::snapshot::SnapshotPersistenceStatus;
 use jeikcode_capabilities::session::{
-    DisplayAnchor, DisplayHook, PresentationEntry, PresentationFile, PresentationRole,
-    SessionContextHook, SessionLease, SessionManager, SessionMeta, SnapshotHook,
-    StatusReminderHook, StorageOwner, TranscriptHook,
+    DisplayHook, PresentationFile, SessionContextHook, SessionLease, SessionManager, SessionMeta,
+    SnapshotHook, StatusReminderHook, StorageOwner, TranscriptHook,
 };
 use jeikcode_capabilities::skills::{
     register_skill_tools, runtime_skill_dirs, SkillCatalogHook, SkillRegistry,
@@ -1065,7 +1064,7 @@ impl CodingParts {
     /// session transition's persistence commit point; preparation and assembly
     /// deliberately leave the catalog untouched.
     pub(crate) fn publish_staged_session(&mut self) -> io::Result<()> {
-        self.publish_staged_session_with_first_input(None)
+        self.publish_staged_session_with_first_input(None, None)
             .map(|_| ())
     }
 
@@ -1080,6 +1079,7 @@ impl CodingParts {
     pub(crate) fn publish_staged_session_with_first_input(
         &mut self,
         first_user_input: Option<&str>,
+        first_user_id: Option<&str>,
     ) -> io::Result<Option<String>> {
         let Some(binding) = self.session.as_mut() else {
             return Ok(None);
@@ -1089,24 +1089,25 @@ impl CodingParts {
         };
         let mut meta = meta.clone();
         let mut snapshot = SessionSnapshot::new(Vec::new());
-        let mut presentation = PresentationFile::default();
+        let presentation = PresentationFile::default();
         let mut seeded_title = None;
 
         if let Some(raw) = first_user_input
             .map(str::trim)
             .filter(|text| !text.is_empty())
         {
-            // Persist the raw user turn so catalog/message_count > 0 immediately.
-            // turn_start inflight / turn_complete overwrite with the full
-            // (possibly wrap-expanded) conversation for the model.
+            // 首次提问只写入 snapshot（并携带调用方铸造的持久消息 ID），确保目录立即可见且
+            // WebUI 可按精确 ID 与 InputAccepted/UserIdentified 收敛；不再重复写入只读的
+            // presentation（.ui.json），否则首轮落盘前会多画一条「压缩前历史 只读」气泡。
             let mut first_msg = Message::user(raw);
             first_msg.display_text = Some(raw.to_string());
+            first_msg.id = first_user_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            first_msg.created_at_ms =
+                u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0);
             snapshot = SessionSnapshot::new(vec![first_msg]);
-            presentation.entries.push(PresentationEntry {
-                anchor: DisplayAnchor::AtStart,
-                role: PresentationRole::User,
-                text: raw.to_string(),
-            });
             meta.message_count = 1;
             if !meta.user_renamed {
                 if let Some(title) = crate::session_title::provisional_title_from_user_input(raw) {
@@ -3123,7 +3124,7 @@ mod tests {
                 .await
                 .unwrap();
         let seeded = parts
-            .publish_staged_session_with_first_input(Some("修复登录错误\n第二行"))
+            .publish_staged_session_with_first_input(Some("修复登录错误\n第二行"), Some("u-seed-1"))
             .unwrap();
         assert_eq!(seeded.as_deref(), Some("修复登录错误"));
         let binding = parts.session.as_ref().unwrap();
@@ -3135,6 +3136,12 @@ mod tests {
         let snap = binding.manager.load_snapshot(&binding.id).unwrap();
         assert_eq!(snap.messages.len(), 1);
         assert_eq!(snap.messages[0].text, "修复登录错误\n第二行");
+        assert_eq!(snap.messages[0].id.as_deref(), Some("u-seed-1"));
+        assert!(snap.messages[0].created_at_ms > 0);
+        // 首次提问只能写入快照，绝不能复制进只读 presentation（.ui.json），
+        // 否则 `/webui` 在首轮落盘前会多画一条「压缩前历史 只读」气泡。
+        let presentation = binding.manager.read_presentation(&binding.id).unwrap();
+        assert!(presentation.entries.is_empty());
     }
 
     #[tokio::test]
@@ -3158,7 +3165,7 @@ mod tests {
                 .await
                 .unwrap();
         let seeded = parts
-            .publish_staged_session_with_first_input(Some("should not become title"))
+            .publish_staged_session_with_first_input(Some("should not become title"), None)
             .unwrap();
         assert_eq!(seeded, None);
         let binding = parts.session.as_ref().unwrap();
@@ -3196,7 +3203,7 @@ mod tests {
             .is_err());
 
         parts
-            .publish_staged_session_with_first_input(Some("你好"))
+            .publish_staged_session_with_first_input(Some("你好"), None)
             .unwrap();
         let meta = parts
             .session

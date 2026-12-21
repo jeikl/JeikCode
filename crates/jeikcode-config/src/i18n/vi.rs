@@ -1493,6 +1493,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::TasksPtyTabHint => {
             "Tab/Shift+Tab chuyển · Enter gửi · Ctrl+C ^C · Ctrl+H ẩn/hiện · Esc quay lại".into()
         }
+        Msg::TasksPtyLockedHint => "Tab/Shift+Tab chuyển · Esc/Ctrl+G quay lại".into(),
         Msg::TasksPtyOwnerChanged => {
             "Quyền nhập đã trả về AI trước khi gửi; nhấn Esc để quay lại.".into()
         }

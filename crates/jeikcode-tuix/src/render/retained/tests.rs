@@ -12380,6 +12380,216 @@ fn on_resize_with_modal_overlay_preserves_transcript_and_drops_stale_overlay() {
 }
 
 #[test]
+fn tool_output_while_modal_overlay_active_never_bleeds_through_and_keeps_transcript() {
+    let (mut r, buf) = new_capturing(60, 18);
+    r.render(UiLine::User("hi".into()));
+    r.flush_deferred();
+
+    let title = DiffPanelRow::new(vec![
+        DiffPanelSpan::new("Tasks", DiffPanelTone::Warning).bold()
+    ]);
+    let panel_rows = vec![DiffPanelRow::new(vec![DiffPanelSpan::new(
+        "pty output line",
+        DiffPanelTone::Default,
+    )])];
+    r.render(UiLine::PtyPanel {
+        title,
+        rows: panel_rows,
+        composer: crate::render::ModalComposerBox {
+            text: "ls".into(),
+            cursor_char: Some(2),
+            locked: false,
+        },
+        status: DiffPanelRow::new(vec![DiffPanelSpan::new("[User]", DiffPanelTone::Add)]),
+        win_width: 60,
+        win_height: 15,
+    });
+    r.flush_deferred();
+    buf.lock().unwrap().clear();
+
+    // Main-agent tool calls arriving while the modal is open must stay buffered in
+    // body_lines without writing raw terminal bytes over the active overlay.
+    r.render(UiLine::ToolCall {
+        name: "Wait".into(),
+        detail: String::new(),
+    });
+    r.render(UiLine::ToolResult {
+        success: true,
+        summary: "1 line".into(),
+        diff_stats: None,
+        expanded: false,
+    });
+    let during_modal = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    assert!(
+        !during_modal.contains("Wait"),
+        "tool rows must not write directly over an open modal overlay: {during_modal:?}"
+    );
+    assert!(
+        r.body_lines.iter().any(|row| {
+            let line: String = row.iter().map(|c| c.ch).collect();
+            line.contains("Wait")
+        }),
+        "buffered tool output must remain in body_lines for when the modal closes"
+    );
+
+    // Closing the modal repaints the buffered transcript cleanly.
+    r.render(UiLine::ModalOverlayClear);
+    r.flush_deferred();
+    let after_close: String = r
+        .screen
+        .prev_cells_for_test()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|c| c.ch != '\0')
+                .map(|c| c.ch)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        after_close.contains("Wait"),
+        "closing the modal must reveal buffered tool output: {after_close}"
+    );
+}
+
+#[test]
+fn pty_panel_renders_composer_box_above_status_and_hides_cursor_when_locked() {
+    let (mut r, buf) = new_capturing(32, 14);
+    let mut vterm = crate::test_term::VirtualTerminal::new(32, 14);
+    let chevron = r.caps.prompt_chevron().to_string();
+    let title = DiffPanelRow::new(vec![
+        DiffPanelSpan::new("Attach", DiffPanelTone::Warning).bold()
+    ]);
+    let rows = vec![DiffPanelRow::new(vec![DiffPanelSpan::new(
+        "output",
+        DiffPanelTone::Default,
+    )])];
+    r.render(UiLine::PtyPanel {
+        title: title.clone(),
+        rows: rows.clone(),
+        composer: crate::render::ModalComposerBox {
+            text: "1+2".into(),
+            cursor_char: Some(3),
+            locked: false,
+        },
+        status: DiffPanelRow::new(vec![DiffPanelSpan::new("[User] plain", DiffPanelTone::Add)]),
+        win_width: 32,
+        win_height: 12,
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let overlay_user = r.modal_overlay.as_ref().expect("overlay present");
+    let row_str = |overlay: &crate::render::retained::ModalOverlayState, idx: usize| -> String {
+        overlay.cells[idx]
+            .iter()
+            .filter(|c| c.ch != '\0')
+            .map(|c| c.ch)
+            .collect()
+    };
+    let h = overlay_user.cells.len();
+    assert!(
+        row_str(overlay_user, h - 4).starts_with('─'),
+        "top rule above composer"
+    );
+    assert_eq!(
+        overlay_user.cells[h - 4][0].style,
+        r.style_for(Role::InputBorder),
+        "unlocked composer top rule must reuse Role::InputBorder"
+    );
+    let input_row = row_str(overlay_user, h - 3);
+    assert!(
+        input_row.starts_with(&format!("{chevron}1+2")),
+        "composer row must reuse main prompt chevron: {input_row:?}"
+    );
+    assert!(
+        !input_row.contains('|'),
+        "composer row must use hardware cursor instead of software '|': {input_row:?}"
+    );
+    assert_eq!(
+        overlay_user.cells[h - 2][0].style,
+        r.style_for(Role::InputBorder),
+        "unlocked composer bottom rule must reuse Role::InputBorder"
+    );
+    assert!(
+        row_str(overlay_user, h - 1).contains("[User] plain"),
+        "status row below bottom rule: {:?}",
+        row_str(overlay_user, h - 1)
+    );
+    let expected_row = (overlay_user.y as usize + (h - 3) + 1) as u16;
+    assert_eq!(
+        r.screen.peek_cursor(),
+        Some((expected_row, 6)),
+        "hardware cursor must sit right after '{chevron}1+2'"
+    );
+    assert!(
+        vterm.cursor_visible(),
+        "unlocked PTY composer must show the real terminal hardware cursor"
+    );
+
+    // Multi-line input wraps and expands upward, showing `+N more lines` when overflowing.
+    let long_input = "x".repeat(30 * 7 + 5);
+    r.render(UiLine::PtyPanel {
+        title: title.clone(),
+        rows: rows.clone(),
+        composer: crate::render::ModalComposerBox {
+            text: long_input.clone(),
+            cursor_char: Some(long_input.len()),
+            locked: false,
+        },
+        status: DiffPanelRow::new(vec![DiffPanelSpan::new("[User] wrap", DiffPanelTone::Add)]),
+        win_width: 32,
+        win_height: 14,
+    });
+    r.flush_deferred();
+    let overlay_wrap = r.modal_overlay.as_ref().expect("wrapped overlay present");
+    let wh = overlay_wrap.cells.len();
+    assert!(
+        row_str(overlay_wrap, wh - 2).contains("more lines"),
+        "overflowing wrapped composer must show '+N more lines': {:?}",
+        row_str(overlay_wrap, wh - 2)
+    );
+    assert!(
+        row_str(overlay_wrap, wh - 3).starts_with("  x"),
+        "continuation row must use the main composer 2-col indent: {:?}",
+        row_str(overlay_wrap, wh - 3)
+    );
+
+    // Locked (Agent-owned / exited) state hides text, dims border, and hides hardware cursor.
+    r.render(UiLine::PtyPanel {
+        title,
+        rows,
+        composer: crate::render::ModalComposerBox {
+            text: "secret".into(),
+            cursor_char: None,
+            locked: true,
+        },
+        status: DiffPanelRow::new(vec![DiffPanelSpan::new("[Agent]", DiffPanelTone::Warning)]),
+        win_width: 32,
+        win_height: 12,
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    let overlay_agent = r.modal_overlay.as_ref().expect("overlay present");
+    let ah = overlay_agent.cells.len();
+    let locked_input = row_str(overlay_agent, ah - 3);
+    assert!(locked_input.starts_with(&chevron));
+    assert_eq!(
+        overlay_agent.cells[ah - 4][0].style,
+        r.style_for(Role::Muted),
+        "locked composer border must be muted"
+    );
+    assert!(
+        !locked_input.contains('|') && !locked_input.contains("secret"),
+        "locked composer must hide text and cursor: {locked_input:?}"
+    );
+    assert!(
+        !vterm.cursor_visible(),
+        "locked PTY composer must hide the terminal hardware cursor"
+    );
+}
+
+#[test]
 fn on_resize_preserves_transcript_under_menu_picker_modal() {
     // The transcript-loss-on-resize bug hit EVERY modal, not just /view and
     // /diff: the handler's `clear_screen()` fired for any `active_modal`. The

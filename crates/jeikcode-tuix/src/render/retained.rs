@@ -121,11 +121,7 @@ impl std::ops::Deref for UserInputRows {
     }
 }
 
-/// Hard cap on how many rows the input box may DISPLAY before it scrolls
-/// internally. Bounds the footer so a long paste / typed text can't grow it
-/// past the screen height (the overflow bug). This caps DISPLAY only — the
-/// full text always lives in `input_buf` and is sent verbatim on submit.
-const MAX_INPUT_ROWS: usize = 6;
+use crate::render::MAX_INPUT_ROWS;
 
 /// Render context usage as `12.3k/131k tok` when both used and window
 /// are known, or `12.3k tok` when only the used count is known (provider
@@ -991,6 +987,8 @@ struct ModalOverlayState {
     cells: Vec<Vec<Cell>>,
     x: u16,
     y: u16,
+    /// 1-indexed ANSI `(row, col)` when the active modal owns a real hardware cursor.
+    cursor: Option<(u16, u16)>,
 }
 
 /// Tracking state for an active multi-row live group. Populated by

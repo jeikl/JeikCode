@@ -277,8 +277,48 @@ pub enum UiLine {
         win_width: u16,
         win_height: u16,
     },
+    /// Interactive PTY attach overlay reusing the main TUI bordered composer
+    /// box above a themed status hint bar.
+    PtyPanel {
+        title: DiffPanelRow,
+        rows: Vec<DiffPanelRow>,
+        composer: ModalComposerBox,
+        status: DiffPanelRow,
+        win_width: u16,
+        win_height: u16,
+    },
     /// Clear the overlay modal and restore the underlying frame.
     ModalOverlayClear,
+}
+
+/// Hard cap on how many rows the composer box may DISPLAY before it scrolls
+/// internally. Shared between the main footer composer and the PTY attach modal.
+pub(crate) const MAX_INPUT_ROWS: usize = 6;
+
+/// Sanitize composer text around a character cursor index and return the
+/// scrubbed text together with a guaranteed-valid byte cursor offset.
+pub(crate) fn sanitize_composer_text_and_cursor(
+    text: &str,
+    cursor_char: Option<usize>,
+) -> (String, usize) {
+    let raw_cursor_char = cursor_char.unwrap_or_else(|| text.chars().count());
+    let split_byte = text
+        .char_indices()
+        .nth(raw_cursor_char)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len());
+    let safe_prefix = crate::sanitize::scrub_controls(&text[..split_byte]);
+    let safe_suffix = crate::sanitize::scrub_controls(&text[split_byte..]);
+    let cursor_byte = safe_prefix.len();
+    (format!("{safe_prefix}{safe_suffix}"), cursor_byte)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModalComposerBox {
+    pub text: String,
+    /// Character column of the terminal hardware cursor inside `text`; `None` hides it when locked.
+    pub cursor_char: Option<usize>,
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

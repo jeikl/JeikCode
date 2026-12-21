@@ -567,6 +567,11 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 let Some(target_row) = self.body_row_for_index(row_idx) else {
                     return;
                 };
+                if self.modal_overlay.is_some() {
+                    self.body_screen_synced = false;
+                    self.dirty = true;
+                    return;
+                }
                 let seq = format!("\x1b[{};1H\x1b[K", target_row);
                 let _ = self.out.write_all(seq.as_bytes());
                 let bytes = serialize_row(&new_row);
@@ -1088,9 +1093,12 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                         self.scrolled_off
                     );
                     self.body_lines.pop();
-                    if bottom > 0 {
+                    if bottom > 0 && self.modal_overlay.is_none() {
                         let seq = format!("\x1b[{};1H\x1b[K", bottom);
                         let _ = self.out.write_all(seq.as_bytes());
+                    } else if self.modal_overlay.is_some() {
+                        self.body_screen_synced = false;
+                        self.dirty = true;
                     }
                     self.skip_body_scroll_count = self.skip_body_scroll_count.saturating_add(1);
                 }
@@ -1157,9 +1165,12 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                         self.scrolled_off
                     );
                     self.body_lines.pop();
-                    if bottom > 0 {
+                    if bottom > 0 && self.modal_overlay.is_none() {
                         let seq = format!("\x1b[{};1H\x1b[K", bottom);
                         let _ = self.out.write_all(seq.as_bytes());
+                    } else if self.modal_overlay.is_some() {
+                        self.body_screen_synced = false;
+                        self.dirty = true;
                     }
                     self.skip_body_scroll_count = self.skip_body_scroll_count.saturating_add(1);
                 }
@@ -1203,6 +1214,19 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.modal_overlay = Some(
                     self.build_diff_panel_overlay(&title, &rows, &footer, win_width, win_height),
                 );
+                self.diff_overlay_active = true;
+            }
+            UiLine::PtyPanel {
+                title,
+                rows,
+                composer,
+                status,
+                win_width,
+                win_height,
+            } => {
+                self.modal_overlay = Some(self.build_pty_panel_overlay(
+                    &title, &rows, &composer, &status, win_width, win_height,
+                ));
                 self.diff_overlay_active = true;
             }
             UiLine::ModalOverlayClear => {

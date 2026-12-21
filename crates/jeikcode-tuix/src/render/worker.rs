@@ -586,6 +586,7 @@ fn ui_line_tag(l: &UiLine) -> &'static str {
         UiLine::VisionPreprocessSuccess { .. } => "VisionPreprocessSuccess",
         UiLine::TurnSeparator { .. } => "TurnSeparator",
         UiLine::DiffPanel { .. } => "DiffPanel",
+        UiLine::PtyPanel { .. } => "PtyPanel",
         UiLine::ModalOverlayClear => "ModalOverlayClear",
     }
 }

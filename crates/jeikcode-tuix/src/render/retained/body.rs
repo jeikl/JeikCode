@@ -365,7 +365,12 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // the semantic replay completes.
         if (self.replaying && (self.caps.legacy_conhost || self.history_replay_max_rows.is_some()))
             || self.initial_history_replay_active
+            || self.modal_overlay.is_some()
         {
+            if self.modal_overlay.is_some() {
+                self.body_screen_synced = false;
+                self.dirty = true;
+            }
             return;
         }
         let h = self.screen.height() as usize;
@@ -588,7 +593,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         for _ in 0..remove {
             self.body_lines.pop();
         }
-        if bottom_before_pop > 0 {
+        if bottom_before_pop > 0 && self.modal_overlay.is_none() {
             let start = bottom_before_pop.saturating_sub(remove as u16 - 1).max(1);
             let mut seq = String::new();
             for row in start..=bottom_before_pop {
@@ -597,6 +602,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
             let _ = self.out.write_all(seq.as_bytes());
             self.screen
                 .invalidate_rows_from(start.saturating_sub(1) as usize);
+        } else if self.modal_overlay.is_some() {
+            self.body_screen_synced = false;
+            self.dirty = true;
         }
         true
     }
@@ -666,7 +674,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // clamped to the screen height so a multi-row strip lifted while the body overflows
         // (target saturated at the footer boundary) can't erase past the terminal bottom.
         let target = self.next_body_emit_row();
-        if target > 0 {
+        if target > 0 && self.modal_overlay.is_none() {
             let h = self.screen.height();
             let mut seq = String::new();
             for i in 0..n as u16 {
@@ -679,6 +687,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
             let _ = self.out.write_all(seq.as_bytes());
             self.screen
                 .invalidate_rows_from(target.saturating_sub(1) as usize);
+        } else if self.modal_overlay.is_some() {
+            self.body_screen_synced = false;
+            self.dirty = true;
         }
         true
     }
@@ -925,9 +936,14 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 for row in start_row..=bottom_before_truncate {
                     let _ = write!(seq, "\x1b[{};1H\x1b[K", row);
                 }
-                let _ = self.out.write_all(seq.as_bytes());
-                self.screen
-                    .invalidate_rows_from(start_row.saturating_sub(1) as usize);
+                if self.modal_overlay.is_none() {
+                    let _ = self.out.write_all(seq.as_bytes());
+                    self.screen
+                        .invalidate_rows_from(start_row.saturating_sub(1) as usize);
+                } else {
+                    self.body_screen_synced = false;
+                    self.dirty = true;
+                }
             }
             // The CUP+EL above erased the inflight rows in place — the
             // committed rows should land in those exact slots. Without
@@ -1825,6 +1841,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             | UiLine::ClearTransient
             | UiLine::InputCommit
             | UiLine::DiffPanel { .. }
+            | UiLine::PtyPanel { .. }
             | UiLine::ModalOverlayClear
             | UiLine::ReasoningPreview(_)
             | UiLine::ToolCallLiveTail { .. } => return,

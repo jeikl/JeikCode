@@ -359,6 +359,7 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksPtyTabHint => {
             "Tab/Shift+Tab تبديل · Enter إرسال · Ctrl+C ^C · Ctrl+H إخفاء · Esc رجوع".into()
         }
+        Msg::TasksPtyLockedHint => "Tab/Shift+Tab تبديل · Esc/Ctrl+G رجوع".into(),
         Msg::TasksPtyOwnerChanged => {
             "عاد التحكم في الإدخال إلى الذكاء الاصطناعي قبل الإرسال؛ اضغط Esc للعودة.".into()
         }

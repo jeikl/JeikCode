@@ -199,8 +199,6 @@ impl TasksModal {
         };
         let status = if !running {
             Some(t(Msg::TasksPtyExited).into_owned())
-        } else if !is_handoff && owner.as_deref() != Some("user") {
-            Some(t(Msg::TasksPtyAgentControlled).into_owned())
         } else {
             None
         };
@@ -224,6 +222,58 @@ impl TasksModal {
         };
         self.pending_kill = None;
         self.status = None;
+    }
+
+    fn try_close_on_ctrl_g(
+        &mut self,
+        code: KeyCode,
+        mods: KeyModifiers,
+        renderer: &mut dyn Renderer,
+    ) -> Option<ModalAction> {
+        if !crate::input::key_action::is_ctrl_letter(code, mods, 'g') {
+            return None;
+        }
+        if let View::Attach {
+            task_id,
+            input,
+            release_to_agent,
+            ..
+        } = &self.view
+        {
+            if *release_to_agent && input.trim().is_empty() {
+                use jeikcode_daemon::session_host::{InProcessSessionHost, SessionClient};
+                let _ = InProcessSessionHost::new().set_task_input_owner(task_id, false);
+                self.attach_drafts.remove(task_id);
+            } else if input.is_empty() {
+                self.attach_drafts.remove(task_id);
+            } else {
+                self.attach_drafts.insert(task_id.clone(), input.clone());
+            }
+        }
+        Some(Self::close(renderer))
+    }
+
+    fn apply_paste_text(&mut self, text: &str) {
+        if let View::Attach {
+            input,
+            cursor,
+            input_owner,
+            running,
+            ..
+        } = &mut self.view
+        {
+            if !*running || input_owner.as_deref() != Some("user") {
+                return;
+            }
+            let cur = (*cursor).min(input.chars().count());
+            let byte_pos = input
+                .char_indices()
+                .nth(cur)
+                .map(|(b, _)| b)
+                .unwrap_or(input.len());
+            input.insert_str(byte_pos, text);
+            *cursor = cur + text.chars().count();
+        }
     }
 
     fn close(renderer: &mut dyn Renderer) -> ModalAction {
@@ -505,7 +555,59 @@ impl TasksModal {
                     }
                     rows.push(DiffPanelRow::new(tab_spans));
                 }
-                let output_cap = content_cap.saturating_sub(rows.len()).max(1);
+                let input_enabled = *running && input_owner.as_deref() == Some("user");
+                let auto_masked = jeikcode_capabilities::tools::bash_pty::looks_sensitive_input(
+                    input.as_str(),
+                    output_tail_for_mask,
+                );
+                let masked = mask_override.unwrap_or(auto_masked);
+                let composer = if input_enabled {
+                    let chars = input.chars().count();
+                    let cur = (*cursor).min(chars);
+                    let text = if masked {
+                        "•".repeat(chars)
+                    } else {
+                        input.as_str().to_string()
+                    };
+                    crate::render::ModalComposerBox {
+                        text,
+                        cursor_char: Some(cur),
+                        locked: false,
+                    }
+                } else {
+                    // Agent 接管或进程已退出时禁止输入并隐藏光标。
+                    crate::render::ModalComposerBox {
+                        text: String::new(),
+                        cursor_char: None,
+                        locked: true,
+                    }
+                };
+                // 提前估算多行输入框占用行数，与渲染端保持一致，避免换行挤掉最新输出行。
+                let max_composer_rows = (win_height as usize)
+                    .saturating_sub(6)
+                    .clamp(1, crate::render::MAX_INPUT_ROWS);
+                let composer_rows = if input_enabled {
+                    let (safe, cursor_byte) = crate::render::sanitize_composer_text_and_cursor(
+                        &composer.text,
+                        composer.cursor_char,
+                    );
+                    // 按 JediTerm 保守列预算预留尾列，确保任何终端都不裁剪输出末尾。
+                    let text_budget = (win_width as usize).saturating_sub(3);
+                    let wrapped = if text_budget == 0 {
+                        1
+                    } else {
+                        crate::width::wrap_with_cursor(&safe, text_budget, cursor_byte)
+                            .0
+                            .len()
+                    };
+                    wrapped.clamp(1, max_composer_rows)
+                } else {
+                    1
+                };
+                let attach_cap = (win_height as usize)
+                    .saturating_sub(5 + composer_rows)
+                    .max(1);
+                let output_cap = attach_cap.saturating_sub(rows.len()).max(1);
                 if *missing {
                     rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
                         t(Msg::TasksLogMissing),
@@ -540,54 +642,60 @@ impl TasksModal {
                         ]));
                     }
                     let remaining = lines.len().saturating_sub(*scroll + window);
-                    if remaining > 0 && rows.len() < content_cap {
+                    if remaining > 0 && rows.len() < attach_cap {
                         rows.push(DiffPanelRow::new(vec![DiffPanelSpan::new(
                             format!("↓ {remaining}"),
                             DiffPanelTone::Muted,
                         )]));
                     }
                 }
-                let auto_masked = jeikcode_capabilities::tools::bash_pty::looks_sensitive_input(
-                    input.as_str(),
-                    output_tail_for_mask,
-                );
-                let masked = mask_override.unwrap_or(auto_masked);
-                let displayed_input = if masked {
-                    let chars = input.chars().count();
-                    let cur = (*cursor).min(chars);
-                    format!("{}|{}", "•".repeat(cur), "•".repeat(chars - cur))
-                } else {
-                    let chars: Vec<char> = input.chars().collect();
-                    let cur = (*cursor).min(chars.len());
-                    let before: String = chars[..cur].iter().collect();
-                    let after: String = chars[cur..].iter().collect();
-                    format!("{before}|{after}")
-                };
-                let mask_label = if masked {
-                    t(Msg::TasksPtyMaskOn)
-                } else {
-                    t(Msg::TasksPtyMaskOff)
-                };
-                let owner_hint = if !*running {
-                    t(Msg::TasksPtyExited).into_owned()
+                let (owner_hint, owner_tone) = if !*running {
+                    (t(Msg::TasksPtyExited).into_owned(), DiffPanelTone::Muted)
                 } else if input_owner.as_deref() == Some("user") {
-                    t(Msg::SystemEventOwnerUser).into_owned()
+                    (
+                        t(Msg::SystemEventOwnerUser).into_owned(),
+                        DiffPanelTone::Add,
+                    )
                 } else {
-                    t(Msg::SystemEventOwnerAgent).into_owned()
+                    (
+                        t(Msg::SystemEventOwnerAgent).into_owned(),
+                        DiffPanelTone::Warning,
+                    )
                 };
-                let mut footer = format!(
-                    "{} ({}): {}  [{}]  {}",
-                    t(Msg::TasksAttachInputLabel),
-                    mask_label,
-                    displayed_input,
-                    owner_hint,
-                    t(Msg::TasksPtyTabHint)
-                );
-                if let Some(status) = status.as_deref().filter(|s| !s.trim().is_empty()) {
-                    footer.push_str(" · ");
-                    footer.push_str(status);
+                let mut status_spans =
+                    vec![DiffPanelSpan::new(format!("[{owner_hint}]"), owner_tone).bold()];
+                if input_enabled {
+                    let mask_label = if masked {
+                        t(Msg::TasksPtyMaskOn)
+                    } else {
+                        t(Msg::TasksPtyMaskOff)
+                    };
+                    status_spans.push(DiffPanelSpan::new(
+                        format!("  {mask_label} · {}", t(Msg::TasksPtyTabHint)),
+                        DiffPanelTone::Muted,
+                    ));
+                } else {
+                    status_spans.push(DiffPanelSpan::new(
+                        format!("  {}", t(Msg::TasksPtyLockedHint)),
+                        DiffPanelTone::Muted,
+                    ));
                 }
-                (title, rows, footer)
+                if let Some(status_text) = status.as_deref().filter(|s| !s.trim().is_empty()) {
+                    status_spans.push(DiffPanelSpan::new(
+                        format!(" · {status_text}"),
+                        DiffPanelTone::Warning,
+                    ));
+                }
+                renderer.render(UiLine::PtyPanel {
+                    title,
+                    rows,
+                    composer,
+                    status: DiffPanelRow::new(status_spans),
+                    win_width,
+                    win_height,
+                });
+                renderer.flush();
+                return;
             }
         };
         renderer.render(UiLine::DiffPanel {
@@ -611,6 +719,10 @@ impl Modal for TasksModal {
         ctx: &mut LoopCtx,
         renderer: &mut dyn Renderer,
     ) -> Result<ModalAction> {
+        // Ctrl+G 切换语义：再次按下直接退出终端面板回到主对话界面。
+        if let Some(action) = self.try_close_on_ctrl_g(code, _mods, renderer) {
+            return Ok(action);
+        }
         if matches!(code, KeyCode::Char('q')) && !matches!(&self.view, View::Attach { .. }) {
             return Ok(Self::close(renderer));
         }
@@ -727,9 +839,10 @@ impl Modal for TasksModal {
                 use jeikcode_daemon::session_host::{
                     InProcessSessionHost, SessionClient, WriteStdinAck,
                 };
-                let content_cap = (Self::window_size().1 as usize).saturating_sub(5).max(1);
+                let content_cap = (Self::window_size().1 as usize).saturating_sub(6).max(1);
                 let page = content_cap.saturating_sub(1).max(1);
                 let max_scroll = lines.len().saturating_sub(page);
+                let input_enabled = running && input_owner.as_deref() == Some("user");
                 let mut back = false;
                 let mut switch_target: Option<
                     jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask,
@@ -746,19 +859,19 @@ impl Modal for TasksModal {
                     KeyCode::Esc => {
                         back = true;
                     }
-                    KeyCode::Left => {
+                    KeyCode::Left if input_enabled => {
                         cursor = cursor.saturating_sub(1);
                     }
-                    KeyCode::Right => {
+                    KeyCode::Right if input_enabled => {
                         cursor = (cursor + 1).min(input.chars().count());
                     }
-                    KeyCode::Home => {
+                    KeyCode::Home if input_enabled => {
                         cursor = 0;
                     }
-                    KeyCode::End => {
+                    KeyCode::End if input_enabled => {
                         cursor = input.chars().count();
                     }
-                    KeyCode::Delete => {
+                    KeyCode::Delete if input_enabled => {
                         let len_chars = input.chars().count();
                         if cursor < len_chars {
                             let start = char_to_byte(input.as_str(), cursor);
@@ -795,7 +908,7 @@ impl Modal for TasksModal {
                         scroll = scroll.saturating_add(page).min(max_scroll);
                         follow = scroll >= max_scroll;
                     }
-                    KeyCode::Enter => {
+                    KeyCode::Enter if input_enabled => {
                         let mut data = Zeroizing::new(input.as_str().to_string());
                         data.push('\n');
                         match host.write_task_stdin(&task_id, Some(owner_epoch), data.as_str()) {
@@ -826,7 +939,7 @@ impl Modal for TasksModal {
                             WriteStdinAck::LockedByAgent { current_epoch } => {
                                 owner_epoch = current_epoch;
                                 input_owner = Some("agent".to_string());
-                                status = Some(t(Msg::TasksPtyAgentControlled).into_owned());
+                                status = None;
                             }
                             WriteStdinAck::TaskExited => {
                                 running = false;
@@ -835,7 +948,7 @@ impl Modal for TasksModal {
                             WriteStdinAck::Failed { reason } => status = Some(reason),
                         }
                     }
-                    KeyCode::Backspace => {
+                    KeyCode::Backspace if input_enabled => {
                         if cursor > 0 {
                             let start = char_to_byte(input.as_str(), cursor - 1);
                             let end = char_to_byte(input.as_str(), cursor);
@@ -844,7 +957,7 @@ impl Modal for TasksModal {
                         }
                     }
                     KeyCode::Char(c) if _mods.contains(KeyModifiers::CONTROL) => {
-                        if c.eq_ignore_ascii_case(&'c') {
+                        if c.eq_ignore_ascii_case(&'c') && input_enabled {
                             match host.write_task_stdin(&task_id, Some(owner_epoch), "\u{3}") {
                                 WriteStdinAck::Ok {
                                     owner_epoch: new_epoch,
@@ -863,7 +976,7 @@ impl Modal for TasksModal {
                                 WriteStdinAck::LockedByAgent { current_epoch } => {
                                     owner_epoch = current_epoch;
                                     input_owner = Some("agent".to_string());
-                                    status = Some(t(Msg::TasksPtyAgentControlled).into_owned());
+                                    status = None;
                                 }
                                 WriteStdinAck::TaskExited => {
                                     running = false;
@@ -871,7 +984,7 @@ impl Modal for TasksModal {
                                 }
                                 WriteStdinAck::Failed { reason } => status = Some(reason),
                             }
-                        } else if c.eq_ignore_ascii_case(&'h') {
+                        } else if c.eq_ignore_ascii_case(&'h') && input_enabled {
                             let auto_masked =
                                 jeikcode_capabilities::tools::bash_pty::looks_sensitive_input(
                                     input.as_str(),
@@ -882,7 +995,8 @@ impl Modal for TasksModal {
                         }
                     }
                     KeyCode::Char(c)
-                        if crate::input::key_action::typable_char(code, _mods) == Some(c) =>
+                        if input_enabled
+                            && crate::input::key_action::typable_char(code, _mods) == Some(c) =>
                     {
                         let byte_pos = char_to_byte(input.as_str(), cursor);
                         input.insert(byte_pos, c);
@@ -1093,7 +1207,7 @@ impl Modal for TasksModal {
                 if *follow && (new_lines != *lines || new_missing != *missing) {
                     *lines = new_lines;
                     *missing = new_missing;
-                    let content_cap = (Self::window_size().1 as usize).saturating_sub(5).max(1);
+                    let content_cap = (Self::window_size().1 as usize).saturating_sub(6).max(1);
                     let page = content_cap.saturating_sub(1).max(1);
                     *scroll = lines.len().saturating_sub(page);
                     changed = true;
@@ -1111,16 +1225,7 @@ impl Modal for TasksModal {
         _ctx: &mut LoopCtx,
         _renderer: &mut dyn Renderer,
     ) -> Result<ModalAction> {
-        if let View::Attach { input, cursor, .. } = &mut self.view {
-            let cur = (*cursor).min(input.chars().count());
-            let byte_pos = input
-                .char_indices()
-                .nth(cur)
-                .map(|(b, _)| b)
-                .unwrap_or(input.len());
-            input.insert_str(byte_pos, text);
-            *cursor = cur + text.chars().count();
-        }
+        self.apply_paste_text(text);
         Ok(ModalAction::Continue)
     }
 
@@ -1130,5 +1235,164 @@ impl Modal for TasksModal {
 
     fn allows_ctrl_c(&self) -> bool {
         matches!(self.view, View::Attach { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::Renderer;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default, Clone)]
+    struct CaptureRenderer(Arc<Mutex<Vec<UiLine>>>);
+
+    impl Renderer for CaptureRenderer {
+        fn render(&mut self, line: UiLine) {
+            self.0.lock().unwrap().push(line);
+        }
+        fn flush(&mut self) {}
+        fn shutdown(&mut self) {}
+        fn reset(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn suspend_for_external(&mut self) {}
+        fn resume_from_external(&mut self) {}
+        fn flush_deferred(&mut self) {}
+    }
+
+    #[test]
+    fn ctrl_g_closes_modal_from_list_and_attach() {
+        let mut renderer = CaptureRenderer::default();
+
+        let mut list = TasksModal::open();
+        let action =
+            list.try_close_on_ctrl_g(KeyCode::Char('g'), KeyModifiers::CONTROL, &mut renderer);
+        assert!(matches!(action, Some(ModalAction::Close)));
+        let raw_action =
+            list.try_close_on_ctrl_g(KeyCode::Char('\x07'), KeyModifiers::NONE, &mut renderer);
+        assert!(
+            matches!(raw_action, Some(ModalAction::Close)),
+            "raw ASCII BEL encoding for Ctrl+G must also close TasksModal"
+        );
+
+        let mut attach = TasksModal::open();
+        attach.view = View::Attach {
+            task_id: "job_test_ctrlg".into(),
+            command: "python calc.py".into(),
+            log_path: String::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            missing: false,
+            follow: true,
+            input: Zeroizing::new("draft".into()),
+            cursor: 5,
+            status: None,
+            release_to_agent: false,
+            input_owner: Some("user".into()),
+            owner_epoch: 1,
+            running: true,
+            output_tail_for_mask: String::new(),
+            mask_override: None,
+        };
+        let action =
+            attach.try_close_on_ctrl_g(KeyCode::Char('g'), KeyModifiers::CONTROL, &mut renderer);
+        assert!(matches!(action, Some(ModalAction::Close)));
+        assert_eq!(
+            attach
+                .attach_drafts
+                .get("job_test_ctrlg")
+                .map(|s| s.as_str()),
+            Some("draft")
+        );
+    }
+
+    #[test]
+    fn attach_locks_input_and_paste_when_agent_owns_pty_and_hides_redundant_status() {
+        let _g = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let state = UiState::new();
+        let mut renderer = CaptureRenderer::default();
+
+        let mut modal = TasksModal::open();
+        modal.view = View::Attach {
+            task_id: "job_agent".into(),
+            command: "python game.py".into(),
+            log_path: String::new(),
+            lines: vec!["ready".into()],
+            scroll: 0,
+            missing: false,
+            follow: true,
+            input: Zeroizing::new(String::new()),
+            cursor: 0,
+            status: None,
+            release_to_agent: true,
+            input_owner: Some("agent".into()),
+            owner_epoch: 2,
+            running: true,
+            output_tail_for_mask: String::new(),
+            mask_override: None,
+        };
+        modal.apply_paste_text("pasted");
+        modal.redraw(&state, &mut renderer);
+
+        let View::Attach { input, status, .. } = &modal.view else {
+            panic!("expected View::Attach");
+        };
+        assert!(input.is_empty(), "agent-owned PTY must reject paste");
+        assert!(
+            status.is_none(),
+            "agent-owned PTY must not append duplicate Agent-controlled status text"
+        );
+        let emitted = renderer.0.lock().unwrap();
+        let panel = emitted
+            .iter()
+            .rev()
+            .find_map(|line| match line {
+                UiLine::PtyPanel {
+                    composer, status, ..
+                } => Some((composer, status)),
+                _ => None,
+            })
+            .expect("expected PtyPanel render");
+        assert!(panel.0.locked);
+        assert!(panel.0.cursor_char.is_none());
+        let status_text: String = panel.1.spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(status_text.contains("[Agent]"));
+        assert!(!status_text.contains("Agent 正在接管"));
+        assert!(!status_text.contains("输入 ("));
+    }
+
+    #[test]
+    fn enter_attach_for_agent_owned_pty_does_not_seed_agent_controlled_status() {
+        let mut modal = TasksModal::open();
+        let task = jeikcode_capabilities::tools::bash_runtime::ActiveBackgroundTask {
+            task_id: "job_owned_by_agent".into(),
+            command: "python calc.py".into(),
+            log_path: String::new(),
+            uptime_secs: 3,
+            started_at_ms: 1,
+            hard_limit_secs: 0,
+            pid: 0,
+            pty: true,
+            kind: jeikcode_kernel::tool::TaskKind::DetachedService,
+            input_owner: Some("agent".into()),
+            owner_epoch: 1,
+        };
+        modal.enter_attach_for(&task);
+        let View::Attach {
+            status,
+            input_owner,
+            ..
+        } = &modal.view
+        else {
+            panic!("expected View::Attach");
+        };
+        assert_eq!(input_owner.as_deref(), Some("agent"));
+        assert!(
+            !status
+                .as_deref()
+                .is_some_and(|s| s.contains("Agent") && s.contains("接管")),
+            "enter_attach_for must not duplicate ownership text in status: {status:?}"
+        );
     }
 }

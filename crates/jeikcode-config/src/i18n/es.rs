@@ -361,6 +361,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksPtyTabHint => {
             "Tab/Shift+Tab cambiar · Enter enviar · Ctrl+C ^C · Ctrl+H ocultar · Esc volver".into()
         }
+        Msg::TasksPtyLockedHint => "Tab/Shift+Tab cambiar · Esc/Ctrl+G volver".into(),
         Msg::TasksPtyOwnerChanged => {
             "El control de entrada volvió a la IA antes de enviar; pulsa Esc.".into()
         }

@@ -360,6 +360,7 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksPtyTabHint => {
             "Tab/Shift+Tab 切替 · Enter 送信 · Ctrl+C ^C · Ctrl+H 表示切替 · Esc 戻る".into()
         }
+        Msg::TasksPtyLockedHint => "Tab/Shift+Tab 切替 · Esc/Ctrl+G 戻る".into(),
         Msg::TasksPtyOwnerChanged => {
             "送信前に入力制御が AI に戻りました。Esc で戻ってください。".into()
         }

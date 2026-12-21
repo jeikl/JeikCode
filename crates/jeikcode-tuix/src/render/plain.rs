@@ -647,7 +647,7 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                 let _ = writeln!(self.out, "  {}  {}", msg, model);
                 let _ = writeln!(self.out);
             }
-            UiLine::DiffPanel { .. } => {
+            UiLine::DiffPanel { .. } | UiLine::PtyPanel { .. } => {
                 // No overlay rendering in plain mode.
             }
             UiLine::ModalOverlayClear => {

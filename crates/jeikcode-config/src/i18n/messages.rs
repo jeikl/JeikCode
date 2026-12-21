@@ -2079,6 +2079,7 @@ pub enum Msg<'a> {
         count: usize,
     },
     TasksPtyTabHint,
+    TasksPtyLockedHint,
     TasksPtyOwnerChanged,
     TasksPtyExited,
     TasksPtyMaskOn,

@@ -1531,6 +1531,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::TasksPtyTabHint => {
             "Tab/Shift+Tab 切换终端 · Enter 发送 · Ctrl+C 发送中断 · Ctrl+H 显隐 · Esc 返回".into()
         }
+        Msg::TasksPtyLockedHint => "Tab/Shift+Tab 切换终端 · Esc/Ctrl+G 返回".into(),
         Msg::TasksPtyOwnerChanged => "输入控制权已交回 AI，未发送；按 Esc 返回。".into(),
         Msg::TasksPtyExited => "终端进程已退出。".into(),
         Msg::TasksPtyMaskOn => "掩码".into(),

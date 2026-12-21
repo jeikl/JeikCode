@@ -4049,10 +4049,10 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Some(runtime) = resources.as_mut() {
                             let seed_input = (!title_seed_text.trim().is_empty())
                                 .then_some(title_seed_text.as_str());
-                            match runtime
-                                .parts
-                                .publish_staged_session_with_first_input(seed_input)
-                            {
+                            match runtime.parts.publish_staged_session_with_first_input(
+                                seed_input,
+                                input.id.as_deref(),
+                            ) {
                                 Ok(Some(name)) => {
                                     is_fresh_staged_session = true;
                                     let _ = runtime_event_tx.send(

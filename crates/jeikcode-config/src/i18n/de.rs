@@ -365,6 +365,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             "Tab/Shift+Tab wechseln · Enter senden · Ctrl+C ^C · Ctrl+H maskieren · Esc zurück"
                 .into()
         }
+        Msg::TasksPtyLockedHint => "Tab/Shift+Tab wechseln · Esc/Ctrl+G zurück".into(),
         Msg::TasksPtyOwnerChanged => {
             "Eingabesteuerung wurde vor dem Senden an die KI zurückgegeben; Esc für zurück."
                 .into()

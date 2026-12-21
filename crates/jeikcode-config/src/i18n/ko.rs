@@ -357,6 +357,7 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TasksPtyTabHint => {
             "Tab/Shift+Tab 전환 · Enter 전송 · Ctrl+C ^C · Ctrl+H 가리기 · Esc 뒤로".into()
         }
+        Msg::TasksPtyLockedHint => "Tab/Shift+Tab 전환 · Esc/Ctrl+G 뒤로".into(),
         Msg::TasksPtyOwnerChanged => {
             "전송 전에 입력 제어권이 AI로 돌아갔습니다. Esc로 돌아가세요.".into()
         }

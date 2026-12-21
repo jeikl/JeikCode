@@ -1625,15 +1625,6 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // padding for the input box only).
         let rule_width = w.saturating_sub(PAD_COL * 2);
         let input_rule_width = w;
-        // "> " prompt prefix is 2 display cols; text fills the rest. On JediTerm
-        // (DevEco Studio / IntelliJ terminals) reserve ONE extra trailing column:
-        // its no-fallback paint layer soft-wraps a row whose last column holds a
-        // (wide CJK) glyph, colliding that soft-wrap with our own explicit wrap
-        // and duplicating/garbling the row. Keeping the last column empty means
-        // no glyph ever reaches the edge, so JediTerm never auto-wraps.
-        let prefix_and_reserve = if self.caps.jediterm { 3 } else { 2 };
-        let text_budget = input_rule_width.saturating_sub(prefix_and_reserve);
-
         // Wrap input + locate cursor in wrapped layout.
         let ghost_active = self.input_buf.is_empty()
             && self
@@ -1651,14 +1642,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             scrub_controls(&self.input_buf)
         };
-        let (mut lines, cursor_row_in_middle, cursor_col_in_row) = if text_budget == 0 {
-            (vec![String::new()], 0usize, 0usize)
-        } else {
-            crate::width::wrap_with_cursor(&safe, text_budget, self.input_cursor_byte)
-        };
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
+        let (lines, cursor_row_in_middle, cursor_col_in_row) =
+            self.wrap_composer_text(&safe, self.input_cursor_byte, input_rule_width);
 
         // Paginate menu using the kind-specific cap.
         let max_menu = self.max_menu_rows(h, 4);
@@ -2006,15 +1991,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
             menu_rows,
             status_rows + goal_rows + top_panel_rows + approval_rows + command_output_rows,
         );
-        let input_view_start = if lines.len() > max_input_rows {
-            cursor_row_in_middle
-                .saturating_sub(max_input_rows.saturating_sub(1))
-                .min(lines.len() - max_input_rows)
-        } else {
-            0
-        };
-        let middle_rows = (lines.len() - input_view_start).min(max_input_rows);
-        let cursor_row_in_middle = cursor_row_in_middle.saturating_sub(input_view_start);
+        let (input_view_start, middle_rows, cursor_row_in_middle) =
+            Self::window_composer_lines(&lines, cursor_row_in_middle, max_input_rows);
         // When an approval panel is active, we replace the input box with the
         // approval panel (saves 2+ rows) and hide the status row.
         let approval_active = self.approval_active();
@@ -3035,16 +3013,16 @@ impl<W: Write + Send> RetainedRenderer<W> {
         rows
     }
 
-    /// Bottom rule of the input box. When `hidden_rows > 0` (the input is
-    /// scrolled), embed a muted `+N more lines` hint at the right so the user
-    /// sees the content is hidden (still in `input_buf`), not lost.
-    pub(super) fn build_input_bot_rule(
+    /// Bottom rule of the input box parameterized by border role. When
+    /// `hidden_rows > 0` (the input is scrolled), embed a muted
+    /// `+N more lines` hint at the right so the user sees content is hidden.
+    pub(super) fn build_input_bot_rule_with_role(
         &self,
         rule_width: usize,
         hidden_rows: usize,
-        shell: bool,
+        role: Role,
     ) -> Vec<Cell> {
-        let mut row = self.build_rule_row(rule_width, shell);
+        let mut row = self.build_rule_row_with_role(rule_width, role);
         if hidden_rows == 0 {
             return row;
         }
@@ -3063,5 +3041,25 @@ impl<W: Write + Send> RetainedRenderer<W> {
             };
         }
         row
+    }
+
+    /// Bottom rule of the input box. When `hidden_rows > 0` (the input is
+    /// scrolled), embed a muted `+N more lines` hint at the right so the user
+    /// sees the content is hidden (still in `input_buf`), not lost.
+    pub(super) fn build_input_bot_rule(
+        &self,
+        rule_width: usize,
+        hidden_rows: usize,
+        shell: bool,
+    ) -> Vec<Cell> {
+        self.build_input_bot_rule_with_role(
+            rule_width,
+            hidden_rows,
+            if shell {
+                Role::Shell
+            } else {
+                Role::InputBorder
+            },
+        )
     }
 }
