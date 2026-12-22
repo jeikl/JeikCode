@@ -29,7 +29,7 @@ struct WaitArgs {
         alias = "handToUser",
         alias = "ptyToUser"
     )]
-    pty_to_user: bool,
+    pty_to_user: Option<bool>,
     #[serde(default)]
     task_id: Option<String>,
 }
@@ -69,12 +69,11 @@ impl Tool for WaitTool {
             "properties": {
                 "pty_to_user": {
                     "type": "boolean",
-                    "default": false,
-                    "description": "Whether to hand this PTY terminal's input to the user for this wait; effective only when run_mode=\"pty\". Omitted or false: reclaim the PTY terminal's input control to you (for task_id, or all active PTY tasks if task_id is omitted). true: hand the specified PTY to the user for input (suitable when, in your judgment, the user must personally enter keys/secrets, input cannot be provided through CLI, an interactive script/program requires it, or the user explicitly asks to type it themselves)."
+                    "description": "Whether to change a PTY terminal's input control for this wait; effective only when run_mode=\"pty\". Omitted: keep every active PTY's current input control unchanged. true: hand the target PTY to the user for input (suitable when, in your judgment, the user must personally enter keys/secrets, input cannot be provided through CLI, an interactive script/program requires it, or the user explicitly asks to type it themselves). false: reclaim the target PTY's input control to you."
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "Effective only when run_mode=\"pty\". Specifies the target PTY task ID: when pty_to_user=true, hands that PTY terminal's input control to the user; when pty_to_user is omitted or false, reclaims that PTY terminal's input control to you. May be omitted when only one PTY is active, when reclaiming all active PTY tasks, or when no PTY terminal exists."
+                    "description": "Effective only when run_mode=\"pty\" and pty_to_user is explicitly true or false. Target PTY task ID to hand to the user or reclaim to you. May be omitted when only 1 PTY is active or none is active; required when 2+ PTYs are active."
                 }
             },
             "additionalProperties": false
@@ -111,18 +110,19 @@ impl Tool for WaitTool {
             }
         };
         let runtime = self.runtime_state();
-        let pty_tasks: Vec<String> = runtime
-            .active_background_tasks()
-            .into_iter()
-            .filter(|task| task.pty)
-            .map(|task| task.task_id)
-            .collect();
-        let requested_task_id = parsed
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty());
-        if parsed.pty_to_user {
+        // 缺省 pty_to_user 时保持各终端当前输入归属不变；显式 true/false 走完全对称的单终端省略 / 多终端必传校验。
+        if let Some(hand_to_user) = parsed.pty_to_user {
+            let pty_tasks: Vec<String> = runtime
+                .active_background_tasks()
+                .into_iter()
+                .filter(|task| task.pty)
+                .map(|task| task.task_id)
+                .collect();
+            let requested_task_id = parsed
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
             let target = if let Some(task_id) = requested_task_id {
                 if !pty_tasks.iter().any(|id| id == task_id) {
                     return err(format!(
@@ -135,35 +135,18 @@ impl Tool for WaitTool {
                     0 => None,
                     1 => Some(pty_tasks[0].clone()),
                     _ => {
-                        return err(
-                            "wait: multiple PTY tasks are active; specify task_id for pty_to_user=true.",
-                        )
+                        let active_ids = pty_tasks.join(", ");
+                        return err(format!(
+                            "wait: multiple PTY tasks are active ({active_ids}); specify task_id for pty_to_user={hand_to_user}, or omit pty_to_user to keep all PTY input owners unchanged."
+                        ));
                     }
                 }
             };
             if let Some(target) = target {
                 if let Err(error) = super::bash_runtime::set_user_input_takeover_for_runtime(
-                    &runtime, &target, true,
-                ) {
-                    return err(format!("wait: {error}"));
-                }
-            }
-        } else if let Some(task_id) = requested_task_id {
-            if !pty_tasks.iter().any(|id| id == task_id) {
-                return err(format!(
-                    "wait: PTY task `{task_id}` is not active in this session."
-                ));
-            }
-            if let Err(error) =
-                super::bash_runtime::set_user_input_takeover_for_runtime(&runtime, task_id, false)
-            {
-                return err(format!("wait: {error}"));
-            }
-        } else {
-            // pty_to_user 缺省或为 false 且未指定 task_id 时，把当前会话所有活跃 PTY 统一切回 Agent 接管。
-            for task_id in &pty_tasks {
-                if let Err(error) = super::bash_runtime::set_user_input_takeover_for_runtime(
-                    &runtime, task_id, false,
+                    &runtime,
+                    &target,
+                    hand_to_user,
                 ) {
                     return err(format!("wait: {error}"));
                 }
@@ -243,11 +226,20 @@ mod tests {
             r#"{"ptyToUser":true}"#,
         ] {
             let parsed: WaitArgs = serde_json::from_str(raw).expect("alias parse ok");
-            assert!(parsed.pty_to_user, "{raw} must normalize to pty_to_user");
+            assert_eq!(
+                parsed.pty_to_user,
+                Some(true),
+                "{raw} must normalize to pty_to_user=true"
+            );
         }
         let canonical: WaitArgs =
             serde_json::from_str(r#"{"pty_to_user":true}"#).expect("canonical parse ok");
-        assert!(canonical.pty_to_user);
+        assert_eq!(canonical.pty_to_user, Some(true));
+        let explicit_false: WaitArgs =
+            serde_json::from_str(r#"{"pty_to_user":false}"#).expect("false parse ok");
+        assert_eq!(explicit_false.pty_to_user, Some(false));
+        let omitted: WaitArgs = serde_json::from_str("{}").expect("omitted parse ok");
+        assert_eq!(omitted.pty_to_user, None);
     }
 
     #[test]
@@ -257,7 +249,7 @@ mod tests {
         let schema = tool.parameters_schema();
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["properties"]["pty_to_user"]["type"], "boolean");
-        assert_eq!(schema["properties"]["pty_to_user"]["default"], false);
+        assert!(schema["properties"]["pty_to_user"].get("default").is_none());
         assert_eq!(schema["properties"]["task_id"]["type"], "string");
         assert_eq!(schema["additionalProperties"], false);
         assert!(tool.suspends_turn_on_success());
@@ -328,7 +320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_omitted_or_false_reclaims_pty_to_agent() {
+    async fn wait_omitted_keeps_pty_ownership_and_false_reclaims_symmetrically() {
         let rt = Arc::new(BashRuntimeState::new());
         let id_a = format!("job_wait_a_{}", uuid::Uuid::new_v4().simple());
         let id_b = format!("job_wait_b_{}", uuid::Uuid::new_v4().simple());
@@ -341,7 +333,24 @@ mod tests {
 
         let tool = WaitTool::with_runtime_state(Arc::clone(&rt));
 
-        // 显式 false + 指定 task_id：仅收回目标 PTY，保留另一个 PTY 的用户接管态。
+        // 1) 缺省 pty_to_user：保持所有活跃 PTY 归属不变，绝不误抢用户输入。
+        let keep_res = tool.execute("{}", &dummy_ctx()).await;
+        assert!(!keep_res.is_error, "{}", keep_res.content);
+        assert!(pty_a.user_input_takeover());
+        assert!(pty_b.user_input_takeover());
+
+        // 2) 多 PTY 活跃且显式 false 未指定 task_id：报错列出活跃 ID 并提示指定 task_id 或省略 pty_to_user。
+        let ambiguous = tool.execute(r#"{"pty_to_user":false}"#, &dummy_ctx()).await;
+        assert!(ambiguous.is_error);
+        assert!(ambiguous.content.contains("specify task_id"));
+        assert!(ambiguous.content.contains("pty_to_user=false"));
+        assert!(ambiguous.content.contains("omit pty_to_user"));
+        assert!(ambiguous.content.contains(&id_a));
+        assert!(ambiguous.content.contains(&id_b));
+        assert!(pty_a.user_input_takeover());
+        assert!(pty_b.user_input_takeover());
+
+        // 3) 显式 false + 指定 task_id：仅收回目标 PTY，保留另一个 PTY 的用户接管态。
         let only_a = tool
             .execute(
                 &serde_json::json!({"pty_to_user": false, "task_id": id_a}).to_string(),
@@ -362,19 +371,19 @@ mod tests {
             Some(TaskKind::UserHandoff)
         );
 
-        // 缺省 pty_to_user 且未指定 task_id：将剩余所有活跃 PTY 统一收回给 Agent。
-        let all_res = tool.execute("{}", &dummy_ctx()).await;
+        // 4) 仅剩 1 个活跃 PTY 时，显式 false 可省略 task_id 并自动收回该 PTY。
+        pty_a.kill();
+        crate::tools::bash_pty::remove(&id_a);
+        let single_res = tool.execute(r#"{"pty_to_user":false}"#, &dummy_ctx()).await;
         let b_takeover = pty_b.user_input_takeover();
         let b_kind = rt
             .find_live_bash_by_task_id(&id_b)
             .and_then(|t| t.background_kind());
 
-        pty_a.kill();
         pty_b.kill();
-        crate::tools::bash_pty::remove(&id_a);
         crate::tools::bash_pty::remove(&id_b);
 
-        assert!(!all_res.is_error, "{}", all_res.content);
+        assert!(!single_res.is_error, "{}", single_res.content);
         assert!(!b_takeover);
         assert_eq!(b_kind, Some(TaskKind::DetachedService));
     }
