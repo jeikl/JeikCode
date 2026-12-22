@@ -11111,25 +11111,24 @@ async fn get_session_tasks(
         )
             .into_response();
     }
+    // 统一由进程级 `native_prepare_options` / `daemon_boot_id()` 保证同进程活跃任务
+    // boot_id 一致；此处继续对账旧 boot_id 遗留项，保持与现有 REST 契约一致。
+    let fallback_wd = state.project.read().await.working_dir.clone();
+    let boot_id = state.daemon_instance_id.to_string();
+    let reconcile_sid = session_id.clone();
+    let _ = crate::spawn_blocking_isolated(move || {
+        let manager = match resolve_session_by_id(&reconcile_sid).ok().flatten() {
+            Some(resolved) => NativeSessionManager::with_root(
+                NativeSessionManager::sessions_root().join(resolved.project_hash),
+            ),
+            None => NativeSessionManager::for_project(&fallback_wd),
+        };
+        let _ = manager.reconcile_task_ledger_restart(&reconcile_sid, &boot_id);
+    })
+    .await;
+
     let server_now_ms = u64::try_from(now_unix_ms().max(0)).unwrap_or(0);
     let task_runtime = find_bash_runtime_for_session(&state, &session_id);
-    if task_runtime.is_none() {
-        // 仅在当前进程没有该会话活跃 runtime 时做重启对账，避免只读 GET 轮询
-        // 误改正在运行会话的 `.tasks.json` 账本。
-        let fallback_wd = state.project.read().await.working_dir.clone();
-        let boot_id = state.daemon_instance_id.to_string();
-        let reconcile_sid = session_id.clone();
-        let _ = crate::spawn_blocking_isolated(move || {
-            let manager = match resolve_session_by_id(&reconcile_sid).ok().flatten() {
-                Some(resolved) => NativeSessionManager::with_root(
-                    NativeSessionManager::sessions_root().join(resolved.project_hash),
-                ),
-                None => NativeSessionManager::for_project(&fallback_wd),
-            };
-            let _ = manager.reconcile_task_ledger_restart(&reconcile_sid, &boot_id);
-        })
-        .await;
-    }
     let tasks: Vec<TaskView> = task_runtime
         .as_ref()
         .map(|rt| {
