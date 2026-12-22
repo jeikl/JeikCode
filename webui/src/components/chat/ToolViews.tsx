@@ -354,10 +354,12 @@ export function ToolRowView({
         failed: String(counts.failed),
       })
     : formatToolDetail(tool.name, tool.args);
+  const isRunning = tool.status === 'pending' && tool.duration_ms == null;
   const compactDisplay = compactToolDisplay(tool.name, tool.args, {
     subtaskCount: counts?.total,
     firstSubtaskDescription:
       tool.subtasks?.[0]?.description || tool.subtasks?.[0]?.label,
+    running: isRunning,
   });
 
   const bgToneClass =
@@ -394,7 +396,7 @@ export function ToolRowView({
         <span
           class={
             'tool-name notranslate' +
-            (isShortToolDescription(compactDisplay.description)
+            ((compactDisplay.isShort ?? isShortToolDescription(compactDisplay.description))
               ? ' is-short'
               : '')
           }

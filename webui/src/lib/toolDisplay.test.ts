@@ -996,12 +996,62 @@ test('compactToolDisplay formats task_ctl action, task_id, and optional reason',
         { text: ' · ', tone: 'punct' },
         { text: 'stalled waiting prompt', tone: 'summary' },
       ],
+      isShort: true,
     },
   );
   assert.equal(
     compactToolDetail('task_ctl', JSON.stringify({ action: 'list' })),
     'list',
   );
+});
+
+test('compactToolDisplay uses progressive verbs while running and preserves formal isShort priority', () => {
+  const editRunning = compactToolDisplay('edit', JSON.stringify({ path: 'a/b.ts' }), { running: true });
+  assert.deepEqual(editRunning.description, [{ text: 'Editing', tone: 'name' }]);
+  assert.equal(editRunning.isShort, true);
+  assert.deepEqual(
+    compactToolDisplay('edit', JSON.stringify({ path: 'a/b.ts' }), { running: false }).description,
+    [{ text: 'Edit', tone: 'name' }],
+  );
+
+  // `Searching` 宽度为 9，超过 8 单元阈值，但仍需继承正式别名 `Grep` / `Explore` 的 short 优先级。
+  const grepRunning = compactToolDisplay('grep', JSON.stringify({ pattern: 'TODO' }), { running: true });
+  assert.deepEqual(grepRunning.description, [{ text: 'Searching', tone: 'name' }]);
+  assert.equal(grepRunning.isShort, true);
+
+  const exploreRunning = compactToolDisplay('code_explore', JSON.stringify({ query: 'auth' }), { running: true });
+  assert.deepEqual(exploreRunning.description, [{ text: 'Searching', tone: 'name' }]);
+  assert.equal(exploreRunning.isShort, true);
+
+  // `Task` 在运行期使用短动词 `Running`，避免窄屏移动端被 `Coordinating` 挤占。
+  const taskRunning = compactToolDisplay('task', JSON.stringify({ tasks: [{ description: 'Scan' }] }), { running: true });
+  assert.deepEqual(taskRunning.description, [
+    { text: 'Running', tone: 'name' },
+    { text: ' · ', tone: 'punct' },
+    { text: 'Scan', tone: 'summary' },
+  ]);
+
+  // `Bash` 保留摘要文本，不丢失原有竞争关系（带长中文摘要仍为非 short）。
+  const bashSummary = compactToolDisplay(
+    'run_command',
+    JSON.stringify({ summary: '构建并验证项目', command: 'cargo build' }),
+    { running: true },
+  );
+  assert.deepEqual(bashSummary.description, [
+    { text: 'Running', tone: 'name' },
+    { text: ' ', tone: 'punct' },
+    { text: '构建并验证项目', tone: 'summary' },
+  ]);
+  assert.equal(bashSummary.isShort, false);
+
+  // MCP 工具名保持原样。
+  const mcpRunning = compactToolDisplay('mcp__fs__read', JSON.stringify({ path: 'a' }), { running: true });
+  assert.deepEqual(mcpRunning.description, [
+    { text: 'fs', tone: 'mcp' },
+    { text: ' / ', tone: 'punct' },
+    { text: 'read', tone: 'mcp' },
+  ]);
+  assert.equal(mcpRunning.isShort, true);
 });
 
 test('failed or incomplete edit/write tools do not contribute folded diff stats', () => {

@@ -1432,12 +1432,58 @@ export interface ToolDisplay {
   description: ToolTextPart[];
   /** Key parameter second; long values are ellipsized by the container. */
   params: ToolTextPart[];
+  /** Short-name priority computed from the formal tool alias so `-ing` verbs never lose `is-short` priority. */
+  isShort?: boolean;
 }
 
 export interface CompactToolDisplayOptions {
   /** Task rows may only have SubtaskPanel data, not the raw `tasks` args. */
   subtaskCount?: number;
   firstSubtaskDescription?: string;
+  /** When true, swap the leading tool alias to its progressive `-ing` verb while keeping `isShort` locked to the formal alias. */
+  running?: boolean;
+}
+
+/** Progressive running verbs aligned across WebUI and TUI; `Task` stays concise (`Running`) for narrow mobile rows. */
+const FRONTEND_RUNNING_VERBS: Record<string, string> = {
+  read: 'Reading',
+  read_file: 'Reading',
+  edit: 'Editing',
+  edit_file: 'Editing',
+  apply_patch: 'Editing',
+  search_replace: 'Editing',
+  global_search_replace: 'Editing',
+  parallel_edit_files: 'Editing',
+  write: 'Writing',
+  write_file: 'Writing',
+  create_file: 'Writing',
+  bash: 'Running',
+  run_command: 'Running',
+  shell: 'Running',
+  task_ctl: 'Running',
+  taskctl: 'Running',
+  grep: 'Searching',
+  glob: 'Searching',
+  code_explore: 'Searching',
+  repo_map: 'Searching',
+  web_search: 'Searching',
+  web_fetch: 'Fetching',
+  request_user_input: 'Asking',
+  todo_write: 'Updating',
+  todowrite: 'Updating',
+  todo: 'Updating',
+  jeikcode_config: 'Reading',
+  jeikcode_config_guide: 'Reading',
+  jeikcode_config_reload: 'Reloading',
+  report_finding: 'Reporting',
+  wait: 'Waiting',
+  task: 'Running',
+};
+
+export function frontendToolRunningLabel(name: string): string | null {
+  const lower = name.trim().toLowerCase();
+  if (!lower || lower.startsWith('mcp__')) return null;
+  return FRONTEND_RUNNING_VERBS[lower] ?? null;
 }
 
 /** Front-end-only aliases. Backend tool names are never rewritten. */
@@ -1658,12 +1704,40 @@ function taskCtlParamParts(args: Record<string, unknown>): ToolTextPart[] {
   return out;
 }
 
+function finalizeToolDisplay(
+  name: string,
+  description: ToolTextPart[],
+  params: ToolTextPart[],
+  running?: boolean,
+): ToolDisplay {
+  // 始终基于正式别名判定短名优先级，避免进入 `-ing`（如 `Searching` 宽于 8）后丢失 `is-short`。
+  const isShort = isShortToolDescription(description);
+  if (running) {
+    const runningLabel = frontendToolRunningLabel(name);
+    if (runningLabel && description[0]?.tone === 'name') {
+      const next = description.slice();
+      next[0] = { ...next[0], text: runningLabel };
+      return { description: next, params, isShort };
+    }
+  }
+  return { description, params, isShort };
+}
+
 /**
  * Collapsed-row display: description first, key parameter second. The returned
  * parts carry semantic tones; CSS ellipsizes the parameter container as a whole,
  * so the right-side status/time never wrap to another line.
  */
 export function compactToolDisplay(
+  name: string,
+  argsJson: string,
+  opts: CompactToolDisplayOptions = {},
+): ToolDisplay {
+  const base = compactToolDisplayFormal(name, argsJson, opts);
+  return finalizeToolDisplay(name, base.description, base.params, opts.running);
+}
+
+function compactToolDisplayFormal(
   name: string,
   argsJson: string,
   opts: CompactToolDisplayOptions = {},

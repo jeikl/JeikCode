@@ -705,6 +705,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
     const compactDisplay = compactToolDisplay(liveTool.name, liveTool.args || '', {
       subtaskCount: subtasks?.length,
       firstSubtaskDescription: subtasks?.[0]?.description || subtasks?.[0]?.label,
+      running: liveTool.status === 'pending' && liveTool.duration_ms == null,
     });
     const liveParamRaw = compactDisplay.params.map((p) => p.text).join('').trim();
     const fallbackProgress = !liveParamRaw && liveTool.progress ? liveTool.progress : '';
@@ -718,7 +719,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
         <span
           class={
             'process-live-tool-desc notranslate' +
-            (isShortToolDescription(compactDisplay.description)
+            ((compactDisplay.isShort ?? isShortToolDescription(compactDisplay.description))
               ? ' is-short'
               : '') +
             (liveTool.status === 'pending' && liveTool.started_at == null
