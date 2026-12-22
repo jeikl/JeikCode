@@ -8151,20 +8151,52 @@ mod tests {
             session
                 .write_stdin_user("print('handoff-echo')\n")
                 .expect("write user input");
-            let mut returned_to_agent = false;
-            for _ in 0..35 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if !crate::tools::bash_pty::lookup(&task_id)
-                    .map(|session| session.user_input_takeover())
-                    .unwrap_or(false)
-                {
-                    returned_to_agent = true;
-                    break;
-                }
-            }
+            let mut cursor = 0u64;
+            let seen_first =
+                poll_pty_session_output(&task_id, &mut cursor, 30, |s| s.contains("handoff-echo"))
+                    .await;
             assert!(
-                returned_to_agent,
-                "control must return to agent after the intermediate update"
+                seen_first.contains("handoff-echo"),
+                "first user input must reach PTY: {seen_first:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(
+                crate::tools::bash_pty::lookup(&task_id)
+                    .map(|session| session.user_input_takeover())
+                    .unwrap_or(false),
+                "control must stay with the user in continuous input mode after sending one line"
+            );
+            session
+                .write_stdin_user("print('second-echo')\n")
+                .expect("write second user input");
+            let seen_second =
+                poll_pty_session_output(&task_id, &mut cursor, 30, |s| s.contains("second-echo"))
+                    .await;
+            assert!(
+                seen_second.contains("second-echo"),
+                "second user input must reach PTY: {seen_second:?}"
+            );
+            let (owner, report) =
+                crate::tools::bash_runtime::set_user_input_takeover_for_runtime_with_report(
+                    &runtime, &task_id, false, true,
+                )
+                .expect("explicit return to agent");
+            assert_eq!(owner, "agent");
+            assert!(
+                !crate::tools::bash_pty::lookup(&task_id)
+                    .map(|session| session.user_input_takeover())
+                    .unwrap_or(true),
+                "control must return to agent when explicitly handed back"
+            );
+            let event = report.expect("explicit return must emit cumulative handoff report");
+            assert!(
+                event.summary_text.contains("user: print('handoff-echo')")
+                    && event.summary_text.contains("user: print('second-echo')")
+                    && event
+                        .summary_text
+                        .contains("pty delta output (last 5 lines):"),
+                "unexpected handoff report: {}",
+                event.summary_text
             );
             let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
             crate::tools::bash_pty::remove(&task_id);
