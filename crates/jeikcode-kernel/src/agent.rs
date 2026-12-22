@@ -2764,6 +2764,13 @@ impl RunningAgent {
         if let Some(metrics) = plan_metrics.as_mut() {
             metrics.commit_ms = commit_started_at.elapsed().as_millis() as u64;
         }
+        let compacted_tokens_before = if used_tokens > 0 {
+            Some(used_tokens as usize)
+        } else if report.bytes_before > 0 {
+            Some((report.bytes_before / 4).max(1))
+        } else {
+            None
+        };
         let mut post_compact_notice = None;
         if report.committed {
             let (strategy, stage, summary_mode) = plan_metrics
@@ -2803,11 +2810,8 @@ impl RunningAgent {
             self.anchor_stale.store(true, Ordering::Relaxed);
             // 断电幂等：仅在主快照落盘与 `commit_prepared` 均成功后通知策略删侧文件并重置熔断。
             self.compaction.on_compaction_committed(consumed_precompute);
-            let est_before = if used_tokens > 0 {
-                used_tokens as usize
-            } else {
-                (report.bytes_before / 4).max(1)
-            };
+            let est_before =
+                compacted_tokens_before.unwrap_or_else(|| (report.bytes_before / 4).max(1));
             let history_after_est = convo
                 .compaction_baseline_tokens
                 .map(|tokens| tokens as usize)
@@ -2869,6 +2873,7 @@ impl RunningAgent {
             removed: report.removed,
             bytes_before: report.bytes_before,
             bytes_after: report.bytes_after,
+            estimated_tokens_before: compacted_tokens_before,
             estimated_tokens_after: compacted_prompt_tokens,
             committed: report.committed,
             snapshot,

@@ -502,6 +502,11 @@ pub enum AgentEvent {
         removed: usize,
         bytes_before: usize,
         bytes_after: usize,
+        /// Prompt size measured/estimated right before compaction so runtime
+        /// outcomes, headless CLI output, and no-op notices stay aligned with
+        /// the persisted compaction `SystemNotice`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_tokens_before: Option<usize>,
         /// Prompt size after compaction preserving the fixed non-history
         /// (tool-definition/provider) overhead. Present when measured/computed
         /// on commit; runtime drivers use it for the instantaneous footer gauge.
