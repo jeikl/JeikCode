@@ -932,6 +932,33 @@ impl Modal for TasksModal {
                             output_tail_for_mask = nt;
                         }
                     }
+                    KeyCode::Enter if input_enabled && _mods.contains(KeyModifiers::SHIFT) => {
+                        let byte_pos = char_to_byte(input.as_str(), cursor);
+                        input.insert(byte_pos, '\n');
+                        cursor += 1;
+                    }
+                    KeyCode::Enter
+                        if input_enabled
+                            && (_mods.contains(KeyModifiers::CONTROL)
+                                || _mods.contains(KeyModifiers::SUPER)) =>
+                    {
+                        match host.set_task_input_owner(&task_id, false) {
+                            Ok(owner) => {
+                                input_owner = Some(owner.to_string());
+                                status = None;
+                            }
+                            Err(reason) => status = Some(reason),
+                        }
+                    }
+                    KeyCode::F(2) if input_enabled => {
+                        match host.set_task_input_owner(&task_id, false) {
+                            Ok(owner) => {
+                                input_owner = Some(owner.to_string());
+                                status = None;
+                            }
+                            Err(reason) => status = Some(reason),
+                        }
+                    }
                     KeyCode::Enter if input_enabled => {
                         let mut data = Zeroizing::new(input.as_str().to_string());
                         data.push('\n');

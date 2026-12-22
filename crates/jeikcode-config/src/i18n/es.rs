@@ -359,7 +359,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
             format!("{count} terminal esperando entrada · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab cambiar · Enter enviar · Ctrl+C ^C · Ctrl+H ocultar · Esc volver".into()
+            "Tab/Shift+Tab cambiar · Enter enviar · Shift+Enter salto de línea · Ctrl+Enter/F2 devolver a Agent · Ctrl+C ^C · Ctrl+H ocultar · Esc volver".into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab cambiar · Esc/Ctrl+G volver".into(),
         Msg::TasksPtyOwnerChanged => {

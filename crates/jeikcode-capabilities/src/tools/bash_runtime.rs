@@ -821,6 +821,135 @@ impl BashRuntimeState {
         Some((progress_summary, summary, had_delta))
     }
 
+    /// 生成用户连续操作交还 Agent 时的分段累计摘要：每条用户输入后紧跟该步对应的
+    /// PTY 增量输出尾部 5 行，并同步推进 pulse 与 user_report 游标避免重复上报。
+    pub fn build_user_pty_handoff_report(
+        &self,
+        task_id: &str,
+        kind: TaskKind,
+        elapsed_secs: u64,
+        pid: u32,
+        log_path: Option<&str>,
+    ) -> Option<jeikcode_kernel::task_coordinator::InterruptEvent> {
+        let live = self.find_live_bash_by_task_id(task_id)?;
+        let session = crate::tools::bash_pty::lookup(task_id)?;
+        let (baseline_seq, baseline_offset) = session.user_report_baseline();
+        let output_end = session.output_end_offset();
+        let input_seq = session.input_seq();
+        let (agent_total, user_total) = session.input_totals();
+        let user_events: Vec<_> = session
+            .input_events_since(baseline_seq)
+            .into_iter()
+            .filter(|e| e.source == crate::tools::bash_pty::PtyInputSource::User)
+            .collect();
+        session.advance_user_report_baseline(input_seq, output_end);
+        let _ = self.pty_pulse_delta(task_id, output_end, input_seq, agent_total, user_total);
+
+        let elapsed = jeikcode_kernel::task_coordinator::format_duration_compact(elapsed_secs);
+        let log_display = log_path.unwrap_or("(in-memory log only)");
+        let format_tail = |raw: &str| -> String {
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            if trimmed.trim().is_empty() {
+                return String::new();
+            }
+            let lines: Vec<&str> = trimmed.lines().collect();
+            let start = lines.len().saturating_sub(5);
+            let mut out = String::new();
+            for line in &lines[start..] {
+                let clean = line.trim_end_matches('\r');
+                let limited: String = if clean.chars().count() > 300 {
+                    let mut s: String = clean.chars().take(299).collect();
+                    s.push('…');
+                    s
+                } else {
+                    clean.to_string()
+                };
+                out.push_str("      ");
+                out.push_str(&limited);
+                out.push('\n');
+            }
+            out
+        };
+
+        let mut summary = format!(
+            "- Task [{task_id}] | PTY | PID {pid} | Elapsed {elapsed} | Log: `{log_display}`\n"
+        );
+        const RETURNED_NOTICE: &str =
+            "The user has finished interacting and returned control to you.";
+        let progress_summary = if user_events.is_empty() {
+            summary.push_str("  - Input Log: no new user input\n");
+            let tail = session.output_range(baseline_offset, output_end, PTY_OUTPUT_EXCERPT_BYTES);
+            let formatted = format_tail(&tail);
+            if !formatted.is_empty() {
+                summary.push_str("  - pty delta output (last 5 lines):\n");
+                summary.push_str(&formatted);
+            }
+            format!(
+                "Task [{task_id}] PTY returned to you with no new user input. {RETURNED_NOTICE}"
+            )
+        } else {
+            summary.push_str("  - Input Log:\n");
+            let start = user_events
+                .len()
+                .saturating_sub(PTY_INPUT_PREVIEW_MAX_EVENTS);
+            if start > 0 {
+                summary.push_str(&format!("    - ... {} earlier input(s) omitted\n", start));
+            }
+            for (idx, event) in user_events[start..].iter().enumerate() {
+                let input_label = event.preview.as_deref().unwrap_or("<redacted>");
+                summary.push_str(&format!("    - user: {input_label}\n"));
+                let next_offset = user_events[start..]
+                    .get(idx + 1)
+                    .map(|next| next.output_offset_before)
+                    .unwrap_or(output_end);
+                let seg = session.output_range(
+                    event.output_offset_before,
+                    next_offset,
+                    PTY_OUTPUT_EXCERPT_BYTES,
+                );
+                let formatted = format_tail(&seg);
+                if formatted.is_empty() {
+                    summary.push_str("      pty delta output (last 5 lines): (no new output)\n");
+                } else {
+                    summary.push_str("      pty delta output (last 5 lines):\n");
+                    summary.push_str(&formatted);
+                }
+            }
+            format!(
+                "Task [{task_id}] PTY returned to you with {} user input(s). {RETURNED_NOTICE}",
+                user_events.len()
+            )
+        };
+        summary.push_str("  - Control: ");
+        summary.push_str(RETURNED_NOTICE);
+        if summary.len() > PTY_PULSE_SUMMARY_MAX_BYTES {
+            const MARKER: &str =
+                "\n  - [snapshot truncated to fit context budget; read the raw Log Path for full output]";
+            let budget = PTY_PULSE_SUMMARY_MAX_BYTES.saturating_sub(MARKER.len());
+            let mut cut = budget;
+            while cut > 0 && !summary.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            summary.truncate(cut);
+            summary.push_str(MARKER);
+        }
+        Some(jeikcode_kernel::task_coordinator::InterruptEvent {
+            task_id: live.task_id.clone(),
+            kind,
+            pty: true,
+            input_owner: Some("agent".to_string()),
+            event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
+            command: live.command.clone(),
+            exit_code: None,
+            duration_secs: elapsed_secs,
+            log_path: log_path.map(str::to_string),
+            summary_text: summary,
+            error_snippet: None,
+            progress_summary: Some(progress_summary),
+            is_terminal: false,
+        })
+    }
+
     pub fn get_background_logs(&self, pid: u32, lines: usize) -> Option<Vec<String>> {
         let entry = self.find_live_bash(pid)?;
         Some(entry.tail_logs(lines))
@@ -1327,11 +1456,20 @@ pub fn write_user_stdin_for_task(task_id: &str, data: &str) -> Result<(), String
 }
 
 /// Apply input-owner takeover to a live PTY task owned by `runtime`.
-pub fn set_user_input_takeover_for_runtime(
+/// When returning control from user -> agent, returns the cumulative report event
+/// (if control actually transitioned from user ownership) so callers can push it to the coordinator.
+pub fn set_user_input_takeover_for_runtime_with_report(
     runtime: &BashRuntimeState,
     task_id: &str,
     user_owned: bool,
-) -> Result<&'static str, String> {
+    collect_report: bool,
+) -> Result<
+    (
+        &'static str,
+        Option<jeikcode_kernel::task_coordinator::InterruptEvent>,
+    ),
+    String,
+> {
     let target = task_id.trim();
     if target.is_empty() {
         return Err("task_id is required".to_string());
@@ -1339,10 +1477,25 @@ pub fn set_user_input_takeover_for_runtime(
     let Some(live) = runtime.find_live_bash_by_task_id(target) else {
         return Err(format!("task `{target}` not found or not running"));
     };
-    live.background_kind()
+    let prev_kind = live
+        .background_kind()
         .ok_or_else(|| format!("task `{target}` is not in background"))?;
     let pty = crate::tools::bash_pty::lookup(target)
         .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
+    let was_user_owned = pty.user_input_takeover() || prev_kind == TaskKind::UserHandoff;
+    let return_event = if collect_report && !user_owned && was_user_owned {
+        let elapsed = live.started_at.elapsed().as_secs();
+        let log_path = live.log_path();
+        runtime.build_user_pty_handoff_report(
+            target,
+            TaskKind::DetachedService,
+            elapsed,
+            live.pid,
+            log_path.as_deref(),
+        )
+    } else {
+        None
+    };
     let (flag_changed, _epoch) = pty.set_user_input_takeover(user_owned);
     // 交回 Agent 时同步把 UserHandoff 阶段收回为 DetachedService，确保各端不再继续显示「用户」。
     let phase_changed = if !user_owned {
@@ -1370,7 +1523,41 @@ pub fn set_user_input_takeover_for_runtime(
             notify_tasks_changed(&sid);
         }
     }
-    Ok(if user_owned { "user" } else { "agent" })
+    Ok((if user_owned { "user" } else { "agent" }, return_event))
+}
+
+/// Apply input-owner takeover to a live PTY task owned by `runtime`.
+pub fn set_user_input_takeover_for_runtime(
+    runtime: &BashRuntimeState,
+    task_id: &str,
+    user_owned: bool,
+) -> Result<&'static str, String> {
+    set_user_input_takeover_for_runtime_with_report(runtime, task_id, user_owned, false)
+        .map(|(owner, _)| owner)
+}
+
+/// Toggle user input takeover for a live PTY task and return any cumulative report event.
+pub fn set_user_input_takeover_for_task_with_report(
+    task_id: &str,
+    user_owned: bool,
+) -> Result<
+    (
+        &'static str,
+        Option<jeikcode_kernel::task_coordinator::InterruptEvent>,
+        Arc<BashRuntimeState>,
+    ),
+    String,
+> {
+    let target = task_id.trim();
+    if target.is_empty() {
+        return Err("task_id is required".to_string());
+    }
+    let Some((_session_id, state, _live)) = find_session_runtime_owning_task(target) else {
+        return Err(format!("task `{target}` not found or not running"));
+    };
+    let (owner, event) =
+        set_user_input_takeover_for_runtime_with_report(&state, target, user_owned, true)?;
+    Ok((owner, event, state))
 }
 
 /// Toggle user input takeover for a live PTY task. Returns the resulting input

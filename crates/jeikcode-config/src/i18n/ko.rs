@@ -355,7 +355,7 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
             format!("터미널 {count}개 입력 대기 · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab 전환 · Enter 전송 · Ctrl+C ^C · Ctrl+H 가리기 · Esc 뒤로".into()
+            "Tab/Shift+Tab 전환 · Enter 전송 · Shift+Enter 줄바꿈 · Ctrl+Enter/F2 Agent에 반환 · Ctrl+C ^C · Ctrl+H 가리기 · Esc 뒤로".into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab 전환 · Esc/Ctrl+G 뒤로".into(),
         Msg::TasksPtyOwnerChanged => {

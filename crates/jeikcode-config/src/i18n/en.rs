@@ -1565,7 +1565,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             format!("{count} terminal waiting for input · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab switch · Enter send · Ctrl+C ^C · Ctrl+H mask · Esc back".into()
+            "Tab/Shift+Tab switch · Enter send · Shift+Enter newline · Ctrl+Enter/F2 return to Agent · Ctrl+C ^C · Ctrl+H mask · Esc back".into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab switch · Esc/Ctrl+G back".into(),
         Msg::TasksPtyOwnerChanged => {

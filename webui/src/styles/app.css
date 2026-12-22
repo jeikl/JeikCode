@@ -29571,8 +29571,15 @@ button.prompt-tag-chip.is-copyable.is-copied {
   border-top: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.22)) 65%, transparent);
   background: color-mix(in srgb, var(--app-secondary-background) 58%, transparent);
 }
-.task-log-input-field {
+.task-log-input-field-wrap {
+  position: relative;
   flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+}
+.task-log-input-field {
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   min-height: 36px;
   max-height: 120px;
@@ -29589,6 +29596,36 @@ button.prompt-tag-chip.is-copyable.is-copied {
   box-sizing: border-box;
   outline: none;
   caret-color: #f59e0b;
+}
+input.task-log-input-field {
+  height: 36px;
+}
+.task-log-input-field.has-mask-toggle {
+  padding-inline-end: 34px;
+}
+.task-log-input-mask-toggle {
+  position: absolute;
+  inset-inline-end: 5px;
+  bottom: 5px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  cursor: pointer;
+  opacity: 0.72;
+}
+.task-log-input-mask-toggle:hover:not(:disabled) {
+  opacity: 1;
+  background: color-mix(in srgb, var(--app-secondary-background) 78%, transparent);
+}
+.task-log-input-mask-toggle:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 .task-log-input-field:focus {
   border-color: #f59e0b;
@@ -29610,6 +29647,32 @@ button.prompt-tag-chip.is-copyable.is-copied {
   color: #fbbf24;
 }
 .task-log-input-send:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.task-log-input-hint {
+  flex: 1 1 100%;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--app-secondary-foreground);
+  opacity: 0.82;
+}
+.task-log-input-return {
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 7px 12px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--app-border-color, rgba(127, 127, 127, 0.28)) 85%, transparent);
+  background: var(--app-primary-background);
+  color: var(--app-primary-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.task-log-input-return:hover:not(:disabled) {
+  border-color: rgba(245, 158, 11, 0.55);
+}
+.task-log-input-return:disabled {
   opacity: 0.45;
   cursor: default;
 }

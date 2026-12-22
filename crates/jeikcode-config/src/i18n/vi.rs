@@ -1491,7 +1491,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             format!("{count} thiết bị đầu cuối chờ nhập · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab chuyển · Enter gửi · Ctrl+C ^C · Ctrl+H ẩn/hiện · Esc quay lại".into()
+            "Tab/Shift+Tab chuyển · Enter gửi · Shift+Enter xuống dòng · Ctrl+Enter/F2 trả lại Agent · Ctrl+C ^C · Ctrl+H ẩn/hiện · Esc quay lại".into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab chuyển · Esc/Ctrl+G quay lại".into(),
         Msg::TasksPtyOwnerChanged => {

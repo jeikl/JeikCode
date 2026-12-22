@@ -2048,7 +2048,6 @@ fn spawn_pty_monitor(
         let mut cursor = 0u64;
         let mut seen_input_seq = session.input_seq();
         let mut pending_update_since: Option<Instant> = None;
-        let mut pending_update_from_user = false;
         let mut update_output_changed_at = Instant::now();
         const PTY_UPDATE_QUIET_MS: u64 = 350;
         const PTY_UPDATE_MAX_WAIT_MS: u64 = 1600;
@@ -2072,7 +2071,6 @@ fn spawn_pty_monitor(
             if !session.pulse_baseline_ready() {
                 seen_input_seq = session.input_seq();
                 pending_update_since = None;
-                pending_update_from_user = false;
             } else {
                 let is_handoff = live
                     .background_kind()
@@ -2085,24 +2083,17 @@ fn spawn_pty_monitor(
                 if current_seq > seen_input_seq {
                     if !new_events.is_empty() {
                         had_real_activity = true;
-                        if user_owned
-                            && new_events.iter().any(|event| {
-                                event.source == crate::tools::bash_pty::PtyInputSource::User
-                            })
-                        {
-                            pending_update_from_user = true;
-                        }
                     }
-                    if user_owned {
-                        arm_update = new_events.iter().any(|event| {
-                            event.source == crate::tools::bash_pty::PtyInputSource::User
-                        });
-                    } else {
+                    // 用户接管期默认连续输入，不在单次输入后自动交还或打扰 Agent；
+                    // 仅在用户主动交还（`Ctrl+Enter` / 按钮 / `F2`）或进程退出时统一上报。
+                    if !user_owned {
                         arm_update = !new_events.is_empty();
                     }
                     seen_input_seq = current_seq;
                 }
-                if !user_owned && output_changed {
+                if user_owned {
+                    pending_update_since = None;
+                } else if output_changed {
                     arm_update = true;
                 }
                 if had_real_activity {
@@ -2123,26 +2114,10 @@ fn spawn_pty_monitor(
                     let max_wait =
                         pending_since.elapsed() >= Duration::from_millis(PTY_UPDATE_MAX_WAIT_MS);
                     if quiet || max_wait {
-                        // User input is complete once this intermediate update is emitted;
-                        // release control BEFORE emitting TaskUpdate/TasksChanged so no
-                        // subscriber observes a stale `input_owner = "user"` snapshot.
-                        let auto_released = user_owned && !is_handoff && pending_update_from_user;
-                        if auto_released {
-                            let (changed, _) = session.set_user_input_takeover(false);
-                            if let Some(coord) = runtime.coordinator() {
-                                coord.set_pty_input_owner(&live.task_id, false);
-                            }
-                            if changed && !live.session_id.trim().is_empty() {
-                                crate::tools::bash_runtime::notify_tasks_changed(&live.session_id);
-                            }
-                            if changed {
-                                live.bump_log_rev();
-                            }
-                        }
                         let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);
                         let elapsed = live.started_at.elapsed().as_secs();
                         let log_path = live.log_path();
-                        if let Some((mut progress_summary, mut summary_text, _)) = runtime
+                        if let Some((progress_summary, summary_text, _)) = runtime
                             .sample_pty_progress_summary(
                                 &live.task_id,
                                 task_kind,
@@ -2152,25 +2127,12 @@ fn spawn_pty_monitor(
                                 None,
                             )
                         {
-                            if auto_released {
-                                // 顺序固定：先展示用户输入，再展示增量日志，最后说明控制权已自动交还给你。
-                                const RETURNED_NOTICE: &str = "The user has finished entering their command, and the system has automatically returned control to you.";
-                                progress_summary.push(' ');
-                                progress_summary.push_str(RETURNED_NOTICE);
-                                summary_text.push_str("\n  - Control: ");
-                                summary_text.push_str(RETURNED_NOTICE);
-                            }
                             if let Some(coord) = runtime.coordinator() {
-                                let effective_owner = if user_owned && !auto_released {
-                                    "user"
-                                } else {
-                                    "agent"
-                                };
                                 let event = jeikcode_kernel::task_coordinator::InterruptEvent {
                                     task_id: live.task_id.clone(),
                                     kind: task_kind,
                                     pty: true,
-                                    input_owner: Some(effective_owner.to_string()),
+                                    input_owner: Some("agent".to_string()),
                                     event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
                                     command: live.command.clone(),
                                     exit_code: None,
@@ -2185,7 +2147,6 @@ fn spawn_pty_monitor(
                             }
                         }
                         pending_update_since = None;
-                        pending_update_from_user = false;
                     }
                 }
             }

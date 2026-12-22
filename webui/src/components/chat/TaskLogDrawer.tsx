@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Check, Copy, ScrollText, X } from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, ScrollText, X } from 'lucide-react';
 import {
   canUseStreamMux,
   getSessionTaskLog,
   isMuxFallbackActive,
   sendSessionTaskInput,
+  setSessionTaskInputOwner,
   subscribeSessionTaskLog,
   TaskInputConflictError,
   TaskLogCleanedError,
@@ -12,6 +13,7 @@ import {
 } from '../../api';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { tokenizeLogLine } from '../../lib/logLinks';
+import { looksSensitivePtyInput } from '../../lib/ptySensitive';
 import { createTimelineFollow } from '../../lib/timelineFollow';
 import { useT } from '../../settings';
 import { showToast } from '../Toast';
@@ -58,7 +60,9 @@ export function TaskLogPanelView({
   const [copyingAll, setCopyingAll] = useState(false);
   const [cmdCopied, setCmdCopied] = useState(false);
   const [userInput, setUserInput] = useState('');
+  const [maskOverride, setMaskOverride] = useState<boolean | null>(null);
   const [inputSending, setInputSending] = useState(false);
+  const [returningToAgent, setReturningToAgent] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
   const [inputOwner, setInputOwner] = useState<'agent' | 'user'>(
     task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'),
@@ -66,6 +70,12 @@ export function TaskLogPanelView({
   const canSendUserInput =
     task.pty === true && inputOwner === 'user' && (running || !statusLoaded);
   const lockedByAgent = task.pty === true && running && inputOwner === 'agent';
+  const outputTailForMask = lines.slice(-8).join('\n');
+  const autoSensitive =
+    canSendUserInput && looksSensitivePtyInput(userInput, outputTailForMask);
+  const effectiveMasked = maskOverride ?? autoSensitive;
+  const hasNewline = userInput.includes('\n');
+  const renderAsPassword = effectiveMasked && !hasNewline;
   const ownerEpochRef = useRef<number | undefined>(undefined);
 
   const nextLineRef = useRef(0);
@@ -73,7 +83,9 @@ export function TaskLogPanelView({
   const linesRef = useRef<string[]>([]);
   const totalLinesRef = useRef(0);
   const scrollerRef = useRef<HTMLPreElement | null>(null);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
+  const restoreFocusRef = useRef(false);
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const atBottomRef = useRef(true);
   const followRef = useRef<ReturnType<typeof createTimelineFollow> | null>(null);
   const pointerSelectingRef = useRef(false);
@@ -85,10 +97,28 @@ export function TaskLogPanelView({
 
   useEffect(() => {
     const el = inputRef.current;
-    if (!el) return;
+    if (!el || !(el instanceof HTMLTextAreaElement)) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 36), 120)}px`;
-  }, [userInput, canSendUserInput]);
+  }, [userInput, canSendUserInput, renderAsPassword]);
+
+  useEffect(() => {
+    if (!canSendUserInput || !restoreFocusRef.current) return;
+    restoreFocusRef.current = false;
+    const el = inputRef.current;
+    if (!el) return;
+    if (document.activeElement !== el) {
+      el.focus();
+      const pending = pendingSelectionRef.current;
+      pendingSelectionRef.current = null;
+      const len = el.value.length;
+      const start = pending ? Math.min(pending.start, len) : len;
+      const end = pending ? Math.min(pending.end, len) : len;
+      try {
+        el.setSelectionRange(start, end);
+      } catch {}
+    }
+  }, [renderAsPassword, canSendUserInput]);
 
   useEffect(() => {
     if (inputOwner === 'user' && running && task.pty === true) {
@@ -99,7 +129,7 @@ export function TaskLogPanelView({
 
   const submitUserInput = () => {
     const text = userInput;
-    if (!text.trim() || inputSending || !running) return;
+    if (!text.trim() || inputSending || returningToAgent || !running) return;
     setInputSending(true);
     setInputError(null);
     void sendSessionTaskInput(
@@ -112,6 +142,7 @@ export function TaskLogPanelView({
           ownerEpochRef.current = res.owner_epoch;
         }
         setUserInput('');
+        setMaskOverride(null);
         window.setTimeout(() => inputRef.current?.focus(), 0);
       })
       .catch((err) => {
@@ -142,6 +173,23 @@ export function TaskLogPanelView({
       })
       .finally(() => {
         setInputSending(false);
+      });
+  };
+
+  const returnToAgent = () => {
+    if (returningToAgent || inputSending || !running || inputOwner !== 'user') return;
+    setReturningToAgent(true);
+    setInputError(null);
+    void setSessionTaskInputOwner(task.taskId, 'agent', task.sessionId)
+      .then(() => {
+        setInputOwner('agent');
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : '';
+        setInputError(message || t('tasks.ptySendFailed'));
+      })
+      .finally(() => {
+        setReturningToAgent(false);
       });
   };
 
@@ -227,6 +275,7 @@ export function TaskLogPanelView({
     setCopyingAll(false);
     setCmdCopied(false);
     setUserInput('');
+    setMaskOverride(null);
     setInputSending(false);
     setInputError(null);
     setInputOwner(task.inputOwner ?? (task.kind === 'user_handoff' ? 'user' : 'agent'));
@@ -492,6 +541,47 @@ export function TaskLogPanelView({
     });
   };
 
+  const handleUserInputKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        returnToAgent();
+        return;
+      }
+      if (!e.shiftKey) {
+        e.preventDefault();
+        submitUserInput();
+      }
+    }
+  };
+
+  const handleToggleMask = () => {
+    const el = inputRef.current;
+    if (el) {
+      pendingSelectionRef.current = {
+        start: el.selectionStart ?? el.value.length,
+        end: el.selectionEnd ?? el.value.length,
+      };
+      restoreFocusRef.current = document.activeElement === el;
+    }
+    setMaskOverride(!renderAsPassword);
+  };
+
+  const handleUserInputChange = (el: HTMLTextAreaElement | HTMLInputElement) => {
+    const nextValue = el.value;
+    pendingSelectionRef.current = {
+      start: el.selectionStart ?? nextValue.length,
+      end: el.selectionEnd ?? nextValue.length,
+    };
+    const nextAuto = looksSensitivePtyInput(nextValue, outputTailForMask);
+    const nextRenderAsPassword =
+      (maskOverride ?? nextAuto) && !nextValue.includes('\n');
+    if (nextRenderAsPassword !== renderAsPassword && document.activeElement === el) {
+      restoreFocusRef.current = true;
+    }
+    setUserInput(nextValue);
+  };
+
   const innerContent = (
     <div
       class={embedded ? 'task-log-panel-view' : 'task-log-drawer'}
@@ -663,32 +753,89 @@ export function TaskLogPanelView({
             submitUserInput();
           }}
         >
-          <textarea
-            ref={inputRef}
-            rows={1}
-            class="task-log-input-field notranslate"
-            translate={false}
-            dir="auto"
-            value={userInput}
-            disabled={inputSending || !running}
-            placeholder={t('tasks.ptyInputPlaceholder')}
-            aria-label={t('tasks.ptyInputPlaceholder')}
-            onInput={(e) =>
-              setUserInput((e.currentTarget as HTMLTextAreaElement).value)
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-                e.preventDefault();
-                submitUserInput();
-              }
-            }}
-          />
+          <div class="task-log-input-hint">{t('tasks.ptyInputHint')}</div>
+          <div class="task-log-input-field-wrap">
+            {renderAsPassword ? (
+              <input
+                ref={(el) => {
+                  inputRef.current = el;
+                }}
+                type="password"
+                class="task-log-input-field has-mask-toggle notranslate"
+                translate={false}
+                dir="auto"
+                autoComplete="new-password"
+                spellcheck={false}
+                value={userInput}
+                disabled={inputSending || returningToAgent || !running}
+                placeholder={t('tasks.ptyInputPlaceholder')}
+                aria-label={t('tasks.ptyInputPlaceholder')}
+                onInput={(e) =>
+                  handleUserInputChange(e.currentTarget as HTMLInputElement)
+                }
+                onKeyDown={handleUserInputKeyDown}
+              />
+            ) : (
+              <textarea
+                ref={(el) => {
+                  inputRef.current = el;
+                }}
+                rows={1}
+                class={
+                  'task-log-input-field notranslate' +
+                  (!hasNewline ? ' has-mask-toggle' : '')
+                }
+                translate={false}
+                dir="auto"
+                autoComplete="off"
+                spellcheck={false}
+                value={userInput}
+                disabled={inputSending || returningToAgent || !running}
+                placeholder={t('tasks.ptyInputPlaceholder')}
+                aria-label={t('tasks.ptyInputPlaceholder')}
+                onInput={(e) =>
+                  handleUserInputChange(e.currentTarget as HTMLTextAreaElement)
+                }
+                onKeyDown={handleUserInputKeyDown}
+              />
+            )}
+            {!hasNewline && (
+              <button
+                type="button"
+                class="task-log-input-mask-toggle"
+                disabled={inputSending || returningToAgent || !running}
+                aria-pressed={renderAsPassword}
+                aria-label={
+                  renderAsPassword
+                    ? t('tasks.ptyShowInput')
+                    : t('tasks.ptyHideInput')
+                }
+                title={
+                  renderAsPassword
+                    ? t('tasks.ptyShowInput')
+                    : t('tasks.ptyHideInput')
+                }
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleToggleMask}
+              >
+                {renderAsPassword ? <Eye size={14} /> : <EyeOff size={14} />}
+              </button>
+            )}
+          </div>
           <button
             type="submit"
             class="task-log-input-send"
-            disabled={inputSending || !running || !userInput.trim()}
+            disabled={inputSending || returningToAgent || !running || !userInput.trim()}
           >
             {inputSending ? t('tasks.ptySending') : t('tasks.ptySend')}
+          </button>
+          <button
+            type="button"
+            class="task-log-input-return"
+            disabled={inputSending || returningToAgent || !running}
+            onClick={returnToAgent}
+          >
+            {returningToAgent ? t('tasks.ptyReturning') : t('tasks.ptyReturnToAgent')}
           </button>
           {inputError && <div class="task-log-input-error">{inputError}</div>}
         </form>

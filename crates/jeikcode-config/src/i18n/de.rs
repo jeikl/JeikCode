@@ -362,7 +362,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             format!("{count} Terminal wartet auf Eingabe · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab wechseln · Enter senden · Ctrl+C ^C · Ctrl+H maskieren · Esc zurück"
+            "Tab/Shift+Tab wechseln · Enter senden · Shift+Enter Zeilenumbruch · Ctrl+Enter/F2 an Agent übergeben · Ctrl+C ^C · Ctrl+H maskieren · Esc zurück"
                 .into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab wechseln · Esc/Ctrl+G zurück".into(),

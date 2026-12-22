@@ -370,7 +370,7 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             format!("{count} 個終端機等待輸入 · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab 切換終端機 · Enter 傳送 · Ctrl+C 傳送中斷 · Ctrl+H 顯隱 · Esc 返回".into()
+            "Tab/Shift+Tab 切換終端機 · Enter 傳送 · Shift+Enter 換行 · Ctrl+Enter/F2 交還 Agent · Ctrl+C 傳送中斷 · Ctrl+H 顯隱 · Esc 返回".into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab 切換終端機 · Esc/Ctrl+G 返回".into(),
         Msg::TasksPtyOwnerChanged => "輸入控制權已交回 AI，未傳送；按 Esc 返回。".into(),

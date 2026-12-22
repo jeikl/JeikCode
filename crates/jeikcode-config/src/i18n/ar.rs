@@ -357,7 +357,7 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             format!("{count} طرفية بانتظار الإدخال · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab تبديل · Enter إرسال · Ctrl+C ^C · Ctrl+H إخفاء · Esc رجوع".into()
+            "Tab/Shift+Tab تبديل · Enter إرسال · Shift+Enter سطر جديد · Ctrl+Enter/F2 إعادة إلى Agent · Ctrl+C ^C · Ctrl+H إخفاء · Esc رجوع".into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab تبديل · Esc/Ctrl+G رجوع".into(),
         Msg::TasksPtyOwnerChanged => {

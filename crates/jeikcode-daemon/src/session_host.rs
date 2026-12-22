@@ -911,7 +911,16 @@ impl SessionClient for InProcessSessionHost {
         task_id: &str,
         user_owned: bool,
     ) -> Result<&'static str, String> {
-        bash_runtime::set_user_input_takeover_for_task(task_id, user_owned)
+        let (owner, return_event, runtime) =
+            bash_runtime::set_user_input_takeover_for_task_with_report(task_id, user_owned)?;
+        if let (Some(event), Some(coord)) = (return_event, runtime.coordinator()) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    coord.push_task_update(vec![event]).await;
+                });
+            }
+        }
+        Ok(owner)
     }
 }
 

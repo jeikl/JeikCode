@@ -358,7 +358,7 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
             format!("{count} 件の端末が入力待ち · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab 切替 · Enter 送信 · Ctrl+C ^C · Ctrl+H 表示切替 · Esc 戻る".into()
+            "Tab/Shift+Tab 切替 · Enter 送信 · Shift+Enter 改行 · Ctrl+Enter/F2 Agentへ返却 · Ctrl+C ^C · Ctrl+H 表示切替 · Esc 戻る".into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab 切替 · Esc/Ctrl+G 戻る".into(),
         Msg::TasksPtyOwnerChanged => {

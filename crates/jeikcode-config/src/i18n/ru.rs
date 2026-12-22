@@ -362,7 +362,7 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
             format!("Терминалов ждёт ввода: {count} · Ctrl+G").into()
         }
         Msg::TasksPtyTabHint => {
-            "Tab/Shift+Tab переключить · Enter отправить · Ctrl+C ^C · Ctrl+H скрыть · Esc назад"
+            "Tab/Shift+Tab переключить · Enter отправить · Shift+Enter перенос строки · Ctrl+Enter/F2 вернуть Agent · Ctrl+C ^C · Ctrl+H скрыть · Esc назад"
                 .into()
         }
         Msg::TasksPtyLockedHint => "Tab/Shift+Tab переключить · Esc/Ctrl+G назад".into(),

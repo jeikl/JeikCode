@@ -11604,18 +11604,24 @@ async fn post_session_task_input_owner(
         )
             .into_response();
     };
-    if let Err(error) =
-        jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_runtime(
+    let return_event =
+        match jeikcode_capabilities::tools::bash_runtime::set_user_input_takeover_for_runtime_with_report(
             &rt,
             &trimmed,
             owner == "user",
-        )
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": error })),
-        )
-            .into_response();
+            owner == "agent",
+        ) {
+            Ok((_effective, event)) => event,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": error })),
+                )
+                    .into_response();
+            }
+        };
+    if let (Some(event), Some(coord)) = (return_event, rt.coordinator()) {
+        coord.push_task_update(vec![event]).await;
     }
     publish_tasks_changed(&session_id);
     Json(serde_json::json!({

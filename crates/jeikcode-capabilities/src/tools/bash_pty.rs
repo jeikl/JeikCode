@@ -44,6 +44,9 @@ pub struct PtyInputEvent {
     pub bytes: u64,
     /// Escaped short preview; `None` when redacted as sensitive.
     pub preview: Option<String>,
+    /// Output byte offset right before this input was written, used to slice
+    /// per-step incremental output when the user returns control.
+    pub output_offset_before: u64,
 }
 
 const INPUT_EVENTS_MAX: usize = 128;
@@ -118,6 +121,27 @@ impl OutputBuffer {
             start_offset,
             reset,
         }
+    }
+
+    fn slice_range(&self, from: u64, to: u64, max_bytes: usize) -> String {
+        let start_offset = self.start_offset();
+        let clamped_from = from.max(start_offset);
+        let clamped_to = to.min(self.end_offset);
+        if clamped_to <= clamped_from {
+            return String::new();
+        }
+        let mut rel_start = (clamped_from - start_offset) as usize;
+        let mut rel_end = (clamped_to - start_offset) as usize;
+        if rel_end.saturating_sub(rel_start) > max_bytes.max(1) {
+            rel_start = rel_end - max_bytes.max(1);
+        }
+        while rel_start < rel_end && !self.text.is_char_boundary(rel_start) {
+            rel_start += 1;
+        }
+        while rel_end > rel_start && !self.text.is_char_boundary(rel_end) {
+            rel_end -= 1;
+        }
+        self.text[rel_start..rel_end].to_string()
     }
 }
 
@@ -323,24 +347,176 @@ fn escape_input_preview(input: &str, max_chars: usize) -> String {
     out
 }
 
+fn has_inline_secret_prefix(text: &str) -> bool {
+    const SECRET_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "glptt-",
+        "gldt-",
+        "glrt-",
+        "glsoat-",
+        "ATBB",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "dckr_pat_",
+        "snyk_",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "whsec_",
+        "gsk_",
+        "AIza",
+        "ya29.",
+        "xai-",
+        "pplx-",
+        "r8_",
+        "tvly-",
+        "cfut_",
+        "vcp_",
+        "sbp_",
+        "sb_secret_",
+        "dop_v1_",
+        "doo_v1_",
+        "dor_v1_",
+        "ntn_",
+        "lin_api_",
+        "figd_",
+        "shpat_",
+        "shpca_",
+        "shppa_",
+        "SG.",
+        "xkeysib-",
+        "LTAI",
+        "AKID",
+        "AKIA",
+        "ASIA",
+        "xox",
+        "xapp-",
+        "hvs.",
+        "hvb.",
+        "tskey-",
+        "FlyV1",
+        "age-secret-key-",
+        "eyJ",
+    ];
+    let bytes = text.as_bytes();
+    for (idx, _) in text.char_indices() {
+        let at_boundary = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'=' | b':' | b'"' | b'\'' | b','
+            );
+        if !at_boundary {
+            continue;
+        }
+        let rest = &text[idx..];
+        if SECRET_PREFIXES.iter().any(|p| rest.starts_with(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_url_credentials(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let auth_end = after
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            if let Some(colon) = userinfo.find(':') {
+                if colon + 1 < userinfo.len() {
+                    return true;
+                }
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
 pub fn looks_sensitive_input(input: &str, output_tail: &str) -> bool {
     let out_lower = output_tail.to_ascii_lowercase();
     const PROMPT_HINTS: &[&str] = &[
         "password",
         "passwd",
         "passphrase",
+        "pass phrase",
         "pass code",
+        "passphrase for",
+        "enter passphrase for key",
+        "pem pass phrase",
+        "ssh passphrase",
+        "gpg passphrase",
+        "ssh key",
+        "ssh-key",
+        "private key",
+        "unlock keychain",
+        "unlock keyring",
+        "keychain password",
         "secret",
         "token",
         "api key",
         "api_key",
+        "api-key",
+        "x-api-key",
         "apikey",
+        "access key",
+        "access_key",
+        "secret key",
+        "secret_key",
+        "client secret",
+        "client_secret",
+        "access token",
+        "refresh token",
+        "bearer token",
+        "auth token",
+        "auth_token",
+        "auth-token",
+        "personal access token",
+        "pat:",
+        "session token",
+        "signing key",
+        "encryption key",
+        "master key",
+        "vault token",
+        "license key",
+        "service key",
+        "bot token",
+        "webhook secret",
+        "private token",
+        "app secret",
+        "app_secret",
+        "authorization:",
+        "enter your key",
+        "paste your key",
+        "paste key",
+        "paste token",
+        "enter token",
+        "enter secret",
+        "enter api key",
+        "enter license",
         "credential",
         "enter pin",
         "pin:",
         "verification code",
         "one-time code",
         "one time code",
+        "pairing code",
+        "recovery code",
+        "backup code",
+        "totp",
         "2fa",
         "mfa",
         "otp",
@@ -350,11 +526,45 @@ pub fn looks_sensitive_input(input: &str, output_tail: &str) -> bool {
         "口令",
         "验证码",
         "令牌",
+        "私钥",
+        "密钥",
+        "秘钥",
+        "访问密钥",
+        "认证码",
+        "动态码",
+        "安全码",
+        "授权码",
+        "二次验证",
+        "解锁密码",
+        "登录密码",
+        "管理密码",
+        "通行短语",
+        "输入key",
+        "粘贴key",
+        "粘贴密钥",
+        "密碼",
+        "金鑰",
+        "私鑰",
+        "密鑰",
+        "驗證碼",
+        "權杖",
         "パスワード",
         "暗証番号",
         "トークン",
+        "秘密鍵",
+        "認証コード",
+        "パスフレーズ",
+        "アクセスキー",
+        "シークレット",
+        "二段階認証",
         "비밀번호",
         "토큰",
+        "개인 키",
+        "인증 코드",
+        "패스프레이즈",
+        "액세스 키",
+        "시크릿",
+        "보안 코드",
     ];
     if PROMPT_HINTS.iter().any(|hint| out_lower.contains(hint)) {
         return true;
@@ -371,7 +581,31 @@ pub fn looks_sensitive_input(input: &str, output_tail: &str) -> bool {
         "token",
         "secret",
         "api_key",
+        "api-key",
+        "x-api-key",
         "apikey",
+        "access_key",
+        "secret_key",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+        "bearer_token",
+        "id_token",
+        "session_token",
+        "bot_token",
+        "private_token",
+        "vault_token",
+        "webhook_secret",
+        "app_secret",
+        "signing_secret",
+        "encryption_key",
+        "master_key",
+        "ssh_key",
+        "private-key",
+        "db_password",
+        "pgpassword",
+        "mysql_pwd",
+        "redis_password",
         "authorization",
         "bearer ",
         "client_secret",
@@ -380,17 +614,25 @@ pub fn looks_sensitive_input(input: &str, output_tail: &str) -> bool {
     if SENSITIVE_KEYS.iter().any(|key| lower.contains(key)) {
         return true;
     }
-    if trimmed.starts_with("ghp_")
-        || trimmed.starts_with("github_pat_")
-        || trimmed.starts_with("sk-")
-        || trimmed.starts_with("xox")
-        || trimmed.starts_with("AKIA")
-        || trimmed.starts_with("eyJ")
-        || lower.starts_with("bearer ")
+    if (lower.contains("-----begin ")
+        && (lower.contains("private key") || lower.contains("pgp private")))
+        || lower.contains("putty-user-key-file")
+        || lower.contains("age-secret-key-")
     {
         return true;
     }
-    if !trimmed.contains(char::is_whitespace)
+    if lower.starts_with("bearer ")
+        || has_inline_secret_prefix(trimmed)
+        || has_url_credentials(trimmed)
+    {
+        return true;
+    }
+    let looks_like_path = trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/");
+    if !looks_like_path
+        && !trimmed.contains(char::is_whitespace)
         && trimmed.len() >= 24
         && trimmed
             .chars()
@@ -420,6 +662,8 @@ struct SessionInner {
     agent_input_bytes: AtomicU64,
     user_input_bytes: AtomicU64,
     input_seq: AtomicU64,
+    user_report_baseline_seq: AtomicU64,
+    user_report_baseline_output_offset: AtomicU64,
     input_events: Mutex<VecDeque<PtyInputEvent>>,
 }
 
@@ -479,11 +723,40 @@ impl PtySession {
         self.inner.owner_epoch.load(Ordering::SeqCst)
     }
 
+    pub fn output_range(&self, from: u64, to: u64, max_bytes: usize) -> String {
+        self.inner
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slice_range(from, to, max_bytes)
+    }
+
+    pub fn user_report_baseline(&self) -> (u64, u64) {
+        (
+            self.inner.user_report_baseline_seq.load(Ordering::SeqCst),
+            self.inner
+                .user_report_baseline_output_offset
+                .load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn advance_user_report_baseline(&self, input_seq: u64, output_offset: u64) {
+        self.inner
+            .user_report_baseline_seq
+            .store(input_seq, Ordering::SeqCst);
+        self.inner
+            .user_report_baseline_output_offset
+            .store(output_offset, Ordering::SeqCst);
+    }
+
     /// Flip takeover flag and bump `owner_epoch` iff it actually changed.
     /// Returns `(changed, current_epoch)`.
     pub fn set_user_input_takeover(&self, taken: bool) -> (bool, u64) {
         let prev = self.inner.user_input_takeover.swap(taken, Ordering::SeqCst);
         if prev != taken {
+            if taken {
+                self.advance_user_report_baseline(self.input_seq(), self.output_end_offset());
+            }
             let next = self.inner.owner_epoch.fetch_add(1, Ordering::SeqCst) + 1;
             (true, next)
         } else {
@@ -492,6 +765,7 @@ impl PtySession {
     }
 
     pub fn mark_pulse_baseline_ready(&self) {
+        self.advance_user_report_baseline(self.input_seq(), self.output_end_offset());
         self.inner
             .pulse_baseline_ready
             .store(true, Ordering::SeqCst);
@@ -558,6 +832,7 @@ impl PtySession {
             .unwrap_or_else(|e| e.into_inner())
             .tail(SENSITIVE_OUTPUT_TAIL_BYTES);
         let sensitive = looks_sensitive_input(&formatted, &context_tail);
+        let output_offset_before = self.output_end_offset();
         let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let Some(writer) = writer.as_mut() else {
             return Err("write_stdin: PTY writer is closed".to_string());
@@ -595,6 +870,7 @@ impl PtySession {
             source,
             bytes,
             preview,
+            output_offset_before,
         });
         while events.len() > INPUT_EVENTS_MAX {
             events.pop_front();
@@ -823,6 +1099,8 @@ pub fn spawn_pty_builder(
         agent_input_bytes: AtomicU64::new(0),
         user_input_bytes: AtomicU64::new(0),
         input_seq: AtomicU64::new(0),
+        user_report_baseline_seq: AtomicU64::new(0),
+        user_report_baseline_output_offset: AtomicU64::new(0),
         input_events: Mutex::new(VecDeque::new()),
     });
     let session = Arc::new(PtySession {
@@ -1071,6 +1349,48 @@ mod tests {
         assert!(looks_sensitive_input("export TOKEN=abc123", ""));
         assert!(looks_sensitive_input("sk-1234567890abcdefghijklmnop", ""));
         assert!(looks_sensitive_input("y\r", "Enter verification code:"));
+        assert!(looks_sensitive_input(
+            "abc",
+            "Enter passphrase for key '/c/Users/admin/.ssh/id_ed25519':"
+        ));
+        assert!(looks_sensitive_input("abc", "Enter PEM pass phrase:"));
+        assert!(looks_sensitive_input("abc", "请输入你的中转站密钥："));
+        assert!(looks_sensitive_input("export GW=sk-or-v1-1234567890", "$ "));
+        assert!(looks_sensitive_input("AIzaSyFakeKeyExample123", "$ "));
+        assert!(looks_sensitive_input("glpat-1234567890", "$ "));
+        assert!(looks_sensitive_input("LTAI5t1234567890", "$ "));
+        assert!(looks_sensitive_input(
+            "postgres://admin:hunter2@127.0.0.1:5432/app",
+            "$ "
+        ));
+        assert!(looks_sensitive_input(
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "$ "
+        ));
         assert!(!looks_sensitive_input("yes\r", "Proceed? [y/N]"));
+        assert!(!looks_sensitive_input(
+            "/home/user/.ssh/id_ed25519",
+            "Enter file in which to save the key:"
+        ));
+        assert!(!looks_sensitive_input(
+            "yes",
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
+        ));
+        assert!(!looks_sensitive_input("git@github.com:org/repo.git", "$ "));
+        assert!(!looks_sensitive_input("fc-list", "$ "));
+    }
+
+    #[test]
+    fn output_buffer_slice_range_respects_offsets() {
+        let mut buf = OutputBuffer::default();
+        buf.push("intro\n");
+        let off1 = buf.end_offset;
+        buf.push("= 2\n>>> ");
+        let off2 = buf.end_offset;
+        buf.push("= 4\n>>> ");
+        let off3 = buf.end_offset;
+        assert_eq!(buf.slice_range(off1, off2, 1024), "= 2\n>>> ");
+        assert_eq!(buf.slice_range(off2, off3, 1024), "= 4\n>>> ");
+        assert_eq!(buf.slice_range(off2, off2, 1024), "");
     }
 }
