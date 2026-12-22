@@ -121,13 +121,113 @@ impl OutputBuffer {
     }
 }
 
-#[derive(Default)]
 struct AnsiCleaner {
     state: u8,
     last_cr: bool,
+    csi: String,
+    /// 1-based row tracked from emitted newlines / CUP so ConPTY cursor jumps
+    /// over blank rows can be translated back into plain-text newlines.
+    row: usize,
+    screen_rows: usize,
+}
+
+impl Default for AnsiCleaner {
+    fn default() -> Self {
+        Self::with_rows(24)
+    }
 }
 
 impl AnsiCleaner {
+    fn with_rows(rows: u16) -> Self {
+        Self {
+            state: 0,
+            last_cr: false,
+            csi: String::new(),
+            row: 1,
+            screen_rows: rows.clamp(1, 200) as usize,
+        }
+    }
+
+    fn emit_newline(&mut self, out: &mut String) {
+        out.push('\n');
+        self.last_cr = false;
+        if self.row < self.screen_rows {
+            self.row += 1;
+        }
+    }
+
+    fn csi_arg(params: &str, index: usize, default: usize) -> usize {
+        params
+            .split(';')
+            .nth(index)
+            .and_then(|v| {
+                if v.is_empty() {
+                    None
+                } else {
+                    v.parse::<usize>().ok()
+                }
+            })
+            .filter(|&n| n > 0)
+            .unwrap_or(default)
+    }
+
+    /// ConPTY 用光标移动序列编码空行（CUP 跳行）与尾随空格（CUF），
+    /// 直接丢弃会让日志相邻行粘连；把这几类序列还原为换行/空格，其余仍剥离。
+    fn apply_csi(&mut self, params: &str, final_byte: char, out: &mut String) {
+        if params.starts_with('?')
+            || params.starts_with('>')
+            || params.starts_with('!')
+            || params.starts_with('=')
+        {
+            return;
+        }
+        match final_byte {
+            'H' | 'f' => {
+                let row = Self::csi_arg(params, 0, 1).clamp(1, self.screen_rows);
+                let col = Self::csi_arg(params, 1, 1).min(1024);
+                self.last_cr = false;
+                if row > self.row {
+                    let gap = row - self.row;
+                    for _ in 0..gap {
+                        self.emit_newline(out);
+                    }
+                    for _ in 1..col {
+                        out.push(' ');
+                    }
+                } else {
+                    self.row = row;
+                }
+            }
+            'A' | 'F' => {
+                let count = Self::csi_arg(params, 0, 1).min(1024);
+                self.last_cr = false;
+                self.row = self.row.saturating_sub(count).max(1);
+            }
+            'B' | 'E' => {
+                let count = Self::csi_arg(params, 0, 1).min(1024);
+                self.last_cr = false;
+                for _ in 0..count {
+                    self.emit_newline(out);
+                }
+            }
+            'C' => {
+                let count = Self::csi_arg(params, 0, 1).min(1024);
+                self.last_cr = false;
+                for _ in 0..count {
+                    out.push(' ');
+                }
+            }
+            'J' => {
+                // 清屏序列（如 CSI 2J / 3J）会把 ConPTY 逻辑光标重置回顶部。
+                if matches!(params, "2" | "3") {
+                    self.last_cr = false;
+                    self.row = 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn clean(&mut self, input: &str) -> String {
         let mut out = String::with_capacity(input.len());
         for ch in input.chars() {
@@ -137,18 +237,18 @@ impl AnsiCleaner {
                     '\r' => self.last_cr = true,
                     '\n' => {
                         self.last_cr = false;
-                        out.push('\n');
+                        self.emit_newline(&mut out);
                     }
                     '\t' => {
                         if self.last_cr {
-                            out.push('\n');
+                            self.emit_newline(&mut out);
                             self.last_cr = false;
                         }
                         out.push('\t');
                     }
                     c if !c.is_control() => {
                         if self.last_cr {
-                            out.push('\n');
+                            self.emit_newline(&mut out);
                             self.last_cr = false;
                         }
                         out.push(c);
@@ -157,7 +257,10 @@ impl AnsiCleaner {
                 },
                 1 => {
                     self.state = match ch {
-                        '[' => 2,
+                        '[' => {
+                            self.csi.clear();
+                            2
+                        }
                         ']' => 3,
                         '(' | ')' => 4,
                         _ => 0,
@@ -166,6 +269,10 @@ impl AnsiCleaner {
                 2 => {
                     if ('@'..='~').contains(&ch) {
                         self.state = 0;
+                        let params = std::mem::take(&mut self.csi);
+                        self.apply_csi(&params, ch, &mut out);
+                    } else if self.csi.len() < 32 {
+                        self.csi.push(ch);
                     }
                 }
                 3 => {
@@ -730,7 +837,7 @@ pub fn spawn_pty_builder(
             let mut reader = reader;
             let mut buf = [0u8; 8192];
             let mut pending: Vec<u8> = Vec::new();
-            let mut cleaner = AnsiCleaner::default();
+            let mut cleaner = AnsiCleaner::with_rows(rows);
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -915,6 +1022,39 @@ mod tests {
         let mut c = AnsiCleaner::default();
         let cleaned = c.clean("\x1b[31mred\x1b[0m \x1b]0;title\x07ok");
         assert_eq!(cleaned, "red ok");
+    }
+
+    #[tokio::test]
+    async fn ansi_cleaner_restores_conpty_blank_lines_and_trailing_spaces() {
+        let mut c = AnsiCleaner::default();
+        let cleaned = c.clean("\x1b[?25lline1\x1b[?25l\x1b[3;1Hline2\r\nprompt >\x1b[1C\x1b[?25h");
+        assert_eq!(cleaned, "line1\n\nline2\nprompt > ");
+    }
+
+    #[tokio::test]
+    async fn ansi_cleaner_translates_cursor_down_and_split_csi() {
+        let mut c = AnsiCleaner::default();
+        assert_eq!(c.clean("A\x1b[2B"), "A\n\n");
+        assert_eq!(c.clean("B"), "B");
+        assert_eq!(c.clean("\x1b[2"), "");
+        assert_eq!(c.clean("E\x1b[5;1HC"), "\n\nC");
+    }
+
+    #[test]
+    fn ansi_cleaner_clamps_row_after_scroll_and_resets_on_clear_screen() {
+        let mut c = AnsiCleaner::with_rows(24);
+        let scrolled = c.clean(&"x\n".repeat(30));
+        assert_eq!(scrolled.matches('\n').count(), 30);
+        // 超过一屏后，回到第 22 行再跳到第 24 行仍需还原 2 个换行。
+        assert_eq!(c.clean("\x1b[22;1Htop\x1b[24;1Hbot"), "top\n\nbot");
+        // 清屏后光标行回到 1，再跳到第 3 行应补 2 个换行。
+        assert_eq!(c.clean("\x1b[2J\x1b[3;1Hfresh"), "\n\nfresh");
+    }
+
+    #[test]
+    fn ansi_cleaner_clears_last_cr_on_cursor_position() {
+        let mut c = AnsiCleaner::default();
+        assert_eq!(c.clean("a\r\x1b[3;1Hb"), "a\n\nb");
     }
 
     #[test]
