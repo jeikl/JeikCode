@@ -334,6 +334,41 @@ impl<W: Write + Send> Renderer for PlainRenderer<W> {
                 self.drop_transient();
                 let _ = writeln!(self.out, "{}", self.dg(&new_text));
             }
+            UiLine::ToolGroupChildSettle {
+                batch_id: _,
+                call_id: _,
+                item,
+            } => {
+                self.drop_transient();
+                let _ = writeln!(self.out, "{}", self.dg(&item.child_text));
+                if !item.diff_entries.is_empty() {
+                    let bar = if self.caps.unicode_symbols {
+                        "│ "
+                    } else {
+                        "| "
+                    };
+                    let gutter = crate::render::diff::diff_gutter_width(&item.diff_entries);
+                    for entry in &item.diff_entries {
+                        let color = if self.caps.colors {
+                            match entry.kind {
+                                crate::render::DiffKind::Add => SGR_GREEN,
+                                crate::render::DiffKind::Del => SGR_RED,
+                                _ => "",
+                            }
+                        } else {
+                            ""
+                        };
+                        let reset = if self.caps.colors && !color.is_empty() {
+                            SGR_RESET
+                        } else {
+                            ""
+                        };
+                        let body = crate::render::diff::diff_row_text(entry, gutter);
+                        let _ =
+                            writeln!(self.out, "{bar}{}{}{}", color, scrub_controls(&body), reset);
+                    }
+                }
+            }
             UiLine::ToolGroupSettle { batch_id: _, items } => {
                 self.drop_transient();
                 let bar = if self.caps.unicode_symbols {

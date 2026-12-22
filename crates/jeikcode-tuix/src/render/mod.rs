@@ -126,6 +126,14 @@ pub enum UiLine {
         call_id: String,
         new_text: String,
     },
+    /// Independently settle one child inside an active live batch as soon as
+    /// that tool completes (expanding its diff directly beneath its summary
+    /// while later siblings remain live and continue streaming progress).
+    ToolGroupChildSettle {
+        batch_id: String,
+        call_id: String,
+        item: ToolGroupSettledItem,
+    },
     /// Settle a live tool batch after all calls finish: replaces the batch's
     /// child rows in place (when still unscrolled) so each diff block renders
     /// immediately beneath its own `Edit(file) (+x -y)` / `Write(file) (+x -y)`

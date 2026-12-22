@@ -991,9 +991,16 @@ struct ModalOverlayState {
     cursor: Option<(u16, u16)>,
 }
 
+#[derive(Debug, Clone)]
+struct LiveGroupChild {
+    call_id: String,
+    start_idx: usize,
+    row_count: usize,
+}
+
 /// Tracking state for an active multi-row live group. Populated by
 /// `UiLine::ToolGroupRender`, consulted by `UiLine::ToolGroupChildUpdate`,
-/// cleared by any unrelated `push_body_row`.
+/// `ToolGroupChildSettle`, and `ToolGroupSettle`, cleared by any unrelated `push_body_row`.
 #[derive(Debug, Clone)]
 struct LiveGroup {
     batch_id: String,
@@ -1003,10 +1010,9 @@ struct LiveGroup {
     /// instead of pushing a separate row.
     #[allow(dead_code)]
     header_idx: usize,
-    /// `call_id` → index into `body_lines` for each child row. Indices
-    /// are absolute; they remain valid as long as no rows are drained
-    /// from the front of `body_lines` while the group is live.
-    child_indices: std::collections::HashMap<String, usize>,
+    /// Ordered child slots in `body_lines`. Running children occupy 1 row;
+    /// independently settled diff children expand to `1 + diff_rows`.
+    children: Vec<LiveGroupChild>,
 }
 
 /// Wraps the real stdout writer with an optional mirror file. When

@@ -7001,7 +7001,7 @@ mod tool_format_tests {
         assert_eq!(display_batch_child_running_name("web_search"), "Searching");
         assert_eq!(display_batch_child_running_name("web_fetch"), "Fetching");
         assert_eq!(display_batch_child_running_name("wait"), "Waiting");
-        assert_eq!(display_batch_child_running_name("task"), "Coordinating");
+        assert_eq!(display_batch_child_running_name("task"), "Running");
         assert_eq!(display_batch_child_running_name("task_ctl"), "Running");
         assert_eq!(display_batch_child_running_name("todo_write"), "Updating");
         assert_eq!(
@@ -7024,6 +7024,15 @@ mod tool_format_tests {
             display_batch_child_running_name("custom_tool"),
             "CustomTool"
         );
+    }
+
+    #[test]
+    fn batch_child_progress_snippet_takes_last_non_empty_line_and_strips_controls() {
+        assert_eq!(
+            batch_child_progress_snippet("step 1\n\x1b[32m42 passed\x1b[0m\n  \n"),
+            Some("42 passed".to_string())
+        );
+        assert_eq!(batch_child_progress_snippet("   \r\n\t "), None);
     }
 
     /// `read` renders the PATH itself (truncated) — directories and offset ranges stay
@@ -23385,6 +23394,26 @@ fn handle_agent_event(
             if streams_tool_output_by_default(state.show_tool_output, &call_id, tool_display) {
                 renderer.render(UiLine::CommandOutput(chunk));
                 renderer.flush();
+            } else if let Some(batch_id) = state.call_id_to_batch.get(&call_id).cloned() {
+                // 批量模式下没有 inflight_tool；按 call_id 独立刷新对应子行的最新单行进度/尾行输出，
+                // 不再被 ToolCallLiveTail 静默丢弃。
+                if let Some(snippet) = batch_child_progress_snippet(&chunk) {
+                    let running_prefix = state.active_tool_batches.get(&batch_id).and_then(|b| {
+                        if b.finished_call_ids.contains(&call_id) {
+                            None
+                        } else {
+                            b.child_running_prefixes.get(&call_id).cloned()
+                        }
+                    });
+                    if let Some(prefix) = running_prefix {
+                        renderer.render(UiLine::ToolGroupChildUpdate {
+                            batch_id,
+                            call_id,
+                            new_text: format!("  \u{2514} {prefix} · {snippet}"),
+                        });
+                        renderer.flush();
+                    }
+                }
             } else {
                 renderer.render(UiLine::ToolCallLiveTail { call_id, chunk });
                 renderer.flush();
@@ -23395,27 +23424,72 @@ fn handle_agent_event(
             success,
             preview_output,
         } => {
-            // Kernel emits ToolFinished as soon as each parallel tool future
-            // resolves (Phase 2), while authoritative ToolResult events wait
-            // for the whole batch (Phase 3). Update the matching batch child
-            // immediately so fast siblings settle independently like WebUI;
-            // ToolResult will later overwrite with the final result summary.
+            // 内核在并行工具各自完成时立即发出 ToolFinished（Phase 2）。
+            // 这里按 call_id 独立结算：diff 工具若 preview_output 含完整 diff（≤64 KiB），
+            // 立刻切回正式工具名并在原位下方展开 diff；同批仍在运行的工具继续刷新各自进度。
             let Some(batch_id) = state.call_id_to_batch.get(&call_id).cloned() else {
                 return;
             };
-            if state
+            let is_diff_child = state
                 .active_tool_batches
                 .get(&batch_id)
                 .is_some_and(|batch| {
                     batch.deferred_children && batch.diff_call_ids.contains(&call_id)
-                })
-            {
-                // 编辑/写入工具在结果返回前保持 `Editing(file)` / `Writing(file)`，避免提前闪出 `→ N lines` 或 `(+x -y)`。
-                return;
-            }
+                });
             let Some((display, detail, _)) = pending_tools.get(&call_id).cloned() else {
                 return;
             };
+            let prefix = if matches!(display.as_str(), "Bash" | "RunCommand" | "Shell") {
+                format!("{display} {detail}")
+            } else {
+                format!("{display}({detail})")
+            };
+            if is_diff_child {
+                if success {
+                    let (diff_entries, diff_stats) = preview_output
+                        .as_deref()
+                        .map(edit_diff_entries_and_stats)
+                        .unwrap_or_else(|| (Vec::new(), None));
+                    if !diff_entries.is_empty() {
+                        let stats_suffix = diff_stats
+                            .map(|(added, removed)| format!(" (+{added} -{removed})"))
+                            .unwrap_or_default();
+                        let item = crate::render::ToolGroupSettledItem {
+                            success: true,
+                            summary: prefix.clone(),
+                            child_text: format!("  \u{2514} {prefix}{stats_suffix}"),
+                            diff_stats,
+                            diff_entries,
+                        };
+                        if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                            batch.finished_call_ids.insert(call_id.clone());
+                            batch.inline_diff_settled.insert(call_id.clone());
+                            batch.deferred_results.insert(call_id.clone(), item.clone());
+                        }
+                        renderer.render(UiLine::ToolGroupChildSettle {
+                            batch_id,
+                            call_id,
+                            item,
+                        });
+                        renderer.flush();
+                    }
+                    // 若 preview_output 被省略（>64 KiB）或不含 diff，保持 Editing/Writing 等待权威结果。
+                    return;
+                }
+                if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                    batch.finished_call_ids.insert(call_id.clone());
+                }
+                renderer.render(UiLine::ToolGroupChildUpdate {
+                    batch_id,
+                    call_id,
+                    new_text: format!("  \u{2514} {prefix} \u{2192} \u{2717}"),
+                });
+                renderer.flush();
+                return;
+            }
+            if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                batch.finished_call_ids.insert(call_id.clone());
+            }
             let arrow = "\u{2192}";
             let suffix = if !success {
                 format!(" {arrow} \u{2717}")
@@ -23429,7 +23503,6 @@ fn handle_agent_event(
             } else {
                 format!(" {arrow} \u{2713}")
             };
-            let prefix = format!("{display}({detail})");
             renderer.render(UiLine::ToolGroupChildUpdate {
                 batch_id,
                 call_id,
@@ -23540,6 +23613,9 @@ fn handle_agent_event(
             // to in-place checkmarks on the existing child rows instead
             // of appending new lines.
             if let Some(batch_id) = state.call_id_to_batch.get(&call_id).cloned() {
+                if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                    batch.finished_call_ids.insert(call_id.clone());
+                }
                 let deferred_children = state
                     .active_tool_batches
                     .get(&batch_id)
@@ -23587,27 +23663,51 @@ fn handle_agent_event(
                     } else {
                         format!("  \u{2514} {prefix}{suffix}{badge_part}")
                     };
-                    renderer.render(UiLine::ToolGroupChildUpdate {
-                        batch_id: batch_id.clone(),
-                        call_id: call_id.clone(),
-                        new_text: child_text.clone(),
-                    });
-                    if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
-                        let summary = if badge_part.is_empty() {
-                            prefix
-                        } else {
-                            format!("{prefix}{badge_part}")
-                        };
-                        batch.deferred_results.insert(
-                            call_id,
-                            crate::render::ToolGroupSettledItem {
-                                success,
-                                summary,
-                                child_text,
-                                diff_stats,
-                                diff_entries,
-                            },
-                        );
+                    let summary = if badge_part.is_empty() {
+                        prefix
+                    } else {
+                        format!("{prefix}{badge_part}")
+                    };
+                    let item = crate::render::ToolGroupSettledItem {
+                        success,
+                        summary,
+                        child_text: child_text.clone(),
+                        diff_stats,
+                        diff_entries,
+                    };
+                    if !item.diff_entries.is_empty() {
+                        let already_settled_same = state
+                            .active_tool_batches
+                            .get(&batch_id)
+                            .is_some_and(|batch| {
+                                batch.inline_diff_settled.contains(&call_id)
+                                    && batch.deferred_results.get(&call_id).is_some_and(|prev| {
+                                        prev.success == item.success
+                                            && prev.summary == item.summary
+                                            && prev.diff_stats == item.diff_stats
+                                            && prev.diff_entries.len() == item.diff_entries.len()
+                                    })
+                            });
+                        if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                            batch.inline_diff_settled.insert(call_id.clone());
+                            batch.deferred_results.insert(call_id.clone(), item.clone());
+                        }
+                        if !already_settled_same {
+                            renderer.render(UiLine::ToolGroupChildSettle {
+                                batch_id,
+                                call_id,
+                                item,
+                            });
+                        }
+                    } else {
+                        renderer.render(UiLine::ToolGroupChildUpdate {
+                            batch_id: batch_id.clone(),
+                            call_id: call_id.clone(),
+                            new_text: child_text,
+                        });
+                        if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                            batch.deferred_results.insert(call_id, item);
+                        }
                     }
                     renderer.flush();
                     return;
@@ -24705,19 +24805,22 @@ fn handle_agent_event(
             } else {
                 std::collections::HashSet::new()
             };
+            let mut child_running_prefixes: std::collections::HashMap<String, String> =
+                std::collections::HashMap::with_capacity(calls.len());
             let children: Vec<crate::render::ToolGroupChild> = calls
                 .iter()
                 .zip(final_details.iter())
                 .map(|(c, detail)| {
                     let label = display_batch_child_running_name(&c.name);
-                    let text = if is_shell_tool_name(&c.name) {
-                        format!("  {} {} {}", child_glyph, label, detail)
+                    let running_prefix = if is_shell_tool_name(&c.name) {
+                        format!("{} {}", label, detail)
                     } else {
-                        format!("  {} {}({})", child_glyph, label, detail)
+                        format!("{}({})", label, detail)
                     };
+                    child_running_prefixes.insert(c.id.clone(), running_prefix.clone());
                     crate::render::ToolGroupChild {
                         call_id: c.id.clone(),
-                        text,
+                        text: format!("  {} {}", child_glyph, running_prefix),
                     }
                 })
                 .collect();
@@ -24753,6 +24856,9 @@ fn handle_agent_event(
                     call_ids,
                     deferred_children,
                     diff_call_ids,
+                    child_running_prefixes,
+                    finished_call_ids: std::collections::HashSet::new(),
+                    inline_diff_settled: std::collections::HashSet::new(),
                     deferred_results: std::collections::HashMap::new(),
                 },
             );
@@ -24898,15 +25004,21 @@ fn handle_agent_event(
                 for cid in &b.call_ids {
                     state.call_id_to_batch.remove(cid);
                 }
-                // 包含 diff 的批量调用在整批结束后统一结算：用 `Edit(file) (+x -y)` 替换
-                // 运行中的 `Editing(file)` 子行，并让每个 diff 块紧跟在对应文件下方。
+                // 仅兜底结算尚未通过 `ToolGroupChildSettle` 独立内联展开 diff 的子项，避免重复输出。
                 if b.deferred_children {
-                    let items: Vec<crate::render::ToolGroupSettledItem> = b
-                        .call_ids
-                        .iter()
-                        .filter_map(|cid| b.deferred_results.remove(cid))
-                        .collect();
-                    if items.iter().any(|item| !item.diff_entries.is_empty()) {
+                    let has_unsettled_diffs = b.call_ids.iter().any(|cid| {
+                        !b.inline_diff_settled.contains(cid)
+                            && b.deferred_results
+                                .get(cid)
+                                .is_some_and(|item| !item.diff_entries.is_empty())
+                    });
+                    if has_unsettled_diffs {
+                        let items: Vec<crate::render::ToolGroupSettledItem> = b
+                            .call_ids
+                            .iter()
+                            .filter(|cid| !b.inline_diff_settled.contains(*cid))
+                            .filter_map(|cid| b.deferred_results.remove(cid))
+                            .collect();
                         renderer.render(UiLine::ToolGroupSettle { batch_id, items });
                         renderer.flush();
                     }
@@ -27098,10 +27210,21 @@ pub(crate) fn display_batch_child_running_name(name: &str) -> String {
         "request_user_input" => "Asking".to_string(),
         "report_finding" => "Reporting".to_string(),
         "wait" => "Waiting".to_string(),
-        "task" => "Coordinating".to_string(),
+        "task" => "Running".to_string(),
         "todo_write" | "todowrite" | "todo" => "Updating".to_string(),
         _ => display_tool_name_short(name),
     }
+}
+
+/// 从工具流式输出分片中提取最后一条非空单行进度摘要，供并行批量子行独立刷新。
+pub(crate) fn batch_child_progress_snippet(chunk: &str) -> Option<String> {
+    let cleaned = crate::sanitize::scrub_controls(chunk);
+    let line = cleaned
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(crate::width::truncate_with_ellipsis(line, 60))
 }
 
 pub(crate) fn is_single_diff_tool(name: &str) -> bool {

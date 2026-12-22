@@ -1301,6 +1301,12 @@ pub struct ActiveToolBatch {
     /// then settle each diff block directly below its own `Edit(file) (+x -y)` row.
     pub deferred_children: bool,
     pub diff_call_ids: std::collections::HashSet<String>,
+    /// 每个子工具在运行中的前缀文案（如 `Editing(a.rs)` / `Running pytest`），用于独立刷新进度。
+    pub child_running_prefixes: std::collections::HashMap<String, String>,
+    /// 已经进入完成态的子工具，避免迟到的输出分片把完成行刷回进行时。
+    pub finished_call_ids: std::collections::HashSet<String>,
+    /// 已经独立内联展开 diff 的子工具，避免 `ToolBatchCompleted` 重复输出。
+    pub inline_diff_settled: std::collections::HashSet<String>,
     pub deferred_results: std::collections::HashMap<String, crate::render::ToolGroupSettledItem>,
 }
 
@@ -3317,6 +3323,9 @@ mod tests {
                 call_ids: vec![],
                 deferred_children: false,
                 diff_call_ids: std::collections::HashSet::new(),
+                child_running_prefixes: std::collections::HashMap::new(),
+                finished_call_ids: std::collections::HashSet::new(),
+                inline_diff_settled: std::collections::HashSet::new(),
                 deferred_results: std::collections::HashMap::new(),
             },
         );
@@ -3365,6 +3374,9 @@ mod tests {
                 call_ids: vec![],
                 deferred_children: false,
                 diff_call_ids: std::collections::HashSet::new(),
+                child_running_prefixes: std::collections::HashMap::new(),
+                finished_call_ids: std::collections::HashSet::new(),
+                inline_diff_settled: std::collections::HashSet::new(),
                 deferred_results: std::collections::HashMap::new(),
             },
         );

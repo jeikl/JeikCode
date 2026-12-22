@@ -564,6 +564,7 @@ fn ui_line_tag(l: &UiLine) -> &'static str {
         UiLine::ToolCallCommit { .. } => "ToolCallCommit",
         UiLine::ToolGroupRender { .. } => "ToolGroupRender",
         UiLine::ToolGroupChildUpdate { .. } => "ToolGroupChildUpdate",
+        UiLine::ToolGroupChildSettle { .. } => "ToolGroupChildSettle",
         UiLine::ToolGroupSettle { .. } => "ToolGroupSettle",
         UiLine::ToolGroupSummary { .. } => "ToolGroupSummary",
         UiLine::ToolResult { .. } => "ToolResult",

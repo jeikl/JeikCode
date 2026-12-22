@@ -686,17 +686,20 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 self.push_body_row(header_row);
                 let header_idx = self.body_lines.len() - 1;
 
-                let mut child_indices: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
+                let mut live_children: Vec<LiveGroupChild> = Vec::with_capacity(children.len());
                 for c in &children {
                     let row = self.build_group_child_row(&c.text, &muted);
                     self.push_body_row(row);
-                    child_indices.insert(c.call_id.clone(), self.body_lines.len() - 1);
+                    live_children.push(LiveGroupChild {
+                        call_id: c.call_id.clone(),
+                        start_idx: self.body_lines.len() - 1,
+                        row_count: 1,
+                    });
                 }
                 self.live_group = Some(LiveGroup {
                     batch_id,
                     header_idx,
-                    child_indices,
+                    children: live_children,
                 });
             }
             UiLine::ToolGroupChildUpdate {
@@ -713,30 +716,16 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 // new rows, so there is nothing to flush against. Pending
                 // streaming text stays in assistant_line_buf for whoever
                 // legitimately pushes a new row next.
-                //
-                // Bug seen in 5-8 atomgr session: batch 2 had two bash
-                // calls; assistant_line_buf had leftover streamed text
-                // ("工具响应持续被截断"-style prose from prior turn). The
-                // first ToolCallResult flushed that text → push_body_row
-                // → live_group=None → both children's updates silent
-                // no-opped. Visual: children stuck without `→ N lines`,
-                // user (and model) thought tool results were truncated.
-
-                // Resolve via the active live-group. Three guards:
-                // 1. live_group still active (no foreign push happened)
-                // 2. batch_id matches (defensive — shouldn't ever
-                //    mismatch, but guard against event-order glitches)
-                // 3. call_id is in the child map
-                // Any miss = silent no-op; the model still got the full
-                // ToolResult through the conversation, only the visual
-                // ✓ light-up is dropped.
-                let group = match self.live_group.as_ref() {
-                    Some(g) if g.batch_id == batch_id => g.clone(),
+                let row_idx = match self.live_group.as_ref() {
+                    Some(g) if g.batch_id == batch_id => match g
+                        .children
+                        .iter()
+                        .find(|c| c.call_id == call_id && c.row_count == 1)
+                    {
+                        Some(c) => c.start_idx,
+                        None => return,
+                    },
                     _ => return,
-                };
-                let row_idx = match group.child_indices.get(&call_id) {
-                    Some(&i) => i,
-                    None => return,
                 };
                 if row_idx < self.scrolled_off {
                     return;
@@ -767,29 +756,113 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 let _ = self.out.write_all(&bytes);
                 self.park_physical_cursor();
             }
+            UiLine::ToolGroupChildSettle {
+                batch_id,
+                call_id,
+                item,
+            } => {
+                let target_pos = self.live_group.as_ref().and_then(|group| {
+                    if group.batch_id != batch_id {
+                        return None;
+                    }
+                    let pos = group.children.iter().position(|c| c.call_id == call_id)?;
+                    let last = group.children.last()?;
+                    let tail_end = last.start_idx.checked_add(last.row_count)?;
+                    let all_visible_from_pos = group.children[pos..].iter().all(|c| {
+                        c.start_idx >= self.scrolled_off
+                            && c.start_idx.saturating_add(c.row_count) <= self.body_lines.len()
+                    });
+                    (all_visible_from_pos && tail_end == self.body_lines.len()).then_some(pos)
+                });
+                if let Some(pos) = target_pos {
+                    let mut group = self.live_group.take().expect("checked above");
+                    let target_start = group.children[pos].start_idx;
+                    let later_siblings: Vec<(String, Vec<Vec<Cell>>)> = group.children[pos + 1..]
+                        .iter()
+                        .map(|c| {
+                            let end = c.start_idx.saturating_add(c.row_count);
+                            (c.call_id.clone(), self.body_lines[c.start_idx..end].to_vec())
+                        })
+                        .collect();
+                    if self.modal_overlay.is_none() {
+                        if let Some(start_row) = self.body_row_for_index(target_start) {
+                            let bottom = self.body_bottom_row();
+                            if bottom >= start_row {
+                                let mut seq =
+                                    String::with_capacity((bottom - start_row + 1) as usize * 8);
+                                use std::fmt::Write as _;
+                                for row in start_row..=bottom {
+                                    let _ = write!(seq, "\x1b[{};1H\x1b[K", row);
+                                }
+                                let _ = self.out.write_all(seq.as_bytes());
+                                self.screen
+                                    .invalidate_rows_from(start_row.saturating_sub(1) as usize);
+                            }
+                        }
+                    }
+                    self.body_lines.truncate(target_start);
+                    self.body_screen_synced = false;
+                    self.dirty = true;
+                    let muted = self.style_for(Role::ToolChild);
+                    let mut expected_len = target_start;
+                    if !item.diff_entries.is_empty() {
+                        self.push_tool_result_line(
+                            item.success,
+                            &item.summary,
+                            item.diff_stats,
+                            false,
+                        );
+                        self.push_edit_diff_block(&item.diff_entries);
+                    } else {
+                        let row = self.build_group_child_row(&item.child_text, &muted);
+                        self.push_body_row(row);
+                    }
+                    let new_count = self.body_lines.len().saturating_sub(target_start);
+                    expected_len = expected_len.saturating_add(new_count);
+                    group.children[pos] = LiveGroupChild {
+                        call_id,
+                        start_idx: target_start,
+                        row_count: new_count,
+                    };
+                    let mut cursor = self.body_lines.len();
+                    for (idx, (sib_id, rows)) in later_siblings.into_iter().enumerate() {
+                        let count = rows.len();
+                        for row in rows {
+                            self.push_body_row(row);
+                        }
+                        expected_len = expected_len.saturating_add(count);
+                        group.children[pos + 1 + idx] = LiveGroupChild {
+                            call_id: sib_id,
+                            start_idx: cursor,
+                            row_count: count,
+                        };
+                        cursor = self.body_lines.len();
+                    }
+                    // 若本次重排未触发 MAX_SCROLLBACK_ROWS 头部淘汰，恢复 live_group 供同批其他工具继续独立刷新。
+                    if self.body_lines.len() == expected_len {
+                        self.live_group = Some(group);
+                    }
+                } else if !item.diff_entries.is_empty() {
+                    // 旧子行已被冻结或滚入原生 scrollback，不抹除历史，补齐标题 + diff 防止无头 diff。
+                    self.push_tool_result_line(item.success, &item.summary, item.diff_stats, false);
+                    self.push_edit_diff_block(&item.diff_entries);
+                }
+            }
             UiLine::ToolGroupSettle { batch_id, items } => {
                 let can_replace = self.live_group.as_ref().is_some_and(|group| {
                     group.batch_id == batch_id
-                        && !group.child_indices.is_empty()
-                        && group
-                            .child_indices
-                            .values()
-                            .all(|&idx| idx >= self.scrolled_off && idx < self.body_lines.len())
-                        && group
-                            .child_indices
-                            .values()
-                            .copied()
-                            .max()
-                            .is_some_and(|max_idx| max_idx + 1 == self.body_lines.len())
+                        && !group.children.is_empty()
+                        && group.children.iter().all(|c| {
+                            c.start_idx >= self.scrolled_off
+                                && c.start_idx.saturating_add(c.row_count) <= self.body_lines.len()
+                        })
+                        && group.children.last().is_some_and(|last| {
+                            last.start_idx.saturating_add(last.row_count) == self.body_lines.len()
+                        })
                 });
                 if can_replace {
                     let group = self.live_group.take().expect("checked above");
-                    let min_child_idx = group
-                        .child_indices
-                        .values()
-                        .copied()
-                        .min()
-                        .expect("non-empty");
+                    let min_child_idx = group.children[0].start_idx;
                     if self.modal_overlay.is_none() {
                         if let Some(start_row) = self.body_row_for_index(min_child_idx) {
                             let bottom = self.body_bottom_row();

@@ -14590,3 +14590,64 @@ fn tool_group_settle_fallback_keeps_header_when_group_frozen() {
         "frozen fallback must still keep tool header above diff:\n{dump}"
     );
 }
+
+#[test]
+fn tool_group_child_settle_expands_finished_diff_while_sibling_keeps_updating() {
+    use crate::render::{ToolGroupChild, ToolGroupSettledItem};
+    let (mut r, buf) = new_capturing(92, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(92, 24);
+
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "b4".into(),
+        header: "● Running 2 tools".into(),
+        children: vec![
+            ToolGroupChild {
+                call_id: "c1".into(),
+                text: "  └ Editing(a.py)".into(),
+            },
+            ToolGroupChild {
+                call_id: "c2".into(),
+                text: "  └ Running pytest".into(),
+            },
+        ],
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    // c1 先完成并立即展开 diff，c2 仍保持运行中并继续刷新进度。
+    let diff_entries =
+        crate::render::diff::parse_unified_diff("@@ -1,1 +1,1 @@\n-old_a\n+new_a\n", 120);
+    r.render(UiLine::ToolGroupChildSettle {
+        batch_id: "b4".into(),
+        call_id: "c1".into(),
+        item: ToolGroupSettledItem {
+            success: true,
+            summary: "Edit(a.py)".into(),
+            child_text: "  └ Edit(a.py) (+1 -1)".into(),
+            diff_stats: Some((1, 1)),
+            diff_entries,
+        },
+    });
+    r.render(UiLine::ToolGroupChildUpdate {
+        batch_id: "b4".into(),
+        call_id: "c2".into(),
+        new_text: "  └ Running pytest · 12 passed".into(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let dump = vterm.dump();
+    assert!(
+        !dump.contains("Editing(a.py)"),
+        "c1 should switch to Edit:\n{dump}"
+    );
+    let edit_pos = dump.find("Edit(a.py) (+1 -1)").expect("c1 summary missing");
+    let diff_pos = dump.find("1 - old_a").expect("c1 diff missing");
+    let sib_pos = dump
+        .find("Running pytest · 12 passed")
+        .expect("c2 live progress missing");
+    assert!(
+        edit_pos < diff_pos && diff_pos < sib_pos,
+        "c1 diff must sit above live c2 progress:\n{dump}"
+    );
+}
