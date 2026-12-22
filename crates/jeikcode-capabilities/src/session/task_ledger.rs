@@ -152,6 +152,92 @@ pub fn read_log_tail_bounded(log_path: &str, max_bytes: usize) -> String {
 /// without emitting `\n`. Treat lone `\r` as a line boundary too (while CRLF
 /// counts as one break) so each progress update becomes a new incrementally
 /// fetchable line instead of mutating an already-consumed line forever.
+/// Streaming log page: `lines` contains only complete lines (so `next_after_line`
+/// never advances past an in-progress prompt/line), while `trailing_line` carries
+/// the live unterminated line at EOF when the caller has reached the tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogPage {
+    pub lines: Vec<String>,
+    pub total_lines: u64,
+    pub next_after_line: u64,
+    pub trailing_line: Option<String>,
+}
+
+pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usize) -> LogPage {
+    let trimmed = log_path.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return LogPage {
+            lines: Vec::new(),
+            total_lines: 0,
+            next_after_line: 0,
+            trailing_line: None,
+        };
+    }
+    let Ok(bytes) = fs::read(trimmed) else {
+        return LogPage {
+            lines: Vec::new(),
+            total_lines: 0,
+            next_after_line: 0,
+            trailing_line: None,
+        };
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let cap = limit.clamp(1, 2000);
+    let mut out = Vec::new();
+    let mut complete_total = 0u64;
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    let mut emit = |line: String| {
+        complete_total = complete_total.saturating_add(1);
+        if complete_total > after_line && out.len() < cap {
+            out.push(line);
+        }
+    };
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    emit(std::mem::take(&mut cur));
+                } else if !cur.is_empty() {
+                    emit(std::mem::take(&mut cur));
+                }
+            }
+            '\n' => emit(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    let next_after = if out.is_empty() {
+        complete_total
+    } else {
+        after_line.saturating_add(out.len() as u64)
+    };
+    let has_trailing = !cur.is_empty();
+    let trailing_line = if has_trailing && next_after >= complete_total {
+        Some(cur)
+    } else {
+        None
+    };
+    LogPage {
+        lines: out,
+        total_lines: complete_total.saturating_add(u64::from(has_trailing)),
+        next_after_line: next_after,
+        trailing_line,
+    }
+}
+
+pub fn read_log_lines_page_if_exists_streaming(
+    log_path: &str,
+    after_line: u64,
+    limit: usize,
+) -> Option<LogPage> {
+    let trimmed = log_path.trim();
+    if trimmed.is_empty() || trimmed == "-" || !Path::new(trimmed).is_file() {
+        return None;
+    }
+    Some(read_log_lines_page_streaming(trimmed, after_line, limit))
+}
+
 pub fn read_log_lines_page(
     log_path: &str,
     after_line: u64,
@@ -792,5 +878,48 @@ mod tests {
         file.write_all(b"\r30%").unwrap();
         file.flush().unwrap();
         assert_eq!(read_log_lines_page(path, 4, 50), (vec!["30%".into()], 5, 5));
+    }
+
+    #[test]
+    fn read_log_lines_page_streaming_keeps_unterminated_tail_out_of_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("pty.log");
+        let path = log_path.to_str().unwrap();
+
+        fs::write(path, "prompt> ").unwrap();
+        let first = read_log_lines_page_streaming(path, 0, 50);
+        assert_eq!(
+            first,
+            LogPage {
+                lines: Vec::new(),
+                total_lines: 1,
+                next_after_line: 0,
+                trailing_line: Some("prompt> ".into()),
+            }
+        );
+
+        fs::write(path, "prompt> 1+1\ncomputing... ").unwrap();
+        let second = read_log_lines_page_streaming(path, first.next_after_line, 50);
+        assert_eq!(
+            second,
+            LogPage {
+                lines: vec!["prompt> 1+1".into()],
+                total_lines: 2,
+                next_after_line: 1,
+                trailing_line: Some("computing... ".into()),
+            }
+        );
+
+        fs::write(path, "prompt> 1+1\ncomputing... done\n").unwrap();
+        let third = read_log_lines_page_streaming(path, second.next_after_line, 50);
+        assert_eq!(
+            third,
+            LogPage {
+                lines: vec!["computing... done".into()],
+                total_lines: 2,
+                next_after_line: 2,
+                trailing_line: None,
+            }
+        );
     }
 }

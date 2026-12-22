@@ -1173,6 +1173,13 @@ impl Modal for TasksModal {
         copy.redraw(state, renderer);
     }
 
+    fn active_log_task_id(&self) -> Option<&str> {
+        match &self.view {
+            View::Attach { task_id, .. } | View::Log { task_id, .. } => Some(task_id.as_str()),
+            View::List => None,
+        }
+    }
+
     fn tick(&mut self, state: &UiState, _ctx: &LoopCtx) -> bool {
         match &mut self.view {
             View::List => {

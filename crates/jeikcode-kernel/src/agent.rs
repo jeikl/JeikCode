@@ -5768,7 +5768,7 @@ impl RunningAgent {
                                         NoticeSeverity::Error,
                                         NoticeStatus::Settled,
                                         msg.clone(),
-                                        None,
+                                        Some(assistant_message_id.clone()),
                                         true,
                                     )
                                     .await;
@@ -5834,7 +5834,7 @@ impl RunningAgent {
                                     NoticeSeverity::Error,
                                     NoticeStatus::Settled,
                                     msg.clone(),
-                                    None,
+                                    Some(assistant_message_id.clone()),
                                     true,
                                 )
                                 .await;
@@ -6346,7 +6346,7 @@ impl RunningAgent {
                                             NoticeSeverity::Warning,
                                             NoticeStatus::Settled,
                                             pause_text,
-                                            None,
+                                            Some(assistant_message_id.clone()),
                                             true,
                                         )
                                         .await;
@@ -6426,7 +6426,7 @@ impl RunningAgent {
                                         NoticeSeverity::Warning,
                                         NoticeStatus::Settled,
                                         pause_text,
-                                        None,
+                                        Some(assistant_message_id.clone()),
                                         true,
                                     )
                                     .await;
@@ -6695,7 +6695,7 @@ impl RunningAgent {
                                 NoticeSeverity::Error,
                                 NoticeStatus::Settled,
                                 e.message.clone(),
-                                content_anchor,
+                                content_anchor.or_else(|| Some(assistant_message_id.clone())),
                                 true,
                             )
                             .await;
@@ -6908,7 +6908,7 @@ impl RunningAgent {
                         NoticeSeverity::Error,
                         NoticeStatus::Settled,
                         msg.clone(),
-                        None,
+                        Some(assistant_message_id.clone()),
                         true,
                     )
                     .await;

@@ -8748,6 +8748,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
     diag_heartbeat.tick().await;
     let mut tasks_changed_rx =
         jeikcode_capabilities::tools::bash_runtime::subscribe_tasks_changed();
+    let mut active_task_log_sub: Option<(String, tokio::sync::watch::Receiver<u64>)> = None;
 
     // Last emitted integer percent for the /upgrade download line.
     // Gate on change so we don't spam the renderer with a progress
@@ -8799,6 +8800,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
 
     loop {
         sync_terminal_title(&ctx, renderer, &mut last_terminal_title, app.state.phase);
+        sync_active_task_log_sub(&mut active_task_log_sub, app.active_modal.as_deref());
 
         restore_blocking_prompt_phase(&mut app.state);
         let input_priority = blocking_prompt_active(&app.state);
@@ -8845,6 +8847,29 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
                         }
                     }
+                }
+            }
+
+            rev_res = async {
+                match active_task_log_sub.as_mut() {
+                    Some((_, rx)) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // 仅在 TasksModal 的 Attach/Log 打开期间订阅对应任务输出 revision，
+                // 做到毫秒级流式刷新且平时零轮询开销。
+                if rev_res.is_ok() {
+                    let mut modal_redraw = false;
+                    if let Some(modal) = app.active_modal.as_mut() {
+                        modal_redraw = modal.tick(&app.state, &ctx);
+                    }
+                    if modal_redraw {
+                        if let Some(modal) = app.active_modal.as_ref() {
+                            modal.draw(&app.buf, &app.state, &ctx, renderer);
+                        }
+                    }
+                } else {
+                    active_task_log_sub = None;
                 }
             }
 
@@ -9252,6 +9277,29 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                             draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
                         }
                     }
+                }
+            }
+
+            rev_res = async {
+                match active_task_log_sub.as_mut() {
+                    Some((_, rx)) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // 仅在 TasksModal 的 Attach/Log 打开期间订阅对应任务输出 revision，
+                // 做到毫秒级流式刷新且平时零轮询开销。
+                if rev_res.is_ok() {
+                    let mut modal_redraw = false;
+                    if let Some(modal) = app.active_modal.as_mut() {
+                        modal_redraw = modal.tick(&app.state, &ctx);
+                    }
+                    if modal_redraw {
+                        if let Some(modal) = app.active_modal.as_ref() {
+                            modal.draw(&app.buf, &app.state, &ctx, renderer);
+                        }
+                    }
+                } else {
+                    active_task_log_sub = None;
                 }
             }
 
@@ -13851,6 +13899,25 @@ pub(crate) fn sync_recalled_attachments(
 /// Fallback for un-named / brand-new sessions is `jeikcode v<version>`, so a
 /// fresh tab shows the running version instead of whatever stale string the
 /// launcher/shortcut left behind (the original `jeikcode-v4.25.6`-lingering bug).
+fn sync_active_task_log_sub(
+    sub: &mut Option<(String, tokio::sync::watch::Receiver<u64>)>,
+    modal: Option<&dyn crate::modals::Modal>,
+) {
+    let desired = modal.and_then(|m| m.active_log_task_id());
+    match desired {
+        None => *sub = None,
+        Some(task_id) => {
+            if sub.as_ref().is_some_and(|(cur, _)| cur == task_id) {
+                return;
+            }
+            *sub = jeikcode_capabilities::tools::bash_runtime::find_session_runtime_owning_task(
+                task_id,
+            )
+            .map(|(_, _, live)| (task_id.to_string(), live.subscribe_log_rev()));
+        }
+    }
+}
+
 fn sync_terminal_title(
     ctx: &LoopCtx,
     renderer: &mut dyn Renderer,
@@ -19281,8 +19348,9 @@ fn project_kernel_event(
         }),
         Kernel::Warning(message) => Some(AgentEvent::Warning(message)),
         Kernel::SystemNotice(notice) => {
-            if notice.status == jeikcode_kernel::event::NoticeStatus::Settled
-                && notice.severity == jeikcode_kernel::event::NoticeSeverity::Error
+            if notice.kind == jeikcode_kernel::event::NoticeKind::RateLimit
+                || (notice.status == jeikcode_kernel::event::NoticeStatus::Settled
+                    && notice.severity == jeikcode_kernel::event::NoticeSeverity::Error)
             {
                 None
             } else {
@@ -22125,7 +22193,7 @@ fn handle_coding_runtime_event(
     state: &mut UiState,
     think: &mut ThinkStripper,
     renderer: &mut dyn Renderer,
-    mirror_persisted: bool,
+    _mirror_persisted: bool,
 ) {
     state.note_stream_activity();
 
@@ -22156,32 +22224,13 @@ fn handle_coding_runtime_event(
             }
         }
         CodingRuntimeEvent::CompactionFinished { completion } => {
-            let compaction_was_announced = state.compacting;
             state.compacting = false;
             match completion {
                 CompactionCompletion::Completed(outcome) if outcome.committed => {
+                    // 仅保留内核持久化的 SystemNotice（黄色提示行）作为唯一展示来源，
+                    // 避免与旧的灰色 CompactionMark 双重渲染且估算数字不一致；
+                    // 此处仍立即刷新底部上下文水位。
                     state.on_compaction_committed(outcome.estimated_tokens_after);
-                    // Match OpenCode/Codex: cheap, automatic pruning of stale
-                    // tool output is invisible transcript maintenance. Keep the
-                    // context gauge authoritative, but do not append a body row
-                    // or flush while the foreground turn is preparing its next
-                    // model request. Slow drain/summarize compaction announces
-                    // itself before running and remains visible even when replacing
-                    // one message with one summary produces zero net removals.
-                    // Manual and overflow paths retain their existing feedback.
-                    let silent_tool_fold = matches!(&outcome.trigger, CompactTrigger::Auto { .. })
-                        && !compaction_was_announced;
-                    if mirror_persisted && !silent_tool_fold {
-                        renderer.render(UiLine::CompactionMark(
-                            jeikcode_config::i18n::format_compaction_mark(
-                                outcome.removed_messages,
-                                outcome.estimated_tokens_before,
-                                outcome.estimated_tokens_after,
-                                outcome.fold_reason,
-                            ),
-                        ));
-                        renderer.flush();
-                    }
                 }
                 CompactionCompletion::Completed(outcome) if outcome.is_manual() => {
                     render_assistant_text(
@@ -22353,7 +22402,10 @@ mod coding_runtime_event_tests {
         assert!(!state.compacting);
         assert!(!state.compaction_forced_streaming);
         assert!(matches!(state.phase, UiPhase::Idle));
-        assert!(!output.is_empty());
+        assert!(
+            output.is_empty(),
+            "committed compaction marker is owned by Kernel::SystemNotice to avoid duplicate rendering"
+        );
     }
 
     #[test]
@@ -22529,8 +22581,8 @@ mod coding_runtime_event_tests {
         assert!(!state.compacting);
         assert!(matches!(state.phase, UiPhase::Streaming));
         assert!(
-            !output.is_empty(),
-            "an announced automatic summary must render its completion marker"
+            output.is_empty(),
+            "committed compaction marker is owned by Kernel::SystemNotice to avoid duplicate rendering"
         );
     }
 

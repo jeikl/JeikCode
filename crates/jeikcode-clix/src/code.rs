@@ -418,8 +418,9 @@ async fn drive_turn(
             }
             CodingRuntimeEvent::Agent(AgentEvent::Warning(w)) => eprintln!("[warn] {w}"),
             CodingRuntimeEvent::Agent(AgentEvent::SystemNotice(n))
-                if n.status != jeikcode_kernel::event::NoticeStatus::Settled
-                    || n.severity != jeikcode_kernel::event::NoticeSeverity::Error =>
+                if n.kind != jeikcode_kernel::event::NoticeKind::Compaction
+                    && (n.status != jeikcode_kernel::event::NoticeStatus::Settled
+                        || n.severity != jeikcode_kernel::event::NoticeSeverity::Error) =>
             {
                 eprintln!("[warn] {}", n.text)
             }

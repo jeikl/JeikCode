@@ -200,6 +200,12 @@ pub trait Modal: Send {
         false
     }
 
+    /// Optional live task ID whose log/PTY output stream should immediately wake
+    /// `tick()`/`draw()` while this modal is open.
+    fn active_log_task_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether a redraw triggered by `poll_background()` must clear the screen
     /// first (used by full-screen scrollback modals like `OnboardingWizard`).
     fn clears_screen_on_background_redraw(&self) -> bool {

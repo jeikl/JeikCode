@@ -87,9 +87,10 @@ pub use snapshot::{RewindTransactionReceipt, SnapshotHook};
 pub use status_reminder::{rewrite_session_id_in_text, StatusReminderHook};
 pub use task_ledger::{
     format_closed_records_as_interrupt_events, read_log_lines_page, read_log_lines_page_if_exists,
-    read_log_tail_bounded, read_task_ledger_at, reconcile_daemon_restart_at, record_closed_task_at,
+    read_log_lines_page_if_exists_streaming, read_log_lines_page_streaming, read_log_tail_bounded,
+    read_task_ledger_at, reconcile_daemon_restart_at, record_closed_task_at,
     remove_running_task_at, take_pending_closures_at, upsert_running_task_at, CloseReason,
-    ClosedTaskRecord, PersistedRunningTask, PersistedTaskLogRef, SessionTaskLedger,
+    ClosedTaskRecord, LogPage, PersistedRunningTask, PersistedTaskLogRef, SessionTaskLedger,
 };
 pub use tool_metrics::{ToolMetricRecord, ToolMetricStatus};
 pub use transcript::{ToolRecord, TranscriptHook, TurnRecord, UsageRecord};

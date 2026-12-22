@@ -10832,6 +10832,8 @@ struct TaskLogResponse {
     lines: Vec<String>,
     total_lines: u64,
     next_after_line: u64,
+    #[serde(default)]
+    trailing_line: Option<String>,
     running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_owner: Option<String>,
@@ -11705,18 +11707,28 @@ async fn read_live_task_log_page(
     let disk_path = log_path.trim().to_string();
     if !disk_path.is_empty() && std::path::Path::new(&disk_path).is_file() {
         let disk_for_read = disk_path.clone();
-        let (lines, total_lines, next_after_line) = crate::spawn_blocking_isolated(move || {
-            jeikcode_capabilities::session::read_log_lines_page(&disk_for_read, after_line, limit)
+        let page = crate::spawn_blocking_isolated(move || {
+            jeikcode_capabilities::session::read_log_lines_page_streaming(
+                &disk_for_read,
+                after_line,
+                limit,
+            )
         })
         .await
-        .unwrap_or_else(|_| (Vec::new(), 0, after_line));
+        .unwrap_or(jeikcode_capabilities::session::LogPage {
+            lines: Vec::new(),
+            total_lines: 0,
+            next_after_line: after_line,
+            trailing_line: None,
+        });
         return TaskLogResponse {
             task_id,
             session_id,
             log_path,
-            lines,
-            total_lines,
-            next_after_line,
+            lines: page.lines,
+            total_lines: page.total_lines,
+            next_after_line: page.next_after_line,
+            trailing_line: page.trailing_line,
             running,
             input_owner,
             owner_epoch,
@@ -11752,6 +11764,7 @@ async fn read_live_task_log_page(
         lines,
         total_lines,
         next_after_line,
+        trailing_line: None,
         running,
         input_owner,
         owner_epoch,
@@ -11789,7 +11802,7 @@ async fn read_task_log_outcome(
     };
     let disk_for_read = log_path.clone();
     let page = crate::spawn_blocking_isolated(move || {
-        jeikcode_capabilities::session::read_log_lines_page_if_exists(
+        jeikcode_capabilities::session::read_log_lines_page_if_exists_streaming(
             &disk_for_read,
             after_line,
             limit,
@@ -11798,7 +11811,7 @@ async fn read_task_log_outcome(
     .await
     .ok()
     .flatten();
-    let Some((lines, total_lines, next_after_line)) = page else {
+    let Some(page) = page else {
         return TaskLogReadOutcome::Cleaned {
             task_id: task_id.to_string(),
             session_id,
@@ -11809,9 +11822,10 @@ async fn read_task_log_outcome(
         task_id: task_id.to_string(),
         session_id,
         log_path,
-        lines,
-        total_lines,
-        next_after_line,
+        lines: page.lines,
+        total_lines: page.total_lines,
+        next_after_line: page.next_after_line,
+        trailing_line: page.trailing_line,
         running: false,
         input_owner: None,
         owner_epoch: 0,
@@ -25585,9 +25599,12 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                             sent_any = true;
                                             let prev_cursor = cursor;
                                             cursor = cursor.max(page.next_after_line);
+                                            let complete_total = page.total_lines.saturating_sub(
+                                                u64::from(page.trailing_line.is_some()),
+                                            );
                                             if page.lines.is_empty()
                                                 || cursor <= prev_cursor
-                                                || cursor >= page.total_lines
+                                                || cursor >= complete_total
                                             {
                                                 break;
                                             }
@@ -25643,6 +25660,7 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                             let mut cursor = after_line;
                             let mut sent_initial = false;
                             let mut last_total = 0u64;
+                            let mut last_trailing: Option<String> = None;
                             let mut last_running = true;
                             let mut last_owner: Option<String> = None;
                             let mut last_epoch = 0u64;
@@ -25658,6 +25676,7 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                 let changed = !sent_initial
                                     || !page.lines.is_empty()
                                     || page.total_lines != last_total
+                                    || page.trailing_line != last_trailing
                                     || page.running != last_running
                                     || page.input_owner != last_owner
                                     || page.owner_epoch != last_epoch;
@@ -25679,15 +25698,19 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                     }
                                     sent_initial = true;
                                     last_total = page.total_lines;
+                                    last_trailing = page.trailing_line.clone();
                                     last_running = page.running;
                                     last_owner = page.input_owner.clone();
                                     last_epoch = page.owner_epoch;
                                 }
                                 let prev_cursor = cursor;
                                 cursor = cursor.max(page.next_after_line);
+                                let complete_total = page
+                                    .total_lines
+                                    .saturating_sub(u64::from(page.trailing_line.is_some()));
                                 if !page.lines.is_empty()
                                     && cursor > prev_cursor
-                                    && cursor < page.total_lines
+                                    && cursor < complete_total
                                 {
                                     continue;
                                 }

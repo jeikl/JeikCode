@@ -838,14 +838,27 @@ async fn exec_compact(
                 )
                 .await;
         } else if let Some(mark) = notice_text {
-            // 边界行写盘失败时至少让当前观察者看到完成标记；下次冷启动
-            // 仍可由 ensure_v4_display/backfill 修复。
+            // 边界行写盘失败时仍广播带 compact:epoch 身份的 system_notice，
+            // 避免前端 reload 后因缺少 compaction 语义而再追加一条 compact:local:* 重复提示。
+            let epoch_key = revision.unwrap_or_else(|| {
+                u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0)
+            });
+            let event_id = format!("compact:epoch:{epoch_key}");
             active_chats
                 .broadcast_to_session(
                     sid,
-                    crate::ChatEvent::Warning {
-                        message: mark.clone(),
-                        message_id: None,
+                    crate::ChatEvent::SystemNotice {
+                        session_id: sid.to_string(),
+                        event_id: event_id.clone(),
+                        part_id: format!("{event_id}:1:notice"),
+                        kind: jeikcode_kernel::event::NoticeKind::Compaction,
+                        severity: jeikcode_kernel::event::NoticeSeverity::Info,
+                        status: jeikcode_kernel::event::NoticeStatus::Settled,
+                        revision: 1,
+                        text: mark.clone(),
+                        anchor_message_id: None,
+                        anchor_part_id: None,
+                        created_at: u64::try_from(jeikcode_capabilities::session::now_ms()).ok(),
                     },
                 )
                 .await;

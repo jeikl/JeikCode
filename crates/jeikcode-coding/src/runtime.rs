@@ -9210,7 +9210,7 @@ fn fail_close_after_forced_provider_stop(
     for waiter in snapshot_waiters.drain(..) {
         let _ = waiter.send(Err(unavailable.clone()));
     }
-    if let Some(turn_id) = active_turn.take() {
+    let emitted_snapshot_unavailable = if let Some(turn_id) = active_turn.take() {
         let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
             TurnCompletion::SnapshotUnavailable {
                 turn_id,
@@ -9221,7 +9221,10 @@ fn fail_close_after_forced_provider_stop(
                 stats: std::mem::take(turn_stats),
             },
         ));
-    }
+        true
+    } else {
+        false
+    };
     if let Some(mut current) = goal.take() {
         current.cancel.cancel();
         current.finish(
@@ -9236,11 +9239,13 @@ fn fail_close_after_forced_provider_stop(
         runtime_phase_state(generation, RuntimePhase::Failed),
         Ordering::Release,
     );
-    let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(AgentEvent::Error {
-        message: message.to_string(),
-        http_status: None,
-        code: None,
-    }));
+    if !emitted_snapshot_unavailable {
+        let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(AgentEvent::Error {
+            message: message.to_string(),
+            http_status: None,
+            code: None,
+        }));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

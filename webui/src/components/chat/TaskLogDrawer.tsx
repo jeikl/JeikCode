@@ -49,6 +49,7 @@ export function TaskLogPanelView({
 }) {
   const t = useT();
   const [lines, setLines] = useState<string[]>([]);
+  const [trailingLine, setTrailingLine] = useState<string | null>(null);
   const [totalLines, setTotalLines] = useState(0);
   const [logPath, setLogPath] = useState('');
   const [running, setRunning] = useState(false);
@@ -70,7 +71,11 @@ export function TaskLogPanelView({
   const canSendUserInput =
     task.pty === true && inputOwner === 'user' && (running || !statusLoaded);
   const lockedByAgent = task.pty === true && running && inputOwner === 'agent';
-  const outputTailForMask = lines.slice(-8).join('\n');
+  const outputTailForMask = (
+    trailingLine !== null ? [...lines, trailingLine] : lines
+  )
+    .slice(-8)
+    .join('\n');
   const autoSensitive =
     canSendUserInput && looksSensitivePtyInput(userInput, outputTailForMask);
   const effectiveMasked = maskOverride ?? autoSensitive;
@@ -81,6 +86,7 @@ export function TaskLogPanelView({
   const nextLineRef = useRef(0);
   const runningRef = useRef(false);
   const linesRef = useRef<string[]>([]);
+  const trailingLineRef = useRef<string | null>(null);
   const totalLinesRef = useRef(0);
   const scrollerRef = useRef<HTMLPreElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
@@ -93,6 +99,7 @@ export function TaskLogPanelView({
   const dragSelectingRef = useRef(false);
 
   linesRef.current = lines;
+  trailingLineRef.current = trailingLine;
   totalLinesRef.current = totalLines;
 
   useEffect(() => {
@@ -265,6 +272,7 @@ export function TaskLogPanelView({
     const abort = new AbortController();
 
     setLines([]);
+    setTrailingLine(null);
     setTotalLines(0);
     setLogPath(task.logPath ?? '');
     setRunning(false);
@@ -314,6 +322,14 @@ export function TaskLogPanelView({
         }
         setLines((prev) => (isInitial ? cleanedLines : [...prev, ...cleanedLines]));
       }
+      if (res.trailing_line !== undefined) {
+        const nextTrailing =
+          res.trailing_line !== null ? cleanTaskLogLine(res.trailing_line) : null;
+        if (nextTrailing !== trailingLineRef.current && hasSelectionInsideScroller()) {
+          followRef.current?.pause();
+        }
+        setTrailingLine((prev) => (prev !== nextTrailing ? nextTrailing : prev));
+      }
       nextLineRef.current = Math.max(nextLineRef.current, res.next_after_line);
     };
 
@@ -335,7 +351,8 @@ export function TaskLogPanelView({
           isInitial = false;
           const prevCursor = cursor;
           cursor = Math.max(cursor, res.next_after_line);
-          if (res.lines.length === 0 || cursor <= prevCursor || cursor >= res.total_lines) {
+          const completeTotal = res.total_lines - (res.trailing_line ? 1 : 0);
+          if (res.lines.length === 0 || cursor <= prevCursor || cursor >= completeTotal) {
             break;
           }
         }
@@ -446,7 +463,7 @@ export function TaskLogPanelView({
   useEffect(() => {
     if (pointerSelectingRef.current || hasSelectionInsideScroller()) return;
     followRef.current?.changed();
-  }, [lines, loading, errorMsg]);
+  }, [lines, trailingLine, loading, errorMsg]);
 
   const kindClass =
     task.pty === true
@@ -482,9 +499,15 @@ export function TaskLogPanelView({
   const handleCopyAllLogs = () => {
     if (copyingAll) return;
     const loadedLines = linesRef.current;
-    const knownTotal = Math.max(totalLinesRef.current, loadedLines.length);
-    if (nextLineRef.current >= knownTotal && loadedLines.length > 0) {
-      void copyTextToClipboard(loadedLines.join('\n')).then((ok) => {
+    const currentTrailing = trailingLineRef.current;
+    const loadedAll =
+      currentTrailing !== null ? [...loadedLines, currentTrailing] : loadedLines;
+    const completeTotal = Math.max(
+      totalLinesRef.current - (currentTrailing !== null ? 1 : 0),
+      loadedLines.length,
+    );
+    if (nextLineRef.current >= completeTotal && loadedAll.length > 0) {
+      void copyTextToClipboard(loadedAll.join('\n')).then((ok) => {
         if (!ok) {
           showToast(t('copy.failed'), 'error');
           return;
@@ -500,18 +523,28 @@ export function TaskLogPanelView({
       try {
         const collected = [...loadedLines];
         let cursor = nextLineRef.current;
-        let expectedTotal = knownTotal;
+        let expectedTotal = completeTotal;
+        let finalTrailing: string | null = currentTrailing;
         for (let step = 0; step < 50 && (step === 0 || cursor < expectedTotal); step += 1) {
           const page = await getSessionTaskLog(task.taskId, {
             afterLine: cursor,
             limit: 2000,
             sessionId: task.sessionId,
           });
-          expectedTotal = Math.max(expectedTotal, page.total_lines);
+          if (page.trailing_line !== undefined) {
+            finalTrailing =
+              page.trailing_line !== null ? cleanTaskLogLine(page.trailing_line) : null;
+          }
+          const pageCompleteTotal =
+            page.total_lines - (page.trailing_line ? 1 : 0);
+          expectedTotal = Math.max(expectedTotal, pageCompleteTotal);
           if (page.lines.length === 0 || page.next_after_line <= cursor) break;
           collected.push(...page.lines.map(cleanTaskLogLine));
           cursor = page.next_after_line;
           if (cursor >= expectedTotal) break;
+        }
+        if (finalTrailing !== null) {
+          collected.push(finalTrailing);
         }
         const ok = await copyTextToClipboard(collected.join('\n'));
         if (!ok) {
@@ -582,6 +615,30 @@ export function TaskLogPanelView({
     setUserInput(nextValue);
   };
 
+  const renderLogLine = (line: string, key: string | number, prefixNewline: boolean) => (
+    <span class="task-log-line" key={key}>
+      {prefixNewline ? '\n' : ''}
+      {tokenizeLogLine(line).map((segment, segIdx) =>
+        segment.kind === 'link' ? (
+          <a
+            key={segIdx}
+            class="task-log-link"
+            href={segment.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            draggable={false}
+            title={`${segment.url} (${t('preview.clickToOpenExternal')})`}
+            onClick={(e) => openLogLink(e, segment.url)}
+          >
+            {segment.text}
+          </a>
+        ) : (
+          segment.text
+        ),
+      )}
+    </span>
+  );
+
   const innerContent = (
     <div
       class={embedded ? 'task-log-panel-view' : 'task-log-drawer'}
@@ -620,14 +677,16 @@ export function TaskLogPanelView({
                 : t('tasks.drawerExited')}
           </span>
           <span class="task-log-drawer-lines-count">
-            {t('tasks.drawerLinesCount', { count: String(totalLines || lines.length) })}
+            {t('tasks.drawerLinesCount', {
+              count: String(totalLines || lines.length + (trailingLine !== null ? 1 : 0)),
+            })}
           </span>
         </div>
         <div class="task-log-drawer-actions">
           <button
             type="button"
             class={'task-log-drawer-btn is-icon' + (copied ? ' is-copied' : '')}
-            disabled={copyingAll || (lines.length === 0 && totalLines === 0)}
+            disabled={copyingAll || (lines.length === 0 && trailingLine === null && totalLines === 0)}
             title={copied ? t('tasks.drawerCopied') : t('tasks.drawerCopy')}
             aria-label={copied ? t('tasks.drawerCopied') : t('tasks.drawerCopy')}
             onClick={handleCopyAllLogs}
@@ -694,32 +753,14 @@ export function TaskLogPanelView({
             <span class="task-log-drawer-placeholder">{t('tasks.drawerLoading')}</span>
           ) : errorMsg ? (
             <span class="task-log-drawer-error">{errorMsg}</span>
-          ) : lines.length === 0 ? (
+          ) : lines.length === 0 && trailingLine === null ? (
             <span class="task-log-drawer-placeholder">{t('tasks.drawerEmpty')}</span>
           ) : (
-            lines.map((line, idx) => (
-              <span class="task-log-line" key={idx}>
-                {idx > 0 ? '\n' : ''}
-                {tokenizeLogLine(line).map((segment, segIdx) =>
-                  segment.kind === 'link' ? (
-                    <a
-                      key={segIdx}
-                      class="task-log-link"
-                      href={segment.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      draggable={false}
-                      title={`${segment.url} (${t('preview.clickToOpenExternal')})`}
-                      onClick={(e) => openLogLink(e, segment.url)}
-                    >
-                      {segment.text}
-                    </a>
-                  ) : (
-                    segment.text
-                  ),
-                )}
-              </span>
-            ))
+            <>
+              {lines.map((line, idx) => renderLogLine(line, idx, idx > 0))}
+              {trailingLine !== null &&
+                renderLogLine(trailingLine, 'trailing', lines.length > 0)}
+            </>
           )}
         </pre>
         <JumpToBottomButton

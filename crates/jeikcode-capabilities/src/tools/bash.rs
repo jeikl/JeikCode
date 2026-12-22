@@ -2156,7 +2156,8 @@ fn spawn_pty_monitor(
             ) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            // 有新 PTY 输出时毫秒级唤醒并刷盘推送；保留 80ms 超时以驱动安静期定时状态。
+            session.wait_for_update(cursor, 80).await;
         }
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_millis(20)).await;

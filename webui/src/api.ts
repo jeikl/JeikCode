@@ -807,6 +807,7 @@ export interface TaskLogResponse {
   lines: string[];
   total_lines: number;
   next_after_line: number;
+  trailing_line?: string | null;
   running: boolean;
   input_owner?: 'agent' | 'user';
   owner_epoch?: number;
