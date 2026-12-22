@@ -2988,13 +2988,15 @@ pub(crate) async fn spawn_native_cli_runtime(
         }
         None => (jeikcode_coding::SessionMode::Fresh, None, None),
     };
-    let prepare = jeikcode_coding::PrepareOptions {
+    // 与进程内 `/webui` server 及恢复路径共用统一 PrepareOptions 构造逻辑（含同一 daemon_boot_id）。
+    let prepare = jeikcode_daemon::native_prepare_options(
         session,
-        plugin_skill_dirs: jeikcode_daemon::gather_plugin_skill_dirs_for(&cfg.working_dir),
-        mcp: cfg.mcp,
-        rate_limit_source: Some(jeikcode_daemon::coding_plan_rate_limit_source()),
-        ..jeikcode_coding::PrepareOptions::default()
-    };
+        &cfg.working_dir,
+        cfg.mcp,
+        None,
+        None,
+        false,
+    );
     let start = jeikcode_coding::CodingRuntimeStart {
         agent: agent.clone(),
         prepare,

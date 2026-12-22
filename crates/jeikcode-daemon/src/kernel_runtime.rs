@@ -19,6 +19,8 @@ static SHARED_SESSION_BASH_RUNTIMES: OnceLock<SharedSessionBashRuntimes> = OnceL
 /// 关键：同一进程里 TUI 可能先在 `start_server` 之前就创建了 runtime 并写进
 /// task ledger；若这里后来用新的 UUID 覆盖，daemon 的 `/sessions/:id/tasks`
 /// 对账会把仍在运行的 TUI 任务误判成旧 daemon 遗留。因此首次初始化后必须复用。
+/// 宿主在创建首个 runtime 时必须通过 `daemon_boot_id()` 注入 `PrepareOptions`，
+/// 让 TUI runtime 与后续进程内 `/webui` server 共享同一个 boot id。
 pub(crate) fn init_daemon_boot_id(id: &str) -> String {
     let trimmed = id.trim();
     if !trimmed.is_empty() {
@@ -27,8 +29,34 @@ pub(crate) fn init_daemon_boot_id(id: &str) -> String {
     daemon_boot_id()
 }
 
+/// 构造统一的原生 runtime `PrepareOptions`，确保 TUI 初始 runtime、`/resume` 恢复 runtime
+/// 与 daemon server 共享同一套 `daemon_boot_id`、`rate_limit_source` 与插件技能目录注入逻辑。
+pub fn native_prepare_options(
+    session: SessionMode,
+    working_dir: &std::path::Path,
+    mcp: bool,
+    shared_mcp_registry: Option<Arc<jeikcode_capabilities::mcp::McpRegistry>>,
+    reuse_bash_runtime: Option<Arc<BashRuntimeState>>,
+    review: bool,
+) -> PrepareOptions {
+    PrepareOptions {
+        request_user_input: true,
+        session,
+        skill_dirs: None,
+        plugin_skill_dirs: crate::gather_plugin_skill_dirs_for(working_dir),
+        mcp,
+        shared_mcp_registry,
+        memory: true,
+        web: true,
+        review,
+        rate_limit_source: Some(crate::coding_plan_rate_limit_source()),
+        reuse_bash_runtime,
+        daemon_boot_id: Some(daemon_boot_id()),
+    }
+}
+
 /// 返回当前进程级稳定的 `boot_id`。
-pub(crate) fn daemon_boot_id() -> String {
+pub fn daemon_boot_id() -> String {
     DAEMON_BOOT_ID
         .get_or_init(|| uuid::Uuid::new_v4().to_string())
         .clone()
@@ -224,21 +252,14 @@ async fn start_native_runtime_with_session_bootstrap(
         | SessionMode::ExternalSnapshot { id, .. } => Some(get_or_create_shared_bash_runtime(id)),
         SessionMode::Fresh | SessionMode::Disabled => None,
     };
-    let prepare = PrepareOptions {
-        request_user_input: true,
+    let prepare = native_prepare_options(
         session,
-        skill_dirs: None,
-        plugin_skill_dirs: crate::gather_plugin_skill_dirs_for(&cfg.working_dir),
-        mcp: cfg.mcp,
-        shared_mcp_registry: cfg.shared_mcp_registry.clone(),
-        memory: true,
-        web: true,
-        review: true,
-        rate_limit_source: Some(crate::coding_plan_rate_limit_source()),
+        &cfg.working_dir,
+        cfg.mcp,
+        cfg.shared_mcp_registry.clone(),
         reuse_bash_runtime,
-        daemon_boot_id: Some(daemon_boot_id()),
-        ..Default::default()
-    };
+        true,
+    );
     let start = jeikcode_coding::CodingRuntimeStart {
         agent: coding_cfg.clone(),
         prepare,
