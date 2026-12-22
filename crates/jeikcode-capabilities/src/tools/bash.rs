@@ -267,7 +267,7 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": ["one_shot", "service", "handoff", "pty"],
                     "default": "one_shot",
-                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': long-lived agent-owned processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input for interaction; can be automatically taken over by you or receive input from the user."
+                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': suitable for long-lived processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input, suitable for interactive programs, interactive scripts, and prompting users for keys/secrets; can be automated by you via CLI or receive input directly from the user."
                 },
                 "summary": {
                     "type": "string",
@@ -2046,9 +2046,6 @@ fn spawn_pty_monitor(
 ) {
     tokio::spawn(async move {
         let mut cursor = 0u64;
-        let legacy_handoff = live
-            .background_kind()
-            .is_some_and(|kind| kind == TaskKind::UserHandoff);
         let mut seen_input_seq = session.input_seq();
         let mut pending_update_since: Option<Instant> = None;
         let mut pending_update_from_user = false;
@@ -2077,7 +2074,10 @@ fn spawn_pty_monitor(
                 pending_update_since = None;
                 pending_update_from_user = false;
             } else {
-                let user_owned = legacy_handoff || session.user_input_takeover();
+                let is_handoff = live
+                    .background_kind()
+                    .is_some_and(|kind| kind == TaskKind::UserHandoff);
+                let user_owned = is_handoff || session.user_input_takeover();
                 let new_events = session.input_events_since(seen_input_seq);
                 let current_seq = session.input_seq();
                 let mut arm_update = false;
@@ -2126,8 +2126,7 @@ fn spawn_pty_monitor(
                         // User input is complete once this intermediate update is emitted;
                         // release control BEFORE emitting TaskUpdate/TasksChanged so no
                         // subscriber observes a stale `input_owner = "user"` snapshot.
-                        let auto_released =
-                            user_owned && !legacy_handoff && pending_update_from_user;
+                        let auto_released = user_owned && !is_handoff && pending_update_from_user;
                         if auto_released {
                             let (changed, _) = session.set_user_input_takeover(false);
                             if let Some(coord) = runtime.coordinator() {
@@ -2143,7 +2142,7 @@ fn spawn_pty_monitor(
                         let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);
                         let elapsed = live.started_at.elapsed().as_secs();
                         let log_path = live.log_path();
-                        if let Some((progress_summary, summary_text, _)) = runtime
+                        if let Some((mut progress_summary, mut summary_text, _)) = runtime
                             .sample_pty_progress_summary(
                                 &live.task_id,
                                 task_kind,
@@ -2153,6 +2152,14 @@ fn spawn_pty_monitor(
                                 None,
                             )
                         {
+                            if auto_released {
+                                // 顺序固定：先展示用户输入，再展示增量日志，最后说明控制权已自动交还给你。
+                                const RETURNED_NOTICE: &str = "The user has finished entering their command, and the system has automatically returned control to you.";
+                                progress_summary.push(' ');
+                                progress_summary.push_str(RETURNED_NOTICE);
+                                summary_text.push_str("\n  - Control: ");
+                                summary_text.push_str(RETURNED_NOTICE);
+                            }
                             if let Some(coord) = runtime.coordinator() {
                                 let effective_owner = if user_owned && !auto_released {
                                     "user"
@@ -2294,7 +2301,7 @@ fn spawn_pty_monitor(
                         None => "exited (code unknown)".to_string(),
                     };
                     let pty_detail = format!(
-                        "PTY Final State: {final_state} | Input totals: agent {agent_input} / user {user_input} bytes | Output total: {} bytes",
+                        "PTY Final State: {final_state} | Input totals: you {agent_input} / user {user_input} bytes | Output total: {} bytes",
                         session.output_end_offset()
                     );
                     let pty_input_owner =
@@ -2654,7 +2661,7 @@ fn shell_tool_description(
     macro_rules! bash_suffix {
         () => {
             "\n\
-             Windows (Git Bash/MSYS2): use bash syntax, not cmd.exe. Prefer `C:/Windows` or `/c/Windows`; \
+             Windows (Git Bash/MSYS2): use bash syntax, not cmd.exe. Prefer forward-slash paths such as `C:/Windows`; \
              UNC paths use `//server/share$` or PowerShell `-LiteralPath`. Do not emit cmd.exe builtins \
              (`dir`, `type`, `copy`, `%VAR%`); use bash syntax (e.g. `$VAR`). Discard streams with \
              `>/dev/null`; under Git Bash `> nul` creates a file, not the null device."

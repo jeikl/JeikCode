@@ -13544,11 +13544,17 @@ fn handle_idle_key(
                         }
                         jeikcode_daemon::session_host::SteerAck::WokeHeldTurn { .. } => {
                             app.state.sleeping = false;
-                            renderer.render(UiLine::UserWithAttachments {
-                                text: expanded.clone(),
-                                attachments: kept_markers.clone(),
-                            });
-                            renderer.flush();
+                            let should_render = steer_input
+                                .id
+                                .as_deref()
+                                .map_or(true, |id| app.state.mark_user_message_rendered(id));
+                            if should_render {
+                                renderer.render(UiLine::UserWithAttachments {
+                                    text: expanded.clone(),
+                                    attachments: kept_markers.clone(),
+                                });
+                                renderer.flush();
+                            }
                         }
                         jeikcode_daemon::session_host::SteerAck::Rejected { reason } => {
                             renderer.render(UiLine::Error(reason));
@@ -13568,6 +13574,7 @@ fn handle_idle_key(
                     );
                     return Ok(());
                 }
+                let submit_id = format!("u-{}", uuid::Uuid::new_v4());
                 {
                     // Echo the EXACT text the agent receives (`expanded`): the
                     // full pasted body with `[Pasted #N …]` placeholders expanded
@@ -13576,10 +13583,12 @@ fn handle_idle_key(
                     // Up-arrow history below stay folded (compact `line`). Sync
                     // mode echoes via AgentEvent::UserEcho, so this branch is the
                     // local-TUI path only.
-                    renderer.render(UiLine::UserWithAttachments {
-                        text: expanded.clone(),
-                        attachments: kept_markers.clone(),
-                    });
+                    if app.state.mark_user_message_rendered(&submit_id) {
+                        renderer.render(UiLine::UserWithAttachments {
+                            text: expanded.clone(),
+                            attachments: kept_markers.clone(),
+                        });
+                    }
                 }
                 renderer.flush();
                 ctx.history.push(crate::input::history::HistoryEntry {
@@ -13618,7 +13627,7 @@ fn handle_idle_key(
                         // runtime reaches Available (ProviderChanged / startup done)
                         // rather than dropping it with a "provider unavailable" error.
                         crate::tuix_trace!("QUE", "hold first submit until provider ready");
-                        let queued_id = format!("u-{}", uuid::Uuid::new_v4());
+                        let queued_id = submit_id;
                         enqueue_queued_in_host(&ctx, &queued_id, &expanded, &line, &images);
                         app.message_queue.push_back(crate::state::QueuedMessage {
                             id: Some(queued_id),
@@ -13645,7 +13654,7 @@ fn handle_idle_key(
                             jeikcode_coding::UserInput {
                                 text: expanded,
                                 images,
-                                id: Some(format!("u-{}", uuid::Uuid::new_v4())),
+                                id: Some(submit_id),
                                 display_text: Some(line.clone()),
                             },
                         );
@@ -15914,11 +15923,17 @@ fn handle_streaming_key(
                         }
                         jeikcode_daemon::session_host::SteerAck::WokeHeldTurn { .. } => {
                             app.state.sleeping = false;
-                            renderer.render(UiLine::UserWithAttachments {
-                                text: pending.message.text,
-                                attachments: q_markers,
-                            });
-                            renderer.flush();
+                            let should_render = steer_input
+                                .id
+                                .as_deref()
+                                .map_or(true, |id| app.state.mark_user_message_rendered(id));
+                            if should_render {
+                                renderer.render(UiLine::UserWithAttachments {
+                                    text: pending.message.text,
+                                    attachments: q_markers,
+                                });
+                                renderer.flush();
+                            }
                         }
                         jeikcode_daemon::session_host::SteerAck::Rejected { reason } => {
                             renderer.render(UiLine::Error(reason));
@@ -15926,17 +15941,19 @@ fn handle_streaming_key(
                     }
                 }
                 _ => {
+                    let queued_id = format!("u-{}", uuid::Uuid::new_v4());
                     {
                         // A real type-ahead queue owns its acknowledgement in
                         // transcript history immediately. SteerNow deliberately
                         // skips this path: its footer remains authoritative until
                         // the kernel confirms the fold with AgentEvent::Steered.
-                        renderer.render(UiLine::UserWithAttachments {
-                            text: expanded.clone(),
-                            attachments: q_markers.clone(),
-                        });
+                        if app.state.mark_user_message_rendered(&queued_id) {
+                            renderer.render(UiLine::UserWithAttachments {
+                                text: expanded.clone(),
+                                attachments: q_markers.clone(),
+                            });
+                        }
                     }
-                    let queued_id = format!("u-{}", uuid::Uuid::new_v4());
                     enqueue_queued_in_host(&ctx, &queued_id, &expanded, &line, &q_images);
                     app.message_queue.push_back(crate::state::QueuedMessage {
                         id: Some(queued_id),
@@ -24889,7 +24906,13 @@ fn handle_agent_event(
             }
         }
         AgentEvent::ConversationRestored { .. } | AgentEvent::ConversationRestoreFailed { .. } => {}
-        AgentEvent::UserEcho { text, .. } => {
+        AgentEvent::UserEcho { text, id, .. } => {
+            if id
+                .as_deref()
+                .is_some_and(|mid| !state.mark_user_message_rendered(mid))
+            {
+                return;
+            }
             let markers = image_markers_in_order(&text);
             renderer.render(UiLine::UserWithAttachments {
                 text,
@@ -24899,13 +24922,15 @@ fn handle_agent_event(
         }
         AgentEvent::UserMessageIdentified { message_id } => {
             // 安全网：当内核直接落盘并广播 UserMessage（如休眠唤醒 / 断线重连）而没有先发 Steered 时，
-            // 仅按精确 message_id 清理本地对应的 pending_steer 卡片。
+            // 仅按精确 message_id 清理本地对应的 pending_steer 卡片，并按 ID 去重渲染。
             if let Some(confirmed) = state.on_user_message_identified(&message_id) {
-                renderer.render(UiLine::UserWithAttachments {
-                    text: confirmed.message.text,
-                    attachments: confirmed.message.image_markers,
-                });
-                renderer.flush();
+                if state.mark_user_message_rendered(&message_id) {
+                    renderer.render(UiLine::UserWithAttachments {
+                        text: confirmed.message.text,
+                        attachments: confirmed.message.image_markers,
+                    });
+                    renderer.flush();
+                }
             }
         }
         AgentEvent::SharedRequestResolved { request_id, kind } => {
@@ -25024,6 +25049,13 @@ fn handle_agent_event(
         AgentEvent::Steered { count: _, inputs } => {
             let (confirmed, matched) = state.on_steered_matched(&inputs);
             for pending in confirmed {
+                if pending
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|mid| !state.mark_user_message_rendered(mid))
+                {
+                    continue;
+                }
                 renderer.render(UiLine::UserWithAttachments {
                     text: pending.message.text,
                     attachments: pending.message.image_markers,
@@ -25034,6 +25066,13 @@ fn handle_agent_event(
             // every view shows whether the steer actually turned.
             for (input, was_local) in inputs.iter().zip(matched.into_iter()) {
                 if was_local {
+                    continue;
+                }
+                if input
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|mid| !state.mark_user_message_rendered(mid))
+                {
                     continue;
                 }
                 let text = input

@@ -711,10 +711,10 @@ impl BashRuntimeState {
         let log_display = log_path.unwrap_or("(in-memory log only)");
         let input_summary = match (agent_delta > 0, user_delta > 0) {
             (false, false) => "no new input".to_string(),
-            (true, false) => format!("agent +{agent_delta} bytes input"),
+            (true, false) => format!("you +{agent_delta} bytes input"),
             (false, true) => format!("user +{user_delta} bytes input"),
             (true, true) => {
-                format!("agent +{agent_delta} bytes, user +{user_delta} bytes input")
+                format!("you +{agent_delta} bytes, user +{user_delta} bytes input")
             }
         };
         let output_summary = if out_delta == 0 {
@@ -741,7 +741,7 @@ impl BashRuntimeState {
             }
             for event in &input_events[start..] {
                 let source = match event.source {
-                    crate::tools::bash_pty::PtyInputSource::Agent => "agent",
+                    crate::tools::bash_pty::PtyInputSource::Agent => "you",
                     crate::tools::bash_pty::PtyInputSource::User => "user",
                 };
                 match event.preview.as_deref() {
@@ -1343,11 +1343,23 @@ pub fn set_user_input_takeover_for_runtime(
         .ok_or_else(|| format!("task `{target}` is not in background"))?;
     let pty = crate::tools::bash_pty::lookup(target)
         .ok_or_else(|| format!("task `{target}` is not a PTY task"))?;
-    let (changed, _epoch) = pty.set_user_input_takeover(user_owned);
+    let (flag_changed, _epoch) = pty.set_user_input_takeover(user_owned);
+    // 交回 Agent 时同步把 UserHandoff 阶段收回为 DetachedService，确保各端不再继续显示「用户」。
+    let phase_changed = if !user_owned {
+        let mut phase = live.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*phase, LiveTaskPhase::Background(TaskKind::UserHandoff)) {
+            *phase = LiveTaskPhase::Background(TaskKind::DetachedService);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if let Some(coord) = runtime.coordinator() {
         coord.set_pty_input_owner(target, user_owned);
     }
-    if changed {
+    if flag_changed || phase_changed {
         live.bump_log_rev();
         let sid = if !live.session_id.trim().is_empty() {
             Some(live.session_id.clone())

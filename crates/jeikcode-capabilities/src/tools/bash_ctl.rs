@@ -50,7 +50,7 @@ impl Tool for TaskCtlTool {
     }
 
     fn description(&self) -> &str {
-        "Manage running background bash tasks: 'list' active tasks, 'kill' stops a background task, and 'write_stdin' sends input to a persistent PTY task (pty=true)."
+        "Manage running background bash tasks: 'list' active tasks, 'kill' stops a background task, and 'write_stdin' sends input directly to a persistent PTY task (pty=true)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -60,15 +60,15 @@ impl Tool for TaskCtlTool {
                 "action": {
                     "type": "string",
                     "enum": ["list", "kill", "write_stdin"],
-                    "description": "'list', 'kill', or 'write_stdin' (send input to a persistent PTY task)."
+                    "description": "'list', 'kill', or 'write_stdin' (send input directly to a persistent PTY task; automatically returns input control to you)."
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "Target task ID (e.g. job_xxxxxxxx). Required except for 'list'."
+                    "description": "Target task ID. Required except for 'list'."
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Optional reason for killing."
+                    "description": "Optional reason for stopping a task."
                 },
                 "data": {
                     "type": "string",
@@ -152,11 +152,14 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
         } else {
             ""
         };
-        let owner = if t.kind == TaskKind::UserHandoff {
-            "user"
-        } else {
-            "agent"
-        };
+        let owner = t
+            .input_owner
+            .as_deref()
+            .unwrap_or(if t.kind == TaskKind::UserHandoff {
+                "user"
+            } else {
+                "agent"
+            });
         let waitable =
             if matches!(t.kind, TaskKind::PromotedForeground | TaskKind::UserHandoff) || t.pty {
                 "yes"
@@ -227,16 +230,31 @@ async fn execute_write_stdin(runtime: &BashRuntimeState, task_id: &str, data: &s
         Ok(session) => session,
         Err(result) => return result,
     };
-    if let Err(error) = session.write_stdin_agent(data) {
+    let was_user_owned = session.user_input_takeover()
+        || runtime
+            .find_live_bash_by_task_id(task_id)
+            .and_then(|live| live.background_kind())
+            == Some(TaskKind::UserHandoff);
+    // 允许 Agent 直接写入用户接管中的 PTY，写入成功后自动将输入控制权交回 Agent。
+    if let Err(error) = session.write_stdin(data) {
         return err(format!("task_ctl: {error}"));
+    }
+    if was_user_owned {
+        let _ = super::bash_runtime::set_user_input_takeover_for_runtime(runtime, task_id, false);
     }
     if let Some(coord) = runtime.coordinator() {
         coord.note_pty_activity(task_id);
     }
     let normalized_len = data.replace("\r\n", "\r").replace('\n', "\r").len();
-    ok(format!(
-        "Input sent to PTY task [{task_id}] ({normalized_len} bytes)."
-    ))
+    if was_user_owned {
+        ok(format!(
+            "Input sent to PTY task [{task_id}] ({normalized_len} bytes); input control has been returned to you."
+        ))
+    } else {
+        ok(format!(
+            "Input sent to PTY task [{task_id}] ({normalized_len} bytes)."
+        ))
+    }
 }
 
 fn format_stopped(task_id: &str, reason: &TaskExitReason) -> String {
@@ -466,6 +484,75 @@ mod tests {
         assert_eq!(
             killed.content,
             "Task [job_ctl_timeout] stop signal sent; exit not confirmed."
+        );
+    }
+
+    #[tokio::test]
+    async fn task_ctl_write_stdin_reclaims_user_owned_pty_to_agent() {
+        let rt = Arc::new(BashRuntimeState::new());
+        let id = format!("job_reclaim_{}", uuid::Uuid::new_v4().simple());
+        let live = seed_task(&rt, &id, TaskKind::UserHandoff);
+        #[cfg(windows)]
+        let spec = crate::tools::bash_pty::PtySpawnSpec {
+            task_id: id.clone(),
+            program: "cmd.exe".to_string(),
+            args: vec!["/Q".to_string()],
+            envs: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cols: 80,
+            rows: 24,
+        };
+        #[cfg(not(windows))]
+        let spec = crate::tools::bash_pty::PtySpawnSpec {
+            task_id: id.clone(),
+            program: "sh".to_string(),
+            args: Vec::new(),
+            envs: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cols: 80,
+            rows: 24,
+        };
+        let session = crate::tools::bash_pty::spawn_pty(spec).expect("spawn pty");
+        let (_, epoch_before) = session.set_user_input_takeover(true);
+        let rev_before = live.current_log_rev();
+        let tool = TaskCtlTool::with_runtime_state(Arc::clone(&rt));
+
+        let res = tool
+            .execute(
+                &serde_json::json!({
+                    "action": "write_stdin",
+                    "task_id": id,
+                    "data": "echo reclaimed\n"
+                })
+                .to_string(),
+                &dummy_ctx(),
+            )
+            .await;
+
+        let list = tool.execute(r#"{"action":"list"}"#, &dummy_ctx()).await;
+
+        session.kill();
+        crate::tools::bash_pty::remove(&id);
+
+        assert!(
+            !res.is_error,
+            "write_stdin should succeed: {:?}",
+            res.content
+        );
+        assert!(
+            res.content
+                .contains("input control has been returned to you"),
+            "unexpected result: {:?}",
+            res.content
+        );
+        assert!(!session.user_input_takeover());
+        assert!(session.owner_epoch() > epoch_before);
+        assert_eq!(live.background_kind(), Some(TaskKind::DetachedService));
+        assert!(live.current_log_rev() > rev_before);
+        assert!(
+            list.content.contains("owner=agent"),
+            "list={:?}",
+            list.content
         );
     }
 }

@@ -1279,6 +1279,8 @@ pub struct UiState {
     /// the actual payload (not only a count) enables the Codex-style pending
     /// panel and fail-safe Esc → cancel → submit-as-new-turn behavior.
     pub pending_steers: std::collections::VecDeque<PendingSteer>,
+    /// 有界去重队列：记录已渲染到 TUI 对话区的用户消息 ID，杜绝休眠唤醒/重放时的双发。
+    rendered_user_message_ids: std::collections::VecDeque<String>,
     /// Whether the user has explicitly switched to Build mode via
     /// Tab/Shift+Tab or `/build`. When `false`, the status bar hides
     /// the `⏸ build` badge so the default startup state stays clean.
@@ -1487,6 +1489,7 @@ impl UiState {
             goal_phase: jeikcode_coding::GoalPhase::Pursuing,
             pending_separator: None,
             pending_steers: std::collections::VecDeque::new(),
+            rendered_user_message_ids: std::collections::VecDeque::new(),
             build_badge_visible: false,
             sleeping: false,
         }
@@ -2245,6 +2248,28 @@ impl UiState {
             return;
         };
         self.pending_steers.remove(index);
+    }
+
+    /// ID-exact dedup record for user prompt rows rendered in the TUI transcript.
+    /// Returns `true` the first time `message_id` is seen, `false` if already rendered.
+    pub fn mark_user_message_rendered(&mut self, message_id: &str) -> bool {
+        let trimmed = message_id.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if self
+            .rendered_user_message_ids
+            .iter()
+            .any(|existing| existing == trimmed)
+        {
+            return false;
+        }
+        if self.rendered_user_message_ids.len() >= 256 {
+            self.rendered_user_message_ids.pop_front();
+        }
+        self.rendered_user_message_ids
+            .push_back(trimmed.to_string());
+        true
     }
 
     /// ID-exact cleanup safety net when a persisted `UserMessage` arrives
@@ -3989,6 +4014,15 @@ mod tests {
         assert_eq!(confirmed.len(), 1);
         assert_eq!(confirmed[0].message.text, "local");
         assert!(st.pending_steers.is_empty());
+    }
+
+    #[test]
+    fn mark_user_message_rendered_deduplicates_by_id_without_text_heuristics() {
+        let mut st = UiState::new();
+        assert!(st.mark_user_message_rendered("u-sleep-1"));
+        assert!(!st.mark_user_message_rendered("u-sleep-1"));
+        assert!(st.mark_user_message_rendered("u-sleep-2"));
+        assert!(st.mark_user_message_rendered(""));
     }
 
     #[test]
