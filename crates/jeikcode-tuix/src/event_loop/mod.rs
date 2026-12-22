@@ -6970,6 +6970,62 @@ mod tool_format_tests {
         );
     }
 
+    #[test]
+    fn display_batch_child_running_name_uses_progressive_verbs_for_edits() {
+        assert_eq!(display_batch_child_running_name("edit"), "Editing");
+        assert_eq!(display_batch_child_running_name("edit_file"), "Editing");
+        assert_eq!(display_batch_child_running_name("apply_patch"), "Editing");
+        assert_eq!(
+            display_batch_child_running_name("search_replace"),
+            "Editing"
+        );
+        assert_eq!(
+            display_batch_child_running_name("global_search_replace"),
+            "Editing"
+        );
+        assert_eq!(display_batch_child_running_name("write"), "Writing");
+        assert_eq!(display_batch_child_running_name("write_file"), "Writing");
+        assert_eq!(display_batch_child_running_name("create_file"), "Writing");
+        assert_eq!(display_batch_child_running_name("read_file"), "Reading");
+        assert_eq!(display_batch_child_running_name("read"), "Reading");
+        assert_eq!(display_batch_child_running_name("grep"), "Searching");
+        assert_eq!(display_batch_child_running_name("glob"), "Searching");
+        assert_eq!(
+            display_batch_child_running_name("code_explore"),
+            "Searching"
+        );
+        assert_eq!(display_batch_child_running_name("repo_map"), "Searching");
+        assert_eq!(display_batch_child_running_name("bash"), "Running");
+        assert_eq!(display_batch_child_running_name("run_command"), "Running");
+        assert_eq!(display_batch_child_running_name("shell"), "Running");
+        assert_eq!(display_batch_child_running_name("web_search"), "Searching");
+        assert_eq!(display_batch_child_running_name("web_fetch"), "Fetching");
+        assert_eq!(display_batch_child_running_name("wait"), "Waiting");
+        assert_eq!(display_batch_child_running_name("task"), "Coordinating");
+        assert_eq!(display_batch_child_running_name("task_ctl"), "Running");
+        assert_eq!(display_batch_child_running_name("todo_write"), "Updating");
+        assert_eq!(
+            display_batch_child_running_name("request_user_input"),
+            "Asking"
+        );
+        assert_eq!(
+            display_batch_child_running_name("jeikcode_config_guide"),
+            "Reading"
+        );
+        assert_eq!(
+            display_batch_child_running_name("jeikcode_config_reload"),
+            "Reloading"
+        );
+        assert_eq!(
+            display_batch_child_running_name("report_finding"),
+            "Reporting"
+        );
+        assert_eq!(
+            display_batch_child_running_name("custom_tool"),
+            "CustomTool"
+        );
+    }
+
     /// `read` renders the PATH itself (truncated) — directories and offset ranges stay
     /// readable — unlike the write/edit family, which shows only the basename.
     #[test]
@@ -23347,6 +23403,16 @@ fn handle_agent_event(
             let Some(batch_id) = state.call_id_to_batch.get(&call_id).cloned() else {
                 return;
             };
+            if state
+                .active_tool_batches
+                .get(&batch_id)
+                .is_some_and(|batch| {
+                    batch.deferred_children && batch.diff_call_ids.contains(&call_id)
+                })
+            {
+                // 编辑/写入工具在结果返回前保持 `Editing(file)` / `Writing(file)`，避免提前闪出 `→ N lines` 或 `(+x -y)`。
+                return;
+            }
             let Some((display, detail, _)) = pending_tools.get(&call_id).cloned() else {
                 return;
             };
@@ -23523,13 +23589,25 @@ fn handle_agent_event(
                     };
                     renderer.render(UiLine::ToolGroupChildUpdate {
                         batch_id: batch_id.clone(),
-                        call_id,
-                        new_text: child_text,
+                        call_id: call_id.clone(),
+                        new_text: child_text.clone(),
                     });
-                    if !diff_entries.is_empty() {
-                        if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
-                            batch.deferred_diffs.push(diff_entries);
-                        }
+                    if let Some(batch) = state.active_tool_batches.get_mut(&batch_id) {
+                        let summary = if badge_part.is_empty() {
+                            prefix
+                        } else {
+                            format!("{prefix}{badge_part}")
+                        };
+                        batch.deferred_results.insert(
+                            call_id,
+                            crate::render::ToolGroupSettledItem {
+                                success,
+                                summary,
+                                child_text,
+                                diff_stats,
+                                diff_entries,
+                            },
+                        );
                     }
                     renderer.flush();
                     return;
@@ -24618,17 +24696,29 @@ fn handle_agent_event(
             // result lands, so the row can carry colored +N/-N stats and be
             // followed by its diff block (matching the single-edit layout).
             let deferred_children = calls.iter().any(|c| is_batch_diff_tool(&c.name));
+            let diff_call_ids: std::collections::HashSet<String> = if deferred_children {
+                calls
+                    .iter()
+                    .filter(|c| is_batch_diff_tool(&c.name))
+                    .map(|c| c.id.clone())
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
             let children: Vec<crate::render::ToolGroupChild> = calls
                 .iter()
                 .zip(final_details.iter())
-                .map(|(c, detail)| crate::render::ToolGroupChild {
-                    call_id: c.id.clone(),
-                    text: format!(
-                        "  {} {}({})",
-                        child_glyph,
-                        display_tool_name_short(&c.name),
-                        detail
-                    ),
+                .map(|(c, detail)| {
+                    let label = display_batch_child_running_name(&c.name);
+                    let text = if is_shell_tool_name(&c.name) {
+                        format!("  {} {} {}", child_glyph, label, detail)
+                    } else {
+                        format!("  {} {}({})", child_glyph, label, detail)
+                    };
+                    crate::render::ToolGroupChild {
+                        call_id: c.id.clone(),
+                        text,
+                    }
                 })
                 .collect();
             renderer.render(UiLine::AssistantLineBreak);
@@ -24662,7 +24752,8 @@ fn handle_agent_event(
                 crate::state::ActiveToolBatch {
                     call_ids,
                     deferred_children,
-                    deferred_diffs: Vec::new(),
+                    diff_call_ids,
+                    deferred_results: std::collections::HashMap::new(),
                 },
             );
             // Anchor the spinner clock to the batch start. The interleaved
@@ -24803,19 +24894,22 @@ fn handle_agent_event(
             //
             // Just clear batch state so subsequent per-call events
             // fall back to the standard single-tool render path.
-            if let Some(b) = state.active_tool_batches.remove(&batch_id) {
+            if let Some(mut b) = state.active_tool_batches.remove(&batch_id) {
                 for cid in &b.call_ids {
                     state.call_id_to_batch.remove(cid);
                 }
-                // Edit/Write batches kept child rows live (names visible from
-                // ToolBatchStarted, independently lit on ToolFinished and
-                // finalised in place on ToolResult). Append their diff blocks
-                // right after the batch settles, in call order.
-                if !b.deferred_diffs.is_empty() {
-                    for entries in b.deferred_diffs {
-                        renderer.render(UiLine::EditDiffBlock(entries));
+                // 包含 diff 的批量调用在整批结束后统一结算：用 `Edit(file) (+x -y)` 替换
+                // 运行中的 `Editing(file)` 子行，并让每个 diff 块紧跟在对应文件下方。
+                if b.deferred_children {
+                    let items: Vec<crate::render::ToolGroupSettledItem> = b
+                        .call_ids
+                        .iter()
+                        .filter_map(|cid| b.deferred_results.remove(cid))
+                        .collect();
+                    if items.iter().any(|item| !item.diff_entries.is_empty()) {
+                        renderer.render(UiLine::ToolGroupSettle { batch_id, items });
+                        renderer.flush();
                     }
-                    renderer.flush();
                 }
             }
             sync_todo_panel_from_board(state, &ctx.current_session.id);
@@ -26986,6 +27080,28 @@ pub(crate) fn is_batch_diff_tool(name: &str) -> bool {
             | "write_file"
             | "create_file"
     )
+}
+
+/// 批量调用运行中的子行标签：所有已知工具家族先展示进行时（如 `Editing` / `Writing` /
+/// `Reading` / `Searching` / `Running`），完成后由结果更新切回正式工具名；未知或 MCP 工具保持原短名。
+pub(crate) fn display_batch_child_running_name(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "read" | "read_file" | "jeikcode_config" | "jeikcode_config_guide" => "Reading".to_string(),
+        "jeikcode_config_reload" => "Reloading".to_string(),
+        "edit" | "edit_file" | "apply_patch" | "search_replace" | "global_search_replace" => {
+            "Editing".to_string()
+        }
+        "write" | "write_file" | "create_file" => "Writing".to_string(),
+        "grep" | "glob" | "code_explore" | "repo_map" | "web_search" => "Searching".to_string(),
+        "web_fetch" => "Fetching".to_string(),
+        "bash" | "run_command" | "shell" | "task_ctl" | "taskctl" => "Running".to_string(),
+        "request_user_input" => "Asking".to_string(),
+        "report_finding" => "Reporting".to_string(),
+        "wait" => "Waiting".to_string(),
+        "task" => "Coordinating".to_string(),
+        "todo_write" | "todowrite" | "todo" => "Updating".to_string(),
+        _ => display_tool_name_short(name),
+    }
 }
 
 pub(crate) fn is_single_diff_tool(name: &str) -> bool {

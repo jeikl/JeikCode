@@ -14293,3 +14293,300 @@ fn welcome_colors_off_stacks_tips_below_not_beside() {
         "colors-off must stack tips below path/model, not beside them"
     );
 }
+
+#[test]
+fn retained_pending_footer_grow_then_diff_push_restores_covered_tool_rows() {
+    use crate::render::ToolGroupChild;
+    let w: u16 = 92;
+    let h: u16 = 24;
+    let (mut r, buf) = new_capturing(w, h);
+    let mut vterm = crate::test_term::VirtualTerminal::new(w, h);
+    let mut status = status_basic();
+
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status: status.clone(),
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let cap_before = (h as usize).saturating_sub(r.current_footer_rows());
+    for i in 0..cap_before.saturating_sub(3) {
+        r.render(UiLine::AssistantText(format!("filler-{i:02}\n")));
+    }
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "b1".into(),
+        header: "● Running 2 tools".into(),
+        children: vec![
+            ToolGroupChild {
+                call_id: "c1".into(),
+                text: "  └ Editing(calculator.py)".into(),
+            },
+            ToolGroupChild {
+                call_id: "c2".into(),
+                text: "  └ RunCommand calculator.py --demo".into(),
+            },
+        ],
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    // 模拟工具执行途中发来 steer：临时 pending 面板向上盖住最后两行工具名。
+    status.pending_messages = vec!["你先弄一个会自动换行的程序".into()];
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status,
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    // 连续推入多行 diff，逼迫之前被盖住的工具名行进入 scrollback。
+    let mut diff = String::from("@@ -1,12 +1,12 @@\n");
+    for i in 1..=12 {
+        diff.push_str(&format!("-old line {i}\n+new line {i}\n"));
+    }
+    r.render(UiLine::EditDiffBlock(
+        crate::render::diff::parse_unified_diff(&diff, 120),
+    ));
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let mut all_lines = vterm.scrollback_texts();
+    for row in 0..h as usize {
+        all_lines.push(vterm.row_text(row));
+    }
+    let joined = all_lines.join("\n");
+    let scrollback = vterm.scrollback_texts().join("\n");
+    assert!(
+        joined.contains("Editing(calculator.py)"),
+        "covered edit child row disappeared:\n{joined}"
+    );
+    assert!(
+        joined.contains("RunCommand calculator.py --demo"),
+        "covered command child row disappeared:\n{joined}"
+    );
+    assert!(
+        !scrollback.contains("你先弄一个会自动换行的程序"),
+        "transient steer preview leaked into scrollback:\n{scrollback}"
+    );
+}
+
+#[test]
+fn tool_group_settle_replaces_running_rows_with_inline_diff_blocks() {
+    use crate::render::{ToolGroupChild, ToolGroupSettledItem};
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "b1".into(),
+        header: "● Running 2 tools".into(),
+        children: vec![
+            ToolGroupChild {
+                call_id: "c1".into(),
+                text: "  └ Editing(one.rs)".into(),
+            },
+            ToolGroupChild {
+                call_id: "c2".into(),
+                text: "  └ RunCommand echo ok".into(),
+            },
+        ],
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+    assert!(vterm.dump().contains("Editing(one.rs)"));
+
+    let diff_entries =
+        crate::render::diff::parse_unified_diff("@@ -1,1 +1,1 @@\n-old\n+new\n", 120);
+    r.render(UiLine::ToolGroupSettle {
+        batch_id: "b1".into(),
+        items: vec![
+            ToolGroupSettledItem {
+                success: true,
+                summary: "Edit(one.rs)".into(),
+                child_text: "  └ Edit(one.rs) (+1 -1)".into(),
+                diff_stats: Some((1, 1)),
+                diff_entries,
+            },
+            ToolGroupSettledItem {
+                success: true,
+                summary: "RunCommand echo ok".into(),
+                child_text: "  └ RunCommand echo ok → 1 line".into(),
+                diff_stats: None,
+                diff_entries: Vec::new(),
+            },
+        ],
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let dump = vterm.dump();
+    assert!(
+        !dump.contains("Editing(one.rs)"),
+        "running label should be replaced on settle:\n{dump}"
+    );
+    let edit_pos = dump
+        .find("Edit(one.rs) (+1 -1)")
+        .expect("settled edit header missing");
+    let diff_pos = dump.find("1 - old").expect("diff row missing");
+    let cmd_pos = dump
+        .find("RunCommand echo ok → 1 line")
+        .expect("sibling command row missing");
+    assert!(
+        edit_pos < diff_pos && diff_pos < cmd_pos,
+        "diff must sit directly below its Edit row and before sibling:\n{dump}"
+    );
+}
+
+#[test]
+fn tool_group_settle_after_steer_cover_preserves_header_and_diff_order() {
+    use crate::render::{ToolGroupChild, ToolGroupSettledItem};
+    let w: u16 = 92;
+    let h: u16 = 24;
+    let (mut r, buf) = new_capturing(w, h);
+    let mut vterm = crate::test_term::VirtualTerminal::new(w, h);
+    let mut status = status_basic();
+
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status: status.clone(),
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let cap_before = (h as usize).saturating_sub(r.current_footer_rows());
+    for i in 0..cap_before.saturating_sub(3) {
+        r.render(UiLine::AssistantText(format!("line-{i:02}\n")));
+    }
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "b2".into(),
+        header: "● Running 2 tools".into(),
+        children: vec![
+            ToolGroupChild {
+                call_id: "c1".into(),
+                text: "  └ Editing(calculator.py)".into(),
+            },
+            ToolGroupChild {
+                call_id: "c2".into(),
+                text: "  └ RunCommand calculator.py --demo".into(),
+            },
+        ],
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    status.pending_messages = vec!["测试 steer 覆盖".into()];
+    r.render(UiLine::InputPrompt {
+        buf: String::new(),
+        cursor_byte: 0,
+        menu: None,
+        status,
+        attachments: Vec::new(),
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let mut diff = String::from("@@ -1,10 +1,10 @@\n");
+    for i in 1..=10 {
+        diff.push_str(&format!("-before {i}\n+after {i}\n"));
+    }
+    let diff_entries = crate::render::diff::parse_unified_diff(&diff, 120);
+    r.render(UiLine::ToolGroupSettle {
+        batch_id: "b2".into(),
+        items: vec![
+            ToolGroupSettledItem {
+                success: true,
+                summary: "Edit(calculator.py)".into(),
+                child_text: "  └ Edit(calculator.py) (+10 -10)".into(),
+                diff_stats: Some((10, 10)),
+                diff_entries,
+            },
+            ToolGroupSettledItem {
+                success: true,
+                summary: "RunCommand calculator.py --demo".into(),
+                child_text: "  └ RunCommand calculator.py --demo → 2 lines".into(),
+                diff_stats: None,
+                diff_entries: Vec::new(),
+            },
+        ],
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let mut all_lines = vterm.scrollback_texts();
+    for row in 0..h as usize {
+        all_lines.push(vterm.row_text(row));
+    }
+    let joined = all_lines.join("\n");
+    let scrollback = vterm.scrollback_texts().join("\n");
+    let hdr_pos = joined
+        .find("● Running 2 tools")
+        .expect("batch header missing");
+    let edit_pos = joined
+        .find("Edit(calculator.py) (+10 -10)")
+        .expect("edit row missing");
+    let diff_pos = joined.find("1 - before 1").expect("diff row missing");
+    let cmd_pos = joined
+        .find("RunCommand calculator.py --demo → 2 lines")
+        .expect("command row missing");
+    assert!(
+        hdr_pos < edit_pos && edit_pos < diff_pos && diff_pos < cmd_pos,
+        "unexpected transcript order:\n{joined}"
+    );
+    assert!(
+        !scrollback.contains("测试 steer 覆盖"),
+        "transient steer leaked into scrollback:\n{scrollback}"
+    );
+}
+
+#[test]
+fn tool_group_settle_fallback_keeps_header_when_group_frozen() {
+    use crate::render::{ToolGroupChild, ToolGroupSettledItem};
+    let (mut r, buf) = new_capturing(80, 24);
+    let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);
+
+    r.render(UiLine::ToolGroupRender {
+        batch_id: "b3".into(),
+        header: "● Editing 1 file".into(),
+        children: vec![ToolGroupChild {
+            call_id: "c1".into(),
+            text: "  └ Editing(one.rs)".into(),
+        }],
+    });
+    r.render(UiLine::AssistantText("interleaved output\n".into()));
+    let diff_entries =
+        crate::render::diff::parse_unified_diff("@@ -1,1 +1,1 @@\n-old\n+new\n", 120);
+    r.render(UiLine::ToolGroupSettle {
+        batch_id: "b3".into(),
+        items: vec![ToolGroupSettledItem {
+            success: true,
+            summary: "Edit(one.rs)".into(),
+            child_text: "  └ Edit(one.rs) (+1 -1)".into(),
+            diff_stats: Some((1, 1)),
+            diff_entries,
+        }],
+    });
+    r.flush_deferred();
+    drain_into_vterm(&buf, &mut vterm);
+
+    let dump = vterm.dump();
+    let interleaved_pos = dump
+        .find("interleaved output")
+        .expect("interleaved output missing");
+    let edit_pos = dump
+        .find("Edit(one.rs) (+1 -1)")
+        .expect("fallback header missing");
+    let diff_pos = dump.find("1 - old").expect("diff row missing");
+    assert!(
+        interleaved_pos < edit_pos && edit_pos < diff_pos,
+        "frozen fallback must still keep tool header above diff:\n{dump}"
+    );
+}

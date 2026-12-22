@@ -126,6 +126,15 @@ pub enum UiLine {
         call_id: String,
         new_text: String,
     },
+    /// Settle a live tool batch after all calls finish: replaces the batch's
+    /// child rows in place (when still unscrolled) so each diff block renders
+    /// immediately beneath its own `Edit(file) (+x -y)` / `Write(file) (+x -y)`
+    /// row. When the group was frozen or scrolled off, emits each diff block
+    /// preceded by its own summary row so diffs are never headerless.
+    ToolGroupSettle {
+        batch_id: String,
+        items: Vec<ToolGroupSettledItem>,
+    },
     /// One-shot summary line for a completed tool batch — rendered
     /// with bold + brand-color emphasis so it stands out as the
     /// "this is what happened" anchor (mirrors CC's task-completion
@@ -1053,6 +1062,16 @@ pub struct DiffEntry {
 pub struct ToolGroupChild {
     pub call_id: String,
     pub text: String,
+}
+
+/// Settled result entry for one child inside `UiLine::ToolGroupSettle`.
+#[derive(Debug, Clone)]
+pub struct ToolGroupSettledItem {
+    pub success: bool,
+    pub summary: String,
+    pub child_text: String,
+    pub diff_stats: Option<(usize, usize)>,
+    pub diff_entries: Vec<DiffEntry>,
 }
 
 /// True when the live input buffer puts the user in `!` shell mode: a `!` leads

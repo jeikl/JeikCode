@@ -938,66 +938,74 @@ pub(crate) fn replay_session(
                             .iter()
                             .all(|row| result_of.contains_key(&row.call_id));
                         let replay_deferred_diffs = has_diff_tools && all_results;
-                        // Replay mirrors the live Edit/Write batch layout: all
-                        // child rows are rendered up front (tool name in accent
-                        // blue via ToolGroupRender), diff children carry their
-                        // (+N -M) stats, and diff blocks follow below.
-                        let children: Vec<crate::render::ToolGroupChild> = if replay_deferred_diffs
-                        {
-                            batch
-                                .children
-                                .iter()
-                                .zip(batch.rows.iter())
-                                .map(|(child, row)| {
-                                    let (success, output) = result_of
-                                        .get(&row.call_id)
-                                        .expect("all_results checked above");
-                                    let text = if *success
-                                        && crate::event_loop::is_batch_diff_tool(&row.name)
-                                    {
-                                        let (_, diff_stats) =
-                                            crate::event_loop::edit_diff_entries_and_stats(output);
-                                        if let Some((added, removed)) = diff_stats {
+                        // 回放与实时结算保持一致：包含 diff 的批次通过 ToolGroupSettle
+                        // 在每个 `Edit(file) (+x -y)` / `Write(file) (+x -y)` 行正下方紧跟对应 diff。
+                        let batch_id = format!("replay-batch-{i}");
+                        let settled_items: Vec<crate::render::ToolGroupSettledItem> =
+                            if replay_deferred_diffs {
+                                batch
+                                    .children
+                                    .iter()
+                                    .zip(batch.rows.iter())
+                                    .map(|(child, row)| {
+                                        let (success, output) = result_of
+                                            .get(&row.call_id)
+                                            .expect("all_results checked above");
+                                        let (diff_entries, diff_stats) = if *success
+                                            && crate::event_loop::is_batch_diff_tool(&row.name)
+                                        {
+                                            crate::event_loop::edit_diff_entries_and_stats(output)
+                                        } else {
+                                            (Vec::new(), None)
+                                        };
+                                        let child_text = if let Some((added, removed)) = diff_stats
+                                        {
                                             format!(
                                                 "  \u{2514} {} (+{added} -{removed})",
                                                 row.summary
                                             )
                                         } else {
                                             child.text.clone()
+                                        };
+                                        crate::render::ToolGroupSettledItem {
+                                            success: *success,
+                                            summary: row.summary.clone(),
+                                            child_text,
+                                            diff_stats,
+                                            diff_entries,
                                         }
-                                    } else {
-                                        child.text.clone()
-                                    };
-                                    crate::render::ToolGroupChild {
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                        let has_replay_diff_blocks = settled_items
+                            .iter()
+                            .any(|item| !item.diff_entries.is_empty());
+                        let children: Vec<crate::render::ToolGroupChild> =
+                            if replay_deferred_diffs && !has_replay_diff_blocks {
+                                batch
+                                    .children
+                                    .iter()
+                                    .zip(settled_items.iter())
+                                    .map(|(child, item)| crate::render::ToolGroupChild {
                                         call_id: child.call_id.clone(),
-                                        text,
-                                    }
-                                })
-                                .collect()
-                        } else {
-                            batch.children
-                        };
+                                        text: item.child_text.clone(),
+                                    })
+                                    .collect()
+                            } else {
+                                batch.children
+                            };
                         renderer.render(UiLine::ToolGroupRender {
-                            batch_id: format!("replay-batch-{i}"),
+                            batch_id: batch_id.clone(),
                             header: batch.header,
                             children,
                         });
-                        if replay_deferred_diffs {
-                            for row in batch.rows {
-                                let (success, output) = result_of
-                                    .get(&row.call_id)
-                                    .expect("all_results checked above");
-                                let (diff_entries, _) = if *success
-                                    && crate::event_loop::is_batch_diff_tool(&row.name)
-                                {
-                                    crate::event_loop::edit_diff_entries_and_stats(output)
-                                } else {
-                                    (Vec::new(), None)
-                                };
-                                if !diff_entries.is_empty() {
-                                    renderer.render(UiLine::EditDiffBlock(diff_entries));
-                                }
-                            }
+                        if has_replay_diff_blocks {
+                            renderer.render(UiLine::ToolGroupSettle {
+                                batch_id,
+                                items: settled_items,
+                            });
                         }
                     } else {
                         for tc in &m.tool_calls {

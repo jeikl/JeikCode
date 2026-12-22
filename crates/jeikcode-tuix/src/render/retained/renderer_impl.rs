@@ -13,6 +13,195 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let _ = write!(self.out, "\x1b]0;{safe}{marker}\x07");
         let _ = self.out.flush();
     }
+
+    fn push_tool_result_line(
+        &mut self,
+        success: bool,
+        summary: &str,
+        diff_stats: Option<(usize, usize)>,
+        expanded: bool,
+    ) {
+        self.mark_message(crate::render::MarkKind::ToolResult);
+        self.last_mark_was_assistant = false;
+        self.last_block_was_reasoning = false;
+        self.flush_assistant_remainder();
+        // Defense in depth: if the event loop didn't send
+        // ToolCallCommit before this Result (error path /
+        // merge collapse), freeze the in-flight row now so
+        // the upcoming `⎿ ...` body push doesn't itself become
+        // the next animation target on the next spinner tick.
+        // Use commit_inflight_tool for proper line wrapping
+        // (see method doc).
+        self.commit_inflight_tool();
+        let muted_hint = self.style_for(Role::Muted);
+        let summary_style = muted_hint.clone();
+        let continuation_style = self.style_for(Role::Secondary);
+        let error_header = self.style_bold(Role::Error);
+        let warn_header = self.style_bold(Role::Warning);
+        let safe = scrub_controls(summary);
+        let is_exit_code_failure = !success && safe.starts_with("[elapsed:");
+        let is_timeout = !success
+            && (safe.to_ascii_lowercase().contains("timed out")
+                || safe.to_ascii_lowercase().contains("timeout"));
+        let body_str = if success {
+            safe
+        } else {
+            format!("✗ {}", safe)
+        };
+        let tool_name_prefix = if success {
+            leading_tool_name_prefix(&body_str)
+        } else {
+            None
+        };
+        let body_str =
+            crate::glyph::downgrade_glyphs(&body_str, self.caps.unicode_symbols).into_owned();
+        let row_w = (self.screen.width() as usize).saturating_sub(PAD_COL + 4);
+        let prefix_style = muted_hint;
+        let mut first_visual = true;
+        let leaf = if self.caps.unicode_symbols {
+            "  \u{2514} "
+        } else {
+            "  ` "
+        };
+        let collapsed = if expanded {
+            None
+        } else {
+            Some(crate::render::diff::collapse_tool_output(
+                &body_str,
+                3,
+                row_w * 3,
+            ))
+        };
+        let preview = collapsed
+            .as_ref()
+            .map(|c| c.preview.as_str())
+            .unwrap_or(body_str.as_str());
+        for (line_idx, phys) in preview.split('\n').enumerate() {
+            let line_style = if line_idx == 0 {
+                if !success {
+                    if is_timeout {
+                        &error_header
+                    } else if is_exit_code_failure {
+                        &warn_header
+                    } else {
+                        &error_header
+                    }
+                } else {
+                    &summary_style
+                }
+            } else {
+                &continuation_style
+            };
+            for (chunk_idx, chunk) in crate::width::wrap_line_to_width(phys, row_w.max(1))
+                .into_iter()
+                .enumerate()
+            {
+                let mut row = Vec::new();
+                let prefix = if first_visual { leaf } else { "    " };
+                push_str_cells(&mut row, prefix, &prefix_style);
+                if line_idx == 0 && chunk_idx == 0 {
+                    if let Some((name, rest)) =
+                        tool_name_prefix.and_then(|_| leading_tool_name_prefix(&chunk))
+                    {
+                        let name_style = self.style_bold(Role::ToolName);
+                        push_str_cells(&mut row, name, &name_style);
+                        push_str_cells(&mut row, rest, line_style);
+                    } else {
+                        push_str_cells(&mut row, &chunk, line_style);
+                    }
+                } else {
+                    push_str_cells(&mut row, &chunk, line_style);
+                }
+                if line_idx == 0 && chunk_idx == 0 {
+                    if let Some((added, removed)) = diff_stats {
+                        push_str_cells(&mut row, " (", &summary_style);
+                        push_str_cells(
+                            &mut row,
+                            &format!("+{added}"),
+                            &self.style_for(Role::DiffAdd),
+                        );
+                        push_str_cells(&mut row, " ", &summary_style);
+                        push_str_cells(
+                            &mut row,
+                            &format!("-{removed}"),
+                            &self.style_for(Role::DiffRemove),
+                        );
+                        push_str_cells(&mut row, ")", &summary_style);
+                    }
+                }
+                self.push_body_row(row);
+                first_visual = false;
+            }
+        }
+        if let Some(collapsed) = collapsed.as_ref().filter(|c| c.overflow) {
+            let mut row = Vec::new();
+            let expand_icon = if self.caps.unicode_symbols {
+                "  ▼ "
+            } else {
+                "  v "
+            };
+            let remaining = collapsed.total_lines.saturating_sub(3);
+            let expand_hint = format!("Click / Enter to expand (+{remaining} lines)");
+            push_str_cells(&mut row, expand_icon, &self.style_bold(Role::Accent));
+            push_str_cells(&mut row, &expand_hint, &self.style_for(Role::Muted));
+            self.push_body_row(row);
+        }
+    }
+
+    fn push_edit_diff_block(&mut self, entries: &[crate::render::DiffEntry]) {
+        use crate::render::DiffKind;
+        self.last_block_was_reasoning = false;
+        let gutter = crate::render::diff::diff_gutter_width(entries);
+        let muted = self.style_for(Role::Muted);
+        let add_style = self.style_for(Role::DiffAdd);
+        let del_style = self.style_for(Role::DiffRemove);
+        let secondary = self.style_for(Role::Secondary);
+        let border = self.style_for(Role::Border);
+        let unicode = self.caps.unicode_symbols;
+        let bar = if unicode { "│ " } else { "| " };
+        const MAX_DIFF_DISPLAY: usize = 25;
+        let content_total = entries
+            .iter()
+            .filter(|entry| entry.kind != DiffKind::Separator)
+            .count();
+        let ellipsis = if unicode { "\u{2026}" } else { "..." };
+        // 调用方（单工具结果或 ToolGroupSettle）会在本块正上方输出对应的工具名与 `(+N -N)` 摘要。
+        let mut shown = 0usize;
+        let screen_w = self.screen.width() as usize;
+        for entry in entries {
+            if entry.kind == DiffKind::Separator {
+                let separator = if unicode {
+                    crate::render::diff::diff_row_text(entry, gutter)
+                } else {
+                    format!("  {:>gutter$} ...", "")
+                };
+                let mut row = Vec::new();
+                push_str_cells(&mut row, bar, &border);
+                push_str_cells(&mut row, &separator, &muted);
+                self.push_body_row(clip_cells_to_width(&row, screen_w.max(1)));
+                continue;
+            }
+            if shown >= MAX_DIFF_DISPLAY {
+                let more = format!("  {ellipsis} +{} more lines", content_total - shown);
+                let mut row = Vec::new();
+                push_str_cells(&mut row, bar, &border);
+                push_str_cells(&mut row, &more, &muted);
+                self.push_body_row(clip_cells_to_width(&row, screen_w.max(1)));
+                break;
+            }
+            let style = match entry.kind {
+                DiffKind::Add => &add_style,
+                DiffKind::Del => &del_style,
+                _ => &secondary,
+            };
+            let body = crate::render::diff::diff_row_text(entry, gutter);
+            let mut row = Vec::new();
+            push_str_cells(&mut row, bar, &border);
+            push_str_cells(&mut row, &scrub_controls(&body), style);
+            self.push_body_row(clip_cells_to_width(&row, screen_w.max(1)));
+            shown += 1;
+        }
+    }
 }
 
 impl<W: Write + Send> Renderer for RetainedRenderer<W> {
@@ -578,6 +767,79 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 let _ = self.out.write_all(&bytes);
                 self.park_physical_cursor();
             }
+            UiLine::ToolGroupSettle { batch_id, items } => {
+                let can_replace = self.live_group.as_ref().is_some_and(|group| {
+                    group.batch_id == batch_id
+                        && !group.child_indices.is_empty()
+                        && group
+                            .child_indices
+                            .values()
+                            .all(|&idx| idx >= self.scrolled_off && idx < self.body_lines.len())
+                        && group
+                            .child_indices
+                            .values()
+                            .copied()
+                            .max()
+                            .is_some_and(|max_idx| max_idx + 1 == self.body_lines.len())
+                });
+                if can_replace {
+                    let group = self.live_group.take().expect("checked above");
+                    let min_child_idx = group
+                        .child_indices
+                        .values()
+                        .copied()
+                        .min()
+                        .expect("non-empty");
+                    if self.modal_overlay.is_none() {
+                        if let Some(start_row) = self.body_row_for_index(min_child_idx) {
+                            let bottom = self.body_bottom_row();
+                            if bottom >= start_row {
+                                let mut seq =
+                                    String::with_capacity((bottom - start_row + 1) as usize * 8);
+                                use std::fmt::Write as _;
+                                for row in start_row..=bottom {
+                                    let _ = write!(seq, "\x1b[{};1H\x1b[K", row);
+                                }
+                                let _ = self.out.write_all(seq.as_bytes());
+                                self.screen
+                                    .invalidate_rows_from(start_row.saturating_sub(1) as usize);
+                            }
+                        }
+                    }
+                    self.body_lines.truncate(min_child_idx);
+                    self.body_screen_synced = false;
+                    self.dirty = true;
+                    let muted = self.style_for(Role::ToolChild);
+                    for item in items {
+                        if !item.diff_entries.is_empty() {
+                            self.push_tool_result_line(
+                                item.success,
+                                &item.summary,
+                                item.diff_stats,
+                                false,
+                            );
+                            self.push_edit_diff_block(&item.diff_entries);
+                        } else {
+                            let row = self.build_group_child_row(&item.child_text, &muted);
+                            self.push_body_row(row);
+                        }
+                    }
+                } else {
+                    // 旧子行已被冻结或滚入原生 scrollback 时不抹除历史，
+                    // 但仍为每个 diff 块补齐工具名与 (+x -y) 摘要，避免出现无头 diff。
+                    for item in items {
+                        if !item.diff_entries.is_empty() {
+                            self.push_tool_result_line(
+                                item.success,
+                                &item.summary,
+                                item.diff_stats,
+                                false,
+                            );
+                            self.push_edit_diff_block(&item.diff_entries);
+                        }
+                    }
+                }
+            }
             UiLine::ToolGroupSummary { text } => {
                 // Mark the batch summary as a ToolResult anchor —
                 // counterpart to the ToolGroupRender header above, so
@@ -681,211 +943,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 diff_stats,
                 expanded,
             } => {
-                self.mark_message(crate::render::MarkKind::ToolResult);
-                self.last_mark_was_assistant = false;
-                self.last_block_was_reasoning = false;
-                self.flush_assistant_remainder();
-                // Defense in depth: if the event loop didn't send
-                // ToolCallCommit before this Result (error path /
-                // merge collapse), freeze the in-flight row now so
-                // the upcoming `⎿ ...` body push doesn't itself become
-                // the next animation target on the next spinner tick.
-                // Use commit_inflight_tool for proper line wrapping
-                // (see method doc).
-                self.commit_inflight_tool();
-                // Style policy (header line of a failure body):
-                //   * `Error: ...` — bold red. Tool-dispatch failures
-                //     (bad JSON args, unknown tool name, etc.) are real
-                //     bugs that need attention.
-                //   * `[elapsed: ...exit: N...]` — bold yellow. Bash
-                //     exit-code failures are frequently recovered by
-                //     the agent on the next turn (e.g. `git push`
-                //     rejected → next turn `git pull --rebase &&
-                //     git push`). Painting them red made transient
-                //     hiccups visually identical to real failures.
-                // Continuation lines (and success bodies) — default fg.
-                //
-                // Why split header vs continuation: when an edit
-                // error includes quoted code (e.g. "Partial match at
-                // lines 760-779" + actual file lines), painting the
-                // whole block red made it visually identical to a Diff
-                // block. Header keeps the urgency signal; body reverts
-                // to default fg so quoted code reads like normal output.
-                // Three style buckets:
-                //   * summary_style — line 0 of a success body, e.g.
-                //     `⎿ [elapsed: 0.0s, exit: 0] (4 lines)`. Muted gray
-                //     because it's per-call metadata, visually
-                //     subordinate to assistant text and tool-call
-                //     headers above.
-                //   * continuation_style — line ≥ 1 of any body and any
-                //     line of multi-line success output. Default fg so
-                //     quoted code (edit errors) and stderr (bash
-                //     failure body) stay readable.
-                //   * error_header / warn_header — line 0 of a failure
-                //     body, see B-discriminated logic below.
-                // Dark-theme color hierarchy: on dark themes `Role::Muted`
-                // resolves to SGR 37 (near-white), visually indistinct from
-                // the header's default-fg — so the `● ToolName` header and
-                // its `└` result line read as the same tier. Render the
-                // muted hint FAINT on dark so it dims to a gray, restoring
-                // the two-tier look light theme gets for free from
-                // `MUTED_LIGHT` (DarkGrey). Light theme keeps the plain
-                // muted color: DarkGrey is already a readable gray, and
-                // faint-on-DarkGrey would over-dim it.
-                let muted_hint = self.style_for(Role::Muted);
-                let summary_style = muted_hint.clone();
-                let continuation_style = self.style_for(Role::Secondary);
-                let error_header = self.style_bold(Role::Error);
-                let warn_header = self.style_bold(Role::Warning);
-                let safe = scrub_controls(&summary);
-                // Discriminate before `safe` is moved into body_str.
-                // Bash exit-code failures always start with the
-                // `format_exit_marker` prefix from bash.rs:578.
-                let is_exit_code_failure = !success && safe.starts_with("[elapsed:");
-                let is_timeout = !success
-                    && (safe.to_ascii_lowercase().contains("timed out")
-                        || safe.to_ascii_lowercase().contains("timeout"));
-                let body_str = if success {
-                    safe
-                } else {
-                    format!("✗ {}", safe)
-                };
-                // Leading `ToolName(...)` / `ToolName: ...` summaries (single
-                // tool results and any structured result line) get the same
-                // accent-blue tool-name styling as call headers. Bare file
-                // names (e.g. edit results) and ordinary output stay muted.
-                let tool_name_prefix = if success {
-                    leading_tool_name_prefix(&body_str)
-                } else {
-                    None
-                };
-                // This handler builds cells directly (bypassing push_body_text), so
-                // downgrade the `✗` prefix + any glyphs in the summary here.
-                let body_str = crate::glyph::downgrade_glyphs(&body_str, self.caps.unicode_symbols)
-                    .into_owned();
-                // Align the `└` glyph with the `B` of the `Bash` (or
-                // any tool name) in the row above: the tool-call row is
-                // `● Bash(...)` with `●` at col 0 and the tool name at
-                // col 2, so the result prefix `"  └ "` (2 spaces +
-                // glyph + space) lands `└` at col 2 — visually anchored
-                // under the tool name. Width reserves PAD_COL for
-                // the right gutter + 4 for the prefix `"  └ "`. Was
-                // `⎿` (U+23BF, dental symbols block) but Cascadia Code
-                // and other Windows monospace defaults render it as a
-                // backslash-shaped fallback glyph (user screenshot
-                // showed `\` instead of corner). `└` (U+2514, Box
-                // Drawing block) ships in every monospace font.
-                let row_w = (self.screen.width() as usize).saturating_sub(PAD_COL + 4);
-                // Muted (dim gray) for the result prefix — visually subordinate
-                // to the tool-call header above (● ToolName). Reuses the
-                // theme-aware `muted_hint` (faint on dark) computed above so
-                // the `└` glyph dims in lockstep with the summary text.
-                let prefix_style = muted_hint;
-                // `└` is a leaf marker for the whole result block, not
-                // a per-line bullet — emit it on the FIRST visual row
-                // only. Continuation rows (both wrap chunks of one
-                // physical line and subsequent `\n`-separated lines)
-                // use 4 spaces, same column width as `"  └ "`, so the
-                // text stays aligned under the head text.
-                let mut first_visual = true;
-                // `└` leaf marker, gated for non-unicode terminals (→ ASCII backtick).
-                let leaf = if self.caps.unicode_symbols {
-                    "  \u{2514} "
-                } else {
-                    "  ` "
-                };
-                let collapsed = if expanded {
-                    None
-                } else {
-                    Some(crate::render::diff::collapse_tool_output(
-                        &body_str,
-                        3,
-                        row_w * 3,
-                    ))
-                };
-                let preview = collapsed
-                    .as_ref()
-                    .map(|c| c.preview.as_str())
-                    .unwrap_or(body_str.as_str());
-                for (line_idx, phys) in preview.split('\n').enumerate() {
-                    // First physical line of a failure body is the
-                    // header. Wrapped continuation chunks of that same
-                    // physical line stay header-styled (a long error
-                    // message like "✗ no rows matched: ...stuff..."
-                    // shouldn't fade to default mid-sentence).
-                    let line_style = if line_idx == 0 {
-                        if !success {
-                            if is_timeout {
-                                &error_header
-                            } else if is_exit_code_failure {
-                                &warn_header
-                            } else {
-                                &error_header
-                            }
-                        } else {
-                            &summary_style
-                        }
-                    } else {
-                        &continuation_style
-                    };
-                    for (chunk_idx, chunk) in crate::width::wrap_line_to_width(phys, row_w.max(1))
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let mut row = Vec::new();
-                        let prefix = if first_visual { leaf } else { "    " };
-                        push_str_cells(&mut row, prefix, &prefix_style);
-                        if line_idx == 0 && chunk_idx == 0 {
-                            if let Some((name, rest)) =
-                                tool_name_prefix.and_then(|_| leading_tool_name_prefix(&chunk))
-                            {
-                                let name_style = self.style_bold(Role::ToolName);
-                                push_str_cells(&mut row, name, &name_style);
-                                push_str_cells(&mut row, rest, line_style);
-                            } else {
-                                push_str_cells(&mut row, &chunk, line_style);
-                            }
-                        } else {
-                            push_str_cells(&mut row, &chunk, line_style);
-                        }
-                        if line_idx == 0 && chunk_idx == 0 {
-                            if let Some((added, removed)) = diff_stats {
-                                push_str_cells(&mut row, " (", &summary_style);
-                                push_str_cells(
-                                    &mut row,
-                                    &format!("+{added}"),
-                                    &self.style_for(Role::DiffAdd),
-                                );
-                                push_str_cells(&mut row, " ", &summary_style);
-                                push_str_cells(
-                                    &mut row,
-                                    &format!("-{removed}"),
-                                    &self.style_for(Role::DiffRemove),
-                                );
-                                push_str_cells(&mut row, ")", &summary_style);
-                            }
-                        }
-                        self.push_body_row(row);
-                        first_visual = false;
-                    }
-                }
-                if let Some(collapsed) = collapsed.as_ref().filter(|c| c.overflow) {
-                    let mut row = Vec::new();
-                    let expand_icon = if self.caps.unicode_symbols {
-                        "  ▼ "
-                    } else {
-                        "  v "
-                    };
-                    let remaining = collapsed.total_lines.saturating_sub(3);
-                    let expand_hint = format!("Click / Enter to expand (+{remaining} lines)");
-                    push_str_cells(&mut row, expand_icon, &self.style_bold(Role::Accent));
-                    push_str_cells(&mut row, &expand_hint, &self.style_for(Role::Muted));
-                    self.push_body_row(row);
-                }
-                // No trailing spacer — tool chains stay compact. A
-                // following assistant paragraph provides its own
-                // breathing room via a single blank line at most
-                // (see `push_markdown_body`'s blank-run collapse).
+                self.push_tool_result_line(success, &summary, diff_stats, expanded);
             }
             UiLine::DiffLine { added, text } => {
                 self.last_block_was_reasoning = false;
@@ -954,60 +1012,7 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
                 }
             }
             UiLine::EditDiffBlock(entries) => {
-                use crate::render::DiffKind;
-                self.last_block_was_reasoning = false;
-                let gutter = crate::render::diff::diff_gutter_width(&entries);
-                let muted = self.style_for(Role::Muted);
-                let add_style = self.style_for(Role::DiffAdd);
-                let del_style = self.style_for(Role::DiffRemove);
-                let secondary = self.style_for(Role::Secondary);
-                let border = self.style_for(Role::Border);
-                let unicode = self.caps.unicode_symbols;
-                let bar = if unicode { "│ " } else { "| " };
-                const MAX_DIFF_DISPLAY: usize = 25;
-                let content_total = entries
-                    .iter()
-                    .filter(|entry| entry.kind != DiffKind::Separator)
-                    .count();
-                let ellipsis = if unicode { "\u{2026}" } else { "..." };
-                // The preceding tool/group row already carries the file +
-                // `(+N -N)` summary; show the diff directly without a second
-                // bare `← Edit` line.
-                let mut shown = 0usize;
-                let screen_w = self.screen.width() as usize;
-                for entry in &entries {
-                    if entry.kind == DiffKind::Separator {
-                        let separator = if unicode {
-                            crate::render::diff::diff_row_text(entry, gutter)
-                        } else {
-                            format!("  {:>gutter$} ...", "")
-                        };
-                        let mut row = Vec::new();
-                        push_str_cells(&mut row, bar, &border);
-                        push_str_cells(&mut row, &separator, &muted);
-                        self.push_body_row(clip_cells_to_width(&row, screen_w.max(1)));
-                        continue;
-                    }
-                    if shown >= MAX_DIFF_DISPLAY {
-                        let more = format!("  {ellipsis} +{} more lines", content_total - shown);
-                        let mut row = Vec::new();
-                        push_str_cells(&mut row, bar, &border);
-                        push_str_cells(&mut row, &more, &muted);
-                        self.push_body_row(clip_cells_to_width(&row, screen_w.max(1)));
-                        break;
-                    }
-                    let style = match entry.kind {
-                        DiffKind::Add => &add_style,
-                        DiffKind::Del => &del_style,
-                        _ => &secondary,
-                    };
-                    let body = crate::render::diff::diff_row_text(entry, gutter);
-                    let mut row = Vec::new();
-                    push_str_cells(&mut row, bar, &border);
-                    push_str_cells(&mut row, &scrub_controls(&body), style);
-                    self.push_body_row(clip_cells_to_width(&row, screen_w.max(1)));
-                    shown += 1;
-                }
+                self.push_edit_diff_block(&entries);
             }
 
             // ── body: errors / command output ──

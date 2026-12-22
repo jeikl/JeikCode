@@ -1296,11 +1296,12 @@ pub struct UiState {
 #[derive(Debug, Clone)]
 pub struct ActiveToolBatch {
     pub call_ids: Vec<String>,
-    /// Edit/Write batches keep child rows visible from batch start and update
-    /// them in place; parsed diff blocks are buffered here and appended once
-    /// the whole batch settles.
+    /// Edit/Write batches keep child rows visible from batch start (showing
+    /// `Editing(file)` / `Writing(file)` without `+x -y` until completion),
+    /// then settle each diff block directly below its own `Edit(file) (+x -y)` row.
     pub deferred_children: bool,
-    pub deferred_diffs: Vec<Vec<crate::render::DiffEntry>>,
+    pub diff_call_ids: std::collections::HashSet<String>,
+    pub deferred_results: std::collections::HashMap<String, crate::render::ToolGroupSettledItem>,
 }
 
 /// Stats captured at `TurnComplete` and held until the next event decides
@@ -3315,7 +3316,8 @@ mod tests {
             ActiveToolBatch {
                 call_ids: vec![],
                 deferred_children: false,
-                deferred_diffs: Vec::new(),
+                diff_call_ids: std::collections::HashSet::new(),
+                deferred_results: std::collections::HashMap::new(),
             },
         );
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -3362,7 +3364,8 @@ mod tests {
             ActiveToolBatch {
                 call_ids: vec![],
                 deferred_children: false,
-                deferred_diffs: Vec::new(),
+                diff_call_ids: std::collections::HashSet::new(),
+                deferred_results: std::collections::HashMap::new(),
             },
         );
         std::thread::sleep(std::time::Duration::from_millis(15));

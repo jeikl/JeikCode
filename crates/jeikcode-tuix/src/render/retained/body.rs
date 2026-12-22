@@ -492,6 +492,35 @@ impl<W: Write + Send> RetainedRenderer<W> {
             self.pending_scroll_flush = true;
             visible_len -= 1;
         }
+        let mut invalidate_from = visible_len;
+        if overflow_iters > 0
+            && !self.force_physical_body_emit
+            && !self.replaying
+            && self.last_painted_footer_rows > 0
+        {
+            // 当临时 footer（steer 提示、待办/任务面板、斜杠菜单等）先于本次 push
+            // 重绘并覆盖底部正文行时，上面的 `\x1b[h;1H\n` 会把旧 footer 像素上移进
+            // 正文可视区。继续写入新行或上滚前，必须先用 `body_lines` 恢复这些行，
+            // 否则临时提示会被永久滚入终端 scrollback 并吞掉原本的工具名行。
+            let prev_body_height = h.saturating_sub(self.last_painted_footer_rows);
+            let restore_start = prev_body_height.saturating_sub(overflow_iters as usize);
+            if restore_start < visible_len {
+                let mut restore_bytes = Vec::new();
+                for r in restore_start..visible_len {
+                    if let Some(body_row) = self.body_lines.get(self.scrolled_off + r) {
+                        use std::fmt::Write as _;
+                        let mut prefix = String::new();
+                        let _ = write!(prefix, "\x1b[{};1H\x1b[K", r + 1);
+                        restore_bytes.extend_from_slice(prefix.as_bytes());
+                        restore_bytes.extend_from_slice(&serialize_row(body_row));
+                    }
+                }
+                if !restore_bytes.is_empty() {
+                    let _ = self.out.write_all(&restore_bytes);
+                    invalidate_from = restore_start;
+                }
+            }
+        }
         // 1-indexed row where the NEW body line should land on the
         // physical terminal. After the catch-up loop above
         // `visible_len < cap` always holds, so `visible_len + 1 ≤ cap`
@@ -545,7 +574,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // the physical terminal is blank there because the ED 0 wiped
         // it). Resync prev_cells to mirror the ED so the diff sees the
         // real delta and emits the necessary patches.
-        let footer_top_0idx = target_1idx.saturating_sub(1) as usize;
+        let footer_top_0idx = invalidate_from.min(target_1idx.saturating_sub(1) as usize);
         self.screen.invalidate_rows_from(footer_top_0idx);
         // Mark dirty so the next 5ms `paint_frame` tick redraws
         // the footer below the new body row via the cell-diff path.
@@ -1420,6 +1449,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             bytes.extend_from_slice(cup.as_bytes());
         }
         let _ = self.out.write_all(&bytes);
+        self.last_painted_footer_rows = self.current_footer_rows();
         self.body_screen_synced = true;
     }
 
