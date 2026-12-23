@@ -590,10 +590,8 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
     let sessions_staging = staging.join("sessions");
 
     // Remove sessions explicitly deleted while running on SQLite so they never resurrect.
-    let deleted_ids: std::collections::HashSet<String> = store
-        .list_deleted_session_ids()?
-        .into_iter()
-        .collect();
+    let deleted_ids: std::collections::HashSet<String> =
+        store.list_deleted_session_ids()?.into_iter().collect();
     if !deleted_ids.is_empty() && sessions_staging.is_dir() {
         if let Ok(buckets) = fs::read_dir(&sessions_staging) {
             for bucket in buckets.flatten() {
@@ -626,7 +624,10 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
         let sid = meta.id.as_str();
         let bucket_dir = sessions_staging.join(&bucket);
         fs::create_dir_all(&bucket_dir)?;
-        write_atomic(&bucket_dir.join(format!("{sid}.meta")), meta_json.as_bytes())?;
+        write_atomic(
+            &bucket_dir.join(format!("{sid}.meta")),
+            meta_json.as_bytes(),
+        )?;
         if let Ok(Some(snap)) = store.load_context_snapshot(sid) {
             if let Ok(snap_bytes) = serde_json::to_vec(&snap) {
                 write_atomic(&bucket_dir.join(format!("{sid}.snapshot")), &snap_bytes)?;
@@ -672,7 +673,13 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
     }
 
     if has_catalog {
-        set_progress("rollback", 60, "Exporting active SQLite sessions", true, None);
+        set_progress(
+            "rollback",
+            60,
+            "Exporting active SQLite sessions",
+            true,
+            None,
+        );
         export_sqlite_sessions_into_staging(&data_dir, &staging)?;
     }
 
@@ -986,10 +993,12 @@ mod tests {
         live_mgr.write_meta(&meta_new).unwrap();
         live_mgr.write_presentation(sid_new, &pres).unwrap();
         let mut msg_new = jeikcode_kernel::message::Message::user("new msg");
-        msg_new.images.push(jeikcode_kernel::message::ImageContent::new(
-            "image/png",
-            &png_b64,
-        ));
+        msg_new
+            .images
+            .push(jeikcode_kernel::message::ImageContent::new(
+                "image/png",
+                &png_b64,
+            ));
         live_mgr
             .save_snapshot(
                 sid_new,
@@ -1045,7 +1054,10 @@ mod tests {
         // Renamed pre-migration session retains its SQLite rename.
         assert_eq!(legacy_mgr.read_meta(sid).unwrap().name, "Renamed In SQLite");
         // Brand-new SQLite session is losslessly exported back into legacy files.
-        assert_eq!(legacy_mgr.read_meta(sid_new).unwrap().name, "Created On SQLite");
+        assert_eq!(
+            legacy_mgr.read_meta(sid_new).unwrap().name,
+            "Created On SQLite"
+        );
         assert_eq!(
             legacy_mgr.load_snapshot(sid_new).unwrap().messages[0].images[0].data,
             png_b64
