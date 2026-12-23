@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::manager::{strip_session_suffix, SESSION_SIDECAR_SPECS};
+use super::manager::strip_session_suffix;
 
 /// Bump whenever new retired entries or sweep rules are added so already-upgraded
 /// installs run the updated cleanup pass automatically on their next launch.
@@ -251,11 +251,10 @@ fn strip_orphan_sidecar_or_lock(name: &str) -> Option<&str> {
             }
         }
     }
-    if SESSION_SIDECAR_SPECS
-        .iter()
-        .any(|spec| spec.suffix != ".request.json" && name.ends_with(spec.suffix))
-    {
-        return strip_session_suffix(name).map(|(id, _)| id);
+    if let Some((id, spec)) = strip_session_suffix(name) {
+        if spec.is_auxiliary && spec.suffix != ".request.json" {
+            return Some(id);
+        }
     }
     None
 }
@@ -621,7 +620,11 @@ fn sweep_partials_and_queues(
                 let is_empty_queue = fs::read(&path)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .and_then(|val| val.get("items").and_then(|i| i.as_array()).map(Vec::is_empty))
+                    .and_then(|val| {
+                        val.get("items")
+                            .and_then(|i| i.as_array())
+                            .map(Vec::is_empty)
+                    })
                     .unwrap_or(false);
                 if is_empty_queue {
                     let _ = remove_file_counted(&path, report);
@@ -646,7 +649,12 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
     );
     sweep_stale_blob_tmp(&home.join("data").join("blobs"), now, grace, &mut report);
     sweep_partials_and_queues(home, now, grace, &mut report);
-    sweep_aged_files_in_dir(&home.join("session-compat"), now, STALE_CACHE_TTL, &mut report);
+    sweep_aged_files_in_dir(
+        &home.join("session-compat"),
+        now,
+        STALE_CACHE_TTL,
+        &mut report,
+    );
     sweep_aged_files_in_dir(
         &home.join("eval").join("bundles"),
         now,

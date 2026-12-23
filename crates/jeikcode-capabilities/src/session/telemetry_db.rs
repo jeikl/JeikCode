@@ -2375,8 +2375,10 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_png);
         let img_sha = sha256_hex(&raw_png);
         let mut msg = Message::user("eval img");
-        msg.images
-            .push(jeikcode_kernel::message::ImageContent::new("image/png", &b64));
+        msg.images.push(jeikcode_kernel::message::ImageContent::new(
+            "image/png",
+            &b64,
+        ));
 
         let opts = ChatOptions::default();
         db.record_eval_round_request(
@@ -2429,7 +2431,8 @@ mod tests {
         assert_eq!(db.session_telemetry_revision("s-rw"), Some((5_000, 3)));
         db.set_meta_value("provider_activity_initialized", "1");
         assert_eq!(
-            db.get_meta_value("provider_activity_initialized").as_deref(),
+            db.get_meta_value("provider_activity_initialized")
+                .as_deref(),
             Some("1")
         );
 

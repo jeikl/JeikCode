@@ -1171,9 +1171,17 @@ mod tests {
 
         // Owner IDs include `_` to verify SQLite LIKE escaping prevents cross-session matches.
         store.record_refs("session", "git_pr_1", std::slice::from_ref(&shared_sha));
-        store.record_refs("eval_delta", "git_pr_1:7", std::slice::from_ref(&shared_sha));
+        store.record_refs(
+            "eval_delta",
+            "git_pr_1:7",
+            std::slice::from_ref(&shared_sha),
+        );
         store.record_refs("session", "gitXprY1", std::slice::from_ref(&shared_sha));
-        store.record_refs("eval_delta", "gitXprY1:7", std::slice::from_ref(&underscore_sha));
+        store.record_refs(
+            "eval_delta",
+            "gitXprY1:7",
+            std::slice::from_ref(&underscore_sha),
+        );
 
         let is_pinned = |sha: &str| -> i64 {
             let conn = store.conn.lock().unwrap();
@@ -1197,7 +1205,13 @@ mod tests {
         assert_eq!(is_pinned(&legacy_sha), 1);
 
         // `prune_lru_if_due` runs once and persists `last_prune_ms`.
-        assert!(store.prune_lru_if_due(DEFAULT_BLOBS_PRUNE_INTERVAL_MS).unwrap().is_some());
-        assert!(store.prune_lru_if_due(DEFAULT_BLOBS_PRUNE_INTERVAL_MS).unwrap().is_none());
+        assert!(store
+            .prune_lru_if_due(DEFAULT_BLOBS_PRUNE_INTERVAL_MS)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .prune_lru_if_due(DEFAULT_BLOBS_PRUNE_INTERVAL_MS)
+            .unwrap()
+            .is_none());
     }
 }

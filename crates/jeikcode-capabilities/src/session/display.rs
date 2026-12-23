@@ -493,7 +493,10 @@ fn dehydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
             .images
             .iter()
             .any(|img| !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:"));
-        let has_blob = record.images.iter().any(|img| img.data.starts_with("blob:"));
+        let has_blob = record
+            .images
+            .iter()
+            .any(|img| img.data.starts_with("blob:"));
         if needs || has_blob {
             if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
                 if needs {
