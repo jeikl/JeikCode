@@ -24,7 +24,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_GLOBAL_SUBAGENT_CONCURRENCY: usize = 64;
-const DEFAULT_SESSION_SUBAGENT_CONCURRENCY: usize = 3;
 
 static GLOBAL_SUBAGENT_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
     let cap = std::env::var("JEIKCODE_MAX_GLOBAL_SUBAGENTS")
@@ -34,39 +33,6 @@ static GLOBAL_SUBAGENT_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLo
         .unwrap_or(DEFAULT_GLOBAL_SUBAGENT_CONCURRENCY);
     Arc::new(tokio::sync::Semaphore::new(cap))
 });
-
-#[cfg(feature = "session")]
-static SESSION_SUBAGENT_SEMAPHORES: LazyLock<
-    Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-#[cfg(feature = "session")]
-fn session_subagent_limit() -> usize {
-    static LIMIT: LazyLock<usize> = LazyLock::new(|| {
-        std::env::var("JEIKCODE_MAX_SESSION_SUBAGENTS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(DEFAULT_SESSION_SUBAGENT_CONCURRENCY)
-    });
-    *LIMIT
-}
-
-#[cfg(feature = "session")]
-fn session_subagent_semaphore(parent_session_id: &str) -> Arc<tokio::sync::Semaphore> {
-    let mut map = SESSION_SUBAGENT_SEMAPHORES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if map.len() > 1024 {
-        map.retain(|_, weak| weak.strong_count() > 0);
-    }
-    if let Some(existing) = map.get(parent_session_id).and_then(std::sync::Weak::upgrade) {
-        return existing;
-    }
-    let sem = Arc::new(tokio::sync::Semaphore::new(session_subagent_limit()));
-    map.insert(parent_session_id.to_string(), Arc::downgrade(&sem));
-    sem
-}
 
 /// 压缩提交时刻采集的在飞子代理只读快照（用于注入 `<subagents>` 实时清单）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -816,19 +782,6 @@ impl Tool for TaskTool {
             ));
 
             set.spawn(async move {
-                // 先获取会话级并发名额（默认 3），再获取全局名额，防止单会话打满全局池且避免锁顺序死锁。
-                #[cfg(feature = "session")]
-                let _session_permit = match child_session_setup
-                    .as_ref()
-                    .map(|(parent_sid, ..)| session_subagent_semaphore(parent_sid))
-                {
-                    Some(sem) => Some(
-                        sem.acquire_owned()
-                            .await
-                            .expect("session subagent semaphore not closed"),
-                    ),
-                    None => None,
-                };
                 let _global_permit = GLOBAL_SUBAGENT_SEMAPHORE
                     .clone()
                     .acquire_owned()

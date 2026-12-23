@@ -452,9 +452,10 @@ async fn exec_native_compact(
             after_tokens,
         )?;
         // 断电幂等顺序：主快照安全落盘提交后再删预压缩侧文件。
+        let mgr = NativeSessionManager::with_root(mgr_root);
         if compacted.consumed_precompute {
             use jeikcode_capabilities::session::SessionRepo;
-            session.manager.remove_precompact(&sid_for_notice);
+            mgr.remove_precompact(&sid_for_notice);
         }
         let mark = jeikcode_config::i18n::format_compaction_mark(
             compacted.outcome.removed_messages,
@@ -463,7 +464,6 @@ async fn exec_native_compact(
             compacted.outcome.fold_reason,
         );
         notice_text = Some(mark.clone());
-        let mgr = NativeSessionManager::with_root(mgr_root);
         if let Ok(telemetry) = mgr.update_telemetry(&sid_for_notice, |telemetry| {
             telemetry.compacted_context_tokens = Some(after_tokens);
             telemetry.context_breakdown = None;
@@ -940,13 +940,9 @@ fn is_zero_ms_precompute_ready_for_compact(
         return false;
     }
     let budget = jeikcode_kernel::agent::input_watermark_budget(raw_window);
-    jeikcode_capabilities::compaction::has_ready_sidecar_on_disk(
-        &pre_path,
-        msgs,
-        used_tokens,
-        &rt_cfg,
-        budget,
-    )
+    session
+        .manager
+        .has_ready_precompact(sid, msgs, used_tokens, &rt_cfg, budget)
 }
 
 fn exec_config() -> anyhow::Result<CommandResult> {

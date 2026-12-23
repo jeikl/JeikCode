@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use jeikcode_kernel::message::{Message, SessionSnapshot};
+use jeikcode_kernel::message::{ContextCompactionRuntimeConfig, Message, SessionSnapshot};
 
 use super::display::{DisplayIndexRow, DisplayMeta, DisplayRecord};
 use super::eval_trace::{read_trace_records as read_trace_records_fs, TraceRecord};
@@ -104,6 +104,14 @@ pub trait SessionRepo {
     fn transcript_state(&self, id: &str) -> TranscriptFileState;
     fn transcript_exists_confined(&self, id: &str) -> SessionResult<bool>;
     fn has_precompact(&self, id: &str) -> bool;
+    fn has_ready_precompact(
+        &self,
+        id: &str,
+        messages: &[Message],
+        used_tokens: u32,
+        rt: &ContextCompactionRuntimeConfig,
+        budget: u32,
+    ) -> bool;
     fn invalidate_precompact_if_stale(&self, id: &str, messages: &[Message]);
     fn remove_precompact(&self, id: &str);
     fn read_images_sidecar_bytes(&self, id: &str) -> Option<Vec<u8>>;
@@ -237,6 +245,20 @@ impl SessionRepo for SessionManager {
 
     fn has_precompact(&self, id: &str) -> bool {
         self.precompact_path(id).ok().is_some_and(|p| p.exists())
+    }
+
+    fn has_ready_precompact(
+        &self,
+        id: &str,
+        messages: &[Message],
+        used_tokens: u32,
+        rt: &ContextCompactionRuntimeConfig,
+        budget: u32,
+    ) -> bool {
+        let Ok(pre_path) = self.precompact_path(id) else {
+            return false;
+        };
+        crate::compaction::has_ready_sidecar_on_disk(&pre_path, messages, used_tokens, rt, budget)
     }
 
     fn invalidate_precompact_if_stale(&self, id: &str, messages: &[Message]) {
