@@ -21,6 +21,76 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.7.0 (2026-12-23)
+
+**v7.7.0 consolidates the full v7.7.0-beta.0 through v7.7.0-beta.1 cycle on top of v7.6.0 (204 commits). It delivers kernel-level background task scheduling and persistent PTY two-way handoff, reliable shared pre-compaction with ~60%–70% lower context usage, a full TUI visual and streaming overhaul, unified TUI/WebUI session synchronization over WebSocket, new Tools & Timeouts and Network & Security settings modules, a rebuilt Model Configuration panel, explicit sensitive-directory gating with nested `.gitignore` support, and the 11-locale Announcements Center with the v7.7.0 upgrade notice.**
+
+- **[Tool Scheduling, Background Tasks & Persistent PTY] Kernel Interrupts, Adaptive Lifecycle & Two-Way Terminal Handoff**:
+  - **Kernel-Level Interrupts & Adaptive Task Scheduling**: Unified background task scheduling, scoped cancellation (stopping a turn cancels only short foreground commands while promoted/background tasks keep running), progress pulses with live process vitals, hard-timeout warnings, urgent steer preemption, and persistent task state across restarts and disconnects. Default foreground promotion is raised to 60s with a configurable wakeup ladder (`60s → 120s → 240s`), five-color system event cards, a 50/50 bottom task dock, and WebSocket-pushed live task logs (with CR progress line splitting and trailing-line streaming).
+  - **Persistent PTY & Continuous User Handoff**: Added persistent PTY sessions for interactive programs with incremental logs, stdin writing, exit tracking, and process-tree cleanup; users can hold a PTY across multiple inputs and explicitly return control with a segmented history report (`wait`'s `pty_to_user` omitted is a no-op; `write_stdin` can reclaim input). WebUI adds Return to Agent, `Ctrl+Enter`/`Cmd+Enter`, `Shift+Enter` newlines, and automatic sensitive-input password masking with an eye toggle; TUI reuses the main composer with ownership lock, per-task drafts, `Tab`/`BackTab` switching, `Shift+Enter` newline, `Ctrl+Enter`/`F2` return, `Ctrl+H` manual masking, `Ctrl+C` passthrough, and `Ctrl+G` toggle. Windows ConPTY cursor jumps and blank lines are preserved.
+  - **Simplified Batch Scheduling & File Safety**: Read-only/exploration tools (`read`, `grep`, `glob`, `code_explore`, `web_fetch`) omit `priority` and join the default concurrent wave; `todo_write` drops `require_prior_success`; `edit`/`write`/`todo_write` retain non-negative priorities while file writes automatically run before shell commands in the same batch. Removed the bash startup-observation parameter in favor of a fixed 3s internal window, normalized duplicate canonical/alias shell arguments, and added `confirm_last` staged-write retry for `write`.
+  - **Cross-Platform Process Reliability**: Fixed Windows PowerShell console popups, helper processes causing false-running tasks, and unintended PTY cleanup; unified daemon boot identity across TUI-created runtimes and the in-process daemon so completed tasks are not falsely marked interrupted.
+
+- **[Compaction Reliability & Context Accounting] Shared Pre-Compaction, Accurate Gauge & Lower Context Usage**:
+  - **Shared Pre-Compaction & Unified Notices**: Session runtimes persist across turns and share pre-compaction per session so in-flight pre-compaction is no longer cancelled at turn end; added a configurable compaction summary timeout with bounded fallback retries, lifecycle logs, and explicit fold-reason notices. Manual and automatic compaction notices now share one consistent pre-compaction token estimate across CLI, TUI, WebUI, persisted notices, and the footer context gauge, without duplicate notices across clients.
+  - **Folding Refinements & Lower Context Usage**: Disabled warm-chat Tier-1 pre-folding to keep prompt caches stable; added dynamic fold thresholds, step-level tail compaction for giant single turns, background task preservation across tool-output folding, and a tuned fresh-keep default (`0.13`). Streamlined `grep` (regex-first, self-managed output budgets, ~60% lower context usage) together with unified tool-output budgets trims context usage by roughly 60%–70% in optimized workflows.
+  - **Accurate Context Gauge & Breakdown Popover**: Anchored the gauge to full response occupancy (`prompt + completion`) with weighted history plus tool-definition fallback after compaction, preserving opening prompts and steer anchors; split the context popover into accumulated input, current cache (yellow estimated / green upstream-calibrated), and turn-cumulative output by body/reasoning/tool.
+
+- **[Search, Sensitive Path Protection & Prompts] Explicit Rejection, Nested Ignore Rules & Streamlined Baselines**:
+  - `grep` and `glob` explicitly reject direct searches on sensitive directories (and `glob` on sensitive paths) instead of prompting for approval only to return zero matches; single sensitive files remain accessible via `read` or single-file `grep` with user approval.
+  - Explicit searches on ignored directories and zero-match hints respect nested `.gitignore` files, `.git/info/exclude` (including linked worktrees), and negation rules without re-exposing ignored parent directories.
+  - Streamlined built-in `System Rules.md`, `Command Execution.md`, and `Explore Strategy.md` baselines, aligned search-visibility guidance, and removed unused prompt constants.
+
+- **[TUI Full Upgrade] WebUI Palette, Live Streaming Output, Tasks & Unified Parity**:
+  - **Visual & Layout Overhaul**: Adopted the WebUI dark/light palette (truecolor auto-detect with 256-color fallback), official pixel-rendered logo banner, docked side-by-side todo/task panels on wide terminals, height-aware welcome tips on short terminals, jade-teal inline code, amber expanded thinking, colored batch tool headers/names, and emphasized turn durations.
+  - **Live Streaming & Rendering Fixes**: Fixed thinking blocks freezing after the first chunk (single-row live refresh, multi-block turns, `Ctrl+O` expand matching WebUI), streamed prose/tool tails/`/init` progress while keeping the composer editable, rendered inline line-numbered colored Edit/Write diffs as each batch child completes, preserved footer-covered scrollback rows, and added progressive running tool verbs.
+  - **Task, Process & Slash-Command Upgrades**: Added `/tasks` (live logs, confirmed kill, PTY attach during streaming/sleeping), `/process` key-details inspector, structured five-color system event cards, `wait ×N` folded groups, `PageUp`/`PageDown` todo paging, `Ctrl+PageUp`/`PageDown` task paging, unified outer-transcript wheel scrolling, overhauled onboarding with `/new` and `Ctrl+T`, confirmation-gated non-destructive `/setup`, half-screen canonical slash-command palette (removing `/app`), and read-only slash commands during active turns.
+  - **Single-Host TUI/WebUI Parity**: Unified in-process SessionHost/SessionClient path and monotonic sequence space; TUI prompts carry persistent IDs to eliminate duplicates and swallowed input (including the first `/webui` prompt); added observer lag recovery, synchronized Sleeping/Compacting states, bidirectional steer pending/cancelled cards with Esc withdrawal (restoring text and images), accurate resumed turn clocks, and elimination of duplicate completion notices and redundant `/session` lines.
+
+- **[Settings, Models & Configuration] New Modules, Model UI Rebuild & Unified Reasoning Compatibility**:
+  - Added dedicated **Tools & Timeouts** (Bash/stream/Web/MCP timeouts, wakeup ladder, PTY interval) and **Network & Security** (four-tier `local`/`intranet_https`/`strict`/`custom` presets with independent HTTPS gates) tabs, compaction summary timeout, announcement auto-show toggle, and modular `/api/config/*` APIs.
+  - Unified the "Max Retries per Round" setting across five retry classes with default `20` (up from `6`), raised default open/TTFB and first-token timeouts to `240s` (transition and streaming sliding windows remain `360s`), and removed obsolete settings and `/live` HTTP routes in favor of `/chat`.
+  - Rebuilt WebUI model configuration and add/edit provider/model dialogs with consistent layout, portal dropdowns, stable ordering, optimistic default switching, context presets, persisted recommended reasoning effort levels, and unified OpenAI Chat/Responses, Anthropic, and Gemini reasoning compatibility with automatic 400 self-healing.
+
+- **[Multi-View Sync, Announcements, Docs & Stability]**:
+  - Multiplexed `session_view` and task logs over shared `/stream/ws` with session isolation, reconnect resubscription, SSE fallback, and hidden-tab polling guards; persisted session telemetry across instances; preferred `g.blfrp.cn` mirror routing with previous mirrors kept as fallback.
+  - Shipped the built-in 11-locale Announcements Center (sidebar unread badge, copy button, one-time auto-popup) and published the `v7.7.0` upgrade announcement (`id: 2026-12-23-01`) with recommended timeout and compaction screenshots; refreshed `docs/config.example.toml` and `docs/sqlite-storage-concurrency-migration-report-2026-11-19.md` §7.3, removed obsolete docs, and updated the `LICENSE` copyright holder to `jeikl`.
+  - Additional fixes and polish: compact incomplete-tool badge with tooltip, Esc double-press stop confirmation, cached transcript tail folding/paging on session switch, clickable process-log URLs, native context-menu suppression, page-zoom normalization for anchored menus, read-only Git commands excluded from diff stats, `codeintel --force` locked-index reset, MP4 media filter, shared Bash runtime deadlock fix, temporary `/webui` windows preserving persistent remote-access settings, and stricter approval fallback gating on `/chat` active turns.
+
+---
+
+- **[工具调度、后台任务与持久 PTY] 内核中断、自适应生命周期与双向终端交接**：
+  - **内核级中断与自适应任务调度**：统一后台任务调度、分域取消（停止回合仅取消短前台命令，已转后台任务与常驻服务继续运行）、附带进程体检数据的进度脉冲、硬超时预警、紧急转向抢占以及跨重启/跨断连的任务状态持久化；前台默认转后台阈值提升至 60 秒，支持可配置唤醒阶梯（`60s → 120s → 240s`）、五色系统事件卡、50/50 底部任务停靠栏，并通过 WebSocket 实时推送任务日志（支持 `curl` 等回车刷新进度拆行与未换行尾行流式刷新）。
+  - **持久 PTY 与连续用户交接**：新增持久 PTY 会话，支持交互式程序、增量日志、标准输入写入、退出跟踪与进程树清理；用户接管后可连续多步输入，并在显式交还时汇总历史报告（`wait` 的 `pty_to_user` 缺省为无操作，`write_stdin` 可收回输入权）。WebUI 新增 Return to Agent、`Ctrl+Enter`/`Cmd+Enter`、`Shift+Enter` 换行及敏感输入自动密码掩码与显隐切换；TUI 复用主输入框并支持所有权锁定、按任务草稿、`Tab`/`BackTab` 切换、`Shift+Enter` 换行、`Ctrl+Enter`/`F2` 交还、`Ctrl+H` 手动掩码、`Ctrl+C` 透传与 `Ctrl+G` 开关；Windows ConPTY 光标跳转与空行正确保留。
+  - **精简批次调度与文件安全**：只读/探索工具（`read`、`grep`、`glob`、`code_explore`、`web_fetch`）不再暴露 `priority`，固定参与默认并发波次；`todo_write` 移除 `require_prior_success`；`edit`/`write`/`todo_write` 保留非负优先级，且同批文件写入自动先于 shell 命令执行。移除 bash 启动观察时间参数（内部固定 3 秒窗口），自动合并重复的 canonical 与别名 shell 参数，并为 `write` 新增 `confirm_last` 分阶段重试确认。
+  - **跨平台进程可靠性**：修复 Windows PowerShell 控制台弹窗、辅助进程导致任务假运行与 PTY 误回收问题；统一 TUI 创建 runtime 与进程内 daemon 的 boot 身份，避免正常完成的任务被误报为重启中断。
+
+- **[压缩可靠性与上下文核算] 共享预压缩、准确水位与约 60%–70% 的用量下降**：
+  - **共享预压缩与统一提示**：会话运行时跨回合常驻并按会话共享预压缩周期，回合结束不再取消进行中的预压缩；新增可配置压缩摘要总超时、预算内降级重试、压缩生命周期日志与明确折叠原因提示。手动与自动压缩提示统一使用内核同一次 token 计量，供 CLI、TUI、WebUI、持久化提示与底部上下文水位共用，消除跨端重复提示。
+  - **折叠完善与上下文占用下降**：热聊期间禁用 Tier-1 预折叠以保持 Prompt 缓存稳定；新增动态折叠阈值、巨型单轮步骤级尾窗压缩、跨工具输出折叠保留后台任务状态，fresh-keep 默认比例调整为 `0.13`。精简 `grep`（正则优先、自管输出预算，减少约 60% 占用）配合统一工具输出预算，使优化后的工作流上下文用量整体下降约 60%–70%。
+  - **准确上下文水位与构成明细**：水位锚点改为完整响应占用（`prompt + completion`），压缩后 stale 估算回退至可发送历史加权估算加工具定义开销，正确保留开场提示与 steer 锚点；上下文弹窗拆分为累积输入、当前缓存（黄色本地估算 / 绿色上游校准）与正文/思考/工具三类输出明细。
+
+- **[搜索、敏感路径保护与提示词] 明确拒绝、嵌套忽略规则与基线精简**：
+  - `grep` 与 `glob` 在显式指向敏感目录（以及 `glob` 指向敏感路径）时提前返回明确错误，不再先弹窗审批却返回零命中；已知敏感单文件仍可通过 `read` 或单文件 `grep` 审批读取。
+  - 显式排查被忽略目录及零命中提示支持嵌套 `.gitignore`、`.git/info/exclude`（含 linked worktree）及 `!` 反选规则，并遵循 Git 语义不误反选已被上层忽略的目录。
+  - 精简内置 `System Rules.md`、`Command Execution.md` 与 `Explore Strategy.md` 基线，对齐搜索可见性说明并移除未使用常量。
+
+- **[TUI 全面升级] WebUI 配色、流式输出修复、任务管理与多端一致**：
+  - **界面与布局改观**：采用 WebUI 暗色/亮色主题配色（自动探测 truecolor 与 256 色降级）、官方 Logo 像素画欢迎页、宽屏左右并排可滚动待办/任务停靠栏、短终端高度感知多列欢迎提示、青玉色内联代码、琥珀色展开思考正文、强调色批量工具标题与回合耗时。
+  - **流式输出与渲染修复**：修复思考块在首个片段后冻结的问题（单行原地刷新、多思考块回合、`Ctrl+O` 展开对齐 WebUI），流式正文、工具尾部与 `/init` 进度实时刷新且输入框保持可编辑，批量 Edit/Write 子项完成后立即原地渲染带行号彩色 diff，恢复被临时 footer 覆盖的 scrollback 行，并新增运行中工具进行时动词。
+  - **任务、过程与命令升级**：新增 `/tasks`（实时日志、二次确认终止、Streaming/Sleeping 下可用 PTY 接管）、`/process` 关键细节查看器、五色系统事件卡、`wait ×N` 折叠分组、`PageUp`/`PageDown` 翻 Todo、`Ctrl+PageUp`/`PageDown` 翻任务、统一滚轮滚动外层记录、重构引导与 `/new` / `Ctrl+T` 推荐、带确认的非破坏性 `/setup`、半屏规范斜杠命令菜单（移除 `/app`），并允许运行中执行只读斜杠命令。
+  - **单宿主 TUI/WebUI 一致性**：统一进程内 SessionHost/SessionClient 路径与单调序列空间；TUI 提示词携带持久 ID 消除重复与吞消息（含 `/webui` 首条提问）；支持观察者落后补帧/重同步、休眠/压缩本地化状态、steer 双向同步与 Esc 撤回（恢复文本与图片）、权威回合计时恢复，以及消除重复完成通知与多余 `/session` 状态行。
+
+- **[设置、模型与配置] 新设置模块、模型界面重构与统一推理兼容**：
+  - 系统设置新增独立的「工具与超时」（Bash/流式/Web/MCP 超时、唤醒阶梯、PTY 巡视间隔）与「网络与安全」（`local`/`intranet_https`/`strict`/`custom` 四档预设与独立 HTTPS 开关）页签，新增压缩摘要超时、公告自动展示开关与模块化 `/api/config/*` 接口。
+  - 「每轮最大重试次数」统一控制 5 类重试且默认值由 `6` 提升至 `20`；默认等待响应头（TTFB）与首 token 超时提升至 `240s`（阶段切换与流式滑动窗口保持 `360s`）；清理废弃配置字段并将 `/live` 控制面统一迁移至 `/chat`。
+  - 重构 WebUI 模型配置面板与添加/编辑模型、提供商弹窗，支持统一行式布局、portal 下拉、稳定排序、乐观切换默认模型、上下文预设、推荐思考档位持久化，以及 OpenAI Chat/Responses、Anthropic、Gemini 统一推理兼容与 400 自动自愈。
+
+- **[多端同步、公告中心、文档与稳定性]**：
+  - `session_view` 与任务日志复用共享 `/stream/ws` 多路连接，严格按会话隔离并支持重连重订、SSE 兜底与隐藏标签页暂停轮询；跨实例持久化会话遥测；内置首选更新/安装镜像切换至 `g.blfrp.cn`（旧镜像保留回退）。
+  - 内置 11 种语言公告中心（侧栏未读入口、复制按钮、单次自动弹出），并发布 `v7.7.0` 升级公告（`id: 2026-12-23-01`）及超时/压缩推荐设置截图；更新 `docs/config.example.toml` 与 `docs/sqlite-storage-concurrency-migration-report-2026-11-19.md` §7.3，删除过时文档，并将 `LICENSE` 版权持有方更新为 `jeikl`。
+  - 其它修复与优化：WebUI 未完成工具徽标紧凑数量展示加提示、Esc 双击停止确认、切换会话缓存尾部折叠与翻页、进程日志 URL 可点击打开、原生右键菜单抑制、页面缩放下锚定菜单对齐、只读 Git 命令排除出 diff 统计、`codeintel --force` 原地重置锁定索引库、MP4 媒体过滤、共享 Bash runtime 死锁修复、临时 `/webui` 窗口不再覆盖持久远程访问配置，以及 `/chat` 活跃回合审批回退限制。
+
 ## v7.7.0-beta.1 (2026-12-23)
 
 - **[Search & Sensitive Path Protection] Explicit Sensitive Directory Rejection & Nested Ignore Support**:

@@ -6,7 +6,7 @@ import { getThemeMessages } from './i18n'
 const { lang, localeIndex } = useData()
 const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 
-const stableVersion = ref('v7.6.0')
+const stableVersion = ref('v7.7.0')
 const betaVersion = ref('v7.7.0-beta.1')
 
 onMounted(async () => {
