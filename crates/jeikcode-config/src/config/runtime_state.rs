@@ -57,7 +57,9 @@ mod tests {
     #[test]
     fn unknown_token_stays_dead() {
         let _home = crate::test_util::isolated_home();
-        std::fs::write(state_path(), "unexpected").unwrap();
+        let path = state_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "unexpected").unwrap();
         assert!(is_dead());
     }
 }
