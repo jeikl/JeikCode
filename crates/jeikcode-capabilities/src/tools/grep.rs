@@ -3409,7 +3409,7 @@ mod tests {
     }
 
     #[test]
-    fn description_and_schema_steer_to_code_explore() {
+    fn description_and_schema_document_content_regex_search() {
         let tool = GrepTool::new();
         let d = tool.description();
         assert!(d.contains("Search file contents"), "{d}");

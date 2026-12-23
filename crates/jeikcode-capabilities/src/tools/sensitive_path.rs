@@ -410,19 +410,24 @@ fn codegraph_sensitive_match(cwd: &Path, target: &Path) -> bool {
     crate::ignore_policy::IgnorePolicy::is_sensitive_at(cwd, target)
 }
 
-fn local_read_target_sensitivity(tool: &str, args: &str, cwd: &Path) -> Option<(bool, PathBuf)> {
+fn classify_local_read_target(tool: &str, args: &str, cwd: &Path) -> Option<(bool, PathBuf, bool)> {
     let target = local_read_target(tool, args, cwd)?;
     let identity = resolved_filesystem_path(&target);
     let marker_args = serde_json::json!({
         "file_path": crate::pathnorm::to_display(&identity),
     })
     .to_string();
-    Some((
-        path_is_sensitive(&identity)
-            || references_sensitive_path(&marker_args)
-            || codegraph_sensitive_match(cwd, &identity),
-        identity,
-    ))
+    let is_sensitive = path_is_sensitive(&identity)
+        || references_sensitive_path(&marker_args)
+        || codegraph_sensitive_match(cwd, &identity);
+    let is_dir = std::fs::metadata(&identity).is_ok_and(|m| m.is_dir());
+    Some((is_sensitive, identity, is_dir))
+}
+
+#[cfg(test)]
+fn local_read_target_sensitivity(tool: &str, args: &str, cwd: &Path) -> Option<(bool, PathBuf)> {
+    classify_local_read_target(tool, args, cwd)
+        .map(|(sensitive, identity, _)| (sensitive, identity))
 }
 
 /// Require approval before an otherwise-`Safe` tool reads a sensitive path.
@@ -494,12 +499,24 @@ impl ToolMiddleware for SensitivePathGate {
                 let args = call.arguments.clone();
                 let cwd_for_check = cwd.clone();
                 let classified = super::run_bounded(super::gate_fs_timeout(), None, move || {
-                    local_read_target_sensitivity(&tool_name, &args, &cwd_for_check)
+                    classify_local_read_target(&tool_name, &args, &cwd_for_check)
                 })
                 .await;
 
                 match classified {
-                    Some((is_sensitive, identity)) => {
+                    Some((is_sensitive, identity, is_dir)) => {
+                        // 目录搜索工具即使用户审批通过，底层遍历仍会无条件跳过敏感条目；
+                        // 提前显式拒绝，避免“同意审批却返回 0 命中”的误导体验。
+                        if is_sensitive && tool.name() == "glob" {
+                            return BeforeOutcome::deny(
+                                "searching a sensitive path with `glob` is not supported because `glob` unconditionally skips sensitive entries even after approval. Call `read` on a specific file path to request approval.",
+                            );
+                        }
+                        if is_sensitive && is_dir && tool.name() == "grep" {
+                            return BeforeOutcome::deny(
+                                "reading a sensitive path directory with `grep` is not supported because directory search unconditionally skips sensitive entries even after approval. Call `read` or `grep` on a specific file path to request approval.",
+                            );
+                        }
                         sensitive |= is_sensitive;
                         canonical_identity = Some(crate::pathnorm::path_case_key(&identity));
                     }
@@ -926,5 +943,111 @@ mod tests {
         assert!(references_sensitive_path(
             r#"{"command":"cat ~/.jeikcode/auth/token.json"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn grep_and_glob_reject_sensitive_directory_without_approval_prompt() {
+        let d = tempfile::tempdir().unwrap();
+        let ssh_dir = d.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(ssh_dir.join("id_ed25519"), "SECRET_KEY").unwrap();
+
+        let store = Arc::new(InMemoryPermissionStore::new());
+        let gate =
+            SensitivePathGate::with_store(Arc::new(RwLock::new(d.path().to_path_buf())), store);
+
+        let (tx, mut rx) = unbounded_channel();
+        let rt = RequestCtx::new(tx, Some(Duration::from_millis(50)));
+
+        let grep_tool: Arc<dyn Tool> = Arc::new(crate::tools::GrepTool::new());
+        let mut grep_call = ToolCall {
+            id: "g1".into(),
+            name: "grep".into(),
+            arguments: r#"{"pattern":"SECRET","path":".ssh"}"#.into(),
+        };
+        let grep_res = gate.before(&mut grep_call, &grep_tool, &rt).await;
+        assert!(grep_res.is_deny(), "grep on sensitive dir must fail closed");
+        let reason = grep_res.deny_reason().unwrap();
+        assert!(reason.contains("sensitive path"), "{reason}");
+        assert!(reason.contains("read"), "{reason}");
+        assert!(
+            rx.try_recv().is_err(),
+            "grep on sensitive dir must not waste an approval prompt"
+        );
+
+        let glob_tool: Arc<dyn Tool> = Arc::new(crate::tools::GlobTool::new());
+        let mut glob_call = ToolCall {
+            id: "gl1".into(),
+            name: "glob".into(),
+            arguments: r#"{"pattern":"*","path":".ssh"}"#.into(),
+        };
+        let glob_res = gate.before(&mut glob_call, &glob_tool, &rt).await;
+        assert!(glob_res.is_deny(), "glob on sensitive dir must fail closed");
+        let glob_reason = glob_res.deny_reason().unwrap();
+        assert!(glob_reason.contains("sensitive path"), "{glob_reason}");
+        assert!(glob_reason.contains("read"), "{glob_reason}");
+        assert!(
+            rx.try_recv().is_err(),
+            "glob on sensitive dir must not waste an approval prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_single_sensitive_file_still_prompts_for_approval() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".env"), "SECRET=1\n").unwrap();
+        let gate = SensitivePathGate::pinned(d.path().to_path_buf());
+        let grep_tool: Arc<dyn Tool> = Arc::new(crate::tools::GrepTool::new());
+
+        let (tx, mut rx) = unbounded_channel();
+        let rt = RequestCtx::new(tx, Some(Duration::from_millis(20)));
+        let mut call_silent = ToolCall {
+            id: "f1".into(),
+            name: "grep".into(),
+            arguments: r#"{"pattern":"SECRET","path":".env"}"#.into(),
+        };
+        let res = gate.before(&mut call_silent, &grep_tool, &rt).await;
+        assert!(
+            rx.try_recv().is_ok(),
+            "grep on single sensitive file must still send an approval prompt"
+        );
+        assert!(
+            res.is_deny(),
+            "grep on single sensitive file must fail closed without approval"
+        );
+        let reason = res.deny_reason().unwrap();
+        assert!(
+            !reason.contains("not supported"),
+            "single sensitive file must go through approval rather than directory rejection: {reason}"
+        );
+        assert!(reason.contains("sensitive path"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn grep_non_sensitive_dir_with_sensitive_pattern_keeps_approval_flow() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("src/main.rs"), "let s = \".env\";\n").unwrap();
+        let gate = SensitivePathGate::pinned(d.path().to_path_buf());
+        let grep_tool: Arc<dyn Tool> = Arc::new(crate::tools::GrepTool::new());
+
+        let (tx, mut rx) = unbounded_channel();
+        let rt = RequestCtx::new(tx, Some(Duration::from_millis(20)));
+        let mut call = ToolCall {
+            id: "p1".into(),
+            name: "grep".into(),
+            arguments: r#"{"pattern":".env","path":"src"}"#.into(),
+        };
+        let res = gate.before(&mut call, &grep_tool, &rt).await;
+        assert!(
+            rx.try_recv().is_ok(),
+            "non-sensitive dir with sensitive raw marker should still send an approval prompt"
+        );
+        assert!(res.is_deny(), "silent driver must fail closed");
+        let reason = res.deny_reason().unwrap();
+        assert!(
+            !reason.contains("not supported"),
+            "non-sensitive dir must not be rejected as a sensitive directory: {reason}"
+        );
     }
 }

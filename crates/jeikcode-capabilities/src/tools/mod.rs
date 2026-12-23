@@ -847,28 +847,8 @@ pub(crate) fn format_zero_match_dir_disclosure(
         || (root != policy_root && policy.is_noise_ignored(root));
     let allow_noise = include_ignored || root_in_skip_dir;
 
-    let gitignore_matchers = {
-        let mut matchers = Vec::new();
-        let bases: Vec<&Path> = if in_workspace && root != policy_root {
-            vec![policy_root, root]
-        } else if in_workspace {
-            vec![policy_root]
-        } else {
-            vec![root]
-        };
-        for base in bases {
-            let gi_file = base.join(".gitignore");
-            if gi_file.is_file() {
-                let mut gb = ignore::gitignore::GitignoreBuilder::new(base);
-                if gb.add(&gi_file).is_none() {
-                    if let Ok(m) = gb.build() {
-                        matchers.push((base.to_path_buf(), m));
-                    }
-                }
-            }
-        }
-        matchers
-    };
+    let gitignore_layers =
+        collect_git_ignore_matchers(root, if in_workspace { policy_root } else { root }, true);
 
     let mut hard_skipped: Vec<String> = Vec::new();
     let mut ignored_dirs: Vec<String> = Vec::new();
@@ -892,11 +872,8 @@ pub(crate) fn format_zero_match_dir_disclosure(
                 hard_skipped.push(name);
                 continue;
             }
-            let gitignored = !allow_noise
-                && gitignore_matchers.iter().any(|(base, m)| {
-                    let rel = path.strip_prefix(base).unwrap_or(&path);
-                    m.matched_path_or_any_parents(rel, true).is_ignore()
-                });
+            let gitignored =
+                !allow_noise && git_ignore_source(&gitignore_layers, &path, true).is_some();
             let is_ignored = (!allow_noise
                 && (is_default_skip_dir(&name) || policy.is_noise_ignored(&path) || gitignored))
                 || (!include_logs && is_log_dir(&name));
@@ -1211,26 +1188,177 @@ fn gitignore_off_walk(root: &Path) -> WalkBuilder {
     builder
 }
 
-/// 检查 `root` 本身是否位于某个 `.gitignore` 规则所忽略的路径下（用于支持显式 `path="ignored_dir"` 自动穿透）。
+struct GitIgnoreLayer {
+    base: PathBuf,
+    source: PathBuf,
+    matcher: ignore::gitignore::Gitignore,
+}
+
+fn build_git_ignore_layer(base: &Path, source: &Path) -> Option<GitIgnoreLayer> {
+    if !source.is_file() {
+        return None;
+    }
+    let mut gb = ignore::gitignore::GitignoreBuilder::new(base);
+    if gb.add(source).is_some() {
+        return None;
+    }
+    let matcher = gb.build().ok()?;
+    Some(GitIgnoreLayer {
+        base: base.to_path_buf(),
+        source: source.to_path_buf(),
+        matcher,
+    })
+}
+
+/// 解析 `start` 所在 Git 仓库根目录与 `info/exclude` 路径（兼容普通仓库与 worktree/submodule）。
+fn resolve_git_repo_and_exclude(start: &Path) -> Option<(PathBuf, PathBuf)> {
+    for anc in start.ancestors() {
+        let dot_git = anc.join(".git");
+        if dot_git.is_dir() {
+            return Some((anc.to_path_buf(), dot_git.join("info").join("exclude")));
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir_raw = content
+                .lines()
+                .find_map(|line| line.strip_prefix("gitdir:"))
+                .map(str::trim)?;
+            let gitdir_path = Path::new(gitdir_raw);
+            let gitdir = if gitdir_path.is_absolute() {
+                gitdir_path.to_path_buf()
+            } else {
+                anc.join(gitdir_path)
+            };
+            // linked worktree 的共享 exclude 位于 commondir 下；若不存在则回退到 gitdir 本身。
+            let common_dir = std::fs::read_to_string(gitdir.join("commondir"))
+                .ok()
+                .map(|raw| {
+                    let p = Path::new(raw.trim());
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        gitdir.join(p)
+                    }
+                });
+            let exclude = common_dir
+                .map(|d| d.join("info").join("exclude"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| gitdir.join("info").join("exclude"));
+            return Some((anc.to_path_buf(), exclude));
+        }
+    }
+    None
+}
+
+/// 按 Git 优先级（低 → 高）评估基础层与附加嵌套层，返回最终生效的忽略规则来源文件。
+fn git_ignore_source_with_extra(
+    base_layers: &[GitIgnoreLayer],
+    extra_layers: &[&GitIgnoreLayer],
+    path: &Path,
+    is_dir: bool,
+) -> Option<PathBuf> {
+    let mut ignored_by: Option<PathBuf> = None;
+    for layer in base_layers.iter().chain(extra_layers.iter().copied()) {
+        let Ok(rel) = path.strip_prefix(&layer.base) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        match layer.matcher.matched_path_or_any_parents(rel, is_dir) {
+            ignore::Match::Ignore(_) => {
+                ignored_by = Some(layer.source.clone());
+            }
+            ignore::Match::Whitelist(_) => {
+                ignored_by = None;
+            }
+            ignore::Match::None => {}
+        }
+    }
+    ignored_by
+}
+
+/// 按 Git 优先级（低 → 高）评估各忽略层，返回最终生效的忽略规则来源文件。
+fn git_ignore_source(layers: &[GitIgnoreLayer], path: &Path, is_dir: bool) -> Option<PathBuf> {
+    git_ignore_source_with_extra(layers, &[], path, is_dir)
+}
+
+/// 收集从仓库根（或 `policy_root`）到 `target_dir` 的 `.git/info/exclude` 与逐级 `.gitignore` 层。
+/// 已被上层规则忽略的目录，其内部 `.gitignore` 按 Git 语义不会生效并会被跳过。
+fn collect_git_ignore_matchers(
+    target_dir: &Path,
+    policy_root: &Path,
+    include_target_dir: bool,
+) -> Vec<GitIgnoreLayer> {
+    let mut layers = Vec::new();
+    let repo_info = if target_dir.starts_with(policy_root) {
+        resolve_git_repo_and_exclude(policy_root)
+    } else {
+        resolve_git_repo_and_exclude(target_dir)
+    };
+    let chain_root = repo_info
+        .as_ref()
+        .map(|(repo_root, _)| repo_root.as_path())
+        .filter(|repo_root| target_dir.starts_with(repo_root))
+        .unwrap_or_else(|| {
+            if target_dir.starts_with(policy_root) {
+                policy_root
+            } else {
+                target_dir
+            }
+        });
+
+    if let Some((ref repo_root, ref exclude)) = repo_info {
+        if target_dir.starts_with(repo_root) {
+            if let Some(layer) = build_git_ignore_layer(repo_root, exclude) {
+                layers.push(layer);
+            }
+        }
+    }
+
+    let max_dir = if include_target_dir {
+        Some(target_dir)
+    } else {
+        target_dir.parent()
+    };
+    let Some(max_dir) = max_dir.filter(|d| d.starts_with(chain_root)) else {
+        return layers;
+    };
+
+    let mut dirs = Vec::new();
+    let mut cur = Some(max_dir);
+    while let Some(d) = cur {
+        dirs.push(d.to_path_buf());
+        if d == chain_root {
+            break;
+        }
+        cur = d.parent();
+    }
+    dirs.reverse();
+
+    for dir in dirs {
+        if git_ignore_source(&layers, &dir, true).is_some() {
+            continue;
+        }
+        let gi_path = dir.join(".gitignore");
+        if let Some(layer) = build_git_ignore_layer(&dir, &gi_path) {
+            layers.push(layer);
+        }
+    }
+    layers
+}
+
+/// 检查 `root` 本身是否位于 `.gitignore`（含逐级子目录）或 `.git/info/exclude` 所忽略的路径下，
+/// 用于支持显式 `path="ignored_dir"` 自动穿透噪音层。
 fn root_is_gitignored(root: &Path, policy_root: &Path) -> bool {
     if !root.starts_with(policy_root) || root == policy_root {
         return false;
     }
-    let gitignore_path = policy_root.join(".gitignore");
-    if !gitignore_path.is_file() {
-        return false;
-    }
-    let mut gb = ignore::gitignore::GitignoreBuilder::new(policy_root);
-    if gb.add(&gitignore_path).is_some() {
-        return false;
-    }
-    let Ok(matcher) = gb.build() else {
+    let Some(parent) = root.parent() else {
         return false;
     };
-    let rel = root.strip_prefix(policy_root).unwrap_or(root);
-    matcher
-        .matched_path_or_any_parents(rel, root.is_dir())
-        .is_ignore()
+    let layers = collect_git_ignore_matchers(parent, policy_root, true);
+    git_ignore_source(&layers, root, root.is_dir()).is_some()
 }
 
 enum PreparedProjectWalk {
@@ -1485,21 +1613,11 @@ pub(crate) fn search_visibility_hint(
     } else {
         crate::ignore_policy::IgnorePolicy::load(root)
     };
-    // N4③：零命中提示同时检查 `.gitignore` 规则隐藏的文件，引导 `include_ignored=true`。
-    let gitignore_matcher = {
-        let base = if in_workspace { policy_root } else { root };
-        let gi_file = base.join(".gitignore");
-        if gi_file.is_file() {
-            let mut gb = ignore::gitignore::GitignoreBuilder::new(base);
-            if gb.add(&gi_file).is_none() {
-                gb.build().ok().map(|m| (base.to_path_buf(), gi_file, m))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    };
+    // N4③：零命中提示同时检查 `.git/info/exclude` 与逐级 `.gitignore`（含 `root` 下子目录），引导 `include_ignored=true`。
+    let base_gitignore_layers =
+        collect_git_ignore_matchers(root, if in_workspace { policy_root } else { root }, true);
+    let mut nested_gitignore_cache: std::collections::HashMap<PathBuf, Option<GitIgnoreLayer>> =
+        std::collections::HashMap::new();
 
     let deadline = Instant::now() + Duration::from_millis(400);
     let mut builder = WalkBuilder::new(root);
@@ -1546,27 +1664,75 @@ pub(crate) fn search_visibility_hint(
             }
             continue;
         }
-        let gitignored = gitignore_matcher.as_ref().is_some_and(|(base, _, m)| {
-            let rel = path.strip_prefix(base).unwrap_or(path);
-            m.matched_path_or_any_parents(rel, false).is_ignore()
-        });
-        if (policy.is_noise_ignored(path) || gitignored)
+        let gitignored_source = eval_git_ignore_with_nested(
+            &base_gitignore_layers,
+            &mut nested_gitignore_cache,
+            root,
+            path,
+        );
+        let noise_ignored = policy.is_noise_ignored(path);
+        if (noise_ignored || gitignored_source.is_some())
             && hint.noise.len() < 5
             && matches_noise(path)
         {
             if hint.noise_source.is_none() {
-                hint.noise_source = if policy.is_noise_ignored(path) {
+                hint.noise_source = if noise_ignored {
                     policy
                         .explain(path, crate::ignore_policy::VisibilityProfile::Search)
                         .map(|(_, source)| source)
                 } else {
-                    gitignore_matcher.as_ref().map(|(_, f, _)| f.clone())
+                    gitignored_source
                 };
             }
             hint.noise.push(path.to_path_buf());
         }
     }
     hint
+}
+
+/// 在基础忽略层之上按需缓存并叠加 `root` 之下子目录的 `.gitignore` 规则。
+fn eval_git_ignore_with_nested(
+    base_layers: &[GitIgnoreLayer],
+    nested_cache: &mut std::collections::HashMap<PathBuf, Option<GitIgnoreLayer>>,
+    root: &Path,
+    file_path: &Path,
+) -> Option<PathBuf> {
+    let Some(parent) = file_path.parent() else {
+        return git_ignore_source(base_layers, file_path, false);
+    };
+    if parent == root || !parent.starts_with(root) {
+        return git_ignore_source(base_layers, file_path, false);
+    }
+
+    let mut nested_dirs = Vec::new();
+    let mut cur = Some(parent);
+    while let Some(d) = cur {
+        if d == root {
+            break;
+        }
+        nested_dirs.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    nested_dirs.reverse();
+
+    for dir in &nested_dirs {
+        nested_cache
+            .entry(dir.clone())
+            .or_insert_with(|| build_git_ignore_layer(dir, &dir.join(".gitignore")));
+    }
+
+    let mut applied: Vec<&GitIgnoreLayer> = Vec::new();
+    for dir in &nested_dirs {
+        let Some(Some(layer)) = nested_cache.get(dir) else {
+            continue;
+        };
+        // 若某个上层规则已忽略该子目录本身，按 Git 语义不再应用其内部 `.gitignore`。
+        if git_ignore_source_with_extra(base_layers, &applied, dir, true).is_some() {
+            continue;
+        }
+        applied.push(layer);
+    }
+    git_ignore_source_with_extra(base_layers, &applied, file_path, false)
 }
 
 /// Heuristic binary sniff over the first 8 KiB: any NUL byte ⇒ binary (the `file(1)`
@@ -2344,6 +2510,157 @@ mod tests {
         );
         assert!(
             !bash.require_prior_success(r#"{"command":"echo ok","require_prior_success":true}"#)
+        );
+    }
+
+    #[test]
+    fn root_is_gitignored_supports_nested_gitignore_info_exclude_and_negation() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "local_only/\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored_glob/\nblocked_parent/\n").unwrap();
+
+        std::fs::create_dir_all(root.join("local_only")).unwrap();
+        std::fs::create_dir_all(root.join("sub/nested_cache")).unwrap();
+        std::fs::write(
+            root.join("sub/.gitignore"),
+            "nested_cache/\n!ignored_glob/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("sub/ignored_glob")).unwrap();
+        std::fs::create_dir_all(root.join("blocked_parent/keep")).unwrap();
+        std::fs::write(root.join("blocked_parent/.gitignore"), "!keep/\n").unwrap();
+
+        assert!(root_is_gitignored(&root.join("local_only"), root));
+        assert!(root_is_gitignored(&root.join("sub/nested_cache"), root));
+        assert!(
+            !root_is_gitignored(&root.join("sub/ignored_glob"), root),
+            "nested !negation must override non-parent root rule"
+        );
+        assert!(
+            root_is_gitignored(&root.join("blocked_parent/keep"), root),
+            "child .gitignore inside an ignored parent directory must not un-ignore it"
+        );
+    }
+
+    #[test]
+    fn root_is_gitignored_supports_linked_worktree_commondir_exclude() {
+        let d = tempfile::tempdir().unwrap();
+        let common_git = d.path().join("common_git");
+        let worktree_git = common_git.join("worktrees/wt1");
+        let wt = d.path().join("wt1");
+        std::fs::create_dir_all(common_git.join("info")).unwrap();
+        std::fs::create_dir_all(&worktree_git).unwrap();
+        std::fs::create_dir_all(wt.join("wt_excluded")).unwrap();
+        std::fs::write(common_git.join("info/exclude"), "wt_excluded/\n").unwrap();
+        std::fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+
+        assert!(root_is_gitignored(&wt.join("wt_excluded"), &wt));
+    }
+
+    #[test]
+    fn search_visibility_hint_detects_nested_gitignore_and_info_exclude() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "excl_dir/\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.tmp\nblocked/\n").unwrap();
+
+        std::fs::create_dir_all(root.join("excl_dir")).unwrap();
+        std::fs::write(root.join("excl_dir/a.txt"), "NEEDLE_EXCL\n").unwrap();
+
+        std::fs::create_dir_all(root.join("sub/cache")).unwrap();
+        std::fs::write(root.join("sub/.gitignore"), "cache/\n!keep.tmp\n").unwrap();
+        std::fs::write(root.join("sub/cache/b.txt"), "NEEDLE_NESTED\n").unwrap();
+        std::fs::write(root.join("sub/keep.tmp"), "NEEDLE_UNIGNORED\n").unwrap();
+
+        std::fs::create_dir_all(root.join("blocked")).unwrap();
+        std::fs::write(root.join("blocked/.gitignore"), "!child.txt\n").unwrap();
+        std::fs::write(root.join("blocked/child.txt"), "NEEDLE_BLOCKED\n").unwrap();
+
+        let h_excl = search_visibility_hint(root, root, false, |p| {
+            p.ends_with("excl_dir/a.txt") || p.ends_with(r"excl_dir\a.txt")
+        });
+        assert_eq!(h_excl.noise.len(), 1, "{:?}", h_excl.noise);
+        assert!(
+            h_excl
+                .noise_source
+                .as_ref()
+                .is_some_and(|s| s.ends_with("exclude")),
+            "{:?}",
+            h_excl.noise_source
+        );
+
+        let h_nested = search_visibility_hint(root, root, false, |p| {
+            p.ends_with("cache/b.txt") || p.ends_with(r"cache\b.txt")
+        });
+        assert_eq!(h_nested.noise.len(), 1, "{:?}", h_nested.noise);
+        assert!(
+            h_nested
+                .noise_source
+                .as_ref()
+                .is_some_and(|s| s == &root.join("sub/.gitignore")),
+            "{:?}",
+            h_nested.noise_source
+        );
+
+        let h_keep = search_visibility_hint(root, root, false, |p| p.ends_with("keep.tmp"));
+        assert!(
+            h_keep.noise.is_empty(),
+            "nested !keep.tmp must not be reported as ignored: {:?}",
+            h_keep.noise
+        );
+
+        let h_blocked = search_visibility_hint(root, root, false, |p| p.ends_with("child.txt"));
+        assert_eq!(
+            h_blocked.noise.len(),
+            1,
+            "child .gitignore inside ignored parent dir must not un-ignore file: {:?}",
+            h_blocked.noise
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_and_glob_penetrate_explicit_nested_gitignore_and_info_exclude_dirs() {
+        use jeikcode_kernel::tool::{ProgressSink, Tool, ToolContext};
+
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "excl_dir/\n").unwrap();
+        std::fs::create_dir_all(root.join("excl_dir")).unwrap();
+        std::fs::write(root.join("excl_dir/a.txt"), "TOKEN_EXCL\n").unwrap();
+        std::fs::create_dir_all(root.join("sub/cache")).unwrap();
+        std::fs::write(root.join("sub/.gitignore"), "cache/\n").unwrap();
+        std::fs::write(root.join("sub/cache/b.txt"), "TOKEN_NESTED\n").unwrap();
+
+        let ctx = ToolContext {
+            working_dir: root.to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::noop(),
+            requester: None,
+        };
+        let grep_nested = GrepTool::new()
+            .execute(r#"{"pattern":"TOKEN_NESTED","path":"sub/cache"}"#, &ctx)
+            .await;
+        assert!(
+            grep_nested.content.contains("b.txt"),
+            "explicit path into nested-gitignored dir must search: {}",
+            grep_nested.content
+        );
+        let glob_excl = GlobTool::new()
+            .execute(r#"{"pattern":"*.txt","path":"excl_dir"}"#, &ctx)
+            .await;
+        assert!(
+            glob_excl.content.contains("a.txt"),
+            "explicit path into info/exclude dir must list files: {}",
+            glob_excl.content
         );
     }
 }

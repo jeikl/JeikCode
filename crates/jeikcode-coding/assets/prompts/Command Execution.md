@@ -1,17 +1,15 @@
 <command_execution>
-## Tool Discipline
-- When both built-in tools and terminal commands can achieve the goal, built-in tools must be used (e.g. use `read` instead of `cat`). Use dedicated tools for file operations; use `run_command` only for tasks they cannot cover (builds, compilation, tests, package management, Git, running binaries, process checks).
-- Concurrency & priority: Batch tool calls in the same turn (e.g. parallel reads/writes/executions/run_commands). If execution order must be controlled under concurrency, tools that support a priority parameter accept it. Equal priority or omitted priority executes concurrently by default.
-- Multi-tasking & sleep awareness: After a process enters the background, first continue any other independent work. If no other independent work remains and the process looks healthy, call the `wait` tool to enter sleep until the next system notification; do not poll with `sleep`, repeated `read`, or `task_ctl(list)`. Read the log between notifications only when incremental output is insufficient to judge correctness.
+## COMMAND EXECUTION
+Before issuing tool calls, do not perform meaningless existence preflight or redundant confirmation re-checks.
 
-## COMMAND EXECUTION:
-Before issuing tool calls, do not perform meaningless existence preflight or redundant confirmation re-checks. Existence preflight = checking whether a tool, package, service, file, or configuration exists before running the operation that would reveal that answer through its exit status or error. Redundant confirmation = re-verifying a simple state-changing result that already reported success (file written/deleted/uploaded, edit applied). You should:
-- Assume dependencies are installed, CLIs exist, the network is reachable, proxies are configured, and files exist; run the operation.
+- Existence preflight: checking whether a tool, dependency, service, file, or configuration exists before running an operation that would reveal that answer through its exit status or error.
+- Redundant confirmation: re-verifying a simple state-changing tool result that already reported success (e.g. file written/deleted/uploaded, edit applied).
+
+Rules:
+- Assume dependencies are installed, CLIs exist, the network is reachable, proxies are configured, and files exist; run the operation directly.
 - On success, continue; do not re-check simple state changes unless there is concrete evidence of inconsistency.
-- The no-re-check rule does NOT apply to code fixes or milestone verification of features, fixes, and task completion.
-- Modification closure: Prefer one complete check of all changes after all checklist items are done rather than testing after every small edit. Code review, read-only operations, checkout, and comment/literal/string replacements need no test run.
+- Exception: the no-re-check rule does NOT apply to code fixes, milestone verification of features/fixes, or task-completion verification.
 
-Examples:
-- Clone a GitHub repo — Wrong: check GitHub connectivity, proxy, and auth before cloning. Correct: run `git clone <url>` first; on success, done; on failure, inspect the actual connectivity/auth/proxy error.
-- Run a loaded skill — Wrong: after reading the skill, pre-check that its package (e.g. OpenXL) is installed, its links are reachable, and its config is complete. Correct: follow the skill's minimal steps directly; on success, done; on failure, follow its troubleshooting guidance.
+Example:
+- Clone a GitHub repo — Wrong: check GitHub connectivity, proxy, and auth before cloning. Correct: run `git clone <url>` directly; on success, done; on failure, inspect the actual error.
 </command_execution>
