@@ -755,6 +755,83 @@ pub fn clear(root: &Path, session_id: &str) {
     let _ = std::fs::remove_file(lock_path(root, session_id));
 }
 
+/// Rewrite `session-inputs/<session_id>.jsonl` in place to replace legacy inline base64
+/// images with `blob:<sha256>` refs while recording durable `blob_refs` ownership.
+#[cfg(feature = "codeintel")]
+pub fn dehydrate_inline_images_in_file(root: &Path, session_id: &str) -> std::io::Result<bool> {
+    validate_id(session_id)?;
+    let path = path_for(root, session_id);
+    let Ok(preview) = std::fs::read(&path) else {
+        return Ok(false);
+    };
+    if !preview.windows(9).any(|w| w == b"\"images\":") {
+        return Ok(false);
+    }
+    let _guard = lock();
+    with_file_lock(root, session_id, || {
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        let mut rows = Vec::new();
+        let mut changed = false;
+        for line in bytes.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<SessionInput>(line) else {
+                return Ok(false);
+            };
+            let needs_dehydrate = row
+                .images
+                .iter()
+                .any(|img| !img.data.is_empty() && !img.data.starts_with("blob:"));
+            if needs_dehydrate {
+                changed = true;
+            }
+            rows.push(row);
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let mut out = Vec::with_capacity(bytes.len().min(512 * 1024));
+        for row in &rows {
+            let owned = dehydrate_input_for_disk(root, row);
+            serde_json::to_writer(&mut out, owned.as_ref().unwrap_or(row))
+                .map_err(std::io::Error::other)?;
+            out.push(b'\n');
+        }
+        static MIGRATE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = MIGRATE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("inputs.jsonl");
+        let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&out)?;
+            file.sync_all()?;
+        }
+        #[cfg(windows)]
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let res = std::fs::rename(&tmp, &path);
+            if res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            res?;
+        }
+        #[cfg(not(windows))]
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        forget_seq(root, session_id);
+        Ok(true)
+    })
+}
+
 /// Rewrite the log with the latest row per id, keeping every unresolved row
 /// (`admitted` / `submitted`) and the most recent completed rows. Returns how
 /// many physical lines were dropped.

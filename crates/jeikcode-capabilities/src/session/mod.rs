@@ -31,6 +31,8 @@ pub mod eval_trace;
 pub mod inputs;
 pub mod instructions;
 pub mod legacy_cleanup;
+#[cfg(feature = "codeintel")]
+pub mod legacy_migrate;
 pub mod manager;
 mod model_switch_log;
 mod mtime_file;
@@ -76,6 +78,11 @@ pub use legacy_cleanup::{
     is_cleanup_due, run_cleanup_with_grace, run_post_upgrade_cleanup_if_due,
     spawn_post_upgrade_cleanup, LegacyCleanupReport, LegacyCleanupState, RetiredEntry, RetiredKind,
     LEGACY_CLEANUP_SCHEMA_VERSION, RETIRED_HOME_ENTRIES,
+};
+#[cfg(feature = "codeintel")]
+pub use legacy_migrate::{
+    run_legacy_data_migration, spawn_legacy_data_migration, LegacyMigrationReport,
+    LEGACY_MIGRATE_SCHEMA_VERSION,
 };
 pub use manager::{
     aggregate_session_cost, is_auxiliary_session_artifact, strip_session_suffix,

@@ -2798,10 +2798,15 @@ fn redirect_stderr_to_log_file() {
     if std::fs::create_dir_all(&home).is_err() {
         return;
     }
+    let stderr_path = home.join("stderr.log");
+    // Cap stderr.log at 5 MiB with one `.old` backup so noisy child libs never grow unboundedly.
+    if std::fs::metadata(&stderr_path).is_ok_and(|m| m.len() >= 5 * 1024 * 1024) {
+        let _ = std::fs::rename(&stderr_path, home.join("stderr.log.old"));
+    }
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(home.join("stderr.log"))
+        .open(&stderr_path)
     else {
         return;
     };

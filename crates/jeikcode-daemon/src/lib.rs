@@ -13064,10 +13064,18 @@ fn estimate_display_cache_bytes(
     mem.max(rev.total_bytes())
 }
 
+static DISPLAY_CACHE_ACCESS_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_display_cache_access_seq() -> u64 {
+    DISPLAY_CACHE_ACCESS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct DisplayLogCacheEntry {
     key: String,
     rev: jeikcode_capabilities::session::DisplayRevision,
     mem_bytes: u64,
+    last_access_seq: u64,
     meta: jeikcode_capabilities::session::DisplayMeta,
     records: Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 }
@@ -13096,10 +13104,11 @@ impl DisplayLogCache {
         jeikcode_capabilities::session::DisplayMeta,
         Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
     )> {
-        let entry = self.entries.get(key)?;
+        let entry = self.entries.get_mut(key)?;
         if entry.rev != rev {
             return None;
         }
+        entry.last_access_seq = next_display_cache_access_seq();
         let meta = entry.meta.clone();
         let records = entry.records.clone();
         self.order.retain(|item| item != key);
@@ -13110,6 +13119,9 @@ impl DisplayLogCache {
     fn insert(&mut self, mut entry: DisplayLogCacheEntry) {
         if entry.mem_bytes == 0 {
             entry.mem_bytes = estimate_display_cache_bytes(entry.rev, &entry.records);
+        }
+        if entry.last_access_seq == 0 {
+            entry.last_access_seq = next_display_cache_access_seq();
         }
         let key = entry.key.clone();
         let bytes = entry.mem_bytes;
@@ -13144,6 +13156,22 @@ impl DisplayLogCache {
                 }
             }
         }
+    }
+
+    fn evict_oldest_one(&mut self) -> Option<u64> {
+        let oldest = self.order.pop_front()?;
+        let evicted = self.entries.remove(&oldest)?;
+        let evicted_bytes = evicted.mem_bytes;
+        self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        if self.track_global {
+            sub_global_display_bytes(evicted_bytes);
+        }
+        Some(evicted_bytes)
+    }
+
+    fn oldest_access_seq(&self) -> Option<u64> {
+        let oldest = self.order.front()?;
+        self.entries.get(oldest).map(|e| e.last_access_seq)
     }
 
     fn invalidate_session(&mut self, session_id: &str) {
@@ -13191,15 +13219,54 @@ fn display_log_cache() -> &'static std::sync::Mutex<DisplayLogCache> {
     CACHE.get_or_init(|| std::sync::Mutex::new(DisplayLogCache::default()))
 }
 
-fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCache> {
+fn display_log_cache_shards() -> &'static Vec<std::sync::Mutex<DisplayLogCache>> {
     static SHARDS: std::sync::OnceLock<Vec<std::sync::Mutex<DisplayLogCache>>> =
         std::sync::OnceLock::new();
-    let shards = SHARDS.get_or_init(|| {
+    SHARDS.get_or_init(|| {
         (0..DISPLAY_CACHE_SHARDS)
             .map(|_| std::sync::Mutex::new(DisplayLogCache::sharded()))
             .collect()
-    });
-    &shards[display_cache_shard_idx(id)]
+    })
+}
+
+fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCache> {
+    &display_log_cache_shards()[display_cache_shard_idx(id)]
+}
+
+/// Evict globally oldest entries across all shards after releasing the inserting shard lock
+/// so one heavy shard never monopolizes the 128 MiB budget and no two shard locks overlap.
+fn evict_global_display_cache_overflow(exclude_idx: usize) {
+    let shards = display_log_cache_shards();
+    for _ in 0..(DISPLAY_CACHE_SHARDS * MAX_CACHED_DISPLAY_ENTRIES) {
+        if GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+            <= MAX_CACHED_DISPLAY_TOTAL_BYTES
+        {
+            break;
+        }
+        let mut victim: Option<(usize, u64)> = None;
+        for (idx, shard) in shards.iter().enumerate() {
+            if let Ok(guard) = shard.try_lock() {
+                if let Some(seq) = guard.oldest_access_seq() {
+                    if victim.map_or(true, |(_, best)| seq < best) {
+                        victim = Some((idx, seq));
+                    }
+                }
+            }
+        }
+        let Some((victim_idx, _)) = victim.or(Some((exclude_idx, 0))) else {
+            break;
+        };
+        let evicted = shards[victim_idx]
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.evict_oldest_one());
+        if evicted.is_none() && victim_idx == exclude_idx {
+            break;
+        }
+        if evicted.is_none() {
+            continue;
+        }
+    }
 }
 
 /// 只读探测 `DisplayLogCache` 命中（先查内存分片再校验 opaque revision，冷未命中零磁盘 stat）。
@@ -13269,14 +13336,21 @@ fn read_display_with_cache(
     let (meta, records) = manager.read_display_all(id).ok().flatten()?;
     let records = Arc::new(records);
     let mem_bytes = estimate_display_cache_bytes(rev, &records);
+    let shard_idx = display_cache_shard_idx(id);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(DisplayLogCacheEntry {
             key,
             rev,
             mem_bytes,
+            last_access_seq: next_display_cache_access_seq(),
             meta: meta.clone(),
             records: records.clone(),
         });
+    }
+    if GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+        > MAX_CACHED_DISPLAY_TOTAL_BYTES
+    {
+        evict_global_display_cache_overflow(shard_idx);
     }
     Some((meta, records))
 }
@@ -16273,6 +16347,57 @@ async fn get_session_inputs(
     }))
 }
 
+fn mark_session_telemetry_rewound(
+    sessions_root: &std::path::Path,
+    session_id: &str,
+    from_turn_id: u64,
+) {
+    let tpath = jeikcode_capabilities::session::default_telemetry_db_path_for(sessions_root);
+    if tpath.exists() {
+        if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_shared(tpath) {
+            db.mark_rewound(session_id, from_turn_id);
+        }
+    }
+}
+
+/// Acquire a cross-process `SessionLease` when no idle embedded runtime in this process
+/// already owns the session; fail closed with 409 if another runtime or process is active.
+fn acquire_mutation_lease_if_unowned(
+    manager: &NativeSessionManager,
+    id: &str,
+) -> Result<Option<jeikcode_capabilities::session::SessionLease>, axum::response::Response> {
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    if reg.lookup(id).is_some() {
+        if reg.activity(id).as_ref().is_some_and(|a| a.is_busy()) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "session turn is still running; retry shortly",
+                })),
+            )
+                .into_response());
+        }
+        return Ok(None);
+    }
+    match manager.acquire_lease(id) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(SessionStoreError::SessionInUse { .. }) => Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session is busy in another process; retry shortly",
+            })),
+        )
+            .into_response()),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+        )
+            .into_response()),
+    }
+}
+
 /// PATCH /projects/:hash/sessions/:id/messages/:index - Mutate message in place
 async fn patch_session_message(
     State(state): State<AppState>,
@@ -16353,6 +16478,10 @@ async fn patch_session_message(
                 }
             };
 
+        let _mutation_lease = match acquire_mutation_lease_if_unowned(&manager, &id_bg) {
+            Ok(lease) => lease,
+            Err(resp) => return PatchOutcome::Early(resp),
+        };
         let target_idx = resolve_target_message_index(
             &snapshot.messages,
             index,
@@ -16404,6 +16533,7 @@ async fn patch_session_message(
                 .collect();
         }
         let truncate_after = req.truncate_after.unwrap_or(false);
+        let prev_turn_counter = snapshot.turn_counter;
         let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
         if truncate_after {
             let keep_count = real_index + 1;
@@ -16443,9 +16573,16 @@ async fn patch_session_message(
                 &id_bg,
                 &surviving_ids,
             );
-            jeikcode_capabilities::session::partial::clear_global(&id_bg);
-            jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+            if snapshot.turn_counter < prev_turn_counter {
+                mark_session_telemetry_rewound(
+                    manager.root(),
+                    &id_bg,
+                    snapshot.turn_counter.saturating_add(1),
+                );
+            }
         }
+        jeikcode_capabilities::session::partial::clear_global(&id_bg);
+        jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
         if let Err(error) = manager.write_meta(&meta) {
             tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after patch");
         }
@@ -16669,6 +16806,10 @@ async fn delete_session_message(
                 }
             };
 
+        let _mutation_lease = match acquire_mutation_lease_if_unowned(&manager, &id_bg) {
+            Ok(lease) => lease,
+            Err(resp) => return DeleteOutcome::Early(resp),
+        };
         let target_idx = resolve_target_message_index(
             &snapshot.messages,
             index,
@@ -16724,6 +16865,7 @@ async fn delete_session_message(
             snapshot.messages.remove(real_index);
         }
 
+        let prev_turn_counter = snapshot.turn_counter;
         let removed_count = before_len.saturating_sub(snapshot.messages.len());
         let derived_turns = prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
         let (turn_c, req_c) =
@@ -16758,6 +16900,13 @@ async fn delete_session_message(
         );
         jeikcode_capabilities::session::partial::clear_global(&id_bg);
         jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        if snapshot.turn_counter < prev_turn_counter {
+            mark_session_telemetry_rewound(
+                manager.root(),
+                &id_bg,
+                snapshot.turn_counter.saturating_add(1),
+            );
+        }
         if let Err(error) = manager.write_meta(&meta) {
             tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after delete");
         }
@@ -16940,6 +17089,10 @@ async fn truncate_session(
                 }
             };
 
+        let _mutation_lease = match acquire_mutation_lease_if_unowned(&manager, &id_bg) {
+            Ok(lease) => lease,
+            Err(resp) => return TruncateOutcome::Early(resp),
+        };
         let target_idx = resolve_target_message_index(
             &snapshot.messages,
             req.target_index,
@@ -16988,6 +17141,7 @@ async fn truncate_session(
         };
 
         let _ = real_index;
+        let prev_turn_counter = snapshot.turn_counter;
         snapshot.messages.truncate(keep_count);
         let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
         let (turn_c, req_c) =
@@ -17022,6 +17176,13 @@ async fn truncate_session(
         );
         jeikcode_capabilities::session::partial::clear_global(&id_bg);
         jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        if snapshot.turn_counter < prev_turn_counter {
+            mark_session_telemetry_rewound(
+                manager.root(),
+                &id_bg,
+                snapshot.turn_counter.saturating_add(1),
+            );
+        }
         if let Err(error) = manager.write_meta(&meta) {
             tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after truncate");
         }
@@ -32875,6 +33036,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         Config::config_dir(),
         env!("CARGO_PKG_VERSION"),
     );
+    jeikcode_capabilities::session::spawn_legacy_data_migration(Config::config_dir());
     // Explicitly start the legacy `.artifacts/` watchdog inside the Tokio runtime so
     // pre-Stage-3 artifact dirs keep draining even though new writes go to `data/blobs/`.
     let _ = jeikcode_capabilities::tools::artifact_watchdog::ArtifactWatchdog::global();
@@ -41282,6 +41444,7 @@ mod v4_coverage_tests {
                 key: format!("k-{index}"),
                 rev,
                 mem_bytes: 0,
+                last_access_seq: 0,
                 meta: Default::default(),
                 records: std::sync::Arc::new(Vec::new()),
             });

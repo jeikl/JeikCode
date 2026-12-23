@@ -19,6 +19,8 @@ use crate::AppState;
 
 /// 最大并发自动审查任务数，防止海啸审查耗尽守护进程与模型资源
 const MAX_CONCURRENT_REVIEWS: usize = 2;
+const MAX_PR_HEAD_SHAS_PER_REPO: usize = 512;
+const STALE_REPO_TTL_SECS: u64 = 90 * 24 * 3600;
 
 static REVIEW_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
@@ -83,12 +85,33 @@ fn load_poll_state_from_disk() -> GitPollStateStore {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
+fn prune_poll_state(store: &mut GitPollStateStore, now_secs: u64) {
+    store.repos.retain(|_, repo| {
+        if repo.last_polled_at == 0 {
+            return true;
+        }
+        now_secs.saturating_sub(repo.last_polled_at) < STALE_REPO_TTL_SECS
+    });
+    for repo in store.repos.values_mut() {
+        if repo.pr_head_shas.len() > MAX_PR_HEAD_SHAS_PER_REPO {
+            let mut keys: Vec<u64> = repo.pr_head_shas.keys().copied().collect();
+            keys.sort_unstable();
+            let drop_count = keys.len() - MAX_PR_HEAD_SHAS_PER_REPO;
+            for key in keys.into_iter().take(drop_count) {
+                repo.pr_head_shas.remove(&key);
+            }
+        }
+    }
+}
+
 fn save_poll_state_to_disk(store: &GitPollStateStore) {
     let path = poll_state_file_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(store) {
+    let mut snapshot = store.clone();
+    prune_poll_state(&mut snapshot, current_epoch_secs());
+    if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
         let tmp = path.with_file_name(format!(".git-poll-state.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, bytes).is_ok() {
             #[cfg(windows)]

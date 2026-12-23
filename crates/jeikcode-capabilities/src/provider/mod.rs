@@ -135,6 +135,33 @@ pub(crate) fn wire_dump_request(model: &str, body: &Value) {
     wire_dump_to(&crate::paths::config_dir().join("wire-dump"), model, body);
 }
 
+const MAX_WIRE_DUMP_FILES: usize = 200;
+
+fn prune_wire_dump_dir(dir: &std::path::Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = files.len() - max_files;
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// The pure writer behind [`wire_dump_request`] — `dir`-injected so it's testable without
 /// mutating the process-global `$JEIKCODE_HOME`/`$JEIKCODE_WIRE_DUMP`. Best-effort.
 fn wire_dump_to(dir: &std::path::Path, model: &str, body: &Value) {
@@ -159,6 +186,9 @@ fn wire_dump_to(dir: &std::path::Path, model: &str, body: &Value) {
     let path = dir.join(format!("{seq:06}-{ts}-{safe_model}.req.json"));
     if let Ok(s) = serde_json::to_string_pretty(body) {
         let _ = std::fs::write(&path, s);
+    }
+    if seq % 32 == 0 {
+        prune_wire_dump_dir(dir, MAX_WIRE_DUMP_FILES);
     }
 }
 

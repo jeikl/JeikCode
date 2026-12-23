@@ -2486,6 +2486,65 @@ impl SessionManager {
 
     /// Drop the display log + meta so the next read rebuilds from the snapshot.
     /// Compaction must NEVER call this; explicit mutations/deletes do.
+    /// Rewrite a single session's `.display.jsonl` in place to replace legacy inline base64
+    /// images with `blob:<sha256>` refs and rebuild `.display.idx.jsonl` byte offsets atomically.
+    ///
+    /// Callers must hold the session lease (or guarantee the session is idle).
+    #[cfg(feature = "codeintel")]
+    pub fn dehydrate_display_images_on_disk(&self, id: &str) -> SessionResult<bool> {
+        super::manager::validate_session_id(id)?;
+        let path = self.display_path(id)?;
+        let Ok(raw) = std::fs::read(&path) else {
+            return Ok(false);
+        };
+        if raw.len() > MAX_DISPLAY_READ_BYTES || !raw.windows(9).any(|w| w == b"\"images\":") {
+            return Ok(false);
+        }
+        self.with_display_lock(id, || {
+            let Ok(bytes) =
+                self.read_bytes_bounded(&path, "display log", MAX_DISPLAY_READ_BYTES)
+            else {
+                return Ok(false);
+            };
+            let mut records = Vec::new();
+            let mut changed = false;
+            for line in bytes.split(|byte| *byte == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(mut record) = serde_json::from_slice::<DisplayRecord>(line) else {
+                    // Leave logs with torn/corrupt lines untouched so normal recovery handles them.
+                    return Ok(false);
+                };
+                let needs_dehydrate = record.images.iter().any(|img| {
+                    !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:")
+                });
+                if needs_dehydrate {
+                    dehydrate_record_images(&self.root, &mut record);
+                    changed = true;
+                }
+                records.push(record);
+            }
+            if !changed {
+                return Ok(false);
+            }
+            let mut out = Vec::with_capacity(bytes.len().min(1024 * 1024));
+            for record in &records {
+                serde_json::to_writer(&mut out, record).map_err(|error| {
+                    SessionStoreError::Corrupt {
+                        kind: "display record",
+                        message: error.to_string(),
+                    }
+                })?;
+                out.push(b'\n');
+            }
+            self.write_bytes_atomic(&path, &out, "display log", MAX_DISPLAY_BYTES)?;
+            let idx_rows = index_rows_for_bytes(&out);
+            self.write_display_index(id, &idx_rows)?;
+            Ok(true)
+        })
+    }
+
     pub fn invalidate_display(&self, id: &str) -> SessionResult<()> {
         self.with_display_lock(id, || self.invalidate_display_unlocked(id))
     }
