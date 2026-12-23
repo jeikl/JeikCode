@@ -37,6 +37,7 @@ import type { PendingChatSearchJump } from './lib/canvasSearch';
 // 设置类弹窗体积小且高频直达，静态导入可彻底消除首次冷启动点击左下角齿轮时的 Suspense 骨架切换闪动。
 import { ThemeDialog, LanguageDialog, ModelConfigDialog } from './components/SettingsDialogs';
 import { SystemSettingsDialog } from './components/SystemSettingsDialog';
+import { LegacyMigrationModal } from './components/LegacyMigrationModal';
 const OnboardingWizard = lazy(() => import('./components/OnboardingWizard').then((m) => ({ default: m.OnboardingWizard })));
 const UpdateDialog = lazy(() => import('./components/UpdateDialog').then((m) => ({ default: m.UpdateDialog })));
 const ConfigSyncModal = lazy(() => import('./components/ConfigSyncModal').then((m) => ({ default: m.ConfigSyncModal })));
@@ -93,6 +94,8 @@ import {
   checkUpdate,
   checkNotifications,
   getNotificationState,
+  getStorageStatus,
+  type StorageStatusSnapshot,
   markNotificationRead,
   claimNotificationAutoPopup,
   fetchUpgradeDiffs,
@@ -532,6 +535,10 @@ export function App() {
   const [notificationState, setNotificationState] = useState<NotificationStateResponse | null>(null);
   const [notificationDialogOpen, setNotificationDialogOpen] = useState(false);
   const notificationAutoClaimedRef = useRef<Set<string>>(new Set());
+  // Stage 5D: legacy-to-SQLite migration prompt state (delayed 3.5s, suppressed behind update dialog).
+  const [storageStatus, setStorageStatus] = useState<StorageStatusSnapshot | null>(null);
+  const [showMigrationModal, setShowMigrationModal] = useState(false);
+  const migrationProbedRef = useRef(false);
   const openOnboardingIfNeededAfterDiffSync = useCallback(() => {
     if (onboardingDone() || onboardingHandledRef.current) return;
     getModels()
@@ -1327,7 +1334,7 @@ export function App() {
     if (!latest.unread || !latest.body_ready) return;
     if (notificationDialogOpen) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (showUpdateDialog || showOnboarding || (configDiffs && configDiffs.length > 0)) return;
+    if (showUpdateDialog || showOnboarding || showMigrationModal || (configDiffs && configDiffs.length > 0)) return;
     if (settingsSection || headerDialog) return;
     if (notificationAutoClaimedRef.current.has(latest.id)) return;
     const timer = window.setTimeout(() => {
@@ -1350,10 +1357,41 @@ export function App() {
     notificationDialogOpen,
     showUpdateDialog,
     showOnboarding,
+    showMigrationModal,
     configDiffs,
     settingsSection,
     headerDialog,
     acknowledgeNotification,
+  ]);
+
+  useEffect(() => {
+    if (migrationProbedRef.current) return;
+    if (showUpdateDialog || showOnboarding || notificationDialogOpen) return;
+    if (configDiffs && configDiffs.length > 0) return;
+    if (settingsSection || headerDialog) return;
+    const timer = window.setTimeout(() => {
+      if (migrationProbedRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      migrationProbedRef.current = true;
+      getStorageStatus()
+        .then((snap) => {
+          setStorageStatus(snap);
+          if (snap.mode === 'legacy' && !snap.dismissed && snap.legacy_session_count > 0) {
+            setShowMigrationModal(true);
+          }
+        })
+        .catch(() => {
+          /* older daemon without Stage 5C routes */
+        });
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [
+    showUpdateDialog,
+    showOnboarding,
+    notificationDialogOpen,
+    configDiffs,
+    settingsSection,
+    headerDialog,
   ]);
 
   // 把当前 session id（取前 8 位）同步进 URL，刷新后可恢复。
@@ -2432,6 +2470,7 @@ export function App() {
           initialTab="models"
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2440,6 +2479,7 @@ export function App() {
           initialTab="context"
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2447,6 +2487,7 @@ export function App() {
         <SystemSettingsDialog
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2456,6 +2497,7 @@ export function App() {
           focusSection="agent_mode"
           projects={sidebarProjectsList}
           currentCwd={cwd}
+          onStorageChanged={() => setSessionListVersion((v) => v + 1)}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2487,6 +2529,18 @@ export function App() {
             onUpdateInfoChange={(newInfo) => setUpdateInfo(newInfo)}
           />
         </LazyBoundary>
+      )}
+      {showMigrationModal && storageStatus && !showUpdateDialog && (
+        <LegacyMigrationModal
+          mode="auto"
+          initialStatus={storageStatus}
+          onClose={() => setShowMigrationModal(false)}
+          onCompleted={(next) => {
+            setStorageStatus(next);
+            setShowMigrationModal(false);
+            setSessionListVersion((v) => v + 1);
+          }}
+        />
       )}
       {notificationDialogOpen && (
         <AnnouncementDialog

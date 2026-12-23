@@ -47,6 +47,7 @@ import { ProcessesSettingsPane } from './ProcessesSettingsPane';
 import { PromptsSettingsPane } from './PromptsSettingsPane';
 import { SettingsNumberInput, SettingsToggleSwitch } from './SettingsControls';
 import { ShortcutRecorder } from './ShortcutRecorder';
+import { StorageEngineCard } from './StorageEngineCard';
 import { TerminalCheckCard } from './TerminalCheckCard';
 
 interface SystemSettingsDialogProps {
@@ -55,6 +56,7 @@ interface SystemSettingsDialogProps {
   focusSection?: 'agent_mode';
   projects?: ProjectInfo[];
   currentCwd?: string;
+  onStorageChanged?: () => void;
 }
 
 type TabKey = SystemSettingsTabKey;
@@ -184,6 +186,7 @@ export function SystemSettingsDialog({
   focusSection,
   projects: propProjects,
   currentCwd = '',
+  onStorageChanged,
 }: SystemSettingsDialogProps) {
   const {
     t,
@@ -1192,6 +1195,7 @@ export function SystemSettingsDialog({
                     </div>
                   </div>
                 </div>
+                <StorageEngineCard onStorageChanged={onStorageChanged} />
               </div>
             )}
 

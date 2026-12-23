@@ -5664,6 +5664,105 @@ export async function setNotificationAutoPopup(
   return readApiJson<{ auto_popup_enabled: boolean }>(resp);
 }
 
+// --- Stage 5: Content-addressed blobs & SQLite session storage migration ---
+
+export function blobUrl(sha256: string): string {
+  return `/api/blobs/${encodeURIComponent(sha256)}`;
+}
+
+export interface StorageMigrationProgress {
+  phase: string;
+  percent: number;
+  message: string;
+  error?: string | null;
+  busy: boolean;
+  reset_client_cache: boolean;
+}
+
+export interface StorageStatusSnapshot {
+  mode: 'legacy' | 'sqlite';
+  shard_count: number;
+  legacy_session_count: number;
+  legacy_total_bytes: number;
+  estimated_seconds_min: number;
+  estimated_seconds_max: number;
+  dismissed: boolean;
+  archive_file: string | null;
+  archive_bytes: number;
+  migrated_at_ms: number | null;
+  progress: StorageMigrationProgress;
+}
+
+export class StorageApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'StorageApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function throwStorageError(resp: Response, fallback: string): Promise<never> {
+  let msg = `${fallback}: ${resp.status}`;
+  let code: string | undefined;
+  try {
+    const body = (await resp.json()) as { error?: string; code?: string };
+    if (body?.error) msg = body.error;
+    if (body?.code) code = body.code;
+  } catch {
+    /* ignore non-JSON body */
+  }
+  throw new StorageApiError(msg, resp.status, code);
+}
+
+export async function getStorageStatus(): Promise<StorageStatusSnapshot> {
+  const resp = await apiFetch('/api/system/storage-status', { headers: authHeaders() });
+  if (!resp.ok) return throwStorageError(resp, 'storage status failed');
+  return resp.json() as Promise<StorageStatusSnapshot>;
+}
+
+export async function startStorageMigration(): Promise<{ started: boolean }> {
+  const resp = await apiFetch('/api/system/storage-migrate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'storage migration failed');
+  return resp.json() as Promise<{ started: boolean }>;
+}
+
+export async function startStorageRollback(): Promise<{
+  rolledBack: boolean;
+  resetClientCache: boolean;
+}> {
+  const resp = await apiFetch('/api/system/storage-rollback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'storage rollback failed');
+  return resp.json() as Promise<{ rolledBack: boolean; resetClientCache: boolean }>;
+}
+
+export async function dismissStorageMigration(): Promise<{ dismissed: boolean }> {
+  const resp = await apiFetch('/api/system/storage-dismiss', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'dismiss storage migration failed');
+  return resp.json() as Promise<{ dismissed: boolean }>;
+}
+
+export async function cleanStorageArchives(): Promise<{ freedBytes: number }> {
+  const resp = await apiFetch('/api/system/storage-archive-clean', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+  });
+  if (!resp.ok) return throwStorageError(resp, 'clean storage archives failed');
+  return resp.json() as Promise<{ freedBytes: number }>;
+}
+
 export async function checkNotifications(locale?: string): Promise<NotificationStateResponse> {
   const qs = locale ? `?locale=${encodeURIComponent(locale)}` : '';
   const resp = await apiFetch(`/api/notifications/check${qs}`, {

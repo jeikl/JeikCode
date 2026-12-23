@@ -29794,3 +29794,216 @@ input.task-log-input-field {
     rgba(251, 191, 36, 0.16);
   box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.12), 0 2px 8px rgba(0, 0, 0, 0.32);
 }
+
+/* Stage 5D: Session Storage Engine card & Legacy-to-SQLite Migration Modal */
+.storage-engine-card {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.storage-engine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.storage-engine-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--app-primary-foreground);
+}
+.storage-engine-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--app-border);
+  color: var(--app-secondary-foreground);
+  background: var(--app-secondary-background);
+}
+.storage-engine-badge.is-sqlite {
+  color: var(--app-success-foreground);
+  border-color: color-mix(in srgb, var(--app-success-foreground) 35%, transparent);
+  background: color-mix(in srgb, var(--app-success-foreground) 12%, transparent);
+}
+.storage-engine-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.storage-engine-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.storage-engine-value {
+  font-size: 12px;
+  color: var(--app-primary-foreground);
+  font-family: var(--app-monospace-font-family);
+}
+.storage-engine-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.storage-engine-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.storage-mig-modal-card {
+  max-width: 480px;
+  width: min(480px, calc(100vw - 32px));
+}
+.storage-mig-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.storage-mig-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.storage-mig-subtitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--app-secondary-foreground);
+}
+.storage-mig-summary-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--app-border);
+  border-radius: var(--corner-radius-medium);
+  overflow: hidden;
+}
+.storage-mig-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--app-border);
+}
+.storage-mig-summary-row:last-child {
+  border-bottom: none;
+}
+.storage-mig-row-label {
+  color: var(--app-secondary-foreground);
+  white-space: nowrap;
+}
+.storage-mig-row-val {
+  color: var(--app-primary-foreground);
+  font-weight: 500;
+  text-align: right;
+}
+.storage-mig-safe-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--app-success-foreground);
+}
+.storage-mig-dismiss-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--app-secondary-foreground);
+  cursor: pointer;
+}
+.storage-mig-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.storage-mig-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--app-primary-foreground);
+}
+.storage-mig-percent {
+  font-family: var(--app-monospace-font-family);
+  font-weight: 600;
+}
+.storage-mig-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--app-input-secondary-background);
+  overflow: hidden;
+}
+.storage-mig-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--app-brand);
+  transition: width 0.25s ease;
+}
+.storage-mig-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  font-size: 12px;
+}
+.storage-mig-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--app-secondary-foreground);
+}
+.storage-mig-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--app-disabled-foreground);
+}
+.storage-mig-step.is-active {
+  color: var(--app-primary-foreground);
+  font-weight: 600;
+}
+.storage-mig-step.is-active .storage-mig-step-dot {
+  background: var(--app-brand);
+}
+.storage-mig-step.is-done {
+  color: var(--app-success-foreground);
+}
+.storage-mig-step.is-done .storage-mig-step-dot {
+  background: var(--app-success-foreground);
+}
+.storage-mig-result {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--corner-radius-medium);
+  border: 1px solid var(--app-border);
+}
+.storage-mig-result.is-success {
+  color: var(--app-success-foreground);
+  border-color: color-mix(in srgb, var(--app-success-foreground) 35%, transparent);
+  background: color-mix(in srgb, var(--app-success-foreground) 10%, transparent);
+}
+.storage-mig-result.is-error {
+  color: var(--app-error-foreground);
+  border-color: color-mix(in srgb, var(--app-error-foreground) 35%, transparent);
+  background: color-mix(in srgb, var(--app-error-foreground) 10%, transparent);
+}
+.storage-mig-result-text strong {
+  display: block;
+  font-size: 13.5px;
+  margin-bottom: 4px;
+}
+.storage-mig-result-text p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--app-primary-foreground);
+}

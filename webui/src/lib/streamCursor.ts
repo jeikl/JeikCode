@@ -132,6 +132,24 @@ export function clearStreamCursor(
   }
 }
 
+/** Clear every stored stream cursor in the current tab (used on storage engine switch or rollback). */
+export function clearAllStreamCursors(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    const store = window.sessionStorage;
+    const keys: string[] = [];
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (key && key.startsWith(CURSOR_PREFIX)) keys.push(key);
+    }
+    for (const key of keys) {
+      store.removeItem(key);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * 决定这次连接带什么游标：
  * - 有游标 → 带上它（只补之后的帧，收到的全是新的）
