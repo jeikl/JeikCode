@@ -1341,8 +1341,39 @@ impl SessionManager {
         self.write_bytes_atomic(&path, &bytes, "display index", MAX_DISPLAY_BYTES)
     }
 
+    fn read_display_meta(&self, id: &str) -> SessionResult<Option<DisplayMeta>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(self.root())
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| super::manager::SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source: e,
+                })?;
+            let Some(bytes) = store
+                .load_session_doc(id, "display_meta")
+                .map_err(|e| super::manager::SessionStoreError::Io {
+                    path: data_dir,
+                    source: e,
+                })?
+            else {
+                return Ok(None);
+            };
+            super::manager::ensure_size("display meta", bytes.len(), MAX_DISPLAY_META_BYTES)?;
+            let meta = serde_json::from_slice::<DisplayMeta>(&bytes).map_err(|error| {
+                SessionStoreError::Corrupt {
+                    kind: "display meta",
+                    message: error.to_string(),
+                }
+            })?;
+            return Ok(Some(meta));
+        }
+        read_display_meta_file(&self.display_meta_path(id)?)
+    }
+
     fn read_display_index(&self, id: &str) -> SessionResult<Option<Vec<DisplayIndexRow>>> {
-        let Some(meta) = read_display_meta_file(&self.display_meta_path(id)?)? else {
+        let Some(meta) = self.read_display_meta(id)? else {
             return Ok(None);
         };
         if !meta.complete || meta.v != DISPLAY_VERSION {
@@ -1441,8 +1472,7 @@ impl SessionManager {
     /// 懒升级：将完整落盘的 v4 日志原地归一化升级为 v5（不丢失历史消息与图片），
     /// 并把未带锚点的旧通知挂到所属 turn 末尾。
     fn ensure_v5_display_unlocked(&self, id: &str) -> SessionResult<()> {
-        let meta_path = self.display_meta_path(id)?;
-        let Some(meta) = read_display_meta_file(&meta_path)? else {
+        let Some(meta) = self.read_display_meta(id)? else {
             return Ok(());
         };
         if !meta.complete || !matches!(meta.v, 2 | 3 | 4) {
@@ -1498,8 +1528,7 @@ impl SessionManager {
         }
         self.with_display_lock(id, || {
             self.ensure_v5_display_unlocked(id)?;
-            let meta_path = self.display_meta_path(id)?;
-            let mut meta = match read_display_meta_file(&meta_path)? {
+            let mut meta = match self.read_display_meta(id)? {
                 Some(meta) => meta,
                 None => {
                     if turn_id != 1 {
@@ -1586,8 +1615,7 @@ impl SessionManager {
             return Ok(());
         }
         self.ensure_v5_display_unlocked(id)?;
-        let meta_path = self.display_meta_path(id)?;
-        let mut meta = match read_display_meta_file(&meta_path)? {
+        let mut meta = match self.read_display_meta(id)? {
             Some(meta) => meta,
             None => {
                 if turn_id != 1 {
@@ -1773,8 +1801,7 @@ impl SessionManager {
     ) -> SessionResult<Option<DisplayRecord>> {
         self.with_display_lock(id, || {
             self.ensure_v5_display_unlocked(id)?;
-            let meta_path = self.display_meta_path(id)?;
-            let mut meta = match read_display_meta_file(&meta_path)? {
+            let mut meta = match self.read_display_meta(id)? {
                 Some(meta) => meta,
                 None => {
                     if self.has_prior_persisted_turns(id) {
@@ -1934,8 +1961,7 @@ impl SessionManager {
 
         self.with_display_lock(id, || {
             self.ensure_v5_display_unlocked(id)?;
-            let meta_path = self.display_meta_path(id)?;
-            let mut meta = match read_display_meta_file(&meta_path)? {
+            let mut meta = match self.read_display_meta(id)? {
                 Some(meta) => meta,
                 // 若 `.display.meta.json` 尚未建立且磁盘上无既有轮次（例如全新会话首张通知），
                 // 按完备初始元数据落盘；若已有历史轮次却丢失了展示元数据，必须拒绝新建半截账本以免吃掉早期历史。
@@ -2385,8 +2411,7 @@ impl SessionManager {
 
     /// 读取并校验已完整落盘的展示元信息；未完成或版本不兼容时返回 `None`。
     pub fn read_complete_display_meta(&self, id: &str) -> SessionResult<Option<DisplayMeta>> {
-        let meta_path = self.display_meta_path(id)?;
-        let Some(meta) = read_display_meta_file(&meta_path)? else {
+        let Some(meta) = self.read_display_meta(id)? else {
             return Ok(None);
         };
         // An old/future display projection must be rebuilt from the canonical
@@ -2968,6 +2993,25 @@ impl SessionManager {
     }
 
     fn invalidate_display_unlocked(&self, id: &str) -> SessionResult<()> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(self.root())
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| super::manager::SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source: e,
+                })?;
+            for kind in ["display_meta", "display_log", "display_index"] {
+                store
+                    .delete_session_doc(id, kind)
+                    .map_err(|e| super::manager::SessionStoreError::Io {
+                        path: data_dir.clone(),
+                        source: e,
+                    })?;
+            }
+            return Ok(());
+        }
         for path in [
             self.display_meta_path(id)?,
             self.display_path(id)?,

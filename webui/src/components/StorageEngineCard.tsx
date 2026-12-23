@@ -125,7 +125,7 @@ export function StorageEngineCard({ onStorageChanged }: StorageEngineCardProps) 
         </div>
 
         <div class="storage-engine-actions">
-          {!isSqlite && (
+          {!isSqlite && status.runtime_ready && (
             <button
               type="button"
               class="btn btn-primary"

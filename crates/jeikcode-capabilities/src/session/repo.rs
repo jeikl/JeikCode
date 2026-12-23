@@ -181,12 +181,31 @@ fn fold_freshness(path: &Path, stamp: &mut SessionFreshnessStamp) {
 
 impl SessionRepo for SessionManager {
     fn has_existing_session(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                return store.has_session(id).unwrap_or(false);
+            }
+        }
         self.meta_path(id).ok().is_some_and(|p| p.exists())
             || self.snapshot_path(id).ok().is_some_and(|p| p.exists())
             || self.legacy_path(id).ok().is_some_and(|p| p.exists())
     }
 
     fn meta_revision(&self, id: &str) -> RevisionToken {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                if let Ok(Some((size_bytes, mtime_ms))) = store.stat_session_meta(id) {
+                    return RevisionToken {
+                        size_bytes,
+                        mtime_ms,
+                        mtime_ns: u128::from(mtime_ms) * 1_000_000,
+                    };
+                }
+            }
+            return RevisionToken::default();
+        }
         self.meta_path(id)
             .ok()
             .and_then(|p| RevisionToken::from_path(&p))
@@ -217,6 +236,30 @@ impl SessionRepo for SessionManager {
 
     fn disk_freshness(&self, id: &str) -> SessionFreshnessStamp {
         let mut stamp = SessionFreshnessStamp::default();
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                if let Ok(Some((len, ms))) = store.stat_session_meta(id) {
+                    stamp.bytes = stamp.bytes.saturating_add(len);
+                    stamp.mtime_ms = stamp.mtime_ms.max(ms);
+                }
+                for kind in ["transcript", "presentation"] {
+                    if let Ok(Some((len, ms))) = store.stat_session_doc(id, kind) {
+                        stamp.bytes = stamp.bytes.saturating_add(len);
+                        stamp.mtime_ms = stamp.mtime_ms.max(ms);
+                    }
+                }
+            }
+            let tpath = super::blob_store::default_telemetry_db_path_for(self.root());
+            if tpath.exists() {
+                if let Ok(db) = super::telemetry_db::TelemetryDb::open_shared(tpath) {
+                    if let Some((updated_at_ms, _rev)) = db.session_telemetry_revision(id) {
+                        stamp.mtime_ms = stamp.mtime_ms.max(updated_at_ms);
+                    }
+                }
+            }
+            return stamp;
+        }
         for path in [
             self.snapshot_path(id),
             self.jsonl_path(id),
@@ -244,6 +287,17 @@ impl SessionRepo for SessionManager {
     }
 
     fn transcript_state(&self, id: &str) -> TranscriptFileState {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            return match super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .and_then(|s| s.stat_session_doc(id, "transcript"))
+            {
+                Ok(Some((0, _))) => TranscriptFileState::Empty,
+                Ok(Some(_)) => TranscriptFileState::Present,
+                Ok(None) => TranscriptFileState::Missing,
+                Err(_) => TranscriptFileState::Unreadable,
+            };
+        }
         let Ok(path) = self.jsonl_path(id) else {
             return TranscriptFileState::Invalid;
         };
@@ -259,6 +313,21 @@ impl SessionRepo for SessionManager {
     }
 
     fn transcript_exists_confined(&self, id: &str) -> SessionResult<bool> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|source| SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source,
+                })?;
+            return Ok(store
+                .stat_session_doc(id, "transcript")
+                .map_err(|source| SessionStoreError::Io {
+                    path: data_dir,
+                    source,
+                })?
+                .is_some());
+        }
         let path = self.jsonl_path(id)?;
         if !path.starts_with(self.root()) {
             return Err(SessionStoreError::InvalidId {
@@ -305,11 +374,30 @@ impl SessionRepo for SessionManager {
     }
 
     fn read_images_sidecar_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+            return store.load_session_doc(id, "images").ok().flatten();
+        }
         let path = self.path_for(id, "images.json").ok()?;
         fs::read(path).ok()
     }
 
     fn write_images_sidecar_bytes(&self, id: &str, bytes: &[u8]) -> SessionResult<()> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|source| SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source,
+                })?;
+            return store
+                .save_session_doc(id, "images", bytes)
+                .map_err(|source| SessionStoreError::Io {
+                    path: data_dir,
+                    source,
+                });
+        }
         let path = self.path_for(id, "images.json")?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| SessionStoreError::Io {
@@ -372,6 +460,24 @@ impl TimelineReader for SessionManager {
     }
 
     fn display_revision(&self, id: &str) -> Option<DisplayRevision> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+            let (log_len, log_ms) = store.stat_session_doc(id, "display_log").ok()??;
+            let (meta_len, meta_ms) = store.stat_session_doc(id, "display_meta").ok()??;
+            return Some(DisplayRevision {
+                log: RevisionToken {
+                    size_bytes: log_len,
+                    mtime_ms: log_ms,
+                    mtime_ns: u128::from(log_ms) * 1_000_000,
+                },
+                meta: RevisionToken {
+                    size_bytes: meta_len,
+                    mtime_ms: meta_ms,
+                    mtime_ns: u128::from(meta_ms) * 1_000_000,
+                },
+            });
+        }
         let log_path = self.display_path(id).ok()?;
         let meta_path = self.display_meta_path(id).ok()?;
         Some(DisplayRevision {
@@ -381,6 +487,16 @@ impl TimelineReader for SessionManager {
     }
 
     fn display_exceeds_bytes(&self, id: &str, max_bytes: usize) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                return store
+                    .stat_session_doc(id, "display_log")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(len, _)| len > max_bytes as u64);
+            }
+        }
         self.display_path(id)
             .ok()
             .and_then(|path| fs::metadata(path).ok())
@@ -395,11 +511,31 @@ impl TimelineReader for SessionManager {
     ) -> Option<Vec<DisplayRecord>> {
         let total = index.len();
         let indexed_start = index.get(start)?;
-        let path = self.display_path(id).ok()?;
-        let mut file = fs::File::open(path).ok()?;
-        file.seek(SeekFrom::Start(indexed_start.offset)).ok()?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).ok()?;
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(self.root())
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+            let full = store.load_session_doc(id, "display_log").ok()??;
+            let offset = usize::try_from(indexed_start.offset).ok()?;
+            full.get(offset..)?.to_vec()
+        } else {
+            let path = self.display_path(id).ok()?;
+            let mut file = fs::File::open(path).ok()?;
+            file.seek(SeekFrom::Start(indexed_start.offset)).ok()?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).ok()?;
+            buf
+        };
+        #[cfg(not(feature = "codeintel"))]
+        let bytes = {
+            let path = self.display_path(id).ok()?;
+            let mut file = fs::File::open(path).ok()?;
+            file.seek(SeekFrom::Start(indexed_start.offset)).ok()?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).ok()?;
+            buf
+        };
         #[cfg(feature = "codeintel")]
         let blobs = super::blob_store::GlobalBlobStore::for_sessions_root(self.root()).ok();
         let records: Vec<DisplayRecord> = bytes
@@ -443,6 +579,16 @@ impl TimelineReader for SessionManager {
     }
 
     fn transcript_revision(&self, id: &str) -> Option<RevisionToken> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+            let (size_bytes, mtime_ms) = store.stat_session_doc(id, "transcript").ok()??;
+            return Some(RevisionToken {
+                size_bytes,
+                mtime_ms,
+                mtime_ns: u128::from(mtime_ms) * 1_000_000,
+            });
+        }
         let path = self.jsonl_path(id).ok()?;
         RevisionToken::from_path(&path)
     }

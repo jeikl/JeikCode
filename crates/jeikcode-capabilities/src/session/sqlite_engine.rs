@@ -27,7 +27,7 @@ use super::now_ms;
 /// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
 pub const DEFAULT_SHARD_COUNT: usize = 8;
 pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
-pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 1;
+pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 2;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 8_192;
@@ -107,6 +107,75 @@ pub fn shard_index_for(session_id: &str, shard_count: usize) -> usize {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     (hash as usize) % shard_count.max(1)
+}
+
+/// Resolve `(data_dir, project_bucket)` when `bucket_root` sits under `<home>/sessions/<bucket>`
+/// and SQLite mode is active with an initialized `data/catalog.db`.
+pub fn sqlite_context_for_bucket(bucket_root: &Path) -> Option<(PathBuf, String)> {
+    let sessions_dir = bucket_root.parent()?;
+    if sessions_dir.file_name()?.to_str()? != "sessions" {
+        return None;
+    }
+    let home = sessions_dir.parent()?;
+    if active_storage_engine_mode(home) != StorageEngineMode::Sqlite {
+        return None;
+    }
+    let data_dir = home.join("data");
+    if !data_dir.join("catalog.db").exists() {
+        return None;
+    }
+    let bucket = bucket_root.file_name()?.to_str()?.to_string();
+    if bucket.is_empty() {
+        return None;
+    }
+    Some((data_dir, bucket))
+}
+
+/// Resolve `data_dir` when `sessions_root` is `<home>/sessions` and SQLite mode is active.
+pub fn sqlite_data_dir_for_sessions_root(sessions_root: &Path) -> Option<PathBuf> {
+    if sessions_root.file_name()?.to_str()? != "sessions" {
+        return None;
+    }
+    let home = sessions_root.parent()?;
+    if active_storage_engine_mode(home) != StorageEngineMode::Sqlite {
+        return None;
+    }
+    let data_dir = home.join("data");
+    data_dir.join("catalog.db").exists().then_some(data_dir)
+}
+
+/// Advisory lock file path kept inside `data/locks/` in SQLite mode so `sessions/` stays empty.
+pub fn sqlite_lock_path(data_dir: &Path, bucket: &str, id: &str, suffix: &str) -> PathBuf {
+    data_dir
+        .join("locks")
+        .join(format!("{bucket}__{id}.{suffix}"))
+}
+
+/// Map a legacy bucket file path (`<root>/<id>.<suffix>`) to its `session_docs` `doc_kind`.
+pub fn doc_kind_for_session_path(root: &Path, path: &Path) -> Option<(String, &'static str)> {
+    if path.parent() != Some(root) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    const MAP: &[(&str, &str)] = &[
+        (".display.meta.json", "display_meta"),
+        (".display.idx.jsonl", "display_index"),
+        (".display.jsonl", "display_log"),
+        (".request.json", "request"),
+        (".images.json", "images"),
+        (".ui.json", "presentation"),
+        (".jsonl", "transcript"),
+        (".snapshot", "snapshot"),
+        (".meta", "meta"),
+    ];
+    for &(suffix, kind) in MAP {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            if !stem.is_empty() && !stem.starts_with('.') {
+                return Some((stem.to_string(), kind));
+            }
+        }
+    }
+    None
 }
 
 fn io_err(err: impl ToString) -> io::Error {
@@ -257,7 +326,7 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
              PRIMARY KEY (namespace, key)
          ) STRICT, WITHOUT ROWID;
 
-         PRAGMA user_version = 1;",
+         PRAGMA user_version = 2;",
     )
     .map_err(io_err)?;
     tx.commit().map_err(io_err)
@@ -426,7 +495,16 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_inputs_status
              ON session_inputs(session_id, status, seq);
 
-         PRAGMA user_version = 1;",
+         CREATE TABLE IF NOT EXISTS session_docs (
+             session_id    TEXT NOT NULL,
+             doc_kind      TEXT NOT NULL,
+             payload_blob  BLOB NOT NULL,
+             raw_len       INTEGER NOT NULL DEFAULT 0,
+             updated_at_ms INTEGER NOT NULL,
+             PRIMARY KEY (session_id, doc_kind)
+         ) STRICT, WITHOUT ROWID;
+
+         PRAGMA user_version = 2;",
     )
     .map_err(io_err)?;
     tx.commit().map_err(io_err)

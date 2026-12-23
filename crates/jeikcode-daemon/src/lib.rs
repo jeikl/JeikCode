@@ -33039,8 +33039,13 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         Config::config_dir(),
         env!("CARGO_PKG_VERSION"),
     );
-    jeikcode_capabilities::session::cleanup_interrupted_staging(&Config::config_dir());
-    jeikcode_capabilities::session::spawn_legacy_data_migration(Config::config_dir());
+    let home = Config::config_dir();
+    jeikcode_capabilities::session::cleanup_interrupted_staging(&home);
+    if jeikcode_capabilities::session::active_storage_engine_mode(&home)
+        == jeikcode_capabilities::session::StorageEngineMode::Legacy
+    {
+        jeikcode_capabilities::session::spawn_legacy_data_migration(home);
+    }
     // Explicitly start the legacy `.artifacts/` watchdog inside the Tokio runtime so
     // pre-Stage-3 artifact dirs keep draining even though new writes go to `data/blobs/`.
     let _ = jeikcode_capabilities::tools::artifact_watchdog::ArtifactWatchdog::global();

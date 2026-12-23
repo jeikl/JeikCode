@@ -145,6 +145,12 @@ impl SqliteSessionStore {
         Self { engine, blobs }
     }
 
+    pub fn open_shared(data_dir: &std::path::Path) -> io::Result<Self> {
+        let engine = ShardedSqliteEngine::open_shared(data_dir)?;
+        let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
+        Ok(Self { engine, blobs })
+    }
+
     pub fn engine(&self) -> &Arc<ShardedSqliteEngine> {
         &self.engine
     }
@@ -587,10 +593,339 @@ impl SqliteSessionStore {
         Ok(Some(snap))
     }
 
+    /// Store a lossless zstd-compressed session document (`presentation`, `transcript`,
+    /// `display_meta`, `display_log`, `display_index`, `images`, `request`) inside the session shard.
+    pub fn save_session_doc(
+        &self,
+        session_id: &str,
+        doc_kind: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let sid = session_id.to_string();
+        let kind = doc_kind.to_string();
+        let blob = compress_zstd_bytes(bytes);
+        let raw_len = bytes.len() as i64;
+        let ts = now_ms().max(0);
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO session_docs (session_id, doc_kind, payload_blob, raw_len, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_id, doc_kind) DO UPDATE SET
+                     payload_blob = excluded.payload_blob,
+                     raw_len = excluded.raw_len,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![sid, kind, blob, raw_len, ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn load_session_doc(
+        &self,
+        session_id: &str,
+        doc_kind: &str,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT payload_blob FROM session_docs
+                     WHERE session_id = ?1 AND doc_kind = ?2",
+                    params![session_id, doc_kind],
+                    |row| row.get(0),
+                )
+                .ok())
+        })?;
+        match blob {
+            Some(b) => Ok(Some(decompress_zstd_bytes(&b)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn stat_session_doc(
+        &self,
+        session_id: &str,
+        doc_kind: &str,
+    ) -> io::Result<Option<(u64, u64)>> {
+        self.engine.shard(session_id).with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT raw_len, updated_at_ms FROM session_docs
+                     WHERE session_id = ?1 AND doc_kind = ?2",
+                    params![session_id, doc_kind],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?.max(0) as u64,
+                            row.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    },
+                )
+                .ok())
+        })
+    }
+
+    pub fn delete_session_doc(&self, session_id: &str, doc_kind: &str) -> io::Result<()> {
+        let sid = session_id.to_string();
+        let kind = doc_kind.to_string();
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            tx.execute(
+                "DELETE FROM session_docs WHERE session_id = ?1 AND doc_kind = ?2",
+                params![sid, kind],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    /// Atomically append bytes to a zstd-compressed `session_docs` entry inside `BEGIN IMMEDIATE`.
+    pub fn append_session_doc_bytes(
+        &self,
+        session_id: &str,
+        doc_kind: &str,
+        append: &[u8],
+        max_bytes: usize,
+    ) -> io::Result<()> {
+        let sid = session_id.to_string();
+        let kind = doc_kind.to_string();
+        let extra = append.to_vec();
+        let ts = now_ms().max(0);
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            let existing: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload_blob FROM session_docs
+                     WHERE session_id = ?1 AND doc_kind = ?2",
+                    params![sid, kind],
+                    |row| row.get(0),
+                )
+                .ok();
+            let mut buf = match existing {
+                Some(b) => decompress_zstd_bytes(&b)?,
+                None => Vec::new(),
+            };
+            let next_len = buf
+                .len()
+                .checked_add(extra.len())
+                .ok_or_else(|| io_err("session doc size overflow"))?;
+            if next_len > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("session doc exceeds limit ({next_len} > {max_bytes})"),
+                ));
+            }
+            buf.extend_from_slice(&extra);
+            let blob = compress_zstd_bytes(&buf);
+            tx.execute(
+                "INSERT INTO session_docs (session_id, doc_kind, payload_blob, raw_len, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_id, doc_kind) DO UPDATE SET
+                     payload_blob = excluded.payload_blob,
+                     raw_len = excluded.raw_len,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![sid, kind, blob, buf.len() as i64, ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    /// Persist full lossless `SessionMeta` JSON in `session_heads` and index columns in `catalog.db`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_raw_meta_json(
+        &self,
+        summary: &SqliteSessionSummary,
+        meta_json: &str,
+        protocol_key: Option<&str>,
+        parent_call_id: Option<&str>,
+        preferred_model: Option<&str>,
+        approval_mode: Option<&str>,
+    ) -> io::Result<()> {
+        let shard_idx = self.engine.shard_idx(&summary.id);
+        let sid = summary.id.clone();
+        let gen = summary.generation.max(1) as i64;
+        let ts = summary.updated_at_ms as i64;
+        let json_owned = meta_json.to_string();
+        self.engine.shards[shard_idx].write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
+                 VALUES (?1, ?2, 1, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                     meta_json = excluded.meta_json,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![sid, gen, json_owned, ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })?;
+
+        let s = summary.clone();
+        let proto = protocol_key.map(str::to_string);
+        let p_call = parent_call_id.map(str::to_string);
+        let model = preferred_model.map(str::to_string);
+        let mode = approval_mode.map(str::to_string);
+        self.engine.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO sessions (
+                     id, shard_id, project_bucket, working_dir, name, origin, protocol_key,
+                     parent_id, parent_call_id, preferred_model, approval_mode,
+                     turn_count, message_count, has_error, generation,
+                     created_at_ms, last_sent_at_ms, updated_at_ms, deleted_at_ms
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                     ?16, ?17, ?18, NULL
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
+                     working_dir = excluded.working_dir,
+                     name = excluded.name,
+                     origin = excluded.origin,
+                     protocol_key = excluded.protocol_key,
+                     parent_id = excluded.parent_id,
+                     parent_call_id = excluded.parent_call_id,
+                     preferred_model = excluded.preferred_model,
+                     approval_mode = excluded.approval_mode,
+                     turn_count = excluded.turn_count,
+                     message_count = excluded.message_count,
+                     has_error = excluded.has_error,
+                     last_sent_at_ms = MAX(sessions.last_sent_at_ms, excluded.last_sent_at_ms),
+                     updated_at_ms = excluded.updated_at_ms,
+                     deleted_at_ms = NULL",
+                params![
+                    s.id,
+                    shard_idx as i64,
+                    s.project_bucket,
+                    s.working_dir,
+                    s.name,
+                    s.origin,
+                    proto,
+                    s.parent_id,
+                    p_call,
+                    model,
+                    mode,
+                    s.turn_count as i64,
+                    s.message_count as i64,
+                    i64::from(s.has_error),
+                    s.generation.max(1) as i64,
+                    s.created_at_ms as i64,
+                    s.last_sent_at_ms as i64,
+                    s.updated_at_ms as i64,
+                ],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn load_raw_meta_json(&self, session_id: &str) -> io::Result<Option<String>> {
+        self.engine.shard(session_id).with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT meta_json FROM session_heads WHERE id = ?1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .ok())
+        })
+    }
+
+    pub fn stat_session_meta(&self, session_id: &str) -> io::Result<Option<(u64, u64)>> {
+        self.engine.shard(session_id).with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT LENGTH(CAST(meta_json AS BLOB)), updated_at_ms
+                     FROM session_heads WHERE id = ?1",
+                    params![session_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?.max(0) as u64,
+                            row.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    },
+                )
+                .ok())
+        })
+    }
+
+    pub fn has_session(&self, session_id: &str) -> io::Result<bool> {
+        if self.stat_session_meta(session_id)?.is_some() {
+            return Ok(true);
+        }
+        let has_snap = self.engine.shard(session_id).with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT 1 FROM context_snapshots WHERE session_id = ?1",
+                    params![session_id],
+                    |_| Ok(()),
+                )
+                .is_ok())
+        })?;
+        Ok(has_snap)
+    }
+
+    pub fn list_bucket_meta_json(&self, project_bucket: &str) -> io::Result<Vec<String>> {
+        let rows: Vec<(String, usize)> = self.engine.catalog.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, shard_id FROM sessions
+                     WHERE project_bucket = ?1 AND deleted_at_ms IS NULL
+                     ORDER BY updated_at_ms DESC",
+                )
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map(params![project_bucket], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as usize,
+                    ))
+                })
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            Ok(out)
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (sid, _shard_id) in rows {
+            if let Some(json) = self.load_raw_meta_json(&sid)? {
+                out.push(json);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_catalog_metas(&self) -> io::Result<Vec<(String, String)>> {
+        let rows: Vec<(String, String)> = self.engine.catalog.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, project_bucket FROM sessions
+                     WHERE deleted_at_ms IS NULL
+                     ORDER BY updated_at_ms DESC",
+                )
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            Ok(out)
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (sid, bucket) in rows {
+            if let Some(json) = self.load_raw_meta_json(&sid)? {
+                out.push((bucket, json));
+            }
+        }
+        Ok(out)
+    }
+
     /// Delete shard rows first, mark deleted in `catalog.db`, then release `blob_refs` (2-phase GC).
     pub fn delete_session_hard(&self, session_id: &str) -> io::Result<()> {
         let sid = session_id.to_string();
         self.engine.shard(session_id).write_immediate(move |tx| {
+            tx.execute(
+                "DELETE FROM session_docs WHERE session_id = ?1",
+                params![sid],
+            )
+            .map_err(io_err)?;
             tx.execute(
                 "DELETE FROM session_inputs WHERE session_id = ?1",
                 params![sid],

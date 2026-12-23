@@ -1376,7 +1376,12 @@ export function App() {
       getStorageStatus()
         .then((snap) => {
           setStorageStatus(snap);
-          if (snap.mode === 'legacy' && !snap.dismissed && snap.legacy_session_count > 0) {
+          if (
+            snap.runtime_ready &&
+            snap.mode === 'legacy' &&
+            !snap.dismissed &&
+            snap.legacy_session_count > 0
+          ) {
             setShowMigrationModal(true);
           }
         })

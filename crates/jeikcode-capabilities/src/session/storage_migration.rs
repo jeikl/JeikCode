@@ -67,6 +67,7 @@ pub struct StorageMigrationProgress {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StorageStatusSnapshot {
     pub mode: String,
+    pub runtime_ready: bool,
     pub shard_count: usize,
     pub legacy_session_count: u64,
     pub legacy_total_bytes: u64,
@@ -284,6 +285,7 @@ pub fn collect_storage_status(home: &Path) -> StorageStatusSnapshot {
             StorageEngineMode::Legacy => "legacy".into(),
             StorageEngineMode::Sqlite => "sqlite".into(),
         },
+        runtime_ready: true,
         shard_count,
         legacy_session_count,
         legacy_total_bytes,
@@ -327,7 +329,10 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     let shard_count = parse_requested_shard_count().unwrap_or(DEFAULT_SHARD_COUNT);
     let engine = std::sync::Arc::new(ShardedSqliteEngine::open(&staging, Some(shard_count))?);
     let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
-    let store = SqliteSessionStore::new(std::sync::Arc::clone(&engine), blobs);
+    let store = SqliteSessionStore::new(
+        std::sync::Arc::clone(&engine),
+        std::sync::Arc::clone(&blobs),
+    );
 
     set_progress("import", 35, "Importing sessions and images", true, None);
     let mut imported_sessions = 0u64;
@@ -376,9 +381,41 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                     last_sent_at_ms: updated.max(created),
                     updated_at_ms: updated.max(created),
                 };
-                store.create_or_upsert_session(&summary)?;
+                let meta_json = serde_json::to_string_pretty(&meta).map_err(io::Error::other)?;
+                store.upsert_raw_meta_json(
+                    &summary,
+                    &meta_json,
+                    meta.protocol_key.as_deref(),
+                    meta.parent_call_id.as_deref(),
+                    meta.preferred_model.as_deref(),
+                    meta.approval_mode.as_deref(),
+                )?;
                 if let Ok(snap) = mgr.load_snapshot(&sid) {
                     let _ = store.save_context_snapshot(&sid, &snap);
+                }
+                for (suffix, doc_kind) in [
+                    (".ui.json", "presentation"),
+                    (".jsonl", "transcript"),
+                    (".display.meta.json", "display_meta"),
+                    (".images.json", "images"),
+                    (".request.json", "request"),
+                ] {
+                    let sidecar = bpath.join(format!("{sid}{suffix}"));
+                    if let Ok(bytes) = fs::read(&sidecar) {
+                        let _ = store.save_session_doc(&sid, doc_kind, &bytes);
+                    }
+                }
+                let display_path = bpath.join(format!("{sid}.display.jsonl"));
+                if let Ok(raw_display) = fs::read(&display_path) {
+                    let (stored_display, changed) =
+                        dehydrate_display_bytes_for_migration(&blobs, &raw_display);
+                    let _ = store.save_session_doc(&sid, "display_log", &stored_display);
+                    if !changed {
+                        let idx_path = bpath.join(format!("{sid}.display.idx.jsonl"));
+                        if let Ok(idx_bytes) = fs::read(&idx_path) {
+                            let _ = store.save_session_doc(&sid, "display_index", &idx_bytes);
+                        }
+                    }
                 }
                 import_display_rows(&store, &mgr, &sid)?;
                 imported_sessions = imported_sessions.saturating_add(1);
@@ -456,6 +493,39 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     mark_reset_client_cache();
     set_progress("done", 100, "Migration complete", false, None);
     Ok(marker)
+}
+
+fn dehydrate_display_bytes_for_migration(
+    blobs: &GlobalBlobStore,
+    raw: &[u8],
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut changed = false;
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(mut rec) = serde_json::from_slice::<super::display::DisplayRecord>(line) {
+            let before: Vec<String> = rec.images.iter().map(|i| i.data.clone()).collect();
+            blobs.dehydrate_display_images(&mut rec.images);
+            let rec_changed = rec
+                .images
+                .iter()
+                .zip(before.iter())
+                .any(|(img, prev)| img.data != *prev);
+            if rec_changed {
+                changed = true;
+                if let Ok(encoded) = serde_json::to_vec(&rec) {
+                    out.extend_from_slice(&encoded);
+                    out.push(b'\n');
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    (out, changed)
 }
 
 fn import_display_rows(
@@ -767,6 +837,7 @@ pub fn extract_tar_zst_archive(archive: &Path, dest: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     #[test]
     fn migration_archive_and_rollback_roundtrip_preserves_configs() {
@@ -781,8 +852,26 @@ mod tests {
         let sid = "33333333-3333-3333-3333-333333333333";
         let mgr = SessionManager::with_root(&bucket);
         let lease = mgr.acquire_lease(sid).unwrap();
-        let meta = SessionMeta::new(sid, "/repo", 100);
+        let mut meta = SessionMeta::new(sid, "/repo", 100);
+        meta.name = "Live SQLite Session".into();
+        meta.user_renamed = true;
+        meta.preferred_model = Some("gpt-5".into());
         mgr.write_meta(&meta).unwrap();
+        let pres = super::super::presentation::PresentationFile::default();
+        mgr.write_presentation(sid, &pres).unwrap();
+        let png_b64 =
+            base64::engine::general_purpose::STANDARD.encode([0x89, 0x50, 0x4E, 0x47, 1, 2]);
+        let mut msg = jeikcode_kernel::message::Message::user("hello");
+        msg.images
+            .push(jeikcode_kernel::message::ImageContent::new(
+                "image/png",
+                &png_b64,
+            ));
+        mgr.save_snapshot(
+            sid,
+            &jeikcode_kernel::message::SessionSnapshot::new(vec![msg]),
+        )
+        .unwrap();
         drop(lease);
 
         let marker = execute_legacy_to_sqlite_migration(home).unwrap();
@@ -794,6 +883,22 @@ mod tests {
         assert!(home.join("desktop-settings.json").exists());
         assert!(home.join("schedules/job.json").exists());
         assert_eq!(active_storage_engine_mode(home), StorageEngineMode::Sqlite);
+
+        // Live SessionManager read/write/rename/list/catalog operations work directly on SQLite
+        // without recreating `sessions/`.
+        let scan = SessionManager::scan_catalog(&home.join("sessions"));
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].name, "Live SQLite Session");
+        assert_eq!(scan.entries[0].preferred_model.as_deref(), Some("gpt-5"));
+        let live_mgr = SessionManager::with_root(&bucket);
+        assert_eq!(live_mgr.list().len(), 1);
+        assert_eq!(live_mgr.read_meta(sid).unwrap().name, "Live SQLite Session");
+        let loaded_snap = live_mgr.load_snapshot(sid).unwrap();
+        assert_eq!(loaded_snap.messages[0].images[0].data, png_b64);
+        assert!(live_mgr.read_presentation(sid).is_ok());
+        live_mgr.rename(sid, "Renamed In SQLite").unwrap();
+        assert_eq!(live_mgr.read_meta(sid).unwrap().name, "Renamed In SQLite");
+        assert!(!home.join("sessions").exists());
 
         // Long filename (>100 chars) round-trips cleanly via GNU LongLink header.
         let long_rel = format!("eval/{}.json", "a".repeat(120));

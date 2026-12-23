@@ -1256,6 +1256,32 @@ impl MetaReadPause {
     }
 }
 
+#[cfg(feature = "codeintel")]
+fn sqlite_summary_from_meta(
+    meta: &SessionMeta,
+    project_bucket: &str,
+    shard_id: usize,
+) -> super::sqlite_repo::SqliteSessionSummary {
+    let created = meta.created_at.max(0) as u64;
+    let updated = meta.updated_at.max(0) as u64;
+    super::sqlite_repo::SqliteSessionSummary {
+        id: meta.id.clone(),
+        shard_id,
+        project_bucket: project_bucket.to_string(),
+        working_dir: meta.working_dir.clone(),
+        name: meta.name.clone(),
+        origin: format!("{:?}", meta.origin).to_ascii_lowercase(),
+        parent_id: meta.parent_session_id.clone(),
+        turn_count: u64::from(meta.turn_count).max(meta.turn_stats.len() as u64),
+        message_count: u64::from(meta.message_count),
+        has_error: false,
+        generation: 1,
+        created_at_ms: created,
+        last_sent_at_ms: updated.max(created),
+        updated_at_ms: updated.max(created),
+    }
+}
+
 impl SessionManager {
     pub fn sessions_root() -> PathBuf {
         super::config_dir().join("sessions")
@@ -1483,9 +1509,30 @@ impl SessionManager {
         self.path_for(id, "meta")
     }
     fn meta_lock_path(&self, id: &str) -> SessionResult<PathBuf> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            validate_session_id(id)?;
+            return Ok(super::sqlite_engine::sqlite_lock_path(
+                &data_dir,
+                &bucket,
+                id,
+                "meta.lock",
+            ));
+        }
         self.path_for(id, "meta.lock")
     }
     fn lease_path(&self, id: &str) -> SessionResult<PathBuf> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            validate_session_id(id)?;
+            return Ok(super::sqlite_engine::sqlite_lock_path(
+                &data_dir, &bucket, id, "lease",
+            ));
+        }
         self.path_for(id, "lease")
     }
     /// The append-only transcript path the [`TranscriptHook`](super::TranscriptHook)
@@ -1514,6 +1561,40 @@ impl SessionManager {
         id: &str,
     ) -> SessionResult<BTreeMap<String, SessionRequestOverride>> {
         let path = self.session_request_path(id)?;
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            match store
+                .load_session_doc(id, "request")
+                .map_err(|e| io_at(&data_dir, e))?
+            {
+                Some(bytes) => {
+                    ensure_size(
+                        "session request params",
+                        bytes.len(),
+                        super::request_params::MAX_SESSION_REQUEST_BYTES,
+                    )?;
+                    bytes
+                }
+                None => return Ok(BTreeMap::new()),
+            }
+        } else {
+            match read_regular_file_bounded(
+                &path,
+                "session request params",
+                super::request_params::MAX_SESSION_REQUEST_BYTES,
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(BTreeMap::new());
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes = match read_regular_file_bounded(
             &path,
             "session request params",
@@ -1620,6 +1701,17 @@ impl SessionManager {
             }
             let path = self.session_request_path(id)?;
             if params.is_empty() {
+                #[cfg(feature = "codeintel")]
+                if let Some((data_dir, _)) =
+                    super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+                {
+                    let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                        .map_err(|e| io_at(&data_dir, e))?;
+                    store
+                        .delete_session_doc(id, "request")
+                        .map_err(|e| io_at(&data_dir, e))?;
+                    return Ok(result);
+                }
                 match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1637,6 +1729,17 @@ impl SessionManager {
                 "session request params",
                 super::request_params::MAX_SESSION_REQUEST_BYTES,
             )?;
+            #[cfg(feature = "codeintel")]
+            if let Some((data_dir, _)) =
+                super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .save_session_doc(id, "request", &bytes)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                return Ok(result);
+            }
             atomic_write(&path, &bytes)?;
             Ok(result)
         })
@@ -2112,8 +2215,10 @@ impl SessionManager {
     /// immediately as [`SessionStoreError::SessionInUse`]; this never waits.
     pub fn acquire_lease(&self, id: &str) -> SessionResult<SessionLease> {
         validate_session_id(id)?;
-        fs::create_dir_all(&self.root).map_err(|error| io_at(&self.root, error))?;
         let path = self.lease_path(id)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| io_at(parent, error))?;
+        }
         reject_existing_non_regular(&path)?;
         let file = open_lock_file(&path)?;
         match fs2::FileExt::try_lock_exclusive(&file) {
@@ -2151,6 +2256,18 @@ impl SessionManager {
     pub fn save_snapshot(&self, id: &str, snap: &SessionSnapshot) -> SessionResult<()> {
         validate_snapshot(snap)?;
         #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            return self.with_meta_lock(id, || {
+                self.ensure_native_writable(id, "save snapshot")?;
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .save_context_snapshot(id, snap)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                self.persist_todo_board(id)
+            });
+        }
+        #[cfg(feature = "codeintel")]
         let bytes = {
             let mut owned_snap = None;
             if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
@@ -2183,6 +2300,20 @@ impl SessionManager {
     }
 
     pub fn load_snapshot(&self, id: &str) -> SessionResult<SessionSnapshot> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let snapshot = store
+                .load_context_snapshot(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .ok_or_else(|| SessionStoreError::NotFound {
+                    path: self.snapshot_path(id).unwrap_or_else(|_| data_dir.clone()),
+                })?;
+            validate_snapshot(&snapshot)?;
+            self.restore_todo_board_with_messages(id, Some(&snapshot.messages));
+            return Ok(snapshot);
+        }
         let bytes =
             read_regular_file_bounded(&self.snapshot_path(id)?, "snapshot", MAX_SNAPSHOT_BYTES)?;
         let mut snapshot: SessionSnapshot = deserialize(&bytes, "snapshot")?;
@@ -2223,6 +2354,31 @@ impl SessionManager {
     fn write_meta_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
         validate_meta(meta)?;
         let bytes = serialize_pretty_bounded(meta, "session meta", MAX_META_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let json = std::str::from_utf8(&bytes).map_err(|e| SessionStoreError::Corrupt {
+                kind: "session meta",
+                message: e.to_string(),
+            })?;
+            let shard_id = store.engine().shard_idx(&meta.id);
+            let summary = sqlite_summary_from_meta(meta, &bucket, shard_id);
+            store
+                .upsert_raw_meta_json(
+                    &summary,
+                    json,
+                    meta.protocol_key.as_deref(),
+                    meta.parent_call_id.as_deref(),
+                    meta.preferred_model.as_deref(),
+                    meta.approval_mode.as_deref(),
+                )
+                .map_err(|e| io_at(&data_dir, e))?;
+            invalidate_catalog_cache_for_bucket(&self.root);
+            return Ok(());
+        }
         atomic_write(&self.meta_path(&meta.id)?, &bytes)?;
         invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
@@ -2286,6 +2442,18 @@ impl SessionManager {
     }
 
     fn display_lock_path(&self, id: &str) -> SessionResult<PathBuf> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            validate_session_id(id)?;
+            return Ok(super::sqlite_engine::sqlite_lock_path(
+                &data_dir,
+                &bucket,
+                id,
+                "display.lock",
+            ));
+        }
         self.path_for(id, "display.lock")
     }
 
@@ -2298,8 +2466,10 @@ impl SessionManager {
         operation: impl FnOnce() -> SessionResult<T>,
     ) -> SessionResult<T> {
         validate_session_id(id)?;
-        fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
         let lock_path = self.display_lock_path(id)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| io_at(parent, e))?;
+        }
         reject_existing_non_regular(&lock_path)?;
         let lock = open_lock_file(&lock_path)?;
         fs2::FileExt::lock_exclusive(&lock).map_err(|e| io_at(&lock_path, e))?;
@@ -2312,8 +2482,10 @@ impl SessionManager {
         operation: impl FnOnce() -> SessionResult<T>,
     ) -> SessionResult<T> {
         validate_session_id(id)?;
-        fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
         let lock_path = self.meta_lock_path(id)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| io_at(parent, e))?;
+        }
         reject_existing_non_regular(&lock_path)?;
         let lock = open_lock_file(&lock_path)?;
         fs2::FileExt::lock_exclusive(&lock).map_err(|e| io_at(&lock_path, e))?;
@@ -2530,6 +2702,24 @@ impl SessionManager {
     }
 
     pub fn read_meta(&self, id: &str) -> SessionResult<SessionMeta> {
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let json = store
+                .load_raw_meta_json(id)
+                .map_err(|e| io_at(&data_dir, e))?
+                .ok_or_else(|| SessionStoreError::NotFound {
+                    path: self.meta_path(id).unwrap_or_else(|_| data_dir.clone()),
+                })?;
+            ensure_size("session meta", json.len(), MAX_META_BYTES)?;
+            json.into_bytes()
+        } else {
+            read_regular_file_bounded(&self.meta_path(id)?, "session meta", MAX_META_BYTES)?
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes =
             read_regular_file_bounded(&self.meta_path(id)?, "session meta", MAX_META_BYTES)?;
         let meta: SessionMeta = deserialize(&bytes, "session meta")?;
@@ -2576,10 +2766,42 @@ impl SessionManager {
     ) -> SessionResult<()> {
         presentation.validate()?;
         let bytes = serialize_pretty_bounded(presentation, "presentation", MAX_PRESENTATION_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, "presentation", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
         atomic_write(&self.presentation_path(id)?, &bytes)
     }
 
     pub fn read_presentation(&self, id: &str) -> SessionResult<PresentationFile> {
+        #[cfg(feature = "codeintel")]
+        let bytes = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let bytes = store
+                .load_session_doc(id, "presentation")
+                .map_err(|e| io_at(&data_dir, e))?
+                .ok_or_else(|| SessionStoreError::NotFound {
+                    path: self
+                        .presentation_path(id)
+                        .unwrap_or_else(|_| data_dir.clone()),
+                })?;
+            ensure_size("presentation", bytes.len(), MAX_PRESENTATION_BYTES)?;
+            bytes
+        } else {
+            read_regular_file_bounded(
+                &self.presentation_path(id)?,
+                "presentation",
+                MAX_PRESENTATION_BYTES,
+            )?
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes = read_regular_file_bounded(
             &self.presentation_path(id)?,
             "presentation",
@@ -3992,6 +4214,26 @@ impl SessionManager {
     /// fatal. Production's `<id>.json` files are ignored (different extension).
     pub fn list(&self) -> Vec<SessionMeta> {
         let mut out = Vec::new();
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, bucket)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                if let Ok(jsons) = store.list_bucket_meta_json(&bucket) {
+                    for json in jsons {
+                        if let Ok(meta) =
+                            deserialize::<SessionMeta>(json.as_bytes(), "session meta")
+                        {
+                            if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
+                                out.push(meta);
+                            }
+                        }
+                    }
+                }
+            }
+            out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            return out;
+        }
         let Ok(rd) = fs::read_dir(&self.root) else {
             return out;
         };
@@ -4100,21 +4342,38 @@ impl SessionManager {
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
-        let mut targets = Vec::with_capacity(SESSION_SIDECAR_SPECS.len());
-        for spec in SESSION_SIDECAR_SPECS {
-            if spec.delete_on_session_delete {
-                let ext = spec.suffix.trim_start_matches('.');
-                targets.push(self.path_for(id, ext)?);
+        #[cfg(feature = "codeintel")]
+        let in_sqlite =
+            if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .delete_session_hard(id)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                true
+            } else {
+                false
+            };
+        #[cfg(not(feature = "codeintel"))]
+        let in_sqlite = false;
+        if !in_sqlite {
+            let mut targets = Vec::with_capacity(SESSION_SIDECAR_SPECS.len());
+            for spec in SESSION_SIDECAR_SPECS {
+                if spec.delete_on_session_delete {
+                    let ext = spec.suffix.trim_start_matches('.');
+                    targets.push(self.path_for(id, ext)?);
+                }
             }
-        }
-        for path in &targets {
-            validate_delete_target(path)?;
-        }
-        for p in targets {
-            match fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_at(&p, e)),
+            for path in &targets {
+                validate_delete_target(path)?;
+            }
+            for p in targets {
+                match fs::remove_file(&p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_at(&p, e)),
+                }
             }
         }
         if let Ok(dir) = self.artifacts_dir(id) {
@@ -4155,6 +4414,34 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<Vec<super::transcript::TurnRecord>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, "transcript")
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for line in bytes.split(|b| *b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                if out.len() >= MAX_JSONL_LINES {
+                    return Err(SessionStoreError::TooLarge {
+                        kind: "transcript lines",
+                        limit: MAX_JSONL_LINES,
+                        actual: out.len() + 1,
+                    });
+                }
+                if let Ok(record) = serde_json::from_slice::<super::transcript::TurnRecord>(line) {
+                    out.push(record);
+                }
+            }
+            return Ok(out);
+        }
         let path = self.jsonl_path(id)?;
         let mut out = Vec::new();
         match for_each_jsonl_line_tolerant(&path, |line| {
@@ -4204,6 +4491,19 @@ impl SessionManager {
                 limit: MAX_JSONL_LINE_BYTES,
                 actual: line.len(),
             });
+        }
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .append_session_doc_bytes(&doc_id, doc_kind, line, MAX_JSONL_BYTES)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                return Ok(());
+            }
         }
         fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
         // Windows security software and indexers can briefly deny an open or
@@ -4270,6 +4570,23 @@ impl SessionManager {
         kind: &'static str,
         limit: usize,
     ) -> SessionResult<Vec<u8>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                let bytes = store
+                    .load_session_doc(&doc_id, doc_kind)
+                    .map_err(|e| io_at(&data_dir, e))?
+                    .ok_or_else(|| SessionStoreError::NotFound {
+                        path: path.to_path_buf(),
+                    })?;
+                ensure_size(kind, bytes.len(), limit)?;
+                return Ok(bytes);
+            }
+        }
         read_regular_file_bounded(path, kind, limit)
     }
 
@@ -4281,6 +4598,18 @@ impl SessionManager {
         limit: usize,
     ) -> SessionResult<()> {
         ensure_size(kind, bytes.len(), limit)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                return store
+                    .save_session_doc(&doc_id, doc_kind, bytes)
+                    .map_err(|e| io_at(&data_dir, e));
+            }
+        }
         atomic_write(path, bytes)
     }
 
@@ -4559,6 +4888,38 @@ fn catalog_signature(sessions_root: &Path) -> u64 {
 /// edit changes mtime or size, so the snapshot self-invalidates; no TTL-only
 /// stale catalog is ever served.
 fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = super::sqlite_engine::sqlite_data_dir_for_sessions_root(sessions_root) {
+        let mut scan = CatalogScan::default();
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            if let Ok(rows) = store.list_all_catalog_metas() {
+                for (bucket, json) in rows {
+                    if let Ok(meta) = deserialize::<SessionMeta>(json.as_bytes(), "session meta") {
+                        if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
+                            let id = meta.id.clone();
+                            if let Some(entry) = catalog_entry(
+                                bucket,
+                                id,
+                                CatalogAggregate {
+                                    native: Some(meta),
+                                    legacy: None,
+                                },
+                            ) {
+                                scan.entries.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scan.entries.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.project_bucket.cmp(&b.project_bucket))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        return scan;
+    }
     // Production: a very short reuse window absorbs the multi-tab/multi-request
     // burst on session switches without hiding a new session for long. Tests use
     // zero so writes are observed immediately.
@@ -5062,6 +5423,28 @@ fn scan_single_session_in_bucket(
 ) -> CatalogScan {
     let mut scan = CatalogScan::default();
     if !valid_project_bucket(project_bucket) || validate_session_id(id).is_err() {
+        return scan;
+    }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = super::sqlite_engine::sqlite_data_dir_for_sessions_root(sessions_root) {
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            if let Ok(Some(json)) = store.load_raw_meta_json(id) {
+                if let Ok(meta) = deserialize::<SessionMeta>(json.as_bytes(), "session meta") {
+                    if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
+                        if let Some(entry) = catalog_entry(
+                            project_bucket.to_string(),
+                            id.to_string(),
+                            CatalogAggregate {
+                                native: Some(meta),
+                                legacy: None,
+                            },
+                        ) {
+                            scan.entries.push(entry);
+                        }
+                    }
+                }
+            }
+        }
         return scan;
     }
     let bucket_path = sessions_root.join(project_bucket);

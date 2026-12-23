@@ -5681,6 +5681,7 @@ export interface StorageMigrationProgress {
 
 export interface StorageStatusSnapshot {
   mode: 'legacy' | 'sqlite';
+  runtime_ready: boolean;
   shard_count: number;
   legacy_session_count: number;
   legacy_total_bytes: number;
