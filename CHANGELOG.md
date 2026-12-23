@@ -21,6 +21,26 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.7.0-beta.1 (2026-12-23)
+
+- **[Search & Sensitive Path Protection] Explicit Sensitive Directory Rejection & Nested Ignore Support**:
+  - `grep` and `glob` now explicitly reject direct searches on sensitive directories (and `glob` on sensitive paths) instead of prompting for approval only to return zero matches; single sensitive files remain accessible through `read` or single-file `grep` with user approval.
+  - Explicit searches on ignored directories and zero-match hints now respect nested `.gitignore` files, `.git/info/exclude` (including linked worktrees), and negation rules, while preventing child `.gitignore` files inside an ignored parent directory from re-exposing it.
+
+- **[System Prompts & Cleanup] Streamlined Built-in Prompt Baselines**:
+  - Streamlined the built-in `System Rules.md`, `Command Execution.md`, and `Explore Strategy.md` baselines to remove instructions duplicated in tool schemas, drop the redundant secondary example, remove the conflicting single-file `code_explore` example, and align search-visibility guidance with current `grep`/`glob` behavior.
+  - Removed the unused legacy `EXPLORE_STRATEGY` constant and aligned related test names and assertions.
+
+---
+
+- **[搜索与敏感路径保护] 显式敏感目录拒绝与嵌套忽略规则支持**：
+  - `grep` 与 `glob` 在显式指向敏感目录（以及 `glob` 指向敏感路径）时会提前返回明确错误，不再先弹窗审批却返回零命中；已知敏感单文件仍可通过 `read` 或单文件 `grep` 触发审批读取。
+  - 显式排查被忽略目录及零命中提示现在支持逐级子目录 `.gitignore`、`.git/info/exclude`（含 linked worktree）及 `!` 反选规则，并遵循 Git 语义避免已被上层忽略目录内的 `.gitignore` 误反选。
+
+- **[系统提示词与清理] 内置提示词基线精简**：
+  - 精简内置 `System Rules.md`、`Command Execution.md` 与 `Explore Strategy.md`，移除与工具 schema 重复的说明、冗余示例及冲突的 `code_explore` 单文件示例，并将搜索可见性说明与当前 `grep`/`glob` 实际行为对齐。
+  - 删除无人引用的旧常量 `EXPLORE_STRATEGY`，并同步更新相关测试命名与断言。
+
 ## v7.7.0-beta.0 (2026-12-22)
 
 - **[Tool Scheduling & Bash Runtime] Kernel Interrupts, Adaptive Task Scheduling & Persistent PTY**:
