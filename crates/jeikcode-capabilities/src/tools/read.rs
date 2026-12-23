@@ -2360,7 +2360,9 @@ mod tests {
             let explore_content = std::fs::read_to_string(&explore_path).unwrap();
             assert!(
                 explore_content.contains(".gitignore")
-                    && explore_content.contains("specify that target directory or file explicitly"),
+                    && explore_content.contains("pass that directory explicitly as `path`")
+                    && explore_content.contains("include_ignored=true")
+                    && explore_content.contains("never traverse sensitive directories"),
                 "Explore Strategy.md must declare default search filtering & explicit path policy"
             );
         }
