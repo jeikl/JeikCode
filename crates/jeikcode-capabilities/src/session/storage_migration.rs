@@ -682,7 +682,7 @@ pub fn create_tar_zst_archive(home: &Path, rel_dirs: &[&str], dest: &Path) -> io
     }
     // Two 512-byte zero blocks mark end-of-archive.
     encoder.write_all(&[0u8; 1024])?;
-    let mut inner = encoder.finish().map_err(io::Error::other)?;
+    let inner = encoder.finish().map_err(io::Error::other)?;
     inner.sync_all()?;
     drop(inner);
     #[cfg(windows)]

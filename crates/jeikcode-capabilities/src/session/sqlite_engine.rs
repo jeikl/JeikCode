@@ -118,6 +118,16 @@ fn is_likely_network_path(path: &Path) -> bool {
     s.starts_with("\\\\") || s.starts_with("//")
 }
 
+fn mmap_pragma_sql() -> &'static str {
+    // Keep mmap enabled on POSIX; disable on Windows so WAL readers never observe
+    // stale mapped views or hold section locks during Stage 5C rollback renames.
+    if cfg!(windows) {
+        "PRAGMA mmap_size = 0;"
+    } else {
+        "PRAGMA mmap_size = 268435456;"
+    }
+}
+
 fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -126,11 +136,11 @@ fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::R
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -65536;
-         PRAGMA mmap_size = 268435456;
          PRAGMA wal_autocheckpoint = 500;
          PRAGMA journal_size_limit = 67108864;",
     )
     .map_err(io_err)?;
+    conn.execute_batch(mmap_pragma_sql()).map_err(io_err)?;
     conn.execute_batch(durability.pragma_sql())
         .map_err(io_err)?;
     Ok(())
@@ -140,10 +150,10 @@ fn configure_reader_conn(conn: &Connection) -> io::Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16384;
-         PRAGMA mmap_size = 268435456;",
+         PRAGMA cache_size = -16384;",
     )
-    .map_err(io_err)
+    .map_err(io_err)?;
+    conn.execute_batch(mmap_pragma_sql()).map_err(io_err)
 }
 
 fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
@@ -213,8 +223,7 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
              working_dir,
              content='sessions',
              content_rowid='doc_id',
-             tokenize='trigram',
-             detail='column'
+             tokenize='trigram'
          );
          CREATE TRIGGER IF NOT EXISTS sessions_ai AFTER INSERT ON sessions BEGIN
              INSERT INTO sessions_fts(rowid, name, working_dir)
@@ -324,8 +333,7 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              tool_output_idx,
              content='timeline_items',
              content_rowid='doc_id',
-             tokenize='trigram',
-             detail='column'
+             tokenize='trigram'
          );
          CREATE TRIGGER IF NOT EXISTS timeline_ai AFTER INSERT ON timeline_items BEGIN
              INSERT INTO timeline_fts(

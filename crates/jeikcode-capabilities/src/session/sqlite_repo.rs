@@ -677,8 +677,8 @@ impl SqliteSessionStore {
                             map_row,
                         )
                         .map_err(io_err)?
-                        .flatten()
-                        .collect();
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(io_err)?;
                     out
                 } else {
                     let like = format!("%{q}%");
@@ -709,8 +709,8 @@ impl SqliteSessionStore {
                             map_row,
                         )
                         .map_err(io_err)?
-                        .flatten()
-                        .collect();
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(io_err)?;
                     out
                 }
             } else {
@@ -733,8 +733,8 @@ impl SqliteSessionStore {
                         map_row,
                     )
                     .map_err(io_err)?
-                    .flatten()
-                    .collect();
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(io_err)?;
                 out
             };
             Ok(rows)
@@ -791,8 +791,8 @@ impl SqliteSessionStore {
                                             })
                                         })
                                         .map_err(io_err)?
-                                        .flatten()
-                                        .collect();
+                                        .collect::<rusqlite::Result<Vec<_>>>()
+                                        .map_err(io_err)?;
                                     Ok(out)
                                 } else {
                                     let like = format!("%{q}%");
@@ -819,8 +819,8 @@ impl SqliteSessionStore {
                                             })
                                         })
                                         .map_err(io_err)?
-                                        .flatten()
-                                        .collect();
+                                        .collect::<rusqlite::Result<Vec<_>>>()
+                                        .map_err(io_err)?;
                                     Ok(out)
                                 }
                             })
