@@ -1246,7 +1246,11 @@ impl TelemetryDb {
     /// Block until all previously enqueued commands have been committed.
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(TelemetryWriteCmd::Flush { ack: ack_tx }).is_ok() {
+        if self
+            .tx
+            .send(TelemetryWriteCmd::Flush { ack: ack_tx })
+            .is_ok()
+        {
             let _ = ack_rx.recv();
         }
     }
@@ -1392,18 +1396,8 @@ impl TelemetryDb {
         let Ok(detail_json) = serde_json::to_string(record) else {
             return;
         };
-        let (
-            span_id,
-            kind,
-            name,
-            ts_ms,
-            turn_id,
-            round,
-            event_id,
-            stop_reason,
-            status,
-            err_msg,
-        ) = match record {
+        let (span_id, kind, name, ts_ms, turn_id, round, event_id, stop_reason, status, err_msg) =
+            match record {
                 TraceRecord::Compaction {
                     ts_ms,
                     turn_id,
@@ -2065,7 +2059,11 @@ mod tests {
         });
         let bundle_bytes = serde_json::to_vec(&bundle_payload).unwrap();
         let bundle_sha = blobs
-            .put_typed(&bundle_bytes, BlobKind::EvalBundle, Some("application/json"))
+            .put_typed(
+                &bundle_bytes,
+                BlobKind::EvalBundle,
+                Some("application/json"),
+            )
             .unwrap();
 
         let opts = ChatOptions {

@@ -158,10 +158,7 @@ fn atomic_write_blob_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "blob path has no parent"))?;
     fs::create_dir_all(parent)?;
     let seq = BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("blob");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("blob");
     let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let write_res = (|| -> io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
@@ -318,7 +315,9 @@ impl GlobalBlobStore {
         let raw_bytes = bytes.len() as i64;
         let mut wrote_new_file = false;
         let stored_bytes = if path.exists() {
-            fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(raw_bytes)
+            fs::metadata(&path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(raw_bytes)
         } else {
             let encoded = encode_framed(bytes, BLOB_COMPRESS_THRESHOLD, 3);
             atomic_write_blob_file(&path, encoded.as_ref())?;
@@ -504,7 +503,10 @@ impl GlobalBlobStore {
                     .map_err(io_err_from_sqlite)?;
                 let rows = stmt
                     .query_map(params![cutoff], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?.max(0) as u64,
+                        ))
                     })
                     .map_err(io_err_from_sqlite)?;
                 for row in rows.flatten() {
@@ -525,7 +527,10 @@ impl GlobalBlobStore {
             let mut survivors: Vec<(String, u64)> = Vec::new();
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                    ))
                 })
                 .map_err(io_err_from_sqlite)?;
             for row in rows.flatten() {
@@ -627,7 +632,11 @@ mod tests {
 
         let text = "line payload repeated for zstd compression\n".repeat(400);
         let id1 = store
-            .put_typed(text.as_bytes(), BlobKind::EvalBundle, Some("application/json"))
+            .put_typed(
+                text.as_bytes(),
+                BlobKind::EvalBundle,
+                Some("application/json"),
+            )
             .unwrap();
         let id2 = store
             .put_typed(text.as_bytes(), BlobKind::ToolArtifact, None)
@@ -657,9 +666,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = GlobalBlobStore::open(dir.path().join("blobs")).unwrap();
 
-        let old_unpinned = store.put_typed(b"old-unpinned", BlobKind::Image, None).unwrap();
-        let old_pinned = store.put_typed(b"old-pinned", BlobKind::ToolArtifact, None).unwrap();
-        let fresh = store.put_typed(b"fresh-blob", BlobKind::ToolArtifact, None).unwrap();
+        let old_unpinned = store
+            .put_typed(b"old-unpinned", BlobKind::Image, None)
+            .unwrap();
+        let old_pinned = store
+            .put_typed(b"old-pinned", BlobKind::ToolArtifact, None)
+            .unwrap();
+        let fresh = store
+            .put_typed(b"fresh-blob", BlobKind::ToolArtifact, None)
+            .unwrap();
 
         let very_old = now_ms().max(0) - 40 * 24 * 3600 * 1000;
         store.set_last_access_ms_for_test(&old_unpinned, very_old);
@@ -672,7 +687,10 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(freed > 0);
         assert!(store.get_bytes(&old_unpinned).unwrap().is_none());
-        assert_eq!(store.get_bytes(&old_pinned).unwrap().unwrap(), b"old-pinned");
+        assert_eq!(
+            store.get_bytes(&old_pinned).unwrap().unwrap(),
+            b"old-pinned"
+        );
         assert_eq!(store.get_bytes(&fresh).unwrap().unwrap(), b"fresh-blob");
 
         // File-count LRU cap drops `fresh` before pinned `old_pinned`.

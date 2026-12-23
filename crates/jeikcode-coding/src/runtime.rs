@@ -1256,8 +1256,7 @@ pub async fn compact_snapshot_with_context(
     let mut runtime_cfg = None;
     if let Some(c) = ctx {
         if let Ok(dir) = c.manager.artifacts_dir(&c.session_id) {
-            let blobs_dir =
-                jeikcode_capabilities::session::default_blobs_dir_for(c.manager.root());
+            let blobs_dir = jeikcode_capabilities::session::default_blobs_dir_for(c.manager.root());
             strategy = strategy.with_archive(Arc::new(
                 jeikcode_capabilities::tools::output_artifact::ArtifactStore::new_global(
                     dir, blobs_dir,
