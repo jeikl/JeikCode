@@ -1730,8 +1730,7 @@ impl SessionManager {
                 super::request_params::MAX_SESSION_REQUEST_BYTES,
             )?;
             #[cfg(feature = "codeintel")]
-            if let Some((data_dir, _)) =
-                super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+            if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root)
             {
                 let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
                     .map_err(|e| io_at(&data_dir, e))?;
@@ -4343,18 +4342,18 @@ impl SessionManager {
         let id = lease.id();
         self.validate_lease(lease)?;
         #[cfg(feature = "codeintel")]
-        let in_sqlite =
-            if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root)
-            {
-                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
-                    .map_err(|e| io_at(&data_dir, e))?;
-                store
-                    .delete_session_hard(id)
-                    .map_err(|e| io_at(&data_dir, e))?;
-                true
-            } else {
-                false
-            };
+        let in_sqlite = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            store
+                .delete_session_hard(id)
+                .map_err(|e| io_at(&data_dir, e))?;
+            true
+        } else {
+            false
+        };
         #[cfg(not(feature = "codeintel"))]
         let in_sqlite = false;
         if !in_sqlite {

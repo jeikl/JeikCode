@@ -315,11 +315,12 @@ impl SessionRepo for SessionManager {
     fn transcript_exists_confined(&self, id: &str) -> SessionResult<bool> {
         #[cfg(feature = "codeintel")]
         if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
-            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
-                .map_err(|source| SessionStoreError::Io {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).map_err(
+                |source| SessionStoreError::Io {
                     path: data_dir.clone(),
                     source,
-                })?;
+                },
+            )?;
             return Ok(store
                 .stat_session_doc(id, "transcript")
                 .map_err(|source| SessionStoreError::Io {
@@ -386,11 +387,12 @@ impl SessionRepo for SessionManager {
     fn write_images_sidecar_bytes(&self, id: &str, bytes: &[u8]) -> SessionResult<()> {
         #[cfg(feature = "codeintel")]
         if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
-            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
-                .map_err(|source| SessionStoreError::Io {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).map_err(
+                |source| SessionStoreError::Io {
                     path: data_dir.clone(),
                     source,
-                })?;
+                },
+            )?;
             return store
                 .save_session_doc(id, "images", bytes)
                 .map_err(|source| SessionStoreError::Io {

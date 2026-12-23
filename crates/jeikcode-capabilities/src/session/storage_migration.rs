@@ -495,10 +495,7 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     Ok(marker)
 }
 
-fn dehydrate_display_bytes_for_migration(
-    blobs: &GlobalBlobStore,
-    raw: &[u8],
-) -> (Vec<u8>, bool) {
+fn dehydrate_display_bytes_for_migration(blobs: &GlobalBlobStore, raw: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(raw.len());
     let mut changed = false;
     for line in raw.split(|&b| b == b'\n') {
@@ -862,11 +859,10 @@ mod tests {
         let png_b64 =
             base64::engine::general_purpose::STANDARD.encode([0x89, 0x50, 0x4E, 0x47, 1, 2]);
         let mut msg = jeikcode_kernel::message::Message::user("hello");
-        msg.images
-            .push(jeikcode_kernel::message::ImageContent::new(
-                "image/png",
-                &png_b64,
-            ));
+        msg.images.push(jeikcode_kernel::message::ImageContent::new(
+            "image/png",
+            &png_b64,
+        ));
         mgr.save_snapshot(
             sid,
             &jeikcode_kernel::message::SessionSnapshot::new(vec![msg]),

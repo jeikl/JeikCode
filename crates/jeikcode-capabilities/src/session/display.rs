@@ -1346,17 +1346,19 @@ impl SessionManager {
         if let Some((data_dir, _bucket)) =
             super::sqlite_engine::sqlite_context_for_bucket(self.root())
         {
-            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
-                .map_err(|e| super::manager::SessionStoreError::Io {
-                    path: data_dir.clone(),
-                    source: e,
+            let store =
+                super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).map_err(|e| {
+                    super::manager::SessionStoreError::Io {
+                        path: data_dir.clone(),
+                        source: e,
+                    }
                 })?;
-            let Some(bytes) = store
-                .load_session_doc(id, "display_meta")
-                .map_err(|e| super::manager::SessionStoreError::Io {
+            let Some(bytes) = store.load_session_doc(id, "display_meta").map_err(|e| {
+                super::manager::SessionStoreError::Io {
                     path: data_dir,
                     source: e,
-                })?
+                }
+            })?
             else {
                 return Ok(None);
             };
@@ -2997,18 +2999,20 @@ impl SessionManager {
         if let Some((data_dir, _bucket)) =
             super::sqlite_engine::sqlite_context_for_bucket(self.root())
         {
-            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
-                .map_err(|e| super::manager::SessionStoreError::Io {
-                    path: data_dir.clone(),
-                    source: e,
-                })?;
-            for kind in ["display_meta", "display_log", "display_index"] {
-                store
-                    .delete_session_doc(id, kind)
-                    .map_err(|e| super::manager::SessionStoreError::Io {
+            let store =
+                super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).map_err(|e| {
+                    super::manager::SessionStoreError::Io {
                         path: data_dir.clone(),
                         source: e,
-                    })?;
+                    }
+                })?;
+            for kind in ["display_meta", "display_log", "display_index"] {
+                store.delete_session_doc(id, kind).map_err(|e| {
+                    super::manager::SessionStoreError::Io {
+                        path: data_dir.clone(),
+                        source: e,
+                    }
+                })?;
             }
             return Ok(());
         }
