@@ -486,6 +486,32 @@ pub struct DisplayIndexRow {
     pub content: String,
 }
 
+fn dehydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
+    #[cfg(feature = "codeintel")]
+    if record
+        .images
+        .iter()
+        .any(|img| !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:"))
+    {
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
+            blobs.dehydrate_display_images(&mut record.images);
+        }
+    }
+    #[cfg(not(feature = "codeintel"))]
+    let _ = (root, record);
+}
+
+fn hydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
+    #[cfg(feature = "codeintel")]
+    if record.images.iter().any(|img| img.data.starts_with("blob:")) {
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
+            blobs.hydrate_display_images(&mut record.images);
+        }
+    }
+    #[cfg(not(feature = "codeintel"))]
+    let _ = (root, record);
+}
+
 fn index_rows_for_records(records: &[DisplayRecord]) -> Vec<DisplayIndexRow> {
     let mut offset = 0u64;
     records
@@ -1501,6 +1527,7 @@ impl SessionManager {
                     let mut rec = (*record).clone();
                     rec.v = DISPLAY_VERSION;
                     rec.seq = next_seq;
+                    dehydrate_record_images(self.root(), &mut rec);
                     serde_json::to_writer(&mut log_bytes, &rec).map_err(|error| {
                         SessionStoreError::Corrupt {
                             kind: "display record",
@@ -1624,6 +1651,7 @@ impl SessionManager {
                 let mut record = (*record).clone();
                 record.v = DISPLAY_VERSION;
                 record.seq = next_seq;
+                dehydrate_record_images(self.root(), &mut record);
                 serde_json::to_writer(&mut log_bytes, &record).map_err(|error| {
                     SessionStoreError::Corrupt {
                         kind: "display record",
@@ -1749,7 +1777,7 @@ impl SessionManager {
             }
             let next_seq = meta.last_seq.saturating_add(1);
             let next_turn_id = meta.last_turn_id.saturating_add(1);
-            let record = DisplayRecord {
+            let mut record = DisplayRecord {
                 v: DISPLAY_VERSION,
                 session_id: id.to_string(),
                 turn_id: next_turn_id,
@@ -1762,6 +1790,7 @@ impl SessionManager {
                 created_at,
                 ..DisplayRecord::default()
             };
+            dehydrate_record_images(self.root(), &mut record);
             let mut bytes = Vec::with_capacity(512);
             serde_json::to_writer(&mut bytes, &record).map_err(|error| {
                 SessionStoreError::Corrupt {
@@ -2302,6 +2331,7 @@ impl SessionManager {
             let mut record = record.clone();
             record.v = DISPLAY_VERSION;
             record.seq = next_seq;
+            dehydrate_record_images(self.root(), &mut record);
             serde_json::to_writer(&mut bytes, &record).map_err(|error| {
                 SessionStoreError::Corrupt {
                     kind: "display record",
@@ -2385,6 +2415,7 @@ impl SessionManager {
                     if record.v == 4 {
                         normalize_v4_record(&mut record);
                     }
+                    hydrate_record_images(self.root(), &mut record);
                     records.push(record);
                 }
                 // A record from another schema cannot be mixed with current

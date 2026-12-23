@@ -12579,8 +12579,6 @@ pub(crate) struct ImageSidecar {
     pub sets: Vec<Vec<ImageData>>,
 }
 
-const IMAGE_BLOB_REF_PREFIX: &str = "blob:";
-
 /// Append a VL-preprocessed message's ORIGINAL images to the session's display-only
 /// sidecar, deduplicating image payloads into `data/blobs/` when available. Best-effort:
 /// a failure just means the image later shows as the "missing" placeholder — it never
@@ -12591,7 +12589,9 @@ pub(crate) fn append_display_images(
     images: Vec<ImageData>,
 ) {
     use base64::Engine as _;
-    use jeikcode_capabilities::session::{BlobKind, GlobalBlobStore, SessionRepo};
+    use jeikcode_capabilities::session::{
+        BlobKind, GlobalBlobStore, SessionRepo, IMAGE_BLOB_REF_PREFIX,
+    };
     if images.is_empty() {
         return;
     }
@@ -12605,7 +12605,9 @@ pub(crate) fn append_display_images(
             }
             if let Some(store) = &blob_store {
                 if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&img.data) {
-                    if let Ok(sha) = store.put_typed(&raw, BlobKind::Image, Some(&img.media_type)) {
+                    if let Ok(sha) =
+                        store.put_typed_pinned(&raw, BlobKind::Image, Some(&img.media_type), true)
+                    {
                         img.data = format!("{IMAGE_BLOB_REF_PREFIX}{sha}");
                     }
                 }
@@ -12632,7 +12634,7 @@ pub(crate) fn attach_display_images(
     session_id: &str,
 ) {
     use base64::Engine as _;
-    use jeikcode_capabilities::session::{GlobalBlobStore, SessionRepo};
+    use jeikcode_capabilities::session::{GlobalBlobStore, SessionRepo, IMAGE_BLOB_REF_PREFIX};
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
     let blob_store = GlobalBlobStore::for_sessions_root(manager.root()).ok();
     let sets: Vec<Vec<ImageData>> = manager

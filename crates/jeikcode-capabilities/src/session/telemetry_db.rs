@@ -1297,6 +1297,12 @@ impl TelemetryDb {
         });
     }
 
+    fn blobs_store(&self) -> Option<Arc<super::blob_store::GlobalBlobStore>> {
+        self.db_path.parent().and_then(|data| {
+            super::blob_store::GlobalBlobStore::open_shared(data.join("blobs")).ok()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_eval_round_request(
         &self,
@@ -1318,7 +1324,12 @@ impl TelemetryDb {
         let Ok(options_json) = serde_json::to_string(options) else {
             return;
         };
-        let Ok(delta_json) = serde_json::to_vec(messages_delta) else {
+        let blobs = self.blobs_store();
+        let dehydrated_delta = blobs
+            .as_ref()
+            .map(|s| s.dehydrate_messages_images(messages_delta));
+        let delta_ref = dehydrated_delta.as_deref().unwrap_or(messages_delta);
+        let Ok(delta_json) = serde_json::to_vec(delta_ref) else {
             return;
         };
         let messages_delta_blob = compress_zstd_bytes(&delta_json);
@@ -1364,7 +1375,15 @@ impl TelemetryDb {
         provider_response_id: Option<&str>,
         assistant_message: &Message,
     ) {
-        let Ok(msg_json) = serde_json::to_vec(assistant_message) else {
+        let blobs = self.blobs_store();
+        let dehydrated_msg = blobs
+            .as_ref()
+            .map(|s| s.dehydrate_messages_images(std::slice::from_ref(assistant_message)));
+        let msg_ref = dehydrated_msg
+            .as_deref()
+            .and_then(|slice| slice.first())
+            .unwrap_or(assistant_message);
+        let Ok(msg_json) = serde_json::to_vec(msg_ref) else {
             return;
         };
         let response_msg_blob = compress_zstd_bytes(&msg_json);
@@ -1874,15 +1893,19 @@ impl TelemetryDb {
     pub fn read_trace_records(&self, session_id: &str) -> Vec<TraceRecord> {
         let deltas = self.read_eval_round_deltas(session_id);
         let spans = self.read_trace_spans(session_id);
+        let blobs = self.blobs_store();
         let mut keyed: Vec<(u64, u8, TraceRecord)> = Vec::new();
 
         for row in deltas {
             if !row.context_bundle_sha256.is_empty() {
                 if let Ok(raw_delta) = decompress_zstd_bytes(&row.messages_delta_blob) {
-                    if let (Ok(options), Ok(messages_delta)) = (
+                    if let (Ok(options), Ok(mut messages_delta)) = (
                         serde_json::from_str::<ChatOptions>(&row.options_json),
                         serde_json::from_slice::<Vec<Message>>(&raw_delta),
                     ) {
+                        if let Some(store) = &blobs {
+                            store.hydrate_messages_images(&mut messages_delta);
+                        }
                         keyed.push((
                             row.created_at_ms,
                             0,
@@ -1908,7 +1931,10 @@ impl TelemetryDb {
             }
             if let Some(blob) = row.response_msg_blob {
                 if let Ok(raw_msg) = decompress_zstd_bytes(&blob) {
-                    if let Ok(assistant_message) = serde_json::from_slice::<Message>(&raw_msg) {
+                    if let Ok(mut assistant_message) = serde_json::from_slice::<Message>(&raw_msg) {
+                        if let Some(store) = &blobs {
+                            store.hydrate_image_contents(&mut assistant_message.images);
+                        }
                         keyed.push((
                             row.created_at_ms,
                             1,

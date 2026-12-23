@@ -1826,10 +1826,18 @@ impl SessionManager {
         replay_safe: bool,
     ) -> SessionResult<()> {
         validate_snapshot(snap)?;
+        let mut stored_snap = snap.clone();
+        #[cfg(feature = "codeintel")]
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+            let dehydrated = blobs.dehydrate_messages_images(&stored_snap.messages);
+            if let std::borrow::Cow::Owned(msgs) = dehydrated {
+                stored_snap.messages = msgs;
+            }
+        }
         let checkpoint = InflightSnapshot {
             version: INFLIGHT_SNAPSHOT_VERSION,
             replay_safe,
-            snapshot: snap.clone(),
+            snapshot: stored_snap,
         };
         let bytes = serialize_bounded(&checkpoint, "inflight snapshot", MAX_SNAPSHOT_BYTES)?;
         // No meta lock — the inflight file is independent of the canonical
@@ -1857,7 +1865,7 @@ impl SessionManager {
         let path = self.inflight_path(id)?;
         match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
             Ok(bytes) => {
-                let checkpoint: InflightSnapshot = deserialize(&bytes, "inflight snapshot")?;
+                let mut checkpoint: InflightSnapshot = deserialize(&bytes, "inflight snapshot")?;
                 if checkpoint.version != INFLIGHT_SNAPSHOT_VERSION {
                     return Err(SessionStoreError::Corrupt {
                         kind: "inflight snapshot",
@@ -1866,6 +1874,11 @@ impl SessionManager {
                             checkpoint.version, INFLIGHT_SNAPSHOT_VERSION
                         ),
                     });
+                }
+                #[cfg(feature = "codeintel")]
+                if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root)
+                {
+                    blobs.hydrate_messages_images(&mut checkpoint.snapshot.messages);
                 }
                 validate_snapshot(&checkpoint.snapshot)?;
                 Ok(Some(checkpoint))
@@ -1942,6 +1955,13 @@ impl SessionManager {
         };
         if checkpoint.replay_safe {
             checkpoint.replay_safe = false;
+            #[cfg(feature = "codeintel")]
+            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+                let dehydrated = blobs.dehydrate_messages_images(&checkpoint.snapshot.messages);
+                if let std::borrow::Cow::Owned(msgs) = dehydrated {
+                    checkpoint.snapshot.messages = msgs;
+                }
+            }
             let bytes = serialize_bounded(&checkpoint, "inflight snapshot", MAX_SNAPSHOT_BYTES)?;
             atomic_write(&self.inflight_path(id)?, &bytes)?;
         }
@@ -2128,6 +2148,25 @@ impl SessionManager {
     /// Persist the working-set snapshot (atomic). Overwrites every turn.
     pub fn save_snapshot(&self, id: &str, snap: &SessionSnapshot) -> SessionResult<()> {
         validate_snapshot(snap)?;
+        #[cfg(feature = "codeintel")]
+        let bytes = {
+            let mut owned_snap = None;
+            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+                if let std::borrow::Cow::Owned(msgs) =
+                    blobs.dehydrate_messages_images(&snap.messages)
+                {
+                    let mut cloned = snap.clone();
+                    cloned.messages = msgs;
+                    owned_snap = Some(cloned);
+                }
+            }
+            serialize_bounded(
+                owned_snap.as_ref().unwrap_or(snap),
+                "snapshot",
+                MAX_SNAPSHOT_BYTES,
+            )?
+        };
+        #[cfg(not(feature = "codeintel"))]
         let bytes = serialize_bounded(snap, "snapshot", MAX_SNAPSHOT_BYTES)?;
         self.with_meta_lock(id, || {
             self.ensure_native_writable(id, "save snapshot")?;
@@ -2139,7 +2178,11 @@ impl SessionManager {
     pub fn load_snapshot(&self, id: &str) -> SessionResult<SessionSnapshot> {
         let bytes =
             read_regular_file_bounded(&self.snapshot_path(id)?, "snapshot", MAX_SNAPSHOT_BYTES)?;
-        let snapshot: SessionSnapshot = deserialize(&bytes, "snapshot")?;
+        let mut snapshot: SessionSnapshot = deserialize(&bytes, "snapshot")?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+            blobs.hydrate_messages_images(&mut snapshot.messages);
+        }
         validate_snapshot(&snapshot)?;
         self.restore_todo_board_with_messages(id, Some(&snapshot.messages));
         Ok(snapshot)

@@ -232,11 +232,47 @@ fn read_file(path: &Path) -> Vec<SessionInput> {
 
 /// One physical read for both the deduped rows and the raw non-empty line
 /// count. Compaction uses the count to avoid a second full read just to decide
+fn dehydrate_input_for_disk(root: &Path, input: &SessionInput) -> Option<SessionInput> {
+    #[cfg(feature = "codeintel")]
+    {
+        let has_inline = input
+            .images
+            .iter()
+            .any(|img| !img.data.is_empty() && !img.data.starts_with("blob:"));
+        if !has_inline {
+            return None;
+        }
+        let blobs_dir = super::blob_store::default_blobs_dir_for_inputs_root(root);
+        let store = super::blob_store::GlobalBlobStore::open_shared(blobs_dir).ok()?;
+        let mut cloned = input.clone();
+        store.dehydrate_image_contents(&mut cloned.images);
+        return Some(cloned);
+    }
+    #[cfg(not(feature = "codeintel"))]
+    {
+        let _ = (root, input);
+        None
+    }
+}
+
+fn hydrate_input_from_disk(root: &Path, input: &mut SessionInput) {
+    #[cfg(feature = "codeintel")]
+    if input.images.iter().any(|img| img.data.starts_with("blob:")) {
+        let blobs_dir = super::blob_store::default_blobs_dir_for_inputs_root(root);
+        if let Ok(store) = super::blob_store::GlobalBlobStore::open_shared(blobs_dir) {
+            store.hydrate_image_contents(&mut input.images);
+        }
+    }
+    #[cfg(not(feature = "codeintel"))]
+    let _ = (root, input);
+}
+
 /// whether it would drop anything.
 fn read_file_with_line_count(path: &Path) -> (Vec<SessionInput>, usize) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return (Vec::new(), 0);
     };
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
     let mut by_id: HashMap<String, SessionInput> = HashMap::new();
     let mut lines = 0usize;
     for line in text.lines() {
@@ -244,9 +280,10 @@ fn read_file_with_line_count(path: &Path) -> (Vec<SessionInput>, usize) {
             continue;
         }
         lines += 1;
-        let Ok(input) = serde_json::from_str::<SessionInput>(line) else {
+        let Ok(mut input) = serde_json::from_str::<SessionInput>(line) else {
             continue;
         };
+        hydrate_input_from_disk(root, &mut input);
         match by_id.get(&input.id) {
             Some(previous) if previous.seq >= input.seq => {}
             _ => {
@@ -299,7 +336,10 @@ pub fn append_global(input: &mut SessionInput) -> std::io::Result<()> {
 }
 
 fn append_row(path: &Path, input: &SessionInput) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(input).map_err(std::io::Error::other)?;
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
+    let owned = dehydrate_input_for_disk(root, input);
+    let mut line = serde_json::to_vec(owned.as_ref().unwrap_or(input))
+        .map_err(std::io::Error::other)?;
     line.push(b'\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(&line)?;
@@ -747,7 +787,10 @@ fn compact_locked(root: &Path, session_id: &str) -> std::io::Result<usize> {
     std::fs::create_dir_all(root)?;
     let mut bytes = Vec::with_capacity(kept.len() * 256);
     for row in &kept {
-        bytes.extend(serde_json::to_vec(row).map_err(std::io::Error::other)?);
+        let owned = dehydrate_input_for_disk(root, row);
+        bytes.extend(
+            serde_json::to_vec(owned.as_ref().unwrap_or(row)).map_err(std::io::Error::other)?,
+        );
         bytes.push(b'\n');
     }
     let tmp = path.with_extension("jsonl.tmp");

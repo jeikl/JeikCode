@@ -17,11 +17,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use base64::Engine as _;
+use jeikcode_kernel::message::{ImageContent, Message};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
+use super::display::DisplayImage;
 use super::now_ms;
 use super::repo::BlobStore;
+
+/// Prefix marking a `data/blobs/` SHA-256 image reference stored in place of inline base64.
+pub const IMAGE_BLOB_REF_PREFIX: &str = "blob:";
+/// Valid 1x1 transparent PNG fallback used when a referenced image blob is missing on disk.
+pub const MISSING_IMAGE_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 /// Private framing header for `zstd`-compressed blobs (avoids ambiguity with arbitrary binaries).
 pub const BLOB_ZSTD_MAGIC: &[u8] = b"JEIKCODE-ZSTD-V1\0";
@@ -80,6 +89,19 @@ pub fn data_dir_for_sessions_root(root: &Path) -> PathBuf {
 /// Resolve the `data/blobs/` directory for a project session bucket root.
 pub fn default_blobs_dir_for(root: &Path) -> PathBuf {
     data_dir_for_sessions_root(root).join("blobs")
+}
+
+/// Resolve the `data/blobs/` directory corresponding to a `session-inputs/` root.
+///
+/// - Production: `$JEIKCODE_HOME/session-inputs` -> `$JEIKCODE_HOME/data/blobs/`
+/// - Isolated temp dirs: `<root>` -> `<root>/.data/blobs/`
+pub fn default_blobs_dir_for_inputs_root(root: &Path) -> PathBuf {
+    if root.file_name() == Some(std::ffi::OsStr::new("session-inputs")) {
+        if let Some(home) = root.parent() {
+            return home.join("data").join("blobs");
+        }
+    }
+    root.join(".data").join("blobs")
 }
 
 /// Resolve the `data/telemetry.db` path for a project session bucket root.
@@ -309,6 +331,18 @@ impl GlobalBlobStore {
         kind: BlobKind,
         media_type: Option<&str>,
     ) -> io::Result<String> {
+        self.put_typed_pinned(bytes, kind, media_type, false)
+    }
+
+    /// Store `bytes` with an explicit initial pin flag (pinned blobs are never evicted by
+    /// routine TTL/LRU sweeps, keeping durable chat images safe). Existing pins are preserved.
+    pub fn put_typed_pinned(
+        &self,
+        bytes: &[u8],
+        kind: BlobKind,
+        media_type: Option<&str>,
+        pinned: bool,
+    ) -> io::Result<String> {
         let sha = sha256_hex(bytes);
         let path = self.shard_path(&sha)?;
         let now = now_ms().max(0);
@@ -334,12 +368,21 @@ impl GlobalBlobStore {
                 "INSERT INTO blobs_meta (
                      sha256, kind, media_type, raw_bytes, stored_bytes,
                      pinned, created_at_ms, last_access_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
                  ON CONFLICT(sha256) DO UPDATE SET
                      last_access_ms = excluded.last_access_ms,
                      stored_bytes = excluded.stored_bytes,
+                     pinned = MAX(blobs_meta.pinned, excluded.pinned),
                      media_type = COALESCE(excluded.media_type, blobs_meta.media_type)",
-                params![sha, kind.as_str(), media_type, raw_bytes, stored_bytes, now],
+                params![
+                    sha,
+                    kind.as_str(),
+                    media_type,
+                    raw_bytes,
+                    stored_bytes,
+                    i64::from(pinned),
+                    now
+                ],
             )
             .map_err(io_err_from_sqlite)?;
             tx.commit().map_err(io_err_from_sqlite)?;
@@ -471,6 +514,106 @@ impl GlobalBlobStore {
         .map_err(io_err_from_sqlite)?;
         tx.commit().map_err(io_err_from_sqlite)?;
         Ok(())
+    }
+
+    /// Decode base64 image bytes into the global blob pool (pinned) and return `blob:<sha256>`.
+    /// Leaves empty strings, existing `blob:` refs, or non-base64 payloads untouched (fail-open).
+    pub fn dehydrate_image_data(&self, media_type: &str, data: &str) -> String {
+        if data.is_empty() || data.starts_with(IMAGE_BLOB_REF_PREFIX) {
+            return data.to_string();
+        }
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return data.to_string();
+        };
+        match self.put_typed_pinned(&raw, BlobKind::Image, Some(media_type), true) {
+            Ok(sha) => format!("{IMAGE_BLOB_REF_PREFIX}{sha}"),
+            Err(error) => {
+                tracing::warn!(
+                    target: "jeikcode::blob_store",
+                    %error,
+                    "failed to store image blob; keeping inline base64"
+                );
+                data.to_string()
+            }
+        }
+    }
+
+    /// Resolve a `blob:<sha256>` reference back to base64. Returns `None` only when a `blob:`
+    /// reference is missing or unreadable on disk; legacy inline strings return `Some(data)`.
+    pub fn hydrate_image_data(&self, data: &str) -> Option<String> {
+        let Some(sha) = data.strip_prefix(IMAGE_BLOB_REF_PREFIX) else {
+            return Some(data.to_string());
+        };
+        let raw = self.get_bytes(sha).ok().flatten()?;
+        Some(base64::engine::general_purpose::STANDARD.encode(raw))
+    }
+
+    pub fn dehydrate_image_contents(&self, images: &mut [ImageContent]) {
+        for img in images {
+            if !img.data.is_empty() && !img.data.starts_with(IMAGE_BLOB_REF_PREFIX) {
+                img.data = self.dehydrate_image_data(&img.media_type, &img.data);
+            }
+        }
+    }
+
+    pub fn hydrate_image_contents(&self, images: &mut [ImageContent]) {
+        for img in images {
+            if img.data.starts_with(IMAGE_BLOB_REF_PREFIX) {
+                img.data = self
+                    .hydrate_image_data(&img.data)
+                    .unwrap_or_else(|| MISSING_IMAGE_PNG_BASE64.to_string());
+            }
+        }
+    }
+
+    pub fn dehydrate_display_images(&self, images: &mut [DisplayImage]) {
+        for img in images {
+            let needs = !img.missing
+                && !img.data.is_empty()
+                && !img.data.starts_with(IMAGE_BLOB_REF_PREFIX);
+            if needs {
+                img.data = self.dehydrate_image_data(&img.media_type, &img.data);
+            }
+        }
+    }
+
+    pub fn hydrate_display_images(&self, images: &mut [DisplayImage]) {
+        for img in images {
+            if img.data.starts_with(IMAGE_BLOB_REF_PREFIX) {
+                match self.hydrate_image_data(&img.data) {
+                    Some(encoded) => img.data = encoded,
+                    None => {
+                        img.data = MISSING_IMAGE_PNG_BASE64.to_string();
+                        img.missing = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return a dehydrated copy only if at least one message contains inline base64 images.
+    pub fn dehydrate_messages_images<'a>(&self, messages: &'a [Message]) -> Cow<'a, [Message]> {
+        let needs_dehydrate = messages.iter().any(|msg| {
+            msg.images
+                .iter()
+                .any(|img| !img.data.is_empty() && !img.data.starts_with(IMAGE_BLOB_REF_PREFIX))
+        });
+        if !needs_dehydrate {
+            return Cow::Borrowed(messages);
+        }
+        let mut cloned = messages.to_vec();
+        for msg in &mut cloned {
+            self.dehydrate_image_contents(&mut msg.images);
+        }
+        Cow::Owned(cloned)
+    }
+
+    pub fn hydrate_messages_images(&self, messages: &mut [Message]) {
+        for msg in messages {
+            if !msg.images.is_empty() {
+                self.hydrate_image_contents(&mut msg.images);
+            }
+        }
     }
 
     /// Evict expired or excess unpinned blobs using the SQLite `idx_blobs_lru` index.
@@ -698,5 +841,96 @@ mod tests {
         assert_eq!(removed2, 1);
         assert!(store.get_bytes(&fresh).unwrap().is_none());
         assert!(store.get_bytes(&old_pinned).unwrap().is_some());
+    }
+
+    #[test]
+    fn chat_image_dehydration_deduplicates_pins_and_hydrates_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GlobalBlobStore::open(dir.path().join("blobs")).unwrap();
+        let raw_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_png);
+
+        let mut msg = Message::user("check screenshot");
+        msg.images.push(ImageContent::new("image/png", &b64));
+        let dehydrated = store.dehydrate_messages_images(std::slice::from_ref(&msg));
+        let blob_ref = dehydrated[0].images[0].data.clone();
+        assert!(blob_ref.starts_with(IMAGE_BLOB_REF_PREFIX));
+        // Live original message must never be mutated.
+        assert_eq!(msg.images[0].data, b64);
+
+        let mut disp = vec![DisplayImage {
+            media_type: "image/png".into(),
+            data: b64.clone(),
+            missing: false,
+        }];
+        store.dehydrate_display_images(&mut disp);
+        assert_eq!(disp[0].data, blob_ref);
+
+        // Pinned chat image survives aggressive TTL/count pruning.
+        let (removed, _) = store.prune_lru(0, 0, 1).unwrap();
+        assert_eq!(removed, 0);
+
+        let mut hydrated_msgs = dehydrated.into_owned();
+        store.hydrate_messages_images(&mut hydrated_msgs);
+        assert_eq!(hydrated_msgs[0].images[0].data, b64);
+
+        store.hydrate_display_images(&mut disp);
+        assert_eq!(disp[0].data, b64);
+        assert!(!disp[0].missing);
+
+        // Missing blob falls back gracefully without leaking raw `blob:` ref.
+        let mut missing_disp = vec![DisplayImage {
+            media_type: "image/png".into(),
+            data: format!("{IMAGE_BLOB_REF_PREFIX}{}", "f".repeat(64)),
+            missing: false,
+        }];
+        store.hydrate_display_images(&mut missing_disp);
+        assert!(missing_disp[0].missing);
+        assert_eq!(missing_disp[0].data, MISSING_IMAGE_PNG_BASE64);
+    }
+
+    #[test]
+    fn snapshot_and_inputs_persist_blob_refs_and_hydrate_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions").join("proj");
+        let inputs_dir = dir.path().join("session-inputs");
+        let mgr = super::super::manager::SessionManager::with_root(&sessions_dir);
+        let raw_png = vec![0x89, 0x50, 0x4E, 0x47, 9, 8, 7, 6];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_png);
+        let expected_sha = sha256_hex(&raw_png);
+        let expected_ref = format!("{IMAGE_BLOB_REF_PREFIX}{expected_sha}");
+
+        let mut msg = Message::user("snap image");
+        msg.images.push(ImageContent::new("image/png", &b64));
+        let snap = jeikcode_kernel::message::SessionSnapshot::new(vec![msg]);
+        mgr.save_snapshot("s-img", &snap).unwrap();
+        let raw_snap = fs::read_to_string(mgr.snapshot_path("s-img").unwrap()).unwrap();
+        assert!(raw_snap.contains(&expected_ref));
+        assert!(!raw_snap.contains(&b64));
+        let loaded = mgr.load_snapshot("s-img").unwrap();
+        assert_eq!(loaded.messages[0].images[0].data, b64);
+
+        let mut input = super::super::inputs::SessionInput {
+            id: "in-1".into(),
+            session_id: "s-img".into(),
+            delivery: "prompt".into(),
+            status: "admitted".into(),
+            text: "hi".into(),
+            images: vec![ImageContent::new("image/png", &b64)],
+            ..Default::default()
+        };
+        super::super::inputs::append(&inputs_dir, &mut input).unwrap();
+        let raw_in = fs::read_to_string(inputs_dir.join("s-img.jsonl")).unwrap();
+        assert!(raw_in.contains(&expected_ref));
+        assert!(!raw_in.contains(&b64));
+        let rows = super::super::inputs::list(&inputs_dir, "s-img");
+        assert_eq!(rows[0].images[0].data, b64);
+        assert!(dir
+            .path()
+            .join("data")
+            .join("blobs")
+            .join(&expected_sha[..2])
+            .join(&expected_sha)
+            .exists());
     }
 }

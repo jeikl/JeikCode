@@ -374,10 +374,19 @@ impl TimelineReader for SessionManager {
         file.seek(SeekFrom::Start(indexed_start.offset)).ok()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
+        #[cfg(feature = "codeintel")]
+        let blobs = super::blob_store::GlobalBlobStore::for_sessions_root(self.root()).ok();
         let records: Vec<DisplayRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
-            .filter_map(|line| serde_json::from_slice::<DisplayRecord>(line).ok())
+            .filter_map(|line| {
+                let mut record = serde_json::from_slice::<DisplayRecord>(line).ok()?;
+                #[cfg(feature = "codeintel")]
+                if let Some(store) = &blobs {
+                    store.hydrate_display_images(&mut record.images);
+                }
+                Some(record)
+            })
             .collect();
         if records.len() != total - start {
             return None;
