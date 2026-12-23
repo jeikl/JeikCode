@@ -21,7 +21,10 @@ pub fn register_storage_migration_routes(router: Router<AppState>) -> Router<App
         .route("/api/system/storage-migrate", post(start_storage_migration))
         .route("/api/system/storage-rollback", post(start_storage_rollback))
         .route("/api/system/storage-dismiss", post(dismiss_storage_prompt))
-        .route("/api/system/storage-archive-clean", post(clean_storage_archives))
+        .route(
+            "/api/system/storage-archive-clean",
+            post(clean_storage_archives),
+        )
 }
 
 async fn get_storage_status() -> Response {

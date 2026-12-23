@@ -21,8 +21,8 @@ use super::blob_store::{GlobalBlobStore, IMAGE_BLOB_REF_PREFIX};
 use super::manager::{validate_session_id, SessionManager, SessionMeta};
 use super::now_ms;
 use super::sqlite_engine::{
-    active_storage_engine_mode, parse_requested_shard_count, ShardedSqliteEngine, StorageEngineMode,
-    DEFAULT_SHARD_COUNT,
+    active_storage_engine_mode, parse_requested_shard_count, ShardedSqliteEngine,
+    StorageEngineMode, DEFAULT_SHARD_COUNT,
 };
 use super::sqlite_repo::{
     NewTimelineItem, NewTimelinePart, SqliteSessionStore, SqliteSessionSummary,
@@ -122,7 +122,10 @@ pub fn take_reset_client_cache() -> bool {
 }
 
 pub fn current_progress() -> StorageMigrationProgress {
-    progress_cell().lock().map(|g| g.clone()).unwrap_or_default()
+    progress_cell()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 pub fn is_migration_busy() -> bool {
@@ -149,8 +152,8 @@ pub fn set_migration_dismissed(home: &Path, dismissed: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(&StorageMigrationPref { dismissed })
-        .map_err(io::Error::other)?;
+    let bytes =
+        serde_json::to_vec_pretty(&StorageMigrationPref { dismissed }).map_err(io::Error::other)?;
     write_atomic(&path, &bytes)
 }
 
@@ -342,7 +345,10 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                let Some(sid) = name.to_string_lossy().strip_suffix(".meta").map(str::to_string)
+                let Some(sid) = name
+                    .to_string_lossy()
+                    .strip_suffix(".meta")
+                    .map(str::to_string)
                 else {
                     continue;
                 };
@@ -415,7 +421,13 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     }
     let _ = fs::remove_dir_all(&staging);
 
-    set_progress("archive", 85, "Archiving legacy files to .tar.zst", true, None);
+    set_progress(
+        "archive",
+        85,
+        "Archiving legacy files to .tar.zst",
+        true,
+        None,
+    );
     let archive_name = format!("legacy-sessions-{}.tar.zst", now_ms().max(0));
     let archive_dir = data_dir.join("archive");
     fs::create_dir_all(&archive_dir)?;
@@ -724,7 +736,9 @@ pub fn extract_tar_zst_archive(archive: &Path, dest: &Path) -> io::Result<()> {
             decoder.read_exact(&mut skip[..pad])?;
         }
         if typeflag == b'L' {
-            let s = String::from_utf8_lossy(&data).trim_end_matches('\0').to_string();
+            let s = String::from_utf8_lossy(&data)
+                .trim_end_matches('\0')
+                .to_string();
             pending_long_name = Some(s);
             continue;
         }
