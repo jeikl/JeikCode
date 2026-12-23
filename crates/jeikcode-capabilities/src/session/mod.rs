@@ -34,6 +34,7 @@ mod mtime_file;
 pub mod partial;
 pub mod presentation;
 pub mod recall;
+pub mod repo;
 #[cfg(feature = "provider")]
 pub mod request_params;
 pub mod rewind;
@@ -76,6 +77,10 @@ pub use presentation::{
     PresentationFile, PresentationRole,
 };
 pub use recall::{KeywordIndex, RecallIndex, RecallTool};
+pub use repo::{
+    BlobStore, DisplayRevision, RevisionToken, SessionFreshnessStamp, SessionRepo, TelemetryRepo,
+    TimelineReader, TranscriptFileState,
+};
 #[cfg(feature = "provider")]
 pub use request_params::{
     EffectiveSessionRequest, SessionRequestOverride, SessionRequestSource, SESSION_REQUEST_VERSION,

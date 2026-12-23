@@ -1449,13 +1449,8 @@ pub fn persist_pre_runtime_terminal(
 ) -> anyhow::Result<()> {
     let manager = SessionManager::for_project(working_dir);
     let lease = manager.acquire_lease(id)?;
-    let has_existing = [
-        manager.meta_path(id)?,
-        manager.snapshot_path(id)?,
-        manager.legacy_path(id)?,
-    ]
-    .iter()
-    .any(|path| path.exists());
+    use jeikcode_capabilities::session::SessionRepo;
+    let has_existing = manager.has_existing_session(id);
     let mut native_snapshot = snapshot.clone();
     if has_existing {
         let outcome = converge_session(&manager, &lease)?;
@@ -1537,7 +1532,7 @@ pub(crate) fn delete_catalog_session_in_root(
     }
     if !found {
         return Err(SessionStoreError::NotFound {
-            path: manager.meta_path(id)?,
+            path: manager.root().join(format!("{id}.meta")),
         }
         .into());
     }

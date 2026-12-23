@@ -537,7 +537,7 @@ fn read_display_tail_view(
     turn_running: bool,
     snapshot_last_turn: u64,
 ) -> Option<DisplayTailView> {
-    use std::io::{Read, Seek, SeekFrom};
+    use jeikcode_capabilities::session::TimelineReader;
 
     if tail == 0 || turn_running {
         return None;
@@ -583,32 +583,7 @@ fn read_display_tail_view(
             start = position;
         }
     }
-    let path = manager.display_path(&session.meta.id).ok()?;
-    let mut file = std::fs::File::open(&path).ok()?;
-    file.seek(SeekFrom::Start(index[start].offset)).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let records: Vec<jeikcode_capabilities::session::DisplayRecord> = bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
-            serde_json::from_slice::<jeikcode_capabilities::session::DisplayRecord>(line).ok()
-        })
-        .collect();
-    if records.len() != total - start {
-        return None;
-    }
-    // A stale/same-length index must not paint the wrong window: verify every
-    // parsed record against the index identity (seq + role + id).
-    for (offset, record) in records.iter().enumerate() {
-        let indexed = &index[start + offset];
-        if record.seq != indexed.seq
-            || !record.role.eq_ignore_ascii_case(&indexed.role)
-            || record.id != indexed.id
-        {
-            return None;
-        }
-    }
+    let records = manager.read_display_tail_from_index(&session.meta.id, &index, start)?;
 
     let already_prefixed = meta.backfilled
         || index.first().is_some_and(|row| {
@@ -3280,15 +3255,9 @@ fn invalidate_session_precompute_after_mutation(
     id: &str,
     messages: &[jeikcode_kernel::message::Message],
 ) {
+    use jeikcode_capabilities::session::SessionRepo;
     jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(id, messages);
-    if let Ok(pre_path) = manager.precompact_path(id) {
-        let arch = manager.artifacts_dir(id).ok();
-        jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
-            &pre_path,
-            arch.as_deref(),
-            messages,
-        );
-    }
+    manager.invalidate_precompact_if_stale(id, messages);
 }
 
 fn resync_todo_board_after_rewind(id: &str, messages: &[jeikcode_kernel::message::Message]) {
@@ -11283,22 +11252,13 @@ fn session_view_disk_sig(
     session_id: &str,
     manager: Option<&NativeSessionManager>,
 ) -> ((u64, u64), (u64, u64)) {
-    let stat = |path: Option<std::path::PathBuf>| -> (u64, u64) {
-        let Some(path) = path else { return (0, 0) };
-        let Ok(meta) = std::fs::metadata(path) else {
-            return (0, 0);
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-            .unwrap_or(0);
-        (mtime, meta.len())
+    use jeikcode_capabilities::session::SessionRepo;
+    let Some(manager) = manager else {
+        return ((0, 0), (0, 0));
     };
     (
-        stat(manager.and_then(|m| m.meta_path(session_id).ok())),
-        stat(manager.and_then(|m| m.telemetry_path(session_id).ok())),
+        manager.meta_revision(session_id).as_ms_len_pair(),
+        manager.telemetry_revision(session_id).as_ms_len_pair(),
     )
 }
 
@@ -11910,42 +11870,15 @@ struct SessionFreshness {
     running: bool,
 }
 
-fn stat_session_file(path: &std::path::Path, bytes: &mut u64, mtime_ms: &mut u64) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    *bytes = bytes.saturating_add(meta.len());
-    let Ok(modified) = meta.modified() else {
-        return;
-    };
-    let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) else {
-        return;
-    };
-    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    *mtime_ms = (*mtime_ms).max(ms);
-}
-
-/// Stat the transcript files only. Does not read or parse message bodies.
+/// Stat the transcript files via `SessionRepo`. Does not read or parse message bodies.
 fn session_disk_freshness(project_hash: &str, session_id: &str) -> SessionFreshness {
+    use jeikcode_capabilities::session::SessionRepo;
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(project_hash));
-    let mut bytes = 0u64;
-    let mut mtime_ms = 0u64;
-    for path in [
-        manager.snapshot_path(session_id),
-        manager.jsonl_path(session_id),
-        manager.presentation_path(session_id),
-        manager.meta_path(session_id),
-        manager.telemetry_path(session_id),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        stat_session_file(&path, &mut bytes, &mut mtime_ms);
-    }
+    let stamp = manager.disk_freshness(session_id);
     SessionFreshness {
-        bytes,
-        mtime_ms,
+        bytes: stamp.bytes,
+        mtime_ms: stamp.mtime_ms,
         running: false,
     }
 }
@@ -12438,15 +12371,13 @@ fn build_session_detail_response(
                     // turn is never frozen into the log half-way. If an existing log
                     // is already beyond the readable ceiling, do not rewrite it on
                     // every read (the next read would fail the same way).
-                    let display_too_large = display_manager
-                        .display_path(&session.meta.id)
-                        .ok()
-                        .and_then(|path| std::fs::metadata(path).ok())
-                        .is_some_and(|metadata| {
-                            metadata.len()
-                                > jeikcode_capabilities::session::display::MAX_DISPLAY_READ_BYTES
-                                    as u64
-                        });
+                    let display_too_large = {
+                        use jeikcode_capabilities::session::TimelineReader;
+                        display_manager.display_exceeds_bytes(
+                            &session.meta.id,
+                            jeikcode_capabilities::session::display::MAX_DISPLAY_READ_BYTES,
+                        )
+                    };
                     if !turn_running && !messages.is_empty() && !display_too_large {
                         let records: Vec<_> = messages
                             .iter()
@@ -12648,15 +12579,6 @@ pub(crate) struct ImageSidecar {
     pub sets: Vec<Vec<ImageData>>,
 }
 
-fn image_sidecar_path(working_dir: &std::path::Path, session_id: &str) -> Option<PathBuf> {
-    jeikcode_capabilities::session::validate_session_id(session_id).ok()?;
-    Some(
-        jeikcode_capabilities::session::SessionManager::for_project(working_dir)
-            .root()
-            .join(format!("{session_id}.images.json")),
-    )
-}
-
 /// Append a VL-preprocessed message's ORIGINAL images to the session's display-only
 /// sidecar. Best-effort: a failure just means the image later shows as the "missing"
 /// placeholder — it never blocks the turn and never touches the model context.
@@ -12665,34 +12587,18 @@ pub(crate) fn append_display_images(
     session_id: &str,
     images: Vec<ImageData>,
 ) {
+    use jeikcode_capabilities::session::SessionRepo;
     if images.is_empty() {
         return;
     }
-    let Some(path) = image_sidecar_path(working_dir, session_id) else {
-        return;
-    };
-    let mut sidecar: ImageSidecar = std::fs::read(&path)
-        .ok()
+    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
+    let mut sidecar: ImageSidecar = manager
+        .read_images_sidecar_bytes(session_id)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     sidecar.sets.push(images);
     if let Ok(bytes) = serde_json::to_vec(&sidecar) {
-        static IMG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = IMG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(
-            ".{session_id}.images.{}.{seq}.tmp",
-            std::process::id()
-        ));
-        if std::fs::write(&tmp, bytes).is_ok() {
-            #[cfg(windows)]
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::rename(&tmp, &path);
-            }
-            #[cfg(not(windows))]
-            let _ = std::fs::rename(&tmp, &path);
-        }
-        let _ = std::fs::remove_file(&tmp);
+        let _ = manager.write_images_sidecar_bytes(session_id, &bytes);
     }
 }
 
@@ -12704,11 +12610,10 @@ pub(crate) fn attach_display_images(
     working_dir: &std::path::Path,
     session_id: &str,
 ) {
-    let Some(path) = image_sidecar_path(working_dir, session_id) else {
-        return;
-    };
-    let sets = std::fs::read(path)
-        .ok()
+    use jeikcode_capabilities::session::SessionRepo;
+    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
+    let sets = manager
+        .read_images_sidecar_bytes(session_id)
         .and_then(|bytes| serde_json::from_slice::<ImageSidecar>(&bytes).ok())
         .map(|sidecar| sidecar.sets)
         .unwrap_or_default();
@@ -13086,10 +12991,7 @@ fn sub_global_display_bytes(bytes: u64) {
 
 struct DisplayLogCacheEntry {
     key: String,
-    log_mtime: Option<std::time::SystemTime>,
-    log_len: u64,
-    meta_mtime: Option<std::time::SystemTime>,
-    meta_len: u64,
+    rev: jeikcode_capabilities::session::DisplayRevision,
     meta: jeikcode_capabilities::session::DisplayMeta,
     records: Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 }
@@ -13113,20 +13015,13 @@ impl DisplayLogCache {
     fn get(
         &mut self,
         key: &str,
-        log_mtime: Option<std::time::SystemTime>,
-        log_len: u64,
-        meta_mtime: Option<std::time::SystemTime>,
-        meta_len: u64,
+        rev: jeikcode_capabilities::session::DisplayRevision,
     ) -> Option<(
         jeikcode_capabilities::session::DisplayMeta,
         Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
     )> {
         let entry = self.entries.get(key)?;
-        if entry.log_mtime != log_mtime
-            || entry.log_len != log_len
-            || entry.meta_mtime != meta_mtime
-            || entry.meta_len != meta_len
-        {
+        if entry.rev != rev {
             return None;
         }
         let meta = entry.meta.clone();
@@ -13138,9 +13033,9 @@ impl DisplayLogCache {
 
     fn insert(&mut self, entry: DisplayLogCacheEntry) {
         let key = entry.key.clone();
-        let bytes = entry.log_len.saturating_add(entry.meta_len);
+        let bytes = entry.rev.total_bytes();
         if let Some(previous) = self.entries.remove(&key) {
-            let prev_bytes = previous.log_len.saturating_add(previous.meta_len);
+            let prev_bytes = previous.rev.total_bytes();
             self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
             if self.track_global {
                 sub_global_display_bytes(prev_bytes);
@@ -13163,7 +13058,7 @@ impl DisplayLogCache {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
-                let evicted_bytes = evicted.log_len.saturating_add(evicted.meta_len);
+                let evicted_bytes = evicted.rev.total_bytes();
                 self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
                 if self.track_global {
                     sub_global_display_bytes(evicted_bytes);
@@ -13173,21 +13068,15 @@ impl DisplayLogCache {
     }
 
     fn invalidate_session(&mut self, session_id: &str) {
-        let target_name = format!("{session_id}.display.jsonl");
         let keys: Vec<String> = self
             .entries
             .keys()
-            .filter(|k| {
-                std::path::Path::new(k.as_str())
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    == Some(target_name.as_str())
-            })
+            .filter(|k| k.rsplit('\u{1f}').next() == Some(session_id))
             .cloned()
             .collect();
         for key in keys {
             if let Some(removed) = self.entries.remove(&key) {
-                let removed_bytes = removed.log_len.saturating_add(removed.meta_len);
+                let removed_bytes = removed.rev.total_bytes();
                 self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
                 if self.track_global {
                     sub_global_display_bytes(removed_bytes);
@@ -13234,7 +13123,7 @@ fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCach
     &shards[display_cache_shard_idx(id)]
 }
 
-/// 只读探测 `DisplayLogCache` 命中（先查内存分片再校验文件戳，冷未命中零磁盘 stat）。
+/// 只读探测 `DisplayLogCache` 命中（先查内存分片再校验 opaque revision，冷未命中零磁盘 stat）。
 pub(crate) fn peek_display_cached(
     manager: &NativeSessionManager,
     id: &str,
@@ -13242,8 +13131,8 @@ pub(crate) fn peek_display_cached(
     jeikcode_capabilities::session::DisplayMeta,
     Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 )> {
-    let log_path = manager.display_path(id).ok()?;
-    let key = log_path.to_string_lossy().into_owned();
+    use jeikcode_capabilities::session::TimelineReader;
+    let key = manager.display_cache_key(id);
     let cache = display_log_cache_shard(id);
     // 先仅持分片锁确认 key 是否存在，绝大部分冷会话可直接零 syscall 跳过。
     {
@@ -13252,32 +13141,20 @@ pub(crate) fn peek_display_cached(
             return None;
         }
     }
-    let meta_path = manager.display_meta_path(id).ok()?;
-    let log_metadata = std::fs::metadata(&log_path).ok()?;
-    let meta_metadata = std::fs::metadata(&meta_path).ok()?;
-    let log_len = log_metadata.len();
-    if log_len > MAX_CACHED_DISPLAY_BYTES {
+    let rev = manager.display_revision(id)?;
+    if rev.log.size_bytes > MAX_CACHED_DISPLAY_BYTES {
         return None;
     }
-    let log_mtime = log_metadata.modified().ok();
-    let meta_mtime = meta_metadata.modified().ok();
-    let meta_len = meta_metadata.len();
     let guard = cache.lock().ok()?;
     let entry = guard.entries.get(&key)?;
-    if entry.log_mtime == log_mtime
-        && entry.log_len == log_len
-        && entry.meta_mtime == meta_mtime
-        && entry.meta_len == meta_len
-    {
+    if entry.rev == rev {
         Some((entry.meta.clone(), entry.records.clone()))
     } else {
         None
     }
 }
 
-/// Read a complete display log with an mtime+length guarded cache. The log is
-/// append-only; both the log and its meta sidecar are part of the fingerprint,
-/// so a new turn (or a backfill/invalidation) misses the cache immediately.
+/// Read a complete display log with an opaque revision-guarded cache.
 fn read_display_cached(
     manager: &NativeSessionManager,
     id: &str,
@@ -13296,40 +13173,31 @@ fn read_display_with_cache(
     jeikcode_capabilities::session::DisplayMeta,
     Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 )> {
-    let log_path = manager.display_path(id).ok()?;
-    let meta_path = manager.display_meta_path(id).ok()?;
-    let log_metadata = std::fs::metadata(&log_path).ok()?;
-    let meta_metadata = std::fs::metadata(&meta_path).ok()?;
-    let log_mtime = log_metadata.modified().ok();
-    let meta_mtime = meta_metadata.modified().ok();
-    let log_len = log_metadata.len();
-    let meta_len = meta_metadata.len();
-    let key = log_path.to_string_lossy().into_owned();
+    use jeikcode_capabilities::session::TimelineReader;
+    let rev = manager.display_revision(id)?;
+    let key = manager.display_cache_key(id);
 
     // Do not cache an oversized log: the read itself is the memory risk.
-    if log_len > MAX_CACHED_DISPLAY_BYTES {
+    if rev.log.size_bytes > MAX_CACHED_DISPLAY_BYTES {
         return manager
-            .read_display(id)
+            .read_display_all(id)
             .ok()
             .flatten()
             .map(|(meta, records)| (meta, Arc::new(records)));
     }
 
     if let Ok(mut guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key, log_mtime, log_len, meta_mtime, meta_len) {
+        if let Some(hit) = guard.get(&key, rev) {
             return Some(hit);
         }
     }
 
-    let (meta, records) = manager.read_display(id).ok().flatten()?;
+    let (meta, records) = manager.read_display_all(id).ok().flatten()?;
     let records = Arc::new(records);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(DisplayLogCacheEntry {
             key,
-            log_mtime,
-            log_len,
-            meta_mtime,
-            meta_len,
+            rev,
             meta: meta.clone(),
             records: records.clone(),
         });
@@ -13337,14 +13205,10 @@ fn read_display_with_cache(
     Some((meta, records))
 }
 
-/// Single-entry cache for the parsed raw transcript. `getSession` is called on
-/// every history page (48 rows) and by background reconciliation, so re-reading
-/// a multi-megabyte JSONL each time would stall the timeline. The fingerprint
-/// (mtime + length) invalidates the entry as soon as a turn is flushed.
+/// Single-entry cache for the parsed raw transcript guarded by opaque `RevisionToken`.
 struct DisplayTranscriptCache {
     key: String,
-    mtime: Option<std::time::SystemTime>,
-    len: u64,
+    rev: Option<jeikcode_capabilities::session::RevisionToken>,
     turns: Arc<Vec<jeikcode_capabilities::session::TurnRecord>>,
 }
 
@@ -13368,26 +13232,23 @@ fn load_display_transcript(
     project_hash: &str,
     id: &str,
 ) -> Option<Arc<Vec<jeikcode_capabilities::session::TurnRecord>>> {
+    use jeikcode_capabilities::session::TimelineReader;
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(project_hash));
-    let path = manager.jsonl_path(id).ok()?;
-    let metadata = std::fs::metadata(&path).ok();
-    let mtime = metadata.as_ref().and_then(|m| m.modified().ok());
-    let len = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-    let key = format!("{project_hash}/{id}");
+    let rev = manager.transcript_revision(id);
+    let key = manager.transcript_cache_key(id);
     let cache_shard = display_transcript_cache_shard(&key);
 
     let mut guard = cache_shard.lock().ok()?;
     if let Some(cache) = guard.as_ref() {
-        if cache.key == key && cache.mtime == mtime && cache.len == len {
+        if cache.key == key && cache.rev == rev {
             return Some(cache.turns.clone());
         }
     }
-    let turns = Arc::new(manager.read_transcript_turns(id).ok()?);
+    let turns = Arc::new(manager.read_transcript_turns_all(id).ok()?);
     *guard = Some(DisplayTranscriptCache {
         key,
-        mtime,
-        len,
+        rev,
         turns: turns.clone(),
     });
     Some(turns)
@@ -15271,16 +15132,8 @@ pub struct RepairSessionResponse {
 }
 
 fn transcript_state(manager: &NativeSessionManager, id: &str) -> &'static str {
-    let Ok(path) = manager.jsonl_path(id) else {
-        return "invalid";
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => "unsafe",
-        Ok(metadata) if metadata.len() == 0 => "empty",
-        Ok(_) => "present",
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
-        Err(_) => "unreadable",
-    }
+    use jeikcode_capabilities::session::SessionRepo;
+    manager.transcript_state(id).as_str()
 }
 
 fn repair_session_file(
@@ -18045,10 +17898,11 @@ fn reference_context_in_root(
             }
             let project_dir = sessions_root.join(&reference.project_hash);
             let manager = NativeSessionManager::with_root(project_dir.clone());
-            let jsonl_path = manager.jsonl_path(id)?;
-            if !project_dir.starts_with(sessions_root) || !jsonl_path.starts_with(&project_dir) {
+            use jeikcode_capabilities::session::SessionRepo;
+            if !project_dir.starts_with(sessions_root) {
                 anyhow::bail!("referenced session path escapes sessions root: {id}");
             }
+            let _ = manager.transcript_exists_confined(id)?;
         }
     }
 
@@ -18090,15 +17944,9 @@ fn reference_context_in_root(
                 )
             })?;
             let project_dir = sessions_root.join(&reference.project_hash);
-            let manager = NativeSessionManager::with_root(project_dir.clone());
-            let jsonl_path = manager.jsonl_path(&view.meta.id)?;
-            if !jsonl_path.starts_with(&project_dir) {
-                anyhow::bail!(
-                    "referenced session path escapes project root: {}",
-                    view.meta.id
-                );
-            }
-            if !jsonl_path.is_file() {
+            let manager = NativeSessionManager::with_root(project_dir);
+            use jeikcode_capabilities::session::SessionRepo;
+            if !manager.transcript_exists_confined(&view.meta.id)? {
                 anyhow::bail!("complete transcript unavailable for referenced session {id}");
             }
 
@@ -22726,19 +22574,8 @@ fn resolve_admitted_session_bucket(
         let candidate = NativeSessionManager::project_hash(dir);
         let candidate_mgr =
             NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(&candidate));
-        let exists_in_candidate = candidate_mgr
-            .meta_path(session_id)
-            .ok()
-            .is_some_and(|p| p.exists())
-            || candidate_mgr
-                .snapshot_path(session_id)
-                .ok()
-                .is_some_and(|p| p.exists())
-            || candidate_mgr
-                .legacy_path(session_id)
-                .ok()
-                .is_some_and(|p| p.exists());
-        if exists_in_candidate {
+        use jeikcode_capabilities::session::SessionRepo;
+        if candidate_mgr.has_existing_session(session_id) {
             return candidate;
         }
         if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
@@ -41299,21 +41136,28 @@ mod v4_coverage_tests {
 
     #[test]
     fn display_log_cache_is_bounded_and_hits() {
+        let rev = jeikcode_capabilities::session::DisplayRevision {
+            log: jeikcode_capabilities::session::RevisionToken {
+                size_bytes: 1,
+                ..Default::default()
+            },
+            meta: jeikcode_capabilities::session::RevisionToken {
+                size_bytes: 1,
+                ..Default::default()
+            },
+        };
         let mut cache = DisplayLogCache::default();
         for index in 0..(MAX_CACHED_DISPLAY_ENTRIES + 4) {
             cache.insert(DisplayLogCacheEntry {
                 key: format!("k-{index}"),
-                log_mtime: None,
-                log_len: 1,
-                meta_mtime: None,
-                meta_len: 1,
+                rev,
                 meta: Default::default(),
                 records: std::sync::Arc::new(Vec::new()),
             });
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_DISPLAY_ENTRIES);
         assert!(!cache.entries.contains_key("k-0"));
-        let hit = cache.get("k-9", None, 1, None, 1);
+        let hit = cache.get("k-9", rev);
         assert!(hit.is_some(), "recently inserted entries must hit");
     }
 

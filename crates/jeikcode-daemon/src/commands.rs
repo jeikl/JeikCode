@@ -130,13 +130,8 @@ fn load_native_command_session(
     let bucket = command_project_bucket(working_dir, project_hash)?;
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(bucket));
-    let has_existing = [
-        manager.meta_path(id)?,
-        manager.snapshot_path(id)?,
-        manager.legacy_path(id)?,
-    ]
-    .iter()
-    .any(|path| path.exists());
+    use jeikcode_capabilities::session::SessionRepo;
+    let has_existing = manager.has_existing_session(id);
     if !has_existing {
         return Ok(None);
     }
@@ -230,14 +225,10 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             &sid,
             &undo.snapshot.messages,
         );
-        if let Ok(pre_path) = session.manager.precompact_path(&sid) {
-            let arch = session.manager.artifacts_dir(&sid).ok();
-            jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
-                &pre_path,
-                arch.as_deref(),
-                &undo.snapshot.messages,
-            );
-        }
+        use jeikcode_capabilities::session::SessionRepo;
+        session
+            .manager
+            .invalidate_precompact_if_stale(&sid, &undo.snapshot.messages);
     }
     // /undo is an explicit truncate: rewrite the v4 log in place when the last
     // surviving message is addressable. Only a legacy/empty target falls back to
@@ -428,7 +419,6 @@ async fn exec_native_compact(
         .map_err(|e| anyhow::anyhow!("provider construction failed: {e}"))?;
 
     // 阶段登记与广播由 `exec_compact` 在受理那一刻统一负责（预压缩 0ms 命中除外）；这里只做压缩与提交。
-    let precompact_path = session.manager.precompact_path(&sid_for_notice).ok();
     let compact_fut = jeikcode_coding::runtime::compact_snapshot_with_context(
         session.loaded.snapshot.messages.clone(),
         provider,
@@ -463,9 +453,8 @@ async fn exec_native_compact(
         )?;
         // 断电幂等顺序：主快照安全落盘提交后再删预压缩侧文件。
         if compacted.consumed_precompute {
-            if let Some(ref p) = precompact_path {
-                let _ = std::fs::remove_file(p);
-            }
+            use jeikcode_capabilities::session::SessionRepo;
+            session.manager.remove_precompact(&sid_for_notice);
         }
         let mark = jeikcode_config::i18n::format_compaction_mark(
             compacted.outcome.removed_messages,
@@ -917,11 +906,9 @@ fn is_zero_ms_precompute_ready_for_compact(
     if !rt_cfg.is_precompute() {
         return false;
     }
+    use jeikcode_capabilities::session::SessionRepo;
     let sid = session.lease.id();
-    let Ok(pre_path) = session.manager.precompact_path(sid) else {
-        return false;
-    };
-    if !pre_path.exists() {
+    if !session.manager.has_precompact(sid) {
         return false;
     }
     let msgs = &session.loaded.snapshot.messages;

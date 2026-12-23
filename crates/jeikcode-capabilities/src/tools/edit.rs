@@ -3013,7 +3013,7 @@ static EDIT_LOCKS: LazyLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>
 
 /// Holds BOTH the in-process per-path mutex and the cross-process sidecar lock.
 /// Dropping it releases the OS lock first, then the in-process guard.
-pub(crate) struct EditLockGuard {
+pub struct EditLockGuard {
     _os: EditOsLock,
     _in_process: OwnedMutexGuard<()>,
 }
@@ -3056,6 +3056,15 @@ pub(crate) async fn lock_key_for_write_path(path: PathBuf) -> String {
     })
     .await
     .unwrap_or_default()
+}
+
+/// Public same-path async write lock shared by `edit`, `write`, and any future file-mutating tool or task.
+pub async fn acquire_path_write_lock(
+    path: PathBuf,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<EditLockGuard, String> {
+    let key = lock_key_for_write_path(path).await;
+    acquire_edit_lock(&key, cancel).await
 }
 
 pub(crate) async fn acquire_edit_lock(

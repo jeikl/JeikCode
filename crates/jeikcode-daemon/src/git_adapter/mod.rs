@@ -511,10 +511,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // ============================================================================
 
 fn bindings_file_path() -> PathBuf {
-    let root = jeikcode_capabilities::session::SessionManager::sessions_root();
-    root.parent()
-        .map(|dir| dir.join("git-bindings.json"))
-        .unwrap_or_else(|| PathBuf::from("git-bindings.json"))
+    jeikcode_config::Config::config_dir().join("git-bindings.json")
 }
 
 static BINDINGS_CACHE: OnceLock<Mutex<HashMap<String, GitAdapterConfig>>> = OnceLock::new();

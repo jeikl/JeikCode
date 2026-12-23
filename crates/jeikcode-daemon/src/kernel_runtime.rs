@@ -159,18 +159,8 @@ async fn start_native_runtime_with_session_bootstrap(
                 &coding_cfg.working_dir,
             );
             let lease = manager.acquire_lease(&id).map_err(map_lease_error)?;
-            let has_existing = [
-                manager.meta_path(&id),
-                manager.snapshot_path(&id),
-                manager.legacy_path(&id),
-            ]
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| {
-                jeikcode_coding::RuntimeStartError::Prepare(std::io::Error::from(error))
-            })?
-            .iter()
-            .any(|path| path.exists());
+            use jeikcode_capabilities::session::SessionRepo;
+            let has_existing = manager.has_existing_session(&id);
             if has_existing {
                 crate::legacy_convert::converge_session(&manager, &lease).map_err(|error| {
                     jeikcode_coding::RuntimeStartError::Prepare(std::io::Error::other(error))
@@ -338,9 +328,8 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
         let session_mode = {
             let manager =
                 jeikcode_capabilities::session::SessionManager::for_project(&cfg.working_dir);
-            let has_existing = manager.meta_path(&id).ok().is_some_and(|p| p.exists())
-                || manager.snapshot_path(&id).ok().is_some_and(|p| p.exists())
-                || manager.legacy_path(&id).ok().is_some_and(|p| p.exists());
+            use jeikcode_capabilities::session::SessionRepo;
+            let has_existing = manager.has_existing_session(&id);
             if snapshot.messages.is_empty() && !has_existing {
                 // TUI/WebUI `/new` draft: do not write an empty catalog row.
                 // 草稿槽中的思考档位随 Draft 模式带入 staged meta，首轮落盘即持久化。

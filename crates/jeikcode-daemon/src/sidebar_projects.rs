@@ -65,10 +65,7 @@ pub struct SidebarView {
 }
 
 fn state_path() -> PathBuf {
-    let root = jeikcode_capabilities::session::SessionManager::sessions_root();
-    root.parent()
-        .map(|dir| dir.join("sidebar-projects.json"))
-        .unwrap_or_else(|| PathBuf::from("sidebar-projects.json"))
+    jeikcode_config::Config::config_dir().join("sidebar-projects.json")
 }
 
 fn parse_pin_map(

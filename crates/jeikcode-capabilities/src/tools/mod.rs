@@ -86,7 +86,7 @@ pub use bash_ctl::TaskCtlTool;
 pub use bash_log::{cleanup_session_logs, BackgroundLogWriter};
 pub use bash_runtime::{BashRuntimeState, PulseVitalsReport};
 pub use bash_workspace_gate::BashWorkspaceGate;
-pub use edit::EditFileTool;
+pub use edit::{acquire_path_write_lock, EditFileTool, EditLockGuard};
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub use jeikcode_config_guide::{JeikcodeConfigGuideTool, JeikcodeConfigTool};
