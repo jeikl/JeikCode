@@ -683,6 +683,7 @@ fn remove_legacy_eval_bundles(eval_bundles_dir: &Path, report: &mut LegacyMigrat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::repo::TimelineReader as _;
     use base64::Engine as _;
     use jeikcode_kernel::message::{ImageContent, Message};
     use jeikcode_kernel::provider::ChatOptions;
