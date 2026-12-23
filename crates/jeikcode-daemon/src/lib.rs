@@ -36,6 +36,7 @@ pub use api_provider::{fetch_upstream_model_ids, fetch_upstream_models};
 pub mod api_schedule;
 mod api_security;
 mod api_settings;
+mod api_storage_migration;
 mod api_update;
 pub mod approval_mode;
 mod commands;
@@ -33038,6 +33039,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         Config::config_dir(),
         env!("CARGO_PKG_VERSION"),
     );
+    jeikcode_capabilities::session::cleanup_interrupted_staging(&Config::config_dir());
     jeikcode_capabilities::session::spawn_legacy_data_migration(Config::config_dir());
     // Explicitly start the legacy `.artifacts/` watchdog inside the Tokio runtime so
     // pre-Stage-3 artifact dirs keep draining even though new writes go to `data/blobs/`.
@@ -33567,11 +33569,13 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/api/schedules/:id/run",
             post(api_schedule::run_schedule_now_api),
         );
-    let protected = api_blobs::register_blob_routes(api_settings::register_settings_routes(
-        api_notifications::register_notification_routes(api_update::register_update_routes(
-            protected,
+    let protected = api_storage_migration::register_storage_migration_routes(
+        api_blobs::register_blob_routes(api_settings::register_settings_routes(
+            api_notifications::register_notification_routes(api_update::register_update_routes(
+                protected,
+            )),
         )),
-    ))
+    )
     .route_layer(axum::middleware::from_fn_with_state(
         state.clone(),
         auth_token::require_webui_token,

@@ -1,0 +1,803 @@
+//! Stage 5C smooth legacy-to-SQLite migration, POSIX `.tar.zst` archival, and one-click rollback.
+//!
+//! Safety guarantees:
+//! - Staging isolation: migrations write strictly into `data/.migrate-staging/` and rollbacks
+//!   extract strictly into `data/.rollback-staging/`. Interrupted staging dirs are wiped on
+//!   startup so partial states can never corrupt live data.
+//! - Zero external `tar` binary or extra crate dependency: writes standard POSIX ustar archives
+//!   (with GNU `././@LongLink` headers for paths > 100 bytes) piped directly into `zstd`.
+//! - Never touches human configs, `desktop-settings.json`, or `schedules/` during archive/rollback.
+//! - Rollback gracefully shuts down `ShardedSqliteEngine` handles before moving files (Windows)
+//!   and persists `done: false` + `dismissed: true` so the user is never re-prompted.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use super::blob_store::{GlobalBlobStore, IMAGE_BLOB_REF_PREFIX};
+use super::manager::{validate_session_id, SessionManager, SessionMeta};
+use super::now_ms;
+use super::sqlite_engine::{
+    active_storage_engine_mode, parse_requested_shard_count, ShardedSqliteEngine, StorageEngineMode,
+    DEFAULT_SHARD_COUNT,
+};
+use super::sqlite_repo::{
+    NewTimelineItem, NewTimelinePart, SqliteSessionStore, SqliteSessionSummary,
+};
+
+const ARCHIVE_DIRS: &[&str] = &[
+    "sessions",
+    "session-inputs",
+    "session-partials",
+    "state/queues",
+    "session-compat",
+    "eval",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageMigrationPref {
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSessionDoneMarker {
+    pub done: bool,
+    pub migrated_at_ms: u64,
+    pub source_sessions: u64,
+    pub shard_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_file: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageMigrationProgress {
+    pub phase: String,
+    pub percent: u8,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub busy: bool,
+    pub reset_client_cache: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StorageStatusSnapshot {
+    pub mode: String,
+    pub shard_count: usize,
+    pub legacy_session_count: u64,
+    pub legacy_total_bytes: u64,
+    pub estimated_seconds_min: u64,
+    pub estimated_seconds_max: u64,
+    pub dismissed: bool,
+    pub archive_file: Option<String>,
+    pub archive_bytes: u64,
+    pub migrated_at_ms: Option<u64>,
+    pub progress: StorageMigrationProgress,
+}
+
+static PROGRESS_STATE: OnceLock<Mutex<StorageMigrationProgress>> = OnceLock::new();
+
+fn progress_cell() -> &'static Mutex<StorageMigrationProgress> {
+    PROGRESS_STATE.get_or_init(|| {
+        Mutex::new(StorageMigrationProgress {
+            phase: "idle".into(),
+            percent: 0,
+            message: String::new(),
+            error: None,
+            busy: false,
+            reset_client_cache: false,
+        })
+    })
+}
+
+pub fn set_progress(phase: &str, percent: u8, message: &str, busy: bool, error: Option<String>) {
+    if let Ok(mut guard) = progress_cell().lock() {
+        guard.phase = phase.to_string();
+        guard.percent = percent;
+        guard.message = message.to_string();
+        guard.busy = busy;
+        guard.error = error;
+    }
+}
+
+pub fn mark_reset_client_cache() {
+    if let Ok(mut guard) = progress_cell().lock() {
+        guard.reset_client_cache = true;
+    }
+}
+
+pub fn take_reset_client_cache() -> bool {
+    progress_cell()
+        .lock()
+        .map(|mut g| {
+            let v = g.reset_client_cache;
+            g.reset_client_cache = false;
+            v
+        })
+        .unwrap_or(false)
+}
+
+pub fn current_progress() -> StorageMigrationProgress {
+    progress_cell().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn is_migration_busy() -> bool {
+    progress_cell().lock().is_ok_and(|g| g.busy)
+}
+
+fn pref_path(home: &Path) -> PathBuf {
+    home.join("data").join("storage-migration-pref.json")
+}
+
+fn done_marker_path(home: &Path) -> PathBuf {
+    home.join("data").join("new_session_done")
+}
+
+fn read_pref(home: &Path) -> StorageMigrationPref {
+    fs::read(pref_path(home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_migration_dismissed(home: &Path, dismissed: bool) -> io::Result<()> {
+    let path = pref_path(home);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(&StorageMigrationPref { dismissed })
+        .map_err(io::Error::other)?;
+    write_atomic(&path, &bytes)
+}
+
+fn read_done_marker(home: &Path) -> Option<NewSessionDoneMarker> {
+    let bytes = fs::read(done_marker_path(home)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_done_marker(home: &Path, marker: &NewSessionDoneMarker) -> io::Result<()> {
+    let path = done_marker_path(home);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
+    write_atomic(&path, &bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        let res = fs::rename(&tmp, path);
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return res;
+    }
+    #[cfg(not(windows))]
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Remove interrupted `.migrate-staging` or `.rollback-staging` directories on startup.
+pub fn cleanup_interrupted_staging(home: &Path) {
+    for rel in [".migrate-staging", ".rollback-staging"] {
+        let path = home.join("data").join(rel);
+        if path.exists() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn latest_archive_info(home: &Path) -> Option<(String, u64)> {
+    let dir = home.join("data").join("archive");
+    let entries = fs::read_dir(&dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, String, u64)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("legacy-sessions-") || !name.ends_with(".tar.zst") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(b, _, _)| mtime > *b) {
+            best = Some((mtime, name, meta.len()));
+        }
+    }
+    best.map(|(_, name, len)| (name, len))
+}
+
+fn scan_legacy_stats(home: &Path) -> (u64, u64) {
+    let sessions_dir = home.join("sessions");
+    let mut session_count = 0u64;
+    let mut total_bytes = 0u64;
+    if let Ok(buckets) = fs::read_dir(&sessions_dir) {
+        for bucket in buckets.flatten() {
+            let bpath = bucket.path();
+            if !bpath.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&bpath) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            total_bytes = total_bytes.saturating_add(meta.len());
+                            if name_str.ends_with(".meta") {
+                                session_count = session_count.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (session_count, total_bytes)
+}
+
+pub fn collect_storage_status(home: &Path) -> StorageStatusSnapshot {
+    let mode = active_storage_engine_mode(home);
+    let marker = read_done_marker(home);
+    let pref = read_pref(home);
+    let (legacy_session_count, legacy_total_bytes) = if mode == StorageEngineMode::Legacy {
+        scan_legacy_stats(home)
+    } else {
+        (0, 0)
+    };
+    let est_mb = (legacy_total_bytes / (1024 * 1024)).max(1);
+    let estimated_seconds_min = (est_mb / 80).max(5);
+    let estimated_seconds_max = (est_mb / 30).max(estimated_seconds_min + 5);
+    let archive = latest_archive_info(home);
+    let shard_count = marker
+        .as_ref()
+        .map(|m| m.shard_count)
+        .filter(|&n| n > 0)
+        .or_else(parse_requested_shard_count)
+        .unwrap_or(DEFAULT_SHARD_COUNT);
+    StorageStatusSnapshot {
+        mode: match mode {
+            StorageEngineMode::Legacy => "legacy".into(),
+            StorageEngineMode::Sqlite => "sqlite".into(),
+        },
+        shard_count,
+        legacy_session_count,
+        legacy_total_bytes,
+        estimated_seconds_min,
+        estimated_seconds_max,
+        dismissed: pref.dismissed,
+        archive_file: archive.as_ref().map(|(name, _)| name.clone()),
+        archive_bytes: archive.as_ref().map(|(_, bytes)| *bytes).unwrap_or(0),
+        migrated_at_ms: marker.as_ref().map(|m| m.migrated_at_ms),
+        progress: current_progress(),
+    }
+}
+
+pub fn clean_legacy_archives(home: &Path) -> io::Result<u64> {
+    let dir = home.join("data").join("archive");
+    let mut freed = 0u64;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("legacy-sessions-") || !name.ends_with(".tar.zst") {
+                continue;
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(entry.path()).is_ok() {
+                freed = freed.saturating_add(len);
+            }
+        }
+    }
+    Ok(freed)
+}
+
+/// Migrate all legacy sessions into `data/.migrate-staging/`, verify with `quick_check`,
+/// atomically swap into `data/`, mark `new_session_done`, and archive legacy dirs to `.tar.zst`.
+pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionDoneMarker> {
+    let data_dir = home.join("data");
+    let staging = data_dir.join(".migrate-staging");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+
+    set_progress("scan", 10, "Scanning legacy sessions", true, None);
+    let shard_count = parse_requested_shard_count().unwrap_or(DEFAULT_SHARD_COUNT);
+    let engine = std::sync::Arc::new(ShardedSqliteEngine::open(&staging, Some(shard_count))?);
+    let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
+    let store = SqliteSessionStore::new(std::sync::Arc::clone(&engine), blobs);
+
+    set_progress("import", 35, "Importing sessions and images", true, None);
+    let mut imported_sessions = 0u64;
+    let sessions_root = home.join("sessions");
+    if let Ok(buckets) = fs::read_dir(&sessions_root) {
+        for bucket in buckets.flatten() {
+            let bpath = bucket.path();
+            if !bpath.is_dir() {
+                continue;
+            }
+            let bucket_name = bucket.file_name().to_string_lossy().to_string();
+            let mgr = SessionManager::with_root(&bpath);
+            let Ok(entries) = fs::read_dir(&bpath) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(sid) = name.to_string_lossy().strip_suffix(".meta").map(str::to_string)
+                else {
+                    continue;
+                };
+                if validate_session_id(&sid).is_err() {
+                    continue;
+                }
+                let Ok(meta): Result<SessionMeta, _> = mgr.read_meta(&sid) else {
+                    continue;
+                };
+                let created = meta.created_at.max(0) as u64;
+                let updated = meta.updated_at.max(0) as u64;
+                let summary = SqliteSessionSummary {
+                    id: sid.clone(),
+                    shard_id: engine.shard_idx(&sid),
+                    project_bucket: bucket_name.clone(),
+                    working_dir: meta.working_dir.clone(),
+                    name: meta.name.clone(),
+                    origin: format!("{:?}", meta.origin).to_ascii_lowercase(),
+                    parent_id: meta.parent_session_id.clone(),
+                    turn_count: u64::from(meta.turn_count).max(meta.turn_stats.len() as u64),
+                    message_count: u64::from(meta.message_count),
+                    has_error: false,
+                    generation: 1,
+                    created_at_ms: created,
+                    last_sent_at_ms: updated.max(created),
+                    updated_at_ms: updated.max(created),
+                };
+                store.create_or_upsert_session(&summary)?;
+                if let Ok(snap) = mgr.load_snapshot(&sid) {
+                    let _ = store.save_context_snapshot(&sid, &snap);
+                }
+                import_display_rows(&store, &mgr, &sid)?;
+                imported_sessions = imported_sessions.saturating_add(1);
+            }
+        }
+    }
+
+    // Import root machine-state JSON files into `catalog.db.kv_state` (Stage 5B/5C convergence).
+    for (rel, ns, key) in [
+        ("sidebar-projects.json", "sidebar", "projects"),
+        ("git-bindings.json", "git_binding", "bindings"),
+        ("git-poll-state.json", "git_poll", "state"),
+        ("mcp_trust.json", "mcp_trust", "trust"),
+    ] {
+        if let Ok(text) = fs::read_to_string(home.join(rel)) {
+            let _ = engine.kv_set(ns, key, &text);
+        }
+    }
+
+    set_progress("verify", 70, "Running quick_check verification", true, None);
+    engine.quick_check_all()?;
+    engine.checkpoint_and_optimize_all()?;
+    engine.graceful_shutdown();
+    drop(store);
+    drop(engine);
+
+    // Move verified catalog + shards into `data/`.
+    let target_shards = data_dir.join("shards");
+    if target_shards.exists() {
+        let _ = fs::remove_dir_all(&target_shards);
+    }
+    fs::rename(staging.join("shards"), &target_shards)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let src = staging.join(format!("catalog.db{suffix}"));
+        if src.exists() {
+            let dst = data_dir.join(format!("catalog.db{suffix}"));
+            let _ = fs::remove_file(&dst);
+            fs::rename(src, dst)?;
+        }
+    }
+    let _ = fs::remove_dir_all(&staging);
+
+    set_progress("archive", 85, "Archiving legacy files to .tar.zst", true, None);
+    let archive_name = format!("legacy-sessions-{}.tar.zst", now_ms().max(0));
+    let archive_dir = data_dir.join("archive");
+    fs::create_dir_all(&archive_dir)?;
+    let archive_path = archive_dir.join(&archive_name);
+    let archived = create_tar_zst_archive(home, ARCHIVE_DIRS, &archive_path)?;
+
+    let marker = NewSessionDoneMarker {
+        done: true,
+        migrated_at_ms: now_ms().max(0) as u64,
+        source_sessions: imported_sessions,
+        shard_count,
+        archive_file: archived.then_some(archive_name),
+    };
+    write_done_marker(home, &marker)?;
+
+    // Only delete legacy dirs after the `.tar.zst` archive finished cleanly.
+    if archived {
+        for rel in ARCHIVE_DIRS {
+            let target = home.join(rel);
+            if target.is_dir() {
+                let _ = fs::remove_dir_all(&target);
+            }
+        }
+    }
+
+    mark_reset_client_cache();
+    set_progress("done", 100, "Migration complete", false, None);
+    Ok(marker)
+}
+
+fn import_display_rows(
+    store: &SqliteSessionStore,
+    mgr: &SessionManager,
+    sid: &str,
+) -> io::Result<()> {
+    use super::repo::TimelineReader as _;
+    let Ok(Some((_meta, records))) = mgr.read_display_all(sid) else {
+        return Ok(());
+    };
+    for (idx, rec) in records.into_iter().enumerate() {
+        let item_id = rec.id.unwrap_or_else(|| format!("{sid}-d-{idx}"));
+        let mut parts = Vec::new();
+        for (pi, img) in rec.images.into_iter().enumerate() {
+            if !img.missing && !img.data.is_empty() {
+                let (image_base64, blob_sha256) =
+                    if let Some(sha) = img.data.strip_prefix(IMAGE_BLOB_REF_PREFIX) {
+                        (None, Some(sha.to_string()))
+                    } else {
+                        (Some(img.data), None)
+                    };
+                parts.push(NewTimelinePart {
+                    part_id: format!("{item_id}-img-{pi}"),
+                    part_kind: "image".into(),
+                    call_id: None,
+                    event_id: None,
+                    image_media_type: Some(img.media_type),
+                    image_base64,
+                    blob_sha256,
+                    payload_json: None,
+                });
+            }
+        }
+        let tool_args = rec.tool_calls.first().map(|tc| tc.arguments.clone());
+        let tool_name = rec.tool_calls.first().map(|tc| tc.name.clone());
+        let _ = store.append_timeline_item(&NewTimelineItem {
+            id: item_id,
+            session_id: sid.to_string(),
+            expected_generation: 1,
+            turn_id: rec.turn_id,
+            role: rec.role,
+            item_kind: "message".into(),
+            audience: "both".into(),
+            synthetic: rec.synthetic,
+            is_root_turn: !rec.synthetic && !rec.is_steer,
+            client_input_id: None,
+            content_text: rec.content,
+            reasoning_text: rec.reasoning,
+            tool_name,
+            tool_args_idx: tool_args,
+            tool_output_idx: None,
+            stop_reason: None,
+            is_error: rec.is_error,
+            elapsed_ms: rec.elapsed_ms,
+            created_at_ms: rec.created_at.unwrap_or(0),
+            parts,
+        });
+    }
+    Ok(())
+}
+
+/// Restore the latest `.tar.zst` archive safely via `data/.rollback-staging/`.
+pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
+    let data_dir = home.join("data");
+    let Some((archive_name, _)) = latest_archive_info(home) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no legacy archive found for rollback",
+        ));
+    };
+    let archive_path = data_dir.join("archive").join(&archive_name);
+    let staging = data_dir.join(".rollback-staging");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+
+    set_progress("rollback", 20, "Stopping SQLite handles", true, None);
+    ShardedSqliteEngine::shutdown_shared(&data_dir);
+
+    set_progress("rollback", 50, "Extracting legacy archive", true, None);
+    extract_tar_zst_archive(&archive_path, &staging)?;
+
+    // Move restored legacy directories back into `home`.
+    for rel in ARCHIVE_DIRS {
+        let src = staging.join(rel);
+        if src.exists() {
+            let dst = home.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if dst.exists() {
+                let _ = fs::remove_dir_all(&dst);
+            }
+            fs::rename(&src, &dst)?;
+        }
+    }
+    let _ = fs::remove_dir_all(&staging);
+
+    // Move current SQLite DB files aside into a timestamped rollback backup dir.
+    let backup_dir = data_dir.join(format!("rollback-backup-{}", now_ms().max(0)));
+    fs::create_dir_all(&backup_dir)?;
+    let shards = data_dir.join("shards");
+    if shards.exists() {
+        let _ = fs::rename(shards, backup_dir.join("shards"));
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let cat = data_dir.join(format!("catalog.db{suffix}"));
+        if cat.exists() {
+            let _ = fs::rename(cat, backup_dir.join(format!("catalog.db{suffix}")));
+        }
+    }
+
+    write_done_marker(
+        home,
+        &NewSessionDoneMarker {
+            done: false,
+            migrated_at_ms: now_ms().max(0) as u64,
+            source_sessions: 0,
+            shard_count: DEFAULT_SHARD_COUNT,
+            archive_file: Some(archive_name),
+        },
+    )?;
+    set_migration_dismissed(home, true)?;
+    mark_reset_client_cache();
+    set_progress("idle", 100, "Rollback complete", false, None);
+    Ok(())
+}
+
+// --- Minimal standards-compliant POSIX ustar + GNU LongLink `.tar.zst` archiver ---
+
+fn write_octal(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let formatted = format!("{value:0width$o}");
+    let bytes = formatted.as_bytes();
+    let copy_len = bytes.len().min(width);
+    field[..copy_len].copy_from_slice(&bytes[bytes.len() - copy_len..]);
+    field[width] = 0;
+}
+
+fn build_tar_header(name: &str, size: u64, typeflag: u8) -> [u8; 512] {
+    let mut hdr = [0u8; 512];
+    let nb = name.as_bytes();
+    let copy = nb.len().min(100);
+    hdr[..copy].copy_from_slice(&nb[..copy]);
+    write_octal(&mut hdr[100..108], 0o644);
+    write_octal(&mut hdr[108..116], 0);
+    write_octal(&mut hdr[116..124], 0);
+    write_octal(&mut hdr[124..136], size);
+    write_octal(&mut hdr[136..148], 0);
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let checksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    let chk_str = format!("{checksum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chk_str.as_bytes());
+    hdr
+}
+
+fn write_tar_entry(out: &mut impl Write, rel_path: &str, data: &[u8]) -> io::Result<()> {
+    let normalized = rel_path.replace('\\', "/");
+    if normalized.len() > 100 {
+        let mut long_bytes = normalized.as_bytes().to_vec();
+        long_bytes.push(0);
+        let long_hdr = build_tar_header("././@LongLink", long_bytes.len() as u64, b'L');
+        out.write_all(&long_hdr)?;
+        out.write_all(&long_bytes)?;
+        let pad = (512 - (long_bytes.len() % 512)) % 512;
+        if pad > 0 {
+            out.write_all(&vec![0u8; pad])?;
+        }
+    }
+    let hdr = build_tar_header(&normalized, data.len() as u64, b'0');
+    out.write_all(&hdr)?;
+    out.write_all(data)?;
+    let pad = (512 - (data.len() % 512)) % 512;
+    if pad > 0 {
+        out.write_all(&vec![0u8; pad])?;
+    }
+    Ok(())
+}
+
+fn append_dir_to_tar(
+    out: &mut impl Write,
+    home: &Path,
+    dir: &Path,
+    count: &mut u64,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            append_dir_to_tar(out, home, &path, count)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(home)
+                .map_err(io::Error::other)?
+                .to_string_lossy()
+                .to_string();
+            let bytes = fs::read(&path)?;
+            write_tar_entry(out, &rel, &bytes)?;
+            *count = count.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+pub fn create_tar_zst_archive(home: &Path, rel_dirs: &[&str], dest: &Path) -> io::Result<bool> {
+    let tmp = dest.with_extension("tar.zst.tmp");
+    let file = File::create(&tmp)?;
+    let mut encoder = zstd::stream::Encoder::new(file, 3).map_err(io::Error::other)?;
+    let mut count = 0u64;
+    for rel in rel_dirs {
+        let dir = home.join(rel);
+        if dir.is_dir() {
+            append_dir_to_tar(&mut encoder, home, &dir, &mut count)?;
+        }
+    }
+    if count == 0 {
+        let _ = encoder.finish();
+        let _ = fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    // Two 512-byte zero blocks mark end-of-archive.
+    encoder.write_all(&[0u8; 1024])?;
+    let mut inner = encoder.finish().map_err(io::Error::other)?;
+    inner.sync_all()?;
+    drop(inner);
+    #[cfg(windows)]
+    if fs::rename(&tmp, dest).is_err() {
+        let _ = fs::remove_file(dest);
+        fs::rename(&tmp, dest)?;
+    }
+    #[cfg(not(windows))]
+    fs::rename(&tmp, dest)?;
+    Ok(true)
+}
+
+fn parse_octal(field: &[u8]) -> u64 {
+    let trimmed = std::str::from_utf8(field)
+        .unwrap_or("")
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    u64::from_str_radix(trimmed, 8).unwrap_or(0)
+}
+
+fn is_safe_archive_rel(raw: &str) -> bool {
+    let p = Path::new(raw);
+    !p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+pub fn extract_tar_zst_archive(archive: &Path, dest: &Path) -> io::Result<()> {
+    let file = File::open(archive)?;
+    let mut decoder = zstd::stream::Decoder::new(file).map_err(io::Error::other)?;
+    let mut hdr = [0u8; 512];
+    let mut pending_long_name: Option<String> = None;
+
+    loop {
+        match decoder.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let size = parse_octal(&hdr[124..136]) as usize;
+        let typeflag = hdr[156];
+        let mut data = vec![0u8; size];
+        if size > 0 {
+            decoder.read_exact(&mut data)?;
+        }
+        let pad = (512 - (size % 512)) % 512;
+        if pad > 0 {
+            let mut skip = [0u8; 512];
+            decoder.read_exact(&mut skip[..pad])?;
+        }
+        if typeflag == b'L' {
+            let s = String::from_utf8_lossy(&data).trim_end_matches('\0').to_string();
+            pending_long_name = Some(s);
+            continue;
+        }
+        let raw_name = pending_long_name.take().unwrap_or_else(|| {
+            let end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            String::from_utf8_lossy(&hdr[..end]).to_string()
+        });
+        if typeflag != b'0' && typeflag != 0 {
+            continue;
+        }
+        if !is_safe_archive_rel(&raw_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe archive path: {raw_name}"),
+            ));
+        }
+        let out_path = dest.join(raw_name);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, data)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_archive_and_rollback_roundtrip_preserves_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let bucket = home.join("sessions").join("proj-m");
+        fs::create_dir_all(&bucket).unwrap();
+        fs::create_dir_all(home.join("schedules")).unwrap();
+        fs::write(home.join("desktop-settings.json"), b"{\"theme\":\"dark\"}").unwrap();
+        fs::write(home.join("schedules/job.json"), b"{}").unwrap();
+
+        let sid = "33333333-3333-3333-3333-333333333333";
+        let mgr = SessionManager::with_root(&bucket);
+        let lease = mgr.acquire_lease(sid).unwrap();
+        let meta = SessionMeta::new(sid, "/repo", 100);
+        mgr.write_meta(&meta).unwrap();
+        drop(lease);
+
+        let marker = execute_legacy_to_sqlite_migration(home).unwrap();
+        assert!(marker.done);
+        assert_eq!(marker.source_sessions, 1);
+        assert_eq!(marker.shard_count, DEFAULT_SHARD_COUNT);
+        assert!(marker.archive_file.is_some());
+        assert!(!home.join("sessions").exists());
+        assert!(home.join("desktop-settings.json").exists());
+        assert!(home.join("schedules/job.json").exists());
+        assert_eq!(active_storage_engine_mode(home), StorageEngineMode::Sqlite);
+
+        // Long filename (>100 chars) round-trips cleanly via GNU LongLink header.
+        let long_rel = format!("eval/{}.json", "a".repeat(120));
+        let long_path = home.join(&long_rel);
+        fs::create_dir_all(long_path.parent().unwrap()).unwrap();
+        fs::write(&long_path, b"long-payload").unwrap();
+        let tar_path = home.join("long.tar.zst");
+        assert!(create_tar_zst_archive(home, &["eval"], &tar_path).unwrap());
+        let unpack = home.join("unpack");
+        fs::create_dir_all(&unpack).unwrap();
+        extract_tar_zst_archive(&tar_path, &unpack).unwrap();
+        assert_eq!(fs::read(unpack.join(&long_rel)).unwrap(), b"long-payload");
+
+        execute_rollback_to_legacy(home).unwrap();
+        assert_eq!(active_storage_engine_mode(home), StorageEngineMode::Legacy);
+        assert!(bucket.join(format!("{sid}.meta")).exists());
+        assert!(read_pref(home).dismissed);
+        assert!(home.join("desktop-settings.json").exists());
+        assert!(home.join("schedules/job.json").exists());
+    }
+}

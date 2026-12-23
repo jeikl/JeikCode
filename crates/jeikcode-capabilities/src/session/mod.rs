@@ -49,6 +49,8 @@ pub mod sqlite_engine;
 #[cfg(feature = "codeintel")]
 pub mod sqlite_repo;
 pub mod status_reminder;
+#[cfg(feature = "codeintel")]
+pub mod storage_migration;
 pub mod task_ledger;
 #[cfg(feature = "codeintel")]
 pub mod telemetry_db;
@@ -131,6 +133,14 @@ pub use sqlite_repo::{
     StoredTimelinePart, TimelineSearchHit,
 };
 pub use status_reminder::{rewrite_session_id_in_text, StatusReminderHook};
+#[cfg(feature = "codeintel")]
+pub use storage_migration::{
+    clean_legacy_archives, cleanup_interrupted_staging, collect_storage_status,
+    create_tar_zst_archive, current_progress, execute_legacy_to_sqlite_migration,
+    execute_rollback_to_legacy, extract_tar_zst_archive, is_migration_busy,
+    mark_reset_client_cache, set_migration_dismissed, set_progress, take_reset_client_cache,
+    NewSessionDoneMarker, StorageMigrationPref, StorageMigrationProgress, StorageStatusSnapshot,
+};
 pub use task_ledger::{
     format_closed_records_as_interrupt_events, read_log_lines_page, read_log_lines_page_if_exists,
     read_log_lines_page_if_exists_streaming, read_log_lines_page_streaming, read_log_tail_bounded,
