@@ -127,8 +127,8 @@ pub use sqlite_engine::{
 };
 #[cfg(feature = "codeintel")]
 pub use sqlite_repo::{
-    NewTimelineItem, NewTimelinePart, SqliteSessionStore, SqliteSessionSummary,
-    StoredTimelineItem, StoredTimelinePart, TimelineSearchHit,
+    NewTimelineItem, NewTimelinePart, SqliteSessionStore, SqliteSessionSummary, StoredTimelineItem,
+    StoredTimelinePart, TimelineSearchHit,
 };
 pub use status_reminder::{rewrite_session_id_in_text, StatusReminderHook};
 pub use task_ledger::{

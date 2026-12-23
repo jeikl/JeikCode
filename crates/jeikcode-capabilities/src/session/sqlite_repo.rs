@@ -591,8 +591,11 @@ impl SqliteSessionStore {
     pub fn delete_session_hard(&self, session_id: &str) -> io::Result<()> {
         let sid = session_id.to_string();
         self.engine.shard(session_id).write_immediate(move |tx| {
-            tx.execute("DELETE FROM session_inputs WHERE session_id = ?1", params![sid])
-                .map_err(io_err)?;
+            tx.execute(
+                "DELETE FROM session_inputs WHERE session_id = ?1",
+                params![sid],
+            )
+            .map_err(io_err)?;
             tx.execute("DELETE FROM session_heads WHERE id = ?1", params![sid])
                 .map_err(io_err)?;
             Ok(())
@@ -668,13 +671,15 @@ impl SqliteSessionStore {
                              LIMIT ?5",
                         )
                         .map_err(io_err)?;
-                    stmt.query_map(
-                        params![fts_q, i64::from(use_bucket), bucket_filter, upper, cap],
-                        map_row,
-                    )
-                    .map_err(io_err)?
-                    .flatten()
-                    .collect()
+                    let out: Vec<SqliteSessionSummary> = stmt
+                        .query_map(
+                            params![fts_q, i64::from(use_bucket), bucket_filter, upper, cap],
+                            map_row,
+                        )
+                        .map_err(io_err)?
+                        .flatten()
+                        .collect();
+                    out
                 } else {
                     let like = format!("%{q}%");
                     let mut stmt = conn
@@ -691,20 +696,22 @@ impl SqliteSessionStore {
                              LIMIT ?6",
                         )
                         .map_err(io_err)?;
-                    stmt.query_map(
-                        params![
-                            i64::from(use_bucket),
-                            bucket_filter,
-                            upper,
-                            format!("{q}%"),
-                            like,
-                            cap
-                        ],
-                        map_row,
-                    )
-                    .map_err(io_err)?
-                    .flatten()
-                    .collect()
+                    let out: Vec<SqliteSessionSummary> = stmt
+                        .query_map(
+                            params![
+                                i64::from(use_bucket),
+                                bucket_filter,
+                                upper,
+                                format!("{q}%"),
+                                like,
+                                cap
+                            ],
+                            map_row,
+                        )
+                        .map_err(io_err)?
+                        .flatten()
+                        .collect();
+                    out
                 }
             } else {
                 let mut stmt = conn
@@ -720,13 +727,15 @@ impl SqliteSessionStore {
                          LIMIT ?4",
                     )
                     .map_err(io_err)?;
-                stmt.query_map(
-                    params![i64::from(use_bucket), bucket_filter, upper, cap],
-                    map_row,
-                )
-                .map_err(io_err)?
-                .flatten()
-                .collect()
+                let out: Vec<SqliteSessionSummary> = stmt
+                    .query_map(
+                        params![i64::from(use_bucket), bucket_filter, upper, cap],
+                        map_row,
+                    )
+                    .map_err(io_err)?
+                    .flatten()
+                    .collect();
+                out
             };
             Ok(rows)
         })
@@ -769,7 +778,7 @@ impl SqliteSessionStore {
                                              LIMIT ?2",
                                         )
                                         .map_err(io_err)?;
-                                    Ok(stmt
+                                    let out: Vec<TimelineSearchHit> = stmt
                                         .query_map(params![fts_q, cap], |row| {
                                             Ok(TimelineSearchHit {
                                                 session_id: row.get(0)?,
@@ -783,7 +792,8 @@ impl SqliteSessionStore {
                                         })
                                         .map_err(io_err)?
                                         .flatten()
-                                        .collect())
+                                        .collect();
+                                    Ok(out)
                                 } else {
                                     let like = format!("%{q}%");
                                     let mut stmt = conn
@@ -796,7 +806,7 @@ impl SqliteSessionStore {
                                              LIMIT ?2",
                                         )
                                         .map_err(io_err)?;
-                                    Ok(stmt
+                                    let out: Vec<TimelineSearchHit> = stmt
                                         .query_map(params![like, cap], |row| {
                                             Ok(TimelineSearchHit {
                                                 session_id: row.get(0)?,
@@ -810,7 +820,8 @@ impl SqliteSessionStore {
                                         })
                                         .map_err(io_err)?
                                         .flatten()
-                                        .collect())
+                                        .collect();
+                                    Ok(out)
                                 }
                             })
                             .unwrap_or_default()
@@ -841,7 +852,10 @@ mod tests {
         let data_dir = dir.path().join("data");
         let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(8)).unwrap());
         let blobs = Arc::new(GlobalBlobStore::open(data_dir.join("blobs")).unwrap());
-        let store = Arc::new(SqliteSessionStore::new(Arc::clone(&engine), Arc::clone(&blobs)));
+        let store = Arc::new(SqliteSessionStore::new(
+            Arc::clone(&engine),
+            Arc::clone(&blobs),
+        ));
 
         // Shard count mismatch must fail closed.
         assert!(ShardedSqliteEngine::open(&data_dir, Some(4)).is_err());
@@ -913,8 +927,12 @@ mod tests {
                     assert_eq!(seq_dup, 1);
 
                     for m in 1..6u64 {
-                        let _ = st
-                            .upsert_stream_checkpoint(&sid, 1, seq_a, format!("delta-{m}").as_bytes());
+                        let _ = st.upsert_stream_checkpoint(
+                            &sid,
+                            1,
+                            seq_a,
+                            format!("delta-{m}").as_bytes(),
+                        );
                         let seq = st
                             .append_timeline_item(&NewTimelineItem {
                                 id: format!("{sid}-m{m}"),

@@ -33567,21 +33567,20 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/api/schedules/:id/run",
             post(api_schedule::run_schedule_now_api),
         );
-    let protected =
-        api_blobs::register_blob_routes(api_settings::register_settings_routes(
-            api_notifications::register_notification_routes(api_update::register_update_routes(
-                protected,
-            )),
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_webui_token,
-        ))
-        // App 远程访问 user_id 校验（仅 /app 模式启用）。
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_app_user_id,
-        ));
+    let protected = api_blobs::register_blob_routes(api_settings::register_settings_routes(
+        api_notifications::register_notification_routes(api_update::register_update_routes(
+            protected,
+        )),
+    ))
+    .route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth_token::require_webui_token,
+    ))
+    // App 远程访问 user_id 校验（仅 /app 模式启用）。
+    .route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth_token::require_app_user_id,
+    ));
 
     let active_chats = state.active_chats.clone();
     let router_slot = state.http_router.clone();

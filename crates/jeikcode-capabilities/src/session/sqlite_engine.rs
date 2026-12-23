@@ -550,11 +550,7 @@ impl DbHandle {
 
     /// Borrow a short-lived read-only connection; callers must materialize results before return.
     pub fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
-        let pooled = self
-            .readers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop();
+        let pooled = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let conn = match pooled {
             Some(c) => c,
             None => {
@@ -613,7 +609,10 @@ impl DbHandle {
     }
 
     pub fn shutdown(&self) {
-        self.readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let _ = self.writer_tx.send(DbCmd::Shutdown);
         if let Some(handle) = self
             .writer_join
@@ -847,7 +846,10 @@ impl ShardedSqliteEngine {
     /// Evict and gracefully shut down a cached engine (required on Windows before rollback).
     pub fn shutdown_shared(data_dir: &Path) {
         if let Some(cache) = SHARED_ENGINES.get() {
-            let removed = cache.lock().unwrap_or_else(|e| e.into_inner()).remove(data_dir);
+            let removed = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(data_dir);
             if let Some(engine) = removed {
                 engine.graceful_shutdown();
             }

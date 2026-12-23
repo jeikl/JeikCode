@@ -487,19 +487,15 @@ impl GlobalBlobStore {
         let Some(bytes) = self.get_bytes(sha256)? else {
             return Ok(None);
         };
-        let media_type = self
-            .conn
-            .lock()
+        let media_type = self.conn.lock().ok().and_then(|conn| {
+            conn.query_row(
+                "SELECT media_type FROM blobs_meta WHERE sha256 = ?1",
+                params![sha256],
+                |row| row.get::<_, Option<String>>(0),
+            )
             .ok()
-            .and_then(|conn| {
-                conn.query_row(
-                    "SELECT media_type FROM blobs_meta WHERE sha256 = ?1",
-                    params![sha256],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .ok()
-                .flatten()
-            });
+            .flatten()
+        });
         Ok(Some((bytes, media_type)))
     }
 
