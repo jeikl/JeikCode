@@ -165,7 +165,9 @@ pub fn run_legacy_data_migration(home: &Path) -> LegacyMigrationReport {
             let session_ids = collect_candidate_session_ids(&bucket_path);
             for sid in session_ids {
                 let needs_telemetry = bucket_path.join(format!("{sid}.telemetry.json")).is_file();
-                let needs_metrics = bucket_path.join(format!("{sid}.toolmetrics.jsonl")).is_file();
+                let needs_metrics = bucket_path
+                    .join(format!("{sid}.toolmetrics.jsonl"))
+                    .is_file();
                 let needs_switches = bucket_path
                     .join(format!("{sid}.model-switches.jsonl"))
                     .is_file();

@@ -2501,8 +2501,7 @@ impl SessionManager {
             return Ok(false);
         }
         self.with_display_lock(id, || {
-            let Ok(bytes) =
-                self.read_bytes_bounded(&path, "display log", MAX_DISPLAY_READ_BYTES)
+            let Ok(bytes) = self.read_bytes_bounded(&path, "display log", MAX_DISPLAY_READ_BYTES)
             else {
                 return Ok(false);
             };
@@ -2520,7 +2519,7 @@ impl SessionManager {
                     !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:")
                 });
                 if needs_dehydrate {
-                    dehydrate_record_images(&self.root, &mut record);
+                    dehydrate_record_images(self.root(), &mut record);
                     changed = true;
                 }
                 records.push(record);

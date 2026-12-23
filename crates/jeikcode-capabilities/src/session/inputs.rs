@@ -800,8 +800,7 @@ pub fn dehydrate_inline_images_in_file(root: &Path, session_id: &str) -> std::io
                 .map_err(std::io::Error::other)?;
             out.push(b'\n');
         }
-        static MIGRATE_TMP_SEQ: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static MIGRATE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = MIGRATE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let fname = path
             .file_name()
