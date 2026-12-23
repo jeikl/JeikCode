@@ -73,8 +73,8 @@ pub use eval_trace::{
 pub use inputs::SessionInput;
 pub use legacy_cleanup::{
     is_cleanup_due, run_cleanup_with_grace, run_post_upgrade_cleanup_if_due,
-    spawn_post_upgrade_cleanup, LegacyCleanupReport, LegacyCleanupState, RetiredEntry,
-    RetiredKind, LEGACY_CLEANUP_SCHEMA_VERSION, RETIRED_HOME_ENTRIES,
+    spawn_post_upgrade_cleanup, LegacyCleanupReport, LegacyCleanupState, RetiredEntry, RetiredKind,
+    LEGACY_CLEANUP_SCHEMA_VERSION, RETIRED_HOME_ENTRIES,
 };
 pub use manager::{
     aggregate_session_cost, is_auxiliary_session_artifact, strip_session_suffix,

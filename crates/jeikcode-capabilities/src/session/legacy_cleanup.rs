@@ -516,7 +516,13 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
     let mut report = LegacyCleanupReport::default();
     sweep_retired_entries(home, now, &mut report);
     let all_live_ids = sweep_sessions_dir(&home.join("sessions"), now, grace, &mut report);
-    sweep_session_inputs(&home.join("session-inputs"), &all_live_ids, now, grace, &mut report);
+    sweep_session_inputs(
+        &home.join("session-inputs"),
+        &all_live_ids,
+        now,
+        grace,
+        &mut report,
+    );
     sweep_stale_blob_tmp(&home.join("data").join("blobs"), now, grace, &mut report);
     report
 }

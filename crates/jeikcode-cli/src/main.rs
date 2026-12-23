@@ -2378,10 +2378,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
     if !jeikcode_config::config::runtime_state::is_dead() {
         let home = jeikcode_config::config::Config::config_dir();
         let _ = jeikcode::config_sync::seed_initial_assets_if_empty(&home);
-        jeikcode_capabilities::session::spawn_post_upgrade_cleanup(
-            home,
-            env!("CARGO_PKG_VERSION"),
-        );
+        jeikcode_capabilities::session::spawn_post_upgrade_cleanup(home, env!("CARGO_PKG_VERSION"));
     }
 
     let config_load_start = std::time::Instant::now();
