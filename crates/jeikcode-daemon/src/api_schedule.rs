@@ -637,7 +637,8 @@ async fn dispatch_schedule_task(
     }
     let mut run_guard = ScheduleRunGuard::new(task_id.to_string());
 
-    let result = dispatch_schedule_task_inner(state, task_id, fired_slot, is_manual, &mut run_guard).await;
+    let result =
+        dispatch_schedule_task_inner(state, task_id, fired_slot, is_manual, &mut run_guard).await;
     if result.is_ok() {
         run_guard.disarm();
     }
@@ -1486,23 +1487,24 @@ pub async fn ai_schedule_dialog_api(
         return json_error(StatusCode::BAD_REQUEST, "messages cannot be empty").into_response();
     }
 
-    let config = match crate::spawn_blocking_isolated(|| Config::load(&Config::default_path())).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load config: {e}"),
-            )
-            .into_response()
-        }
-        Err(e) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load config: {e}"),
-            )
-            .into_response()
-        }
-    };
+    let config =
+        match crate::spawn_blocking_isolated(|| Config::load(&Config::default_path())).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to load config: {e}"),
+                )
+                .into_response()
+            }
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to load config: {e}"),
+                )
+                .into_response()
+            }
+        };
 
     let requested_model = req.model.as_deref().filter(|s| !s.trim().is_empty());
     let resolved_provider = crate::live_api::resolve_provider_name(&config, requested_model);

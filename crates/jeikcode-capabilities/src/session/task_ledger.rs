@@ -163,7 +163,12 @@ pub struct LogPage {
     pub trailing_line: Option<String>,
 }
 
-fn scan_log_page(log_path: &str, after_line: u64, limit: usize, separate_trailing: bool) -> LogPage {
+fn scan_log_page(
+    log_path: &str,
+    after_line: u64,
+    limit: usize,
+    separate_trailing: bool,
+) -> LogPage {
     let trimmed = log_path.trim();
     if trimmed.is_empty() || trimmed == "-" {
         return LogPage {

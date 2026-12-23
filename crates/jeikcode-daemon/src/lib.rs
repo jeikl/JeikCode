@@ -16555,36 +16555,44 @@ async fn patch_session_message(
     })
     .await;
 
-    let (bucket, revision, real_index, message_count, truncate_after, expected_message_id, text, images) =
-        match outcome {
-            Ok(PatchOutcome::Early(resp)) => return resp,
-            Ok(PatchOutcome::Done {
-                bucket,
-                revision,
-                real_index,
-                message_count,
-                truncate_after,
-                expected_message_id,
-                text,
-                images,
-            }) => (
-                bucket,
-                revision,
-                real_index,
-                message_count,
-                truncate_after,
-                expected_message_id,
-                text,
-                images,
-            ),
-            Err(error) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "success": false, "error": error.to_string() })),
-                )
-                    .into_response();
-            }
-        };
+    let (
+        bucket,
+        revision,
+        real_index,
+        message_count,
+        truncate_after,
+        expected_message_id,
+        text,
+        images,
+    ) = match outcome {
+        Ok(PatchOutcome::Early(resp)) => return resp,
+        Ok(PatchOutcome::Done {
+            bucket,
+            revision,
+            real_index,
+            message_count,
+            truncate_after,
+            expected_message_id,
+            text,
+            images,
+        }) => (
+            bucket,
+            revision,
+            real_index,
+            message_count,
+            truncate_after,
+            expected_message_id,
+            text,
+            images,
+        ),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
 
     let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 

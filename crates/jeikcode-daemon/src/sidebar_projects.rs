@@ -210,7 +210,10 @@ fn save_to_path(path: &Path, state: &SidebarFile) {
         }
     };
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".sidebar-projects.{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!(
+        ".sidebar-projects.{}.{seq}.tmp",
+        std::process::id()
+    ));
     let write_res = (|| {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&body)?;

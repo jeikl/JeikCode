@@ -4538,28 +4538,116 @@ pub struct SessionSidecarSpec {
 }
 
 pub const SESSION_SIDECAR_SPECS: &[SessionSidecarSpec] = &[
-    SessionSidecarSpec { suffix: ".pending_permission.json", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".model-switches.jsonl", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".display.meta.json", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".display.idx.jsonl", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".toolmetrics.jsonl", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".snapshot.inflight", is_auxiliary: false, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".trace.jsonl.old", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".rewind.txn.json", is_auxiliary: false, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".precompact.json", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".telemetry.json", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".display.jsonl", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".request.json", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".rewind.json", is_auxiliary: false, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".trace.jsonl", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".images.json", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".tasks.json", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".snapshot", is_auxiliary: false, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".ui.json", is_auxiliary: false, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".jsonl", is_auxiliary: false, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".meta", is_auxiliary: false, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".todo", is_auxiliary: true, delete_on_session_delete: true },
-    SessionSidecarSpec { suffix: ".json", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec {
+        suffix: ".pending_permission.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".model-switches.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".display.meta.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".display.idx.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".toolmetrics.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".snapshot.inflight",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".trace.jsonl.old",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".rewind.txn.json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".precompact.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".telemetry.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".display.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".request.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".rewind.json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".trace.jsonl",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".images.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".tasks.json",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".snapshot",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".ui.json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".jsonl",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".meta",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".todo",
+        is_auxiliary: true,
+        delete_on_session_delete: true,
+    },
+    SessionSidecarSpec {
+        suffix: ".json",
+        is_auxiliary: false,
+        delete_on_session_delete: true,
+    },
 ];
 
 /// Strip the longest registered session suffix from `name`, returning `(session_id, spec)`.

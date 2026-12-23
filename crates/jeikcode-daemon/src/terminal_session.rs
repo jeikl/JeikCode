@@ -681,7 +681,8 @@ pub(crate) async fn get_or_spawn_terminal_process(
     rows: u16,
 ) -> anyhow::Result<Arc<LiveTerminalProcess>> {
     let _gate = spawn_gate().lock().await;
-    if let Some(existing) = lock(live_terminals()).get(term_id).cloned() {
+    let existing_opt = lock(live_terminals()).get(term_id).cloned();
+    if let Some(existing) = existing_opt {
         let existing_check = existing.clone();
         let still_running =
             tokio::task::spawn_blocking(move || child_still_running(&existing_check))
