@@ -1,23 +1,23 @@
 # JeikCode 存储架构收敛、高并发改造与 SQLite 平滑迁移实施文档
 
-- **日期**：2026-11-20
-- **分支 / 基线**：`beta`（`dba349644`）
-- **状态**：架构设计与实施规划（待分波落地）
-- **文档定位**：JeikCode 底层存储向 SQLite 收敛、HTTP 异步 I/O 零阻塞改造、Agent 全链路观测时间线建设以及旧版文件平滑迁移的完整工程实施蓝图。
+- **日期**：2026-12-23
+- **分支 / 基线**：`beta`（`4c3b6367e`）
+- **状态**：阶段 0~4A 已落地 `beta`，待推进阶段 4B（存量迁入与历史 `.artifacts/` 退场）与阶段 5（`data/sessions.db` 主库切换、目录收口与迁移弹窗）
+- **文档定位**：JeikCode 底层存储向 SQLite 收敛、HTTP 异步 I/O 零阻塞改造、Agent 全链路观测时间线建设以及旧版文件平滑迁移的现行工程蓝图。
 
 ---
 
 ## 一、背景与现状问题
 
-### 1.1 磁盘实测现状（2026-11-20 本地 `~/.jeikcode/` 真实诊断样本）
-当前全局目录 `~/.jeikcode/` 总占用已超 **2.48 GB**，存在严重的目录杂乱与文件碎片爆炸，仅 `sessions/` 就包含 **41,044 个文件（2,312.55 MB）**：
+### 1.1 磁盘现状基线（2026-12-23 本地 `~/.jeikcode/` 清理后实测样本）
+当前完成冗余清理后的 `~/.jeikcode/` 仍保留以下主要存量（阶段 3/4A 二进制上线后，新写入已全量切入 `data/blobs/` 与 `data/telemetry.db`）：
 
 | 目录 / 文件类别 | 现存体量 / 数量 | 核心问题 |
 | :--- | :--- | :--- |
-| **`sessions/`（`.artifacts/` 除外）** | 持续膨胀至万级文件 / 近 2 GB | 单会话分裂为十余种旁路文件（`.meta`、`.snapshot(.inflight)`、`.jsonl`、`.display.jsonl`、`.display.idx.jsonl`、`.display.meta.json`、`.ui.json`、`.rewind.json`、`.toolmetrics.jsonl`、`.model-switches.jsonl`、**`.trace.jsonl(.old)`**、`.bashkw.json`、`.todo`、`.pending_permission.json`、`.images.json`）。除对话原文与 Base64 重复存 3~4 遍（`.snapshot` 达 `19.12 MB`、`.display.jsonl` 达 `15.45 MB`）外，新增无损请求账本 **`.trace.jsonl` 单会话已达 `21.74 MB`**，成为新的文本膨胀源。 |
-| **`sessions/*/*.artifacts/`** | `33,262+` 个文件（`575+` 个目录）/ `326.48+ MB` | 海量无后缀小文件，被迫维护 [artifact_watchdog.rs](../crates/jeikcode-capabilities/src/tools/artifact_watchdog.rs)（`ArtifactWatchdog`）后台 3ms 限速扫盘淘汰协程。 |
-| **孤儿残留与零字节锁** | **`2,270` 个 0 字节锁/租约文件**；`987` 个 UUID 中 **`160` 个为无主孤儿** | `SessionManager::delete` 刻意保留 `.lease`/`.lock` 且漏删 `.display.idx.jsonl`，无跨文件事务导致半残孤儿不断堆积；`task` 子代理会话按独立 UUID 落盘进一步放大文件数。 |
-| **外围散落目录与运行态** | `session-inputs/`、`session-partials/`、`state/queues/`、`backups/`、`datalog/`、**`eval/bundles/`**、**`logs/`（`11.77 MB`，含 `jeikcode.log(.old)` / `jeikcode-daemon.log` / `panic.log`）**、`schedules/` | 运行态与日志横跨多个顶层目录（`.runtime_state`、`sidebar-projects.json`、`git-bindings.json`、`git-poll-state.json`、`recent_dirs.txt`、`history`、`mcp_trust.json`、`skills.json`、`webui-listen.json` 等与用户可编辑配置 `config.toml`/`desktop-settings.json` 混杂）；`eval/bundles/` 另起独立配额裁剪线程扫盘。 |
+| **`sessions/`** | **23,873 文件 / 3,565.85 MB**（21 桶，1,092 个活跃主会话，0 个孤儿 UUID） | 单会话仍分散为 `.meta`、`.snapshot(.inflight)`、`.jsonl`、`.display.jsonl`、`.display.idx.jsonl`、`.display.meta.json`、`.ui.json`、`.rewind(.txn).json`、`.precompact.json`、`.pending_permission.json`、`.images.json`、`.tasks.json`、`.request.json`、`.todo` 等文件；存量 `.snapshot`（`1,160.52 MB`）、`.jsonl`（`763.04 MB`）、`.display.jsonl`（`691.72 MB`）与未导入 `.trace.jsonl(.old)`（`763.25 MB`）尚待阶段 4B/5 迁入收敛。 |
+| **历史 `.artifacts/`** | **13,666 文件 / 138.69 MB**（107 目录，62 个 `.pin`） | 新写已迁入 `data/blobs/`；阶段 4A 已在 `run_server` 中显式恢复 [artifact_watchdog.rs](../crates/jeikcode-capabilities/src/tools/artifact_watchdog.rs) 排空任务，待归零后移除。 |
+| **零字节锁 / 租约** | **2,660 个**（`.meta.lock` 1,092 + `.lease` 1,072 + `.display.lock` 496） | 全属活跃会话，待阶段 5 `data/sessions.db` 落地 `session_leases` 后彻底消除。 |
+| **外围散落目录与运行态** | `session-inputs/`（421 文件 / `121.91 MB`）、`state/queues/`（350 文件）、`eval/bundles/`（135 文件 / `7.51 MB`）、`logs/`（`14.81 MB`）、`cache/models-dev.json`（`7.05 MB`）、`notifications/`、`image-cache/`、`session-partials/`、`session-compat/`、`staged/`、`schedules/` | 运行态仍横跨根目录（`.runtime_state`、`sidebar-projects.json`、`git-bindings.json`、`git-poll-state.json`、`recent_dirs.txt`、`history`、`mcp_trust.json`、`provider-capabilities.json`、`provider-activity.json`、`webui-listen.json` 等），待阶段 5 收口进 `kv_state`、`cache/` 与 `runtime/`。 |
 
 ### 1.2 代码架构与高并发痛点（“4~5 个长任务 HTTP 即卡死”的根因）
 `GET /stream/ws`（[streamMux.ts](../webui/src/lib/streamMux.ts)）多路复用、`GET /api/bootstrap`、尾窗 `?tail=` ETag 304、`scan_session_in_bucket` O(1) 定位及 `api_git`/`resolve_session`/`get_session_detail` 的 `spawn_blocking` 虽已治理首屏与 Git 阻塞，但高并发下仍存在以下核心阻塞源：
@@ -29,8 +29,8 @@
 2. **全局大锁与硬并发天花板**：
    * [session_runtime_registry.rs](../crates/jeikcode-coding/src/session_runtime_registry.rs) 硬编码 `MAX_LIVE_SESSIONS = 32`；
    * `ActiveChatRegistry`（单把 `RwLock`，同时承担运行期模型热切换句柄登记）、`QUEUE_CLAIM_LOCK`（跨多个 `.await` 持锁读写队列文件）、`SessionRuntimeRegistry::entries`、`display_log_cache()` 均为进程级全局单锁。
-3. **执行链路可观测性多套割裂**：
-   * 当前存在 [eval_trace.rs](../crates/jeikcode-capabilities/src/session/eval_trace.rs)（`<id>.trace.jsonl` + `eval/bundles/`）、[tool_metrics.rs](../crates/jeikcode-capabilities/src/session/tool_metrics.rs)（`.toolmetrics.jsonl`）、[model_switch_log.rs](../crates/jeikcode-capabilities/src/session/model_switch_log.rs)（`.model-switches.jsonl`）、`SystemNotice` 结构化事件及 `datalog/` 五套并行持久化体系，缺乏统一索引与父子 Span 级联视图，运维与 Agent 无法通过单次索引查询定位耗时、429 重试与“兜圈”特征。
+3. **执行链路可观测性待存量收口**：
+   * 写入端已统一收敛进 [telemetry_db.rs](../crates/jeikcode-capabilities/src/session/telemetry_db.rs)（`data/telemetry.db`）与 [blob_store.rs](../crates/jeikcode-capabilities/src/session/blob_store.rs)（`data/blobs/`）；存量历史 `.trace.jsonl(.old)`、`eval/bundles/`、`.toolmetrics.jsonl`、`.model-switches.jsonl`、`.telemetry.json` 与 `provider-activity.json` 仍保留只读回退，待阶段 4B 幂等导入后归档清理。
 
 ---
 
@@ -39,7 +39,7 @@
 1. **目录与存储极致收敛**：目录从 40,000+ 碎片收敛为 **`data/sessions.db` + `data/telemetry.db` + `data/blobs/`**；彻底消除孤儿锁、重复内联 Base64 与手写索引补丁。
 2. **DataInfra 平滑替换**：保持上层业务字段契约（`SessionDetail`、`MessageInfo`、`SessionSnapshot`、`CatalogSessionView`）稳定不变，`webui/` 与 `desktop/` 主逻辑无需推翻重写。
 3. **全场景高速检索与链路自诊断**：支持按标题、工作区、时间范围、消息全文（FTS5）、`part_id`/`call_id`/`event_id` 毫秒级反查会话；建立统一树形执行时间线，支持耗时归因、异常重试追溯与同文件/同错误“兜圈”检测。
-4. **极限负载下 HTTP 绝对零阻塞**：支持 **40+ 活跃会话 × 2~3 个并发子代理（120~160+ 并发流）+ 多端长连接高频读写**，保证本地任何磁盘或计算负载不阻塞异步 HTTP 收发。
+4. **极限负载下 HTTP 绝对零阻塞**：支持 **40+ 活跃会话与高并发子代理流 + 多端长连接高频读写**，保证本地任何磁盘或计算负载不阻塞异步 HTTP 收发。
 5. **零损坏、有温度的迁移体验**：未迁移时静默降级读 JSON；复用现有启动高级弹窗引导，提供预计耗时、“不再提醒”与齿轮设置重开入口；后台安全建库、校验对账、完成后打标 `new_session_done` 并压缩归档老文件。
 
 ---
@@ -76,46 +76,48 @@
 
 | 数据分类 | 原分散文件 / 路径来源 | 归入新架构目标位置 | 归类与隔离理由 |
 | :--- | :--- | :--- | :--- |
-| **1. 会话主状态与模型上下文** | `sessions/<hash>/*.meta`（含 `origin` / `parent_session_id` / `parent_call_id` / `approval_mode` / `TurnStat.stop_reason`）、`*.snapshot(.inflight)`、`*.jsonl`、`*.rewind(.txn).json`、`*.json`（旧 core 格式）、`.catalog-index.json`、`backups/` | **`data/sessions.db`**<br>(`sessions` / `context_snapshots` / `rewind_points` / `timeline_items` / `timeline_fts`) | 核心资产强一致，需 ACID 事务删除/回滚及标题、时间、全文高频检索；图片改存 `sha256` 引用后单行缩小 5~10 倍；原生区分 `manual`/`scheduled`/`protocol`/`subagent` 四态与父子谱系。 |
-| **2. 人类前端展示与增强预览** | `sessions/<hash>/*.display.jsonl`（含流式检查点）、`*.display.meta.json`、`*.display.idx.jsonl`、`*.ui.json`、`*.images.json`、`*.model-switches.jsonl`（运行期切换卡片）、前端现算 `edit` diff | **`data/sessions.db`** (`timeline_items` + `timeline_parts` 标记 `audience='ui_only'`/`'both'` + `model_switch` 锚点 + 预渲染 Diff) + **`data/blobs/`** (原图实体；项目内 `{cwd}/.jeikcode_store/` 附件维持原路径引用) | 与上下文合并进统一时间线并靠 `audience` 与 `turn_id` 严格隔离，原生支持跳过中途 `steer` 贴齐回合根分页（`ElapsedBadge` / `turnTimer` 耗时稳定），直接消灭三份文本冗余和运行时多文件拼装。 |
-| **3. 交互瞬态、输入排队与锁** | `session-inputs/`（含 `operation_id` / `anchor_message_id` / `turn_id`）、`session-partials/`、`state/queues/`、`sessions/<hash>/*.lease` / `*.lock` / `*.pending_permission.json` / `*.todo` / `*.bashkw.json` | **`data/sessions.db`**<br>(`session_inputs` / `session_leases` / `kv_state`) | 全部收敛进事务型小表与 DB 租约表，彻底消灭 2,270 个 0 字节锁文件与 160 个孤儿残留，并持久保留 Steer 折叠因果锚点。 |
-| **4. 执行链路指标、无损评测账本与审计** | `sessions/<hash>/*.trace.jsonl(.old)`、`eval/bundles/<sha256_16>.json`、`sessions/<hash>/*.toolmetrics.jsonl`（含 `switch_ms` / `approval_wait_ms` / `repaired_args` / `target_hint` / `truncated`）、`SystemNotice` 重试/限流/软着陆通知、`datalog/`、`codegraph/logs/` | **`data/telemetry.db`**<br>(`trace_spans` + `eval_round_deltas` + `trace_errors_fts`) + **`data/blobs/`**（`kind='eval_bundle'` 去重压缩包）；气泡通知同步锚定 `sessions.db.timeline_parts` | 与会话主库物理拆库，替代 21MB+ `.trace.jsonl` 与独立后台裁剪线程；通过 `prefix_keep + messages_delta`（zstd）与 `eval_bundle` 保留 100% `reconstruct_upstream_request` 无损重放及父子 `SessionEvalReport` 汇总能力。 |
-| **5. 大体积工具产物、请求包与二进制池** | `sessions/<hash>/*.artifacts/*`（33,262+ 个产物）、`eval/bundles/*`、重复内联 Base64 图片、`image-cache/` | **实体进 `data/blobs/`** (按 `sha256` 去重 + zstd 压缩)；**索引进 `data/sessions.db` (`blobs_meta`)**；缩略图/模型缓存进 **`cache/`** | 避免数十 MB 二进制与静态请求包拖垮 SQLite 页缓存与 WAL checkpoint；淘汰 `ArtifactWatchdog` 与 `prune_eval_storage` 两套后台扫盘，改为一条 SQL LRU 清理。 |
-| **6. 人类配置、跨进程共享配置与兜底运行态** | ① 人类与多端共享配置：`config.toml`、`auth.toml`、`mcp.json`、`hooks.json`、`desktop-settings.json`（Tauri 壳监听）、`schedules/`（CLI/TUI/Daemon/OS 调度共用）、`AGENTS.md`、`memory.md`、`user-wrap.md`、`prompts/`、`skills/`、`commands/`、`plugins/`、`thesaurus/`、`teaches/`、`.codegraphignore*`<br>② 根目录机器状态：`sidebar-projects.json`、`git-bindings.json`、`git-poll-state.json`、`recent_dirs.txt`、`history`、`mcp_trust.json`、`skills.json`、`.last_seen_version`、`.plugin_bootstrap_v2`<br>③ 文本日志与运行态：`logs/jeikcode.log(.old)`、`logs/jeikcode-daemon.log(.old)`、`panic.log`、`wire-dump/`、`.runtime_state`、`webui-listen.json`、`notify-focus.*`、`telemetry/` 队列、`cache/staged/` | ① **保留根目录与配置子目录**（不入库，`api_schedule.rs` 读写进 `spawn_blocking`）<br>② 根目录机器状态 $\rightarrow$ **`data/sessions.db` (`kv_state`)**<br>③ 文本日志（改无锁非阻塞写）$\rightarrow$ **`logs/`**；进程哨兵/端口/队列 $\rightarrow$ **`runtime/`**；双轨更新安装包暂存 $\rightarrow$ **`cache/staged/`** | `desktop-settings.json` 与 `schedules/` 需由无 SQLite 依赖的 Tauri 外壳及 CLI 共享访问；人类配置保留 mtime 热重载；崩溃日志纯文本兜底；其余状态收敛进 `kv_state` 与 `runtime/`。 |
+| **1. 会话主状态与模型上下文** | `sessions/<hash>/*.meta`（含 `origin` / `parent_session_id` / `parent_call_id` / `approval_mode` / `TurnStat.stop_reason`）、`*.snapshot(.inflight)`、`*.jsonl`、`*.rewind(.txn).json`、`*.json`（旧 core 格式）、`.catalog-index.json` | **`data/sessions.db`**<br>(`sessions` / `context_snapshots` / `rewind_points` / `timeline_items` / `timeline_fts`) | 核心资产强一致，需 ACID 事务删除/回滚及标题、时间、全文高频检索；图片已改为 `blob:<sha256>` 引用并由 `blob_refs` 计数，原生区分 `manual`/`scheduled`/`protocol`/`subagent` 四态与父子谱系。 |
+| **2. 人类前端展示与增强预览** | `sessions/<hash>/*.display.jsonl`（含流式检查点）、`*.display.meta.json`、`*.display.idx.jsonl`、`*.ui.json`、`*.images.json`、`*.model-switches.jsonl`（运行期切换卡片）、前端现算 `edit` diff | **`data/sessions.db`** (`timeline_items` + `timeline_parts` 标记 `audience='ui_only'`/`'both'` + `model_switch` 锚点 + 预渲染 Diff) + **`data/blobs/`** (原图实体；项目内 `{cwd}/.jeikcode_store/` 附件维持原路径引用) | 与上下文合并进统一时间线并靠 `audience` 与 `turn_id` 严格隔离，原生支持跳过中途 `steer` 贴齐回合根分页（`ElapsedBadge` / `turnTimer` 耗时稳定），消除多份文本冗余和运行时多文件拼装。 |
+| **3. 交互瞬态、输入排队与锁** | `session-inputs/`（含 `operation_id` / `anchor_message_id` / `turn_id`）、`session-partials/`、`session-compat/`、`state/queues/`、`sessions/<hash>/*.lease` / `*.lock` / `*.pending_permission.json` / `*.todo` | **`data/sessions.db`**<br>(`session_inputs` / `session_leases` / `kv_state`) | 全部收敛进事务型小表与 DB 租约表，彻底消除 2,660+ 个 0 字节锁文件与散落状态目录，并持久保留 Steer 折叠因果锚点。 |
+| **4. 执行链路指标、无损评测账本与审计** | 现行已写入 `data/telemetry.db`（阶段 4B 导入存量 `*.trace.jsonl(.old)`、`eval/bundles/`、`*.toolmetrics.jsonl`、`*.model-switches.jsonl`、`*.telemetry.json`、`provider-activity.json`） | **`data/telemetry.db`**<br>(`trace_spans` + `eval_round_deltas` + `trace_errors_fts` + `session_telemetry_kv` + `provider_activity` + `model_switches` + `telemetry_meta`) + **`data/blobs/`**（`kind='eval_bundle'` 去重压缩包）；气泡通知同步锚定 `sessions.db.timeline_parts` | 与会话主库物理拆库，单写线程 10ms 微批写入 + 14 天 TTL 裁剪并联动释放 `eval_delta` 的 `blob_refs`；通过 `prefix_keep + messages_delta`（zstd）与 `eval_bundle` 保留 100% `reconstruct_upstream_request` 无损重放及父子 `SessionEvalReport` 汇总能力。 |
+| **5. 大体积工具产物、请求包与二进制池** | 历史 `sessions/<hash>/*.artifacts/*`（待排空归零）、`eval/bundles/*`、图片去重引用、`image-cache/`、`notifications/bodies/` | **实体进 `data/blobs/`**（按 `sha256` 去重 + zstd 压缩）；**索引与引用计数进 `data/blobs/meta.db`**（`blobs_meta` + `blob_refs` + `blobs_gc_meta`）；缩略图/模型/通知缓存进 **`cache/`** | 避免二进制与静态请求包拖垮 SQLite 页缓存与 WAL checkpoint；基于持久化 24h `prune_lru_if_due` 执行 SQL LRU/TTL 淘汰。 |
+| **6. 人类配置、跨进程共享配置与兜底运行态** | ① 人类与多端共享配置：`config.toml`、`auth.toml`、`mcp.json`、`mcp_auth.toml`、`hooks.json`、`desktop-settings.json`（Tauri 壳监听）、`schedules/`、`certs/`、`services/`、`preferences/`、`prompts/`、`skills/`（含 `disabled.json`）、`commands/`、`plugins/`、`thesaurus/`、`teaches/`、`.codegraphignore*`<br>② 根目录机器状态：`sidebar-projects.json`、`git-bindings.json`、`git-poll-state.json`、`recent_dirs.txt`、`history`、`mcp_trust.json`、`provider-capabilities.json`、`.last_seen_version`<br>③ 文本日志与运行态：`logs/jeikcode.log(.old)`、`logs/jeikcode-daemon.log(.old)`、`logs/panic.log(.old)`、`stderr.log`、`wire-dump/`、`.runtime_state`、`webui-listen.json`、`cache/models-dev.json`、`cache/models-dev.lock`、`cache/legacy-cleanup-state.json`、`staged/` | ① **保留根目录与配置子目录**（不入库，`api_schedule.rs` 读写进 `spawn_blocking`）<br>② 根目录机器状态 → **`data/sessions.db` (`kv_state`)** 或 `cache/`<br>③ 文本日志 → **`logs/`**（`panic.log` 已 2 MiB `.old` 轮转；`stderr.log` 与 `wire-dump/` 阶段 5 迁入 `logs/` 并补上限）；进程哨兵/端口 → **`runtime/`**；更新安装包暂存 → **`cache/staged/`** | `desktop-settings.json` 与 `schedules/` 需由无 SQLite 依赖的 Tauri 外壳及 CLI 共享访问；人类配置保留热重载；崩溃日志纯文本兜底；其余状态收敛进 `kv_state`、`cache/` 与 `runtime/`。 |
 
 ### 4.1 迁移后 `~/.jeikcode/` 目标目录结构
 贯彻 **“人类与多端配置在根目录/配置目录、机器持久化进 `data/`、兜底日志进 `logs/`、易失态进 `cache/` 与 `runtime/`”**：
 
 ```text
 ~/.jeikcode/
-├── config.toml / auth.toml / mcp.json / hooks.json / desktop-settings.json
-├── AGENTS.md / memory.md / user-wrap.md / .codegraphignore / .codegraphignore.graph
-├── schedules/ | prompts/ | skills/ | commands/ | plugins/ | thesaurus/ | teaches/
+├── config.toml / auth.toml / mcp.json / mcp_auth.toml / hooks.json / desktop-settings.json
+├── .codegraphignore / .codegraphignore.graph
+├── preferences/ | schedules/ | certs/ | services/ | prompts/ | skills/ | commands/ | plugins/ | thesaurus/ | teaches/
 │
 ├── data/                            # 核心持久化区（迁移/备份仅需关注此目录+配置）
-│   ├── sessions.db                  # 会话主库（+ -wal / -shm）
-│   ├── telemetry.db                 # 全链路耗时/重试/兜圈与无损请求重放库（+ -wal / -shm）
-│   ├── new_session_done             # 迁移完成权威标记文件（JSON 元数据）
-│   ├── blobs/                       # 内容寻址去重池（ab/cd... 存图片、大产物与 eval_bundle）
+│   ├── sessions.db                  # 会话主库（+ -wal / -shm，阶段 5 切换）
+│   ├── telemetry.db                 # 全链路耗时/重试/兜圈、遥测 KV 与无损请求重放库（已上线）
+│   ├── new_session_done             # 迁移完成权威标记文件（阶段 5）
+│   ├── blobs/                       # 内容寻址去重池（ab/cd... 存图片、大产物与 eval_bundle；已上线）
+│   │   └── meta.db                  # blobs_meta / blob_refs / blobs_gc_meta（user_version = 2）
 │   └── archive/                     # 迁移完成后旧数据单包归档 (legacy-sessions-YYYYMMDD.tar.zst)
 │
 ├── logs/                            # 文本兜底日志区（logging.rs 非阻塞异步 5MB 滚动写）
 │   ├── jeikcode.log(.old)
 │   ├── jeikcode-daemon.log(.old)
-│   ├── panic.log
-│   ├── bash-bg/                     # 后台 bash 子进程临时流日志
-│   └── wire-dump/                   # 仅 JEIKCODE_WIRE_DUMP=1 开启
+│   ├── panic.log(.old)              # 2 MiB 单备份轮转（已上线）
+│   ├── stderr.log                   # 阶段 5 迁入并补上限
+│   └── wire-dump/                   # 仅 JEIKCODE_WIRE_DUMP=1 开启（阶段 5 迁入）
 │
-├── cache/                           # 可随时清空的易失缓存
+├── cache/                           # 可随时清空的易失缓存（含活跃锁）
 │   ├── models-dev.json
+│   ├── models-dev.lock              # 定价目录并发刷新活跃锁
+│   ├── legacy-cleanup-state.json    # 自动清理 schema 版本状态
+│   ├── notifications/               # 通知缓存与正文（>60d 裁剪）
 │   ├── thumbnails/                  # 原 image-cache/
-│   └── staged/                      # Path A 热更包 + Path B 双轨桌面安装包与校验缓存
+│   └── staged/                      # 双轨桌面安装包与校验缓存（阶段 5 迁入）
 │
-└── runtime/                         # 进程运行态（不再污染根目录）
+└── runtime/                         # 进程运行态（阶段 5 收口）
     ├── .runtime_state               # 进程生命周期状态哨兵
-    ├── webui-listen.json
-    ├── notify-focus.ps1 / .vbs
-    └── telemetry-queue/             # 产品遥测待上传队列
+    └── webui-listen.json            # 原子写 + Unix 0o600（已实现）
 ```
 
 ### 4.2 统一时间线与双库 Schema + 常用索引设计
@@ -299,6 +301,7 @@ CREATE TABLE session_leases (
     heartbeat_at_ms     INTEGER NOT NULL
 );
 
+-- （以下 3 张 Blob 管理表已于阶段 3/4A 落地在独立的 data/blobs/meta.db，user_version = 2）
 CREATE TABLE blobs_meta (
     sha256              TEXT PRIMARY KEY,
     kind                TEXT NOT NULL,                   -- image | tool_artifact | eval_bundle
@@ -311,8 +314,21 @@ CREATE TABLE blobs_meta (
 );
 CREATE INDEX idx_blobs_lru ON blobs_meta(pinned, last_access_ms);
 
+CREATE TABLE blob_refs (
+    sha256              TEXT NOT NULL,
+    owner_kind          TEXT NOT NULL,                   -- session | eval_delta
+    owner_id            TEXT NOT NULL,
+    PRIMARY KEY (sha256, owner_kind, owner_id)
+);
+CREATE INDEX idx_blob_refs_owner ON blob_refs(owner_kind, owner_id);
+
+CREATE TABLE blobs_gc_meta (
+    key                 TEXT PRIMARY KEY,                -- last_prune_ms 等持久化 GC 游标
+    value               TEXT NOT NULL
+);
+
 CREATE TABLE kv_state (
-    namespace           TEXT NOT NULL,                   -- sidebar | git_binding | git_poll | bashkw | todo | recent_dirs | mcp_trust | skills | app
+    namespace           TEXT NOT NULL,                   -- sidebar | git_binding | git_poll | todo | recent_dirs | mcp_trust | app
     key                 TEXT NOT NULL,
     value_json          TEXT NOT NULL,
     updated_at_ms       INTEGER NOT NULL,
@@ -422,6 +438,35 @@ CREATE VIRTUAL TABLE trace_errors_fts USING fts5(
     detail_json,
     tokenize = 'unicode61'
 );
+
+-- 会话级遥测快照、供应商活跃度、模型切换记录与元标记（已落地于 telemetry.db，user_version = 2）
+CREATE TABLE session_telemetry_kv (
+    session_id          TEXT PRIMARY KEY,
+    payload_json        TEXT NOT NULL,
+    rev                 INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE provider_activity (
+    entity_kind         TEXT NOT NULL,
+    entity_id           TEXT NOT NULL,
+    last_used_at        INTEGER NOT NULL,
+    created_at          INTEGER NOT NULL,
+    PRIMARY KEY (entity_kind, entity_id)
+);
+
+CREATE TABLE model_switches (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id          TEXT NOT NULL,
+    payload_json        TEXT NOT NULL,
+    requested_at        INTEGER NOT NULL
+);
+CREATE INDEX idx_model_switches_session ON model_switches(session_id, id);
+
+CREATE TABLE telemetry_meta (
+    key                 TEXT PRIMARY KEY,                -- 如 provider_activity_initialized
+    value               TEXT NOT NULL
+);
 ```
 
 ### 4.3 全场景索引覆盖对照表（每个索引服务哪类快速查询）
@@ -471,7 +516,7 @@ CREATE VIRTUAL TABLE trace_errors_fts USING fts5(
 
 ## 五、高并发与 HTTP 绝对零阻塞设计
 
-针对 **40+ 活跃会话 × 每会话 2~3 个并发子代理 + 定时调度任务 + 高频 WS/SSE 长连接** 场景，采用 **5 道防线**：
+针对 **40+ 活跃会话与高并发子代理流 + 定时调度任务 + 高频 WS/SSE 长连接** 场景，采用 **5 道防线**：
 
 ### 5.1 物理四池隔离与非阻塞日志（确保异步 HTTP I/O 永不被本地任务饿死）
 1. **Network Reactor Pool（轻量高优先级 Tokio 多线程池）**：专跑 Axum HTTP 路由、`/stream/ws` 多路扇出与 SSE 推送、`reqwest` 流收发。**铁律：池内零 `std::fs`、零同步 SQLite、零同步日志文件 `Mutex` 写入、零重 CPU 压缩/序列化（>100KB 移出）、零同步 `Mutex` 长持锁**。
@@ -498,7 +543,7 @@ CREATE VIRTUAL TABLE trace_errors_fts USING fts5(
 ### 5.3 多会话、子代理与定时调度严格隔离
 * **运行态按 `(root_session_id, agent_run_id)` 沙箱化**：`working_dir`、Bash 后台进程、`write_state`、`SessionOrigin::Subagent` 谱系、Todo 板、会话级 `approval_mode` 与上下文完全隔离，禁止任何全局 `set_current_dir`。
 * **结构化并发收割**：父会话 `CancellationToken` 派生 `child_token` 绑给名下子代理及 Bash 进程树（Windows Job Object / Unix PGID），用户取消或删会话时整棵子代理树瞬间级联终止。
-* **两级公平信号量 + 同路径写锁**：全局工具并发上限 + 每会话默认最多并行 3 个子代理（防单用户打爆全服）；同仓库多个子代理或并发定时任务改写同一路径时按规范化路径加细粒度异步写锁。
+* **全局安全池与同路径写锁**：默认不限制单个会话的并发子代理数，仅保留进程级全局安全池（默认 `64`，可通过 `JEIKCODE_MAX_GLOBAL_SUBAGENTS` 覆盖）以及显式 `TaskTool::with_max_concurrent(n)`；同仓库多个子代理或并发定时任务改写同一路径时按规范化路径加细粒度异步写锁（待后续落地）。
 * **Tokio 卡顿看门狗**：采用自适应探测间隔（存在活跃 Turn 时 `500ms`，空闲时 `3s`），单次调度超调超过 `100ms` 自动打告警日志定位阻塞源（支持 `JEIKCODE_WATCHDOG_THRESHOLD_MS` 与 `JEIKCODE_WATCHDOG=0`）。
 
 ---
@@ -552,7 +597,7 @@ flowchart TD
 * **阶段 A：迁移引导态（提醒与透明预估）**
   * **标题与说明**：`发现旧版会话存储架构，建议升级至新版 SQLite 引擎` —— 清晰说明升级收益（多维秒级检索、去重减容、全链路/Eval 诊断、支持高并发零卡顿）。
   * **透明数据概览卡片**（复用原有 3 行状态卡片风格）：
-    1. **待迁移规模**：例如 `检测到 827 个会话 / 约 2.31 GB 历史数据（含 33,262+ 个产物与 Eval Trace）`；
+    1. **待迁移规模**：例如 `检测到 1,092 个会话 / 约 3.5 GB 历史数据（含历史产物与 Eval Trace）`；
     2. **本轮预计耗时**：根据文件体量与文件数动态估算展示清晰区间（例如 `预计耗时约 25 ~ 45 秒`）；
     3. **数据安全承诺**：显式告知用户 `迁移过程不会删除任何旧版文件，完成后将打包为压缩归档并支持随时一键回滚`。
   * **操作控制区**：
@@ -563,7 +608,7 @@ flowchart TD
   * **迁移前三重预检**：点击“确认开始迁移”后，先校验三项门禁：
     1. **活跃任务冲突检测**：检查当前无运行中的 Turn、运行中的定时任务（`running_schedule_ids`）或外部进程租约；若存在活跃任务，友好提示“检测到 N 个会话正在执行中，请等待完成或暂停后再开始迁移”；
     2. **升级安装互斥检测**：确认无挂起的桌面安装包或两跳更新正在接管；
-    3. **磁盘余量检测**：核算目标新库与归档压缩包所需空间，空间不足时提前告警并提示“清理 `backups/`、`eval/` 或仅迁移不保留归档”。
+    3. **磁盘余量检测**：核算目标新库与归档压缩包所需空间，空间不足时提前告警并提示“清理历史缓存或仅迁移不保留归档”。
   * **锁定 `jeikcode-desktop` 交互**：预检通过后进入全局 `Migrating` 维护锁状态，前端与桌面端锁定新对话输入，弹窗禁止意外关闭，专心等待迁移完成。
   * **异步实时进度条**（`POST` 启动任务 + 轮询/WS/SSE 进度流）：
     1. `阶段 1/4`：清理残留临时区并扫描历史会话索引与 `eval/bundles/`（显示 `已扫描 320 / 827`）；
@@ -576,8 +621,8 @@ flowchart TD
   * 如果迁移中途遭遇软件崩溃、强杀进程或断电：下次启动时检测到 `data/.migrate-staging/` 且 `new_session_done` 不为 `true`，**自动整目录清空 `.migrate-staging/` 从 0 重新开始**，100% 杜绝半成品 `-wal` 或损坏数据污染。
 
 * **阶段 D：两阶段解锁与完结压缩归档**
-  * **第一步（校验通过即刻开放桌面端）**：`quick_check` 与条数对账全部通过后，原子将新库移入 `data/`，写入 `data/new_session_done`（JSON 格式：`{ "done": true, "migrated_at_ms": ..., "source_sessions": 827, "archive_file": "..." }`），同时在切流完成通知前端清理本地 `IndexedDB`（`sessionCache`）与 `sessionStorage`（`streamCursor`）中的旧架构历史帧（防止切库后短暂闪现旧会话缓存）；弹窗切为绿色成功态并展示战果摘要（例如 `已迁移 827 个会话，自动清理 2,270 个空锁与 160 个孤儿，预计节省 XX MB 空间`），随后**立刻开放 `jeikcode-desktop` 恢复全部交互**。
-  * **第二步（后台静默单包归档老文件）**：旧版散落目录（原 `sessions/`、`eval/`、`session-inputs/`、`session-partials/`、`state/queues/`、`backups/`，**原位保留 `schedules/`、`desktop-settings.json` 与根目录人类配置**）先原子重命名移入待归档隔离区，由后台低优先级线程压缩打包为单个归档文件 **`data/archive/legacy-sessions-YYYYMMDD.tar.zst`**（复用仓库已有 `tar` + `zstd` 依赖，对数万个小 JSON 与数十 MB `.trace.jsonl` 压缩比最高），校验归档包完整性后再清理散落旧目录，避免几十秒的文件压缩卡死桌面端解锁等待。
+  * **第一步（校验通过即刻开放桌面端）**：`quick_check` 与条数对账全部通过后，原子将新库移入 `data/`，写入 `data/new_session_done`（JSON 格式：`{ "done": true, "migrated_at_ms": ..., "source_sessions": 1092, "archive_file": "..." }`），同时在切流完成通知前端清理本地 `IndexedDB`（`sessionCache`）与 `sessionStorage`（`streamCursor`）中的旧架构历史帧（防止切库后短暂闪现旧会话缓存）；弹窗切为绿色成功态并展示战果摘要（例如 `已迁移 1,092 个会话，自动清理 2,660 个空锁/租约，预计节省 XX MB 空间`），随后**立刻开放 `jeikcode-desktop` 恢复全部交互**。
+  * **第二步（后台静默单包归档老文件）**：旧版散落目录（原 `sessions/`、`eval/`、`session-inputs/`、`session-partials/`、`state/queues/`，**原位保留 `schedules/`、`desktop-settings.json` 与根目录人类配置**）先原子重命名移入待归档隔离区，由后台低优先级线程压缩打包为单个归档文件 **`data/archive/legacy-sessions-YYYYMMDD.tar.zst`**（复用仓库已有 `tar` + `zstd` 依赖，对数万个小 JSON 与数十 MB `.trace.jsonl` 压缩比最高），校验归档包完整性后再清理散落旧目录，避免几十秒的文件压缩卡死桌面端解锁等待。
   * *容错细节*：迁移中若遇极少数历史损坏 JSON/截断行，单条容错跳过并在完结页汇总报告，避免单条坏数据阻断全量迁移。
 
 #### 3. 左下角齿轮系统设置重开入口（[SystemSettingsDialog.tsx](../webui/src/components/SystemSettingsDialog.tsx)）
@@ -616,27 +661,29 @@ flowchart TD
 
 | P 级 | 编号 | 改造任务与核心范围 | 所属阶段 | 解决的核心痛点 | 改动难度 | 投入产出比 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P0（紧急止血）** | **P0-1** | **消灭 Tokio async Worker 同步阻塞与日志锁争用**：将 `SessionTraceHook`（`.trace.jsonl`/`.toolmetrics.jsonl`）、`code_explore`、`RecallTool`、`DisplayHook`、`SnapshotHook`、`TranscriptHook`、`admit_chat_turn`、`compat_api`、`live_api` 及 [api_schedule.rs](../crates/jeikcode-daemon/src/api_schedule.rs) 同步盘 I/O 隔离进阻塞池；将 [logging.rs](../crates/jeikcode-daemon/src/logging.rs) 全局 `Mutex<File>` 改为非阻塞有界缓冲写线程 | Phase 1 | **直接根治“并发跑 4~5 个长任务即卡死 HTTP/WS/SSE”**，消除高频 `eval`/`tool` 日志与账本阻塞网络线程 | ★★★☆☆ | ★★★★★ 立竿见影 |
-| **P0（紧急止血）** | **P0-2** | **部署 Tokio 网络 Reactor 卡顿看门狗**：自适应探测间隔（活跃 Turn `500ms` / 空闲 `3s`），超调超过 `100ms` 自动输出限流告警（可选堆栈） | Phase 1 | 极低成本实时捕捉新引入的异步阻塞点，防回归且兼顾桌面闲时静音 | ★☆☆☆☆ | ★★★★★ 零风险高收益 |
-| **P1（并发扩容）** | **P1-3** | **共享全局 `reqwest::Client` 并开启 `"http2"` feature**：按 `(proxy_mode, skip_tls_verify, force_tls12, connect_timeout, user_agent)` 复用连接池（HTTPS 自动 H2 / 本地 HTTP 自动 H1 Keep-Alive）+ `SwappableClient` 冷却防惊群重建 | Phase 2 | 消灭 120+ 并发 Agent 各自重复建连接池、重复加载根证书与 TLS 握手（本地 HTTP 仍零证书要求） | ★☆☆☆☆ | ★★★★★ 投入极小回报极高 |
-| **P1（并发扩容）** | **P1-4** | **拆散全局大锁与解除 `MAX_LIVE_SESSIONS = 32` 上限**：重构 `ActiveChatRegistry`（含运行期模型热切换句柄与优先事件通道）、`SessionRuntimeRegistry`、`QUEUE_CLAIM_LOCK` 为 `DashMap`/分片锁 + 会话槽，热态改为 LRU 驱逐（默认支持 128+ 活跃会话） | Phase 2 | 打通 **40+ 并发会话 × 120+ 子代理** 隔离，消除 32 会话硬天花板与跨 `.await` 全局串行排队 | ★★★☆☆ | ★★★★☆ 多用户并发基石 |
-| **P1（并发扩容）** | **P1-5** | **WS/SSE 零拷贝扇出 + 慢客户端淘汰 + 子代理与定时任务同路径隔离**：在现有 `GET /stream/ws`（`LiveHub`）上采用 `Arc<SerializedFrame>` 共享、Lagged 断慢连接、父会话取消树级联终止子代理/Bash 树、同路径细粒度异步写锁 | Phase 2 | 防止慢前端反压拖垮多路长连接广播、删会话残留僵尸进程、同仓库多子代理/定时任务并发写文件互相覆盖 | ★★★☆☆ | ★★★★☆ 高负载稳定性保障 |
-| **P2（可观测先行）** | **P2-6** | **落地 `data/telemetry.db` + `SessionTraceHook` 收敛**：独立 10ms 微批写入 Actor、构建 `trace_spans`（对齐 `switch_ms`/`approval_wait_ms`/`repaired_args`/`target_hint`/`parent_call_id`）与 **`eval_round_deltas`**（配合 `data/blobs/` `eval_bundle` 替代 21MB+ `.trace.jsonl` 与 `eval/bundles/`）、`trace_errors_fts`、实现兜圈诊断与无损请求重放/级联评测 | Phase 3 | 统一收口 `.trace.jsonl` / `eval/bundles/` / `.toolmetrics` / `.model-switches` / `datalog`，消除大文本膨胀并保留 100% 无损评测能力 | ★★☆☆☆ | ★★★★☆ 独立新库低风险 |
-| **P2（主库收敛）** | **P2-7** | **抽离 `DataInfra` 并切换 `data/sessions.db` + `data/blobs/`**：单写 Actor（`BEGIN IMMEDIATE`）+ 只读连接池 + 6 列 `timeline_fts` + 支持 `SessionOrigin::Subagent`/`parent_call_id`/`approval_mode`/`model_switch`/`is_root_turn`/`stop_reason`/`SessionInput.anchor_message_id` + 尾窗跳过中途 steer 贴齐回合根 + 事务化回溯/删改/Fork | Phase 4 | **彻底治本**：消灭 41,000+ 碎片文件、2,270 个空锁、160 个孤儿与 19MB 快照反复重写，打通多维毫秒级检索、首屏耗时稳定与删改原子性 | ★★★★★ | ★★★★☆ 工程最大块，长期红利最大 |
-| **P2（平滑升级）** | **P2-8** | **旧版平滑迁移、`.tar.zst` 后台归档与一键回滚系统**：双引擎静默兜底、双轨/两跳桌面更新互斥避让、复用 [LegacyMigrationModal.tsx](../webui/src/components/LegacyMigrationModal.tsx) & [SystemSettingsDialog.tsx](../webui/src/components/SystemSettingsDialog.tsx)、全量 11 语种 i18n 同步、`new_session_done` 与永久静默标记、`.migrate-staging`/`.rollback-staging` 崩溃重建（归档涵盖 `sessions/` + `eval/`，保留 `schedules/` 与 `desktop-settings.json`） | Phase 4 | 保证老用户 2.4GB+ 历史对话与 Eval 账本零丢失平滑过渡与随时一键退回保障 | ★★★★☆ | ★★★★☆ 升级安全护城河 |
-| **P3（抛光与治理）** | **P3-9** | **切流清端侧缓存 + 长期空间治理**：迁移完结/一键回滚时清理前端 `IndexedDB`（`sessionCache`）与 `streamCursor`；用 `blobs_meta` SQL LRU 淘汰统一替换 `ArtifactWatchdog` 与 `prune_eval_storage` 扫盘；`.runtime_state` 迁入 `runtime/`、`mcp_trust.json`/`skills.json` 等进 `kv_state`；`incremental_vacuum` 定期瘦身 | Phase 4 收尾 | 防切换瞬间旧视图闪回，根除两套后台扫盘 IO 毛刺并维持 `~/.jeikcode/` 长期极简干净 | ★★☆☆☆ | ★★★☆☆ 体验与空间长效闭环 |
+| **P0（紧急止血）** | **P0-1** | **消灭 Tokio async Worker 同步阻塞与日志锁争用**：将 `SessionTraceHook`、`code_explore`、`RecallTool`、`DisplayHook`、`SnapshotHook`、`TranscriptHook`、`admit_chat_turn`、`compat_api`、`live_api` 及 [api_schedule.rs](../crates/jeikcode-daemon/src/api_schedule.rs) 同步盘 I/O 隔离进阻塞池；将 [logging.rs](../crates/jeikcode-daemon/src/logging.rs) 全局 `Mutex<File>` 改为非阻塞有界缓冲写线程 | 阶段 0/1（已落地） | **直接根治“并发跑 4~5 个长任务即卡死 HTTP/WS/SSE”**，消除高频日志与账本阻塞网络线程 | ★★★☆☆ | ★★★★★ 立竿见影 |
+| **P0（紧急止血）** | **P0-2** | **部署 Tokio 网络 Reactor 卡顿看门狗**：自适应探测间隔（活跃 Turn `500ms` / 空闲 `3s`），超调超过 `100ms` 自动输出限流告警（可选堆栈） | 阶段 0/1（已落地） | 极低成本实时捕捉新引入的异步阻塞点，防回归且兼顾桌面闲时静音 | ★☆☆☆☆ | ★★★★★ 零风险高收益 |
+| **P1（并发扩容）** | **P1-3** | **共享全局 `reqwest::Client` 并开启 `"http2"` feature**：按 `(proxy_mode, skip_tls_verify, force_tls12, connect_timeout, user_agent)` 复用连接池（HTTPS 自动 H2 / 本地 HTTP 自动 H1 Keep-Alive）+ `SwappableClient` 冷却防惊群重建 | 阶段 1（已落地） | 消灭高并发 Agent 各自重复建连接池、重复加载根证书与 TLS 握手（本地 HTTP 仍零证书要求） | ★☆☆☆☆ | ★★★★★ 投入极小回报极高 |
+| **P1（并发扩容）** | **P1-4** | **拆散全局大锁与解除 `MAX_LIVE_SESSIONS = 32` 上限**：重构 `ActiveChatRegistry`（含运行期模型热切换句柄与优先事件通道）、`SessionRuntimeRegistry`、`QUEUE_CLAIM_LOCK` 为 `DashMap`/分片锁 + 会话槽，热态改为 LRU 驱逐（默认支持 128+ 活跃会话） | 阶段 1（已落地） | 打通高并发会话隔离，消除 32 会话硬天花板与跨 `.await` 全局串行排队 | ★★★☆☆ | ★★★★☆ 多用户并发基石 |
+| **P1（并发扩容）** | **P1-5** | **WS/SSE 零拷贝扇出 + 慢客户端淘汰 + 子代理与定时任务同路径隔离**：在现有 `GET /stream/ws`（`LiveHub`）上采用 `Arc<SerializedFrame>` 共享、Lagged 断慢连接、父会话取消树级联终止子代理/Bash 树、同路径细粒度异步写锁 | 阶段 1/2（部分落地，同路径写锁待补） | 防止慢前端反压拖垮多路长连接广播、删会话残留僵尸进程、同仓库多子代理/定时任务并发写文件互相覆盖 | ★★★☆☆ | ★★★★☆ 高负载稳定性保障 |
+| **P2（可观测先行）** | **P2-6** | **落地 `data/telemetry.db` + `data/blobs/` + `SessionTraceHook` 收敛**：独立 10ms 微批写入 Actor、构建 `trace_spans`（9 索引）、`eval_round_deltas`、`trace_errors_fts`、`session_telemetry_kv`、`provider_activity`、`model_switches`、`telemetry_meta`，以及 `data/blobs/meta.db`（`blob_refs` 引用计数 + `blobs_gc_meta` 持久化 24h GC） | 阶段 3 / 4A（已落地） | 统一收口写入端、图片 `blob:<sha256>` 去重、删会话与 TTL 级联释放引用、防删空复活与懒建库 | ★★☆☆☆ | ★★★★☆ 独立新库低风险 |
+| **P2（存量收敛）** | **P2-6B** | **存量旧数据一次性收敛与历史 `.artifacts/` 退场**：启动期幂等导入存量 `provider-activity.json` 与活跃会话 `.telemetry.json`/`.toolmetrics.jsonl`/`.model-switches.jsonl`/`.trace.jsonl(.old)` 入 `telemetry.db`；历史内联 base64 按需/后台迁入 `data/blobs/`；`.artifacts/` 排空归零后移除 `ArtifactWatchdog` | 阶段 4B（待执行） | 消除“DB 屏蔽旧数据”，完成旧侧车与看门狗退场 | ★★★☆☆ | ★★★★☆ 平滑过渡闭环 |
+| **P2（主库收敛）** | **P2-7** | **抽离 `DataInfra` 并切换 `data/sessions.db`**：单写 Actor（`BEGIN IMMEDIATE`）+ 只读连接池 + 6 列 `timeline_fts` + 支持 `SessionOrigin::Subagent`/`parent_call_id`/`approval_mode`/`model_switch`/`is_root_turn`/`stop_reason`/`SessionInput.anchor_message_id` + 尾窗跳过中途 steer 贴齐回合根 + 事务化回溯/删改/Fork | 阶段 5（待执行） | **彻底治本**：消灭 23,800+ 碎片文件与 2,660+ 个 0 字节锁/租约，打通多维毫秒级检索与删改原子性 | ★★★★★ | ★★★★☆ 工程最大块，长期红利最大 |
+| **P2（平滑升级）** | **P2-8** | **旧版平滑迁移、`.tar.zst` 后台归档与一键回滚系统**：双引擎静默兜底、双轨/两跳桌面更新互斥避让、复用 [LegacyMigrationModal.tsx](../webui/src/components/LegacyMigrationModal.tsx) & [SystemSettingsDialog.tsx](../webui/src/components/SystemSettingsDialog.tsx)、全量 11 语种 i18n 同步、`new_session_done` 与永久静默标记、`.migrate-staging`/`.rollback-staging` 崩溃重建，以及 WebUI 图片 `GET /api/blobs/:sha256`（`immutable` 缓存） | 阶段 5（待执行） | 保证老用户历史对话与 Eval 账本零丢失平滑过渡与随时一键退回保障 | ★★★★☆ | ★★★★☆ 升级安全护城河 |
+| **P3（抛光与治理）** | **P3-9** | **切流清端侧缓存与目录终极收口**：迁移完结/一键回滚时清理前端 `IndexedDB`（`sessionCache`）与 `streamCursor`；根目录机器状态（`sidebar-projects.json`、`git-bindings.json`、`git-poll-state.json`、`mcp_trust.json`、`recent_dirs.txt`、`history`、`provider-capabilities.json`）进 `kv_state`/`cache/`；`.runtime_state`/`webui-listen.json` 进 `runtime/`；`staged/` → `cache/staged/`、`wire-dump/` → `logs/wire-dump/`、`stderr.log` → `logs/stderr.log` | 阶段 5 收尾 | 防切换瞬间旧视图闪回，并维持 `~/.jeikcode/` 长期极简干净 | ★★☆☆☆ | ★★★☆☆ 体验与空间长效闭环 |
 
 ### 7.2 分阶段推进门禁与核心风险红线
 
 #### 1. 交付波次与量化验收门禁
-> 实战建议将低风险高收益的 **`P1-3` 并入第一波**与 `Phase 1` 一同优先交付，快速止血后再按波次验证推高并发与主库切换：
+> 当前已完成至 **阶段 4A**，后续按 **阶段 4B → 阶段 5** 推进验收：
 
-| 推进波次（对应阶段） | 包含任务编号 | 量化验收门禁 |
-| :--- | :--- | :--- |
-| **第一波：紧急止血（Phase 1 + P1-3 前置）** | `P0-1`、`P0-2`、`P1-3` | 并发启动 5+ 长任务带子代理且高频打 `eval`/日志时，`/health` 与 `/chat` P99 响应延迟 `< 20ms`，`/stream/ws` 心跳零断连；公网 HTTPS TLS 握手显著下降，本地 HTTP 零证书复用正常。 |
-| **第二波：并发扩容（Phase 2 主体）** | `P1-4`、`P1-5` | 40+ 并发会话 × 120+ 子代理场景无 `MAX_LIVE_SESSIONS` 报错，活跃轮次模型热切换无锁卡顿，单会话压测不影响其余 39 个会话吞吐；慢前端断连不影响上游 LLM 流，删会话无残留子进程。 |
-| **第三波：观测先行（Phase 3）** | `P2-6` | 任意 Turn 可在 10ms 内查询出完整 LLM TTFT / `switch_ms` / 审批等待 / 工具耗时树、父子 `SessionEvalReport` 及同文件同错兜圈告警，且支持 100% `reconstruct_upstream_request` 无损重放。 |
-| **第四波：主库切换与平滑升级（Phase 4）** | `P2-7`、`P2-8`、`P3-9` | 现有全量会话与前端时序/重放测试契约全绿；`?tail=N` 跨 steer 贴齐回合根不跳变；回溯/删改后 `revision` 递增且多标签同步失效无脏帧；双轨/两跳更新与迁移互不冲突；迁移中途强杀可从 0 重建、落盘 `new_session_done=true`；一键回滚解压还原并置 `done=false` + 永久静默。 |
+| 推进波次 | 对应状态 | 包含任务编号 | 量化验收门禁 |
+| :--- | :--- | :--- | :--- |
+| **阶段 0~1：紧急止血与扩容** | 已落地 | `P0-1`、`P0-2`、`P1-3`、`P1-4`、`P1-5`（部分） | 并发启动 5+ 长任务且高频打日志时，`/health` 与 `/chat` 保持低延迟、`/stream/ws` 心跳零断连；无 `MAX_LIVE_SESSIONS = 32` 天花板；HTTPS 复用 HTTP/2，本地 HTTP 零证书复用正常。 |
+| **阶段 2~3：接缝、双库与统一 Blob 去重** | 已落地 | `SessionRepo`、`P2-6`（写入端） | `data/telemetry.db` 与 `data/blobs/` 接管新写且无双写；图片统一 `blob:<sha256>` 去重；任意 Turn 可通过 `telemetry.db` 查询链路耗时与无损重放增量。 |
+| **阶段 4A：止血与生命周期闭环** | 已落地 | `blob_refs`、`delete_session`、`legacy_cleanup` v2 | 删会话与 14 天 TTL 裁剪联动释放 `blob_refs`；持久化 24h `prune_lru_if_due`；`ArtifactWatchdog` 显式启动排空历史 `.artifacts/`；无懒建库副作用；草稿 `.request.json` 与活跃 `cache/models-dev.lock` 均受保护。 |
+| **阶段 4B：存量收敛与看门狗退场** | 待执行 | `P2-6B` | 存量 `provider-activity.json` 及活跃会话历史遥测/Trace 幂等导入 `telemetry.db`；存量内联 base64 迁入 `data/blobs/`；`.artifacts/` 排空归零后正式移除 `ArtifactWatchdog`。 |
+| **阶段 5：主库切换与目录终极收口** | 待执行 | `P2-7`、`P2-8`、`P3-9` | 现有全量会话与前端时序/重放测试契约全绿；`?tail=N` 跨 steer 贴齐回合根不跳变；消除 2,660+ 个 0 字节锁/租约；双轨/两跳更新与迁移互不冲突；迁移中途强杀可从 0 重建、落盘 `new_session_done=true`；一键回滚解压还原并置 `done=false` + 永久静默。 |
 
 #### 2. 提前布防的 5 条工程风险红线
 1. **耦合巨型文件抽离回归风险**：[manager.rs](../crates/jeikcode-capabilities/src/session/manager.rs) 与 [jeikcode-daemon/src/lib.rs](../crates/jeikcode-daemon/src/lib.rs) 中存在较多直接拼路径旁路读写，落地 `DataInfra` 前须先收口所有写入入口并保持现有会话契约测试全绿。
@@ -645,21 +692,27 @@ flowchart TD
 4. **11 国语言目录同步规范**：严格遵循 [AGENTS.md](../AGENTS.md) 第 8 节，[LegacyMigrationModal.tsx](../webui/src/components/LegacyMigrationModal.tsx) 与 [SystemSettingsDialog.tsx](../webui/src/components/SystemSettingsDialog.tsx) 新增文案同步更新全量 11 个 locale，禁止硬编码与 fallback 偷懒。
 5. **FTS5 `trigram` 短词回落与索引膨胀治理**：`sessions_fts` 与 `timeline_fts` 采用 `trigram` 解决中英文任意连续子串检索后，需同步落两项保护：① `< 3` 个字符的短查询无法直接命中 3-gram 索引，查询层须自动回落前缀/时间范围过滤后的 `LIKE` 匹配；② 超长 `tool_output`（或二进制/Base64）按阈值截断摘要后再写入 `timeline_fts`（原文仍留 `data/blobs/` 与 `timeline_parts`），防止单库体积过度膨胀。
 
-### 7.3 已前置落地的演进基建（Pre-Migration 实际落地记录）
+### 7.3 已落地基建记录（截至 `beta` `4c3b6367e`）
 
-在正式切换 `data/sessions.db` / `data/telemetry.db` 大版本重构前，以下并发止血、扩容基建与 `LegacyFsInfra` 检索路径已落地至 `beta` 代码，并按未来 `DataInfra` 契约预留隔离边界：
+以下并发止血、扩容基建、双库/去重池与阶段 4A 生命周期修复已落地至 `beta` 代码：
 
-1. **异步阻塞隔离与看门狗（P0-1 / P0-2 已基本落地）**：
+1. **异步阻塞隔离与看门狗（P0-1 / P0-2 已落地）**：
    - [logging.rs](../crates/jeikcode-daemon/src/logging.rs)：进程滚动日志已改造为有界环形内存队列 + 独立后台 OS 写线程（`non-blocking`），消除 Tokio Worker 文件锁争用；
    - [watchdog.rs](../crates/jeikcode-daemon/src/watchdog.rs)：已部署 Tokio 网络 Reactor 自适应卡顿看门狗（活跃 Turn `500ms` / 空闲 `3s`，超调阈值默认 `100ms`，支持 `JEIKCODE_WATCHDOG_THRESHOLD_MS` 与 `JEIKCODE_WATCHDOG=0`）；
-   - `eval_trace.rs`、`codeintel/explore.rs`、`session/recall.rs`、`display.rs`、`snapshot.rs`、`transcript.rs`、`api_schedule.rs`、`live_api.rs`、`compat_api.rs` 与 `persist_admitted_user_async` 已将阻塞盘 I/O 移入 `spawn_blocking` / `spawn_blocking_isolated`（数据格式仍为既有 JSONL/文件）。
+   - `eval_trace.rs`、`codeintel/explore.rs`、`session/recall.rs`、`display.rs`、`snapshot.rs`、`transcript.rs`、`api_schedule.rs`、`live_api.rs`、`compat_api.rs` 与 `persist_admitted_user_async` 已将阻塞盘 I/O 移入 `spawn_blocking` / `spawn_blocking_isolated`。
 2. **连接池复用、锁分片扩容与广播零拷贝（P1-3 / P1-4 已落地，P1-5 部分落地）**：
-   - [http_pool.rs](../crates/jeikcode-capabilities/src/http_pool.rs)：出站 `reqwest` 在 `auth` / `capabilities` / `cli` / `daemon` / `tuix` / `updater` 中均已启用 `"http2"` feature，并提供按策略键复用的 `shared_http_client` 与 2 秒冷却去重的 `rebuild_shared_http_client`（已接入 `openai_compat.rs`、`anthropic.rs`、`gemini.rs`、`mcp/transport_http.rs`、`pricing_catalog.rs`）；
+   - [http_pool.rs](../crates/jeikcode-capabilities/src/http_pool.rs)：出站 `reqwest` 均已启用 `"http2"` feature，并提供按策略键复用的 `shared_http_client` 与 2 秒冷却去重的 `rebuild_shared_http_client`；
    - [session_runtime_registry.rs](../crates/jeikcode-coding/src/session_runtime_registry.rs)：`MAX_LIVE_SESSIONS` 已提升至 `128`（带 LRU 空闲驱逐），并拆分为 64 分片；
    - [jeikcode-daemon/src/lib.rs](../crates/jeikcode-daemon/src/lib.rs)：`ActiveChatRegistry` 已拆分为 64 分片 `ActiveChatShards`、`queue_claim_lock_for_session` 已按会话分片、展示日志缓存已拆分为 16 路 `display_log_cache_shard`；
-   - 广播与取消：`SerializedGlobalFrame` 与 `SharedChatWireCache` 已通过 `Arc<str>` 零拷贝共享序列化帧并处理 `RecvError::Lagged`；`task.rs` / `agent.rs` 已接入 `child_token()` 级联取消。同路径文件写锁与每会话默认 3 个子代理上限的全局信号量尚未引入。
-3. **侧栏全局穿透检索一期提速（`LegacyFsInfra` 搜索引擎就位，零存储格式改动）**：
+   - 广播与取消：`SerializedGlobalFrame` 与 `SharedChatWireCache` 已通过 `Arc<str>` 零拷贝共享序列化帧并处理 `RecvError::Lagged`；`task.rs` / `agent.rs` 已接入 `child_token()` 级联取消。子代理默认不限制单会话并发数（仅保留进程级全局安全池 `64` / `JEIKCODE_MAX_GLOBAL_SUBAGENTS` 与显式 `TaskTool::with_max_concurrent(n)`）；同路径文件写锁待后续引入。
+3. **抽象接缝、双库去重池与阶段 4A 闭环（阶段 2 / 3 / 4A 已落地）**：
+   - [repo.rs](../crates/jeikcode-capabilities/src/session/repo.rs)：已抽离 `SessionRepo`、`TimelineReader`、`BlobStore`、`TelemetryRepo` 接缝；
+   - [blob_store.rs](../crates/jeikcode-capabilities/src/session/blob_store.rs)：`data/blobs/` + `meta.db`（`user_version = 2`：`blobs_meta` + `blob_refs` + `blobs_gc_meta`），统一覆盖 `.snapshot(.inflight)`、`.display.jsonl`、`session-inputs/`、`.images.json`、`eval_round_deltas` 的 `blob:<sha256>` 去重与引用计数（转义 SQLite `LIKE` 通配符），以及持久化 24h `prune_lru_if_due`；
+   - [telemetry_db.rs](../crates/jeikcode-capabilities/src/session/telemetry_db.rs)：`data/telemetry.db`（`user_version = 2`），单专用写线程 10ms 微批提交，`delete_session` / `mark_rewound` / `telemetry_meta` / `session_telemetry_revision` 就位，14 天 TTL 裁剪联动释放 `eval_delta` 引用，且所有只读/删除/裁剪路径已加 `.exists()` 守卫避免空建库；
+   - [legacy_cleanup.rs](../crates/jeikcode-capabilities/src/session/legacy_cleanup.rs)（`LEGACY_CLEANUP_SCHEMA_VERSION = 2`）、`run_server` 显式启动 `ArtifactWatchdog::global()` 与 60s 延迟裁剪、`compaction_precompute.rs` `ArtifactStore::new_global`、`partial.rs` 临时文件恢复/清理、`inputs.rs` 删锁、空队列删文件、`DisplayLogCache` 水合内存估算与 LRU 刷新、`git-poll-state.json` 锚定 `Config::config_dir()`、`webui-listen.json` 原子写（Unix `0o600`）、`logs/panic.log` 2 MiB 轮转、`uninstall_manifest()` 全量对齐。
+4. **侧栏全局穿透检索一期提速（`LegacyFsInfra` 搜索引擎就位，零存储格式改动）**：
    - **独立检索模块收口**：检索逻辑已从巨型 `lib.rs` 抽离至 [session_search.rs](../crates/jeikcode-daemon/src/session_search.rs)，未来切 `DataInfra` 时可直接与 `SqliteDataInfra`（`sessions_fts` / `timeline_fts` `trigram`）并行挂接，前端与 `/sessions/search` 协议零改动；
    - **全链路合作式取消**：前端 [api.ts](../webui/src/api.ts)（`searchSessionsDeep` / `searchSessions` 支持 `AbortSignal`）与 [Sidebar.tsx](../webui/src/components/Sidebar.tsx)（`AbortController` 立即取消过期请求）联动后端 `SearchCancelToken` / `SearchCancelGuard`（绑定 Axum Handler Future `Drop`，客户端中断或连续输入即刻停止后台扫描）；
    - **`memchr` SIMD 原始字节预筛 + 零分配匹配**：通过 `NeedlePreScreen` 在反序列化 `.display.jsonl` / `.snapshot` / `.ui.json` / `.json` 前快速排除绝大部分不命中会话（并对含 `\uXXXX` 及 `İ`/`K` 边界做保守兜底实现零漏报），配合 [display.rs](../crates/jeikcode-capabilities/src/session/display.rs) 的 `read_complete_display_meta` / `parse_display_records_bytes` 避免二次打开文件；内存扫描路径先做零分配预检再构造摘要，命中超过 20 条上限后跳过摘要生成；
    - **头部流式时间戳与延迟修复**：`load_first_request_ms_for_entry` 与 `FirstRequest` 时间筛选仅流式读取 `.display.jsonl` 头部首条有效 `user` 记录，配合 `peek_display_cached` 只读缓存探测（冷未命中零磁盘 `stat`）与仅针对最终命中会话的延迟占位标题修复，避免全盘预先扫描。
+5. **待后续收口的小项**：`patch`/`delete`/`truncate` 接入 `mark_rewound` 与 `SessionLease`、`truncate_after=false` 副作用清理、`DisplayLogCache` 跨分片淘汰、`stderr.log`/`wire-dump/`/`notifications/bodies/` 运行期裁剪。
