@@ -44,6 +44,10 @@ pub mod repo;
 pub mod request_params;
 pub mod rewind;
 pub mod snapshot;
+#[cfg(feature = "codeintel")]
+pub mod sqlite_engine;
+#[cfg(feature = "codeintel")]
+pub mod sqlite_repo;
 pub mod status_reminder;
 pub mod task_ledger;
 #[cfg(feature = "codeintel")]
@@ -60,7 +64,8 @@ pub use blob_store::{
     data_dir_for_sessions_root, default_blobs_dir_for, default_blobs_dir_for_inputs_root,
     default_telemetry_db_path_for, is_valid_sha256, sha256_hex, BlobKind, GlobalBlobStore,
     DEFAULT_BLOBS_MAX_AGE_MS, DEFAULT_BLOBS_MAX_BYTES, DEFAULT_BLOBS_MAX_FILES,
-    DEFAULT_BLOBS_PRUNE_INTERVAL_MS, IMAGE_BLOB_REF_PREFIX, MISSING_IMAGE_PNG_BASE64,
+    DEFAULT_BLOBS_PRUNE_INTERVAL_MS, DEFAULT_BLOB_UNPIN_GRACE_MS, IMAGE_BLOB_REF_PREFIX,
+    MISSING_IMAGE_PNG_BASE64,
 };
 pub use context::SessionContextHook;
 pub use display::{
@@ -114,6 +119,17 @@ pub use rewind::{
     WorkspaceRestoreReceipt,
 };
 pub use snapshot::{RewindTransactionReceipt, SnapshotHook};
+#[cfg(feature = "codeintel")]
+pub use sqlite_engine::{
+    active_storage_engine_mode, parse_requested_shard_count, shard_index_for, DbHandle,
+    ShardedSqliteEngine, StorageEngineMode, SyncDurability, ALLOWED_SHARD_COUNTS,
+    DEFAULT_SHARD_COUNT, SQLITE_ENGINE_SCHEMA_VERSION, WAL_WARN_BYTES,
+};
+#[cfg(feature = "codeintel")]
+pub use sqlite_repo::{
+    NewTimelineItem, NewTimelinePart, SqliteSessionStore, SqliteSessionSummary,
+    StoredTimelineItem, StoredTimelinePart, TimelineSearchHit,
+};
 pub use status_reminder::{rewrite_session_id_in_text, StatusReminderHook};
 pub use task_ledger::{
     format_closed_records_as_interrupt_events, read_log_lines_page, read_log_lines_page_if_exists,

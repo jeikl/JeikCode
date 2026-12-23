@@ -1,0 +1,1030 @@
+//! Stage 5A high-concurrency sharded SQLite engine (`data/catalog.db` + `data/shards/sessions-XX.db`).
+//!
+//! Architecture:
+//! - Control plane (`data/catalog.db`): global session directory, `sessions_fts` (`trigram`,
+//!   external content backed by integer `doc_id`), `session_leases` with monotonic fencing
+//!   `lease_epoch`, and `kv_state` (including locked `shard_count`).
+//! - Sharded data plane (`data/shards/sessions-00..07.db`, default 8 shards; configurable via
+//!   `JEIKCODE_SQLITE_SHARDS` to `1 | 4 | 8 | 16` before initial creation and locked afterward).
+//! - Each database file owns exactly 1 dedicated OS writer thread (`BEGIN IMMEDIATE`, strong ACK
+//!   for committed mutations, 8 ms group commit for streaming checkpoints) and a bounded
+//!   `SQLITE_OPEN_READ_ONLY` read pool whose scoped closures prevent checkpoint starvation.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+
+use super::now_ms;
+
+/// Default shard count balancing desktop simplicity (24 files incl. `-wal`/`-shm`) and
+/// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
+pub const DEFAULT_SHARD_COUNT: usize = 8;
+pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
+pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 1;
+pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
+const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
+const WRITER_QUEUE_CAPACITY: usize = 8_192;
+const DEFAULT_READ_POOL_SIZE: usize = 4;
+
+static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =
+    OnceLock::new();
+
+/// Active storage backend selected at startup (`legacy` until Stage 5C cutover completes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageEngineMode {
+    Legacy,
+    Sqlite,
+}
+
+/// WAL commit durability mode (`NORMAL` default; `FULL` optional for power-loss safety).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncDurability {
+    Normal,
+    Full,
+}
+
+impl SyncDurability {
+    pub fn from_env() -> Self {
+        match std::env::var("JEIKCODE_SQLITE_SYNCHRONOUS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(v) if v.eq_ignore_ascii_case("full") => Self::Full,
+            _ => Self::Normal,
+        }
+    }
+
+    fn pragma_sql(self) -> &'static str {
+        match self {
+            Self::Normal => "PRAGMA synchronous = NORMAL;",
+            Self::Full => "PRAGMA synchronous = FULL;",
+        }
+    }
+}
+
+/// Determine the active engine mode for `home` without ever splitting writes across engines.
+pub fn active_storage_engine_mode(home: &Path) -> StorageEngineMode {
+    if let Ok(raw) = std::env::var("JEIKCODE_STORAGE_ENGINE") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "sqlite" {
+            return StorageEngineMode::Sqlite;
+        }
+        if lower == "legacy" {
+            return StorageEngineMode::Legacy;
+        }
+    }
+    let marker = home.join("data").join("new_session_done");
+    if let Ok(bytes) = fs::read(&marker) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if val.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                return StorageEngineMode::Sqlite;
+            }
+        }
+    }
+    StorageEngineMode::Legacy
+}
+
+/// Parse requested shard count from `JEIKCODE_SQLITE_SHARDS`, falling back to `8`.
+pub fn parse_requested_shard_count() -> Option<usize> {
+    let raw = std::env::var("JEIKCODE_SQLITE_SHARDS").ok()?;
+    let n = raw.trim().parse::<usize>().ok()?;
+    ALLOWED_SHARD_COUNTS.contains(&n).then_some(n)
+}
+
+/// Deterministic FNV-1a 64-bit hash mapping `session_id` to a fixed shard index.
+pub fn shard_index_for(session_id: &str, shard_count: usize) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in session_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % shard_count.max(1)
+}
+
+fn io_err(err: impl ToString) -> io::Error {
+    io::Error::other(err.to_string())
+}
+
+fn is_likely_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("\\\\") || s.starts_with("//")
+}
+
+fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA auto_vacuum = INCREMENTAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA wal_autocheckpoint = 500;
+         PRAGMA journal_size_limit = 67108864;",
+    )
+    .map_err(io_err)?;
+    conn.execute_batch(durability.pragma_sql())
+        .map_err(io_err)?;
+    Ok(())
+}
+
+fn configure_reader_conn(conn: &Connection) -> io::Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 268435456;",
+    )
+    .map_err(io_err)
+}
+
+fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(io_err)?;
+    if version >= SQLITE_ENGINE_SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sessions (
+             doc_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             id              TEXT NOT NULL UNIQUE,
+             shard_id        INTEGER NOT NULL,
+             project_bucket  TEXT NOT NULL,
+             working_dir     TEXT NOT NULL,
+             name            TEXT NOT NULL,
+             origin          TEXT NOT NULL DEFAULT 'manual',
+             protocol_key    TEXT,
+             parent_id       TEXT,
+             parent_call_id  TEXT,
+             preferred_model TEXT,
+             approval_mode   TEXT,
+             turn_count      INTEGER NOT NULL DEFAULT 0,
+             message_count   INTEGER NOT NULL DEFAULT 0,
+             has_error       INTEGER NOT NULL DEFAULT 0,
+             generation      INTEGER NOT NULL DEFAULT 1,
+             created_at_ms   INTEGER NOT NULL,
+             last_sent_at_ms INTEGER NOT NULL,
+             updated_at_ms   INTEGER NOT NULL,
+             deleted_at_ms   INTEGER
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS idx_cat_visible
+             ON sessions(project_bucket, updated_at_ms DESC, id)
+             WHERE deleted_at_ms IS NULL AND origin NOT IN ('scheduled', 'subagent')
+               AND parent_id IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_bucket_sent
+             ON sessions(project_bucket, last_sent_at_ms DESC, id)
+             WHERE deleted_at_ms IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_created
+             ON sessions(created_at_ms DESC, id)
+             WHERE deleted_at_ms IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_updated
+             ON sessions(updated_at_ms DESC, id)
+             WHERE deleted_at_ms IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_title
+             ON sessions(name COLLATE NOCASE, id)
+             WHERE deleted_at_ms IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_workdir
+             ON sessions(working_dir, updated_at_ms DESC)
+             WHERE deleted_at_ms IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_origin_time
+             ON sessions(origin, updated_at_ms DESC)
+             WHERE deleted_at_ms IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_proto
+             ON sessions(protocol_key)
+             WHERE protocol_key IS NOT NULL AND deleted_at_ms IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_cat_parent
+             ON sessions(parent_id, origin, created_at_ms)
+             WHERE parent_id IS NOT NULL AND deleted_at_ms IS NULL;
+
+         CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+             name,
+             working_dir,
+             content='sessions',
+             content_rowid='doc_id',
+             tokenize='trigram',
+             detail='column'
+         );
+         CREATE TRIGGER IF NOT EXISTS sessions_ai AFTER INSERT ON sessions BEGIN
+             INSERT INTO sessions_fts(rowid, name, working_dir)
+             VALUES (new.doc_id, new.name, new.working_dir);
+         END;
+         CREATE TRIGGER IF NOT EXISTS sessions_ad AFTER DELETE ON sessions BEGIN
+             INSERT INTO sessions_fts(sessions_fts, rowid, name, working_dir)
+             VALUES ('delete', old.doc_id, old.name, old.working_dir);
+         END;
+         CREATE TRIGGER IF NOT EXISTS sessions_au AFTER UPDATE OF name, working_dir ON sessions BEGIN
+             INSERT INTO sessions_fts(sessions_fts, rowid, name, working_dir)
+             VALUES ('delete', old.doc_id, old.name, old.working_dir);
+             INSERT INTO sessions_fts(rowid, name, working_dir)
+             VALUES (new.doc_id, new.name, new.working_dir);
+         END;
+
+         CREATE TABLE IF NOT EXISTS session_leases (
+             session_id      TEXT PRIMARY KEY,
+             owner_pid       INTEGER NOT NULL,
+             instance_id     TEXT NOT NULL,
+             lease_epoch     INTEGER NOT NULL,
+             acquired_at_ms  INTEGER NOT NULL,
+             heartbeat_at_ms INTEGER NOT NULL
+         ) STRICT;
+
+         CREATE TABLE IF NOT EXISTS kv_state (
+             namespace     TEXT NOT NULL,
+             key           TEXT NOT NULL,
+             value_json    TEXT NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             PRIMARY KEY (namespace, key)
+         ) STRICT, WITHOUT ROWID;
+
+         PRAGMA user_version = 1;",
+    )
+    .map_err(io_err)?;
+    tx.commit().map_err(io_err)
+}
+
+fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(io_err)?;
+    if version >= SQLITE_ENGINE_SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io_err)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_heads (
+             id              TEXT PRIMARY KEY,
+             generation      INTEGER NOT NULL DEFAULT 1,
+             next_seq        INTEGER NOT NULL DEFAULT 1,
+             cache_epoch     INTEGER NOT NULL DEFAULT 0,
+             turn_counter    INTEGER NOT NULL DEFAULT 0,
+             request_counter INTEGER NOT NULL DEFAULT 0,
+             meta_json       TEXT NOT NULL,
+             updated_at_ms   INTEGER NOT NULL
+         ) STRICT;
+
+         CREATE TABLE IF NOT EXISTS timeline_items (
+             doc_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             id              TEXT NOT NULL UNIQUE,
+             session_id      TEXT NOT NULL REFERENCES session_heads(id) ON DELETE CASCADE,
+             seq             INTEGER NOT NULL,
+             turn_id         INTEGER NOT NULL DEFAULT 0,
+             role            TEXT NOT NULL,
+             item_kind       TEXT NOT NULL,
+             audience        TEXT NOT NULL DEFAULT 'both',
+             synthetic       INTEGER NOT NULL DEFAULT 0,
+             is_root_turn    INTEGER NOT NULL DEFAULT 0,
+             client_input_id TEXT,
+             content_text    TEXT NOT NULL DEFAULT '',
+             reasoning_text  TEXT,
+             tool_name       TEXT,
+             tool_args_idx   TEXT,
+             tool_output_idx TEXT,
+             stop_reason     TEXT,
+             is_error        INTEGER NOT NULL DEFAULT 0,
+             elapsed_ms      INTEGER,
+             created_at_ms   INTEGER NOT NULL,
+             UNIQUE(session_id, seq)
+         ) STRICT;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_tl_client_input
+             ON timeline_items(session_id, client_input_id)
+             WHERE client_input_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_tl_turn
+             ON timeline_items(session_id, turn_id, seq);
+         CREATE INDEX IF NOT EXISTS idx_tl_turn_root
+             ON timeline_items(session_id, is_root_turn, seq DESC)
+             WHERE audience != 'context_only';
+         CREATE INDEX IF NOT EXISTS idx_tl_outline
+             ON timeline_items(session_id, role, synthetic, seq)
+             WHERE audience != 'context_only';
+         CREATE INDEX IF NOT EXISTS idx_tl_created
+             ON timeline_items(session_id, created_at_ms DESC, seq DESC);
+         CREATE INDEX IF NOT EXISTS idx_tl_errors
+             ON timeline_items(session_id, created_at_ms DESC)
+             WHERE is_error = 1;
+
+         CREATE VIRTUAL TABLE IF NOT EXISTS timeline_fts USING fts5(
+             content_text,
+             reasoning_text,
+             tool_name,
+             tool_args_idx,
+             tool_output_idx,
+             content='timeline_items',
+             content_rowid='doc_id',
+             tokenize='trigram',
+             detail='column'
+         );
+         CREATE TRIGGER IF NOT EXISTS timeline_ai AFTER INSERT ON timeline_items BEGIN
+             INSERT INTO timeline_fts(
+                 rowid, content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
+             ) VALUES (
+                 new.doc_id, new.content_text, COALESCE(new.reasoning_text, ''),
+                 COALESCE(new.tool_name, ''), COALESCE(new.tool_args_idx, ''),
+                 COALESCE(new.tool_output_idx, '')
+             );
+         END;
+         CREATE TRIGGER IF NOT EXISTS timeline_ad AFTER DELETE ON timeline_items BEGIN
+             INSERT INTO timeline_fts(
+                 timeline_fts, rowid, content_text, reasoning_text, tool_name,
+                 tool_args_idx, tool_output_idx
+             ) VALUES (
+                 'delete', old.doc_id, old.content_text, COALESCE(old.reasoning_text, ''),
+                 COALESCE(old.tool_name, ''), COALESCE(old.tool_args_idx, ''),
+                 COALESCE(old.tool_output_idx, '')
+             );
+         END;
+         CREATE TRIGGER IF NOT EXISTS timeline_au AFTER UPDATE OF
+             content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
+             ON timeline_items
+         BEGIN
+             INSERT INTO timeline_fts(
+                 timeline_fts, rowid, content_text, reasoning_text, tool_name,
+                 tool_args_idx, tool_output_idx
+             ) VALUES (
+                 'delete', old.doc_id, old.content_text, COALESCE(old.reasoning_text, ''),
+                 COALESCE(old.tool_name, ''), COALESCE(old.tool_args_idx, ''),
+                 COALESCE(old.tool_output_idx, '')
+             );
+             INSERT INTO timeline_fts(
+                 rowid, content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
+             ) VALUES (
+                 new.doc_id, new.content_text, COALESCE(new.reasoning_text, ''),
+                 COALESCE(new.tool_name, ''), COALESCE(new.tool_args_idx, ''),
+                 COALESCE(new.tool_output_idx, '')
+             );
+         END;
+
+         CREATE TABLE IF NOT EXISTS timeline_parts (
+             part_id       TEXT PRIMARY KEY,
+             session_id    TEXT NOT NULL REFERENCES session_heads(id) ON DELETE CASCADE,
+             item_id       TEXT NOT NULL REFERENCES timeline_items(id) ON DELETE CASCADE,
+             part_order    INTEGER NOT NULL DEFAULT 0,
+             part_kind     TEXT NOT NULL,
+             call_id       TEXT,
+             event_id      TEXT,
+             blob_sha256   TEXT,
+             payload_json  TEXT,
+             created_at_ms INTEGER NOT NULL
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS idx_parts_item ON timeline_parts(item_id, part_order);
+         CREATE INDEX IF NOT EXISTS idx_parts_call
+             ON timeline_parts(call_id) WHERE call_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_parts_evt
+             ON timeline_parts(session_id, event_id) WHERE event_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_parts_blob
+             ON timeline_parts(blob_sha256) WHERE blob_sha256 IS NOT NULL;
+
+         CREATE TABLE IF NOT EXISTS context_snapshots (
+             session_id    TEXT PRIMARY KEY REFERENCES session_heads(id) ON DELETE CASCADE,
+             cache_epoch   INTEGER NOT NULL DEFAULT 0,
+             payload_blob  BLOB NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         ) STRICT;
+
+         CREATE TABLE IF NOT EXISTS stream_checkpoints (
+             session_id    TEXT PRIMARY KEY REFERENCES session_heads(id) ON DELETE CASCADE,
+             turn_id       INTEGER NOT NULL,
+             seq_anchor    INTEGER NOT NULL,
+             partial_blob  BLOB NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         ) STRICT;
+
+         CREATE TABLE IF NOT EXISTS session_inputs (
+             session_id        TEXT NOT NULL,
+             id                TEXT NOT NULL,
+             seq               INTEGER NOT NULL,
+             delivery          TEXT NOT NULL,
+             status            TEXT NOT NULL,
+             operation_id      TEXT,
+             anchor_message_id TEXT,
+             turn_id           INTEGER,
+             payload_json      TEXT NOT NULL,
+             created_at_ms     INTEGER NOT NULL,
+             PRIMARY KEY (session_id, id)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_inputs_status
+             ON session_inputs(session_id, status, seq);
+
+         PRAGMA user_version = 1;",
+    )
+    .map_err(io_err)?;
+    tx.commit().map_err(io_err)
+}
+
+type WriteTask = Box<dyn FnOnce(&Transaction<'_>) -> io::Result<()> + Send + 'static>;
+
+enum DbCmd {
+    ExecImmediate {
+        task: WriteTask,
+        ack: SyncSender<io::Result<()>>,
+    },
+    GroupExec {
+        task: WriteTask,
+    },
+    Maintain {
+        ack: SyncSender<io::Result<()>>,
+    },
+    VacuumInto {
+        dest: PathBuf,
+        ack: SyncSender<io::Result<()>>,
+    },
+    QuickCheck {
+        ack: SyncSender<io::Result<()>>,
+    },
+    Shutdown,
+}
+
+/// Handle to one SQLite file with a single dedicated OS writer thread and a bounded read pool.
+pub struct DbHandle {
+    path: PathBuf,
+    writer_tx: SyncSender<DbCmd>,
+    writer_join: Mutex<Option<JoinHandle<()>>>,
+    readers: Mutex<Vec<Connection>>,
+}
+
+impl DbHandle {
+    fn open(
+        path: PathBuf,
+        name: String,
+        durability: SyncDurability,
+        migrate: fn(&mut Connection) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if is_likely_network_path(&path) {
+            tracing::warn!(
+                target: "jeikcode::sqlite_engine",
+                path = %path.display(),
+                "SQLite WAL database appears to be on a network filesystem; local disk is required"
+            );
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut writer_conn = Connection::open(&path).map_err(io_err)?;
+        configure_writer_conn(&writer_conn, durability)?;
+        migrate(&mut writer_conn)?;
+
+        let read_pool_size = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, DEFAULT_READ_POOL_SIZE))
+            .unwrap_or(2);
+        let mut readers = Vec::with_capacity(read_pool_size);
+        for _ in 0..read_pool_size {
+            let conn = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(io_err)?;
+            configure_reader_conn(&conn)?;
+            readers.push(conn);
+        }
+
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<DbCmd>(WRITER_QUEUE_CAPACITY);
+        let join = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || run_writer_actor(writer_conn, writer_rx))
+            .map_err(io_err)?;
+
+        Ok(Self {
+            path,
+            writer_tx,
+            writer_join: Mutex::new(Some(join)),
+            readers: Mutex::new(readers),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Execute a strong-consistency `BEGIN IMMEDIATE` write and wait for durable `COMMIT` ACK.
+    pub fn write_immediate<T, F>(&self, f: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> io::Result<T> + Send + 'static,
+    {
+        let result_slot = Arc::new(Mutex::new(None::<T>));
+        let slot_w = Arc::clone(&result_slot);
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let task: WriteTask = Box::new(move |tx| {
+            let value = f(tx)?;
+            if let Ok(mut guard) = slot_w.lock() {
+                *guard = Some(value);
+            }
+            Ok(())
+        });
+        self.writer_tx
+            .send(DbCmd::ExecImmediate { task, ack: ack_tx })
+            .map_err(|_| io_err("sqlite writer actor stopped"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| io_err("sqlite writer ack dropped"))??;
+        let out = result_slot
+            .lock()
+            .map_err(|_| io_err("sqlite result lock poisoned"))?
+            .take()
+            .ok_or_else(|| io_err("sqlite writer returned no value"))?;
+        Ok(out)
+    }
+
+    /// Enqueue a group-committed write (used for streaming deltas; flushed within 8 ms).
+    pub fn write_group_async<F>(&self, f: F) -> io::Result<()>
+    where
+        F: FnOnce(&Transaction<'_>) -> io::Result<()> + Send + 'static,
+    {
+        self.writer_tx
+            .send(DbCmd::GroupExec { task: Box::new(f) })
+            .map_err(|_| io_err("sqlite writer actor stopped"))
+    }
+
+    /// Borrow a short-lived read-only connection; callers must materialize results before return.
+    pub fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
+        let pooled = self
+            .readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        let conn = match pooled {
+            Some(c) => c,
+            None => {
+                let c = Connection::open_with_flags(
+                    &self.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(io_err)?;
+                configure_reader_conn(&c)?;
+                c
+            }
+        };
+        let res = f(&conn);
+        let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < DEFAULT_READ_POOL_SIZE {
+            pool.push(conn);
+        }
+        res
+    }
+
+    pub fn maintain(&self) -> io::Result<()> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbCmd::Maintain { ack: ack_tx })
+            .map_err(|_| io_err("sqlite writer actor stopped"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| io_err("sqlite maintain ack dropped"))?
+    }
+
+    pub fn vacuum_into(&self, dest: &Path) -> io::Result<()> {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let _ = fs::remove_file(dest);
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbCmd::VacuumInto {
+                dest: dest.to_path_buf(),
+                ack: ack_tx,
+            })
+            .map_err(|_| io_err("sqlite writer actor stopped"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| io_err("sqlite vacuum_into ack dropped"))?
+    }
+
+    pub fn quick_check(&self) -> io::Result<()> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbCmd::QuickCheck { ack: ack_tx })
+            .map_err(|_| io_err("sqlite writer actor stopped"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| io_err("sqlite quick_check ack dropped"))?
+    }
+
+    pub fn shutdown(&self) {
+        self.readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let _ = self.writer_tx.send(DbCmd::Shutdown);
+        if let Some(handle) = self
+            .writer_join
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn flush_group_tasks(conn: &mut Connection, group: &mut Vec<WriteTask>) {
+    if group.is_empty() {
+        return;
+    }
+    let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+        group.clear();
+        return;
+    };
+    for task in group.drain(..) {
+        let _ = task(&tx);
+    }
+    let _ = tx.commit();
+}
+
+fn run_writer_actor(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
+    let mut group: Vec<WriteTask> = Vec::new();
+    let mut group_deadline: Option<Instant> = None;
+
+    loop {
+        let cmd = if let Some(deadline) = group_deadline {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    flush_group_tasks(&mut conn, &mut group);
+                    break;
+                }
+            }
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
+        };
+
+        let Some(cmd) = cmd else {
+            flush_group_tasks(&mut conn, &mut group);
+            group_deadline = None;
+            continue;
+        };
+
+        match cmd {
+            DbCmd::GroupExec { task } => {
+                group.push(task);
+                if group_deadline.is_none() {
+                    group_deadline = Some(Instant::now() + STREAM_GROUP_WINDOW);
+                }
+                if group.len() >= 128 {
+                    flush_group_tasks(&mut conn, &mut group);
+                    group_deadline = None;
+                }
+            }
+            DbCmd::ExecImmediate { task, ack } => {
+                if !group.is_empty() {
+                    flush_group_tasks(&mut conn, &mut group);
+                    group_deadline = None;
+                }
+                let res = (|| -> io::Result<()> {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(io_err)?;
+                    task(&tx)?;
+                    tx.commit().map_err(io_err)?;
+                    Ok(())
+                })();
+                let _ = ack.send(res);
+            }
+            DbCmd::Maintain { ack } => {
+                flush_group_tasks(&mut conn, &mut group);
+                group_deadline = None;
+                let res = conn
+                    .execute_batch(
+                        "PRAGMA wal_checkpoint(TRUNCATE);
+                         PRAGMA incremental_vacuum(1000);
+                         PRAGMA optimize;",
+                    )
+                    .map_err(io_err);
+                let _ = ack.send(res);
+            }
+            DbCmd::VacuumInto { dest, ack } => {
+                flush_group_tasks(&mut conn, &mut group);
+                group_deadline = None;
+                let res = conn
+                    .execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()])
+                    .map(|_| ())
+                    .map_err(io_err);
+                let _ = ack.send(res);
+            }
+            DbCmd::QuickCheck { ack } => {
+                flush_group_tasks(&mut conn, &mut group);
+                group_deadline = None;
+                let res = conn
+                    .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+                    .map_err(io_err)
+                    .and_then(|msg| {
+                        if msg.eq_ignore_ascii_case("ok") {
+                            Ok(())
+                        } else {
+                            Err(io_err(format!("quick_check failed: {msg}")))
+                        }
+                    });
+                let _ = ack.send(res);
+            }
+            DbCmd::Shutdown => {
+                flush_group_tasks(&mut conn, &mut group);
+                let _ = conn.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE);
+                     PRAGMA optimize;",
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Process-wide coordinator owning `data/catalog.db` and `N` hash-sharded `sessions-XX.db` files.
+pub struct ShardedSqliteEngine {
+    data_dir: PathBuf,
+    shard_count: usize,
+    pub catalog: DbHandle,
+    pub shards: Vec<DbHandle>,
+}
+
+impl ShardedSqliteEngine {
+    /// Open or initialize the engine under `data_dir` (e.g. `$JEIKCODE_HOME/data`).
+    ///
+    /// When `requested_shards` is `None`, uses the persisted `shard_count` (or `8` on fresh init).
+    /// Existing installs fail closed if `requested_shards` disagrees with the persisted count.
+    pub fn open(data_dir: impl Into<PathBuf>, requested_shards: Option<usize>) -> io::Result<Self> {
+        let data_dir = data_dir.into();
+        let durability = SyncDurability::from_env();
+        let catalog_path = data_dir.join("catalog.db");
+        let catalog = DbHandle::open(
+            catalog_path,
+            "jeikcode-cat-writer".into(),
+            durability,
+            migrate_catalog,
+        )?;
+
+        let persisted = catalog.with_reader(|conn| {
+            let val: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM kv_state WHERE namespace = 'app' AND key = 'shard_count'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            Ok(val.and_then(|s| s.trim().parse::<usize>().ok()))
+        })?;
+
+        let shard_count = match (persisted, requested_shards) {
+            (Some(existing), Some(req)) if existing != req => {
+                catalog.shutdown();
+                return Err(io_err(format!(
+                    "shard_count mismatch: existing={existing}, requested={req}"
+                )));
+            }
+            (Some(existing), _) => existing,
+            (None, Some(req)) if ALLOWED_SHARD_COUNTS.contains(&req) => req,
+            (None, Some(invalid)) => {
+                catalog.shutdown();
+                return Err(io_err(format!(
+                    "invalid shard_count {invalid}; expected one of {ALLOWED_SHARD_COUNTS:?}"
+                )));
+            }
+            (None, None) => DEFAULT_SHARD_COUNT,
+        };
+
+        if persisted.is_none() {
+            let ts = now_ms().max(0);
+            let sc = shard_count.to_string();
+            catalog.write_immediate(move |tx| {
+                tx.execute(
+                    "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                     VALUES ('app', 'shard_count', ?1, ?2)
+                     ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json",
+                    params![sc, ts],
+                )
+                .map_err(io_err)?;
+                Ok(())
+            })?;
+        }
+
+        let shards_dir = data_dir.join("shards");
+        fs::create_dir_all(&shards_dir)?;
+        let mut shards = Vec::with_capacity(shard_count);
+        for idx in 0..shard_count {
+            let path = shards_dir.join(format!("sessions-{idx:02}.db"));
+            let handle = DbHandle::open(
+                path,
+                format!("jeikcode-shard-{idx:02}"),
+                durability,
+                migrate_shard,
+            )?;
+            shards.push(handle);
+        }
+
+        Ok(Self {
+            data_dir,
+            shard_count,
+            catalog,
+            shards,
+        })
+    }
+
+    pub fn open_shared(data_dir: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
+        let key = data_dir.into();
+        let cache = SHARED_ENGINES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let engine = Arc::new(Self::open(&key, parse_requested_shard_count())?);
+        map.insert(key, Arc::clone(&engine));
+        Ok(engine)
+    }
+
+    /// Evict and gracefully shut down a cached engine (required on Windows before rollback).
+    pub fn shutdown_shared(data_dir: &Path) {
+        if let Some(cache) = SHARED_ENGINES.get() {
+            let removed = cache.lock().unwrap_or_else(|e| e.into_inner()).remove(data_dir);
+            if let Some(engine) = removed {
+                engine.graceful_shutdown();
+            }
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shard_count
+    }
+
+    pub fn shard_idx(&self, session_id: &str) -> usize {
+        shard_index_for(session_id, self.shard_count)
+    }
+
+    pub fn shard(&self, session_id: &str) -> &DbHandle {
+        &self.shards[self.shard_idx(session_id)]
+    }
+
+    /// Check all `.db-wal` files and return any exceeding `WAL_WARN_BYTES` (stuck reader signal).
+    pub fn wal_size_warnings(&self) -> Vec<(PathBuf, u64)> {
+        let mut warnings = Vec::new();
+        for handle in std::iter::once(&self.catalog).chain(self.shards.iter()) {
+            let mut wal_os = handle.path().as_os_str().to_owned();
+            wal_os.push("-wal");
+            let wal_path = PathBuf::from(wal_os);
+            if let Ok(meta) = fs::metadata(&wal_path) {
+                if meta.len() > WAL_WARN_BYTES {
+                    warnings.push((wal_path, meta.len()));
+                }
+            }
+        }
+        warnings
+    }
+
+    pub fn quick_check_all(&self) -> io::Result<()> {
+        self.catalog.quick_check()?;
+        for shard in &self.shards {
+            shard.quick_check()?;
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint_and_optimize_all(&self) -> io::Result<()> {
+        self.catalog.maintain()?;
+        for shard in &self.shards {
+            shard.maintain()?;
+        }
+        Ok(())
+    }
+
+    /// Create an online consistent snapshot of `catalog.db` and every shard via `VACUUM INTO`.
+    pub fn vacuum_backup_to(&self, dest_dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut out = Vec::with_capacity(1 + self.shards.len());
+        let cat_dest = dest_dir.join("catalog.db");
+        self.catalog.vacuum_into(&cat_dest)?;
+        out.push(cat_dest);
+        let shards_dest = dest_dir.join("shards");
+        fs::create_dir_all(&shards_dest)?;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            let dest = shards_dest.join(format!("sessions-{idx:02}.db"));
+            shard.vacuum_into(&dest)?;
+            out.push(dest);
+        }
+        Ok(out)
+    }
+
+    /// Acquire or refresh a DB-backed session lease with a monotonically increasing fencing epoch.
+    pub fn acquire_lease(
+        &self,
+        session_id: &str,
+        owner_pid: u32,
+        instance_id: &str,
+    ) -> io::Result<u64> {
+        let sid = session_id.to_string();
+        let inst = instance_id.to_string();
+        let ts = now_ms().max(0);
+        self.catalog.write_immediate(move |tx| {
+            let existing: Option<(i64, String, i64)> = tx
+                .query_row(
+                    "SELECT owner_pid, instance_id, lease_epoch
+                     FROM session_leases WHERE session_id = ?1",
+                    params![sid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            let next_epoch = match existing {
+                Some((pid, existing_inst, epoch))
+                    if pid == i64::from(owner_pid) && existing_inst == inst =>
+                {
+                    epoch.saturating_add(1)
+                }
+                Some((_pid, _inst, _epoch)) => {
+                    return Err(io_err("session lease already held by another instance"));
+                }
+                None => 1,
+            };
+            tx.execute(
+                "INSERT INTO session_leases (
+                     session_id, owner_pid, instance_id, lease_epoch, acquired_at_ms, heartbeat_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     owner_pid = excluded.owner_pid,
+                     instance_id = excluded.instance_id,
+                     lease_epoch = excluded.lease_epoch,
+                     heartbeat_at_ms = excluded.heartbeat_at_ms",
+                params![sid, i64::from(owner_pid), inst, next_epoch, ts],
+            )
+            .map_err(io_err)?;
+            Ok(next_epoch.max(0) as u64)
+        })
+    }
+
+    pub fn release_lease(&self, session_id: &str, lease_epoch: u64) -> io::Result<()> {
+        let sid = session_id.to_string();
+        self.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "DELETE FROM session_leases WHERE session_id = ?1 AND lease_epoch = ?2",
+                params![sid, lease_epoch as i64],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn kv_get(&self, namespace: &str, key: &str) -> io::Result<Option<String>> {
+        self.catalog.with_reader(|conn| {
+            let val = conn
+                .query_row(
+                    "SELECT value_json FROM kv_state WHERE namespace = ?1 AND key = ?2",
+                    params![namespace, key],
+                    |row| row.get(0),
+                )
+                .ok();
+            Ok(val)
+        })
+    }
+
+    pub fn kv_set(&self, namespace: &str, key: &str, value_json: &str) -> io::Result<()> {
+        let ns = namespace.to_string();
+        let k = key.to_string();
+        let v = value_json.to_string();
+        let ts = now_ms().max(0);
+        self.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(namespace, key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![ns, k, v, ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn kv_delete(&self, namespace: &str, key: &str) -> io::Result<()> {
+        let ns = namespace.to_string();
+        let k = key.to_string();
+        self.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+                params![ns, k],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn graceful_shutdown(&self) {
+        for shard in &self.shards {
+            shard.shutdown();
+        }
+        self.catalog.shutdown();
+    }
+}

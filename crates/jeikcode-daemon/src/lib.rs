@@ -25,6 +25,7 @@ fn _isolate_jeikcode_home() {
     jeikcode_kernel::test_support::isolate_home();
 }
 
+mod api_blobs;
 mod api_config;
 mod api_config_modules;
 mod api_git;
@@ -33567,8 +33568,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             post(api_schedule::run_schedule_now_api),
         );
     let protected =
-        api_settings::register_settings_routes(api_notifications::register_notification_routes(
-            api_update::register_update_routes(protected),
+        api_blobs::register_blob_routes(api_settings::register_settings_routes(
+            api_notifications::register_notification_routes(api_update::register_update_routes(
+                protected,
+            )),
         ))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),

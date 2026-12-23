@@ -47,6 +47,8 @@ const ACCESS_TOUCH_DEBOUNCE_MS: i64 = 60_000;
 /// OR when at least 24 hours have passed since the persisted `last_prune_ms`.
 const PRUNE_EVERY_NEW_BLOBS: u64 = 128;
 pub const DEFAULT_BLOBS_PRUNE_INTERVAL_MS: u64 = 24 * 3600 * 1000;
+/// Two-phase GC grace window after a blob's last ref is released so in-flight HTTP reads never 404.
+pub const DEFAULT_BLOB_UNPIN_GRACE_MS: u64 = 24 * 3600 * 1000;
 
 /// Default global blob pool limits (5 GiB, 20,000 unpinned blobs, 30-day TTL).
 pub const DEFAULT_BLOBS_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -289,6 +291,21 @@ impl GlobalBlobStore {
             )
             .map_err(io_err_from_sqlite)?;
         }
+        if version < 3 {
+            let has_unpinned_col = tx
+                .prepare("PRAGMA table_info(blobs_meta)")
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    Ok(rows.flatten().any(|name| name == "unpinned_at_ms"))
+                })
+                .unwrap_or(false);
+            if !has_unpinned_col {
+                tx.execute_batch("ALTER TABLE blobs_meta ADD COLUMN unpinned_at_ms INTEGER;")
+                    .map_err(io_err_from_sqlite)?;
+            }
+            tx.execute_batch("PRAGMA user_version = 3;")
+                .map_err(io_err_from_sqlite)?;
+        }
         tx.commit().map_err(io_err_from_sqlite)?;
 
         Ok(Self {
@@ -465,6 +482,27 @@ impl GlobalBlobStore {
         Ok(Some(decoded))
     }
 
+    /// Read raw decompressed bytes together with the stored MIME type for HTTP serving.
+    pub fn get_typed(&self, sha256: &str) -> io::Result<Option<(Vec<u8>, Option<String>)>> {
+        let Some(bytes) = self.get_bytes(sha256)? else {
+            return Ok(None);
+        };
+        let media_type = self
+            .conn
+            .lock()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT media_type FROM blobs_meta WHERE sha256 = ?1",
+                    params![sha256],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+            });
+        Ok(Some((bytes, media_type)))
+    }
+
     /// Read a byte slice `[offset .. min(offset + limit, len)]` from a blob.
     pub fn get_slice(
         &self,
@@ -527,7 +565,10 @@ impl GlobalBlobStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io_err_from_sqlite)?;
         tx.execute(
-            "UPDATE blobs_meta SET pinned = ?1 WHERE sha256 = ?2",
+            "UPDATE blobs_meta
+             SET pinned = ?1,
+                 unpinned_at_ms = CASE WHEN ?1 = 1 THEN NULL ELSE unpinned_at_ms END
+             WHERE sha256 = ?2",
             params![i64::from(pinned), sha256],
         )
         .map_err(io_err_from_sqlite)?;
@@ -777,18 +818,19 @@ impl GlobalBlobStore {
         };
         tx.execute(del_sql, params![owner_kind, key_arg])
             .map_err(io_err_from_sqlite)?;
+        let unpin_ts = now_ms().max(0);
         let mut unpinned = 0usize;
         for sha in &shas {
             let changed = tx
                 .execute(
                     "UPDATE blobs_meta
-                     SET pinned = 0
+                     SET pinned = 0, unpinned_at_ms = ?2
                      WHERE sha256 = ?1
                        AND pinned = 1
                        AND NOT EXISTS (
                            SELECT 1 FROM blob_refs WHERE sha256 = ?1
                        )",
-                    params![sha],
+                    params![sha, unpin_ts],
                 )
                 .map_err(io_err_from_sqlite)?;
             unpinned = unpinned.saturating_add(changed);
@@ -817,10 +859,11 @@ impl GlobalBlobStore {
         if !due {
             return Ok(None);
         }
-        let outcome = self.prune_lru(
+        let outcome = self.prune_lru_with_grace(
             DEFAULT_BLOBS_MAX_BYTES,
             DEFAULT_BLOBS_MAX_FILES,
             DEFAULT_BLOBS_MAX_AGE_MS,
+            DEFAULT_BLOB_UNPIN_GRACE_MS,
         )?;
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
@@ -845,11 +888,28 @@ impl GlobalBlobStore {
         max_files: usize,
         max_age_ms: u64,
     ) -> io::Result<(usize, u64)> {
+        self.prune_lru_with_grace(max_bytes, max_files, max_age_ms, 0)
+    }
+
+    /// Two-phase LRU/TTL eviction honoring `unpin_grace_ms` after ref release so concurrent
+    /// HTTP readers never race with physical blob deletion.
+    pub fn prune_lru_with_grace(
+        &self,
+        max_bytes: u64,
+        max_files: usize,
+        max_age_ms: u64,
+        unpin_grace_ms: u64,
+    ) -> io::Result<(usize, u64)> {
         let now = now_ms().max(0);
         let cutoff = if max_age_ms > 0 {
             now.saturating_sub(i64::try_from(max_age_ms).unwrap_or(i64::MAX))
         } else {
             i64::MIN
+        };
+        let grace_cutoff = if unpin_grace_ms > 0 {
+            now.saturating_sub(i64::try_from(unpin_grace_ms).unwrap_or(i64::MAX))
+        } else {
+            i64::MAX
         };
 
         let mut victims: Vec<(String, u64)> = Vec::new();
@@ -860,12 +920,14 @@ impl GlobalBlobStore {
                     .prepare(
                         "SELECT sha256, stored_bytes
                          FROM blobs_meta
-                         WHERE pinned = 0 AND last_access_ms < ?1
+                         WHERE pinned = 0
+                           AND last_access_ms < ?1
+                           AND (unpinned_at_ms IS NULL OR unpinned_at_ms <= ?2)
                          ORDER BY last_access_ms ASC",
                     )
                     .map_err(io_err_from_sqlite)?;
                 let rows = stmt
-                    .query_map(params![cutoff], |row| {
+                    .query_map(params![cutoff, grace_cutoff], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, i64>(1)?.max(0) as u64,
@@ -884,12 +946,13 @@ impl GlobalBlobStore {
                     "SELECT sha256, stored_bytes
                      FROM blobs_meta
                      WHERE pinned = 0
+                       AND (unpinned_at_ms IS NULL OR unpinned_at_ms <= ?1)
                      ORDER BY last_access_ms ASC",
                 )
                 .map_err(io_err_from_sqlite)?;
             let mut survivors: Vec<(String, u64)> = Vec::new();
             let rows = stmt
-                .query_map([], |row| {
+                .query_map(params![grace_cutoff], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?.max(0) as u64,

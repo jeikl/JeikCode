@@ -1,0 +1,1013 @@
+//! Stage 5A sharded SQLite session repository enforcing all six concurrency invariants:
+//!
+//! 1. Zero cross-session leakage (`session_id` key prefix + `generation` fencing epoch).
+//! 2. Strict monotonic ordering (`next_seq` assigned inside `BEGIN IMMEDIATE`, zero clock sorting).
+//! 3. Idempotent appends (`UNIQUE(session_id, client_input_id)` deduplication before seq alloc).
+//! 4. Write-ahead blob refs (blob bytes + `blob_refs` committed before referencing `blob:<sha>`).
+//! 5. Keyset cursor pagination + external-content FTS5 `trigram` (`<3` char `LIKE` fallback).
+//! 6. Group-committed streaming checkpoints (8 ms window) with strong-ACK commits for messages.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use jeikcode_kernel::message::SessionSnapshot;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+use super::blob_store::{
+    compress_zstd_bytes, decompress_zstd_bytes, BlobKind, GlobalBlobStore, IMAGE_BLOB_REF_PREFIX,
+};
+use super::now_ms;
+use super::sqlite_engine::ShardedSqliteEngine;
+
+const MAX_FTS_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+
+fn io_err(err: impl ToString) -> io::Error {
+    io::Error::other(err.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteSessionSummary {
+    pub id: String,
+    pub shard_id: usize,
+    pub project_bucket: String,
+    pub working_dir: String,
+    pub name: String,
+    pub origin: String,
+    pub parent_id: Option<String>,
+    pub turn_count: u64,
+    pub message_count: u64,
+    pub has_error: bool,
+    pub generation: u64,
+    pub created_at_ms: u64,
+    pub last_sent_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTimelinePart {
+    pub part_id: String,
+    pub part_kind: String,
+    pub call_id: Option<String>,
+    pub event_id: Option<String>,
+    pub image_media_type: Option<String>,
+    pub image_base64: Option<String>,
+    pub blob_sha256: Option<String>,
+    pub payload_json: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTimelineItem {
+    pub id: String,
+    pub session_id: String,
+    pub expected_generation: u64,
+    pub turn_id: u64,
+    pub role: String,
+    pub item_kind: String,
+    pub audience: String,
+    pub synthetic: bool,
+    pub is_root_turn: bool,
+    pub client_input_id: Option<String>,
+    pub content_text: String,
+    pub reasoning_text: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_args_idx: Option<String>,
+    pub tool_output_idx: Option<String>,
+    pub stop_reason: Option<String>,
+    pub is_error: bool,
+    pub elapsed_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub parts: Vec<NewTimelinePart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTimelinePart {
+    pub part_id: String,
+    pub part_order: u32,
+    pub part_kind: String,
+    pub call_id: Option<String>,
+    pub event_id: Option<String>,
+    pub blob_sha256: Option<String>,
+    pub payload_json: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTimelineItem {
+    pub id: String,
+    pub session_id: String,
+    pub seq: u64,
+    pub turn_id: u64,
+    pub role: String,
+    pub item_kind: String,
+    pub audience: String,
+    pub is_root_turn: bool,
+    pub client_input_id: Option<String>,
+    pub content_text: String,
+    pub reasoning_text: Option<String>,
+    pub tool_name: Option<String>,
+    pub is_error: bool,
+    pub created_at_ms: u64,
+    pub parts: Vec<StoredTimelinePart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineSearchHit {
+    pub session_id: String,
+    pub item_id: String,
+    pub seq: u64,
+    pub turn_id: u64,
+    pub role: String,
+    pub content_text: String,
+    pub created_at_ms: u64,
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// High-level sharded repository combining `ShardedSqliteEngine` and autonomous `GlobalBlobStore`.
+pub struct SqliteSessionStore {
+    engine: Arc<ShardedSqliteEngine>,
+    blobs: Arc<GlobalBlobStore>,
+}
+
+impl SqliteSessionStore {
+    pub fn new(engine: Arc<ShardedSqliteEngine>, blobs: Arc<GlobalBlobStore>) -> Self {
+        Self { engine, blobs }
+    }
+
+    pub fn engine(&self) -> &Arc<ShardedSqliteEngine> {
+        &self.engine
+    }
+
+    pub fn blobs(&self) -> &Arc<GlobalBlobStore> {
+        &self.blobs
+    }
+
+    /// Create or upsert a session across its assigned shard head and global `catalog.db`.
+    pub fn create_or_upsert_session(&self, summary: &SqliteSessionSummary) -> io::Result<()> {
+        let shard_idx = self.engine.shard_idx(&summary.id);
+        let sid = summary.id.clone();
+        let gen = summary.generation.max(1) as i64;
+        let ts = summary.updated_at_ms as i64;
+        let meta_json = serde_json::to_string(summary).map_err(io_err)?;
+        self.engine.shards[shard_idx].write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
+                 VALUES (?1, ?2, 1, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                     meta_json = excluded.meta_json,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![sid, gen, meta_json, ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })?;
+
+        let s = summary.clone();
+        self.engine.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO sessions (
+                     id, shard_id, project_bucket, working_dir, name, origin, parent_id,
+                     turn_count, message_count, has_error, generation,
+                     created_at_ms, last_sent_at_ms, updated_at_ms, deleted_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL)
+                 ON CONFLICT(id) DO UPDATE SET
+                     name = excluded.name,
+                     turn_count = excluded.turn_count,
+                     message_count = excluded.message_count,
+                     has_error = excluded.has_error,
+                     last_sent_at_ms = MAX(sessions.last_sent_at_ms, excluded.last_sent_at_ms),
+                     updated_at_ms = excluded.updated_at_ms,
+                     deleted_at_ms = NULL",
+                params![
+                    s.id,
+                    shard_idx as i64,
+                    s.project_bucket,
+                    s.working_dir,
+                    s.name,
+                    s.origin,
+                    s.parent_id,
+                    s.turn_count as i64,
+                    s.message_count as i64,
+                    i64::from(s.has_error),
+                    s.generation.max(1) as i64,
+                    s.created_at_ms as i64,
+                    s.last_sent_at_ms as i64,
+                    s.updated_at_ms as i64,
+                ],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    /// Append one item with write-ahead blob storage, fencing `generation` verification,
+    /// `client_input_id` idempotency, and DB-allocated monotonic `seq`.
+    pub fn append_timeline_item(&self, item: &NewTimelineItem) -> io::Result<u64> {
+        // Invariant 4: always persist blob bytes + `blob_refs` BEFORE referencing inside SQLite.
+        type ResolvedPart = (
+            u32,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let mut resolved_parts: Vec<ResolvedPart> = Vec::with_capacity(item.parts.len());
+        let mut pinned_shas: Vec<String> = Vec::new();
+        for (order, part) in item.parts.iter().enumerate() {
+            let mut sha = part.blob_sha256.clone();
+            if sha.is_none() {
+                if let Some(b64) = part.image_base64.as_deref() {
+                    if !b64.is_empty() && !b64.starts_with(IMAGE_BLOB_REF_PREFIX) {
+                        let raw = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(io_err)?;
+                        let digest = self.blobs.put_typed_pinned(
+                            &raw,
+                            BlobKind::Image,
+                            part.image_media_type.as_deref(),
+                            true,
+                        )?;
+                        pinned_shas.push(digest.clone());
+                        sha = Some(digest);
+                    }
+                }
+            } else if let Some(existing_sha) = &sha {
+                pinned_shas.push(existing_sha.clone());
+            }
+            resolved_parts.push((
+                order as u32,
+                part.part_id.clone(),
+                part.call_id.clone(),
+                part.event_id.clone(),
+                sha,
+                part.payload_json.clone(),
+            ));
+        }
+        if !pinned_shas.is_empty() {
+            self.blobs
+                .record_refs("session", &item.session_id, &pinned_shas);
+        }
+
+        let item_w = item.clone();
+        let part_kinds: Vec<String> = item.parts.iter().map(|p| p.part_kind.clone()).collect();
+        let seq = self.engine.shard(&item.session_id).write_immediate(move |tx| {
+            // Invariant 3: idempotency check BEFORE incrementing `next_seq`.
+            if let Some(cid) = item_w.client_input_id.as_deref() {
+                let existing: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM timeline_items
+                         WHERE session_id = ?1 AND client_input_id = ?2",
+                        params![item_w.session_id, cid],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if let Some(seq) = existing {
+                    return Ok(seq.max(0) as u64);
+                }
+            }
+
+            // Invariant 1 + 2: fencing generation check + atomic monotonic seq allocation.
+            let allocated: i64 = tx
+                .query_row(
+                    "UPDATE session_heads
+                     SET next_seq = next_seq + 1,
+                         updated_at_ms = MAX(updated_at_ms, ?3)
+                     WHERE id = ?1 AND generation = ?2
+                     RETURNING next_seq - 1",
+                    params![
+                        item_w.session_id,
+                        item_w.expected_generation.max(1) as i64,
+                        item_w.created_at_ms as i64,
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        io_err("fencing generation mismatch or session deleted")
+                    }
+                    other => io_err(other),
+                })?;
+
+            let out_idx = item_w
+                .tool_output_idx
+                .as_deref()
+                .map(|s| truncate_utf8(s, MAX_FTS_TOOL_OUTPUT_BYTES));
+            tx.execute(
+                "INSERT INTO timeline_items (
+                     id, session_id, seq, turn_id, role, item_kind, audience, synthetic,
+                     is_root_turn, client_input_id, content_text, reasoning_text, tool_name,
+                     tool_args_idx, tool_output_idx, stop_reason, is_error, elapsed_ms, created_at_ms
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                 )",
+                params![
+                    item_w.id,
+                    item_w.session_id,
+                    allocated,
+                    item_w.turn_id as i64,
+                    item_w.role,
+                    item_w.item_kind,
+                    item_w.audience,
+                    i64::from(item_w.synthetic),
+                    i64::from(item_w.is_root_turn),
+                    item_w.client_input_id,
+                    item_w.content_text,
+                    item_w.reasoning_text,
+                    item_w.tool_name,
+                    item_w.tool_args_idx,
+                    out_idx,
+                    item_w.stop_reason,
+                    i64::from(item_w.is_error),
+                    item_w.elapsed_ms.map(|v| v as i64),
+                    item_w.created_at_ms as i64,
+                ],
+            )
+            .map_err(io_err)?;
+
+            for ((order, part_id, call_id, event_id, blob_sha, payload), kind) in
+                resolved_parts.into_iter().zip(part_kinds.into_iter())
+            {
+                tx.execute(
+                    "INSERT INTO timeline_parts (
+                         part_id, session_id, item_id, part_order, part_kind,
+                         call_id, event_id, blob_sha256, payload_json, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        part_id,
+                        item_w.session_id,
+                        item_w.id,
+                        i64::from(order),
+                        kind,
+                        call_id,
+                        event_id,
+                        blob_sha,
+                        payload,
+                        item_w.created_at_ms as i64,
+                    ],
+                )
+                .map_err(io_err)?;
+            }
+            Ok(allocated.max(0) as u64)
+        })?;
+
+        let sid = item.session_id.clone();
+        let ts = item.created_at_ms as i64;
+        let is_user = item.role == "user";
+        let is_err = i64::from(item.is_error);
+        let _ = self.engine.catalog.write_group_async(move |tx| {
+            let sql = if is_user {
+                "UPDATE sessions
+                 SET message_count = message_count + 1,
+                     has_error = MAX(has_error, ?3),
+                     last_sent_at_ms = MAX(last_sent_at_ms, ?2),
+                     updated_at_ms = MAX(updated_at_ms, ?2)
+                 WHERE id = ?1"
+            } else {
+                "UPDATE sessions
+                 SET message_count = message_count + 1,
+                     has_error = MAX(has_error, ?3),
+                     updated_at_ms = MAX(updated_at_ms, ?2)
+                 WHERE id = ?1"
+            };
+            tx.execute(sql, params![sid, ts, is_err])
+                .map(|_| ())
+                .map_err(io_err)
+        });
+        Ok(seq)
+    }
+
+    /// Group-committed streaming checkpoint (flushed within 8 ms, never blocks turn tokens).
+    pub fn upsert_stream_checkpoint(
+        &self,
+        session_id: &str,
+        turn_id: u64,
+        seq_anchor: u64,
+        partial_bytes: &[u8],
+    ) -> io::Result<()> {
+        let sid = session_id.to_string();
+        let blob = compress_zstd_bytes(partial_bytes);
+        let ts = now_ms().max(0);
+        self.engine.shard(session_id).write_group_async(move |tx| {
+            tx.execute(
+                "INSERT INTO stream_checkpoints (
+                     session_id, turn_id, seq_anchor, partial_blob, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     turn_id = excluded.turn_id,
+                     seq_anchor = excluded.seq_anchor,
+                     partial_blob = excluded.partial_blob,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![sid, turn_id as i64, seq_anchor as i64, blob, ts],
+            )
+            .map(|_| ())
+            .map_err(io_err)
+        })
+    }
+
+    /// Keyset cursor read in strict ascending `seq` order (`before_seq = None` reads newest page).
+    pub fn read_timeline_page(
+        &self,
+        session_id: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> io::Result<Vec<StoredTimelineItem>> {
+        let cap = limit.clamp(1, 500) as i64;
+        let upper = before_seq.map(|s| s as i64).unwrap_or(i64::MAX);
+        self.engine.shard(session_id).with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, session_id, seq, turn_id, role, item_kind, audience,
+                            is_root_turn, client_input_id, content_text, reasoning_text,
+                            tool_name, is_error, created_at_ms
+                     FROM timeline_items
+                     WHERE session_id = ?1 AND seq < ?2
+                     ORDER BY seq DESC
+                     LIMIT ?3",
+                )
+                .map_err(io_err)?;
+            let mut items: Vec<StoredTimelineItem> = stmt
+                .query_map(params![session_id, upper, cap], |row| {
+                    Ok(StoredTimelineItem {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        seq: row.get::<_, i64>(2)?.max(0) as u64,
+                        turn_id: row.get::<_, i64>(3)?.max(0) as u64,
+                        role: row.get(4)?,
+                        item_kind: row.get(5)?,
+                        audience: row.get(6)?,
+                        is_root_turn: row.get::<_, i64>(7)? != 0,
+                        client_input_id: row.get(8)?,
+                        content_text: row.get(9)?,
+                        reasoning_text: row.get(10)?,
+                        tool_name: row.get(11)?,
+                        is_error: row.get::<_, i64>(12)? != 0,
+                        created_at_ms: row.get::<_, i64>(13)?.max(0) as u64,
+                        parts: Vec::new(),
+                    })
+                })
+                .map_err(io_err)?
+                .flatten()
+                .collect();
+            items.reverse();
+            for item in &mut items {
+                let mut pstmt = conn
+                    .prepare(
+                        "SELECT part_id, part_order, part_kind, call_id, event_id,
+                                blob_sha256, payload_json
+                         FROM timeline_parts
+                         WHERE item_id = ?1
+                         ORDER BY part_order ASC",
+                    )
+                    .map_err(io_err)?;
+                item.parts = pstmt
+                    .query_map(params![item.id], |row| {
+                        Ok(StoredTimelinePart {
+                            part_id: row.get(0)?,
+                            part_order: row.get::<_, i64>(1)?.max(0) as u32,
+                            part_kind: row.get(2)?,
+                            call_id: row.get(3)?,
+                            event_id: row.get(4)?,
+                            blob_sha256: row.get(5)?,
+                            payload_json: row.get(6)?,
+                        })
+                    })
+                    .map_err(io_err)?
+                    .flatten()
+                    .collect();
+            }
+            Ok(items)
+        })
+    }
+
+    /// Atomically truncate items after `keep_through_seq` and bump `generation` + `cache_epoch`.
+    pub fn truncate_after_seq(&self, session_id: &str, keep_through_seq: u64) -> io::Result<u64> {
+        let sid = session_id.to_string();
+        let ts = now_ms().max(0);
+        let new_gen = self.engine.shard(session_id).write_immediate(move |tx| {
+            tx.execute(
+                "DELETE FROM timeline_items WHERE session_id = ?1 AND seq > ?2",
+                params![sid, keep_through_seq as i64],
+            )
+            .map_err(io_err)?;
+            tx.execute(
+                "DELETE FROM stream_checkpoints WHERE session_id = ?1",
+                params![sid],
+            )
+            .map_err(io_err)?;
+            let gen: i64 = tx
+                .query_row(
+                    "UPDATE session_heads
+                     SET generation = generation + 1,
+                         cache_epoch = cache_epoch + 1,
+                         next_seq = ?2,
+                         updated_at_ms = ?3
+                     WHERE id = ?1
+                     RETURNING generation",
+                    params![sid, keep_through_seq.saturating_add(1) as i64, ts],
+                    |row| row.get(0),
+                )
+                .map_err(io_err)?;
+            Ok(gen.max(0) as u64)
+        })?;
+        let sid_cat = session_id.to_string();
+        self.engine.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "UPDATE sessions SET generation = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![sid_cat, new_gen as i64, ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })?;
+        Ok(new_gen)
+    }
+
+    pub fn save_context_snapshot(
+        &self,
+        session_id: &str,
+        snap: &SessionSnapshot,
+    ) -> io::Result<()> {
+        let dehydrated = self.blobs.dehydrate_messages_images(&snap.messages);
+        let slice = dehydrated.as_ref();
+        self.blobs
+            .record_image_refs_from_messages("session", session_id, slice);
+        let payload_json = if matches!(dehydrated, std::borrow::Cow::Owned(_)) {
+            let mut cloned = snap.clone();
+            cloned.messages = dehydrated.into_owned();
+            serde_json::to_vec(&cloned).map_err(io_err)?
+        } else {
+            serde_json::to_vec(snap).map_err(io_err)?
+        };
+        let payload_blob = compress_zstd_bytes(&payload_json);
+        let sid = session_id.to_string();
+        let epoch = snap.cache_epoch as i64;
+        let ts = now_ms().max(0);
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO context_snapshots (session_id, cache_epoch, payload_blob, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     cache_epoch = excluded.cache_epoch,
+                     payload_blob = excluded.payload_blob,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![sid, epoch, payload_blob, ts],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn load_context_snapshot(&self, session_id: &str) -> io::Result<Option<SessionSnapshot>> {
+        let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .ok())
+        })?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let json = decompress_zstd_bytes(&blob)?;
+        let mut snap: SessionSnapshot = serde_json::from_slice(&json).map_err(io_err)?;
+        self.blobs.hydrate_messages_images(&mut snap.messages);
+        Ok(Some(snap))
+    }
+
+    /// Delete shard rows first, mark deleted in `catalog.db`, then release `blob_refs` (2-phase GC).
+    pub fn delete_session_hard(&self, session_id: &str) -> io::Result<()> {
+        let sid = session_id.to_string();
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            tx.execute("DELETE FROM session_inputs WHERE session_id = ?1", params![sid])
+                .map_err(io_err)?;
+            tx.execute("DELETE FROM session_heads WHERE id = ?1", params![sid])
+                .map_err(io_err)?;
+            Ok(())
+        })?;
+        let sid_cat = session_id.to_string();
+        let ts = now_ms().max(0);
+        self.engine.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "UPDATE sessions SET deleted_at_ms = ?2, generation = generation + 1 WHERE id = ?1",
+                params![sid_cat, ts],
+            )
+            .map_err(io_err)?;
+            tx.execute(
+                "DELETE FROM session_leases WHERE session_id = ?1",
+                params![sid_cat],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })?;
+        self.blobs.release_session_refs(session_id);
+        Ok(())
+    }
+
+    /// Search `catalog.db` by exact ID, short prefix, title (`sessions_fts` or `<3` char `LIKE`),
+    /// and `last_sent_at_ms` keyset pagination.
+    pub fn search_sessions(
+        &self,
+        project_bucket: Option<&str>,
+        query: Option<&str>,
+        before_sent_at_ms: Option<u64>,
+        limit: usize,
+    ) -> io::Result<Vec<SqliteSessionSummary>> {
+        let cap = limit.clamp(1, 200) as i64;
+        let upper = before_sent_at_ms.map(|v| v as i64).unwrap_or(i64::MAX);
+        let needle = query.map(str::trim).filter(|s| !s.is_empty());
+        self.engine.catalog.with_reader(|conn| {
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SqliteSessionSummary> {
+                Ok(SqliteSessionSummary {
+                    id: row.get(0)?,
+                    shard_id: row.get::<_, i64>(1)?.max(0) as usize,
+                    project_bucket: row.get(2)?,
+                    working_dir: row.get(3)?,
+                    name: row.get(4)?,
+                    origin: row.get(5)?,
+                    parent_id: row.get(6)?,
+                    turn_count: row.get::<_, i64>(7)?.max(0) as u64,
+                    message_count: row.get::<_, i64>(8)?.max(0) as u64,
+                    has_error: row.get::<_, i64>(9)? != 0,
+                    generation: row.get::<_, i64>(10)?.max(0) as u64,
+                    created_at_ms: row.get::<_, i64>(11)?.max(0) as u64,
+                    last_sent_at_ms: row.get::<_, i64>(12)?.max(0) as u64,
+                    updated_at_ms: row.get::<_, i64>(13)?.max(0) as u64,
+                })
+            };
+            let bucket_filter = project_bucket.unwrap_or("");
+            let use_bucket = !bucket_filter.is_empty();
+            let rows: Vec<SqliteSessionSummary> = if let Some(q) = needle {
+                if q.chars().count() >= 3 {
+                    let fts_q = format!("\"{}\"", q.replace('"', "\"\""));
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT s.id, s.shard_id, s.project_bucket, s.working_dir, s.name,
+                                    s.origin, s.parent_id, s.turn_count, s.message_count,
+                                    s.has_error, s.generation, s.created_at_ms,
+                                    s.last_sent_at_ms, s.updated_at_ms
+                             FROM sessions_fts f
+                             JOIN sessions s ON s.doc_id = f.rowid
+                             WHERE sessions_fts MATCH ?1
+                               AND s.deleted_at_ms IS NULL
+                               AND (?2 = 0 OR s.project_bucket = ?3)
+                               AND s.last_sent_at_ms < ?4
+                             ORDER BY s.last_sent_at_ms DESC, s.id DESC
+                             LIMIT ?5",
+                        )
+                        .map_err(io_err)?;
+                    stmt.query_map(
+                        params![fts_q, i64::from(use_bucket), bucket_filter, upper, cap],
+                        map_row,
+                    )
+                    .map_err(io_err)?
+                    .flatten()
+                    .collect()
+                } else {
+                    let like = format!("%{q}%");
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, shard_id, project_bucket, working_dir, name, origin,
+                                    parent_id, turn_count, message_count, has_error, generation,
+                                    created_at_ms, last_sent_at_ms, updated_at_ms
+                             FROM sessions
+                             WHERE deleted_at_ms IS NULL
+                               AND (?1 = 0 OR project_bucket = ?2)
+                               AND last_sent_at_ms < ?3
+                               AND (id LIKE ?4 OR name LIKE ?5)
+                             ORDER BY last_sent_at_ms DESC, id DESC
+                             LIMIT ?6",
+                        )
+                        .map_err(io_err)?;
+                    stmt.query_map(
+                        params![
+                            i64::from(use_bucket),
+                            bucket_filter,
+                            upper,
+                            format!("{q}%"),
+                            like,
+                            cap
+                        ],
+                        map_row,
+                    )
+                    .map_err(io_err)?
+                    .flatten()
+                    .collect()
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, shard_id, project_bucket, working_dir, name, origin,
+                                parent_id, turn_count, message_count, has_error, generation,
+                                created_at_ms, last_sent_at_ms, updated_at_ms
+                         FROM sessions
+                         WHERE deleted_at_ms IS NULL
+                           AND (?1 = 0 OR project_bucket = ?2)
+                           AND last_sent_at_ms < ?3
+                         ORDER BY last_sent_at_ms DESC, id DESC
+                         LIMIT ?4",
+                    )
+                    .map_err(io_err)?;
+                stmt.query_map(
+                    params![i64::from(use_bucket), bucket_filter, upper, cap],
+                    map_row,
+                )
+                .map_err(io_err)?
+                .flatten()
+                .collect()
+            };
+            Ok(rows)
+        })
+    }
+
+    /// Fan out content search across all shards in parallel using FTS5 `trigram` (or `<3` char `LIKE`).
+    pub fn search_timeline_parallel(
+        &self,
+        query: &str,
+        limit_per_shard: usize,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<TimelineSearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let use_fts = q.chars().count() >= 3;
+        let cap = limit_per_shard.clamp(1, 100) as i64;
+        let shards = &self.engine.shards;
+        let mut results: Vec<TimelineSearchHit> = std::thread::scope(|scope| {
+            let handles: Vec<_> = shards
+                .iter()
+                .map(|shard| {
+                    scope.spawn(move || -> Vec<TimelineSearchHit> {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Vec::new();
+                        }
+                        shard
+                            .with_reader(|conn| {
+                                if use_fts {
+                                    let fts_q = format!("\"{}\"", q.replace('"', "\"\""));
+                                    let mut stmt = conn
+                                        .prepare(
+                                            "SELECT t.session_id, t.id, t.seq, t.turn_id, t.role,
+                                                    t.content_text, t.created_at_ms
+                                             FROM timeline_fts f
+                                             JOIN timeline_items t ON t.doc_id = f.rowid
+                                             WHERE timeline_fts MATCH ?1
+                                             ORDER BY t.created_at_ms DESC
+                                             LIMIT ?2",
+                                        )
+                                        .map_err(io_err)?;
+                                    Ok(stmt
+                                        .query_map(params![fts_q, cap], |row| {
+                                            Ok(TimelineSearchHit {
+                                                session_id: row.get(0)?,
+                                                item_id: row.get(1)?,
+                                                seq: row.get::<_, i64>(2)?.max(0) as u64,
+                                                turn_id: row.get::<_, i64>(3)?.max(0) as u64,
+                                                role: row.get(4)?,
+                                                content_text: row.get(5)?,
+                                                created_at_ms: row.get::<_, i64>(6)?.max(0) as u64,
+                                            })
+                                        })
+                                        .map_err(io_err)?
+                                        .flatten()
+                                        .collect())
+                                } else {
+                                    let like = format!("%{q}%");
+                                    let mut stmt = conn
+                                        .prepare(
+                                            "SELECT session_id, id, seq, turn_id, role,
+                                                    content_text, created_at_ms
+                                             FROM timeline_items
+                                             WHERE content_text LIKE ?1
+                                             ORDER BY created_at_ms DESC
+                                             LIMIT ?2",
+                                        )
+                                        .map_err(io_err)?;
+                                    Ok(stmt
+                                        .query_map(params![like, cap], |row| {
+                                            Ok(TimelineSearchHit {
+                                                session_id: row.get(0)?,
+                                                item_id: row.get(1)?,
+                                                seq: row.get::<_, i64>(2)?.max(0) as u64,
+                                                turn_id: row.get::<_, i64>(3)?.max(0) as u64,
+                                                role: row.get(4)?,
+                                                content_text: row.get(5)?,
+                                                created_at_ms: row.get::<_, i64>(6)?.max(0) as u64,
+                                            })
+                                        })
+                                        .map_err(io_err)?
+                                        .flatten()
+                                        .collect())
+                                }
+                            })
+                            .unwrap_or_default()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        });
+        results.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeikcode_kernel::message::{ImageContent, Message};
+
+    #[test]
+    fn hundred_concurrent_sessions_never_cross_talk_reorder_or_lose_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(8)).unwrap());
+        let blobs = Arc::new(GlobalBlobStore::open(data_dir.join("blobs")).unwrap());
+        let store = Arc::new(SqliteSessionStore::new(Arc::clone(&engine), Arc::clone(&blobs)));
+
+        // Shard count mismatch must fail closed.
+        assert!(ShardedSqliteEngine::open(&data_dir, Some(4)).is_err());
+
+        let raw_png = vec![0x89, 0x50, 0x4E, 0x47, 10, 20, 30, 40];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_png);
+        let cancel = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for s_idx in 0..100usize {
+                let st = Arc::clone(&store);
+                let b64_c = b64.clone();
+                handles.push(scope.spawn(move || {
+                    let sid = format!("sess-{s_idx:03}");
+                    st.create_or_upsert_session(&SqliteSessionSummary {
+                        id: sid.clone(),
+                        shard_id: 0,
+                        project_bucket: "proj-stress".into(),
+                        working_dir: "/work".into(),
+                        name: format!("Session {s_idx:03} needle_{s_idx:03}"),
+                        origin: "manual".into(),
+                        parent_id: None,
+                        turn_count: 1,
+                        message_count: 0,
+                        has_error: false,
+                        generation: 1,
+                        created_at_ms: 1_000 + s_idx as u64,
+                        last_sent_at_ms: 1_000 + s_idx as u64,
+                        updated_at_ms: 1_000 + s_idx as u64,
+                    })
+                    .unwrap();
+
+                    // Duplicate client_input_id must allocate only one row.
+                    let first = NewTimelineItem {
+                        id: format!("{sid}-m0"),
+                        session_id: sid.clone(),
+                        expected_generation: 1,
+                        turn_id: 1,
+                        role: "user".into(),
+                        item_kind: "message".into(),
+                        audience: "both".into(),
+                        synthetic: false,
+                        is_root_turn: true,
+                        client_input_id: Some(format!("cid-{sid}-0")),
+                        content_text: format!("alpha_{s_idx:03} hello"),
+                        reasoning_text: None,
+                        tool_name: None,
+                        tool_args_idx: None,
+                        tool_output_idx: None,
+                        stop_reason: None,
+                        is_error: false,
+                        elapsed_ms: None,
+                        created_at_ms: 2_000 + s_idx as u64,
+                        parts: vec![NewTimelinePart {
+                            part_id: format!("{sid}-p0"),
+                            part_kind: "image".into(),
+                            call_id: None,
+                            event_id: None,
+                            image_media_type: Some("image/png".into()),
+                            image_base64: Some(b64_c.clone()),
+                            blob_sha256: None,
+                            payload_json: None,
+                        }],
+                    };
+                    let seq_a = st.append_timeline_item(&first).unwrap();
+                    let seq_dup = st.append_timeline_item(&first).unwrap();
+                    assert_eq!(seq_a, 1);
+                    assert_eq!(seq_dup, 1);
+
+                    for m in 1..6u64 {
+                        let _ = st
+                            .upsert_stream_checkpoint(&sid, 1, seq_a, format!("delta-{m}").as_bytes());
+                        let seq = st
+                            .append_timeline_item(&NewTimelineItem {
+                                id: format!("{sid}-m{m}"),
+                                session_id: sid.clone(),
+                                expected_generation: 1,
+                                turn_id: 1,
+                                role: if m % 2 == 0 { "user" } else { "assistant" }.into(),
+                                item_kind: "message".into(),
+                                audience: "both".into(),
+                                synthetic: false,
+                                is_root_turn: m % 2 == 0,
+                                client_input_id: Some(format!("cid-{sid}-{m}")),
+                                content_text: format!("msg-{s_idx:03}-{m}"),
+                                reasoning_text: None,
+                                tool_name: None,
+                                tool_args_idx: None,
+                                tool_output_idx: None,
+                                stop_reason: None,
+                                is_error: false,
+                                elapsed_ms: None,
+                                created_at_ms: 2_000 + s_idx as u64 + m,
+                                parts: Vec::new(),
+                            })
+                            .unwrap();
+                        assert_eq!(seq, m + 1);
+                    }
+
+                    let mut msg = Message::user("snap");
+                    msg.images.push(ImageContent::new("image/png", &b64_c));
+                    st.save_context_snapshot(&sid, &SessionSnapshot::new(vec![msg]))
+                        .unwrap();
+                    let loaded = st.load_context_snapshot(&sid).unwrap().unwrap();
+                    assert_eq!(loaded.messages[0].images[0].data, b64_c);
+
+                    let page = st.read_timeline_page(&sid, None, 20).unwrap();
+                    assert_eq!(page.len(), 6);
+                    assert!(page.iter().all(|item| item.session_id == sid));
+                    let seqs: Vec<u64> = page.iter().map(|item| item.seq).collect();
+                    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
+                    assert!(page[0].parts[0].blob_sha256.is_some());
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        // Search checks: catalog FTS5 title search + parallel 8-shard timeline FTS5 search.
+        let cat_hits = store
+            .search_sessions(Some("proj-stress"), Some("needle_042"), None, 10)
+            .unwrap();
+        assert_eq!(cat_hits.len(), 1);
+        assert_eq!(cat_hits[0].id, "sess-042");
+
+        let tl_hits = store
+            .search_timeline_parallel("alpha_077", 10, &cancel)
+            .unwrap();
+        assert_eq!(tl_hits.len(), 1);
+        assert_eq!(tl_hits[0].session_id, "sess-077");
+
+        // Fencing epoch drops stale writes after truncation.
+        let new_gen = store.truncate_after_seq("sess-001", 2).unwrap();
+        assert_eq!(new_gen, 2);
+        let stale = store.append_timeline_item(&NewTimelineItem {
+            id: "sess-001-stale".into(),
+            session_id: "sess-001".into(),
+            expected_generation: 1,
+            turn_id: 2,
+            role: "assistant".into(),
+            item_kind: "message".into(),
+            audience: "both".into(),
+            synthetic: false,
+            is_root_turn: false,
+            client_input_id: None,
+            content_text: "must be rejected".into(),
+            reasoning_text: None,
+            tool_name: None,
+            tool_args_idx: None,
+            tool_output_idx: None,
+            stop_reason: None,
+            is_error: false,
+            elapsed_ms: None,
+            created_at_ms: 9_999,
+            parts: Vec::new(),
+        });
+        assert!(stale.is_err());
+
+        // Online hot backup via VACUUM INTO passes quick_check on every DB.
+        let backup_dir = dir.path().join("backup");
+        let files = engine.vacuum_backup_to(&backup_dir).unwrap();
+        assert_eq!(files.len(), 9);
+        engine.quick_check_all().unwrap();
+        engine.checkpoint_and_optimize_all().unwrap();
+        engine.graceful_shutdown();
+    }
+}
