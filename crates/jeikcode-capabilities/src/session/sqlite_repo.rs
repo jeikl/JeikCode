@@ -917,6 +917,130 @@ impl SqliteSessionStore {
         Ok(out)
     }
 
+    pub fn list_deleted_session_ids(&self) -> io::Result<Vec<String>> {
+        self.engine.catalog.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id FROM sessions WHERE deleted_at_ms IS NOT NULL")
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            Ok(out)
+        })
+    }
+
+    /// Best-effort sync of `.display.jsonl` records into `timeline_items` so FTS5 `timeline_fts`
+    /// stays live for messages written or rewritten while running on SQLite mode.
+    pub fn index_display_jsonl_into_timeline(
+        &self,
+        session_id: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let mut parsed = Vec::new();
+        for line in bytes.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_slice::<super::display::DisplayRecord>(line) {
+                parsed.push(rec);
+            }
+        }
+        if parsed.is_empty() {
+            return Ok(());
+        }
+        let sid = session_id.to_string();
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            let has_head = tx
+                .query_row(
+                    "SELECT 1 FROM session_heads WHERE id = ?1",
+                    params![sid],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if !has_head {
+                return Ok(());
+            }
+            for (idx, rec) in parsed.into_iter().enumerate() {
+                let item_id = rec.id.unwrap_or_else(|| {
+                    format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32))
+                });
+                let tool_name = rec.tool_calls.first().map(|tc| tc.name.clone());
+                let tool_args = rec.tool_calls.first().map(|tc| tc.arguments.clone());
+                let exists = tx
+                    .query_row(
+                        "SELECT 1 FROM timeline_items WHERE id = ?1",
+                        params![item_id],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+                if exists {
+                    tx.execute(
+                        "UPDATE timeline_items
+                         SET content_text = ?2,
+                             reasoning_text = ?3,
+                             tool_name = ?4,
+                             tool_args_idx = ?5,
+                             is_error = ?6,
+                             elapsed_ms = ?7
+                         WHERE id = ?1",
+                        params![
+                            item_id,
+                            rec.content,
+                            rec.reasoning,
+                            tool_name,
+                            tool_args,
+                            i64::from(rec.is_error),
+                            rec.elapsed_ms.map(|v| v as i64),
+                        ],
+                    )
+                    .map_err(io_err)?;
+                } else {
+                    let allocated: i64 = tx
+                        .query_row(
+                            "UPDATE session_heads
+                             SET next_seq = next_seq + 1
+                             WHERE id = ?1
+                             RETURNING next_seq - 1",
+                            params![sid],
+                            |row| row.get(0),
+                        )
+                        .map_err(io_err)?;
+                    tx.execute(
+                        "INSERT INTO timeline_items (
+                             id, session_id, seq, turn_id, role, item_kind, audience, synthetic,
+                             is_root_turn, client_input_id, content_text, reasoning_text,
+                             tool_name, tool_args_idx, tool_output_idx, stop_reason, is_error,
+                             elapsed_ms, created_at_ms
+                         ) VALUES (
+                             ?1, ?2, ?3, ?4, ?5, 'message', 'both', ?6, ?7, NULL, ?8, ?9,
+                             ?10, ?11, NULL, NULL, ?12, ?13, ?14
+                         )",
+                        params![
+                            item_id,
+                            sid,
+                            allocated,
+                            rec.turn_id as i64,
+                            rec.role,
+                            i64::from(rec.synthetic),
+                            i64::from(!rec.synthetic && !rec.is_steer),
+                            rec.content,
+                            rec.reasoning,
+                            tool_name,
+                            tool_args,
+                            i64::from(rec.is_error),
+                            rec.elapsed_ms.map(|v| v as i64),
+                            rec.created_at.unwrap_or(0) as i64,
+                        ],
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Delete shard rows first, mark deleted in `catalog.db`, then release `blob_refs` (2-phase GC).
     pub fn delete_session_hard(&self, session_id: &str) -> io::Result<()> {
         let sid = session_id.to_string();

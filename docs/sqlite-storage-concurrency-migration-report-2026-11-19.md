@@ -1,8 +1,8 @@
 # JeikCode 存储架构收敛、高并发改造与 SQLite 平滑迁移实施文档
 
 - **日期**：2026-12-23
-- **分支 / 基线**：`beta`（`4c3b6367e`）
-- **状态**：阶段 0~4A 已落地 `beta`，待推进阶段 4B（存量迁入与历史 `.artifacts/` 退场）与阶段 5（`data/sessions.db` 主库切换、目录收口与迁移弹窗）
+- **分支 / 基线**：`beta`（截至 `6c2dff564`，并随本次提交补齐无损回滚导出与实时 `timeline_fts` 同步）
+- **状态**：阶段 0~5D、实时双模切换（`session_docs` schema v2）、`runtime_ready` 门禁、无损回滚反向导出与实时 `timeline_fts` 同步已全部落地 `beta`；待完成真机 `~/.jeikcode/` 副本烟测后再评估合入 `main` 发版
 - **文档定位**：JeikCode 底层存储向 SQLite 收敛、HTTP 异步 I/O 零阻塞改造、Agent 全链路观测时间线建设以及旧版文件平滑迁移的现行工程蓝图。
 
 ---
@@ -692,9 +692,9 @@ flowchart TD
 4. **11 国语言目录同步规范**：严格遵循 [AGENTS.md](../AGENTS.md) 第 8 节，[LegacyMigrationModal.tsx](../webui/src/components/LegacyMigrationModal.tsx) 与 [SystemSettingsDialog.tsx](../webui/src/components/SystemSettingsDialog.tsx) 新增文案同步更新全量 11 个 locale，禁止硬编码与 fallback 偷懒。
 5. **FTS5 `trigram` 短词回落与索引膨胀治理**：`sessions_fts` 与 `timeline_fts` 采用 `trigram` 解决中英文任意连续子串检索后，需同步落两项保护：① `< 3` 个字符的短查询无法直接命中 3-gram 索引，查询层须自动回落前缀/时间范围过滤后的 `LIKE` 匹配；② 超长 `tool_output`（或二进制/Base64）按阈值截断摘要后再写入 `timeline_fts`（原文仍留 `data/blobs/` 与 `timeline_parts`），防止单库体积过度膨胀。
 
-### 7.3 已落地基建记录（截至 `beta` `4c3b6367e`）
+### 7.3 已落地基建记录（截至 `beta` 阶段 5 收口）
 
-以下并发止血、扩容基建、双库/去重池与阶段 4A 生命周期修复已落地至 `beta` 代码：
+以下并发止血、扩容基建、双库/去重池、阶段 4B 与阶段 5A~5D（含实时双模切换与无损回滚反向导出）已全部落地至 `beta` 代码：
 
 1. **异步阻塞隔离与看门狗（P0-1 / P0-2 已落地）**：
    - [logging.rs](../crates/jeikcode-daemon/src/logging.rs)：进程滚动日志已改造为有界环形内存队列 + 独立后台 OS 写线程（`non-blocking`），消除 Tokio Worker 文件锁争用；
@@ -715,4 +715,11 @@ flowchart TD
    - **全链路合作式取消**：前端 [api.ts](../webui/src/api.ts)（`searchSessionsDeep` / `searchSessions` 支持 `AbortSignal`）与 [Sidebar.tsx](../webui/src/components/Sidebar.tsx)（`AbortController` 立即取消过期请求）联动后端 `SearchCancelToken` / `SearchCancelGuard`（绑定 Axum Handler Future `Drop`，客户端中断或连续输入即刻停止后台扫描）；
    - **`memchr` SIMD 原始字节预筛 + 零分配匹配**：通过 `NeedlePreScreen` 在反序列化 `.display.jsonl` / `.snapshot` / `.ui.json` / `.json` 前快速排除绝大部分不命中会话（并对含 `\uXXXX` 及 `İ`/`K` 边界做保守兜底实现零漏报），配合 [display.rs](../crates/jeikcode-capabilities/src/session/display.rs) 的 `read_complete_display_meta` / `parse_display_records_bytes` 避免二次打开文件；内存扫描路径先做零分配预检再构造摘要，命中超过 20 条上限后跳过摘要生成；
    - **头部流式时间戳与延迟修复**：`load_first_request_ms_for_entry` 与 `FirstRequest` 时间筛选仅流式读取 `.display.jsonl` 头部首条有效 `user` 记录，配合 `peek_display_cached` 只读缓存探测（冷未命中零磁盘 `stat`）与仅针对最终命中会话的延迟占位标题修复，避免全盘预先扫描。
-5. **待后续收口的小项**：`patch`/`delete`/`truncate` 接入 `mark_rewound` 与 `SessionLease`、`truncate_after=false` 副作用清理、`DisplayLogCache` 跨分片淘汰、`stderr.log`/`wire-dump/`/`notifications/bodies/` 运行期裁剪。
+5. **阶段 4B / 5A~5D 与实时双模切换（已落地）**：
+   - **阶段 4B（[legacy_migrate.rs](../crates/jeikcode-capabilities/src/session/legacy_migrate.rs)）**：启动延迟 30 秒在 `legacy` 模式下幂等导入存量 `provider-activity.json` 与空闲会话 `.telemetry.json`/`.toolmetrics.jsonl`/`.model-switches.jsonl`/`.trace.jsonl(.old)`/`eval/bundles/` 至 `data/telemetry.db` 与 `data/blobs/`，并将 `.snapshot`/`.display.jsonl`/`session-inputs/*.jsonl` 内联图片脱水为 `blob:<sha256>` 引用；
+   - **阶段 5A（[sqlite_engine.rs](../crates/jeikcode-capabilities/src/session/sqlite_engine.rs)、[sqlite_repo.rs](../crates/jeikcode-capabilities/src/session/sqlite_repo.rs)、[api_blobs.rs](../crates/jeikcode-daemon/src/api_blobs.rs)）**：落地 `data/catalog.db` + 默认 8 分片 `data/shards/sessions-00..07.db`（`JEIKCODE_SQLITE_SHARDS=1|4|8|16` 创建后锁定）、`PRAGMA synchronous = NORMAL`（可选 `full`）、Windows 禁用 `PRAGMA mmap_size` 防映射锁、`blobs/meta.db` `user_version = 3` 两阶段 24h `unpin` GC、`GET /api/blobs/:sha256` 不可变静态图片路由，以及 100 会话并发压测；FTS5 `trigram` 保持默认 `detail='full'` 以支持带引号短语子串检索；
+   - **阶段 5B**：`webui-listen.json` 与 `.runtime_state` 迁入 `runtime/`、`staged/` → `cache/staged/`、`provider-capabilities.json` → `cache/`、`wire-dump/` → `logs/wire-dump/`、Unix `stderr.log(.old)` → `logs/stderr.log(.old)`，`legacy_cleanup` 升至 v3，`uninstall_manifest()` 纳入 `"runtime"`，并对称同步中英文 `teaches/`；
+   - **阶段 5C（[storage_migration.rs](../crates/jeikcode-capabilities/src/session/storage_migration.rs)、[api_storage_migration.rs](../crates/jeikcode-daemon/src/api_storage_migration.rs)）**：支持 `data/.migrate-staging/` 隔离迁移与 `quick_check_all` 校验、零新增依赖 POSIX ustar + GNU LongLink `.tar.zst` 归档、启动清理中断 staging 目录，以及受 `active_operation_count()` 保护的 `/api/system/storage-{status,migrate,rollback,dismiss,archive-clean}` 接口；
+   - **阶段 5D（[LegacyMigrationModal.tsx](../webui/src/components/LegacyMigrationModal.tsx)、[StorageEngineCard.tsx](../webui/src/components/StorageEngineCard.tsx)、[SystemSettingsDialog.tsx](../webui/src/components/SystemSettingsDialog.tsx)）**：延迟 3.5 秒自动探测弹窗（让位更新/引导/配置同步/公告弹窗）、4 阶段进度轮询、系统设置卡片、切换/回滚清空 `IndexedDB` 与 `streamCursor`，以及全量 11 语种 33 条纯单语种词条；
+   - **实时双模运行时适配、`runtime_ready` 门禁、无损回滚与实时 FTS5 同步**：`SQLITE_ENGINE_SCHEMA_VERSION = 2` 新增每分片 `session_docs` 表（`STRICT, WITHOUT ROWID`）保存 zstd 无损辅助文档，锁文件统一迁至 `data/locks/`；`SessionManager`、`display.rs` 与 `repo.rs` 在 `Sqlite` 模式且 `data/catalog.db` 存在时直连 SQLite；`StorageStatusSnapshot.runtime_ready` 保护迁移接口（未就绪返回 `503 RUNTIME_NOT_READY`）与前端入口；`execute_rollback_to_legacy` 先解压 `.tar.zst` 再从 SQLite 反向导出全部活跃会话并剔除已删会话，确保零丢失回滚；写入或重写 `display_log` 时同步增量镜像进 `timeline_items` / `timeline_fts` 保持正文全文索引实时可用。
+6. **待后续收口的小项**：真机 `~/.jeikcode/` 副本端到端升级/重启/回滚烟测；[jeikcode-daemon/src/lib.rs](../crates/jeikcode-daemon/src/lib.rs) 中未传 `session_id` 时的历史 `task_id` 全盘扫描兜底；以及合入 `main` 发版。

@@ -4501,6 +4501,9 @@ impl SessionManager {
                 store
                     .append_session_doc_bytes(&doc_id, doc_kind, line, MAX_JSONL_BYTES)
                     .map_err(|e| io_at(&data_dir, e))?;
+                if doc_kind == "display_log" {
+                    let _ = store.index_display_jsonl_into_timeline(&doc_id, line);
+                }
                 return Ok(());
             }
         }
@@ -4604,9 +4607,13 @@ impl SessionManager {
             {
                 let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
                     .map_err(|e| io_at(&data_dir, e))?;
-                return store
+                store
                     .save_session_doc(&doc_id, doc_kind, bytes)
-                    .map_err(|e| io_at(&data_dir, e));
+                    .map_err(|e| io_at(&data_dir, e))?;
+                if doc_kind == "display_log" {
+                    let _ = store.index_display_jsonl_into_timeline(&doc_id, bytes);
+                }
+                return Ok(());
             }
         }
         atomic_write(path, bytes)

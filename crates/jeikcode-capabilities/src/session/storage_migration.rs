@@ -585,25 +585,99 @@ fn import_display_rows(
     Ok(())
 }
 
-/// Restore the latest `.tar.zst` archive safely via `data/.rollback-staging/`.
+fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::Result<()> {
+    let store = SqliteSessionStore::open_shared(data_dir)?;
+    let sessions_staging = staging.join("sessions");
+
+    // Remove sessions explicitly deleted while running on SQLite so they never resurrect.
+    let deleted_ids: std::collections::HashSet<String> = store
+        .list_deleted_session_ids()?
+        .into_iter()
+        .collect();
+    if !deleted_ids.is_empty() && sessions_staging.is_dir() {
+        if let Ok(buckets) = fs::read_dir(&sessions_staging) {
+            for bucket in buckets.flatten() {
+                let bpath = bucket.path();
+                if !bpath.is_dir() {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(&bpath) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if let Some((sid, _spec)) = super::manager::strip_session_suffix(&fname) {
+                            if deleted_ids.contains(sid) {
+                                let _ = fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Export every active SQLite session losslessly over the extracted archive baseline.
+    for (bucket, meta_json) in store.list_all_catalog_metas()? {
+        let Ok(meta) = serde_json::from_str::<SessionMeta>(&meta_json) else {
+            continue;
+        };
+        if validate_session_id(&meta.id).is_err() || bucket.is_empty() {
+            continue;
+        }
+        let sid = meta.id.as_str();
+        let bucket_dir = sessions_staging.join(&bucket);
+        fs::create_dir_all(&bucket_dir)?;
+        write_atomic(&bucket_dir.join(format!("{sid}.meta")), meta_json.as_bytes())?;
+        if let Ok(Some(snap)) = store.load_context_snapshot(sid) {
+            if let Ok(snap_bytes) = serde_json::to_vec(&snap) {
+                write_atomic(&bucket_dir.join(format!("{sid}.snapshot")), &snap_bytes)?;
+            }
+        }
+        for (doc_kind, suffix) in [
+            ("presentation", ".ui.json"),
+            ("transcript", ".jsonl"),
+            ("display_meta", ".display.meta.json"),
+            ("display_log", ".display.jsonl"),
+            ("display_index", ".display.idx.jsonl"),
+            ("images", ".images.json"),
+            ("request", ".request.json"),
+        ] {
+            if let Ok(Some(bytes)) = store.load_session_doc(sid, doc_kind) {
+                write_atomic(&bucket_dir.join(format!("{sid}{suffix}")), &bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Restore the latest `.tar.zst` archive (if present) and losslessly overlay every active
+/// SQLite session via `data/.rollback-staging/` so post-migration conversations are preserved.
 pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
     let data_dir = home.join("data");
-    let Some((archive_name, _)) = latest_archive_info(home) else {
+    let has_catalog = data_dir.join("catalog.db").exists();
+    let archive_info = latest_archive_info(home);
+    if archive_info.is_none() && !has_catalog {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no legacy archive found for rollback",
+            "no legacy archive or SQLite catalog found for rollback",
         ));
-    };
-    let archive_path = data_dir.join("archive").join(&archive_name);
+    }
     let staging = data_dir.join(".rollback-staging");
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging)?;
 
-    set_progress("rollback", 20, "Stopping SQLite handles", true, None);
-    ShardedSqliteEngine::shutdown_shared(&data_dir);
+    if let Some((ref archive_name, _)) = archive_info {
+        let archive_path = data_dir.join("archive").join(archive_name);
+        set_progress("rollback", 30, "Extracting legacy archive", true, None);
+        extract_tar_zst_archive(&archive_path, &staging)?;
+    }
 
-    set_progress("rollback", 50, "Extracting legacy archive", true, None);
-    extract_tar_zst_archive(&archive_path, &staging)?;
+    if has_catalog {
+        set_progress("rollback", 60, "Exporting active SQLite sessions", true, None);
+        export_sqlite_sessions_into_staging(&data_dir, &staging)?;
+    }
+
+    set_progress("rollback", 80, "Stopping SQLite handles", true, None);
+    ShardedSqliteEngine::shutdown_shared(&data_dir);
 
     // Move restored legacy directories back into `home`.
     for rel in ARCHIVE_DIRS {
@@ -642,7 +716,7 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
             migrated_at_ms: now_ms().max(0) as u64,
             source_sessions: 0,
             shard_count: DEFAULT_SHARD_COUNT,
-            archive_file: Some(archive_name),
+            archive_file: archive_info.map(|(name, _)| name),
         },
     )?;
     set_migration_dismissed(home, true)?;
@@ -847,6 +921,8 @@ mod tests {
         fs::write(home.join("schedules/job.json"), b"{}").unwrap();
 
         let sid = "33333333-3333-3333-3333-333333333333";
+        let sid_del = "44444444-4444-4444-4444-444444444444";
+        let sid_new = "55555555-5555-5555-5555-555555555555";
         let mgr = SessionManager::with_root(&bucket);
         let lease = mgr.acquire_lease(sid).unwrap();
         let mut meta = SessionMeta::new(sid, "/repo", 100);
@@ -870,9 +946,14 @@ mod tests {
         .unwrap();
         drop(lease);
 
+        let lease_del = mgr.acquire_lease(sid_del).unwrap();
+        let meta_del = SessionMeta::new(sid_del, "/repo", 90);
+        mgr.write_meta(&meta_del).unwrap();
+        drop(lease_del);
+
         let marker = execute_legacy_to_sqlite_migration(home).unwrap();
         assert!(marker.done);
-        assert_eq!(marker.source_sessions, 1);
+        assert_eq!(marker.source_sessions, 2);
         assert_eq!(marker.shard_count, DEFAULT_SHARD_COUNT);
         assert!(marker.archive_file.is_some());
         assert!(!home.join("sessions").exists());
@@ -880,20 +961,70 @@ mod tests {
         assert!(home.join("schedules/job.json").exists());
         assert_eq!(active_storage_engine_mode(home), StorageEngineMode::Sqlite);
 
-        // Live SessionManager read/write/rename/list/catalog operations work directly on SQLite
+        // Live SessionManager read/write/rename/delete/FTS/catalog operations work on SQLite
         // without recreating `sessions/`.
         let scan = SessionManager::scan_catalog(&home.join("sessions"));
-        assert_eq!(scan.entries.len(), 1);
-        assert_eq!(scan.entries[0].name, "Live SQLite Session");
-        assert_eq!(scan.entries[0].preferred_model.as_deref(), Some("gpt-5"));
+        assert_eq!(scan.entries.len(), 2);
         let live_mgr = SessionManager::with_root(&bucket);
-        assert_eq!(live_mgr.list().len(), 1);
+        assert_eq!(live_mgr.list().len(), 2);
         assert_eq!(live_mgr.read_meta(sid).unwrap().name, "Live SQLite Session");
         let loaded_snap = live_mgr.load_snapshot(sid).unwrap();
         assert_eq!(loaded_snap.messages[0].images[0].data, png_b64);
         assert!(live_mgr.read_presentation(sid).is_ok());
         live_mgr.rename(sid, "Renamed In SQLite").unwrap();
         assert_eq!(live_mgr.read_meta(sid).unwrap().name, "Renamed In SQLite");
+
+        let del_lease = live_mgr.acquire_lease(sid_del).unwrap();
+        live_mgr.delete(&del_lease).unwrap();
+        drop(del_lease);
+        assert_eq!(live_mgr.list().len(), 1);
+
+        // Create a brand-new session while running on SQLite and verify live FTS5 indexing.
+        let new_lease = live_mgr.acquire_lease(sid_new).unwrap();
+        let mut meta_new = SessionMeta::new(sid_new, "/repo", 200);
+        meta_new.name = "Created On SQLite".into();
+        live_mgr.write_meta(&meta_new).unwrap();
+        live_mgr.write_presentation(sid_new, &pres).unwrap();
+        let mut msg_new = jeikcode_kernel::message::Message::user("new msg");
+        msg_new.images.push(jeikcode_kernel::message::ImageContent::new(
+            "image/png",
+            &png_b64,
+        ));
+        live_mgr
+            .save_snapshot(
+                sid_new,
+                &jeikcode_kernel::message::SessionSnapshot::new(vec![msg_new]),
+            )
+            .unwrap();
+        let rec = super::super::display::DisplayRecord {
+            id: Some("live-m1".into()),
+            session_id: sid_new.into(),
+            turn_id: 1,
+            role: "user".into(),
+            content: "hello sqlite_live_needle_987".into(),
+            created_at: Some(200),
+            ..super::super::display::DisplayRecord::default()
+        };
+        let mut rec_bytes = serde_json::to_vec(&rec).unwrap();
+        rec_bytes.push(b'\n');
+        live_mgr
+            .write_bytes_atomic(
+                &live_mgr.display_path(sid_new).unwrap(),
+                &rec_bytes,
+                "display log",
+                1024 * 1024,
+            )
+            .unwrap();
+        drop(new_lease);
+
+        let store = SqliteSessionStore::open_shared(&home.join("data")).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let hits = store
+            .search_timeline_parallel("sqlite_live_needle_987", 10, &cancel)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, sid_new);
+        drop(store);
         assert!(!home.join("sessions").exists());
 
         // Long filename (>100 chars) round-trips cleanly via GNU LongLink header.
@@ -910,7 +1041,19 @@ mod tests {
 
         execute_rollback_to_legacy(home).unwrap();
         assert_eq!(active_storage_engine_mode(home), StorageEngineMode::Legacy);
-        assert!(bucket.join(format!("{sid}.meta")).exists());
+        let legacy_mgr = SessionManager::with_root(&bucket);
+        // Renamed pre-migration session retains its SQLite rename.
+        assert_eq!(legacy_mgr.read_meta(sid).unwrap().name, "Renamed In SQLite");
+        // Brand-new SQLite session is losslessly exported back into legacy files.
+        assert_eq!(legacy_mgr.read_meta(sid_new).unwrap().name, "Created On SQLite");
+        assert_eq!(
+            legacy_mgr.load_snapshot(sid_new).unwrap().messages[0].images[0].data,
+            png_b64
+        );
+        assert!(bucket.join(format!("{sid_new}.display.jsonl")).exists());
+        assert!(legacy_mgr.read_presentation(sid_new).is_ok());
+        // Session deleted while on SQLite does not resurrect on rollback.
+        assert!(!bucket.join(format!("{sid_del}.meta")).exists());
         assert!(read_pref(home).dismissed);
         assert!(home.join("desktop-settings.json").exists());
         assert!(home.join("schedules/job.json").exists());
