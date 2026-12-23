@@ -488,13 +488,25 @@ pub struct DisplayIndexRow {
 
 fn dehydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
     #[cfg(feature = "codeintel")]
-    if record
-        .images
-        .iter()
-        .any(|img| !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:"))
-    {
-        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
-            blobs.dehydrate_display_images(&mut record.images);
+    if !record.images.is_empty() {
+        let needs = record
+            .images
+            .iter()
+            .any(|img| !img.missing && !img.data.is_empty() && !img.data.starts_with("blob:"));
+        let has_blob = record.images.iter().any(|img| img.data.starts_with("blob:"));
+        if needs || has_blob {
+            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
+                if needs {
+                    blobs.dehydrate_display_images(&mut record.images);
+                }
+                if !record.session_id.is_empty() {
+                    blobs.record_image_refs_from_display(
+                        "session",
+                        &record.session_id,
+                        &record.images,
+                    );
+                }
+            }
         }
     }
     #[cfg(not(feature = "codeintel"))]

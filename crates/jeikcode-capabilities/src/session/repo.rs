@@ -194,6 +194,16 @@ impl SessionRepo for SessionManager {
     }
 
     fn telemetry_revision(&self, id: &str) -> RevisionToken {
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+            if let Some((updated_at_ms, rev)) = db.session_telemetry_revision(id) {
+                return RevisionToken {
+                    size_bytes: rev,
+                    mtime_ms: updated_at_ms,
+                    mtime_ns: u128::from(updated_at_ms) * 1_000_000 + u128::from(rev),
+                };
+            }
+        }
         self.telemetry_path(id)
             .ok()
             .and_then(|p| RevisionToken::from_path(&p))
@@ -213,6 +223,12 @@ impl SessionRepo for SessionManager {
         .flatten()
         {
             fold_freshness(&path, &mut stamp);
+        }
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+            if let Some((updated_at_ms, _rev)) = db.session_telemetry_revision(id) {
+                stamp.mtime_ms = stamp.mtime_ms.max(updated_at_ms);
+            }
         }
         stamp
     }

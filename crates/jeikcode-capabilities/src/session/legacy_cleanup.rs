@@ -18,10 +18,13 @@ use super::manager::{strip_session_suffix, SESSION_SIDECAR_SPECS};
 
 /// Bump whenever new retired entries or sweep rules are added so already-upgraded
 /// installs run the updated cleanup pass automatically on their next launch.
-pub const LEGACY_CLEANUP_SCHEMA_VERSION: u32 = 1;
+pub const LEGACY_CLEANUP_SCHEMA_VERSION: u32 = 2;
 
 const STATE_REL_PATH: &str = "cache/legacy-cleanup-state.json";
 const ORPHAN_GRACE: Duration = Duration::from_secs(24 * 3600);
+const STALE_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+const NOTIFICATION_BODY_TTL: Duration = Duration::from_secs(60 * 24 * 3600);
+const STAGED_DOWNLOAD_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 const STARTUP_DELAY: Duration = Duration::from_secs(5);
 
 static CLEANUP_SPAWNED: AtomicBool = AtomicBool::new(false);
@@ -78,7 +81,12 @@ pub const RETIRED_HOME_ENTRIES: &[RetiredEntry] = &[
         min_age: Duration::ZERO,
     },
     RetiredEntry {
-        rel_path: "cache/models-dev.lock",
+        rel_path: "config_teachs.md",
+        kind: RetiredKind::File,
+        min_age: Duration::ZERO,
+    },
+    RetiredEntry {
+        rel_path: "cli-install.json",
         kind: RetiredKind::File,
         min_age: Duration::ZERO,
     },
@@ -245,7 +253,7 @@ fn strip_orphan_sidecar_or_lock(name: &str) -> Option<&str> {
     }
     if SESSION_SIDECAR_SPECS
         .iter()
-        .any(|spec| name.ends_with(spec.suffix))
+        .any(|spec| spec.suffix != ".request.json" && name.ends_with(spec.suffix))
     {
         return strip_session_suffix(name).map(|(id, _)| id);
     }
@@ -309,6 +317,21 @@ fn sweep_sessions_dir(
     };
     for bucket in buckets.flatten() {
         let bucket_path = bucket.path();
+        if bucket_path.is_file() {
+            let name = bucket.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".catalog-index.tmp-") || name.ends_with(".tmp") {
+                if let Ok(meta) = bucket.metadata() {
+                    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    if is_older_than(modified, now, grace)
+                        && remove_file_counted(&bucket_path, report)
+                    {
+                        report.stale_tmp_removed = report.stale_tmp_removed.saturating_add(1);
+                    }
+                }
+            }
+            continue;
+        }
         if !bucket_path.is_dir() {
             continue;
         }
@@ -344,18 +367,28 @@ fn sweep_sessions_dir(
                     for art in art_rd.flatten() {
                         let art_name = art.file_name();
                         let art_name = art_name.to_string_lossy();
-                        if !art_name.ends_with(".tmp") {
+                        if art_name.ends_with(".pin") {
                             continue;
                         }
                         let Ok(ameta) = art.metadata() else {
                             continue;
                         };
+                        if !ameta.is_file() {
+                            continue;
+                        }
                         let modified = ameta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        if ameta.is_file()
-                            && is_older_than(modified, now, grace)
-                            && remove_file_counted(&art.path(), report)
-                        {
-                            report.stale_tmp_removed = report.stale_tmp_removed.saturating_add(1);
+                        if art_name.ends_with(".tmp") {
+                            if is_older_than(modified, now, grace)
+                                && remove_file_counted(&art.path(), report)
+                            {
+                                report.stale_tmp_removed =
+                                    report.stale_tmp_removed.saturating_add(1);
+                            }
+                            continue;
+                        }
+                        let pin_path = path.join(format!("{art_name}.pin"));
+                        if !pin_path.exists() && is_older_than(modified, now, STALE_CACHE_TTL) {
+                            let _ = remove_file_counted(&art.path(), report);
                         }
                     }
                 }
@@ -510,6 +543,94 @@ pub fn run_post_upgrade_cleanup_if_due(
     Some(report)
 }
 
+fn sweep_aged_files_in_dir(
+    dir: &Path,
+    now: SystemTime,
+    max_age: Duration,
+    report: &mut LegacyCleanupReport,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if meta.is_file() {
+            if is_older_than(modified, now, max_age) {
+                let _ = remove_file_counted(&path, report);
+            }
+        } else if meta.is_dir() {
+            if let Some((files, bytes)) = dir_stats_and_age_ok(&path, now, max_age) {
+                if fs::remove_dir_all(&path).is_ok() {
+                    report.removed_files = report.removed_files.saturating_add(files);
+                    report.freed_bytes = report.freed_bytes.saturating_add(bytes);
+                } else {
+                    report.skipped_locked = report.skipped_locked.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn sweep_partials_and_queues(
+    home: &Path,
+    now: SystemTime,
+    grace: Duration,
+    report: &mut LegacyCleanupReport,
+) {
+    if let Ok(entries) = fs::read_dir(home.join("session-partials")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().ends_with(".tmp") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if meta.is_file()
+                    && is_older_than(modified, now, grace)
+                    && remove_file_counted(&entry.path(), report)
+                {
+                    report.stale_tmp_removed = report.stale_tmp_removed.saturating_add(1);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(home.join("state").join("queues")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if !is_older_than(modified, now, grace) {
+                continue;
+            }
+            if name_str.ends_with(".tmp") {
+                if remove_file_counted(&path, report) {
+                    report.stale_tmp_removed = report.stale_tmp_removed.saturating_add(1);
+                }
+            } else if name_str.ends_with(".json") && !name_str.ends_with(".claimed.json") {
+                let is_empty_queue = fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|val| val.get("items").and_then(|i| i.as_array()).map(Vec::is_empty))
+                    .unwrap_or(false);
+                if is_empty_queue {
+                    let _ = remove_file_counted(&path, report);
+                }
+            }
+        }
+    }
+}
+
 /// Execute the cleanup sweep immediately with an explicit orphan/temp grace window.
 pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupReport {
     let now = SystemTime::now();
@@ -524,6 +645,26 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
         &mut report,
     );
     sweep_stale_blob_tmp(&home.join("data").join("blobs"), now, grace, &mut report);
+    sweep_partials_and_queues(home, now, grace, &mut report);
+    sweep_aged_files_in_dir(&home.join("session-compat"), now, STALE_CACHE_TTL, &mut report);
+    sweep_aged_files_in_dir(
+        &home.join("eval").join("bundles"),
+        now,
+        STALE_CACHE_TTL,
+        &mut report,
+    );
+    sweep_aged_files_in_dir(&home.join("image-cache"), now, STALE_CACHE_TTL, &mut report);
+    sweep_aged_files_in_dir(&home.join(".legacy"), now, STALE_CACHE_TTL, &mut report);
+    sweep_aged_files_in_dir(
+        &home.join("notifications").join("bodies"),
+        now,
+        NOTIFICATION_BODY_TTL,
+        &mut report,
+    );
+    let staged = home.join("staged");
+    if staged.is_dir() && dir_stats_and_age_ok(&staged, now, STAGED_DOWNLOAD_TTL).is_some() {
+        sweep_aged_files_in_dir(&staged, now, STAGED_DOWNLOAD_TTL, &mut report);
+    }
     report
 }
 
@@ -597,8 +738,26 @@ mod tests {
         fs::write(&stale_tmp, b"tmp").unwrap();
         set_age(&stale_tmp, old);
 
-        // Retired top-level files & dirs
+        // Retired top-level files & dirs (keep active cache/models-dev.lock and draft .request.json)
         fs::write(home.join("builtin-tools.txt"), b"old").unwrap();
+        fs::write(home.join("config_teachs.md"), b"old").unwrap();
+        fs::create_dir_all(home.join("cache")).unwrap();
+        fs::write(home.join("cache/models-dev.lock"), b"").unwrap();
+        let draft_id = "44444444-4444-4444-4444-444444444444";
+        let draft_req = bucket.join(format!("{draft_id}.request.json"));
+        fs::write(&draft_req, b"{}").unwrap();
+        set_age(&draft_req, old);
+        let stale_catalog_tmp = home.join("sessions/.catalog-index.tmp-9999");
+        fs::write(&stale_catalog_tmp, b"tmp").unwrap();
+        set_age(&stale_catalog_tmp, old);
+        fs::create_dir_all(home.join("session-partials")).unwrap();
+        let stale_part_tmp = home.join("session-partials/.abc.partial.json.1.0.tmp");
+        fs::write(&stale_part_tmp, b"tmp").unwrap();
+        set_age(&stale_part_tmp, old);
+        fs::create_dir_all(home.join("state/queues")).unwrap();
+        let empty_queue = home.join("state/queues/q1.json");
+        fs::write(&empty_queue, br#"{"revision":3,"items":[]}"#).unwrap();
+        set_age(&empty_queue, old);
         fs::create_dir_all(home.join("logs")).unwrap();
         fs::write(home.join("logs/atomcode.log"), b"log").unwrap();
         fs::create_dir_all(home.join("backups")).unwrap();
@@ -616,23 +775,29 @@ mod tests {
         set_age(&orphan_in, old);
 
         let report = run_post_upgrade_cleanup_if_due(home, "7.8.0").expect("due on first run");
-        assert!(report.retired_removed >= 3);
+        assert!(report.retired_removed >= 4);
         assert_eq!(report.bashkw_removed, 1);
         assert_eq!(report.orphan_sidecars_removed, 2);
-        assert_eq!(report.stale_tmp_removed, 1);
+        assert_eq!(report.stale_tmp_removed, 3);
         assert_eq!(report.empty_artifact_dirs_removed, 1);
         assert_eq!(report.session_inputs_removed, 2);
 
         // Live & protected survived
         assert!(home.join("config.toml").exists());
+        assert!(home.join("cache/models-dev.lock").exists());
         assert!(home.join("assets/icon.png").exists());
         assert!(home.join("data/keep.txt").exists());
         assert!(bucket.join(format!("{live_id}.meta")).exists());
         assert!(bucket.join(format!("{live_id}.meta.lock")).exists());
         assert!(fresh_orphan.exists());
+        assert!(draft_req.exists());
 
         // Retired & old orphans removed
         assert!(!home.join("builtin-tools.txt").exists());
+        assert!(!home.join("config_teachs.md").exists());
+        assert!(!stale_catalog_tmp.exists());
+        assert!(!stale_part_tmp.exists());
+        assert!(!empty_queue.exists());
         assert!(!home.join("logs/atomcode.log").exists());
         assert!(!home.join("backups").exists());
         assert!(!bucket.join(format!("{live_id}.bashkw.json")).exists());

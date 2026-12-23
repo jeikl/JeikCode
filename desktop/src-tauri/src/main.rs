@@ -1937,7 +1937,7 @@ fn start_webui(
             "{{\n  \"host\": \"{}\",\n  \"port\": {probe_port},\n  \"token\": \"{}\"\n}}\n",
             launch.host, launch.token
         );
-        let _ = std::fs::write(dir.join("webui-listen.json"), body);
+        write_webui_listen_atomic(&dir, &body);
     }
     Ok((url, child, eof_rx, launch))
 }
@@ -2229,7 +2229,7 @@ fn supervise_webui(
                             launch.host,
                             launch.token
                         );
-                        let _ = std::fs::write(dir.join("webui-listen.json"), body);
+                        write_webui_listen_atomic(&dir, &body);
                     }
                     if let Some(slot) = app.try_state::<ChildSlot>() {
                         *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
@@ -2437,6 +2437,33 @@ fn health_ready(port: u16) -> bool {
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
+fn write_webui_listen_atomic(dir: &Path, body: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("webui-listen.json");
+    let tmp = dir.join(format!(".webui-listen.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        use std::io::Write as _;
+        file.write_all(body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.sync_data()
+    })();
+    if write_res.is_ok() {
+        #[cfg(windows)]
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
+        }
+        #[cfg(not(windows))]
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
 fn mint_desktop_token(host: &str, port: u16) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2444,10 +2471,9 @@ fn mint_desktop_token(host: &str, port: u16) -> String {
         .unwrap_or(0);
     let token = format!("sk-{:x}-{:x}", std::process::id(), nanos);
     let dir = jeikcode_dir();
-    let _ = std::fs::create_dir_all(&dir);
     let body =
         format!("{{\n  \"host\": \"{host}\",\n  \"port\": {port},\n  \"token\": \"{token}\"\n}}\n");
-    let _ = std::fs::write(dir.join("webui-listen.json"), body);
+    write_webui_listen_atomic(&dir, &body);
     token
 }
 

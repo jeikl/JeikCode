@@ -4953,10 +4953,15 @@ fn write_crash_log(info: &std::panic::PanicHookInfo<'_>) {
     // process writes, rather than being silently discarded.
     let dir = jeikcode_config::config::Config::config_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
+    let panic_path = dir.join("panic.log");
+    // Cap panic.log at 2 MiB with one `.old` backup so repeated crashes cannot grow unboundedly.
+    if std::fs::metadata(&panic_path).is_ok_and(|m| m.len() >= 2 * 1024 * 1024) {
+        let _ = std::fs::rename(&panic_path, dir.join("panic.log.old"));
+    }
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("panic.log"))
+        .open(&panic_path)
     else {
         return;
     };

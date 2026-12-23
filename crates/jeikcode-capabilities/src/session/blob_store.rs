@@ -43,8 +43,10 @@ const DELTA_COMPRESS_THRESHOLD: usize = 256;
 /// Avoid write amplification on hot repeated blob reads by only refreshing `last_access_ms`
 /// when the stored timestamp is at least 60 seconds old.
 const ACCESS_TOUCH_DEBOUNCE_MS: i64 = 60_000;
-/// Trigger a cooperative background LRU/TTL pass every 128 newly written blobs.
+/// Trigger a cooperative background LRU/TTL pass every 128 newly written blobs
+/// OR when at least 24 hours have passed since the persisted `last_prune_ms`.
 const PRUNE_EVERY_NEW_BLOBS: u64 = 128;
+pub const DEFAULT_BLOBS_PRUNE_INTERVAL_MS: u64 = 24 * 3600 * 1000;
 
 /// Default global blob pool limits (5 GiB, 20,000 unpinned blobs, 30-day TTL).
 pub const DEFAULT_BLOBS_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -265,8 +267,25 @@ impl GlobalBlobStore {
                      last_access_ms INTEGER NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS idx_blobs_lru
-                     ON blobs_meta(pinned, last_access_ms);
-                 PRAGMA user_version = 1;",
+                     ON blobs_meta(pinned, last_access_ms);",
+            )
+            .map_err(io_err_from_sqlite)?;
+        }
+        if version < 2 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS blob_refs (
+                     sha256     TEXT NOT NULL,
+                     owner_kind TEXT NOT NULL,
+                     owner_id   TEXT NOT NULL,
+                     PRIMARY KEY (sha256, owner_kind, owner_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_blob_refs_owner
+                     ON blob_refs(owner_kind, owner_id);
+                 CREATE TABLE IF NOT EXISTS blobs_gc_meta (
+                     key   TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 2;",
             )
             .map_err(io_err_from_sqlite)?;
         }
@@ -616,6 +635,207 @@ impl GlobalBlobStore {
         }
     }
 
+    /// Record durable owner references for `blob:<sha256>` digests so deleting the owner
+    /// or expiring its row can safely unpin unreferenced images without touching shared blobs.
+    pub fn record_refs(&self, owner_kind: &str, owner_id: &str, shas: &[String]) {
+        if owner_kind.is_empty() || owner_id.is_empty() || shas.is_empty() {
+            return;
+        }
+        let Ok(mut conn) = self.conn.lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        for sha in shas {
+            if is_valid_sha256(sha) {
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO blob_refs (sha256, owner_kind, owner_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![sha, owner_kind, owner_id],
+                );
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    pub fn record_image_refs_from_messages(
+        &self,
+        owner_kind: &str,
+        owner_id: &str,
+        messages: &[Message],
+    ) {
+        let mut shas = Vec::new();
+        for msg in messages {
+            for img in &msg.images {
+                if let Some(sha) = img.data.strip_prefix(IMAGE_BLOB_REF_PREFIX) {
+                    shas.push(sha.to_string());
+                }
+            }
+        }
+        self.record_refs(owner_kind, owner_id, &shas);
+    }
+
+    pub fn record_image_refs_from_contents(
+        &self,
+        owner_kind: &str,
+        owner_id: &str,
+        images: &[ImageContent],
+    ) {
+        let shas: Vec<String> = images
+            .iter()
+            .filter_map(|img| img.data.strip_prefix(IMAGE_BLOB_REF_PREFIX))
+            .map(str::to_string)
+            .collect();
+        self.record_refs(owner_kind, owner_id, &shas);
+    }
+
+    pub fn record_image_refs_from_display(
+        &self,
+        owner_kind: &str,
+        owner_id: &str,
+        images: &[DisplayImage],
+    ) {
+        let shas: Vec<String> = images
+            .iter()
+            .filter_map(|img| img.data.strip_prefix(IMAGE_BLOB_REF_PREFIX))
+            .map(str::to_string)
+            .collect();
+        self.record_refs(owner_kind, owner_id, &shas);
+    }
+
+    /// Release all refs held by `(owner_kind, owner_id)` and unpin any blob whose ref count
+    /// drops to zero. Legacy pinned blobs without `blob_refs` rows are never affected.
+    pub fn release_owner_refs(&self, owner_kind: &str, owner_id: &str) -> io::Result<usize> {
+        self.release_refs_where(owner_kind, owner_id, false)
+    }
+
+    /// Release all refs held by `(owner_kind, owner_id_prefix*)` (e.g. `eval_delta` rows
+    /// owned by a deleted session).
+    pub fn release_owner_prefix_refs(
+        &self,
+        owner_kind: &str,
+        owner_id_prefix: &str,
+    ) -> io::Result<usize> {
+        self.release_refs_where(owner_kind, owner_id_prefix, true)
+    }
+
+    pub fn release_session_refs(&self, session_id: &str) {
+        let _ = self.release_owner_refs("session", session_id);
+        let _ = self.release_owner_prefix_refs("eval_delta", &format!("{session_id}:"));
+    }
+
+    fn release_refs_where(
+        &self,
+        owner_kind: &str,
+        owner_key: &str,
+        is_prefix: bool,
+    ) -> io::Result<usize> {
+        if owner_kind.is_empty() || owner_key.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io_err_from_sqlite)?;
+        let escaped_prefix = owner_key
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped_prefix}%");
+        let shas: Vec<String> = {
+            let sql = if is_prefix {
+                "SELECT DISTINCT sha256 FROM blob_refs
+                 WHERE owner_kind = ?1 AND owner_id LIKE ?2 ESCAPE '\\'"
+            } else {
+                "SELECT DISTINCT sha256 FROM blob_refs
+                 WHERE owner_kind = ?1 AND owner_id = ?2"
+            };
+            let key_arg = if is_prefix {
+                pattern.as_str()
+            } else {
+                owner_key
+            };
+            let mut stmt = tx.prepare(sql).map_err(io_err_from_sqlite)?;
+            let rows = stmt
+                .query_map(params![owner_kind, key_arg], |row| row.get::<_, String>(0))
+                .map_err(io_err_from_sqlite)?;
+            rows.flatten().collect()
+        };
+        if shas.is_empty() {
+            return Ok(0);
+        }
+        let del_sql = if is_prefix {
+            "DELETE FROM blob_refs WHERE owner_kind = ?1 AND owner_id LIKE ?2 ESCAPE '\\'"
+        } else {
+            "DELETE FROM blob_refs WHERE owner_kind = ?1 AND owner_id = ?2"
+        };
+        let key_arg = if is_prefix {
+            pattern.as_str()
+        } else {
+            owner_key
+        };
+        tx.execute(del_sql, params![owner_kind, key_arg])
+            .map_err(io_err_from_sqlite)?;
+        let mut unpinned = 0usize;
+        for sha in &shas {
+            let changed = tx
+                .execute(
+                    "UPDATE blobs_meta
+                     SET pinned = 0
+                     WHERE sha256 = ?1
+                       AND pinned = 1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM blob_refs WHERE sha256 = ?1
+                       )",
+                    params![sha],
+                )
+                .map_err(io_err_from_sqlite)?;
+            unpinned = unpinned.saturating_add(changed);
+        }
+        tx.commit().map_err(io_err_from_sqlite)?;
+        Ok(unpinned)
+    }
+
+    /// Run `prune_lru` when persisted `last_prune_ms` is older than `min_interval_ms`
+    /// (survives frequent process restarts unlike the in-memory new-blob counter).
+    pub fn prune_lru_if_due(&self, min_interval_ms: u64) -> io::Result<Option<(usize, u64)>> {
+        let now = now_ms().max(0);
+        let due = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let last = conn
+                .query_row(
+                    "SELECT value FROM blobs_gc_meta WHERE key = 'last_prune_ms'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            now.saturating_sub(last) >= i64::try_from(min_interval_ms).unwrap_or(i64::MAX)
+        };
+        if !due {
+            return Ok(None);
+        }
+        let outcome = self.prune_lru(
+            DEFAULT_BLOBS_MAX_BYTES,
+            DEFAULT_BLOBS_MAX_FILES,
+            DEFAULT_BLOBS_MAX_AGE_MS,
+        )?;
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io_err_from_sqlite)?;
+        tx.execute(
+            "INSERT INTO blobs_gc_meta (key, value) VALUES ('last_prune_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now.to_string()],
+        )
+        .map_err(io_err_from_sqlite)?;
+        tx.commit().map_err(io_err_from_sqlite)?;
+        Ok(Some(outcome))
+    }
+
     /// Evict expired or excess unpinned blobs using the SQLite `idx_blobs_lru` index.
     ///
     /// Returns `(removed_count, freed_stored_bytes)`.
@@ -932,5 +1152,52 @@ mod tests {
             .join(&expected_sha[..2])
             .join(&expected_sha)
             .exists());
+    }
+
+    #[test]
+    fn blob_refs_keep_shared_blob_pinned_until_last_owner_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GlobalBlobStore::open(dir.path().join("blobs")).unwrap();
+
+        let shared_sha = store
+            .put_typed_pinned(b"shared-image", BlobKind::Image, Some("image/png"), true)
+            .unwrap();
+        let legacy_sha = store
+            .put_typed_pinned(b"legacy-image", BlobKind::Image, Some("image/png"), true)
+            .unwrap();
+        let underscore_sha = store
+            .put_typed_pinned(b"wild-image", BlobKind::Image, Some("image/png"), true)
+            .unwrap();
+
+        // Owner IDs include `_` to verify SQLite LIKE escaping prevents cross-session matches.
+        store.record_refs("session", "git_pr_1", std::slice::from_ref(&shared_sha));
+        store.record_refs("eval_delta", "git_pr_1:7", std::slice::from_ref(&shared_sha));
+        store.record_refs("session", "gitXprY1", std::slice::from_ref(&shared_sha));
+        store.record_refs("eval_delta", "gitXprY1:7", std::slice::from_ref(&underscore_sha));
+
+        let is_pinned = |sha: &str| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT pinned FROM blobs_meta WHERE sha256 = ?1",
+                params![sha],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        store.release_session_refs("git_pr_1");
+        assert_eq!(is_pinned(&shared_sha), 1);
+        assert_eq!(is_pinned(&underscore_sha), 1);
+        assert_eq!(is_pinned(&legacy_sha), 1);
+
+        store.release_session_refs("gitXprY1");
+        assert_eq!(is_pinned(&shared_sha), 0);
+        assert_eq!(is_pinned(&underscore_sha), 0);
+        // Legacy pinned blob without any `blob_refs` row stays pinned.
+        assert_eq!(is_pinned(&legacy_sha), 1);
+
+        // `prune_lru_if_due` runs once and persists `last_prune_ms`.
+        assert!(store.prune_lru_if_due(DEFAULT_BLOBS_PRUNE_INTERVAL_MS).unwrap().is_some());
+        assert!(store.prune_lru_if_due(DEFAULT_BLOBS_PRUNE_INTERVAL_MS).unwrap().is_none());
     }
 }

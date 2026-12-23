@@ -156,6 +156,15 @@ pub fn invalidate_precompute_sidecar_if_stale_at(
     );
     let _ = std::fs::remove_file(precompact_path);
     if let (Some(dir), Some(aid)) = (archive_dir, sidecar.artifact_id.as_deref()) {
+        #[cfg(all(feature = "session", feature = "codeintel"))]
+        let store = match dir.parent() {
+            Some(sessions_root) => ArtifactStore::new_global(
+                dir.to_path_buf(),
+                crate::session::default_blobs_dir_for(sessions_root),
+            ),
+            None => ArtifactStore::new(dir.to_path_buf()),
+        };
+        #[cfg(not(all(feature = "session", feature = "codeintel")))]
         let store = ArtifactStore::new(dir.to_path_buf());
         let _ = store.unpin(aid);
     }

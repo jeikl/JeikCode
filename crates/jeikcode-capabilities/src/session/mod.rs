@@ -58,7 +58,7 @@ pub use blob_store::{
     data_dir_for_sessions_root, default_blobs_dir_for, default_blobs_dir_for_inputs_root,
     default_telemetry_db_path_for, is_valid_sha256, sha256_hex, BlobKind, GlobalBlobStore,
     DEFAULT_BLOBS_MAX_AGE_MS, DEFAULT_BLOBS_MAX_BYTES, DEFAULT_BLOBS_MAX_FILES,
-    IMAGE_BLOB_REF_PREFIX, MISSING_IMAGE_PNG_BASE64,
+    DEFAULT_BLOBS_PRUNE_INTERVAL_MS, IMAGE_BLOB_REF_PREFIX, MISSING_IMAGE_PNG_BASE64,
 };
 pub use context::SessionContextHook;
 pub use display::{

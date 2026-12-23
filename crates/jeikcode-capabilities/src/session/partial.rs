@@ -117,6 +117,37 @@ pub fn save_global(partial: &PartialStream) -> std::io::Result<()> {
     save(&global_root(), partial)
 }
 
+fn matching_tmp_files(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let legacy_tmp = path.with_extension("json.tmp");
+    if legacy_tmp.exists() {
+        out.push(legacy_tmp);
+    }
+    let Some(parent) = path.parent() else {
+        return out;
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return out;
+    };
+    let prefix = format!(".{file_name}.");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && name.ends_with(".tmp") {
+                out.push(entry.path());
+            }
+        }
+    }
+    out
+}
+
+fn remove_matching_tmp_files(path: &Path) {
+    for tmp in matching_tmp_files(path) {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
 pub fn load(root: &Path, session_id: &str) -> Option<PartialStream> {
     validate_id(session_id).ok()?;
     let path = path_for(root, session_id);
@@ -125,11 +156,18 @@ pub fn load(root: &Path, session_id: &str) -> Option<PartialStream> {
             return Some(partial);
         }
     }
-    // A hard kill between remove(old) and rename(tmp,new) on Windows leaves the
-    // valid checkpoint in `.json.tmp`. Recover it instead of dropping the answer.
-    let tmp = path.with_extension("json.tmp");
-    let bytes = std::fs::read(tmp).ok()?;
-    serde_json::from_slice::<PartialStream>(&bytes).ok()
+    // Recover from the newest atomic temp file left by a hard kill mid-rename
+    // (supports both legacy `.json.tmp` and unique `.{name}.{pid}.{seq}.tmp`).
+    let mut tmps = matching_tmp_files(&path);
+    tmps.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    for tmp in tmps.into_iter().rev() {
+        if let Ok(bytes) = std::fs::read(&tmp) {
+            if let Ok(partial) = serde_json::from_slice::<PartialStream>(&bytes) {
+                return Some(partial);
+            }
+        }
+    }
+    None
 }
 
 pub fn load_global(session_id: &str) -> Option<PartialStream> {
@@ -171,7 +209,7 @@ pub fn clear_archived_global(session_id: &str) {
         return;
     }
     let path = archived_path_for(&global_root(), session_id);
-    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    remove_matching_tmp_files(&path);
     let _ = std::fs::remove_file(path);
 }
 
@@ -180,7 +218,7 @@ pub fn clear(root: &Path, session_id: &str) {
         return;
     }
     let path = path_for(root, session_id);
-    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    remove_matching_tmp_files(&path);
     let _ = std::fs::remove_file(path);
 }
 

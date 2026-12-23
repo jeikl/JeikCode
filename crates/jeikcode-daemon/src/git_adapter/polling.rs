@@ -63,10 +63,7 @@ pub struct GitPollStateStore {
 }
 
 fn poll_state_file_path() -> PathBuf {
-    let root = jeikcode_capabilities::session::SessionManager::sessions_root();
-    root.parent()
-        .map(|dir| dir.join("git-poll-state.json"))
-        .unwrap_or_else(|| PathBuf::from("git-poll-state.json"))
+    jeikcode_config::Config::config_dir().join("git-poll-state.json")
 }
 
 static POLL_STATE_CACHE: OnceLock<Mutex<GitPollStateStore>> = OnceLock::new();
@@ -92,9 +89,21 @@ fn save_poll_state_to_disk(store: &GitPollStateStore) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(store) {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_file_name(format!(".git-poll-state.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+            #[cfg(windows)]
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&path);
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            #[cfg(not(windows))]
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

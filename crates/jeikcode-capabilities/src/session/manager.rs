@@ -1833,6 +1833,7 @@ impl SessionManager {
             if let std::borrow::Cow::Owned(msgs) = dehydrated {
                 stored_snap.messages = msgs;
             }
+            blobs.record_image_refs_from_messages("session", id, &stored_snap.messages);
         }
         let checkpoint = InflightSnapshot {
             version: INFLIGHT_SNAPSHOT_VERSION,
@@ -1961,6 +1962,7 @@ impl SessionManager {
                 if let std::borrow::Cow::Owned(msgs) = dehydrated {
                     checkpoint.snapshot.messages = msgs;
                 }
+                blobs.record_image_refs_from_messages("session", id, &checkpoint.snapshot.messages);
             }
             let bytes = serialize_bounded(&checkpoint, "inflight snapshot", MAX_SNAPSHOT_BYTES)?;
             atomic_write(&self.inflight_path(id)?, &bytes)?;
@@ -2159,6 +2161,11 @@ impl SessionManager {
                     cloned.messages = msgs;
                     owned_snap = Some(cloned);
                 }
+                let slice = owned_snap
+                    .as_ref()
+                    .map(|s| s.messages.as_slice())
+                    .unwrap_or(&snap.messages);
+                blobs.record_image_refs_from_messages("session", id, slice);
             }
             serialize_bounded(
                 owned_snap.as_ref().unwrap_or(snap),
@@ -4119,6 +4126,15 @@ impl SessionManager {
                     .record_subtraction(freed);
             }
         }
+        #[cfg(feature = "codeintel")]
+        {
+            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
+                db.delete_session(id);
+            }
+            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+                blobs.release_session_refs(id);
+            }
+        }
         crate::tools::purge_todo_board(id);
         invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
@@ -4323,8 +4339,10 @@ fn load_disk_catalog(sessions_root: &Path, sig: u64) -> Option<CatalogScan> {
 }
 
 fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
+    static CATALOG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = catalog_index_path(sessions_root);
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = CATALOG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".catalog-index.{}.{seq}.tmp", std::process::id()));
     let Ok(bytes) = serde_json::to_vec(&DiskCatalog {
         version: CATALOG_DISK_VERSION,
         sig,
@@ -4333,9 +4351,21 @@ fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
         return;
     };
     if fs::write(&tmp, bytes).is_ok() {
-        // Windows rename does not replace an existing file.
-        let _ = fs::remove_file(&path);
-        let _ = fs::rename(&tmp, &path);
+        #[cfg(windows)]
+        let rename_res = match fs::rename(&tmp, &path) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                fs::rename(&tmp, &path)
+            }
+        };
+        #[cfg(not(windows))]
+        let rename_res = fs::rename(&tmp, &path);
+        if rename_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 

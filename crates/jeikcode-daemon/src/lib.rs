@@ -12608,6 +12608,7 @@ pub(crate) fn append_display_images(
                     if let Ok(sha) =
                         store.put_typed_pinned(&raw, BlobKind::Image, Some(&img.media_type), true)
                     {
+                        store.record_refs("session", session_id, std::slice::from_ref(&sha));
                         img.data = format!("{IMAGE_BLOB_REF_PREFIX}{sha}");
                     }
                 }
@@ -13037,9 +13038,36 @@ fn sub_global_display_bytes(bytes: u64) {
     );
 }
 
+fn estimate_display_cache_bytes(
+    rev: jeikcode_capabilities::session::DisplayRevision,
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+) -> u64 {
+    let mut mem = rev.meta.size_bytes;
+    for rec in records {
+        mem = mem
+            .saturating_add(rec.content.len() as u64)
+            .saturating_add(rec.reasoning.as_deref().map_or(0, str::len) as u64)
+            .saturating_add(
+                rec.tool_calls
+                    .iter()
+                    .map(|tc| tc.name.len() + tc.arguments.len())
+                    .sum::<usize>() as u64,
+            )
+            .saturating_add(
+                rec.images
+                    .iter()
+                    .map(|img| img.data.len() + img.media_type.len())
+                    .sum::<usize>() as u64,
+            )
+            .saturating_add(128);
+    }
+    mem.max(rev.total_bytes())
+}
+
 struct DisplayLogCacheEntry {
     key: String,
     rev: jeikcode_capabilities::session::DisplayRevision,
+    mem_bytes: u64,
     meta: jeikcode_capabilities::session::DisplayMeta,
     records: Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 }
@@ -13079,11 +13107,14 @@ impl DisplayLogCache {
         Some((meta, records))
     }
 
-    fn insert(&mut self, entry: DisplayLogCacheEntry) {
+    fn insert(&mut self, mut entry: DisplayLogCacheEntry) {
+        if entry.mem_bytes == 0 {
+            entry.mem_bytes = estimate_display_cache_bytes(entry.rev, &entry.records);
+        }
         let key = entry.key.clone();
-        let bytes = entry.rev.total_bytes();
+        let bytes = entry.mem_bytes;
         if let Some(previous) = self.entries.remove(&key) {
-            let prev_bytes = previous.rev.total_bytes();
+            let prev_bytes = previous.mem_bytes;
             self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
             if self.track_global {
                 sub_global_display_bytes(prev_bytes);
@@ -13106,7 +13137,7 @@ impl DisplayLogCache {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
-                let evicted_bytes = evicted.rev.total_bytes();
+                let evicted_bytes = evicted.mem_bytes;
                 self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
                 if self.track_global {
                     sub_global_display_bytes(evicted_bytes);
@@ -13124,7 +13155,7 @@ impl DisplayLogCache {
             .collect();
         for key in keys {
             if let Some(removed) = self.entries.remove(&key) {
-                let removed_bytes = removed.rev.total_bytes();
+                let removed_bytes = removed.mem_bytes;
                 self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
                 if self.track_global {
                     sub_global_display_bytes(removed_bytes);
@@ -13193,13 +13224,8 @@ pub(crate) fn peek_display_cached(
     if rev.log.size_bytes > MAX_CACHED_DISPLAY_BYTES {
         return None;
     }
-    let guard = cache.lock().ok()?;
-    let entry = guard.entries.get(&key)?;
-    if entry.rev == rev {
-        Some((entry.meta.clone(), entry.records.clone()))
-    } else {
-        None
-    }
+    let mut guard = cache.lock().ok()?;
+    guard.get(&key, rev)
 }
 
 /// Read a complete display log with an opaque revision-guarded cache.
@@ -13242,10 +13268,12 @@ fn read_display_with_cache(
 
     let (meta, records) = manager.read_display_all(id).ok().flatten()?;
     let records = Arc::new(records);
+    let mem_bytes = estimate_display_cache_bytes(rev, &records);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(DisplayLogCacheEntry {
             key,
             rev,
+            mem_bytes,
             meta: meta.clone(),
             records: records.clone(),
         });
@@ -15040,6 +15068,12 @@ async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
         jeikcode_capabilities::session::inputs::clear_global(&sid_sidecars);
         jeikcode_capabilities::session::partial::clear_global(&sid_sidecars);
         jeikcode_capabilities::session::partial::clear_archived_global(&sid_sidecars);
+        if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+            db.delete_session(&sid_sidecars);
+        }
+        if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
+            blobs.release_session_refs(&sid_sidecars);
+        }
     })
     .await;
     let working_dir = state.project.read().await.working_dir.clone();
@@ -15771,6 +15805,13 @@ async fn purge_sidebar_project(
                 jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&sid);
                 jeikcode_capabilities::session::inputs::clear_global(&sid);
                 jeikcode_capabilities::session::partial::clear_global(&sid);
+                jeikcode_capabilities::session::partial::clear_archived_global(&sid);
+                if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                    db.delete_session(&sid);
+                }
+                if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
+                    blobs.release_session_refs(&sid);
+                }
                 let _ = jeikcode_capabilities::tools::task::cancel_subagents_for_session(&sid);
                 crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&sid);
                 let _ = jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&sid);
@@ -26937,7 +26978,9 @@ async fn persist_session_queue(session_id: &str) {
         .unwrap_or_default();
     let revision = queue_revision(session_id).await;
     if let Some(path) = session_queue_file_path(session_id) {
-        if let Ok(json_str) = serde_json::to_string_pretty(&QueueFile { revision, items }) {
+        if items.is_empty() {
+            let _ = tokio::fs::remove_file(&path).await;
+        } else if let Ok(json_str) = serde_json::to_string_pretty(&QueueFile { revision, items }) {
             write_queue_file_atomic(&path, &json_str).await;
         }
     }
@@ -32820,6 +32863,24 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         Config::config_dir(),
         env!("CARGO_PKG_VERSION"),
     );
+    // Explicitly start the legacy `.artifacts/` watchdog inside the Tokio runtime so
+    // pre-Stage-3 artifact dirs keep draining even though new writes go to `data/blobs/`.
+    let _ = jeikcode_capabilities::tools::artifact_watchdog::ArtifactWatchdog::global();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = spawn_blocking_isolated(|| {
+            if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
+                let _ = blobs.prune_lru_if_due(
+                    jeikcode_capabilities::session::DEFAULT_BLOBS_PRUNE_INTERVAL_MS,
+                );
+            }
+            if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                let _ =
+                    db.prune_older_than(jeikcode_capabilities::session::DEFAULT_TELEMETRY_TTL_MS);
+            }
+        })
+        .await;
+    });
     crate::session_host::spawn_tasks_changed_bridge();
 
     let ServerOpts {
@@ -41203,6 +41264,7 @@ mod v4_coverage_tests {
             cache.insert(DisplayLogCacheEntry {
                 key: format!("k-{index}"),
                 rev,
+                mem_bytes: 0,
                 meta: Default::default(),
                 records: std::sync::Arc::new(Vec::new()),
             });

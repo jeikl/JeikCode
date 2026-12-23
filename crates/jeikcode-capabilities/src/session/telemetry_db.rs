@@ -274,6 +274,20 @@ enum TelemetryWriteCmd {
         entity_kind: String,
         entity_id: String,
     },
+    DeleteSession {
+        seq: u64,
+        session_id: String,
+    },
+    MarkRewound {
+        seq: u64,
+        session_id: String,
+        from_turn_id: u64,
+    },
+    SetMeta {
+        seq: u64,
+        key: String,
+        value: String,
+    },
     Flush {
         ack: SyncSender<()>,
     },
@@ -294,7 +308,10 @@ impl TelemetryWriteCmd {
             | Self::SessionTelemetry { seq, .. }
             | Self::ProviderActivityUpsert { seq, .. }
             | Self::ProviderActivityRename { seq, .. }
-            | Self::ProviderActivityRemove { seq, .. } => Some(*seq),
+            | Self::ProviderActivityRemove { seq, .. }
+            | Self::DeleteSession { seq, .. }
+            | Self::MarkRewound { seq, .. }
+            | Self::SetMeta { seq, .. } => Some(*seq),
             Self::Flush { .. } | Self::Prune { .. } => None,
         }
     }
@@ -478,9 +495,16 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
                  wait_ms          INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_model_switches_session
-                 ON model_switches(session_id, id);
-
-             PRAGMA user_version = 1;",
+                 ON model_switches(session_id, id);",
+        )?;
+    }
+    if version < 2 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS telemetry_meta (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             PRAGMA user_version = 2;",
         )?;
     }
     tx.commit()?;
@@ -971,34 +995,113 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
             )?;
             Ok(())
         }
+        TelemetryWriteCmd::DeleteSession { session_id, .. } => {
+            tx.execute(
+                "DELETE FROM trace_errors_fts WHERE root_session_id = ?1",
+                params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM trace_spans WHERE root_session_id = ?1",
+                params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM eval_round_deltas WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM model_switches WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM session_telemetry_kv WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            Ok(())
+        }
+        TelemetryWriteCmd::MarkRewound {
+            session_id,
+            from_turn_id,
+            ..
+        } => {
+            tx.execute(
+                "UPDATE trace_spans SET rewound = 1
+                 WHERE root_session_id = ?1 AND turn_id >= ?2",
+                params![session_id, from_turn_id as i64],
+            )?;
+            tx.execute(
+                "UPDATE eval_round_deltas SET rewound = 1
+                 WHERE session_id = ?1 AND turn_id >= ?2",
+                params![session_id, from_turn_id as i64],
+            )?;
+            Ok(())
+        }
+        TelemetryWriteCmd::SetMeta { key, value, .. } => {
+            tx.execute(
+                "INSERT INTO telemetry_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        }
         TelemetryWriteCmd::Flush { .. } | TelemetryWriteCmd::Prune { .. } => Ok(()),
     }
 }
 
-fn prune_conn(conn: &mut Connection, max_age_ms: u64) -> Result<usize, rusqlite::Error> {
+fn prune_conn(
+    db_path: &Path,
+    conn: &mut Connection,
+    max_age_ms: u64,
+) -> Result<usize, rusqlite::Error> {
     let cutoff = now_ms()
         .max(0)
         .saturating_sub(i64::try_from(max_age_ms).unwrap_or(i64::MAX));
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let expired_eval_owners: Vec<String>;
     let mut removed = 0usize;
-    removed += tx.execute(
-        "DELETE FROM trace_errors_fts
-         WHERE span_id IN (SELECT span_id FROM trace_spans WHERE started_at_ms < ?1)",
-        params![cutoff],
-    )?;
-    removed += tx.execute(
-        "DELETE FROM trace_spans WHERE started_at_ms < ?1",
-        params![cutoff],
-    )?;
-    removed += tx.execute(
-        "DELETE FROM eval_round_deltas WHERE created_at_ms < ?1",
-        params![cutoff],
-    )?;
-    removed += tx.execute(
-        "DELETE FROM model_switches WHERE requested_at < ?1",
-        params![cutoff],
-    )?;
-    tx.commit()?;
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        expired_eval_owners = {
+            let mut stmt = tx.prepare(
+                "SELECT session_id, eval_seq FROM eval_round_deltas WHERE created_at_ms < ?1",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |row| {
+                Ok(format!(
+                    "{}:{}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?
+                ))
+            })?;
+            rows.flatten().collect()
+        };
+        removed += tx.execute(
+            "DELETE FROM trace_errors_fts
+             WHERE span_id IN (SELECT span_id FROM trace_spans WHERE started_at_ms < ?1)",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM trace_spans WHERE started_at_ms < ?1",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM eval_round_deltas WHERE created_at_ms < ?1",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM model_switches WHERE requested_at < ?1",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+    }
+    if !expired_eval_owners.is_empty() {
+        if let Some(data_dir) = db_path.parent() {
+            if let Ok(blobs) =
+                super::blob_store::GlobalBlobStore::open_shared(data_dir.join("blobs"))
+            {
+                for owner in &expired_eval_owners {
+                    let _ = blobs.release_owner_refs("eval_delta", owner);
+                }
+            }
+        }
+    }
     if removed > 0 {
         let _ = conn.execute_batch("PRAGMA incremental_vacuum(1000);");
     }
@@ -1006,6 +1109,7 @@ fn prune_conn(conn: &mut Connection, max_age_ms: u64) -> Result<usize, rusqlite:
 }
 
 fn flush_batch(
+    db_path: &Path,
     conn: &mut Connection,
     batch: &mut Vec<TelemetryWriteCmd>,
     committed_seq: &AtomicU64,
@@ -1061,7 +1165,7 @@ fn flush_batch(
     }
 
     for (max_age_ms, ack) in prune_reqs.drain(..) {
-        let removed = prune_conn(conn, max_age_ms).unwrap_or_else(|error| {
+        let removed = prune_conn(db_path, conn, max_age_ms).unwrap_or_else(|error| {
             tracing::warn!(
                 target: "jeikcode::telemetry_db",
                 %error,
@@ -1153,6 +1257,7 @@ fn run_writer_loop(
         }
 
         flush_batch(
+            &db_path,
             &mut conn,
             &mut batch,
             &committed_seq,
@@ -1162,7 +1267,7 @@ fn run_writer_loop(
 
         if last_prune.elapsed() >= AUTO_PRUNE_INTERVAL {
             last_prune = Instant::now();
-            let _ = prune_conn(&mut conn, DEFAULT_TELEMETRY_TTL_MS);
+            let _ = prune_conn(&db_path, &mut conn, DEFAULT_TELEMETRY_TTL_MS);
         }
     }
 }
@@ -1328,6 +1433,11 @@ impl TelemetryDb {
         let dehydrated_delta = blobs
             .as_ref()
             .map(|s| s.dehydrate_messages_images(messages_delta));
+        if let Some(store) = &blobs {
+            let owner = format!("{session_id}:{seq_no}");
+            let slice = dehydrated_delta.as_deref().unwrap_or(messages_delta);
+            store.record_image_refs_from_messages("eval_delta", &owner, slice);
+        }
         let delta_ref = dehydrated_delta.as_deref().unwrap_or(messages_delta);
         let Ok(delta_json) = serde_json::to_vec(delta_ref) else {
             return;
@@ -1580,6 +1690,66 @@ impl TelemetryDb {
             entity_kind: entity_kind.to_string(),
             entity_id: entity_id.to_string(),
         });
+    }
+
+    pub fn delete_session(&self, session_id: &str) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let seq = self.next_seq();
+        self.send_nonblocking(TelemetryWriteCmd::DeleteSession {
+            seq,
+            session_id: session_id.to_string(),
+        });
+    }
+
+    pub fn mark_rewound(&self, session_id: &str, from_turn_id: u64) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let seq = self.next_seq();
+        self.send_nonblocking(TelemetryWriteCmd::MarkRewound {
+            seq,
+            session_id: session_id.to_string(),
+            from_turn_id,
+        });
+    }
+
+    pub fn set_meta_value(&self, key: &str, value: &str) {
+        let seq = self.next_seq();
+        self.send_nonblocking(TelemetryWriteCmd::SetMeta {
+            seq,
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    pub fn get_meta_value(&self, key: &str) -> Option<String> {
+        self.flush_if_dirty();
+        let conn = self.open_reader().ok()?;
+        conn.query_row(
+            "SELECT value FROM telemetry_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
+    /// Return `(updated_at_ms, rev)` for `session_telemetry_kv` without parsing full JSON.
+    pub fn session_telemetry_revision(&self, session_id: &str) -> Option<(u64, u64)> {
+        self.flush_if_dirty();
+        let conn = self.open_reader().ok()?;
+        conn.query_row(
+            "SELECT updated_at_ms, rev FROM session_telemetry_kv WHERE session_id = ?1",
+            params![session_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            },
+        )
+        .ok()
     }
 
     fn open_reader(&self) -> Result<Connection, rusqlite::Error> {
@@ -2192,5 +2362,117 @@ mod tests {
         assert_eq!(non_sys, vec![u1, a1, t1]);
         assert!(blobs.get_bytes(&bundle_sha).unwrap().is_some());
         assert_eq!(non_sys[0].role, Role::User);
+    }
+
+    #[test]
+    fn delete_session_mark_rewound_and_prune_release_eval_delta_refs() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = TelemetryDb::open(dir.path().join("telemetry.db")).unwrap();
+        let blobs = GlobalBlobStore::open_shared(dir.path().join("blobs")).unwrap();
+
+        let raw_png = vec![0x89, 0x50, 0x4E, 0x47, 1, 3, 5, 7];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_png);
+        let img_sha = sha256_hex(&raw_png);
+        let mut msg = Message::user("eval img");
+        msg.images
+            .push(jeikcode_kernel::message::ImageContent::new("image/png", &b64));
+
+        let opts = ChatOptions::default();
+        db.record_eval_round_request(
+            "s-rw",
+            1,
+            1_000,
+            1,
+            1,
+            1,
+            0,
+            "openai",
+            "gpt-test",
+            "",
+            &opts,
+            1,
+            0,
+            std::slice::from_ref(&msg),
+        );
+        db.record_eval_round_request(
+            "s-rw",
+            2,
+            now_ms().max(0) as u64,
+            2,
+            1,
+            2,
+            0,
+            "openai",
+            "gpt-test",
+            "",
+            &opts,
+            1,
+            0,
+            &[Message::user("turn 2")],
+        );
+        db.record_model_switch(
+            "s-rw",
+            &ModelSwitchRecord {
+                v: 1,
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                reasoning_effort: None,
+                status: "applied".into(),
+                requested_at: now_ms().max(0) as u64,
+                applied_at: None,
+                message_id: None,
+                wait_ms: None,
+            },
+        );
+        db.upsert_session_telemetry("s-rw", "{}".into(), 3, 5_000);
+        assert_eq!(db.session_telemetry_revision("s-rw"), Some((5_000, 3)));
+        db.set_meta_value("provider_activity_initialized", "1");
+        assert_eq!(
+            db.get_meta_value("provider_activity_initialized").as_deref(),
+            Some("1")
+        );
+
+        db.mark_rewound("s-rw", 2);
+        db.flush_if_dirty();
+        {
+            let conn = db.open_reader().unwrap();
+            let rewound_t1: i64 = conn
+                .query_row(
+                    "SELECT rewound FROM eval_round_deltas WHERE session_id = 's-rw' AND eval_seq = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let rewound_t2: i64 = conn
+                .query_row(
+                    "SELECT rewound FROM eval_round_deltas WHERE session_id = 's-rw' AND eval_seq = 2",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rewound_t1, 0);
+            assert_eq!(rewound_t2, 1);
+        }
+
+        // Expiring eval_seq=1 releases its `eval_delta` blob_ref and unpins the image.
+        let removed = db.prune_older_than(DEFAULT_TELEMETRY_TTL_MS);
+        assert!(removed >= 1);
+        let pinned_after_prune: i64 = {
+            let conn = Connection::open(dir.path().join("blobs").join("meta.db")).unwrap();
+            conn.query_row(
+                "SELECT pinned FROM blobs_meta WHERE sha256 = ?1",
+                params![img_sha],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(pinned_after_prune, 0);
+
+        db.delete_session("s-rw");
+        assert!(db.read_eval_round_deltas("s-rw").is_empty());
+        assert!(db.read_model_switches("s-rw").is_empty());
+        assert_eq!(db.session_telemetry_revision("s-rw"), None);
+        drop(blobs);
     }
 }

@@ -68,8 +68,9 @@ fn next_monotonic_ts(state: &ProviderActivityState) -> i64 {
 
 fn load_from_disk(path: &Path) -> ProviderActivityState {
     if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_shared(telemetry_db_path()) {
+        let initialized = db.get_meta_value("provider_activity_initialized").is_some();
         let rows = db.read_all_provider_activity();
-        if !rows.is_empty() {
+        if initialized || !rows.is_empty() {
             let mut state = ProviderActivityState::default();
             for row in rows {
                 let rec = ActivityRecord {
@@ -101,7 +102,9 @@ fn with_store<R>(f: impl FnOnce(&mut CachedStore) -> R) -> R {
 }
 
 fn db_handle() -> Option<std::sync::Arc<jeikcode_capabilities::session::TelemetryDb>> {
-    jeikcode_capabilities::session::TelemetryDb::open_shared(telemetry_db_path()).ok()
+    let db = jeikcode_capabilities::session::TelemetryDb::open_shared(telemetry_db_path()).ok()?;
+    db.set_meta_value("provider_activity_initialized", "1");
+    Some(db)
 }
 
 /// 读取当前 `$JEIKCODE_HOME/data/telemetry.db`（兼容回退旧 `provider-activity.json`）的活跃与创建快照。

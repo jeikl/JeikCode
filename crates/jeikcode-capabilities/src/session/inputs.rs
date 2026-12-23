@@ -239,13 +239,19 @@ fn dehydrate_input_for_disk(root: &Path, input: &SessionInput) -> Option<Session
             .images
             .iter()
             .any(|img| !img.data.is_empty() && !img.data.starts_with("blob:"));
-        if !has_inline {
+        let has_blob = input.images.iter().any(|img| img.data.starts_with("blob:"));
+        if !has_inline && !has_blob {
             return None;
         }
         let blobs_dir = super::blob_store::default_blobs_dir_for_inputs_root(root);
         let store = super::blob_store::GlobalBlobStore::open_shared(blobs_dir).ok()?;
         let mut cloned = input.clone();
-        store.dehydrate_image_contents(&mut cloned.images);
+        if has_inline {
+            store.dehydrate_image_contents(&mut cloned.images);
+        }
+        if !cloned.session_id.is_empty() {
+            store.record_image_refs_from_contents("session", &cloned.session_id, &cloned.images);
+        }
         return Some(cloned);
     }
     #[cfg(not(feature = "codeintel"))]
@@ -745,6 +751,8 @@ pub fn clear(root: &Path, session_id: &str) {
             Err(error) => Err(error),
         }
     });
+    // Remove the sidecar lock file after unlocking so deleted sessions never leave 0-byte locks.
+    let _ = std::fs::remove_file(lock_path(root, session_id));
 }
 
 /// Rewrite the log with the latest row per id, keeping every unresolved row
