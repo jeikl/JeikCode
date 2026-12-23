@@ -647,14 +647,18 @@ flowchart TD
 
 ### 7.3 已前置落地的演进基建（Pre-Migration 实际落地记录）
 
-在正式切换 `data/sessions.db` / `data/telemetry.db` 大版本重构前，以下低风险基础设施与 `LegacyFsInfra` 检索路径已先行落地至主仓代码，并按未来 `DataInfra` 契约预留好隔离边界：
+在正式切换 `data/sessions.db` / `data/telemetry.db` 大版本重构前，以下并发止血、扩容基建与 `LegacyFsInfra` 检索路径已落地至 `beta` 代码，并按未来 `DataInfra` 契约预留隔离边界：
 
-1. **异步隔离与并发止血基础（Phase 1 / Phase 2 部分先行）**：
+1. **异步阻塞隔离与看门狗（P0-1 / P0-2 已基本落地）**：
    - [logging.rs](../crates/jeikcode-daemon/src/logging.rs)：进程滚动日志已改造为有界环形内存队列 + 独立后台 OS 写线程（`non-blocking`），消除 Tokio Worker 文件锁争用；
-   - [watchdog.rs](../crates/jeikcode-daemon/src/watchdog.rs)：已部署 Tokio 网络 Reactor 自适应卡顿看门狗（活跃 Turn `500ms` / 空闲 `3s`，超调阈值默认 `100ms`）；
-   - [jeikcode-daemon/Cargo.toml](../crates/jeikcode-daemon/Cargo.toml)：出站 `reqwest` 已启用 `"http2"` feature；
-   - [jeikcode-daemon/src/lib.rs](../crates/jeikcode-daemon/src/lib.rs)：展示日志缓存已分片为 16 路 `display_log_cache_shard`。
-2. **侧栏全局穿透检索一期提速（`LegacyFsInfra` 搜索引擎就位，零存储格式改动）**：
+   - [watchdog.rs](../crates/jeikcode-daemon/src/watchdog.rs)：已部署 Tokio 网络 Reactor 自适应卡顿看门狗（活跃 Turn `500ms` / 空闲 `3s`，超调阈值默认 `100ms`，支持 `JEIKCODE_WATCHDOG_THRESHOLD_MS` 与 `JEIKCODE_WATCHDOG=0`）；
+   - `eval_trace.rs`、`codeintel/explore.rs`、`session/recall.rs`、`display.rs`、`snapshot.rs`、`transcript.rs`、`api_schedule.rs`、`live_api.rs`、`compat_api.rs` 与 `persist_admitted_user_async` 已将阻塞盘 I/O 移入 `spawn_blocking` / `spawn_blocking_isolated`（数据格式仍为既有 JSONL/文件）。
+2. **连接池复用、锁分片扩容与广播零拷贝（P1-3 / P1-4 已落地，P1-5 部分落地）**：
+   - [http_pool.rs](../crates/jeikcode-capabilities/src/http_pool.rs)：出站 `reqwest` 在 `auth` / `capabilities` / `cli` / `daemon` / `tuix` / `updater` 中均已启用 `"http2"` feature，并提供按策略键复用的 `shared_http_client` 与 2 秒冷却去重的 `rebuild_shared_http_client`（已接入 `openai_compat.rs`、`anthropic.rs`、`gemini.rs`、`mcp/transport_http.rs`、`pricing_catalog.rs`）；
+   - [session_runtime_registry.rs](../crates/jeikcode-coding/src/session_runtime_registry.rs)：`MAX_LIVE_SESSIONS` 已提升至 `128`（带 LRU 空闲驱逐），并拆分为 64 分片；
+   - [jeikcode-daemon/src/lib.rs](../crates/jeikcode-daemon/src/lib.rs)：`ActiveChatRegistry` 已拆分为 64 分片 `ActiveChatShards`、`queue_claim_lock_for_session` 已按会话分片、展示日志缓存已拆分为 16 路 `display_log_cache_shard`；
+   - 广播与取消：`SerializedGlobalFrame` 与 `SharedChatWireCache` 已通过 `Arc<str>` 零拷贝共享序列化帧并处理 `RecvError::Lagged`；`task.rs` / `agent.rs` 已接入 `child_token()` 级联取消。同路径文件写锁与每会话默认 3 个子代理上限的全局信号量尚未引入。
+3. **侧栏全局穿透检索一期提速（`LegacyFsInfra` 搜索引擎就位，零存储格式改动）**：
    - **独立检索模块收口**：检索逻辑已从巨型 `lib.rs` 抽离至 [session_search.rs](../crates/jeikcode-daemon/src/session_search.rs)，未来切 `DataInfra` 时可直接与 `SqliteDataInfra`（`sessions_fts` / `timeline_fts` `trigram`）并行挂接，前端与 `/sessions/search` 协议零改动；
    - **全链路合作式取消**：前端 [api.ts](../webui/src/api.ts)（`searchSessionsDeep` / `searchSessions` 支持 `AbortSignal`）与 [Sidebar.tsx](../webui/src/components/Sidebar.tsx)（`AbortController` 立即取消过期请求）联动后端 `SearchCancelToken` / `SearchCancelGuard`（绑定 Axum Handler Future `Drop`，客户端中断或连续输入即刻停止后台扫描）；
    - **`memchr` SIMD 原始字节预筛 + 零分配匹配**：通过 `NeedlePreScreen` 在反序列化 `.display.jsonl` / `.snapshot` / `.ui.json` / `.json` 前快速排除绝大部分不命中会话（并对含 `\uXXXX` 及 `İ`/`K` 边界做保守兜底实现零漏报），配合 [display.rs](../crates/jeikcode-capabilities/src/session/display.rs) 的 `read_complete_display_meta` / `parse_display_records_bytes` 避免二次打开文件；内存扫描路径先做零分配预检再构造摘要，命中超过 20 条上限后跳过摘要生成；

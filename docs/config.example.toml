@@ -1,157 +1,211 @@
 # =============================================================================
-# JeikCode 配置模板
+# JeikCode 配置模板（~/.jeikcode/config.toml）
 #
-# 复制到 ~/.jeikcode/config.toml 后按需修改。Provider 可声明多个，
-# 在 TUI 中用 /provider 或 /model 切换。
+# 日常参数优先通过 WebUI 系统设置面板或 `/api/config/*` 动态修改并热重载；
+# 手动编辑本文件后，可在 TUI 执行 `/reload`（或调用 `jeikcode_config(action="reload")`）。
+# 标明“启动读取”或“环境变量”的项在重启进程后生效。
 # =============================================================================
 
-# ---- 全局界面语言与默认 provider（顶层键，必须在任何 [表] 之前）----
-language = "en"
-default_provider = "deepseek"
+# ---- 顶层全局项（必须在任何 [表] 之前）----
+default_model = "deepseek/v4-pro"
+# 全局界面语言（可选）："en" | "vi-VN" | "zh_CN" | "zh_TW" | "ja" | "ko" | "ru" | "fr" | "es" | "de" | "ar"
+# 省略时自动检测系统/终端语言（WebUI、桌面端与 daemon 默认回退 "en"）。
+# language = "en"
 
-# ---- 自动更新 / 中断与全局默认 ----
-# auto_update: 默认 false。为 true 时按 auto_update_interval_mins 轮询新版本并预暂存。
-# /upgrade 仍可手动触发。源码/自建二进制不建议开启。
+# 通用开关与自动更新（WebUI「通用/桌面」面板可动态调整，对应 /api/config/general）
+github_logo = true
 auto_update = false
-auto_update_interval_mins = 30
-# Ctrl-C / 取消回合时保留已产生的部分上下文（true=保留，false=回滚该回合）
+auto_update_interval_mins = 30        # 范围 5..=1440
+# TUI 按 Ctrl+C 中断回合时保留已生成上下文（true=保留，false=回滚；WebUI/HTTP 回合始终保留）
 keep_interrupted_context = true
-# 辅助模型角色（可选）：
-# vision_preprocessor_provider = "claude-3-7-sonnet"
-# evaluator_provider = "o3-mini"
+
+# 辅助模型角色（可选，填 [models.*] 中的模型选择 ID；WebUI「通用/桌面」面板可动态绑定）
+# vision_preprocessor_provider = "custom/gpt4o"
+# evaluator_provider = "deepseek/flash"
 
 # =============================================================================
-# Provider 示例
+# 模型与账号（解耦配置：账号凭据与模型档案分离）
+# 推荐使用 TUI `/provider` / `/model` 或 WebUI「模型」面板动态维护。
 # =============================================================================
 
-# ─── Add a provider via `/provider` in the TUI, or write a table like below. ───
-
-# -------- DeepSeek ----------
-[providers.deepseek]
-type = "openai"
+# -------- 账号连接 [provider_accounts.<account_id>] --------
+[provider_accounts.deepseek]
+provider = "deepseek"
 api_key = "sk-..."
+
+[provider_accounts.anthropic]
+provider = "anthropic"
+api_key = "sk-ant-..."
+base_url = "https://api.anthropic.com"
+
+[provider_accounts.custom-proxy]
+provider = "chat-completions"
+api_key = "sk-..."
+base_url = "https://api.your-proxy.com/v1"
+
+# -------- 模型档案 [models."<account_id>/<alias>"] --------
+[models."deepseek/v4-pro"]
+account = "deepseek"
 model = "deepseek-v4-pro"
-base_url = "https://api.deepseek.com/v1"
+context_window = 1000000
+max_tokens = 384000
+reasoning_model = true
+# 思考历史回传策略（"include" | "exclude"）。
+# 省略时按模型与协议自动推导：模型名含 deepseek/grok/kimi/moonshot/mimo 或
+# base_url 含 deepseek.com/moonshot/kimi/xiaomimimo/mimo 默认 "include"；
+# responses/gemini 协议默认 "include"；anthropic 在开启思考时默认 "include"；其余默认 "exclude"。
+reasoning_history = "include"
+reasoning_effort = "max"
+# Ctrl+T / `/effort` 循环切换档位列表；省略时优先采用模型能力推荐，
+# 兜底为 ["off", "minimal", "low", "medium", "high", "xhigh", "max"]。
+reasoning_levels = ["low", "high", "max"]
+# 是否直接接收图片输入（OpenAI image_url / Anthropic base64），别名 supports_vision。
+# 省略时：openai/anthropic/responses 默认 false，gemini 默认 true，其他类型按模型名启发式判断。
+# image_input = true
+
+[models."deepseek/flash"]
+account = "deepseek"
+model = "deepseek-flash"
 context_window = 1000000
 max_tokens = 384000
 reasoning_model = true
 reasoning_history = "include"
-reasoning_effort = "max"
+reasoning_effort = "high"
 reasoning_levels = ["low", "high", "max"]
-# 是否接受图片输入（OpenAI image_url / Anthropic base64），配置在 [models.*] 上。
-# 未设置时默认为 false；多模态模型请设为 true（或通过 /provider 打开「支持图片输入」）。
-# 开启后贴图直发本模型；需要通过视觉模型代为识别时请关闭此项。
-# image_input = true
 
-# DeepSeek V4 专属：推理历史回显策略
-# (unset = auto-detect: deepseek-v4* / deepseek-flash → include, deepseek-reasoner/r1 → exclude)
-# reasoning_history = "include"  # 或 "exclude"
-# reasoning_effort = "high"
-#
-# Grok（Responses）四档思考：low / medium / high / xhigh
-# 写在 [models.*] 上；Ctrl+T 按 reasoning_levels 循环。省略 levels 时
-# 模型名含 grok 也会默认这四档。
-# reasoning_effort = "high"
-# reasoning_levels = ["low", "medium", "high", "xhigh"]
-# reasoning_model = true
-# reasoning_history = "include"
-
-# -------- 智谱 GLM-5.2（通过 Zhipu API）----------
-[providers.glm]
-type = "openai"
-api_key = "sk-..."
-model = "glm-5.2"
-base_url = "https://open.bigmodel.cn/api/paas/v4"
-context_window = 1000000
-max_tokens = 131072
-
-# 推理强度调节（high / max）
-# 参考：https://docs.z.ai/guides/llm/glm-5.2
-
-# -------- 智谱 GLM-5.2 1M 上下文（显式启用）----------
-# [providers."glm-5.2-1m"]
-# type = "openai"
-# api_key = "sk-..."
-# model = "glm-5.2[1m]"
-# base_url = "https://open.bigmodel.cn/api/paas/v4"
-# context_window = 1000000
-
-# -------- Claude（Anthropic）----------
-[providers.claude]
-type = "claude"
-api_key = "sk-ant-..."
+[models."anthropic/sonnet"]
+account = "anthropic"
 model = "claude-sonnet-4-6"
-base_url = "https://api.anthropic.com/v1"
 context_window = 200000
+# thinking_enabled = true
+# thinking_budget = 16000
 
-# -------- OpenAI ----------
-[providers.openai]
-type = "openai"
-api_key = "sk-proj-..."
+[models."custom/gpt4o"]
+account = "custom-proxy"
 model = "gpt-4o"
-base_url = "https://api.openai.com/v1"
 context_window = 128000
-
-# -------- 通义千问 Qwen ----------
-[providers.qwen]
-type = "openai"
-api_key = "sk-..."
-model = "qwen-plus"
-base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-context_window = 131072
-
-# -------- SiliconFlow ----------
-[providers.siliconflow]
-type = "openai"
-api_key = "sk-..."
-model = "deepseek-ai/DeepSeek-V4-Pro"
-base_url = "https://api.siliconflow.cn/v1"
-context_window = 1000000
-max_tokens = 384000
+image_input = true
 
 # =============================================================================
-# 视觉预处理（可选：主模型不支持图片时，指定另一个已配置的 provider 代为识别）
-# =============================================================================
-# vision_preprocessor_provider = "your-vl-provider-key"
-
-# =============================================================================
-# 多 provider 切换快捷键
-# =============================================================================
-# 在 TUI 中输入 /provider 打开 provider 管理界面
-# 输入 /model 在当前 provider 下切换模型
-
-# =============================================================================
-# 网络代理
+# 网络代理与出站安全策略
+# WebUI「网络」面板可动态修改并热生效（/api/config/network、/api/config/security/network）。
 # =============================================================================
 [network.proxy]
-# follow_system (default): respect the launch environment / system proxy.
-# default_proxy: pin the values below. no_proxy: bypass all proxies.
+# follow_system（默认）：跟随启动环境与系统代理；default_proxy：使用下方显式配置；no_proxy：直连绕过代理。
 mode = "follow_system"
 # http = "http://127.0.0.1:7890"
 # https = "http://127.0.0.1:7890"
-# all = "socks5://127.0.0.1:7890"
-# no_proxy = "localhost,127.0.0.1"
+# all = "socks5://127.0.0.1:7891"
+# no_proxy = "localhost,127.0.0.1,.internal"
+
+[security.network.web_fetch]
+# preset: "strict"（默认）| "local" | "intranet_https" | "custom"
+mode = "strict"
+# mode = "custom" 时生效：
+# allow_loopback = false
+# allow_private = false
+# allow_link_local = false
+# allow_cgnat = false
+# allow_whitelist = false
+# whitelist = ["10.0.0.0/8", "192.168.1.10/32"]
+# require_intranet_https = false
+# require_public_https = false
+
+[security.network.upstream_models]
+mode = "local"
 
 # =============================================================================
-# 生命周期钩子（Hooks）
+# 流式通信、上下文压缩与多模态裁剪（[coding]）
+# 流式超时与重试在 WebUI「进程/运行」面板（/api/config/runtime）管理；
+# 压缩与多模态裁剪在 WebUI「上下文与压缩」面板（/api/system/context-settings）管理。
 # =============================================================================
-# Hooks 不在 config.toml 中配置，而是在独立 JSON 文件中定义：
+[coding]
+connect_timeout_secs = 10             # 模型通信、web_fetch、web_search 共用 TCP/TLS 建连超时
+open_timeout_secs = 240               # 等待 HTTP 响应头（TTFB），0 关闭
+ttft_secs = 240                       # 首个业务 token 超时，0 关闭
+transition_secs = 360                 # 阶段切换与长准备超时，0 关闭
+streaming_sliding_secs = 360          # 相邻业务 token 滑动窗口，0 关闭
+first_token_timeout_retries = 20      # 每轮统一阶梯重试上限（范围 0..=20，0 禁用）
+
+compact_threshold = 0.88              # 自动压缩触发水位比例（UI 范围 0.50..=0.95；>= 1.0 关闭按比例触发）
+compaction_strategy = "precompute"    # "precompute"（后台异步预压缩）| "legacy"（同步压缩）
+precompact_lead_tokens = 0            # 预压缩提前量（0 = 按窗口动态推算并封顶 48K；自定义 5000..=200000）
+precompact_max_threshold = 0.95       # 预压缩期间最高水位（范围 [compact_threshold, 0.99]）
+precompact_max_wait_secs = 10         # 超过最高水位后等待预压缩结果上限（秒，0..=180）
+compaction_summary_timeout_secs = 600 # 单次压缩摘要总超时（秒，60..=1800）
+fresh_keep_ratio = 0.13               # 新鲜会话保底比例（0.00..=0.50，上限 max(0.10, compact_threshold - 0.10)）
+
+image_clean_scope = "synthetic_only"  # 多模态超限清理范围："synthetic_only" | "all"
+max_single_request_images = 10        # 单次请求最大图片张数（1..=100）
+max_history_images = 0                # 历史最大图片张数（0 = 不限；非 0 范围 1..=500）
+max_history_image_mb = 32             # 历史图片解码字节预算 MB（0 = 不限；非 0 范围 1..=512）
+image_compression_mode = "auto"       # "auto"（比例压缩）| "none"（原始透传）
+
+# =============================================================================
+# 工具运行策略与超时预算
+# 以下大部分字段在 WebUI「进程/运行」面板（/api/config/runtime）动态管理。
+# =============================================================================
+[tools.bash]
+max_timeout_secs = 3600               # 命令子进程硬寿命上限（秒，API 最小 10；run_command 启动观察窗口内部固定 3s）
+wakeup_ladder_secs = [60, 120, 240]   # [前台转后台阈值, 首次保活巡检, 后续巡检封顶]（1..=270 且非递减）
+pty_pulse_interval_secs = 30          # agent 接管 PTY 的基础巡视间隔（秒，5..=240；无增量退避封顶 240s）
+
+[tools.timeouts]
+# WebUI 面板当前直接编辑 web_request_secs 与 mcp_secs；其余项通过 API 或本文件修改。
+search_secs = 30                      # grep / glob 遍历超时（秒）
+web_request_secs = 72                 # web_fetch / web_search 单次请求超时（秒）
+mcp_secs = 180                        # MCP 单次工具调用缺省超时（秒；封顶 max_timeout_secs）
+skill_cmd_secs = 40                   # Skill 模板命令超时（秒）
+hook_secs = 30                        # Hook 执行超时（秒）
+fs_gate_secs = 36                     # 权限校验与路径解析超时（秒）
+
+[mcp.session]
+idle_ttl_secs = 600                   # scope="session" 的 MCP 进程闲置回收窗口（秒，0 关闭）
+
+[tools.tool_output]
+# 免折叠白名单（输出直接保留原文）；填入实际注册的工具名（如 read / write / edit / run_command）。
+no_fold_tools = [
+    "code_explore",
+    "web_search",
+]
+# 折叠阈值由模型上下文窗口动态自适应（以 256K 扣预留后的 236K 为锚点对数缩放）：
+#   - 通用 L0 / 终端 / grep inline / glob：2..=50 KiB（256K 约 40 KiB，1M 约 50 KiB）
+#   - grep hard：min(core_kib + 10, 50) KiB
+#   - read 本地单页：200..=2000 行 / 28..=50 KiB（artifact:// 回读默认 500 行 / 48 KiB）
+# 临时覆盖请使用环境变量：JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES、JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES。
+
+[subagent]
+# `task` 子代理总开关为环境变量 JEIKCODE_SUBAGENT=1（默认关闭）。
+max_rounds = 300                      # 子代理单次任务工具轮次上限（0 = 不限；JEIKCODE_SUBAGENT_MAX_ROUNDS 可覆盖）
+
+[web_search]
+provider = "exa"                      # "exa" | "duckduckgo"
+# api_key = ""                        # 可选 Exa API 密钥（环境变量 EXA_API_KEY 优先级更高）
+
+# =============================================================================
+# 终端 / 界面（[ui]）
+# =============================================================================
+[ui]
+theme = "auto"                        # "auto" | "dark" | "light"（TUI 启动读取，修改后重启生效）
+auto_copy_code_blocks = false         # TUI 自动复制代码块（启动读取，修改后重启生效）
+ai_session_naming = true              # AI 自动命名会话（WebUI「通用/桌面」面板可动态开关）
+terminal_status_glyph = true          # 终端标签/窗口标题状态点
+# history_replay_max_rows = 5000      # /resume 初次回放视觉行上限（省略按终端自动选；0 完整回放）
+truncate_resumed_history = true       # 是否启用上面的 /resume 行上限
+
+# =============================================================================
+# 生命周期钩子（独立 JSON 文件）
 #   全局：~/.jeikcode/hooks.json
 #   项目：<project>/.hooks.json
 #
 # 支持事件（同时接受 PascalCase 与 snake_case）：
-#   PreToolUse  / pre_tool_use            — 工具执行前（可放行、拦截或修改参数）
-#   PostToolUse / post_tool_use           — 工具执行后
-#   UserPromptSubmit / user_prompt_submit — 提交用户消息时（可拦截或注入上下文）
-#   SessionStart / session_start          — 会话开始时
-#   SessionEnd   / session_end            — 会话结束时
-#
-# 脚本通过 stdin 接收 JSON 上下文（含 session_id、hook_event_name、cwd 等字段）；
+#   PreToolUse / PostToolUse / UserPromptSubmit / SessionStart / SessionEnd
+# matcher 支持 `*` 通配与 `|` 多分支（例如 "edit*|write*"）。
 # stdout 最后一行 JSON 支持：
 #   {"action":"allow"} / {"action":"block","reason":"..."} / {"action":"modify","args":{...}}
 #   或 Claude Code 兼容结构（decision / hookSpecificOutput）。
 #
-# 示例 ~/.jeikcode/hooks.json：
+# 示例：
 # {
 #   "hooks": {
 #     "verify-gate": {
@@ -162,103 +216,27 @@ mode = "follow_system"
 #     }
 #   }
 # }
+# =============================================================================
 
 # =============================================================================
-# Agent 循环保险（环境变量）
+# 环境变量与内部固定策略
 # =============================================================================
-# 精确无进展防护比较“实际工具名 + 规范化参数 + 有效 cwd + 模型可见结果 + 错误状态”；
-# 默认第 3 次提醒、第 4 次完成真实工具结果后停止。合法任务若明确需要重复相同调用和
-# 相同结果，可提高这两个阈值；STOP 设为 0 可关闭。
+# 并行只读工具上限（read / grep / glob 等；默认 16，硬上限 256；write / edit 走独占写锁）：
+#   JEIKCODE_MAX_PARALLEL_TOOLS=16
+#
+# 精确无进展循环守卫（实际工具名 + 规范化参数 + 有效 cwd + 可见结果 + 错误状态；STOP=0 可关）：
 #   JEIKCODE_TOOL_LOOP_WARNING_THRESHOLD=3
 #   JEIKCODE_TOOL_LOOP_STOP_THRESHOLD=4
-# 更快的“回声”熔断（内核常开，不可关）：思考原文优先；没有思考通道时用可见正文。
-# 短句也算。再叠加「同一工具+同一参数+同一成败+同一可见结果」。第 2、第 3 轮提醒
-# 「你死循环了，请你重新思考你的动作。」，第 4 轮停止。两边思考和正文都空的纯工具轮
-# 不走回声（避免误杀轮询），仍走上面的 3/4 精确守卫和 6 轮粗粒度签名熔断。
-# goal 默认不设硬上限，也可通过环境变量按需限制（0 均表示不设上限）：
+#
+# 内部常开熔断（硬编码，不可配置关闭）：
+#   - 回声熔断（思考链优先，无则正文；同工具/参数/结果）：第 3、4 轮提醒，第 5 轮停止。
+#   - 粗粒度签名熔断（无精确证据时兜底）：第 3 轮提醒，第 7 轮停止。
+#   - 429 等待 / 上下文溢出压缩 / 截断续写独立上限：5 / 3 / 2。
+#
+# /goal 上限（默认均为 0，表示不设硬上限）：
 #   JEIKCODE_GOAL_MAX_ROUNDS=0
 #   JEIKCODE_GOAL_MAX_DURATION_SECS=0
-
-# =============================================================================
-# Coding 运行时、请求超时与自动压缩阈值
-# =============================================================================
-[coding]
-connect_timeout_secs = 10 # 模型通信、web_fetch 与 web_search 共用的 TCP/TLS 建连超时
-open_timeout_secs = 240
-ttft_secs = 240
-transition_secs = 360
-streaming_sliding_secs = 360
-first_token_timeout_retries = 20 # 每轮最大自动重试次数（默认 20；0 禁用）
-# 当输入达到模型上下文预算的该比例时触发自动压缩（默认 0.88；可在 WebUI 设置或 /compact threshold 调整）。
-compact_threshold = 0.88
-
-# 工具输出由模型上下文窗口自适应动态预算控制，超出阈值时自动折叠并存成 artifact，
-# 模型可用 read(path="artifact://<id>") 工具按行/关键词取回全文（全量不丢失）。
-# 动态预算规律（以 256K 扣 20K 安全预留后的有效输入预算 W = 236K 为锚点，已移除单批并发软预算）：
-#   通用 L0 折叠线：按 (W / 236K)^0.35 连续缩放在 16～42 KiB（64K 约 16 KiB / 256K 26 KiB / 500K 34 KiB / 1M 42 KiB）
-#   read_file 本地单页：< 256K 按 (W / 236K)^0.28 连续缩放在 500～850 行 / 28～46 KiB，>= 256K 封顶 900 行 / 50 KiB（artifact:// 回读固定 250 行 / 24 KiB）并跳过折叠
-#   终端 bash 与 grep 目录直通线：保持保守双档（<= 64K 为 16 KiB，其余 20 KiB）
-# 环境变量 JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES 可在需要时显式覆盖折叠字节阈值。
-# 命令类工具共用硬寿命（bash / git clone / web_fetch curl 回退）：
-# max_timeout_secs = 从启动算子进程最长活多久，到点才杀（默认 3600 = 60 分钟）。
-[tools.bash]
-max_timeout_secs = 3600
-
-# 短超时：进程内搜索 / HTTP / skill !cmd / hooks / 权限门文件系统。
-# 不是上面的命令硬寿命。缺省即下列推荐值。
-[tools.timeouts]
-search_secs = 30          # grep / glob 遍历（默认 30s）
-web_request_secs = 72     # web_fetch / web_search 最大请求超时（秒）
-mcp_secs = 180            # MCP 缺省；mcp.json timeout_ms 优先，封顶仍是 max_timeout_secs
-skill_cmd_secs = 40
-hook_secs = 30
-fs_gate_secs = 36
-
-# scope=session 的 MCP 进程闲置回收。切走后距上次 call_tool 的滑动窗口；
-# 探测 / tools/list / 连接不刷新。仍挂着的 runtime 与正在跑的调用不杀。0 关闭。
-[mcp.session]
-idle_ttl_secs = 600       # 默认 10 分钟
-
-[tools.tool_output]
-no_fold_tools = [
-    "code_explore",
-    "web_search",
-]
-
-# 同一回合里只读工具（read_file / grep / glob）最多同时跑几个。
-# 默认 16，硬上限 256。write_file / edit_file 走独占写锁，不受这个数字限制
-# （它们本来就不能并行，避免读写交叉看到半成品）。
-# 环境变量 JEIKCODE_MAX_PARALLEL_TOOLS 覆盖此项（重启 runtime 后生效）。
-
-# =============================================================================
-# Subagent 设置（`task` 工具：主 agent 把子任务派发给隔离上下文的子 agent）
-# =============================================================================
-# 总开关是环境变量 JEIKCODE_SUBAGENT（默认关闭，子代理仍处于实验阶段）——设置 `JEIKCODE_SUBAGENT=1` 显式开启。
-# max_rounds 可由 JEIKCODE_SUBAGENT_MAX_ROUNDS 覆盖。
-[subagent]
-max_rounds = 300        # 控制子代理在一轮任务的工具轮次上限，超过强制总结（0 = 不设上限；继承上面的精确防护策略）
-
-# =============================================================================
-# 插件
-# =============================================================================
-[plugin]
-auto_install_default_skills = true
-auto_update_marketplaces = true
-
-# =============================================================================
-# UI
-# =============================================================================
-[web_search]
-provider = "exa"
-# api_key = ""                  # 可选 Exa API 密钥（环境变量 EXA_API_KEY 优先级更高）
-
-[ui]
-theme = "auto"
-auto_copy_code_blocks = false
-ai_session_naming = true
-terminal_status_glyph = true
-# /resume 初次回放到终端原生 scrollback 的视觉行上限。
-# 省略时按终端自动选择；0 表示完整回放（长会话恢复会更慢）。
-# history_replay_max_rows = 5000
-# 关闭后保留上面的行上限数值，但本次恢复完整回放。
-truncate_resumed_history = true
+#
+# Tokio 网络 Reactor 卡顿看门狗（活跃 500ms / 空闲 3s 自适应探测，默认超调阈值 100ms）：
+#   JEIKCODE_WATCHDOG=1
+#   JEIKCODE_WATCHDOG_THRESHOLD_MS=100
