@@ -30,6 +30,7 @@ pub mod display;
 pub mod eval_trace;
 pub mod inputs;
 pub mod instructions;
+pub mod legacy_cleanup;
 pub mod manager;
 mod model_switch_log;
 mod mtime_file;
@@ -70,6 +71,11 @@ pub use eval_trace::{
     SessionTraceHook, SessionTraceStartMiddleware, TraceRecord,
 };
 pub use inputs::SessionInput;
+pub use legacy_cleanup::{
+    is_cleanup_due, run_cleanup_with_grace, run_post_upgrade_cleanup_if_due,
+    spawn_post_upgrade_cleanup, LegacyCleanupReport, LegacyCleanupState, RetiredEntry,
+    RetiredKind, LEGACY_CLEANUP_SCHEMA_VERSION, RETIRED_HOME_ENTRIES,
+};
 pub use manager::{
     aggregate_session_cost, is_auxiliary_session_artifact, strip_session_suffix,
     validate_session_id, CatalogDiagnostic, CatalogDiagnosticKind, CatalogEntry, CatalogLocation,

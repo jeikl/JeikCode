@@ -2376,8 +2376,11 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
     // 初次安装或资产文件全为空时，TUI 与 WebUI 共用同一套静默全量默认资产引导，并写入版本指纹标记，
     // 避免先开 TUI 再开 WebUI 时出现资产/引导状态不同步或误弹更新差异窗口。
     if !jeikcode_config::config::runtime_state::is_dead() {
-        let _ = jeikcode::config_sync::seed_initial_assets_if_empty(
-            &jeikcode_config::config::Config::config_dir(),
+        let home = jeikcode_config::config::Config::config_dir();
+        let _ = jeikcode::config_sync::seed_initial_assets_if_empty(&home);
+        jeikcode_capabilities::session::spawn_post_upgrade_cleanup(
+            home,
+            env!("CARGO_PKG_VERSION"),
         );
     }
 

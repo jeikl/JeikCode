@@ -32814,6 +32814,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     use axum::routing::{patch, put};
     crate::logging::init_process_file_logging("jeikcode-daemon.log", "jeikcode-daemon");
     let _ = crate::api_update::bootstrap_initial_assets_on_startup();
+    jeikcode_capabilities::session::spawn_post_upgrade_cleanup(
+        Config::config_dir(),
+        env!("CARGO_PKG_VERSION"),
+    );
     crate::session_host::spawn_tasks_changed_bridge();
 
     let ServerOpts {
