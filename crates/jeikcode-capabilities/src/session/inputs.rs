@@ -338,8 +338,8 @@ pub fn append_global(input: &mut SessionInput) -> std::io::Result<()> {
 fn append_row(path: &Path, input: &SessionInput) -> std::io::Result<()> {
     let root = path.parent().unwrap_or_else(|| Path::new("."));
     let owned = dehydrate_input_for_disk(root, input);
-    let mut line = serde_json::to_vec(owned.as_ref().unwrap_or(input))
-        .map_err(std::io::Error::other)?;
+    let mut line =
+        serde_json::to_vec(owned.as_ref().unwrap_or(input)).map_err(std::io::Error::other)?;
     line.push(b'\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(&line)?;

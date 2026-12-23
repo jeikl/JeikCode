@@ -503,7 +503,11 @@ fn dehydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
 
 fn hydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
     #[cfg(feature = "codeintel")]
-    if record.images.iter().any(|img| img.data.starts_with("blob:")) {
+    if record
+        .images
+        .iter()
+        .any(|img| img.data.starts_with("blob:"))
+    {
         if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(root) {
             blobs.hydrate_display_images(&mut record.images);
         }
@@ -2415,7 +2419,6 @@ impl SessionManager {
                     if record.v == 4 {
                         normalize_v4_record(&mut record);
                     }
-                    hydrate_record_images(self.root(), &mut record);
                     records.push(record);
                 }
                 // A record from another schema cannot be mixed with current
@@ -2457,9 +2460,12 @@ impl SessionManager {
                 Err(SessionStoreError::NotFound { .. }) => return Ok(None),
                 Err(error) => return Err(error),
             };
-        let Some(records) = Self::parse_display_records_bytes(&meta, &bytes)? else {
+        let Some(mut records) = Self::parse_display_records_bytes(&meta, &bytes)? else {
             return Ok(None);
         };
+        for record in &mut records {
+            hydrate_record_images(self.root(), record);
+        }
         Ok(Some((meta, records)))
     }
 
