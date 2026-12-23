@@ -16367,8 +16367,9 @@ fn acquire_mutation_lease_if_unowned(
     id: &str,
 ) -> Result<Option<jeikcode_capabilities::session::SessionLease>, axum::response::Response> {
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-    if reg.lookup(id).is_some() {
-        if reg.activity(id).as_ref().is_some_and(|a| a.is_busy()) {
+    let key = id.to_string();
+    if reg.lookup(&key).is_some() {
+        if reg.activity(&key).as_ref().is_some_and(|a| a.is_busy()) {
             return Err((
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
