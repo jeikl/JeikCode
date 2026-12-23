@@ -562,6 +562,70 @@ impl TraceShared {
         rotated
     }
 
+    /// 在 `io_lock` 内检查轮转后原子构造并追加 `RoundRequest`，防止轮转后新文件出现悬空 `prefix_keep`。
+    fn append_round_request_record(
+        &self,
+        make_record: impl Fn(bool) -> TraceRecord,
+    ) -> (bool, bool) {
+        let Ok(path) = self.mgr.trace_path(&self.session_id) else {
+            return (false, false);
+        };
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rotated = false;
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() >= MAX_TRACE_FILE_BYTES {
+                let mut old = path.as_os_str().to_owned();
+                old.push(".old");
+                if fs::rename(&path, PathBuf::from(old)).is_ok() {
+                    rotated = true;
+                }
+            }
+        }
+        let record = make_record(rotated);
+        let Ok(mut line) = serde_json::to_vec(&record) else {
+            return (rotated, false);
+        };
+        line.push(b'\n');
+        if !rotated {
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len().saturating_add(line.len() as u64) > MAX_TRACE_FILE_BYTES {
+                    let mut old = path.as_os_str().to_owned();
+                    old.push(".old");
+                    if fs::rename(&path, PathBuf::from(old)).is_ok() {
+                        rotated = true;
+                        let rebuilt = make_record(true);
+                        line = match serde_json::to_vec(&rebuilt) {
+                            Ok(mut v) => {
+                                v.push(b'\n');
+                                v
+                            }
+                            Err(_) => return (true, false),
+                        };
+                    }
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let written = match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut file) => match file.write_all(&line) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "jeikcode::eval",
+                        session_id = %self.session_id,
+                        %error,
+                        "failed to append round request trace record"
+                    );
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+        (rotated, written)
+    }
+
     fn ensure_bundle_written(
         &self,
         context_hash: &str,
@@ -733,57 +797,49 @@ impl LifecycleHooks for SessionTraceHook {
                 state.seeded = true;
             }
 
-            {
-                let path_len = shared
-                    .mgr
-                    .trace_path(&shared.session_id)
-                    .ok()
-                    .and_then(|p| fs::metadata(p).ok())
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                if path_len >= MAX_TRACE_FILE_BYTES {
-                    if let Ok(path) = shared.mgr.trace_path(&shared.session_id) {
-                        let mut old = path.as_os_str().to_owned();
-                        old.push(".old");
-                        let _ = fs::rename(&path, PathBuf::from(old));
-                        state.prev_wire_non_sys.clear();
-                    }
-                }
-            }
-
-            let prefix_keep = common_prefix_len(&state.prev_wire_non_sys, &non_sys);
-            let messages_delta = non_sys[prefix_keep..].to_vec();
-            let seq = state.next_seq;
-            state.next_seq = state.next_seq.saturating_add(1);
-
             let mut known = std::mem::take(&mut state.known_bundles);
             let mut writes = state.bundle_writes_since_prune;
             shared.ensure_bundle_written(&context_hash, &encoded_bundle, &mut known, &mut writes);
             state.known_bundles = known;
             state.bundle_writes_since_prune = writes;
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.saturating_add(1);
             let total_non_system_messages = non_sys.len();
-            state.prev_wire_non_sys = non_sys;
+            let prev_snapshot = std::mem::take(&mut state.prev_wire_non_sys);
             drop(state);
 
-            let record = TraceRecord::RoundRequest {
-                v: EVAL_TRACE_VERSION,
-                seq,
-                ts_ms: now_ms().max(0) as u64,
-                turn_id: ctx.turn_id,
-                round: ctx.round,
-                request_id: ctx.request_id,
-                cache_epoch: ctx.cache_epoch,
-                provider,
-                model,
-                context_hash,
-                options,
-                total_non_system_messages,
-                prefix_keep,
-                messages_delta,
-            };
-            if shared.append_trace_record(&record) {
-                if let Ok(mut s) = shared.state.lock() {
+            let ts_ms = now_ms().max(0) as u64;
+            let turn_id = ctx.turn_id;
+            let round = ctx.round;
+            let request_id = ctx.request_id;
+            let cache_epoch = ctx.cache_epoch;
+            let delta_prefix = common_prefix_len(&prev_snapshot, &non_sys);
+            let (rotated, written) = shared.append_round_request_record(|did_rotate| {
+                let prefix_keep = if did_rotate { 0 } else { delta_prefix };
+                TraceRecord::RoundRequest {
+                    v: EVAL_TRACE_VERSION,
+                    seq,
+                    ts_ms,
+                    turn_id,
+                    round,
+                    request_id,
+                    cache_epoch,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    context_hash: context_hash.clone(),
+                    options: options.clone(),
+                    total_non_system_messages,
+                    prefix_keep,
+                    messages_delta: non_sys[prefix_keep..].to_vec(),
+                }
+            });
+            if let Ok(mut s) = shared.state.lock() {
+                if written {
+                    s.prev_wire_non_sys = non_sys;
+                } else if rotated {
                     s.prev_wire_non_sys.clear();
+                } else {
+                    s.prev_wire_non_sys = prev_snapshot;
                 }
             }
         })
@@ -1064,25 +1120,35 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
     }
 }
 
-/// 读取 `<id>.trace.jsonl` 中的全部有效记录（遇到半截或损坏行自动跳过，绝不阻塞主流程）。
+/// 读取 `<id>.trace.jsonl.old`（若存在）与 `<id>.trace.jsonl` 中的全部有效记录（遇到半截或损坏行自动跳过，绝不阻塞主流程）。
 pub fn read_trace_records(
     mgr: &SessionManager,
     session_id: &str,
 ) -> SessionResult<Vec<TraceRecord>> {
     let path = mgr.trace_path(session_id)?;
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(SessionStoreError::Io { path, source }),
-    };
+    let mut old_os = path.as_os_str().to_owned();
+    old_os.push(".old");
+    let old_path = PathBuf::from(old_os);
     let mut out = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(record) = serde_json::from_str::<TraceRecord>(trimmed) {
-            out.push(record);
+    for candidate in [old_path, path] {
+        let content = match fs::read_to_string(&candidate) {
+            Ok(c) => c,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(SessionStoreError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(record) = serde_json::from_str::<TraceRecord>(trimmed) {
+                out.push(record);
+            }
         }
     }
     Ok(out)

@@ -117,19 +117,25 @@ fn parse_lock_map(
         .unwrap_or_default()
 }
 
-fn load_from_path(path: &Path) -> SidebarFile {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return SidebarFile::default();
+fn load_from_path_checked(path: &Path) -> std::io::Result<SidebarFile> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SidebarFile::default());
+        }
+        Err(err) => return Err(err),
     };
     // Field/item-wise read: one invalid pin or a schema-drifted entry must not
     // discard the user's other hidden/pinned projects (the next save would then
     // overwrite the file with an empty state).
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return SidebarFile::default();
-    };
-    let Some(obj) = root.as_object() else {
-        return SidebarFile::default();
-    };
+    let root = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let obj = root.as_object().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "sidebar state root is not a JSON object",
+        )
+    })?;
     let hidden = obj
         .get("hidden")
         .and_then(serde_json::Value::as_array)
@@ -161,13 +167,23 @@ fn load_from_path(path: &Path) -> SidebarFile {
     let pinned_sessions = parse_pin_map(obj, "pinned_sessions");
     let locked_projects = parse_lock_map(obj, "locked_projects");
     let locked_sessions = parse_lock_map(obj, "locked_sessions");
-    SidebarFile {
+    Ok(SidebarFile {
         hidden,
         pinned,
         pinned_projects,
         pinned_sessions,
         locked_projects,
         locked_sessions,
+    })
+}
+
+fn load_from_path(path: &Path) -> SidebarFile {
+    match load_from_path_checked(path) {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "failed to load sidebar state");
+            SidebarFile::default()
+        }
     }
 }
 
@@ -176,15 +192,48 @@ fn load() -> SidebarFile {
 }
 
 fn save_to_path(path: &Path, state: &SidebarFile) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            tracing::warn!(path = %dir.display(), %err, "failed to create sidebar state dir");
+            return;
+        }
     }
-    let Ok(body) = serde_json::to_vec_pretty(state) else {
-        return;
+    let body = match serde_json::to_vec_pretty(state) {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "failed to serialize sidebar state");
+            return;
+        }
     };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, body).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".sidebar-projects.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(path = %path.display(), %err, "failed to write sidebar state temp file");
+        return;
+    }
+    #[cfg(windows)]
+    let rename_res = match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp, path);
+    if let Err(err) = rename_res {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(path = %path.display(), %err, "failed to commit sidebar state file");
     }
 }
 
@@ -199,7 +248,19 @@ pub(crate) fn sidebar_file_path() -> PathBuf {
 
 fn with_state_in_path<T>(path: &Path, mutate: impl FnOnce(&mut SidebarFile) -> T) -> T {
     let _guard = lock();
-    let mut state = load_from_path(path);
+    // 瞬态读/解析失败时严禁将空默认值写回覆盖原有置顶与隐藏配置。
+    let mut state = match load_from_path_checked(path) {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "refusing to overwrite sidebar state after read/parse failure"
+            );
+            let mut fallback = SidebarFile::default();
+            return mutate(&mut fallback);
+        }
+    };
     let out = mutate(&mut state);
     save_to_path(path, &state);
     out
@@ -359,14 +420,24 @@ fn reveal_live_locked(state: &mut SidebarFile) -> bool {
 
 fn snapshot_in(path: &Path) -> SidebarView {
     let _guard = lock();
-    let mut state = load_from_path(path);
+    let (mut state, writable) = match load_from_path_checked(path) {
+        Ok(state) => (state, true),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "skipping sidebar reveal write-back after read/parse failure"
+            );
+            (SidebarFile::default(), false)
+        }
+    };
     let changed = reveal_live_locked(&mut state);
-    if changed {
+    if changed && writable {
         save_to_path(path, &state);
     }
     let view = view_of(&state);
     drop(_guard);
-    if changed {
+    if changed && writable {
         publish_view(&view);
     }
     view

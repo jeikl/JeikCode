@@ -5,14 +5,14 @@
 //! never enters the kernel conversation or the provider request.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 
 use serde::{Deserialize, Serialize};
 
-use super::manager::{SessionManager, SessionResult, SessionStoreError};
+use super::manager::{read_jsonl_tail_lines, SessionManager, SessionResult, SessionStoreError};
 
 pub const MODEL_SWITCH_VERSION: u32 = 1;
 pub const MAX_MODEL_SWITCH_READ_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_MODEL_SWITCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSwitchRecord {
@@ -48,43 +48,22 @@ impl SessionManager {
             message: error.to_string(),
         })?;
         line.push(b'\n');
-        self.append_jsonl_line_at(id, &path, "model switch log", &line)
+        self.append_jsonl_rotating_at(
+            id,
+            &path,
+            "model switch log",
+            &line,
+            MAX_MODEL_SWITCH_FILE_BYTES,
+        )
     }
 
     /// All records, oldest first, tail-bounded. Malformed lines are skipped:
     /// this is auxiliary observability and must never break session loading.
     pub fn read_model_switches(&self, id: &str) -> SessionResult<Vec<ModelSwitchRecord>> {
         let path = self.model_switch_path(id)?;
-        let mut file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(source) => return Err(SessionStoreError::Io { path, source }),
-        };
-        let len = file
-            .metadata()
-            .map_err(|source| SessionStoreError::Io {
-                path: path.clone(),
-                source,
-            })?
-            .len();
-        let start = len.saturating_sub(MAX_MODEL_SWITCH_READ_BYTES);
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))
-                .map_err(|source| SessionStoreError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|source| SessionStoreError::Io { path, source })?;
-        let text = String::from_utf8_lossy(&bytes);
         let mut out = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            if index == 0 && start > 0 && !line.trim_start().starts_with('{') {
-                continue;
-            }
-            if let Ok(record) = serde_json::from_str::<ModelSwitchRecord>(line) {
+        for line in read_jsonl_tail_lines(&path, MAX_MODEL_SWITCH_READ_BYTES)? {
+            if let Ok(record) = serde_json::from_str::<ModelSwitchRecord>(&line) {
                 out.push(record);
             }
         }

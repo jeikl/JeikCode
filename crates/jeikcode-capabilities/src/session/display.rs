@@ -519,6 +519,8 @@ fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
     let mut rows = Vec::new();
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.is_empty() {
+            // 仍须累加换行符本身占用的 1 字节，避免空行之后全部字节偏移永久漂移。
+            offset = offset.saturating_add(1);
             continue;
         }
         let Ok(record) = serde_json::from_slice::<DisplayRecord>(line) else {
@@ -1321,10 +1323,10 @@ impl SessionManager {
         if rows.last().map(|row| row.seq).unwrap_or(0) != meta.last_seq {
             return Ok(None);
         }
-        let mut offset = 0u64;
+        let mut prev_offset: Option<u64> = None;
         if rows.iter().any(|row| {
-            let valid = row.offset >= offset;
-            offset = row.offset;
+            let valid = prev_offset.map_or(true, |prev| row.offset > prev);
+            prev_offset = Some(row.offset);
             !valid
         }) {
             return Ok(None);

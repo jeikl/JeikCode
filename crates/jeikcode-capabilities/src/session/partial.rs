@@ -12,8 +12,54 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static PARTIAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn validate_id(session_id: &str) -> std::io::Result<()> {
+    super::manager::validate_session_id(session_id)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = PARTIAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "partial".into());
+    path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"))
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = unique_tmp_path(path);
+    let write_res = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_data()
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    let rename_res = match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp, path);
+    if let Err(err) = rename_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialToolCall {
@@ -56,22 +102,15 @@ fn path_for(root: &Path, session_id: &str) -> PathBuf {
 }
 
 pub fn save(root: &Path, partial: &PartialStream) -> std::io::Result<()> {
+    validate_id(&partial.session_id)?;
     if partial.text.is_empty() && partial.reasoning.is_empty() && partial.tool_calls.is_empty() {
         return Ok(());
     }
     std::fs::create_dir_all(root)?;
     let path = path_for(root, &partial.session_id);
     let bytes = serde_json::to_vec(partial).map_err(std::io::Error::other)?;
-    // Atomic replace: a crash must leave either the previous checkpoint or the
-    // new one, never a half-written JSON document.
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-    }
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&tmp, &path)
+    // Atomic replace with unique temp file so concurrent writers never clobber each other.
+    atomic_write_bytes(&path, &bytes)
 }
 
 pub fn save_global(partial: &PartialStream) -> std::io::Result<()> {
@@ -79,6 +118,7 @@ pub fn save_global(partial: &PartialStream) -> std::io::Result<()> {
 }
 
 pub fn load(root: &Path, session_id: &str) -> Option<PartialStream> {
+    validate_id(session_id).ok()?;
     let path = path_for(root, session_id);
     if let Ok(bytes) = std::fs::read(&path) {
         if let Ok(partial) = serde_json::from_slice::<PartialStream>(&bytes) {
@@ -104,6 +144,7 @@ fn archived_path_for(root: &Path, session_id: &str) -> PathBuf {
 /// live partial to start a fresh stream; the archived copy keeps the interrupted
 /// answer visible until display.jsonl contains it.
 pub fn archive_global(session_id: &str) -> std::io::Result<()> {
+    validate_id(session_id)?;
     let root = global_root();
     let current = path_for(&root, session_id);
     if !current.exists() {
@@ -111,33 +152,33 @@ pub fn archive_global(session_id: &str) -> std::io::Result<()> {
     }
     std::fs::create_dir_all(&root)?;
     let archived = archived_path_for(&root, session_id);
-    let tmp = archived.with_extension("json.tmp");
     let bytes = std::fs::read(&current)?;
     if bytes.is_empty() {
         return Ok(());
     }
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-    }
-    let _ = std::fs::remove_file(&archived);
-    std::fs::rename(tmp, archived)
+    atomic_write_bytes(&archived, &bytes)
 }
 
 pub fn load_archived_global(session_id: &str) -> Option<PartialStream> {
+    validate_id(session_id).ok()?;
     let path = archived_path_for(&global_root(), session_id);
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice::<PartialStream>(&bytes).ok()
 }
 
 pub fn clear_archived_global(session_id: &str) {
+    if validate_id(session_id).is_err() {
+        return;
+    }
     let path = archived_path_for(&global_root(), session_id);
     let _ = std::fs::remove_file(path.with_extension("json.tmp"));
     let _ = std::fs::remove_file(path);
 }
 
 pub fn clear(root: &Path, session_id: &str) {
+    if validate_id(session_id).is_err() {
+        return;
+    }
     let path = path_for(root, session_id);
     let _ = std::fs::remove_file(path.with_extension("json.tmp"));
     let _ = std::fs::remove_file(path);

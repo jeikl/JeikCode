@@ -50,6 +50,11 @@ pub struct HistoryImageRef {
 
 pub const HISTORY_MAX: usize = 1000;
 
+/// 跨 TUI 实例保护窗口：不删除最近 24 小时内写入的 `image-cache` 文件，防止并开 TUI 互删对方新粘贴图片。
+const IMAGE_CACHE_GC_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+static HISTORY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct History {
     path: PathBuf,
     entries: Vec<HistoryEntry>,
@@ -156,15 +161,44 @@ impl History {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(&self.path, contents)?;
-        let _ = self.gc(); // best-effort; never fails the save
+        let tmp = self.path.with_file_name(format!(
+            ".history.{}.{}.tmp",
+            std::process::id(),
+            HISTORY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let write_res = (|| -> io::Result<()> {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        #[cfg(windows)]
+        let rename_res = match fs::rename(&tmp, &self.path) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = fs::remove_file(&self.path);
+                fs::rename(&tmp, &self.path)
+            }
+        };
+        #[cfg(not(windows))]
+        let rename_res = fs::rename(&tmp, &self.path);
+        if let Err(err) = rename_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        let _ = self.gc_with_grace(IMAGE_CACHE_GC_GRACE); // best-effort; never fails the save
         Ok(())
     }
 
     /// Best-effort garbage collection: remove any file in `cache_dir`
     /// whose 16-char-hex prefix is not referenced by any current
-    /// history entry. Called automatically after each `save()`.
-    fn gc(&self) -> io::Result<()> {
+    /// history entry AND whose mtime is older than `grace` (protects
+    /// images freshly pasted by another concurrent TUI process).
+    fn gc_with_grace(&self, grace: std::time::Duration) -> io::Result<()> {
         use std::collections::HashSet;
         let referenced: HashSet<&str> = self
             .entries
@@ -175,6 +209,7 @@ impl History {
             Ok(d) => d,
             Err(_) => return Ok(()), // dir missing — nothing to GC
         };
+        let now = std::time::SystemTime::now();
         for entry in dir.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
@@ -182,9 +217,21 @@ impl History {
                 Some(p) if p.len() == 16 && p.chars().all(|c| c.is_ascii_hexdigit()) => p,
                 _ => continue, // unrecognized — leave it alone
             };
-            if !referenced.contains(prefix) {
-                let _ = fs::remove_file(entry.path()); // best-effort
+            if referenced.contains(prefix) {
+                continue;
             }
+            if !grace.is_zero() {
+                let is_recent = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .map_or(true, |age| age < grace);
+                if is_recent {
+                    continue;
+                }
+            }
+            let _ = fs::remove_file(entry.path()); // best-effort
         }
         Ok(())
     }
@@ -423,11 +470,16 @@ mod tests {
             pastes: vec![],
         });
         h.save().unwrap();
+        assert!(
+            cache.join("cccccccccccccccc.png").exists(),
+            "recent unreferenced image must survive save() for concurrent TUI instances"
+        );
+        h.gc_with_grace(std::time::Duration::ZERO).unwrap();
         assert!(cache.join("aaaaaaaaaaaaaaaa.png").exists());
         assert!(cache.join("bbbbbbbbbbbbbbbb.png").exists());
         assert!(
             !cache.join("cccccccccccccccc.png").exists(),
-            "orphan should be GC'd"
+            "orphan should be GC'd once past the grace window"
         );
     }
 

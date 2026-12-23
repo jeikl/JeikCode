@@ -302,27 +302,17 @@ fn load_records(dir: &Path) -> SessionResult<Vec<TurnRecord>> {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        // `display.jsonl` / `display.idx.jsonl` are display/index projections,
-        // not TurnRecord transcript lines. Prefer a real transcript; if one is
-        // absent (v4-only session), derive a recall record below.
+        // Skip all registered auxiliary sidecars (display index, metrics, switches, traces)
+        // except `.display.jsonl` which serves as the v4-only fallback below.
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        if file_name.ends_with(".display.idx.jsonl") {
-            continue;
-        }
-        // Per-tool observability sidecar: not a turn transcript. Parsing it as
-        // `TurnRecord` would fail and make recall report a false corruption.
-        if file_name.ends_with(".toolmetrics.jsonl") {
-            continue;
-        }
-        // Model-switch & eval trace observability sidecars: same rationale as toolmetrics.
-        if file_name.ends_with(".model-switches.jsonl") || file_name.ends_with(".trace.jsonl") {
-            continue;
-        }
         if let Some(base) = file_name.strip_suffix(".display.jsonl") {
             display_files.push((base.to_string(), path));
+            continue;
+        }
+        if super::manager::is_auxiliary_session_artifact(file_name) {
             continue;
         }
         if let Some(base) = file_name.strip_suffix(".jsonl") {

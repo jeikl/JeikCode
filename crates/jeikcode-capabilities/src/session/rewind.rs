@@ -768,22 +768,29 @@ impl WorkspaceCheckpoint {
                 path: self.worktree.clone(),
                 source,
             })?;
-        child
-            .stdin
-            .take()
-            .expect("piped git stdin")
-            .write_all(input)
-            .map_err(|source| WorkspaceCheckpointError::Io {
-                path: self.worktree.clone(),
+        let mut stdin = child.stdin.take().expect("piped git stdin");
+        let worktree = &self.worktree;
+        let write_result = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || stdin.write_all(input));
+            let output = child.wait_with_output();
+            let wrote = writer
+                .join()
+                .map_err(|_| std::io::Error::other("git stdin writer panicked"))
+                .and_then(|res| res);
+            (wrote, output)
+        });
+        let (wrote, output) = write_result;
+        if let Err(source) = wrote {
+            return Err(WorkspaceCheckpointError::Io {
+                path: worktree.clone(),
                 source,
-            })?;
+            });
+        }
         checked(
-            child
-                .wait_with_output()
-                .map_err(|source| WorkspaceCheckpointError::Io {
-                    path: self.worktree.clone(),
-                    source,
-                })?,
+            output.map_err(|source| WorkspaceCheckpointError::Io {
+                path: worktree.clone(),
+                source,
+            })?,
             "workspace checkpoint git command",
         )
     }

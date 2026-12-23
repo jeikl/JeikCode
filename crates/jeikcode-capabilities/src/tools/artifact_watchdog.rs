@@ -27,6 +27,15 @@ pub const GLOBAL_TARGET_CAPACITY: u64 = 5 * 1024 * 1024 * 1024;
 /// 3 Days: Periodic gentle maintenance interval.
 pub const WATCHDOG_CYCLE_INTERVAL: Duration = Duration::from_secs(3 * 86400);
 
+/// 30 Days: Default TTL for unpinned artifacts during periodic maintenance.
+pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(30 * 86400);
+
+/// Soft ceiling on total unpinned artifact file count (prevents small-file inode explosion).
+pub const GLOBAL_MAX_FILES: usize = 20_000;
+
+/// Startup grace window before checking persisted maintenance state so boot stays quiet.
+const STARTUP_GRACE_DELAY: Duration = Duration::from_secs(60);
+
 /// Files scanned before a cooperative pause to keep disk queue depth near zero.
 pub const SCAN_BATCH_SIZE: usize = 80;
 
@@ -55,11 +64,12 @@ pub struct EvictionCandidate {
 }
 
 impl Ord for EvictionCandidate {
-    /// Max-Heap by mtime: youngest is at the top.
-    /// This allows maintaining a bounded heap of the OLDEST files by popping the youngest
-    /// whenever the heap exceeds the required byte budget.
+    /// Max-Heap ordering: `(pinned, mtime)` puts pinned and newest entries at the top
+    /// so bounded replacement always drops the least-urgent eviction candidate first.
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.mtime.cmp(&other.mtime)
+        self.pinned
+            .cmp(&other.pinned)
+            .then_with(|| self.mtime.cmp(&other.mtime))
     }
 }
 
@@ -76,10 +86,55 @@ pub struct ArtifactWatchdog {
     max_capacity: u64,
     target_capacity: u64,
     cycle_interval: Duration,
+    max_age: Option<Duration>,
+    max_files: Option<usize>,
+    state_path: Option<PathBuf>,
 }
 
 fn default_sessions_root() -> PathBuf {
     crate::paths::config_dir().join("sessions")
+}
+
+fn default_state_path() -> PathBuf {
+    crate::paths::config_dir()
+        .join("cache")
+        .join("artifact-watchdog-state.json")
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_last_maintenance_ms(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    let val = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    val.get("last_maintenance_ms")?.as_u64()
+}
+
+fn write_last_maintenance_ms(path: &Path, ts_ms: u64) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({ "last_maintenance_ms": ts_ms });
+    if let Ok(bytes) = serde_json::to_vec(&body) {
+        let tmp = path.with_file_name(format!(
+            ".artifact-watchdog-state.{}.tmp",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            #[cfg(windows)]
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::rename(&tmp, path);
+            }
+            #[cfg(not(windows))]
+            let _ = std::fs::rename(&tmp, path);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 impl ArtifactWatchdog {
@@ -88,7 +143,11 @@ impl ArtifactWatchdog {
         let wd = GLOBAL_WATCHDOG
             .get_or_init(|| {
                 let sessions_root = default_sessions_root();
-                let inst = Arc::new(Self::new(sessions_root));
+                let mut inst = Self::new(sessions_root);
+                inst.max_age = Some(DEFAULT_MAX_AGE);
+                inst.max_files = Some(GLOBAL_MAX_FILES);
+                inst.state_path = Some(default_state_path());
+                let inst = Arc::new(inst);
                 inst.clone().spawn_initial_scan();
                 inst
             })
@@ -99,12 +158,17 @@ impl ArtifactWatchdog {
 
     /// Ensures the async background loop is actively listening, if inside a Tokio runtime.
     pub fn ensure_background_loop_started(&self) {
-        if !WATCHDOG_LOOP_STARTED.swap(true, Ordering::Relaxed)
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let wd = Self::global();
-            wd.start_background_loop(cancel);
+        // 先确认当前线程处于 Tokio runtime 内再置位，避免首次在同步线程调用时永久禁用后台清理。
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if !WATCHDOG_LOOP_STARTED.swap(true, Ordering::Relaxed) {
+            if let Some(wd) = GLOBAL_WATCHDOG.get().cloned() {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                wd.start_background_loop(cancel);
+            } else {
+                WATCHDOG_LOOP_STARTED.store(false, Ordering::Relaxed);
+            }
         }
     }
 
@@ -132,6 +196,9 @@ impl ArtifactWatchdog {
             max_capacity,
             target_capacity,
             cycle_interval,
+            max_age: None,
+            max_files: None,
+            state_path: None,
         }
     }
 
@@ -204,6 +271,27 @@ impl ArtifactWatchdog {
             // Skip immediate tick to avoid contending during process startup.
             timer.tick().await;
 
+            // 若距上次落盘维护已超周期（解决进程重启重置 72h 计时器），宽限 60s 后补跑一次。
+            if self.state_path.is_some() {
+                let due_now = self
+                    .state_path
+                    .as_deref()
+                    .and_then(read_last_maintenance_ms)
+                    .map(|last| {
+                        let elapsed = now_epoch_ms().saturating_sub(last);
+                        elapsed >= self.cycle_interval.as_millis() as u64
+                    })
+                    .unwrap_or(true);
+                if due_now {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(STARTUP_GRACE_DELAY) => {
+                            self.perform_periodic_maintenance().await;
+                        }
+                    }
+                }
+            }
+
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -226,23 +314,138 @@ impl ArtifactWatchdog {
             return 0;
         }
         let bytes_to_free = current.saturating_sub(self.target_capacity);
-        self.evict_oldest_bytes_with(bytes_to_free, true).await
+        let freed = self.evict_oldest_bytes_with(bytes_to_free, true).await;
+        tracing::info!(
+            target: "jeikcode::artifact_watchdog",
+            freed_bytes = freed,
+            remaining_bytes = self.global_bytes(),
+            "artifact watchdog emergency eviction finished"
+        );
+        freed
     }
 
-    /// Periodic maintenance: called every 3 days. Evicts the oldest 30% of data.
-    /// Pinned artifacts (compaction archives) are EXEMPT from this routine cycle.
+    /// Periodic maintenance: runs TTL + file-count pruning (when configured) plus
+    /// oldest-30% byte turnover. Pinned artifacts (compaction archives) are EXEMPT.
     pub async fn perform_periodic_maintenance(&self) -> u64 {
-        let current = self.global_bytes();
-        if current == 0 {
-            return 0;
+        let mut freed = 0u64;
+        if self.max_age.is_some() || self.max_files.is_some() {
+            let (ttl_freed, removed_files) = self.prune_expired_and_excess().await;
+            freed = freed.saturating_add(ttl_freed);
+            if removed_files > 0 {
+                tracing::info!(
+                    target: "jeikcode::artifact_watchdog",
+                    removed_files,
+                    freed_bytes = ttl_freed,
+                    "artifact watchdog TTL/file-count maintenance finished"
+                );
+            }
         }
-        // Evict oldest 30% to maintain steady lifecycle turnover.
+        let current = self.global_bytes();
         let bytes_to_free = current.saturating_mul(30) / 100;
         if bytes_to_free > 0 {
-            self.evict_oldest_bytes_with(bytes_to_free, false).await
-        } else {
-            0
+            let byte_freed = self.evict_oldest_bytes_with(bytes_to_free, false).await;
+            freed = freed.saturating_add(byte_freed);
         }
+        if let Some(state_path) = self.state_path.as_deref() {
+            write_last_maintenance_ms(state_path, now_epoch_ms());
+        }
+        tracing::info!(
+            target: "jeikcode::artifact_watchdog",
+            freed_bytes = freed,
+            remaining_bytes = self.global_bytes(),
+            "artifact watchdog periodic maintenance finished"
+        );
+        freed
+    }
+
+    async fn prune_expired_and_excess(&self) -> (u64, usize) {
+        let sessions_dir = self.sessions_dir.clone();
+        let global_bytes = Arc::clone(&self.global_bytes);
+        let max_age = self.max_age;
+        let max_files = self.max_files;
+        let now = SystemTime::now();
+        tokio::task::spawn_blocking(move || {
+            let artifact_dirs = collect_artifact_dirs(&sessions_dir);
+            let mut scanned = 0usize;
+            let mut removed_files = 0usize;
+            let mut freed = 0u64;
+            let mut surviving: Vec<EvictionCandidate> = Vec::new();
+            for dir in &artifact_dirs {
+                let Ok(read_dir) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in read_dir.flatten() {
+                    scanned += 1;
+                    if scanned % SCAN_BATCH_SIZE == 0 {
+                        std::thread::sleep(SCAN_YIELD_SLEEP);
+                    }
+                    let file_name = entry.file_name();
+                    let name = file_name.to_string_lossy();
+                    if name.ends_with(".tmp") || name.ends_with(".pin") {
+                        continue;
+                    }
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() || dir.join(format!("{name}.pin")).exists() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let size = meta.len();
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    let expired = max_age.is_some_and(|ttl| {
+                        now.duration_since(mtime).map_or(false, |age| age >= ttl)
+                    });
+                    if expired {
+                        if std::fs::remove_file(&path).is_ok() {
+                            freed = freed.saturating_add(size);
+                            removed_files += 1;
+                            let _ = global_bytes.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |cur| Some(cur.saturating_sub(size)),
+                            );
+                            std::thread::sleep(DELETE_YIELD_SLEEP);
+                        }
+                    } else if max_files.is_some() {
+                        surviving.push(EvictionCandidate {
+                            path,
+                            size,
+                            mtime,
+                            pinned: false,
+                        });
+                    }
+                }
+            }
+            if let Some(cap) = max_files {
+                if surviving.len() > cap {
+                    surviving.sort_by(|a, b| a.mtime.cmp(&b.mtime));
+                    let excess = surviving.len() - cap;
+                    for candidate in surviving.into_iter().take(excess) {
+                        if std::fs::remove_file(&candidate.path).is_ok() {
+                            freed = freed.saturating_add(candidate.size);
+                            removed_files += 1;
+                            let _ = global_bytes.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |cur| Some(cur.saturating_sub(candidate.size)),
+                            );
+                            std::thread::sleep(DELETE_YIELD_SLEEP);
+                        }
+                    }
+                }
+            }
+            for dir in artifact_dirs {
+                if let Ok(mut rd) = std::fs::read_dir(&dir) {
+                    if rd.next().is_none() {
+                        let _ = std::fs::remove_dir(&dir);
+                    }
+                }
+            }
+            (freed, removed_files)
+        })
+        .await
+        .unwrap_or((0, 0))
     }
 
     /// Synchronously scan all `.artifacts` directories to compute the real disk byte total.
@@ -327,7 +530,7 @@ impl ArtifactWatchdog {
                         let size = meta.len();
                         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
 
-                        if heap_bytes < target_bytes || heap.len() < MAX_HEAP_CANDIDATES {
+                        if heap_bytes < target_bytes && heap.len() < MAX_HEAP_CANDIDATES {
                             heap.push(EvictionCandidate {
                                 path,
                                 size,
@@ -336,8 +539,8 @@ impl ArtifactWatchdog {
                             });
                             heap_bytes = heap_bytes.saturating_add(size);
                         } else if let Some(youngest) = heap.peek() {
-                            // If this file is older than the youngest in our heap, replace it.
-                            if mtime < youngest.mtime {
+                            // Compare `(pinned, mtime)` so pinned archives are popped before unpinned files.
+                            if (pinned, mtime) < (youngest.pinned, youngest.mtime) {
                                 let popped = heap.pop().unwrap();
                                 heap_bytes = heap_bytes.saturating_sub(popped.size);
                                 heap.push(EvictionCandidate {

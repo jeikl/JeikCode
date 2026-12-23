@@ -350,11 +350,12 @@ impl SnapshotHook {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                let join = handle.spawn_blocking(job);
-                self.inflight_jobs
+                let mut jobs = self
+                    .inflight_jobs
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(join);
+                    .unwrap_or_else(|error| error.into_inner());
+                jobs.retain(|job| !job.is_finished());
+                jobs.push(handle.spawn_blocking(job));
             }
             Err(_) => job(),
         }

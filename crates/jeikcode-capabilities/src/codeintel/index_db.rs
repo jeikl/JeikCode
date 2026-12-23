@@ -47,7 +47,7 @@ impl IndexDb {
         // upserts; journal_size_limit caps WAL growth between checkpoints.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = OFF;
+             PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -32768;
@@ -101,13 +101,13 @@ impl IndexDb {
     /// keeps the "full re-parse, kept=0" contract without needing exclusive
     /// file access.
     pub fn clear_all(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().map_err(|_| {
+        let mut conn = self.conn.lock().map_err(|_| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                 Some("lock poisoned".into()),
             )
         })?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "DELETE FROM file_units;
              DELETE FROM graph_meta;
@@ -228,7 +228,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_unit_writes(&tx, upsert_units, deleted_paths)?;
         tx.commit()?;
         drop(conn);
@@ -251,7 +251,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_unit_writes(&tx, upsert_units, deleted_paths)?;
 
         // Full graph snapshot — only for cold-start / first-build callers.
@@ -287,7 +287,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_prepared_unit_writes(&tx, prepared, deleted)?;
         tx.commit()?;
         // No checkpoint here. Streaming init used to PASSIVE-checkpoint every
@@ -327,7 +327,7 @@ impl IndexDb {
                 let _ = conn.execute_batch(
                     "PRAGMA locking_mode = NORMAL;
                      PRAGMA journal_mode = WAL;
-                     PRAGMA synchronous = OFF;
+                     PRAGMA synchronous = NORMAL;
                      PRAGMA wal_autocheckpoint = 1000;
                      PRAGMA journal_size_limit = 67108864;",
                 );
@@ -355,7 +355,7 @@ impl IndexDb {
             )
         })?;
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         apply_prepared_unit_writes(&tx, upsert_units, deleted_paths)?;
 
         if let Some(compressed) = compressed_graph {
@@ -379,26 +379,33 @@ impl IndexDb {
     /// one-time compose from existing SQLite units so the next process start
     /// can skip both the tree walk and call-graph recomposition.
     pub fn save_graph_only(&self, walk_fp: u64, graph: &CodeGraph) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().map_err(|_| {
+        let compressed_graph = bincode::serialize(graph)
+            .ok()
+            .and_then(|bytes| zstd::stream::encode_all(&bytes[..], 1).ok());
+        let mut conn = self.conn.lock().map_err(|_| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                 Some("lock poisoned".into()),
             )
         })?;
-        if let Ok(graph_bytes) = bincode::serialize(graph) {
-            if let Ok(compressed_graph) = zstd::stream::encode_all(&graph_bytes[..], 1) {
-                conn.execute(
-                    "INSERT INTO graph_meta (id, walk_fp, data)
-                     VALUES (1, ?, ?)
-                     ON CONFLICT(id) DO UPDATE SET
-                         walk_fp = excluded.walk_fp,
-                         data = excluded.data",
-                    params![walk_fp as i64, compressed_graph],
-                )?;
-            }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(compressed_graph) = compressed_graph {
+            tx.execute(
+                "INSERT INTO graph_meta (id, walk_fp, data)
+                 VALUES (1, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                     walk_fp = excluded.walk_fp,
+                     data = excluded.data",
+                params![walk_fp as i64, compressed_graph],
+            )?;
         }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('walk_fp', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![walk_fp.to_string()],
+        )?;
+        tx.commit()?;
         drop(conn);
-        let _ = self.set_walk_fp(walk_fp);
         self.checkpoint();
         Ok(())
     }

@@ -8158,7 +8158,7 @@ impl AppState {
         drop(writer);
         if let Some(path) = session_queue_file_path(&sid) {
             if let Ok(json_str) = serde_json::to_string_pretty(&cloned_list) {
-                let _ = tokio::fs::write(path, json_str).await;
+                write_queue_file_atomic(&path, &json_str).await;
             }
         }
         let revision = bump_queue_revision(&sid).await;
@@ -12648,10 +12648,13 @@ pub(crate) struct ImageSidecar {
     pub sets: Vec<Vec<ImageData>>,
 }
 
-fn image_sidecar_path(working_dir: &std::path::Path, session_id: &str) -> PathBuf {
-    jeikcode_capabilities::session::SessionManager::for_project(working_dir)
-        .root()
-        .join(format!("{session_id}.images.json"))
+fn image_sidecar_path(working_dir: &std::path::Path, session_id: &str) -> Option<PathBuf> {
+    jeikcode_capabilities::session::validate_session_id(session_id).ok()?;
+    Some(
+        jeikcode_capabilities::session::SessionManager::for_project(working_dir)
+            .root()
+            .join(format!("{session_id}.images.json")),
+    )
 }
 
 /// Append a VL-preprocessed message's ORIGINAL images to the session's display-only
@@ -12665,14 +12668,31 @@ pub(crate) fn append_display_images(
     if images.is_empty() {
         return;
     }
-    let path = image_sidecar_path(working_dir, session_id);
+    let Some(path) = image_sidecar_path(working_dir, session_id) else {
+        return;
+    };
     let mut sidecar: ImageSidecar = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     sidecar.sets.push(images);
     if let Ok(bytes) = serde_json::to_vec(&sidecar) {
-        let _ = std::fs::write(&path, bytes);
+        static IMG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = IMG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{session_id}.images.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            #[cfg(windows)]
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            #[cfg(not(windows))]
+            let _ = std::fs::rename(&tmp, &path);
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -12684,7 +12704,10 @@ pub(crate) fn attach_display_images(
     working_dir: &std::path::Path,
     session_id: &str,
 ) {
-    let sets = std::fs::read(image_sidecar_path(working_dir, session_id))
+    let Some(path) = image_sidecar_path(working_dir, session_id) else {
+        return;
+    };
+    let sets = std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ImageSidecar>(&bytes).ok())
         .map(|sidecar| sidecar.sets)
@@ -13046,6 +13069,21 @@ const MAX_CACHED_DISPLAY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHED_DISPLAY_ENTRIES: usize = 8;
 const MAX_CACHED_DISPLAY_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
+static GLOBAL_DISPLAY_CACHE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn add_global_display_bytes(bytes: u64) {
+    GLOBAL_DISPLAY_CACHE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn sub_global_display_bytes(bytes: u64) {
+    let _ = GLOBAL_DISPLAY_CACHE_BYTES.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |current| Some(current.saturating_sub(bytes)),
+    );
+}
+
 struct DisplayLogCacheEntry {
     key: String,
     log_mtime: Option<std::time::SystemTime>,
@@ -13061,9 +13099,17 @@ struct DisplayLogCache {
     entries: HashMap<String, DisplayLogCacheEntry>,
     order: std::collections::VecDeque<String>,
     total_bytes: u64,
+    track_global: bool,
 }
 
 impl DisplayLogCache {
+    fn sharded() -> Self {
+        Self {
+            track_global: true,
+            ..Self::default()
+        }
+    }
+
     fn get(
         &mut self,
         key: &str,
@@ -13094,40 +13140,58 @@ impl DisplayLogCache {
         let key = entry.key.clone();
         let bytes = entry.log_len.saturating_add(entry.meta_len);
         if let Some(previous) = self.entries.remove(&key) {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(previous.log_len.saturating_add(previous.meta_len));
+            let prev_bytes = previous.log_len.saturating_add(previous.meta_len);
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+            if self.track_global {
+                sub_global_display_bytes(prev_bytes);
+            }
         }
         self.order.retain(|item| item != &key);
         self.order.push_back(key.clone());
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if self.track_global {
+            add_global_display_bytes(bytes);
+        }
         self.entries.insert(key, entry);
         while self.entries.len() > MAX_CACHED_DISPLAY_ENTRIES
             || self.total_bytes > MAX_CACHED_DISPLAY_TOTAL_BYTES
+            || (self.track_global
+                && GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+                    > MAX_CACHED_DISPLAY_TOTAL_BYTES)
         {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(evicted.log_len.saturating_add(evicted.meta_len));
+                let evicted_bytes = evicted.log_len.saturating_add(evicted.meta_len);
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+                if self.track_global {
+                    sub_global_display_bytes(evicted_bytes);
+                }
             }
         }
     }
 
     fn invalidate_session(&mut self, session_id: &str) {
+        let target_name = format!("{session_id}.display.jsonl");
         let keys: Vec<String> = self
             .entries
             .keys()
-            .filter(|k| k.contains(session_id))
+            .filter(|k| {
+                std::path::Path::new(k.as_str())
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    == Some(target_name.as_str())
+            })
             .cloned()
             .collect();
         for key in keys {
             if let Some(removed) = self.entries.remove(&key) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(removed.log_len.saturating_add(removed.meta_len));
+                let removed_bytes = removed.log_len.saturating_add(removed.meta_len);
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+                if self.track_global {
+                    sub_global_display_bytes(removed_bytes);
+                }
             }
             self.order.retain(|item| item != &key);
         }
@@ -13164,7 +13228,7 @@ fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCach
         std::sync::OnceLock::new();
     let shards = SHARDS.get_or_init(|| {
         (0..DISPLAY_CACHE_SHARDS)
-            .map(|_| std::sync::Mutex::new(DisplayLogCache::default()))
+            .map(|_| std::sync::Mutex::new(DisplayLogCache::sharded()))
             .collect()
     });
     &shards[display_cache_shard_idx(id)]
@@ -15059,21 +15123,26 @@ async fn release_session_for_delete_or_error(
 
 /// 清理已删除或已迁出源会话的全局 sidecar 状态、后台任务、MCP 会话池与临时日志。
 async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
-    // Global sidecars are session-id keyed and are not under the
-    // project bucket; delete them with the session.
-    jeikcode_capabilities::session::inputs::clear_global(session_id);
-    jeikcode_capabilities::session::partial::clear_global(session_id);
+    // 先作废后端展示缓存并异步清理队列文件与全部全局 sidecar（含 archived partial）。
+    invalidate_display_log_cache(session_id);
+    clear_session_queue_completely(session_id).await;
+    let sid_sidecars = session_id.to_string();
+    let _ = spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::inputs::clear_global(&sid_sidecars);
+        jeikcode_capabilities::session::partial::clear_global(&sid_sidecars);
+        jeikcode_capabilities::session::partial::clear_archived_global(&sid_sidecars);
+    })
+    .await;
     let working_dir = state.project.read().await.working_dir.clone();
     let id_for_cleanup = session_id.to_string();
     let active_chats_cleanup = state.active_chats.clone();
-    // Session files are already gone. Reap MCP, kill session background tasks,
-    // and clean up session background log files asynchronously.
+    // Session files are already gone. Reap MCP and ephemeral session logs asynchronously.
     tokio::spawn(async move {
         let pool = jeikcode_capabilities::mcp::SessionMcpPool::global();
         pool.retire_session(&working_dir, &id_for_cleanup).await;
         pool.retire_session_id(&id_for_cleanup).await;
 
-        // Cascade terminate all background services owned by this session
+        // Idempotent backstop in case caller invoked cleanup without pre-cancelling.
         jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&id_for_cleanup);
         jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
         crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&id_for_cleanup);
@@ -15448,6 +15517,11 @@ async fn delete_session(
     if let Err(resp) = release_session_for_delete_or_error(&hash, &id).await {
         return resp;
     }
+    // 删盘前先同步取消预压缩、子代理与后台 bash，阻断删除后并发回写复活 sidecar。
+    jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&id);
+    jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id);
+    crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&id);
+    jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id);
 
     let delete_hash = hash.clone();
     let delete_id = id.clone();
@@ -15518,29 +15592,6 @@ fn collect_project_bucket_session_ids_in_root(
     let Ok(entries) = std::fs::read_dir(&bucket_dir) else {
         return Vec::new();
     };
-    const KNOWN_EXTS: &[&str] = &[
-        ".display.idx.jsonl",
-        ".display.meta.json",
-        ".display.jsonl",
-        ".toolmetrics.jsonl",
-        ".model-switches.jsonl",
-        ".trace.jsonl.old",
-        ".trace.jsonl",
-        ".pending_permission.json",
-        ".precompact.json",
-        ".presentation.json",
-        ".ui.json",
-        ".tasks.json",
-        ".request.json",
-        ".images.json",
-        ".rewind.txn",
-        ".snapshot",
-        ".inflight",
-        ".rewind",
-        ".jsonl",
-        ".meta",
-        ".json",
-    ];
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".lock") {
@@ -15553,13 +15604,10 @@ fn collect_project_bucket_session_ids_in_root(
             }
             continue;
         }
-        for ext in KNOWN_EXTS {
-            if let Some(stem) = name.strip_suffix(ext) {
-                let clean = stem.trim();
-                if !clean.is_empty() {
-                    ids.insert(clean.to_string());
-                }
-                break;
+        if let Some((stem, _)) = jeikcode_capabilities::session::strip_session_suffix(&name) {
+            let clean = stem.trim();
+            if !clean.is_empty() {
+                ids.insert(clean.to_string());
             }
         }
     }
@@ -16278,192 +16326,266 @@ async fn patch_session_message(
     Json(req): Json<PatchMessageRequest>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let _ = state_clone
+    let stopped = state_clone
         .active_chats
         .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
         .await;
     let _ = crate::native_live::cancel_via_registry(&id);
+    if !stopped {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session turn is still stopping; retry shortly",
+            })),
+        )
+            .into_response();
+    }
 
-    let sessions_root = NativeSessionManager::sessions_root();
-    let bucket = if valid_project_bucket(&hash) {
-        hash.clone()
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-        resolved.project_hash
-    } else {
-        hash.clone()
-    };
-    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-    let (manager, mut snapshot, mut meta) =
-        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
-            (Ok(s), Ok(m)) => (manager, s, m),
-            _ => {
-                if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr =
-                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
-                    if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
-                        (mgr, s, m)
+    enum PatchOutcome {
+        Early(axum::response::Response),
+        Done {
+            bucket: String,
+            revision: u64,
+            real_index: usize,
+            message_count: usize,
+            truncate_after: bool,
+            expected_message_id: Option<String>,
+            text: String,
+            images: Option<Vec<ImageInput>>,
+        },
+    }
+
+    let hash_bg = hash.clone();
+    let id_bg = id.clone();
+    let outcome = spawn_blocking_isolated(move || {
+        let sessions_root = NativeSessionManager::sessions_root();
+        let bucket = if valid_project_bucket(&hash_bg) {
+            hash_bg.clone()
+        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+            resolved.project_hash
+        } else {
+            hash_bg.clone()
+        };
+        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+        let (manager, mut snapshot, mut meta) =
+            match (manager.load_snapshot(&id_bg), manager.read_meta(&id_bg)) {
+                (Ok(s), Ok(m)) => (manager, s, m),
+                _ => {
+                    if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+                        let mgr = NativeSessionManager::with_root(
+                            sessions_root.join(&resolved.project_hash),
+                        );
+                        if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id_bg), mgr.read_meta(&id_bg)) {
+                            (mgr, s, m)
+                        } else {
+                            return PatchOutcome::Early(
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                                )
+                                    .into_response(),
+                            );
+                        }
                     } else {
-                        return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
+                        return PatchOutcome::Early(
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                            )
+                                .into_response(),
+                        );
                     }
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
                 }
+            };
+
+        let target_idx = resolve_target_message_index(
+            &snapshot.messages,
+            index,
+            req.expected_text.as_deref(),
+            req.expected_role.as_deref(),
+            req.expected_message_id.as_deref(),
+        );
+        let Some(real_index) = target_idx else {
+            // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
+            // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
+            if target_compacted_in_display(&manager, &id_bg, req.expected_message_id.as_deref()) {
+                return PatchOutcome::Early(
+                    (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "success": false,
+                            "compacted": true,
+                            "error": "target message was compacted out of context"
+                        })),
+                    )
+                        .into_response(),
+                );
+            }
+            return PatchOutcome::Early(
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "success": false, "error": "message not found" })),
+                )
+                    .into_response(),
+            );
+        };
+        let display_target_id = snapshot.messages[real_index]
+            .id
+            .clone()
+            .or_else(|| req.expected_message_id.clone());
+        snapshot.messages[real_index].text = req.text.clone();
+        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
+            snapshot.messages[real_index].display_text = Some(req.text.clone());
+        }
+        if let Some(imgs) = req.images.as_ref() {
+            snapshot.messages[real_index].images = imgs
+                .iter()
+                .map(|img| {
+                    jeikcode_kernel::message::ImageContent::user(
+                        img.media_type.clone(),
+                        img.data.clone(),
+                    )
+                })
+                .collect();
+        }
+        let truncate_after = req.truncate_after.unwrap_or(false);
+        let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
+        if truncate_after {
+            let keep_count = real_index + 1;
+            snapshot.messages.truncate(keep_count);
+            let (turn_c, req_c) =
+                jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+            snapshot.turn_counter = turn_c;
+            snapshot.request_counter = req_c;
+            derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
+        }
+        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+        meta.compacted_context_tokens = None;
+        meta.mutation_revision = meta.mutation_revision.saturating_add(1);
+        meta.updated_at = jeikcode_capabilities::session::now_ms();
+        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+        if truncate_after {
+            resync_todo_board_after_rewind(&id_bg, &snapshot.messages);
+        }
+        if let Err(e) = manager.save_snapshot(&id_bg, &snapshot) {
+            return PatchOutcome::Early(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response(),
+            );
+        }
+        manager.clear_inflight_snapshot(&id_bg);
+        invalidate_session_precompute_after_mutation(&manager, &id_bg, &snapshot.messages);
+        if truncate_after {
+            let surviving_ids: std::collections::HashSet<String> = snapshot
+                .messages
+                .iter()
+                .filter_map(|message| message.id.clone())
+                .collect();
+            let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+                &id_bg,
+                &surviving_ids,
+            );
+            jeikcode_capabilities::session::partial::clear_global(&id_bg);
+            jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        }
+        if let Err(error) = manager.write_meta(&meta) {
+            tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after patch");
+        }
+        clear_session_telemetry_on_mutation(&manager, &id_bg);
+        if let Some(surviving) = derived_turns.as_ref() {
+            prune_derived_turns(&manager, &id_bg, surviving);
+        }
+        let display_images: Vec<ImageData> = req
+            .images
+            .as_ref()
+            .map(|images| {
+                images
+                    .iter()
+                    .map(|image| ImageData {
+                        media_type: image.media_type.clone(),
+                        data: image.data.clone(),
+                        missing: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let surviving_last_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        let completed_turns: Vec<u64> = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .collect();
+        let rewritten = rewrite_display_for_mutation(
+            &manager,
+            &id_bg,
+            DisplayMutation::Patch {
+                target_id: display_target_id.as_deref(),
+                text: &req.text,
+                images: &display_images,
+                truncate_after,
+            },
+            surviving_last_turn,
+            &completed_turns,
+        );
+        if !rewritten {
+            let _ = manager.invalidate_display(&id_bg);
+        }
+        invalidate_display_log_cache(&id_bg);
+        PatchOutcome::Done {
+            bucket,
+            revision: meta.mutation_revision,
+            real_index,
+            message_count: snapshot.messages.len(),
+            truncate_after,
+            expected_message_id: req.expected_message_id,
+            text: req.text,
+            images: req.images,
+        }
+    })
+    .await;
+
+    let (bucket, revision, real_index, message_count, truncate_after, expected_message_id, text, images) =
+        match outcome {
+            Ok(PatchOutcome::Early(resp)) => return resp,
+            Ok(PatchOutcome::Done {
+                bucket,
+                revision,
+                real_index,
+                message_count,
+                truncate_after,
+                expected_message_id,
+                text,
+                images,
+            }) => (
+                bucket,
+                revision,
+                real_index,
+                message_count,
+                truncate_after,
+                expected_message_id,
+                text,
+                images,
+            ),
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+                )
+                    .into_response();
             }
         };
 
-    let target_idx = resolve_target_message_index(
-        &snapshot.messages,
-        index,
-        req.expected_text.as_deref(),
-        req.expected_role.as_deref(),
-        req.expected_message_id.as_deref(),
-    );
-    let Some(real_index) = target_idx else {
-        // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
-        // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
-        if target_compacted_in_display(&manager, &id, req.expected_message_id.as_deref()) {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "success": false,
-                    "compacted": true,
-                    "error": "target message was compacted out of context"
-                })),
-            )
-                .into_response();
-        }
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "success": false, "error": "message not found" })),
-        )
-            .into_response();
-    };
-    let display_target_id = snapshot.messages[real_index]
-        .id
-        .clone()
-        .or_else(|| req.expected_message_id.clone());
-    snapshot.messages[real_index].text = req.text.clone();
-    if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
-        snapshot.messages[real_index].display_text = Some(req.text.clone());
-    }
-    if let Some(imgs) = req.images.as_ref() {
-        snapshot.messages[real_index].images = imgs
-            .iter()
-            .map(|img| {
-                jeikcode_kernel::message::ImageContent::user(
-                    img.media_type.clone(),
-                    img.data.clone(),
-                )
-            })
-            .collect();
-    }
-    let truncate_after = req.truncate_after.unwrap_or(false);
-    let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
-    if truncate_after {
-        // Edit = rewrite: the edited prompt is now the tail of the model
-        // context. Every later message, stat, display-only row, transcript
-        // turn and presentation anchor must disappear with it.
-        let keep_count = real_index + 1;
-        snapshot.messages.truncate(keep_count);
-        let (turn_c, req_c) =
-            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-        snapshot.turn_counter = turn_c;
-        snapshot.request_counter = req_c;
-        derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
-    }
-    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
-    meta.compacted_context_tokens = None;
-    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
-    meta.updated_at = jeikcode_capabilities::session::now_ms();
-    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-    if truncate_after {
-        resync_todo_board_after_rewind(&id, &snapshot.messages);
-    }
-    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-        )
-            .into_response();
-    }
-    manager.clear_inflight_snapshot(&id);
-    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-    if truncate_after {
-        // Identity, not timestamp: any durable input whose user row is not
-        // in the surviving snapshot belongs to a removed branch. This also
-        // cleans a stale branch left by an EARLIER rewind whose rows can be
-        // older than the current target.
-        let surviving_ids: std::collections::HashSet<String> = snapshot
-            .messages
-            .iter()
-            .filter_map(|message| message.id.clone())
-            .collect();
-        let _ =
-            jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
-        jeikcode_capabilities::session::partial::clear_global(&id);
-        jeikcode_capabilities::session::partial::clear_archived_global(&id);
-    }
-    let _ = manager.write_meta(&meta);
-    clear_session_telemetry_on_mutation(&manager, &id);
-    if let Some(surviving) = derived_turns.as_ref() {
-        prune_derived_turns(&manager, &id, surviving);
-    }
-    // In-place v4 mutation: preserve every row before the edit (including
-    // display-only/presentation rows), drop the downstream tail, refresh the
-    // edited row. Only fall back to invalidation when the log/target id is
-    // unavailable (legacy/missing v4).
-    let display_images: Vec<ImageData> = req
-        .images
-        .as_ref()
-        .map(|images| {
-            images
-                .iter()
-                .map(|image| ImageData {
-                    media_type: image.media_type.clone(),
-                    data: image.data.clone(),
-                    missing: false,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let surviving_last_turn = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid)
-        .map(|stat| stat.turn_id)
-        .max()
-        .unwrap_or(0);
-    let completed_turns: Vec<u64> = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid && stat.turn_id != 0)
-        .map(|stat| stat.turn_id)
-        .collect();
-    let rewritten = rewrite_display_for_mutation(
-        &manager,
-        &id,
-        DisplayMutation::Patch {
-            target_id: display_target_id.as_deref(),
-            text: &req.text,
-            images: &display_images,
-            truncate_after,
-        },
-        surviving_last_turn,
-        &completed_turns,
-    );
-    if !rewritten {
-        let _ = manager.invalidate_display(&id);
-    }
-    invalidate_display_log_cache(&id);
     let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
     let now = std::time::SystemTime::now()
@@ -16473,12 +16595,12 @@ async fn patch_session_message(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
         action: "patch".into(),
-        message_id: req.expected_message_id,
+        message_id: expected_message_id,
         source_index: Some(real_index),
-        text: Some(req.text),
-        images: req.images,
+        text: Some(text),
+        images,
         delete_turn: None,
         target_index: None,
         target_message_id: None,
@@ -16489,11 +16611,9 @@ async fn patch_session_message(
         .active_chats
         .broadcast_to_session(&id, event)
         .await;
-    // 跨实例：没有活跃订阅者的标签页也必须作废本地缓存，因此除会话总线外
-    // 再走一条全局失效总线（只带 revision，不背 payload）。
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
 
@@ -16501,9 +16621,9 @@ async fn patch_session_message(
         StatusCode::OK,
         Json(serde_json::json!({
             "success": true,
-            "revision": meta.mutation_revision,
+            "revision": revision,
             "source_index": real_index,
-            "message_count": snapshot.messages.len(),
+            "message_count": message_count,
             "truncated": truncate_after,
         })),
     )
@@ -16517,82 +16637,110 @@ async fn delete_session_message(
     Query(query): Query<DeleteMessageQuery>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let _ = state_clone
+    let stopped = state_clone
         .active_chats
         .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
         .await;
     let _ = crate::native_live::cancel_via_registry(&id);
-
-    let sessions_root = NativeSessionManager::sessions_root();
-    let bucket = if valid_project_bucket(&hash) {
-        hash.clone()
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-        resolved.project_hash
-    } else {
-        hash.clone()
-    };
-    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-    let (manager, mut snapshot, mut meta) =
-        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
-            (Ok(s), Ok(m)) => (manager, s, m),
-            _ => {
-                if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr =
-                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
-                    if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
-                        (mgr, s, m)
-                    } else {
-                        return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                    }
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                }
-            }
-        };
-
-    let target_idx = resolve_target_message_index(
-        &snapshot.messages,
-        index,
-        query.expected_text.as_deref(),
-        query.expected_role.as_deref(),
-        query.expected_message_id.as_deref(),
-    );
-    let Some(real_index) = target_idx else {
+    if !stopped {
         return (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "notFound": true })),
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session turn is still stopping; retry shortly",
+            })),
         )
             .into_response();
-    };
-    let display_target_id = snapshot.messages[real_index]
-        .id
-        .clone()
-        .or_else(|| query.expected_message_id.clone());
+    }
 
-    let delete_turn = query.delete_turn.unwrap_or(false);
-    let before_len = snapshot.messages.len();
-    let mutation_start_idx;
-    if delete_turn {
-        // 用户消息删除（整回合删除：删除该用户消息以及随后的整轮 Agent 中间输出和回答）
-        mutation_start_idx = real_index;
-        let mut end = real_index + 1;
-        while end < snapshot.messages.len()
-            && snapshot.messages[end].role != jeikcode_kernel::message::Role::User
-        {
-            end += 1;
-        }
-        snapshot.messages.drain(real_index..end);
-    } else {
-        // Agent 消息删除（删除当轮 Agent 的所有中间输出、工具调用和最终回答，保留前置 User 消息）
-        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Assistant
+    enum DeleteOutcome {
+        Early(axum::response::Response),
+        Done {
+            bucket: String,
+            revision: u64,
+            mutation_start_idx: usize,
+            delete_turn: bool,
+            expected_message_id: Option<String>,
+        },
+    }
+
+    let hash_bg = hash.clone();
+    let id_bg = id.clone();
+    let outcome = spawn_blocking_isolated(move || {
+        let sessions_root = NativeSessionManager::sessions_root();
+        let bucket = if valid_project_bucket(&hash_bg) {
+            hash_bg.clone()
+        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+            resolved.project_hash
+        } else {
+            hash_bg.clone()
+        };
+        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+        let (manager, mut snapshot, mut meta) =
+            match (manager.load_snapshot(&id_bg), manager.read_meta(&id_bg)) {
+                (Ok(s), Ok(m)) => (manager, s, m),
+                _ => {
+                    if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+                        let mgr = NativeSessionManager::with_root(
+                            sessions_root.join(&resolved.project_hash),
+                        );
+                        if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id_bg), mgr.read_meta(&id_bg)) {
+                            (mgr, s, m)
+                        } else {
+                            return DeleteOutcome::Early(
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                                )
+                                    .into_response(),
+                            );
+                        }
+                    } else {
+                        return DeleteOutcome::Early(
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                            )
+                                .into_response(),
+                        );
+                    }
+                }
+            };
+
+        let target_idx = resolve_target_message_index(
+            &snapshot.messages,
+            index,
+            query.expected_text.as_deref(),
+            query.expected_role.as_deref(),
+            query.expected_message_id.as_deref(),
+        );
+        let Some(real_index) = target_idx else {
+            return DeleteOutcome::Early(
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "success": true, "notFound": true })),
+                )
+                    .into_response(),
+            );
+        };
+        let display_target_id = snapshot.messages[real_index]
+            .id
+            .clone()
+            .or_else(|| query.expected_message_id.clone());
+
+        let delete_turn = query.delete_turn.unwrap_or(false);
+        let before_len = snapshot.messages.len();
+        let mutation_start_idx;
+        if delete_turn {
+            mutation_start_idx = real_index;
+            let mut end = real_index + 1;
+            while end < snapshot.messages.len()
+                && snapshot.messages[end].role != jeikcode_kernel::message::Role::User
+            {
+                end += 1;
+            }
+            snapshot.messages.drain(real_index..end);
+        } else if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Assistant
             || snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Tool
         {
             let mut start = real_index;
@@ -16613,73 +16761,109 @@ async fn delete_session_message(
             mutation_start_idx = real_index;
             snapshot.messages.remove(real_index);
         }
-    }
 
-    let removed_count = before_len.saturating_sub(snapshot.messages.len());
-    let derived_turns = prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
-    let (turn_c, req_c) =
-        jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-    snapshot.turn_counter = turn_c;
-    snapshot.request_counter = req_c;
-    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
-    meta.compacted_context_tokens = None;
-    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
-    meta.updated_at = jeikcode_capabilities::session::now_ms();
-    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-    resync_todo_board_after_rewind(&id, &snapshot.messages);
-    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-        )
-            .into_response();
-    }
-    manager.clear_inflight_snapshot(&id);
-    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-    // Deleting a user turn removes its input identity; deleting a model run
-    // keeps the user prompt. In both cases only inputs represented in the
-    // surviving snapshot may remain projectable.
-    let surviving_ids: std::collections::HashSet<String> = snapshot
-        .messages
-        .iter()
-        .filter_map(|message| message.id.clone())
-        .collect();
-    let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
-    jeikcode_capabilities::session::partial::clear_global(&id);
-    jeikcode_capabilities::session::partial::clear_archived_global(&id);
-    let _ = manager.write_meta(&meta);
-    clear_session_telemetry_on_mutation(&manager, &id);
-    if let Some(surviving) = derived_turns.as_ref() {
-        prune_derived_turns(&manager, &id, surviving);
-    }
-    let surviving_last_turn = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid)
-        .map(|stat| stat.turn_id)
-        .max()
-        .unwrap_or(0);
-    let completed_turns: Vec<u64> = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid && stat.turn_id != 0)
-        .map(|stat| stat.turn_id)
-        .collect();
-    let rewritten = rewrite_display_for_mutation(
-        &manager,
-        &id,
-        DisplayMutation::Delete {
-            target_id: display_target_id.as_deref(),
+        let removed_count = before_len.saturating_sub(snapshot.messages.len());
+        let derived_turns = prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
+        let (turn_c, req_c) =
+            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+        snapshot.turn_counter = turn_c;
+        snapshot.request_counter = req_c;
+        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+        meta.compacted_context_tokens = None;
+        meta.mutation_revision = meta.mutation_revision.saturating_add(1);
+        meta.updated_at = jeikcode_capabilities::session::now_ms();
+        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+        resync_todo_board_after_rewind(&id_bg, &snapshot.messages);
+        if let Err(e) = manager.save_snapshot(&id_bg, &snapshot) {
+            return DeleteOutcome::Early(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response(),
+            );
+        }
+        manager.clear_inflight_snapshot(&id_bg);
+        invalidate_session_precompute_after_mutation(&manager, &id_bg, &snapshot.messages);
+        let surviving_ids: std::collections::HashSet<String> = snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.clone())
+            .collect();
+        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+            &id_bg,
+            &surviving_ids,
+        );
+        jeikcode_capabilities::session::partial::clear_global(&id_bg);
+        jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        if let Err(error) = manager.write_meta(&meta) {
+            tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after delete");
+        }
+        clear_session_telemetry_on_mutation(&manager, &id_bg);
+        if let Some(surviving) = derived_turns.as_ref() {
+            prune_derived_turns(&manager, &id_bg, surviving);
+        }
+        let surviving_last_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        let completed_turns: Vec<u64> = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .collect();
+        let rewritten = rewrite_display_for_mutation(
+            &manager,
+            &id_bg,
+            DisplayMutation::Delete {
+                target_id: display_target_id.as_deref(),
+                delete_turn,
+            },
+            surviving_last_turn,
+            &completed_turns,
+        );
+        if !rewritten {
+            let _ = manager.invalidate_display(&id_bg);
+        }
+        invalidate_display_log_cache(&id_bg);
+        DeleteOutcome::Done {
+            bucket,
+            revision: meta.mutation_revision,
+            mutation_start_idx,
             delete_turn,
-        },
-        surviving_last_turn,
-        &completed_turns,
-    );
-    if !rewritten {
-        let _ = manager.invalidate_display(&id);
-    }
-    invalidate_display_log_cache(&id);
+            expected_message_id: query.expected_message_id,
+        }
+    })
+    .await;
+
+    let (bucket, revision, mutation_start_idx, delete_turn, expected_message_id) = match outcome {
+        Ok(DeleteOutcome::Early(resp)) => return resp,
+        Ok(DeleteOutcome::Done {
+            bucket,
+            revision,
+            mutation_start_idx,
+            delete_turn,
+            expected_message_id,
+        }) => (
+            bucket,
+            revision,
+            mutation_start_idx,
+            delete_turn,
+            expected_message_id,
+        ),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
     let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
     let now = std::time::SystemTime::now()
@@ -16689,9 +16873,9 @@ async fn delete_session_message(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
         action: "delete".into(),
-        message_id: query.expected_message_id,
+        message_id: expected_message_id,
         source_index: Some(mutation_start_idx),
         text: None,
         images: None,
@@ -16707,15 +16891,15 @@ async fn delete_session_message(
         .await;
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
 
     (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "revision": meta.mutation_revision, "source_index": mutation_start_idx })),
-        )
-            .into_response()
+        StatusCode::OK,
+        Json(serde_json::json!({ "success": true, "revision": revision, "source_index": mutation_start_idx })),
+    )
+        .into_response()
 }
 
 /// POST /projects/:hash/sessions/:id/truncate - Truncate session history
@@ -16725,158 +16909,217 @@ async fn truncate_session(
     Json(req): Json<TruncateSessionRequest>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let _ = state_clone
+    let stopped = state_clone
         .active_chats
         .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
         .await;
     let _ = crate::native_live::cancel_via_registry(&id);
-
-    let sessions_root = NativeSessionManager::sessions_root();
-    let bucket = if valid_project_bucket(&hash) {
-        hash.clone()
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-        resolved.project_hash
-    } else {
-        hash.clone()
-    };
-    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-    let (manager, mut snapshot, mut meta) =
-        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
-            (Ok(s), Ok(m)) => (manager, s, m),
-            _ => {
-                if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr =
-                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
-                    if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
-                        (mgr, s, m)
-                    } else {
-                        return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                    }
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                }
-            }
-        };
-
-    let target_idx = resolve_target_message_index(
-        &snapshot.messages,
-        req.target_index,
-        req.expected_text.as_deref(),
-        req.expected_role.as_deref(),
-        req.target_message_id.as_deref(),
-    );
-    let (real_index, display_target_id, keep_count) = match target_idx {
-        Some(idx) => {
-            let display_id = snapshot.messages[idx]
-                .id
-                .clone()
-                .or_else(|| req.target_message_id.clone());
-            let keep = if req.inclusive.unwrap_or(false) {
-                (idx + 1).min(snapshot.messages.len())
-            } else {
-                idx.min(snapshot.messages.len())
-            };
-            (Some(idx), display_id, keep)
-        }
-        None => {
-            // 仅允许对“尚未落盘 snapshot 的最新尾部用户提问”做排他回滚（早停 / Esc 撤回场景）；
-            // 已被压缩移出 snapshot 的历史消息严禁伪造尾插或单独截断 display.jsonl，
-            // 必须直接返回 `notFound: true` 保护 `snapshot` 与 `display.jsonl` 强一致。
-            let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
-                && req.target_message_id.as_deref().is_some_and(|tid| {
-                    is_unpersisted_tail_prompt(&manager, &id, &snapshot.messages, tid)
-                });
-            if !can_clean_unpersisted_tail {
-                let compacted =
-                    target_compacted_in_display(&manager, &id, req.target_message_id.as_deref());
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "success": true,
-                        "notFound": true,
-                        "compacted": compacted
-                    })),
-                )
-                    .into_response();
-            }
-            (None, req.target_message_id.clone(), snapshot.messages.len())
-        }
-    };
-
-    let _ = real_index;
-    snapshot.messages.truncate(keep_count);
-    let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
-    let (turn_c, req_c) =
-        jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-    snapshot.turn_counter = turn_c;
-    snapshot.request_counter = req_c;
-    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-    // 显式变更改写了上下文：压缩估算的占用不再成立，并推进显示变更版本。
-    meta.compacted_context_tokens = None;
-    meta.mutation_revision = meta.mutation_revision.saturating_add(1);
-    meta.updated_at = jeikcode_capabilities::session::now_ms();
-    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-    resync_todo_board_after_rewind(&id, &snapshot.messages);
-    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
+    if !stopped {
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session turn is still stopping; retry shortly",
+            })),
         )
             .into_response();
     }
-    manager.clear_inflight_snapshot(&id);
-    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-    // Identity-based cleanup: the target survives or disappears according
-    // to `inclusive`; either way, only rows represented in the surviving
-    // snapshot may remain projectable.
-    let surviving_ids: std::collections::HashSet<String> = snapshot
-        .messages
-        .iter()
-        .filter_map(|message| message.id.clone())
-        .collect();
-    let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
-    jeikcode_capabilities::session::partial::clear_global(&id);
-    jeikcode_capabilities::session::partial::clear_archived_global(&id);
-    let _ = manager.write_meta(&meta);
-    clear_session_telemetry_on_mutation(&manager, &id);
-    if let Some(surviving) = derived_turns.as_ref() {
-        prune_derived_turns(&manager, &id, surviving);
-    }
-    let surviving_last_turn = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid)
-        .map(|stat| stat.turn_id)
-        .max()
-        .unwrap_or(0);
-    let completed_turns: Vec<u64> = meta
-        .turn_stats
-        .iter()
-        .filter(|stat| stat.position_valid && stat.turn_id != 0)
-        .map(|stat| stat.turn_id)
-        .collect();
-    let rewritten = rewrite_display_for_mutation(
-        &manager,
-        &id,
-        DisplayMutation::Truncate {
-            target_id: display_target_id.as_deref(),
-            inclusive: req.inclusive.unwrap_or(false),
+
+    enum TruncateOutcome {
+        Early(axum::response::Response),
+        Done {
+            bucket: String,
+            revision: u64,
+            keep_count: usize,
+            target_message_id: Option<String>,
         },
-        surviving_last_turn,
-        &completed_turns,
-    );
-    if !rewritten {
-        let _ = manager.invalidate_display(&id);
     }
-    invalidate_display_log_cache(&id);
+
+    let hash_bg = hash.clone();
+    let id_bg = id.clone();
+    let outcome = spawn_blocking_isolated(move || {
+        let sessions_root = NativeSessionManager::sessions_root();
+        let bucket = if valid_project_bucket(&hash_bg) {
+            hash_bg.clone()
+        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+            resolved.project_hash
+        } else {
+            hash_bg.clone()
+        };
+        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+        let (manager, mut snapshot, mut meta) =
+            match (manager.load_snapshot(&id_bg), manager.read_meta(&id_bg)) {
+                (Ok(s), Ok(m)) => (manager, s, m),
+                _ => {
+                    if let Ok(Some(resolved)) = resolve_session_by_id(&id_bg) {
+                        let mgr = NativeSessionManager::with_root(
+                            sessions_root.join(&resolved.project_hash),
+                        );
+                        if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id_bg), mgr.read_meta(&id_bg)) {
+                            (mgr, s, m)
+                        } else {
+                            return TruncateOutcome::Early(
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                                )
+                                    .into_response(),
+                            );
+                        }
+                    } else {
+                        return TruncateOutcome::Early(
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                            )
+                                .into_response(),
+                        );
+                    }
+                }
+            };
+
+        let target_idx = resolve_target_message_index(
+            &snapshot.messages,
+            req.target_index,
+            req.expected_text.as_deref(),
+            req.expected_role.as_deref(),
+            req.target_message_id.as_deref(),
+        );
+        let (real_index, display_target_id, keep_count) = match target_idx {
+            Some(idx) => {
+                let display_id = snapshot.messages[idx]
+                    .id
+                    .clone()
+                    .or_else(|| req.target_message_id.clone());
+                let keep = if req.inclusive.unwrap_or(false) {
+                    (idx + 1).min(snapshot.messages.len())
+                } else {
+                    idx.min(snapshot.messages.len())
+                };
+                (Some(idx), display_id, keep)
+            }
+            None => {
+                let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
+                    && req.target_message_id.as_deref().is_some_and(|tid| {
+                        is_unpersisted_tail_prompt(&manager, &id_bg, &snapshot.messages, tid)
+                    });
+                if !can_clean_unpersisted_tail {
+                    let compacted = target_compacted_in_display(
+                        &manager,
+                        &id_bg,
+                        req.target_message_id.as_deref(),
+                    );
+                    return TruncateOutcome::Early(
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "success": true,
+                                "notFound": true,
+                                "compacted": compacted
+                            })),
+                        )
+                            .into_response(),
+                    );
+                }
+                (None, req.target_message_id.clone(), snapshot.messages.len())
+            }
+        };
+
+        let _ = real_index;
+        snapshot.messages.truncate(keep_count);
+        let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
+        let (turn_c, req_c) =
+            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+        snapshot.turn_counter = turn_c;
+        snapshot.request_counter = req_c;
+        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+        meta.compacted_context_tokens = None;
+        meta.mutation_revision = meta.mutation_revision.saturating_add(1);
+        meta.updated_at = jeikcode_capabilities::session::now_ms();
+        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+        resync_todo_board_after_rewind(&id_bg, &snapshot.messages);
+        if let Err(e) = manager.save_snapshot(&id_bg, &snapshot) {
+            return TruncateOutcome::Early(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response(),
+            );
+        }
+        manager.clear_inflight_snapshot(&id_bg);
+        invalidate_session_precompute_after_mutation(&manager, &id_bg, &snapshot.messages);
+        let surviving_ids: std::collections::HashSet<String> = snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.clone())
+            .collect();
+        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+            &id_bg,
+            &surviving_ids,
+        );
+        jeikcode_capabilities::session::partial::clear_global(&id_bg);
+        jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
+        if let Err(error) = manager.write_meta(&meta) {
+            tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after truncate");
+        }
+        clear_session_telemetry_on_mutation(&manager, &id_bg);
+        if let Some(surviving) = derived_turns.as_ref() {
+            prune_derived_turns(&manager, &id_bg, surviving);
+        }
+        let surviving_last_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        let completed_turns: Vec<u64> = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .collect();
+        let rewritten = rewrite_display_for_mutation(
+            &manager,
+            &id_bg,
+            DisplayMutation::Truncate {
+                target_id: display_target_id.as_deref(),
+                inclusive: req.inclusive.unwrap_or(false),
+            },
+            surviving_last_turn,
+            &completed_turns,
+        );
+        if !rewritten {
+            let _ = manager.invalidate_display(&id_bg);
+        }
+        invalidate_display_log_cache(&id_bg);
+        TruncateOutcome::Done {
+            bucket,
+            revision: meta.mutation_revision,
+            keep_count,
+            target_message_id: req.target_message_id,
+        }
+    })
+    .await;
+
+    let (bucket, revision, keep_count, target_message_id) = match outcome {
+        Ok(TruncateOutcome::Early(resp)) => return resp,
+        Ok(TruncateOutcome::Done {
+            bucket,
+            revision,
+            keep_count,
+            target_message_id,
+        }) => (bucket, revision, keep_count, target_message_id),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
     let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
     let now = std::time::SystemTime::now()
@@ -16886,7 +17129,7 @@ async fn truncate_session(
 
     let event = ChatEvent::SessionMutation {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
         action: "truncate".into(),
         message_id: None,
         source_index: None,
@@ -16895,7 +17138,7 @@ async fn truncate_session(
         delete_turn: None,
         truncate_after: None,
         target_index: Some(keep_count),
-        target_message_id: req.target_message_id,
+        target_message_id,
         ts: Some(now),
     };
     state_clone
@@ -16904,15 +17147,15 @@ async fn truncate_session(
         .await;
     publish_global(GlobalWireEvent::SessionMutated {
         session_id: id.clone(),
-        revision: meta.mutation_revision,
+        revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
 
     (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "revision": meta.mutation_revision, "target_index": keep_count })),
-        )
-            .into_response()
+        StatusCode::OK,
+        Json(serde_json::json!({ "success": true, "revision": revision, "target_index": keep_count })),
+    )
+        .into_response()
 }
 
 /// 从只追加展示日志 `kept_display` 确定性重建内核消息列表，用于对已被压缩出工作集快照的早期只读历史执行原生分叉。
@@ -26172,26 +26415,59 @@ async fn get_session_queues_map(
 
 fn session_queue_file_path(session_id: &str) -> Option<PathBuf> {
     let clean = session_id.trim();
-    if clean.is_empty() {
-        return None;
-    }
-    let dir = jeikcode_config::Config::config_dir()
-        .join("state")
-        .join("queues");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join(format!("{clean}.json")))
+    jeikcode_capabilities::session::validate_session_id(clean).ok()?;
+    Some(
+        jeikcode_config::Config::config_dir()
+            .join("state")
+            .join("queues")
+            .join(format!("{clean}.json")),
+    )
 }
 
 fn session_queue_claims_path(session_id: &str) -> Option<PathBuf> {
     let clean = session_id.trim();
-    if clean.is_empty() {
-        return None;
+    jeikcode_capabilities::session::validate_session_id(clean).ok()?;
+    Some(
+        jeikcode_config::Config::config_dir()
+            .join("state")
+            .join("queues")
+            .join(format!("{clean}.claimed.json")),
+    )
+}
+
+async fn write_queue_file_atomic(path: &std::path::Path, body: &str) {
+    static QUEUE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        if let Err(err) = tokio::fs::create_dir_all(parent).await {
+            tracing::warn!(path = %parent.display(), %err, "failed to create queue directory");
+            return;
+        }
     }
-    let dir = jeikcode_config::Config::config_dir()
-        .join("state")
-        .join("queues");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join(format!("{clean}.claimed.json")))
+    let seq = QUEUE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "queue".into());
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = tokio::fs::write(&tmp, body).await {
+        tracing::warn!(path = %tmp.display(), %err, "failed to write queue temp file");
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return;
+    }
+    #[cfg(windows)]
+    let rename_res = match tokio::fs::rename(&tmp, path).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = tokio::fs::remove_file(path).await;
+            tokio::fs::rename(&tmp, path).await
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = tokio::fs::rename(&tmp, path).await;
+    if let Err(err) = rename_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        tracing::warn!(path = %path.display(), %err, "failed to commit queue file");
+    }
 }
 
 async fn get_session_queue_claims_map() -> &'static tokio::sync::RwLock<HashMap<String, Vec<String>>>
@@ -26234,7 +26510,7 @@ async fn save_queue_claims(session_id: &str, claims: &[String]) {
         if claims.is_empty() {
             let _ = tokio::fs::remove_file(path).await;
         } else if let Ok(text) = serde_json::to_string(claims) {
-            let _ = tokio::fs::write(path, text).await;
+            write_queue_file_atomic(&path, &text).await;
         }
     }
 }
@@ -26267,7 +26543,13 @@ fn drop_claimed_queue_items(
 /// have already been promoted into the transcript (e.g. folded steers) or cancelled.
 async fn load_effective_queue_claims(session_id: &str) -> Vec<String> {
     let mut claims = load_queue_claims(session_id).await;
-    for input in jeikcode_capabilities::session::inputs::list_global(session_id) {
+    let sid_owned = session_id.to_string();
+    let inputs = spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::inputs::list_global(&sid_owned)
+    })
+    .await
+    .unwrap_or_default();
+    for input in inputs {
         if input.status == "promoted" || input.status == "cancelled" {
             if !input.id.is_empty() && !claims.iter().any(|c| c == &input.id) {
                 claims.push(input.id);
@@ -26763,7 +27045,7 @@ async fn persist_session_queue(session_id: &str) {
     let revision = queue_revision(session_id).await;
     if let Some(path) = session_queue_file_path(session_id) {
         if let Ok(json_str) = serde_json::to_string_pretty(&QueueFile { revision, items }) {
-            let _ = tokio::fs::write(path, json_str).await;
+            write_queue_file_atomic(&path, &json_str).await;
         }
     }
 }

@@ -579,7 +579,7 @@ impl NeedlePreScreen {
         if missed_i_or_k && Self::contains_special_unicode_case_bytes(bytes) {
             return true;
         }
-        if self.has_non_ascii && memchr::memmem::find(bytes, b"\\u").is_some() {
+        if self.has_non_ascii && contains_non_ansi_unicode_escape(bytes) {
             return true;
         }
         false
@@ -628,7 +628,7 @@ impl NeedlePreScreen {
             }
             if !saw_fallback_bytes {
                 if (self.any_has_i_or_k && Self::contains_special_unicode_case_bytes(window))
-                    || (self.has_non_ascii && memchr::memmem::find(window, b"\\u").is_some())
+                    || (self.has_non_ascii && contains_non_ansi_unicode_escape(window))
                 {
                     saw_fallback_bytes = true;
                 }
@@ -643,6 +643,25 @@ impl NeedlePreScreen {
 
         Ok(found_mask == target_mask || saw_fallback_bytes)
     }
+}
+
+/// 区分真正可能编码非 ASCII 字符的 `\uXXXX` 与终端输出里高频出现的 ANSI 转义 `\u001b`/`\u001B`，
+/// 避免日志里一个 ESC 字符就让中文查询退化成全量 JSON 反序列化。
+fn contains_non_ansi_unicode_escape(bytes: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = memchr::memmem::find(&bytes[offset..], b"\\u") {
+        let pos = offset + rel;
+        let hex_start = pos + 2;
+        if hex_start + 4 <= bytes.len() {
+            let hex = &bytes[hex_start..hex_start + 4];
+            if hex.eq_ignore_ascii_case(b"001b") {
+                offset = hex_start + 4;
+                continue;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// 将小于等于 `INLINE_RAW_SCAN_LIMIT` 的文件带取消检测地一次性读入复用缓冲区。

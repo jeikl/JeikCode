@@ -163,7 +163,7 @@ pub struct LogPage {
     pub trailing_line: Option<String>,
 }
 
-pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usize) -> LogPage {
+fn scan_log_page(log_path: &str, after_line: u64, limit: usize, separate_trailing: bool) -> LogPage {
     let trimmed = log_path.trim();
     if trimmed.is_empty() || trimmed == "-" {
         return LogPage {
@@ -200,6 +200,9 @@ pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usi
                     chars.next();
                     emit(std::mem::take(&mut cur));
                 } else if !cur.is_empty() {
+                    // Lone CR is an in-place progress rewrite. It creates a new
+                    // fetchable line only when it follows visible content; a
+                    // bare CR right after LF just positions the cursor.
                     emit(std::mem::take(&mut cur));
                 }
             }
@@ -207,23 +210,44 @@ pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usi
             _ => cur.push(ch),
         }
     }
-    let next_after = if out.is_empty() {
-        complete_total
+    if separate_trailing {
+        let next_after = if out.is_empty() {
+            complete_total
+        } else {
+            after_line.saturating_add(out.len() as u64)
+        };
+        let has_trailing = !cur.is_empty();
+        let trailing_line = if has_trailing && next_after >= complete_total {
+            Some(cur)
+        } else {
+            None
+        };
+        LogPage {
+            lines: out,
+            total_lines: complete_total.saturating_add(u64::from(has_trailing)),
+            next_after_line: next_after,
+            trailing_line,
+        }
     } else {
-        after_line.saturating_add(out.len() as u64)
-    };
-    let has_trailing = !cur.is_empty();
-    let trailing_line = if has_trailing && next_after >= complete_total {
-        Some(cur)
-    } else {
-        None
-    };
-    LogPage {
-        lines: out,
-        total_lines: complete_total.saturating_add(u64::from(has_trailing)),
-        next_after_line: next_after,
-        trailing_line,
+        if !cur.is_empty() {
+            emit(cur);
+        }
+        let next_after = if out.is_empty() {
+            complete_total
+        } else {
+            after_line.saturating_add(out.len() as u64)
+        };
+        LogPage {
+            lines: out,
+            total_lines: complete_total,
+            next_after_line: next_after,
+            trailing_line: None,
+        }
     }
+}
+
+pub fn read_log_lines_page_streaming(log_path: &str, after_line: u64, limit: usize) -> LogPage {
+    scan_log_page(log_path, after_line, limit, true)
 }
 
 pub fn read_log_lines_page_if_exists_streaming(
@@ -243,51 +267,8 @@ pub fn read_log_lines_page(
     after_line: u64,
     limit: usize,
 ) -> (Vec<String>, u64, u64) {
-    let trimmed = log_path.trim();
-    if trimmed.is_empty() || trimmed == "-" {
-        return (Vec::new(), 0, 0);
-    }
-    let Ok(bytes) = fs::read(trimmed) else {
-        return (Vec::new(), 0, 0);
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let cap = limit.clamp(1, 2000);
-    let mut out = Vec::new();
-    let mut total = 0u64;
-    let mut cur = String::new();
-    let mut chars = text.chars().peekable();
-    let mut emit = |line: String| {
-        total = total.saturating_add(1);
-        if total > after_line && out.len() < cap {
-            out.push(line);
-        }
-    };
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                    emit(std::mem::take(&mut cur));
-                } else if !cur.is_empty() {
-                    // Lone CR is an in-place progress rewrite. It creates a new
-                    // fetchable line only when it follows visible content; a
-                    // bare CR right after LF just positions the cursor.
-                    emit(std::mem::take(&mut cur));
-                }
-            }
-            '\n' => emit(std::mem::take(&mut cur)),
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        emit(cur);
-    }
-    let next_after = if out.is_empty() {
-        total
-    } else {
-        after_line.saturating_add(out.len() as u64)
-    };
-    (out, total, next_after)
+    let page = scan_log_page(log_path, after_line, limit, false);
+    (page.lines, page.total_lines, page.next_after_line)
 }
 
 /// 仅当磁盘日志文件仍真实存在时分页读取，若已被清洁工删除则明确返回 `None`。

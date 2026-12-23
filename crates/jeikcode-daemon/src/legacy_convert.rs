@@ -1527,18 +1527,13 @@ pub(crate) fn delete_catalog_session_in_root(
     validate_project_bucket(project_bucket)?;
     let manager = SessionManager::with_root(sessions_root.join(project_bucket));
     let lease = manager.acquire_lease(id)?;
-    let targets = [
-        manager.snapshot_path(id)?,
-        manager.meta_path(id)?,
-        manager.jsonl_path(id)?,
-        manager.display_path(id)?,
-        manager.display_meta_path(id)?,
-        manager.presentation_path(id)?,
-        manager.legacy_path(id)?,
-    ];
     let mut found = false;
-    for path in &targets {
-        found |= path.try_exists()?;
+    for spec in jeikcode_capabilities::session::SESSION_SIDECAR_SPECS {
+        if spec.delete_on_session_delete {
+            let ext = spec.suffix.trim_start_matches('.');
+            let target = manager.root().join(format!("{id}.{ext}"));
+            found |= target.try_exists()?;
+        }
     }
     if !found {
         return Err(SessionStoreError::NotFound {
@@ -1624,31 +1619,7 @@ fn reject_matching_catalog_diagnostic(
 
 fn catalog_diagnostic_session_id(path: &std::path::Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
-    // Longest suffixes first: display artifacts and rewind sidecars would
-    // otherwise shrink to `<id>.display*` / `<id>.rewind*` and stop matching
-    // the owning session id.
-    [
-        ".display.idx.jsonl",
-        ".display.jsonl",
-        ".display.meta.json",
-        ".toolmetrics.jsonl",
-        ".model-switches.jsonl",
-        ".trace.jsonl",
-        ".trace.jsonl.old",
-        ".images.json",
-        ".pending_permission.json",
-        ".precompact.json",
-        ".rewind.txn.json",
-        ".rewind.json",
-        ".snapshot",
-        ".jsonl",
-        ".meta",
-        ".ui.json",
-        ".tasks.json",
-        ".json",
-    ]
-    .into_iter()
-    .find_map(|suffix| name.strip_suffix(suffix))
+    jeikcode_capabilities::session::strip_session_suffix(name).map(|(id, _)| id)
 }
 
 fn rename_catalog_entry_in_root(

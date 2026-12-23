@@ -4030,27 +4030,13 @@ impl SessionManager {
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
-        let mut targets = vec![
-            self.snapshot_path(id)?,
-            self.inflight_path(id)?,
-            self.rewind_path(id)?,
-            self.rewind_transaction_path(id)?,
-            self.meta_path(id)?,
-            self.jsonl_path(id)?,
-            self.tool_metrics_path(id)?,
-            self.model_switch_path(id)?,
-            self.display_path(id)?,
-            self.display_meta_path(id)?,
-            self.presentation_path(id)?,
-            self.legacy_path(id)?,
-            self.todo_board_path(id)?,
-            self.pending_permission_path(id)?,
-            self.precompact_path(id)?,
-            self.tasks_ledger_path(id)?,
-            self.telemetry_path(id)?,
-        ];
-        #[cfg(feature = "provider")]
-        targets.push(self.session_request_path(id)?);
+        let mut targets = Vec::with_capacity(SESSION_SIDECAR_SPECS.len());
+        for spec in SESSION_SIDECAR_SPECS {
+            if spec.delete_on_session_delete {
+                let ext = spec.suffix.trim_start_matches('.');
+                targets.push(self.path_for(id, ext)?);
+            }
+        }
         for path in &targets {
             validate_delete_target(path)?;
         }
@@ -4160,6 +4146,37 @@ impl SessionManager {
             });
         }
         file.write_all(line).map_err(|e| io_at(path, e))
+    }
+
+    /// 按单代 `.old` 轮转上限追加会话辅助 JSONL 文件，在 `.meta.lock` 下完成判定与轮转以兼容 Windows 文件锁。
+    pub(crate) fn append_jsonl_rotating_at(
+        &self,
+        id: &str,
+        path: &Path,
+        kind: &'static str,
+        line: &[u8],
+        max_bytes: u64,
+    ) -> SessionResult<()> {
+        self.ensure_native_writable(id, "append rotating sidecar")?;
+        if line.len() > MAX_JSONL_LINE_BYTES {
+            return Err(SessionStoreError::TooLarge {
+                kind,
+                limit: MAX_JSONL_LINE_BYTES,
+                actual: line.len(),
+            });
+        }
+        self.with_meta_lock(id, || {
+            fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.len().saturating_add(line.len() as u64) > max_bytes {
+                    let mut old = path.as_os_str().to_owned();
+                    old.push(".old");
+                    let _ = fs::rename(path, PathBuf::from(old));
+                }
+            }
+            let mut file = retry_transient_file_access(|| open_append_file(path))?;
+            file.write_all(line).map_err(|e| io_at(path, e))
+        })
     }
 
     pub(crate) fn read_bytes_bounded(
@@ -4395,6 +4412,17 @@ fn catalog_signature(sessions_root: &Path) -> u64 {
             continue;
         };
         for file in files.flatten() {
+            let file_name = file.file_name();
+            let name_str = file_name.to_string_lossy();
+            // 仅对目录清单真正消费的文件调用 stat，跳过辅助日志、索引与锁文件。
+            if name_str.starts_with('.')
+                || name_str.ends_with(".lock")
+                || name_str.ends_with(".lease")
+                || name_str.ends_with(".tmp")
+                || is_auxiliary_session_artifact(&name_str)
+            {
+                continue;
+            }
             let Ok(md) = file.metadata() else {
                 continue;
             };
@@ -4409,7 +4437,7 @@ fn catalog_signature(sessions_root: &Path) -> u64 {
                 .unwrap_or(0);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             bucket_name.hash(&mut h);
-            file.file_name().hash(&mut h);
+            file_name.hash(&mut h);
             mtime.hash(&mut h);
             md.len().hash(&mut h);
             // Commutative fold: read_dir order is not stable across calls, so
@@ -4496,6 +4524,85 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
     scan
 }
 
+/// Single source of truth describing every session-scoped filename suffix inside a project bucket.
+///
+/// Entries MUST stay sorted longest-suffix-first so composite suffixes (e.g. `.display.idx.jsonl`,
+/// `.trace.jsonl.old`) always match before shorter generic suffixes (`.jsonl`, `.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionSidecarSpec {
+    pub suffix: &'static str,
+    /// Auxiliary files are skipped by `scan_catalog_root` so they never mint fake legacy entries.
+    pub is_auxiliary: bool,
+    /// Removed by `SessionManager::delete` (lock/lease inodes are intentionally excluded).
+    pub delete_on_session_delete: bool,
+}
+
+pub const SESSION_SIDECAR_SPECS: &[SessionSidecarSpec] = &[
+    SessionSidecarSpec { suffix: ".pending_permission.json", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".model-switches.jsonl", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".display.meta.json", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".display.idx.jsonl", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".toolmetrics.jsonl", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".snapshot.inflight", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".trace.jsonl.old", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".rewind.txn.json", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".precompact.json", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".telemetry.json", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".display.jsonl", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".request.json", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".rewind.json", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".trace.jsonl", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".images.json", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".tasks.json", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".snapshot", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".ui.json", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".jsonl", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".meta", is_auxiliary: false, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".todo", is_auxiliary: true, delete_on_session_delete: true },
+    SessionSidecarSpec { suffix: ".json", is_auxiliary: false, delete_on_session_delete: true },
+];
+
+/// Strip the longest registered session suffix from `name`, returning `(session_id, spec)`.
+pub fn strip_session_suffix(name: &str) -> Option<(&str, &'static SessionSidecarSpec)> {
+    SESSION_SIDECAR_SPECS
+        .iter()
+        .find_map(|spec| name.strip_suffix(spec.suffix).map(|id| (id, spec)))
+}
+
+/// Return `true` when `name` is a registered session-owned auxiliary artifact.
+pub fn is_auxiliary_session_artifact(name: &str) -> bool {
+    SESSION_SIDECAR_SPECS
+        .iter()
+        .any(|spec| spec.is_auxiliary && name.ends_with(spec.suffix))
+}
+
+/// Bounded JSONL tail reader shared across observability sidecars.
+/// When seeking into the middle of the file, the first partial fragment is always dropped.
+pub(crate) fn read_jsonl_tail_lines(path: &Path, max_bytes: u64) -> SessionResult<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(io_at(path, source)),
+    };
+    let len = file.metadata().map_err(|source| io_at(path, source))?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|source| io_at(path, source))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|source| io_at(path, source))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if start > 0 {
+        // 尾读起点可能落在行首或行中，无条件丢弃首个片段（若正好落在 `{` 后半行也绝不能误解析）。
+        let _ = lines.next();
+    }
+    Ok(lines.map(str::to_string).collect())
+}
+
 /// Session-owned auxiliary artifacts live in the same project bucket, but their
 /// filename stem is `<session-id>.<role>`, not a session id. The generic
 /// `.json` / `.jsonl` fallbacks in [`scan_catalog_root`] would otherwise mint
@@ -4507,23 +4614,7 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
 /// id in the daemon lookup and blocked the first turn with
 /// "matches multiple damaged catalog entries".
 fn session_auxiliary_artifact(name: &str) -> bool {
-    const AUXILIARY_SUFFIXES: &[&str] = &[
-        ".display.idx.jsonl",
-        ".display.jsonl",
-        ".display.meta.json",
-        ".toolmetrics.jsonl",
-        ".model-switches.jsonl",
-        ".trace.jsonl",
-        ".trace.jsonl.old",
-        ".images.json",
-        ".pending_permission.json",
-        ".precompact.json",
-        ".request.json",
-        ".tasks.json",
-    ];
-    AUXILIARY_SUFFIXES
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+    is_auxiliary_session_artifact(name)
 }
 
 fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
@@ -5163,7 +5254,7 @@ fn validate_session_query(query: &str) -> SessionResult<()> {
     Ok(())
 }
 
-fn validate_session_id(id: &str) -> SessionResult<()> {
+pub fn validate_session_id(id: &str) -> SessionResult<()> {
     if id.is_empty() {
         return Err(invalid_id(id, "must not be empty"));
     }
@@ -9956,5 +10047,73 @@ mod tests {
         let patch = second.view_usage_patch();
         assert_eq!(patch["prompt"], 66_400);
         assert!(patch["context_breakdown"].is_null());
+    }
+
+    #[test]
+    fn session_sidecar_specs_are_unique_sorted_and_cover_auxiliary_leaks() {
+        let mut seen = BTreeSet::new();
+        let mut prev_len = usize::MAX;
+        for spec in SESSION_SIDECAR_SPECS {
+            assert!(
+                spec.suffix.starts_with('.'),
+                "suffix must start with dot: {}",
+                spec.suffix
+            );
+            assert!(
+                seen.insert(spec.suffix),
+                "duplicate suffix in SESSION_SIDECAR_SPECS: {}",
+                spec.suffix
+            );
+            assert!(
+                spec.suffix.len() <= prev_len,
+                "SESSION_SIDECAR_SPECS must stay sorted longest-first before {}",
+                spec.suffix
+            );
+            prev_len = spec.suffix.len();
+        }
+        assert!(is_auxiliary_session_artifact("s1.telemetry.json"));
+        assert!(is_auxiliary_session_artifact("s1.todo"));
+        assert!(is_auxiliary_session_artifact("s1.trace.jsonl.old"));
+        assert!(is_auxiliary_session_artifact("s1.display.idx.jsonl"));
+        assert!(is_auxiliary_session_artifact("s1.images.json"));
+        assert_eq!(
+            strip_session_suffix("abc.display.idx.jsonl").map(|(id, spec)| (id, spec.suffix)),
+            Some(("abc", ".display.idx.jsonl"))
+        );
+        assert_eq!(
+            strip_session_suffix("abc.trace.jsonl.old").map(|(id, spec)| (id, spec.suffix)),
+            Some(("abc", ".trace.jsonl.old"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let id = "s-delete-all";
+        let lease = mgr.acquire_lease(id).unwrap();
+        for suffix in [
+            ".meta",
+            ".display.idx.jsonl",
+            ".trace.jsonl",
+            ".trace.jsonl.old",
+            ".images.json",
+            ".telemetry.json",
+            ".todo",
+        ] {
+            std::fs::write(dir.path().join(format!("{id}{suffix}")), b"{}").unwrap();
+        }
+        mgr.delete(&lease).unwrap();
+        for suffix in [
+            ".meta",
+            ".display.idx.jsonl",
+            ".trace.jsonl",
+            ".trace.jsonl.old",
+            ".images.json",
+            ".telemetry.json",
+            ".todo",
+        ] {
+            assert!(
+                !dir.path().join(format!("{id}{suffix}")).exists(),
+                "delete leaked {id}{suffix}"
+            );
+        }
     }
 }

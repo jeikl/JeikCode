@@ -286,12 +286,11 @@ fn sink() -> Option<&'static Mutex<File>> {
     SINK.get_or_init(|| {
         let raw = std::env::var("JEIKCODE_TUIX_LOG").ok()?;
         let path = resolve_log_path(&raw)?;
-        // Truncate on each run so stale events from prior sessions
-        // don't confuse diagnosis.
+        // Append (not truncate) so concurrent daemon + TUI processes sharing
+        // `JEIKCODE_TUIX_LOG` never wipe each other's trace entries.
         let mut file = OpenOptions::new()
             .create(true)
-            .write(true)
-            .truncate(true)
+            .append(true)
             .open(&path)
             .ok()?;
         let _ = writeln!(

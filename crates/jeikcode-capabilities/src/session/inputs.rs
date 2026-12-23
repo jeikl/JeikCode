@@ -69,6 +69,11 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn validate_id(session_id: &str) -> std::io::Result<()> {
+    super::manager::validate_session_id(session_id)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
+}
+
 fn lock_path(root: &Path, session_id: &str) -> PathBuf {
     root.join(format!("{session_id}.lock"))
 }
@@ -81,6 +86,7 @@ fn with_file_lock<T>(
     session_id: &str,
     operation: impl FnOnce() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
+    validate_id(session_id)?;
     std::fs::create_dir_all(root)?;
     let file = OpenOptions::new()
         .create(true)
@@ -255,6 +261,9 @@ fn read_file_with_line_count(path: &Path) -> (Vec<SessionInput>, usize) {
 
 /// Read the deduped, seq-ordered input log for `session_id`.
 pub fn list(root: &Path, session_id: &str) -> Vec<SessionInput> {
+    if validate_id(session_id).is_err() {
+        return Vec::new();
+    }
     read_file(&path_for(root, session_id))
 }
 
@@ -489,6 +498,8 @@ pub fn mark_cancelled(
             next = next.saturating_add(1);
             row.seq = next;
             row.status = "cancelled".into();
+            // Terminal transition: drop base64 images so status tombstones never amplify disk size.
+            row.images.clear();
             out.push(row.clone());
         }
         if out.is_empty() {
@@ -564,6 +575,8 @@ pub fn mark_rewound_after(
             next = next.saturating_add(1);
             row.seq = next;
             row.status = "rewound".into();
+            // Terminal transition: drop base64 images so rewound tombstones never amplify disk size.
+            row.images.clear();
             out.push(row.clone());
         }
         if out.is_empty() {
@@ -624,6 +637,8 @@ pub fn mark_rewound_not_in(
             next = next.saturating_add(1);
             row.seq = next;
             row.status = "rewound".into();
+            // Terminal transition: drop base64 images so rewound tombstones never amplify disk size.
+            row.images.clear();
             out.push(row.clone());
         }
         if out.is_empty() {
@@ -677,6 +692,9 @@ pub fn pending_for_operation(
 }
 
 pub fn clear(root: &Path, session_id: &str) {
+    if validate_id(session_id).is_err() {
+        return;
+    }
     let _guard = lock();
     forget_seq(root, session_id);
     forget_compact_attempt(root, session_id);

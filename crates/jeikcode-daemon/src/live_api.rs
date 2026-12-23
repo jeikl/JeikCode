@@ -4844,29 +4844,50 @@ pub(crate) async fn live_reasoning_effort(
         // 会话级思考强度调整：绝不改写全局 config.toml，避免同模型的其他并发会话及新建会话被篡改。
         let config = match store.read() {
             Ok(snap) => snap.config,
-            Err(_) => match Config::load(&Config::default_path()) {
-                Ok(c) => c,
-                Err(error) => {
-                    return (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({
-                            "ok": false,
-                            "error": format!("load provider config failed: {error}"),
-                        })),
-                    )
-                        .into_response();
+            Err(_) => {
+                match crate::spawn_blocking_isolated(|| Config::load(&Config::default_path())).await
+                {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(error)) => {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("load provider config failed: {error}"),
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Err(error) => {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("load provider config failed: {error}"),
+                            })),
+                        )
+                            .into_response();
+                    }
                 }
-            },
+            }
         };
         let working_dir = { state.project.read().await.working_dir.clone() };
-        let session_wd = crate::resolve_session_by_id(sid)
-            .ok()
-            .flatten()
-            .map(|r| std::path::PathBuf::from(r.meta.working_dir))
-            .unwrap_or_else(|| live_current_working_dir(&working_dir));
+        let sid_owned = sid.to_string();
+        let fallback_wd = live_current_working_dir(&working_dir);
+        let (session_wd, meta_before) = crate::spawn_blocking_isolated(move || {
+            let session_wd = crate::resolve_session_by_id(&sid_owned)
+                .ok()
+                .flatten()
+                .map(|r| std::path::PathBuf::from(r.meta.working_dir))
+                .unwrap_or(fallback_wd);
+            let manager = jeikcode_capabilities::session::SessionManager::for_project(&session_wd);
+            let meta_before = manager.read_meta(&sid_owned).ok();
+            (session_wd, meta_before)
+        })
+        .await
+        .unwrap_or_else(|_| (live_current_working_dir(&working_dir), None));
 
         let manager = jeikcode_capabilities::session::SessionManager::for_project(&session_wd);
-        let meta_before = manager.read_meta(sid).ok();
         // 未显式传 provider 时优先跟随当前会话已选模型，再回退全局默认模型。
         let target = requested
             .clone()
@@ -4889,12 +4910,20 @@ pub(crate) async fn live_reasoning_effort(
         let mut updated_meta = false;
         if let Some(before) = meta_before {
             prev_meta_state = Some((before.reasoning_effort, before.thinking_budget));
-            if manager
-                .update_meta(sid, |meta| {
-                    meta.reasoning_effort = stored_effort.clone();
-                    meta.thinking_budget = stored_budget;
+            let session_wd_update = session_wd.clone();
+            let sid_update = sid.to_string();
+            let eff_update = stored_effort.clone();
+            let bud_update = stored_budget;
+            if crate::spawn_blocking_isolated(move || {
+                let mgr_update =
+                    jeikcode_capabilities::session::SessionManager::for_project(&session_wd_update);
+                mgr_update.update_meta(&sid_update, |meta| {
+                    meta.reasoning_effort = eff_update;
+                    meta.thinking_budget = bud_update;
                 })
-                .is_ok()
+            })
+            .await
+            .is_ok_and(|res| res.is_ok())
             {
                 updated_meta = true;
             }

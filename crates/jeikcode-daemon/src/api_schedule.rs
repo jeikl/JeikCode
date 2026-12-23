@@ -535,22 +535,6 @@ pub fn compute_next_run_local(task: &ScheduleTask, now: chrono::DateTime<Local>)
     }
 }
 
-/// 决定任务生效的工作目录，若任务自带 `cwd` 则校验并优先使用
-fn resolve_task_working_dir(state: &AppState, task: &ScheduleTask) -> Result<PathBuf, String> {
-    let trimmed = task.cwd.trim();
-    if trimmed.is_empty() {
-        return Ok(state.bind_working_dir.clone());
-    }
-    let raw = PathBuf::from(trimmed);
-    let canon = jeikcode_capabilities::pathnorm::canonicalize(&raw)
-        .unwrap_or_else(|_| jeikcode_capabilities::pathnorm::strip_verbatim_path(&raw));
-    let norm = crate::normalize_working_dir_case(canon);
-    if !norm.is_dir() {
-        return Err(format!("Workspace directory does not exist: {}", trimmed));
-    }
-    Ok(norm)
-}
-
 /// 根据任务执行策略确定目标会话 ID（独立新建 或 复用已有）
 fn resolve_target_session_id(task: &ScheduleTask, working_dir: &std::path::Path) -> String {
     if task.session_mode == "reuse" {
@@ -599,6 +583,40 @@ fn validate_configured_model(
     Ok(Some(canonical_id))
 }
 
+struct ScheduleRunGuard {
+    task_id: String,
+    active: bool,
+}
+
+impl ScheduleRunGuard {
+    fn new(task_id: String) -> Self {
+        Self {
+            task_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ScheduleRunGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let task_id = std::mem::take(&mut self.task_id);
+        if let Ok(mut guard) = running_schedule_ids().try_lock() {
+            guard.remove(&task_id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                running_schedule_ids().lock().await.remove(&task_id);
+            });
+        }
+    }
+}
+
 /// 核心触发器：将定时任务作为首轮用户提问派发执行（支持即时试跑与后台定时器调用）
 async fn dispatch_schedule_task(
     state: &AppState,
@@ -606,7 +624,7 @@ async fn dispatch_schedule_task(
     fired_slot: Option<String>,
     is_manual: bool,
 ) -> Result<ScheduleTaskView, (StatusCode, String)> {
-    // 1. 先检查并占位运行锁，防止重复并发执行同一任务
+    // 1. 先检查并占位运行锁，并用 Drop 守卫防止 future 取消或 panic 永久卡死该任务。
     {
         let mut guard = running_schedule_ids().lock().await;
         if guard.contains(task_id) && fired_slot.is_some() {
@@ -617,10 +635,11 @@ async fn dispatch_schedule_task(
         }
         guard.insert(task_id.to_string());
     }
+    let mut run_guard = ScheduleRunGuard::new(task_id.to_string());
 
-    let result = dispatch_schedule_task_inner(state, task_id, fired_slot, is_manual).await;
-    if result.is_err() {
-        running_schedule_ids().lock().await.remove(task_id);
+    let result = dispatch_schedule_task_inner(state, task_id, fired_slot, is_manual, &mut run_guard).await;
+    if result.is_ok() {
+        run_guard.disarm();
     }
     result
 }
@@ -630,6 +649,7 @@ async fn dispatch_schedule_task_inner(
     task_id: &str,
     fired_slot: Option<String>,
     is_manual: bool,
+    run_guard: &mut ScheduleRunGuard,
 ) -> Result<ScheduleTaskView, (StatusCode, String)> {
     let tid = task_id.to_string();
     let task = with_schedule_store(move || {
@@ -644,8 +664,27 @@ async fn dispatch_schedule_task_inner(
         ));
     }
 
-    let working_dir =
-        resolve_task_working_dir(state, &task).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let working_dir = {
+        let state_wd = state.bind_working_dir.clone();
+        let task_clone = task.clone();
+        crate::spawn_blocking_isolated(move || {
+            let trimmed = task_clone.cwd.trim();
+            if trimmed.is_empty() {
+                return Ok(state_wd);
+            }
+            let raw = PathBuf::from(trimmed);
+            let canon = jeikcode_capabilities::pathnorm::canonicalize(&raw)
+                .unwrap_or_else(|_| jeikcode_capabilities::pathnorm::strip_verbatim_path(&raw));
+            let norm = crate::normalize_working_dir_case(canon);
+            if !norm.is_dir() {
+                return Err(format!("Workspace directory does not exist: {}", trimmed));
+            }
+            Ok(norm)
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+    };
 
     // 在写入复用会话消息队列或入列 turn 前校验目标模型（含跟随全局默认时的解析），
     // 防止因已删除/无效模型导致会话历史被污染或静默秒退。
@@ -655,22 +694,27 @@ async fn dispatch_schedule_task_inner(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let resolved_provider = {
-        let cfg = Config::load(&Config::default_path()).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load config: {e}"),
-            )
-        })?;
-        let (canonical_id, _) =
-            crate::resolve_chat_provider(&cfg, requested_model.clone()).map_err(|e| {
+        let req_model = requested_model.clone();
+        crate::spawn_blocking_isolated(move || {
+            let cfg = Config::load(&Config::default_path()).map_err(|e| {
                 (
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "Scheduled task model could not be resolved ({e}); update the task to select an available model or follow default"
-                    ),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to load config: {e}"),
                 )
             })?;
-        requested_model.map(|_| canonical_id)
+            let (canonical_id, _) =
+                crate::resolve_chat_provider(&cfg, req_model.clone()).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Scheduled task model could not be resolved ({e}); update the task to select an available model or follow default"
+                        ),
+                    )
+                })?;
+            Ok::<_, (StatusCode, String)>(req_model.map(|_| canonical_id))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??
     };
 
     let local_now = Local::now();
@@ -678,7 +722,13 @@ async fn dispatch_schedule_task_inner(
     let timestamp_str = local_now.format("%H:%M:%S %Y-%m-%d").to_string();
     let session_title = format!("{}-{}", task.title.trim(), timestamp_str);
 
-    let session_id = resolve_target_session_id(&task, &working_dir);
+    let session_id = {
+        let task_clone = task.clone();
+        let wd_clone = working_dir.clone();
+        crate::spawn_blocking_isolated(move || resolve_target_session_id(&task_clone, &wd_clone))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
     let session_busy = state.is_session_active(&session_id).await;
 
     if session_busy {
@@ -719,6 +769,7 @@ async fn dispatch_schedule_task_inner(
             })
             .await;
             running_schedule_ids().lock().await.remove(task_id);
+            run_guard.disarm();
             publish_global(GlobalWireEvent::SchedulesUpdated);
             return Ok(ScheduleTaskView::from_task(updated_task));
         } else if !is_manual || task.session_mode == "reuse" {
@@ -775,7 +826,7 @@ async fn dispatch_schedule_task_inner(
     // 先落盘触发记录与 one_shot 自动关闭状态并广播
     let tid = task_id.to_string();
     let sid_for_store = admitted_session_id.clone();
-    let task = with_schedule_store(move || {
+    let save_res = with_schedule_store(move || {
         let mut fresh = schedule::load(&tid).unwrap_or(task);
         if let Some(slot) = fired_slot {
             fresh.last_fired_slot = Some(slot);
@@ -797,7 +848,15 @@ async fn dispatch_schedule_task_inner(
         })?;
         Ok::<_, (StatusCode, String)>(fresh)
     })
-    .await?;
+    .await;
+    let task = match save_res {
+        Ok(task) => task,
+        Err(err) => {
+            // 落盘失败时取消已入列的 turn，避免孤儿回合在运行锁释放后继续悄悄执行。
+            cancel_token.cancel();
+            return Err(err);
+        }
+    };
     publish_global(GlobalWireEvent::SchedulesUpdated);
 
     let cleanup_chats = state.active_chats.clone();
@@ -1427,8 +1486,15 @@ pub async fn ai_schedule_dialog_api(
         return json_error(StatusCode::BAD_REQUEST, "messages cannot be empty").into_response();
     }
 
-    let config = match Config::load(&Config::default_path()) {
-        Ok(c) => c,
+    let config = match crate::spawn_blocking_isolated(|| Config::load(&Config::default_path())).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to load config: {e}"),
+            )
+            .into_response()
+        }
         Err(e) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,

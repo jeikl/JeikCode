@@ -37,10 +37,7 @@ pub fn uninstall_manifest() -> UninstallManifest {
         ],
         state_files: &[
             "history",
-            "input_history.txt",
             "recent_dirs.txt",
-            "codingplan_sync.json",
-            "device_id",
             "config_teachs.md",
             "cli-install.json",
             "mcp_trust.json",
@@ -48,7 +45,6 @@ pub fn uninstall_manifest() -> UninstallManifest {
         ],
         state_dirs: &[
             "staged",
-            "telemetry",
             "plugins",
             "commands",
             "skills",
@@ -56,7 +52,7 @@ pub fn uninstall_manifest() -> UninstallManifest {
             "thesaurus",
             "teaches",
         ],
-        state_prefixes: &["notice."],
+        state_prefixes: &[],
     }
 }
 
@@ -147,21 +143,22 @@ mod tests {
         let m = uninstall_manifest();
         for f in [
             "history",
-            "input_history.txt",
             "recent_dirs.txt",
-            "codingplan_sync.json",
-            "device_id",
+            "config_teachs.md",
+            "cli-install.json",
+            "mcp_trust.json",
+            ".last_seen_version",
         ] {
             assert!(m.state_files.contains(&f), "missing {f}");
         }
         for d in [
             "staged",
-            "telemetry",
             "plugins",
             "commands",
             "skills",
             "prompts",
             "thesaurus",
+            "teaches",
         ] {
             assert!(m.state_dirs.contains(&d), "missing {d}");
         }
