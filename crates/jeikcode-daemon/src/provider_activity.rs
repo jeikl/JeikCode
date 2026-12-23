@@ -12,7 +12,6 @@ use std::{
 };
 
 const ACTIVITY_FILE_NAME: &str = "provider-activity.json";
-const TOP_ACTIVE_DISK_DEBOUNCE_MS: i64 = 15_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ActivityRecord {
@@ -33,8 +32,6 @@ pub(crate) struct ProviderActivityState {
 #[derive(Default)]
 struct CachedStore {
     state: ProviderActivityState,
-    last_disk_flush_ms: i64,
-    last_top_model: Option<String>,
 }
 
 static ACTIVITY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStore>>> = OnceLock::new();
@@ -45,6 +42,12 @@ fn cache_map() -> &'static Mutex<HashMap<PathBuf, CachedStore>> {
 
 fn activity_path() -> PathBuf {
     jeikcode_config::config::Config::config_dir().join(ACTIVITY_FILE_NAME)
+}
+
+fn telemetry_db_path() -> PathBuf {
+    jeikcode_config::config::Config::config_dir()
+        .join("data")
+        .join("telemetry.db")
 }
 
 fn wall_now_ms() -> i64 {
@@ -64,40 +67,46 @@ fn next_monotonic_ts(state: &ProviderActivityState) -> i64 {
 }
 
 fn load_from_disk(path: &Path) -> ProviderActivityState {
+    if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_shared(telemetry_db_path()) {
+        let rows = db.read_all_provider_activity();
+        if !rows.is_empty() {
+            let mut state = ProviderActivityState::default();
+            for row in rows {
+                let rec = ActivityRecord {
+                    last_used_at: row.last_used_at,
+                    created_at: row.created_at,
+                };
+                if row.entity_kind == "account" {
+                    state.accounts.insert(row.entity_id, rec);
+                } else if row.entity_kind == "model" {
+                    state.models.insert(row.entity_id, rec);
+                }
+            }
+            return state;
+        }
+    }
     let Ok(raw) = std::fs::read_to_string(path) else {
         return ProviderActivityState::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-fn save_to_disk(path: &Path, state: &ProviderActivityState) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(body) = serde_json::to_string_pretty(state) {
-        let _ = jeikcode_capabilities::fs::atomic_write(path, body.as_bytes(), 0o600);
-    }
-}
-
-fn with_store<R>(persist: bool, f: impl FnOnce(&mut CachedStore) -> R) -> R {
+fn with_store<R>(f: impl FnOnce(&mut CachedStore) -> R) -> R {
     let path = activity_path();
     let mut map = cache_map().lock().unwrap_or_else(|e| e.into_inner());
     let store = map.entry(path.clone()).or_insert_with(|| CachedStore {
         state: load_from_disk(&path),
-        last_disk_flush_ms: 0,
-        last_top_model: None,
     });
-    let out = f(store);
-    if persist {
-        save_to_disk(&path, &store.state);
-        store.last_disk_flush_ms = wall_now_ms();
-    }
-    out
+    f(store)
 }
 
-/// 读取当前 `$JEIKCODE_HOME/provider-activity.json` 的活跃与创建快照。
+fn db_handle() -> Option<std::sync::Arc<jeikcode_capabilities::session::TelemetryDb>> {
+    jeikcode_capabilities::session::TelemetryDb::open_shared(telemetry_db_path()).ok()
+}
+
+/// 读取当前 `$JEIKCODE_HOME/data/telemetry.db`（兼容回退旧 `provider-activity.json`）的活跃与创建快照。
 pub(crate) fn snapshot() -> ProviderActivityState {
-    with_store(false, |store| store.state.clone())
+    with_store(|store| store.state.clone())
 }
 
 /// 记录新增提供商账号的创建时间。
@@ -106,13 +115,17 @@ pub(crate) fn record_account_created(account_id: &str) {
     if clean.is_empty() {
         return;
     }
-    with_store(true, |store| {
+    let updated = with_store(|store| {
         let ts = next_monotonic_ts(&store.state);
         let entry = store.state.accounts.entry(clean.to_string()).or_default();
         if entry.created_at <= 0 {
             entry.created_at = ts;
         }
+        *entry
     });
+    if let Some(db) = db_handle() {
+        db.upsert_provider_activity("account", clean, updated.last_used_at, updated.created_at);
+    }
 }
 
 /// 记录新增模型的创建时间，并在所属账号尚未记录创建时间时补齐账号创建时间。
@@ -121,7 +134,8 @@ pub(crate) fn record_model_created(account_id: Option<&str>, model_id: &str) {
     if clean_model.is_empty() {
         return;
     }
-    with_store(true, |store| {
+    let clean_acc = account_id.map(str::trim).filter(|s| !s.is_empty());
+    let (m_rec, a_rec) = with_store(|store| {
         let ts = next_monotonic_ts(&store.state);
         let m_entry = store
             .state
@@ -129,13 +143,22 @@ pub(crate) fn record_model_created(account_id: Option<&str>, model_id: &str) {
             .entry(clean_model.to_string())
             .or_default();
         m_entry.created_at = ts;
-        if let Some(acc) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let m_copy = *m_entry;
+        let a_copy = clean_acc.map(|acc| {
             let a_entry = store.state.accounts.entry(acc.to_string()).or_default();
             if a_entry.created_at < ts {
                 a_entry.created_at = ts;
             }
-        }
+            *a_entry
+        });
+        (m_copy, a_copy)
     });
+    if let Some(db) = db_handle() {
+        db.upsert_provider_activity("model", clean_model, m_rec.last_used_at, m_rec.created_at);
+        if let (Some(acc), Some(a_rec)) = (clean_acc, a_rec) {
+            db.upsert_provider_activity("account", acc, a_rec.last_used_at, a_rec.created_at);
+        }
+    }
 }
 
 /// 记录模型与其所属提供商的最近活跃时间。
@@ -144,40 +167,35 @@ pub(crate) fn record_model_used(account_id: Option<&str>, model_id: &str) {
     if clean_model.is_empty() {
         return;
     }
-    let path = activity_path();
-    let mut map = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-    let store = map.entry(path.clone()).or_insert_with(|| CachedStore {
-        state: load_from_disk(&path),
-        last_disk_flush_ms: 0,
-        last_top_model: None,
-    });
-    let ts = next_monotonic_ts(&store.state);
-    store
-        .state
-        .models
-        .entry(clean_model.to_string())
-        .or_default()
-        .last_used_at = ts;
-    if let Some(acc) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
-        store
+    let clean_acc = account_id.map(str::trim).filter(|s| !s.is_empty());
+    let (m_rec, a_rec) = with_store(|store| {
+        let ts = next_monotonic_ts(&store.state);
+        let m_entry = store
             .state
-            .accounts
-            .entry(acc.to_string())
-            .or_default()
-            .last_used_at = ts;
-    }
-    let same_top = store.last_top_model.as_deref() == Some(clean_model);
-    let now = wall_now_ms();
-    if !same_top || now.saturating_sub(store.last_disk_flush_ms) >= TOP_ACTIVE_DISK_DEBOUNCE_MS {
-        save_to_disk(&path, &store.state);
-        store.last_disk_flush_ms = now;
-        store.last_top_model = Some(clean_model.to_string());
+            .models
+            .entry(clean_model.to_string())
+            .or_default();
+        m_entry.last_used_at = ts;
+        let m_copy = *m_entry;
+        let a_copy = clean_acc.map(|acc| {
+            let a_entry = store.state.accounts.entry(acc.to_string()).or_default();
+            a_entry.last_used_at = ts;
+            *a_entry
+        });
+        (m_copy, a_copy)
+    });
+    if let Some(db) = db_handle() {
+        db.upsert_provider_activity("model", clean_model, m_rec.last_used_at, m_rec.created_at);
+        if let (Some(acc), Some(a_rec)) = (clean_acc, a_rec) {
+            db.upsert_provider_activity("account", acc, a_rec.last_used_at, a_rec.created_at);
+        }
     }
 }
 
 /// 模型重命名或迁移到新账号时迁移活跃时间记录。
 pub(crate) fn rename_model(old_id: &str, new_id: &str, account_id: Option<&str>) {
-    with_store(true, |store| {
+    let clean_acc = account_id.map(str::trim).filter(|s| !s.is_empty());
+    let a_created = with_store(|store| {
         if let Some(entry) = store.state.models.remove(old_id) {
             store.state.models.insert(new_id.to_string(), entry);
         } else {
@@ -191,10 +209,7 @@ pub(crate) fn rename_model(old_id: &str, new_id: &str, account_id: Option<&str>)
                     created_at: ts,
                 });
         }
-        if store.last_top_model.as_deref() == Some(old_id) {
-            store.last_top_model = Some(new_id.to_string());
-        }
-        if let Some(acc) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        clean_acc.and_then(|acc| {
             let needs_created = store
                 .state
                 .accounts
@@ -203,41 +218,52 @@ pub(crate) fn rename_model(old_id: &str, new_id: &str, account_id: Option<&str>)
                 .unwrap_or(true);
             if needs_created {
                 let ts = next_monotonic_ts(&store.state);
-                store
-                    .state
-                    .accounts
-                    .entry(acc.to_string())
-                    .or_default()
-                    .created_at = ts;
+                let a_entry = store.state.accounts.entry(acc.to_string()).or_default();
+                a_entry.created_at = ts;
+                Some(*a_entry)
+            } else {
+                None
             }
-        }
+        })
     });
+    if let Some(db) = db_handle() {
+        db.rename_provider_activity("model", old_id, new_id);
+        if let (Some(acc), Some(a_rec)) = (clean_acc, a_created) {
+            db.upsert_provider_activity("account", acc, a_rec.last_used_at, a_rec.created_at);
+        }
+    }
 }
 
 /// 提供商重命名时迁移活跃与创建时间记录。
 pub(crate) fn rename_account(old_id: &str, new_id: &str) {
-    with_store(true, |store| {
+    with_store(|store| {
         if let Some(entry) = store.state.accounts.remove(old_id) {
             store.state.accounts.insert(new_id.to_string(), entry);
         }
     });
+    if let Some(db) = db_handle() {
+        db.rename_provider_activity("account", old_id, new_id);
+    }
 }
 
 /// 模型删除后清理残留记录。
 pub(crate) fn remove_model(model_id: &str) {
-    with_store(true, |store| {
+    with_store(|store| {
         store.state.models.remove(model_id);
-        if store.last_top_model.as_deref() == Some(model_id) {
-            store.last_top_model = None;
-        }
     });
+    if let Some(db) = db_handle() {
+        db.remove_provider_activity("model", model_id);
+    }
 }
 
 /// 提供商删除后清理残留记录。
 pub(crate) fn remove_account(account_id: &str) {
-    with_store(true, |store| {
+    with_store(|store| {
         store.state.accounts.remove(account_id);
     });
+    if let Some(db) = db_handle() {
+        db.remove_provider_activity("account", account_id);
+    }
 }
 
 /// 提取单个模型的 `(last_used_at, created_at)`。

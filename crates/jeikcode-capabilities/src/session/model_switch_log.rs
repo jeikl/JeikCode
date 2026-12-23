@@ -42,6 +42,12 @@ impl SessionManager {
     }
 
     pub fn append_model_switch(&self, id: &str, record: &ModelSwitchRecord) -> SessionResult<()> {
+        super::manager::validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+            db.record_model_switch(id, record);
+            return Ok(());
+        }
         let path = self.model_switch_path(id)?;
         let mut line = serde_json::to_vec(record).map_err(|error| SessionStoreError::Corrupt {
             kind: "model switch record",
@@ -60,6 +66,14 @@ impl SessionManager {
     /// All records, oldest first, tail-bounded. Malformed lines are skipped:
     /// this is auxiliary observability and must never break session loading.
     pub fn read_model_switches(&self, id: &str) -> SessionResult<Vec<ModelSwitchRecord>> {
+        super::manager::validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+            let from_db = db.read_model_switches(id);
+            if !from_db.is_empty() {
+                return Ok(from_db);
+            }
+        }
         let path = self.model_switch_path(id)?;
         let mut out = Vec::new();
         for line in read_jsonl_tail_lines(&path, MAX_MODEL_SWITCH_READ_BYTES)? {

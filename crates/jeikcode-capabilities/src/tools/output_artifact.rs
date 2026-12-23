@@ -23,16 +23,23 @@ pub fn artifact_id(bytes: &[u8]) -> String {
 }
 
 fn is_valid_id(id: &str) -> bool {
-    id.len() == 16
+    (id.len() == 16 || id.len() == 64)
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Content-addressed store for full tool outputs, one directory per session.
+/// Content-addressed store for full tool outputs.
+///
+/// Legacy mode writes 16-hex files inside a per-session `.artifacts/` directory;
+/// when backed by [`GlobalBlobStore`] (Stage 3 `data/blobs/`), new writes emit
+/// 64-hex SHA-256 digests into the global deduplicated pool while reads stay
+/// backwards-compatible with existing 16-hex `.artifacts/` files.
 pub struct ArtifactStore {
     dir: PathBuf,
     watchdog: Option<Arc<ArtifactWatchdog>>,
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    global_blobs: Option<Arc<crate::session::blob_store::GlobalBlobStore>>,
 }
 
 impl ArtifactStore {
@@ -40,6 +47,8 @@ impl ArtifactStore {
         Self {
             dir: dir.into(),
             watchdog: Some(ArtifactWatchdog::global()),
+            #[cfg(all(feature = "session", feature = "codeintel"))]
+            global_blobs: None,
         }
     }
 
@@ -47,6 +56,8 @@ impl ArtifactStore {
         Self {
             dir: dir.into(),
             watchdog: None,
+            #[cfg(all(feature = "session", feature = "codeintel"))]
+            global_blobs: None,
         }
     }
 
@@ -54,10 +65,42 @@ impl ArtifactStore {
         Self {
             dir: dir.into(),
             watchdog: Some(watchdog),
+            #[cfg(all(feature = "session", feature = "codeintel"))]
+            global_blobs: None,
+        }
+    }
+
+    /// Construct an artifact store writing new blobs to `data/blobs/` while keeping
+    /// legacy `dir` readable for historical 16-hex `artifact://` handles.
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    pub fn new_global(dir: impl Into<PathBuf>, blobs_dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        match crate::session::blob_store::GlobalBlobStore::open_shared(blobs_dir) {
+            Ok(global_blobs) => Self {
+                dir,
+                watchdog: None,
+                global_blobs: Some(global_blobs),
+            },
+            Err(error) => {
+                tracing::warn!(
+                    target: "jeikcode::blob_store",
+                    %error,
+                    "failed to open global blob store; falling back to per-session artifact dir"
+                );
+                Self::new(dir)
+            }
         }
     }
 
     pub fn put(&self, bytes: &[u8]) -> std::io::Result<String> {
+        #[cfg(all(feature = "session", feature = "codeintel"))]
+        if let Some(store) = &self.global_blobs {
+            return store.put_typed(
+                bytes,
+                crate::session::blob_store::BlobKind::ToolArtifact,
+                None,
+            );
+        }
         let id = artifact_id(bytes);
         let path = self.dir.join(&id);
         if !path.exists() {
@@ -84,6 +127,13 @@ impl ArtifactStore {
         if !is_valid_id(id) {
             return Ok(());
         }
+        #[cfg(all(feature = "session", feature = "codeintel"))]
+        if id.len() == 64 {
+            if let Some(store) = &self.global_blobs {
+                return store.set_pinned(id, true);
+            }
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(self.dir.join(format!("{id}.pin")), b"")
     }
@@ -91,6 +141,13 @@ impl ArtifactStore {
     /// 解除归档的 `.pin` 保护标记（供作废或覆盖预压缩暂存时释放磁盘配额）。
     pub fn unpin(&self, id: &str) -> std::io::Result<()> {
         if !is_valid_id(id) {
+            return Ok(());
+        }
+        #[cfg(all(feature = "session", feature = "codeintel"))]
+        if id.len() == 64 {
+            if let Some(store) = &self.global_blobs {
+                return store.set_pinned(id, false);
+            }
             return Ok(());
         }
         let path = self.dir.join(format!("{id}.pin"));
@@ -104,6 +161,13 @@ impl ArtifactStore {
     pub fn get(&self, id: &str, offset: usize, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
         if !is_valid_id(id) {
             return Ok(None);
+        }
+        #[cfg(all(feature = "session", feature = "codeintel"))]
+        if id.len() == 64 {
+            return match &self.global_blobs {
+                Some(store) => store.get_slice(id, offset, limit),
+                None => Ok(None),
+            };
         }
         let path = self.dir.join(id);
         let mut bytes = match std::fs::read(&path) {
@@ -145,6 +209,13 @@ impl ArtifactStore {
     pub fn size(&self, id: &str) -> std::io::Result<Option<u64>> {
         if !is_valid_id(id) {
             return Ok(None);
+        }
+        #[cfg(all(feature = "session", feature = "codeintel"))]
+        if id.len() == 64 {
+            return match &self.global_blobs {
+                Some(store) => store.size(id),
+                None => Ok(None),
+            };
         }
         let path = self.dir.join(id);
         let metadata = match std::fs::metadata(&path) {

@@ -12579,43 +12579,89 @@ pub(crate) struct ImageSidecar {
     pub sets: Vec<Vec<ImageData>>,
 }
 
+const IMAGE_BLOB_REF_PREFIX: &str = "blob:";
+
 /// Append a VL-preprocessed message's ORIGINAL images to the session's display-only
-/// sidecar. Best-effort: a failure just means the image later shows as the "missing"
-/// placeholder — it never blocks the turn and never touches the model context.
+/// sidecar, deduplicating image payloads into `data/blobs/` when available. Best-effort:
+/// a failure just means the image later shows as the "missing" placeholder — it never
+/// blocks the turn and never touches the model context.
 pub(crate) fn append_display_images(
     working_dir: &std::path::Path,
     session_id: &str,
     images: Vec<ImageData>,
 ) {
-    use jeikcode_capabilities::session::SessionRepo;
+    use base64::Engine as _;
+    use jeikcode_capabilities::session::{BlobKind, GlobalBlobStore, SessionRepo};
     if images.is_empty() {
         return;
     }
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
+    let blob_store = GlobalBlobStore::for_sessions_root(manager.root()).ok();
+    let stored_images: Vec<ImageData> = images
+        .into_iter()
+        .map(|mut img| {
+            if img.missing || img.data.starts_with(IMAGE_BLOB_REF_PREFIX) {
+                return img;
+            }
+            if let Some(store) = &blob_store {
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&img.data) {
+                    if let Ok(sha) = store.put_typed(&raw, BlobKind::Image, Some(&img.media_type)) {
+                        img.data = format!("{IMAGE_BLOB_REF_PREFIX}{sha}");
+                    }
+                }
+            }
+            img
+        })
+        .collect();
     let mut sidecar: ImageSidecar = manager
         .read_images_sidecar_bytes(session_id)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    sidecar.sets.push(images);
+    sidecar.sets.push(stored_images);
     if let Ok(bytes) = serde_json::to_vec(&sidecar) {
         let _ = manager.write_images_sidecar_bytes(session_id, &bytes);
     }
 }
 
 /// Re-attach display-only sidecar images to the VL-preprocessed user messages that
-/// currently render the "missing image" placeholder, IN ORDER. Real (vision-model)
-/// images and non-user messages are left untouched.
+/// currently render the "missing image" placeholder, IN ORDER. Transparently hydrates
+/// `blob:<sha256>` entries from `data/blobs/` while keeping legacy inline base64 intact.
 pub(crate) fn attach_display_images(
     messages: &mut [MessageInfo],
     working_dir: &std::path::Path,
     session_id: &str,
 ) {
-    use jeikcode_capabilities::session::SessionRepo;
+    use base64::Engine as _;
+    use jeikcode_capabilities::session::{GlobalBlobStore, SessionRepo};
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
-    let sets = manager
+    let blob_store = GlobalBlobStore::for_sessions_root(manager.root()).ok();
+    let sets: Vec<Vec<ImageData>> = manager
         .read_images_sidecar_bytes(session_id)
         .and_then(|bytes| serde_json::from_slice::<ImageSidecar>(&bytes).ok())
-        .map(|sidecar| sidecar.sets)
+        .map(|sidecar| {
+            sidecar
+                .sets
+                .into_iter()
+                .map(|set| {
+                    set.into_iter()
+                        .map(|mut img| {
+                            if let Some(sha) = img.data.strip_prefix(IMAGE_BLOB_REF_PREFIX) {
+                                if let Some(raw) = blob_store
+                                    .as_ref()
+                                    .and_then(|s| s.get_bytes(sha).ok().flatten())
+                                {
+                                    img.data =
+                                        base64::engine::general_purpose::STANDARD.encode(raw);
+                                } else {
+                                    img = ImageData::missing_placeholder();
+                                }
+                            }
+                            img
+                        })
+                        .collect()
+                })
+                .collect()
+        })
         .unwrap_or_default();
     attach_image_sets(messages, sets);
 }

@@ -1334,6 +1334,13 @@ impl SessionManager {
     }
 
     pub fn read_telemetry(&self, id: &str) -> SessionResult<Option<SessionTelemetry>> {
+        validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
+            if let Some(telemetry) = db.read_session_telemetry(id) {
+                return Ok(Some(telemetry));
+            }
+        }
         let path = self.telemetry_path(id)?;
         read_json_optional_bounded(&path, "session telemetry", MAX_TELEMETRY_BYTES)
     }
@@ -1352,6 +1359,19 @@ impl SessionManager {
             telemetry.updated_at_ms = u64::try_from(crate::session::now_ms().max(0)).unwrap_or(0);
             let bytes =
                 serialize_pretty_bounded(&telemetry, "session telemetry", MAX_TELEMETRY_BYTES)?;
+            #[cfg(feature = "codeintel")]
+            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
+                if let Ok(payload_json) = String::from_utf8(bytes.clone()) {
+                    db.upsert_session_telemetry(
+                        id,
+                        payload_json,
+                        telemetry.rev,
+                        telemetry.updated_at_ms,
+                    );
+                    db.flush();
+                    return Ok(telemetry);
+                }
+            }
             atomic_write(&self.telemetry_path(id)?, &bytes)?;
             Ok(telemetry)
         })

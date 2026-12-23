@@ -1504,10 +1504,11 @@ pub fn assemble(
     // can retrieve large outputs via `artifact://<artifact_id>`, and prepare the middleware
     // that intercepts oversized tool results and spills them to disk. No session → no artifact I/O.
     let artifact_store: Option<Arc<ArtifactStore>> = parts.session.as_ref().and_then(|b| {
+        let blobs_dir = jeikcode_capabilities::session::default_blobs_dir_for(b.manager.root());
         b.manager
             .artifacts_dir(&b.id)
             .ok()
-            .map(|dir| Arc::new(ArtifactStore::new(dir)))
+            .map(|dir| Arc::new(ArtifactStore::new_global(dir, blobs_dir)))
     });
     parts.registry.register(Arc::new(
         ReadFileTool::new(cfg.supports_vision)
@@ -1634,8 +1635,13 @@ pub fn assemble(
             // successor at `artifact://<id>` for exact code/errors/tool output.
             if let Some(binding) = &parts.session {
                 if let Ok(dir) = binding.manager.artifacts_dir(&binding.id) {
+                    let blobs_dir = jeikcode_capabilities::session::default_blobs_dir_for(
+                        binding.manager.root(),
+                    );
                     strategy = strategy.with_archive(Arc::new(
-                        jeikcode_capabilities::tools::output_artifact::ArtifactStore::new(dir),
+                        jeikcode_capabilities::tools::output_artifact::ArtifactStore::new_global(
+                            dir, blobs_dir,
+                        ),
                     ));
                 }
                 if let Ok(pre_path) = binding.manager.precompact_path(&binding.id) {

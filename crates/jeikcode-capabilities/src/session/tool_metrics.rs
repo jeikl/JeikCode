@@ -231,6 +231,12 @@ impl SessionManager {
     /// Append one metric line. Best-effort auxiliary data: callers must treat a
     /// failure as an observability warning, never as a turn failure.
     pub fn append_tool_metric(&self, id: &str, record: &ToolMetricRecord) -> SessionResult<()> {
+        super::manager::validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+            db.record_tool_metric(id, record);
+            return Ok(());
+        }
         let path = self.tool_metrics_path(id)?;
         let mut line = serde_json::to_vec(record).map_err(|error| SessionStoreError::Corrupt {
             kind: "tool metric record",
@@ -242,6 +248,14 @@ impl SessionManager {
 
     /// 按时序读取会话工具指标账本中的合法记录（尾部定界读取，跳过损坏或半截行）。
     pub fn read_tool_metrics_events(&self, id: &str) -> SessionResult<Vec<ToolMetricRecord>> {
+        super::manager::validate_session_id(id)?;
+        #[cfg(feature = "codeintel")]
+        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+            let from_db = db.read_tool_metrics_events(id);
+            if !from_db.is_empty() {
+                return Ok(from_db);
+            }
+        }
         let path = self.tool_metrics_path(id)?;
         let mut out = Vec::new();
         for line in read_jsonl_tail_lines(&path, MAX_TOOL_METRIC_READ_BYTES)? {

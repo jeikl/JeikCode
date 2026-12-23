@@ -23,6 +23,8 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "codeintel")]
+pub mod blob_store;
 pub mod context;
 pub mod display;
 pub mod eval_trace;
@@ -41,6 +43,8 @@ pub mod rewind;
 pub mod snapshot;
 pub mod status_reminder;
 pub mod task_ledger;
+#[cfg(feature = "codeintel")]
+pub mod telemetry_db;
 pub mod tool_metrics;
 pub mod transcript;
 mod usage_provider;
@@ -48,6 +52,12 @@ pub mod user_wrap;
 pub mod view;
 #[cfg(feature = "tools")]
 pub use crate::tools::write_state::WriteStateHook;
+#[cfg(feature = "codeintel")]
+pub use blob_store::{
+    data_dir_for_sessions_root, default_blobs_dir_for, default_telemetry_db_path_for,
+    is_valid_sha256, sha256_hex, BlobKind, GlobalBlobStore, DEFAULT_BLOBS_MAX_AGE_MS,
+    DEFAULT_BLOBS_MAX_BYTES, DEFAULT_BLOBS_MAX_FILES,
+};
 pub use context::SessionContextHook;
 pub use display::{
     DisplayForkCut, DisplayHook, DisplayImage, DisplayIndexRow, DisplayMeta, DisplayRecord,
@@ -97,6 +107,11 @@ pub use task_ledger::{
     read_task_ledger_at, reconcile_daemon_restart_at, record_closed_task_at,
     remove_running_task_at, take_pending_closures_at, upsert_running_task_at, CloseReason,
     ClosedTaskRecord, LogPage, PersistedRunningTask, PersistedTaskLogRef, SessionTaskLedger,
+};
+#[cfg(feature = "codeintel")]
+pub use telemetry_db::{
+    EvalRoundDeltaRow, LoopSuspect, ProviderActivityRow, SpanWrite, TelemetryDb, TraceErrorHit,
+    TraceSpanRow, DEFAULT_TELEMETRY_TTL_MS,
 };
 pub use tool_metrics::{ToolMetricRecord, ToolMetricStatus};
 pub use transcript::{ToolRecord, TranscriptHook, TurnRecord, UsageRecord};

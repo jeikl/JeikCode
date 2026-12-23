@@ -220,6 +220,7 @@ struct TraceShared {
     mgr: Arc<SessionManager>,
     session_id: String,
     bundles_dir: PathBuf,
+    custom_bundles_dir: bool,
     attribution: RwLock<(String, String)>,
     state: Mutex<TraceState>,
     origin: Instant,
@@ -273,6 +274,7 @@ fn bundle_path(bundles_dir: &Path, context_hash: &str) -> SessionResult<PathBuf>
 fn compute_context_hash_and_bytes(
     system_messages: &[Message],
     tools: &[ToolDef],
+    full_hash: bool,
 ) -> SessionResult<(String, Vec<u8>)> {
     #[derive(Serialize)]
     struct CanonicalInput<'a> {
@@ -293,10 +295,14 @@ fn compute_context_hash_and_bytes(
         use std::fmt::Write as _;
         let _ = write!(full_hex, "{byte:02x}");
     }
-    let short_hash = full_hex[..16].to_string();
+    let hash = if full_hash {
+        full_hex
+    } else {
+        full_hex[..16].to_string()
+    };
     let bundle = ContextBundle {
         v: EVAL_BUNDLE_VERSION,
-        context_hash: short_hash.clone(),
+        context_hash: hash.clone(),
         created_at_ms: now_ms().max(0) as u64,
         system_messages: system_messages.to_vec(),
         tools: tools.to_vec(),
@@ -305,7 +311,7 @@ fn compute_context_hash_and_bytes(
         kind: "eval context bundle",
         message: error.to_string(),
     })?;
-    Ok((short_hash, encoded))
+    Ok((hash, encoded))
 }
 
 fn common_prefix_len(a: &[Message], b: &[Message]) -> usize {
@@ -436,6 +442,7 @@ impl SessionTraceHook {
             mgr,
             session_id,
             bundles_dir,
+            custom_bundles_dir: false,
             attribution: RwLock::new((provider.into(), model.into())),
             state: Mutex::new(TraceState {
                 seeded: false,
@@ -461,6 +468,7 @@ impl SessionTraceHook {
             mgr: self.shared.mgr.clone(),
             session_id: self.shared.session_id.clone(),
             bundles_dir: dir.into(),
+            custom_bundles_dir: true,
             attribution: RwLock::new(
                 self.shared
                     .attribution
@@ -781,8 +789,9 @@ impl LifecycleHooks for SessionTraceHook {
         let shared = Arc::clone(&self.shared);
 
         let _ = tokio::task::spawn_blocking(move || {
+            let use_stage3 = cfg!(feature = "codeintel") && !shared.custom_bundles_dir;
             let Ok((context_hash, encoded_bundle)) =
-                compute_context_hash_and_bytes(&system_messages, &tools)
+                compute_context_hash_and_bytes(&system_messages, &tools, use_stage3)
             else {
                 return;
             };
@@ -795,6 +804,64 @@ impl LifecycleHooks for SessionTraceHook {
                 state.next_seq = next_seq;
                 state.prev_wire_non_sys = prev_wire_non_sys;
                 state.seeded = true;
+            }
+
+            #[cfg(feature = "codeintel")]
+            if !shared.custom_bundles_dir {
+                if let (Ok(blobs), Ok(db)) = (
+                    super::blob_store::GlobalBlobStore::for_sessions_root(shared.mgr.root()),
+                    super::telemetry_db::TelemetryDb::for_sessions_root(shared.mgr.root()),
+                ) {
+                    let stored_hash = if state.known_bundles.contains(&context_hash) {
+                        context_hash.clone()
+                    } else {
+                        match blobs.put_typed(
+                            &encoded_bundle,
+                            super::blob_store::BlobKind::EvalBundle,
+                            Some("application/json"),
+                        ) {
+                            Ok(sha) => {
+                                state.known_bundles.insert(sha.clone());
+                                sha
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "jeikcode::eval",
+                                    %error,
+                                    "failed to store eval context bundle in data/blobs"
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    let seq = state.next_seq;
+                    state.next_seq = state.next_seq.saturating_add(1);
+                    let total_non_system_messages = non_sys.len();
+                    let prev_snapshot = std::mem::take(&mut state.prev_wire_non_sys);
+                    let prefix_keep = common_prefix_len(&prev_snapshot, &non_sys);
+                    let delta = non_sys[prefix_keep..].to_vec();
+                    state.prev_wire_non_sys = non_sys;
+                    drop(state);
+
+                    let ts_ms = now_ms().max(0) as u64;
+                    db.record_eval_round_request(
+                        &shared.session_id,
+                        seq,
+                        ts_ms,
+                        ctx.turn_id,
+                        ctx.round,
+                        ctx.request_id,
+                        ctx.cache_epoch,
+                        &provider,
+                        &model,
+                        &stored_hash,
+                        &options,
+                        total_non_system_messages,
+                        prefix_keep,
+                        &delta,
+                    );
+                    return;
+                }
             }
 
             let mut known = std::mem::take(&mut state.known_bundles);
@@ -853,6 +920,32 @@ impl LifecycleHooks for SessionTraceHook {
         let Some(meta) = response.meta.clone() else {
             return;
         };
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                db.record_eval_round_response(
+                    &self.shared.session_id,
+                    now_ms().max(0) as u64,
+                    meta.turn_id,
+                    meta.round,
+                    meta.request_id,
+                    meta.ttft_ms,
+                    meta.reasoning_elapsed_ms,
+                    meta.elapsed_ms,
+                    meta.tokens,
+                    meta.used_tokens,
+                    meta.ctx_window,
+                    meta.utilization,
+                    &meta.finish_reason,
+                    meta.provider_model.as_deref(),
+                    meta.provider_response_id.as_deref(),
+                    response,
+                );
+                return;
+            }
+        }
         let record = TraceRecord::RoundResponse {
             v: EVAL_TRACE_VERSION,
             ts_ms: now_ms().max(0) as u64,
@@ -915,6 +1008,15 @@ impl LifecycleHooks for SessionTraceHook {
             bytes_after: report.bytes_after,
             notice_text: notice.text.clone(),
         };
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                db.record_trace_event(&self.shared.session_id, &record);
+                return;
+            }
+        }
         let shared = Arc::clone(&self.shared);
         let _ = tokio::task::spawn_blocking(move || {
             shared.append_trace_record(&record);
@@ -936,6 +1038,15 @@ impl LifecycleHooks for SessionTraceHook {
             revision: notice.revision,
             text: notice.text.clone(),
         };
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                db.record_trace_event(&self.shared.session_id, &record);
+                return;
+            }
+        }
         let shared = Arc::clone(&self.shared);
         let _ = tokio::task::spawn_blocking(move || {
             shared.append_trace_record(&record);
@@ -984,6 +1095,18 @@ impl LifecycleHooks for SessionTraceHook {
             round: ctx.round,
             stop_reason: stop_reason_slug(*reason).to_string(),
         };
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                for metric in &metrics {
+                    self.shared.persist_and_log_tool_metric(metric);
+                }
+                db.record_trace_event(&self.shared.session_id, &record);
+                return;
+            }
+        }
         let shared = Arc::clone(&self.shared);
         let _ = tokio::task::spawn_blocking(move || {
             for metric in &metrics {
@@ -1120,11 +1243,19 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
     }
 }
 
-/// 读取 `<id>.trace.jsonl.old`（若存在）与 `<id>.trace.jsonl` 中的全部有效记录（遇到半截或损坏行自动跳过，绝不阻塞主流程）。
+/// 读取会话 trace 记录：优先读取 `data/telemetry.db`，无记录时兼容回退至 `.trace.jsonl(.old)`。
 pub fn read_trace_records(
     mgr: &SessionManager,
     session_id: &str,
 ) -> SessionResult<Vec<TraceRecord>> {
+    super::manager::validate_session_id(session_id)?;
+    #[cfg(feature = "codeintel")]
+    if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(mgr.root()) {
+        let from_db = db.read_trace_records(session_id);
+        if !from_db.is_empty() {
+            return Ok(from_db);
+        }
+    }
     let path = mgr.trace_path(session_id)?;
     let mut old_os = path.as_os_str().to_owned();
     old_os.push(".old");
@@ -1154,7 +1285,25 @@ pub fn read_trace_records(
     Ok(out)
 }
 
-fn load_context_bundle(bundles_dir: &Path, context_hash: &str) -> SessionResult<ContextBundle> {
+fn load_context_bundle(
+    bundles_dir: &Path,
+    sessions_root: &Path,
+    context_hash: &str,
+) -> SessionResult<ContextBundle> {
+    #[cfg(feature = "codeintel")]
+    if context_hash.len() == 64 {
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(sessions_root) {
+            if let Ok(Some(bytes)) = blobs.get_bytes(context_hash) {
+                return serde_json::from_slice::<ContextBundle>(&bytes).map_err(|error| {
+                    SessionStoreError::Corrupt {
+                        kind: "eval context bundle blob",
+                        message: format!("{context_hash}: {error}"),
+                    }
+                });
+            }
+        }
+    }
+    let _ = sessions_root;
     let path = bundle_path(bundles_dir, context_hash)?;
     let bytes = fs::read(&path).map_err(|source| SessionStoreError::Io {
         path: path.clone(),
@@ -1198,7 +1347,7 @@ where
             non_sys.extend(messages_delta);
 
             if matches(seq, turn_id, round) {
-                let bundle = load_context_bundle(bundles_dir, &context_hash)?;
+                let bundle = load_context_bundle(bundles_dir, mgr.root(), &context_hash)?;
                 let mut messages = bundle.system_messages;
                 messages.extend(non_sys);
                 return Ok(ReconstructedUpstreamRequest {
@@ -1861,5 +2010,59 @@ mod tests {
         assert_eq!(rec.started_at, 20_000);
         assert_eq!(rec.finished_at, Some(20_075));
         assert_eq!(rec.duration_ms, Some(75));
+    }
+
+    #[cfg(feature = "codeintel")]
+    #[tokio::test]
+    async fn stage3_default_hook_writes_blobs_and_telemetry_db_without_trace_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(SessionManager::with_root(dir.path()));
+        mgr.write_meta(&SessionMeta::new("s-stage3", "/workspace", 1_000))
+            .unwrap();
+        let hook = SessionTraceHook::new(mgr.clone(), "s-stage3", "openai", "gpt-test");
+        let tools = dummy_tool_defs();
+        let opts = ChatOptions {
+            max_tokens: Some(1024),
+            tool_choice: ToolChoice::Auto,
+            ..Default::default()
+        };
+        let sys = Message::system("System prompt");
+        let u1 = Message::user("Inspect");
+        let ctx1 = TurnCtx {
+            session_id: Some(Arc::from("s-stage3")),
+            turn_id: 1,
+            round: 1,
+            request_id: 1,
+            ..Default::default()
+        };
+        hook.on_request(&[sys.clone(), u1.clone()], &tools, &opts, &ctx1)
+            .await;
+        let mut resp = Message::assistant("All good", vec![]);
+        resp.meta = Some(MessageMeta {
+            turn_id: 1,
+            round: 1,
+            request_id: 1,
+            ttft_ms: Some(40),
+            elapsed_ms: 120,
+            tokens: TokenUsage {
+                prompt: 200,
+                cached: 100,
+                completion: 20,
+            },
+            finish_reason: "stop".into(),
+            ..Default::default()
+        });
+        hook.on_model_response(&mut resp).await;
+        hook.turn_complete(&Conversation::new(), &StopReason::Stopped, &ctx1)
+            .await;
+
+        assert!(!mgr.trace_path("s-stage3").unwrap().exists());
+        let req = reconstruct_upstream_request(&mgr, "s-stage3", 1).unwrap();
+        assert_eq!(req.messages, vec![sys, u1]);
+        assert_eq!(req.tools, tools);
+        let report = evaluate_session_metrics(&mgr, "s-stage3").unwrap();
+        assert_eq!(report.round_count, 1);
+        assert_eq!(report.turn_count, 1);
+        assert!((report.kv_cache_hit_rate - 0.5).abs() < 1e-6);
     }
 }

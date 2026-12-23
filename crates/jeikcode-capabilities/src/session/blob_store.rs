@@ -1,0 +1,684 @@
+//! Global SHA-256 content-addressed blob pool (`data/blobs/`) with `zstd` framing
+//! and a SQLite `blobs_meta` LRU/TTL index.
+//!
+//! Converges oversized tool outputs (`tool_artifact`), deduplicated display images (`image`),
+//! and static evaluation context bundles (`eval_bundle`) into a single 256-bucket shard tree:
+//! `<blobs_dir>/<sha256[0..2]>/<sha256>`.
+//!
+//! In Stage 3, `blobs_meta` lives in `<blobs_dir>/meta.db` (`WAL` + `synchronous = NORMAL` +
+//! `busy_timeout = 5000` + `auto_vacuum = INCREMENTAL`, all writes `BEGIN IMMEDIATE`), keeping
+//! `data/sessions.db` clean for Stage 4 without needing a directory-walk watchdog loop.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use sha2::{Digest, Sha256};
+
+use super::now_ms;
+use super::repo::BlobStore;
+
+/// Private framing header for `zstd`-compressed blobs (avoids ambiguity with arbitrary binaries).
+pub const BLOB_ZSTD_MAGIC: &[u8] = b"JEIKCODE-ZSTD-V1\0";
+pub const BLOB_ZSTD_HEADER_LEN: usize = BLOB_ZSTD_MAGIC.len() + 8;
+
+/// Compress blobs at or above 1 KiB when compression strictly reduces stored size.
+const BLOB_COMPRESS_THRESHOLD: usize = 1024;
+/// Compress hot delta payloads at or above 256 bytes using fast level 1.
+const DELTA_COMPRESS_THRESHOLD: usize = 256;
+/// Avoid write amplification on hot repeated blob reads by only refreshing `last_access_ms`
+/// when the stored timestamp is at least 60 seconds old.
+const ACCESS_TOUCH_DEBOUNCE_MS: i64 = 60_000;
+/// Trigger a cooperative background LRU/TTL pass every 128 newly written blobs.
+const PRUNE_EVERY_NEW_BLOBS: u64 = 128;
+
+/// Default global blob pool limits (5 GiB, 20,000 unpinned blobs, 30-day TTL).
+pub const DEFAULT_BLOBS_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const DEFAULT_BLOBS_MAX_FILES: usize = 20_000;
+pub const DEFAULT_BLOBS_MAX_AGE_MS: u64 = 30 * 24 * 3600 * 1000;
+
+static BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SHARED_BLOB_STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<GlobalBlobStore>>>> =
+    OnceLock::new();
+
+/// Logical category recorded in `blobs_meta.kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobKind {
+    Image,
+    ToolArtifact,
+    EvalBundle,
+}
+
+impl BlobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::ToolArtifact => "tool_artifact",
+            Self::EvalBundle => "eval_bundle",
+        }
+    }
+}
+
+/// Resolve the Stage 3 `data/` root corresponding to a project session bucket root.
+///
+/// - Production: `$JEIKCODE_HOME/sessions/<project_hash>` -> `$JEIKCODE_HOME/data/`
+/// - Isolated temp dirs: `<root>` -> `<root>/.data/`
+pub fn data_dir_for_sessions_root(root: &Path) -> PathBuf {
+    if root.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("sessions")) {
+        if let Some(home) = root.parent().and_then(|p| p.parent()) {
+            return home.join("data");
+        }
+    }
+    root.join(".data")
+}
+
+/// Resolve the `data/blobs/` directory for a project session bucket root.
+pub fn default_blobs_dir_for(root: &Path) -> PathBuf {
+    data_dir_for_sessions_root(root).join("blobs")
+}
+
+/// Resolve the `data/telemetry.db` path for a project session bucket root.
+pub fn default_telemetry_db_path_for(root: &Path) -> PathBuf {
+    data_dir_for_sessions_root(root).join("telemetry.db")
+}
+
+/// Compute lowercase 64-character SHA-256 hex digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Strictly validate a full lowercase SHA-256 hex digest (blocks path traversal & non-hex input).
+pub fn is_valid_sha256(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn encode_framed(bytes: &[u8], threshold: usize, level: i32) -> Cow<'_, [u8]> {
+    if bytes.len() < threshold {
+        return Cow::Borrowed(bytes);
+    }
+    let Ok(compressed) = zstd::bulk::compress(bytes, level) else {
+        return Cow::Borrowed(bytes);
+    };
+    if compressed.len().saturating_add(BLOB_ZSTD_HEADER_LEN) >= bytes.len() {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(BLOB_ZSTD_HEADER_LEN + compressed.len());
+    out.extend_from_slice(BLOB_ZSTD_MAGIC);
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&compressed);
+    Cow::Owned(out)
+}
+
+/// Compress a payload into the shared `JEIKCODE-ZSTD-V1\0` framing when beneficial.
+pub fn compress_zstd_bytes(bytes: &[u8]) -> Vec<u8> {
+    encode_framed(bytes, DELTA_COMPRESS_THRESHOLD, 1).into_owned()
+}
+
+/// Decode a payload written by [`compress_zstd_bytes`] or raw uncompressed bytes.
+pub fn decompress_zstd_bytes(raw: &[u8]) -> io::Result<Vec<u8>> {
+    if raw.len() >= BLOB_ZSTD_HEADER_LEN && raw.starts_with(BLOB_ZSTD_MAGIC) {
+        let expected = u64::from_le_bytes(
+            raw[BLOB_ZSTD_MAGIC.len()..BLOB_ZSTD_HEADER_LEN]
+                .try_into()
+                .expect("fixed 8-byte length"),
+        );
+        let decoded = zstd::stream::decode_all(&raw[BLOB_ZSTD_HEADER_LEN..])?;
+        if decoded.len() as u64 != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "blob zstd length mismatch",
+            ));
+        }
+        return Ok(decoded);
+    }
+    Ok(raw.to_vec())
+}
+
+fn io_err_from_sqlite(error: rusqlite::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, error.to_string())
+}
+
+fn atomic_write_blob_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "blob path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let seq = BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("blob");
+    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_data()
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    let rename_res = match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if path.exists() {
+                let _ = fs::remove_file(&tmp);
+                return Ok(());
+            }
+            fs::rename(&tmp, path)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = fs::rename(&tmp, path);
+    if let Err(err) = rename_res {
+        let _ = fs::remove_file(&tmp);
+        if path.exists() {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Process-shared global content-addressed blob pool indexed by SQLite `blobs_meta`.
+pub struct GlobalBlobStore {
+    root: PathBuf,
+    conn: Mutex<Connection>,
+    new_blobs_since_prune: AtomicU64,
+}
+
+impl GlobalBlobStore {
+    /// Open or create a blob store at `blobs_dir`.
+    pub fn open(blobs_dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = blobs_dir.into();
+        fs::create_dir_all(&root)?;
+        let db_path = root.join("meta.db");
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(io_err_from_sqlite)?;
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA wal_autocheckpoint = 1000;",
+        )
+        .map_err(io_err_from_sqlite)?;
+
+        let mut conn = conn;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io_err_from_sqlite)?;
+        let version: i64 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(io_err_from_sqlite)?;
+        if version < 1 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS blobs_meta (
+                     sha256         TEXT PRIMARY KEY,
+                     kind           TEXT NOT NULL,
+                     media_type     TEXT,
+                     raw_bytes      INTEGER NOT NULL,
+                     stored_bytes   INTEGER NOT NULL,
+                     pinned         INTEGER NOT NULL DEFAULT 0,
+                     created_at_ms  INTEGER NOT NULL,
+                     last_access_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_blobs_lru
+                     ON blobs_meta(pinned, last_access_ms);
+                 PRAGMA user_version = 1;",
+            )
+            .map_err(io_err_from_sqlite)?;
+        }
+        tx.commit().map_err(io_err_from_sqlite)?;
+
+        Ok(Self {
+            root,
+            conn: Mutex::new(conn),
+            new_blobs_since_prune: AtomicU64::new(0),
+        })
+    }
+
+    /// Return a cached process-wide handle for `blobs_dir`.
+    pub fn open_shared(blobs_dir: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
+        let key = blobs_dir.into();
+        let cache = SHARED_BLOB_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let store = Arc::new(Self::open(&key)?);
+        map.insert(key, Arc::clone(&store));
+        Ok(store)
+    }
+
+    /// Open the default `$JEIKCODE_HOME/data/blobs/` shared store.
+    pub fn open_default() -> io::Result<Arc<Self>> {
+        Self::open_shared(crate::paths::config_dir().join("data").join("blobs"))
+    }
+
+    /// Open the shared store mapped to a `SessionManager` bucket root.
+    pub fn for_sessions_root(root: &Path) -> io::Result<Arc<Self>> {
+        Self::open_shared(default_blobs_dir_for(root))
+    }
+
+    /// Remove a cached handle (useful in tests on Windows before tempdir cleanup).
+    pub fn drop_shared(blobs_dir: &Path) {
+        if let Some(cache) = SHARED_BLOB_STORES.get() {
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(blobs_dir);
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn shard_path(&self, sha256: &str) -> io::Result<PathBuf> {
+        if !is_valid_sha256(sha256) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid blob sha256 digest",
+            ));
+        }
+        Ok(self.root.join(&sha256[..2]).join(sha256))
+    }
+
+    /// Store `bytes` under its SHA-256 digest, deduplicating both file and metadata rows.
+    pub fn put_typed(
+        &self,
+        bytes: &[u8],
+        kind: BlobKind,
+        media_type: Option<&str>,
+    ) -> io::Result<String> {
+        let sha = sha256_hex(bytes);
+        let path = self.shard_path(&sha)?;
+        let now = now_ms().max(0);
+        let raw_bytes = bytes.len() as i64;
+        let mut wrote_new_file = false;
+        let stored_bytes = if path.exists() {
+            fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(raw_bytes)
+        } else {
+            let encoded = encode_framed(bytes, BLOB_COMPRESS_THRESHOLD, 3);
+            atomic_write_blob_file(&path, encoded.as_ref())?;
+            wrote_new_file = true;
+            encoded.len() as i64
+        };
+
+        {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(io_err_from_sqlite)?;
+            tx.execute(
+                "INSERT INTO blobs_meta (
+                     sha256, kind, media_type, raw_bytes, stored_bytes,
+                     pinned, created_at_ms, last_access_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                     last_access_ms = excluded.last_access_ms,
+                     stored_bytes = excluded.stored_bytes,
+                     media_type = COALESCE(excluded.media_type, blobs_meta.media_type)",
+                params![sha, kind.as_str(), media_type, raw_bytes, stored_bytes, now],
+            )
+            .map_err(io_err_from_sqlite)?;
+            tx.commit().map_err(io_err_from_sqlite)?;
+        }
+
+        if wrote_new_file {
+            let count = self.new_blobs_since_prune.fetch_add(1, Ordering::Relaxed) + 1;
+            if count >= PRUNE_EVERY_NEW_BLOBS {
+                self.new_blobs_since_prune.store(0, Ordering::Relaxed);
+                let blobs_dir = self.root.clone();
+                let prune_job = move || {
+                    if let Ok(store) = GlobalBlobStore::open_shared(blobs_dir) {
+                        let _ = store.prune_lru(
+                            DEFAULT_BLOBS_MAX_BYTES,
+                            DEFAULT_BLOBS_MAX_FILES,
+                            DEFAULT_BLOBS_MAX_AGE_MS,
+                        );
+                    }
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let _ = handle.spawn_blocking(prune_job);
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("jeikcode-blob-gc".into())
+                        .spawn(prune_job);
+                }
+            }
+        }
+        Ok(sha)
+    }
+
+    fn touch_access_debounced(&self, sha256: &str) {
+        let now = now_ms().max(0);
+        let cutoff = now.saturating_sub(ACCESS_TOUCH_DEBOUNCE_MS);
+        let Ok(mut conn) = self.conn.try_lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        let _ = tx.execute(
+            "UPDATE blobs_meta SET last_access_ms = ?1 WHERE sha256 = ?2 AND last_access_ms < ?3",
+            params![now, sha256, cutoff],
+        );
+        let _ = tx.commit();
+    }
+
+    /// Read full logical bytes for `sha256`, transparently decoding `JEIKCODE-ZSTD-V1\0`.
+    pub fn get_bytes(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        if !is_valid_sha256(sha256) {
+            return Ok(None);
+        }
+        let path = self.shard_path(sha256)?;
+        let raw = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let decoded = decompress_zstd_bytes(&raw)?;
+        self.touch_access_debounced(sha256);
+        Ok(Some(decoded))
+    }
+
+    /// Read a byte slice `[offset .. min(offset + limit, len)]` from a blob.
+    pub fn get_slice(
+        &self,
+        sha256: &str,
+        offset: usize,
+        limit: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(bytes) = self.get_bytes(sha256)? else {
+            return Ok(None);
+        };
+        let start = offset.min(bytes.len());
+        let end = start.saturating_add(limit).min(bytes.len());
+        Ok(Some(bytes[start..end].to_vec()))
+    }
+
+    /// Return the logical uncompressed byte size of `sha256`, or `None` if absent or invalid.
+    pub fn size(&self, sha256: &str) -> io::Result<Option<u64>> {
+        if !is_valid_sha256(sha256) {
+            return Ok(None);
+        }
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(raw_bytes) = conn.query_row(
+                "SELECT raw_bytes FROM blobs_meta WHERE sha256 = ?1",
+                params![sha256],
+                |row| row.get::<_, i64>(0),
+            ) {
+                if self.shard_path(sha256)?.exists() {
+                    return Ok(Some(raw_bytes.max(0) as u64));
+                }
+            }
+        }
+        let path = self.shard_path(sha256)?;
+        let metadata = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if metadata.len() < BLOB_ZSTD_HEADER_LEN as u64 {
+            return Ok(Some(metadata.len()));
+        }
+        let mut header = [0u8; BLOB_ZSTD_HEADER_LEN];
+        let mut file = fs::File::open(&path)?;
+        if file.read_exact(&mut header).is_err() || !header.starts_with(BLOB_ZSTD_MAGIC) {
+            return Ok(Some(metadata.len()));
+        }
+        Ok(Some(u64::from_le_bytes(
+            header[BLOB_ZSTD_MAGIC.len()..BLOB_ZSTD_HEADER_LEN]
+                .try_into()
+                .expect("fixed 8-byte length"),
+        )))
+    }
+
+    pub fn set_pinned(&self, sha256: &str, pinned: bool) -> io::Result<()> {
+        if !is_valid_sha256(sha256) {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io_err_from_sqlite)?;
+        tx.execute(
+            "UPDATE blobs_meta SET pinned = ?1 WHERE sha256 = ?2",
+            params![i64::from(pinned), sha256],
+        )
+        .map_err(io_err_from_sqlite)?;
+        tx.commit().map_err(io_err_from_sqlite)?;
+        Ok(())
+    }
+
+    /// Evict expired or excess unpinned blobs using the SQLite `idx_blobs_lru` index.
+    ///
+    /// Returns `(removed_count, freed_stored_bytes)`.
+    pub fn prune_lru(
+        &self,
+        max_bytes: u64,
+        max_files: usize,
+        max_age_ms: u64,
+    ) -> io::Result<(usize, u64)> {
+        let now = now_ms().max(0);
+        let cutoff = if max_age_ms > 0 {
+            now.saturating_sub(i64::try_from(max_age_ms).unwrap_or(i64::MAX))
+        } else {
+            i64::MIN
+        };
+
+        let mut victims: Vec<(String, u64)> = Vec::new();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if max_age_ms > 0 {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT sha256, stored_bytes
+                         FROM blobs_meta
+                         WHERE pinned = 0 AND last_access_ms < ?1
+                         ORDER BY last_access_ms ASC",
+                    )
+                    .map_err(io_err_from_sqlite)?;
+                let rows = stmt
+                    .query_map(params![cutoff], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+                    })
+                    .map_err(io_err_from_sqlite)?;
+                for row in rows.flatten() {
+                    victims.push(row);
+                }
+            }
+
+            let expired_set: std::collections::HashSet<&str> =
+                victims.iter().map(|(s, _)| s.as_str()).collect();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT sha256, stored_bytes
+                     FROM blobs_meta
+                     WHERE pinned = 0
+                     ORDER BY last_access_ms ASC",
+                )
+                .map_err(io_err_from_sqlite)?;
+            let mut survivors: Vec<(String, u64)> = Vec::new();
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+                })
+                .map_err(io_err_from_sqlite)?;
+            for row in rows.flatten() {
+                if !expired_set.contains(row.0.as_str()) {
+                    survivors.push(row);
+                }
+            }
+            let mut total_bytes: u64 = survivors.iter().map(|(_, b)| *b).sum();
+            let mut remaining = survivors.len();
+            for (sha, bytes) in survivors {
+                if remaining <= max_files && total_bytes <= max_bytes {
+                    break;
+                }
+                victims.push((sha, bytes));
+                remaining = remaining.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(bytes);
+            }
+        }
+
+        if victims.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        let mut deleted_shas = Vec::with_capacity(victims.len());
+        for (sha, bytes) in victims {
+            if let Ok(path) = self.shard_path(&sha) {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed += 1;
+                        freed = freed.saturating_add(bytes);
+                        deleted_shas.push(sha);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        deleted_shas.push(sha);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        if !deleted_shas.is_empty() {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(io_err_from_sqlite)?;
+            for sha in &deleted_shas {
+                let _ = tx.execute("DELETE FROM blobs_meta WHERE sha256 = ?1", params![sha]);
+            }
+            tx.commit().map_err(io_err_from_sqlite)?;
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum(500);");
+        }
+
+        Ok((removed, freed))
+    }
+
+    #[cfg(test)]
+    fn set_last_access_ms_for_test(&self, sha256: &str, ts_ms: i64) {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "UPDATE blobs_meta SET last_access_ms = ?1 WHERE sha256 = ?2",
+            params![ts_ms, sha256],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+impl BlobStore for GlobalBlobStore {
+    fn put(&self, bytes: &[u8]) -> io::Result<String> {
+        self.put_typed(bytes, BlobKind::ToolArtifact, None)
+    }
+
+    fn get(&self, id: &str, offset: usize, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        self.get_slice(id, offset, limit)
+    }
+
+    fn pin(&self, id: &str) -> io::Result<()> {
+        self.set_pinned(id, true)
+    }
+
+    fn unpin(&self, id: &str) -> io::Result<()> {
+        self.set_pinned(id, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_get_dedup_zstd_and_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GlobalBlobStore::open(dir.path().join("blobs")).unwrap();
+
+        let text = "line payload repeated for zstd compression\n".repeat(400);
+        let id1 = store
+            .put_typed(text.as_bytes(), BlobKind::EvalBundle, Some("application/json"))
+            .unwrap();
+        let id2 = store
+            .put_typed(text.as_bytes(), BlobKind::ToolArtifact, None)
+            .unwrap();
+        assert_eq!(id1, id2);
+        assert!(is_valid_sha256(&id1));
+
+        let shard = dir.path().join("blobs").join(&id1[..2]).join(&id1);
+        let raw_on_disk = fs::read(&shard).unwrap();
+        assert!(raw_on_disk.starts_with(BLOB_ZSTD_MAGIC));
+        assert!(raw_on_disk.len() < text.len());
+
+        assert_eq!(store.get_bytes(&id1).unwrap().unwrap(), text.as_bytes());
+        assert_eq!(
+            store.get_slice(&id1, 5, 7).unwrap().unwrap(),
+            text.as_bytes()[5..12].to_vec()
+        );
+        assert_eq!(store.size(&id1).unwrap(), Some(text.len() as u64));
+
+        assert!(store.get_bytes("../escape").unwrap().is_none());
+        assert!(store.size("not-a-sha").unwrap().is_none());
+        assert!(store.get_bytes(&"0".repeat(64)).unwrap().is_none());
+    }
+
+    #[test]
+    fn sql_lru_and_ttl_eviction_respect_pinned_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GlobalBlobStore::open(dir.path().join("blobs")).unwrap();
+
+        let old_unpinned = store.put_typed(b"old-unpinned", BlobKind::Image, None).unwrap();
+        let old_pinned = store.put_typed(b"old-pinned", BlobKind::ToolArtifact, None).unwrap();
+        let fresh = store.put_typed(b"fresh-blob", BlobKind::ToolArtifact, None).unwrap();
+
+        let very_old = now_ms().max(0) - 40 * 24 * 3600 * 1000;
+        store.set_last_access_ms_for_test(&old_unpinned, very_old);
+        store.set_last_access_ms_for_test(&old_pinned, very_old);
+        store.set_pinned(&old_pinned, true).unwrap();
+
+        let (removed, freed) = store
+            .prune_lru(u64::MAX, 100, 30 * 24 * 3600 * 1000)
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(freed > 0);
+        assert!(store.get_bytes(&old_unpinned).unwrap().is_none());
+        assert_eq!(store.get_bytes(&old_pinned).unwrap().unwrap(), b"old-pinned");
+        assert_eq!(store.get_bytes(&fresh).unwrap().unwrap(), b"fresh-blob");
+
+        // File-count LRU cap drops `fresh` before pinned `old_pinned`.
+        let (removed2, _) = store.prune_lru(u64::MAX, 0, 0).unwrap();
+        assert_eq!(removed2, 1);
+        assert!(store.get_bytes(&fresh).unwrap().is_none());
+        assert!(store.get_bytes(&old_pinned).unwrap().is_some());
+    }
+}
