@@ -2438,9 +2438,10 @@ fn health_ready(port: u16) -> bool {
 }
 
 fn write_webui_listen_atomic(dir: &Path, body: &str) {
-    let _ = std::fs::create_dir_all(dir);
-    let path = dir.join("webui-listen.json");
-    let tmp = dir.join(format!(".webui-listen.{}.tmp", std::process::id()));
+    let runtime_dir = dir.join("runtime");
+    let _ = std::fs::create_dir_all(&runtime_dir);
+    let path = runtime_dir.join("webui-listen.json");
+    let tmp = runtime_dir.join(format!(".webui-listen.{}.tmp", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         use std::io::Write as _;
@@ -2527,11 +2528,15 @@ fn cli_file_name() -> &'static str {
 const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
 const WEBUI_DEFAULT_PORT: u16 = 13457;
 
-/// `~/.jeikcode/webui-listen.json` written by the remote-access panel.
+/// `~/.jeikcode/runtime/webui-listen.json` written by the remote-access panel
+/// (with legacy fallback read from `~/.jeikcode/webui-listen.json`).
 /// Defaults to 127.0.0.1 and port 13457; supports user customized host (e.g. 0.0.0.0).
 fn saved_webui_listen() -> (String, u16, Option<String>) {
-    let path = jeikcode_dir().join("webui-listen.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let dir = jeikcode_dir();
+    let runtime_path = dir.join("runtime").join("webui-listen.json");
+    let text = std::fs::read_to_string(&runtime_path)
+        .or_else(|_| std::fs::read_to_string(dir.join("webui-listen.json")));
+    let Ok(text) = text else {
         return (DEFAULT_LISTEN_HOST.to_string(), WEBUI_DEFAULT_PORT, None);
     };
     parse_webui_listen(&text)
@@ -2573,6 +2578,17 @@ fn jeikcode_dir() -> PathBuf {
 }
 
 fn home_dir() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(sudo_user) = std::env::var_os("SUDO_USER").filter(|u| !u.is_empty() && u != "root") {
+        let user = sudo_user.to_string_lossy();
+        #[cfg(target_os = "macos")]
+        let candidate = PathBuf::from("/Users").join(user.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        let candidate = PathBuf::from("/home").join(user.as_ref());
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)

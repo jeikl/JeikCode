@@ -18,7 +18,7 @@ use super::manager::strip_session_suffix;
 
 /// Bump whenever new retired entries or sweep rules are added so already-upgraded
 /// installs run the updated cleanup pass automatically on their next launch.
-pub const LEGACY_CLEANUP_SCHEMA_VERSION: u32 = 2;
+pub const LEGACY_CLEANUP_SCHEMA_VERSION: u32 = 3;
 
 const STATE_REL_PATH: &str = "cache/legacy-cleanup-state.json";
 const ORPHAN_GRACE: Duration = Duration::from_secs(24 * 3600);
@@ -669,9 +669,21 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
         NOTIFICATION_BODY_TTL,
         &mut report,
     );
-    let staged = home.join("staged");
-    if staged.is_dir() && dir_stats_and_age_ok(&staged, now, STAGED_DOWNLOAD_TTL).is_some() {
-        sweep_aged_files_in_dir(&staged, now, STAGED_DOWNLOAD_TTL, &mut report);
+    for rel in ["staged", "cache/staged"] {
+        let staged = home.join(rel);
+        if staged.is_dir() && dir_stats_and_age_ok(&staged, now, STAGED_DOWNLOAD_TTL).is_some() {
+            sweep_aged_files_in_dir(&staged, now, STAGED_DOWNLOAD_TTL, &mut report);
+        }
+    }
+    sweep_aged_files_in_dir(&home.join("wire-dump"), now, STALE_CACHE_TTL, &mut report);
+    for old_log in ["stderr.log", "stderr.log.old"] {
+        let path = home.join(old_log);
+        if let Ok(meta) = fs::metadata(&path) {
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if meta.is_file() && is_older_than(modified, now, STALE_CACHE_TTL) {
+                let _ = remove_file_counted(&path, &mut report);
+            }
+        }
     }
     report
 }

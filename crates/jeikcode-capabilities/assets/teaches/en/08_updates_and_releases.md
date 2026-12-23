@@ -105,7 +105,7 @@ jeikcode --host 0.0.0.0 --port 13457
 - **OpenWrt / iStoreOS etc.**: Generates a procd service (`/etc/init.d/jeikcode-*`).
 - **macOS**: Registers as a launchd service.
 - **Windows**: Writes to registry under current user Run keys.
-- Non-interactive environments skip the service wizard. Port and token configurations persist in `~/.jeikcode/webui-listen.json`.
+- Non-interactive environments skip the service wizard. Port and token configurations persist in `~/.jeikcode/runtime/webui-listen.json`.
 
 Only platform architectures published in the release manifest (x64/arm64 for Windows, macOS, and Linux) are supported.
 

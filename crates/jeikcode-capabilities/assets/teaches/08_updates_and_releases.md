@@ -105,7 +105,7 @@ jeikcode --host 0.0.0.0 --port 13457
 - **OpenWrt / iStoreOS 等**：生成 procd 服务（`/etc/init.d/jeikcode-*`）。
 - **macOS**：注册为 launchd 服务。
 - **Windows**：写入注册表当前用户启动项。
-- 非交互环境跳过服务注册向导；端口与 Token 配置持久化于 `~/.jeikcode/webui-listen.json`。
+- 非交互环境跳过服务注册向导；端口与 Token 配置持久化于 `~/.jeikcode/runtime/webui-listen.json`。
 
 仅支持发布清单中提供的目标平台与架构（Windows / macOS / Linux 的 x64 与 arm64）。
 

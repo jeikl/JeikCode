@@ -34,7 +34,7 @@ Global root directory path: `~/.jeikcode/` (or `$JEIKCODE_HOME`).
 | **`preferences/AGENTS.md`** | Global personal preference instructions (auto-migrated from root `AGENTS.md` / `JEIKCODE.md`) | **Automatic hot-reload** (Read each turn) |
 | `.codegraphignore` | Global default ignore patterns (build artifacts, dependencies; project files extend/override) | Takes effect on the next index build/search |
 | `.codegraphignore.graph` | Global sensitive-credential exclusion rules (`.env`/`.env.*`, `*.pem`, `*.key`, `id_rsa*`, `.ssh/`; project files extend/override) | Takes effect on the next index build/search |
-| `webui-listen.json` | Desktop and WebUI port and token registry | Updated at runtime |
+| `runtime/webui-listen.json` | Desktop and WebUI port and token registry | Updated at runtime |
 
 ---
 

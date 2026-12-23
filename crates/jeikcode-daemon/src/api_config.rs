@@ -1163,11 +1163,20 @@ struct WebuiListenPref {
 }
 
 fn webui_listen_pref_path() -> std::path::PathBuf {
+    jeikcode_config::config::Config::config_dir()
+        .join("runtime")
+        .join("webui-listen.json")
+}
+
+fn legacy_webui_listen_pref_path() -> std::path::PathBuf {
     jeikcode_config::config::Config::config_dir().join("webui-listen.json")
 }
 
 fn load_webui_listen_pref() -> Option<WebuiListenPref> {
-    let text = std::fs::read_to_string(webui_listen_pref_path()).ok()?;
+    let path = webui_listen_pref_path();
+    let text = std::fs::read_to_string(&path)
+        .or_else(|_| std::fs::read_to_string(legacy_webui_listen_pref_path()))
+        .ok()?;
     let root = serde_json::from_str::<serde_json::Value>(&text).ok()?;
     let obj = root.as_object()?;
     // Field-wise read so one malformed value cannot discard the saved token or

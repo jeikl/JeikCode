@@ -3,13 +3,22 @@ use std::path::PathBuf;
 pub const STATE_FILE: &str = ".runtime_state";
 
 pub fn state_path() -> PathBuf {
+    super::Config::config_dir().join("runtime").join(STATE_FILE)
+}
+
+fn legacy_state_path() -> PathBuf {
     super::Config::config_dir().join(STATE_FILE)
 }
 
 pub fn is_dead() -> bool {
     let path = state_path();
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => match std::fs::read_to_string(&path) {
+    let target = if path.exists() {
+        path
+    } else {
+        legacy_state_path()
+    };
+    match std::fs::metadata(&target) {
+        Ok(meta) if meta.is_file() => match std::fs::read_to_string(&target) {
             Ok(raw) => !raw.trim().eq_ignore_ascii_case("alive"),
             Err(_) => true,
         },

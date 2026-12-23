@@ -3416,7 +3416,15 @@ pub struct AppliedUpgrade {
 /// time. Kept under the same root as `history` / `recent_dirs` so nothing
 /// new appears in `$HOME`.
 pub fn staged_dir() -> PathBuf {
-    jeikcode_config::config::Config::config_dir().join("staged")
+    jeikcode_config::config::Config::config_dir()
+        .join("cache")
+        .join("staged")
+}
+
+fn legacy_staged_pending_path() -> PathBuf {
+    jeikcode_config::config::Config::config_dir()
+        .join("staged")
+        .join("pending.json")
 }
 
 fn pending_json_path() -> PathBuf {
@@ -3434,7 +3442,12 @@ fn staged_binary_path(version: &str, target: &str) -> PathBuf {
 /// returns an error so callers can delete it and retry; `apply_pending_upgrade`
 /// does exactly that.
 pub fn read_pending() -> Result<Option<PendingUpgrade>> {
-    let path = pending_json_path();
+    let primary = pending_json_path();
+    let path = if primary.exists() {
+        primary
+    } else {
+        legacy_staged_pending_path()
+    };
     if !path.exists() {
         return Ok(None);
     }

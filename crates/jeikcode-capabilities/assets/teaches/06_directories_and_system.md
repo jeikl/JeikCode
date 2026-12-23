@@ -34,7 +34,7 @@
 | **`preferences/AGENTS.md`** | 全局个人偏好指令（从根目录旧 `AGENTS.md` / `JEIKCODE.md` 自动迁移） | **自动热生效**（每轮开始读取） |
 | `.codegraphignore` | 全局默认忽略规则（构建产物、依赖目录等噪声；项目可同名扩展） | 保存后下次建索引/检索生效 |
 | `.codegraphignore.graph` | 全局敏感凭据排除规则（`.env`/`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`.ssh/`；项目可同名扩展） | 保存后下次建索引/检索生效 |
-| `webui-listen.json` | 桌面端与 WebUI 端口和 Token 配置 | 运行时更新 |
+| `runtime/webui-listen.json` | 桌面端与 WebUI 端口和 Token 配置 | 运行时更新 |
 
 ---
 

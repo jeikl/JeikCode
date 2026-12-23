@@ -132,7 +132,11 @@ pub(crate) fn wire_dump_request(model: &str, body: &Value) {
     if std::env::var("JEIKCODE_WIRE_DUMP").ok().as_deref() != Some("1") {
         return;
     }
-    wire_dump_to(&crate::paths::config_dir().join("wire-dump"), model, body);
+    wire_dump_to(
+        &crate::paths::config_dir().join("logs").join("wire-dump"),
+        model,
+        body,
+    );
 }
 
 const MAX_WIRE_DUMP_FILES: usize = 200;
@@ -395,7 +399,14 @@ fn provider_capability_store() -> &'static std::sync::Mutex<
     > = std::sync::OnceLock::new();
     STORE.get_or_init(|| {
         let mut map = std::collections::HashMap::new();
-        let path = crate::paths::config_dir().join("provider-capabilities.json");
+        let root_dir = crate::paths::config_dir();
+        let cache_path = root_dir.join("cache").join("provider-capabilities.json");
+        let legacy_path = root_dir.join("provider-capabilities.json");
+        let path = if cache_path.exists() {
+            cache_path
+        } else {
+            legacy_path
+        };
         if let Ok(raw) = std::fs::read(&path) {
             if let Ok(disk) =
                 serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&raw)
@@ -564,7 +575,7 @@ pub(crate) fn load_reasoning_compat_profile(
 fn save_provider_capability_store(
     snapshot: &std::collections::HashMap<String, reasoning_compat::ReasoningCompatProfile>,
 ) {
-    let dir = crate::paths::config_dir();
+    let dir = crate::paths::config_dir().join("cache");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }

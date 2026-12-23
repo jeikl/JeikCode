@@ -2794,14 +2794,14 @@ fn into_tui_native_runtime(
 #[cfg(unix)]
 fn redirect_stderr_to_log_file() {
     use std::os::unix::io::AsRawFd;
-    let home = jeikcode_config::Config::config_dir();
-    if std::fs::create_dir_all(&home).is_err() {
+    let logs_dir = jeikcode_config::Config::config_dir().join("logs");
+    if std::fs::create_dir_all(&logs_dir).is_err() {
         return;
     }
-    let stderr_path = home.join("stderr.log");
+    let stderr_path = logs_dir.join("stderr.log");
     // Cap stderr.log at 5 MiB with one `.old` backup so noisy child libs never grow unboundedly.
     if std::fs::metadata(&stderr_path).is_ok_and(|m| m.len() >= 5 * 1024 * 1024) {
-        let _ = std::fs::rename(&stderr_path, home.join("stderr.log.old"));
+        let _ = std::fs::rename(&stderr_path, logs_dir.join("stderr.log.old"));
     }
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
@@ -4503,7 +4503,13 @@ fn handle_upgrade_reset() -> Result<()> {
 }
 
 fn notify_daemon_config_reload() {
-    let listen_file = jeikcode_config::Config::config_dir().join("webui-listen.json");
+    let cfg_dir = jeikcode_config::Config::config_dir();
+    let runtime_listen = cfg_dir.join("runtime").join("webui-listen.json");
+    let listen_file = if runtime_listen.exists() {
+        runtime_listen
+    } else {
+        cfg_dir.join("webui-listen.json")
+    };
     if let Ok(text) = std::fs::read_to_string(&listen_file) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
             let port = val.get("port").and_then(|p| p.as_u64()).unwrap_or(13456);
