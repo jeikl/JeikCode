@@ -15068,11 +15068,16 @@ async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
         jeikcode_capabilities::session::inputs::clear_global(&sid_sidecars);
         jeikcode_capabilities::session::partial::clear_global(&sid_sidecars);
         jeikcode_capabilities::session::partial::clear_archived_global(&sid_sidecars);
-        if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
-            db.delete_session(&sid_sidecars);
+        let data_dir = Config::config_dir().join("data");
+        if data_dir.join("telemetry.db").exists() {
+            if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                db.delete_session(&sid_sidecars);
+            }
         }
-        if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
-            blobs.release_session_refs(&sid_sidecars);
+        if data_dir.join("blobs").join("meta.db").exists() {
+            if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
+                blobs.release_session_refs(&sid_sidecars);
+            }
         }
     })
     .await;
@@ -15806,11 +15811,18 @@ async fn purge_sidebar_project(
                 jeikcode_capabilities::session::inputs::clear_global(&sid);
                 jeikcode_capabilities::session::partial::clear_global(&sid);
                 jeikcode_capabilities::session::partial::clear_archived_global(&sid);
-                if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
-                    db.delete_session(&sid);
+                let data_dir = Config::config_dir().join("data");
+                if data_dir.join("telemetry.db").exists() {
+                    if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                        db.delete_session(&sid);
+                    }
                 }
-                if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
-                    blobs.release_session_refs(&sid);
+                if data_dir.join("blobs").join("meta.db").exists() {
+                    if let Ok(blobs) =
+                        jeikcode_capabilities::session::GlobalBlobStore::open_default()
+                    {
+                        blobs.release_session_refs(&sid);
+                    }
                 }
                 let _ = jeikcode_capabilities::tools::task::cancel_subagents_for_session(&sid);
                 crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&sid);
@@ -32869,14 +32881,19 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         let _ = spawn_blocking_isolated(|| {
-            if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
-                let _ = blobs.prune_lru_if_due(
-                    jeikcode_capabilities::session::DEFAULT_BLOBS_PRUNE_INTERVAL_MS,
-                );
+            let data_dir = Config::config_dir().join("data");
+            if data_dir.join("blobs").join("meta.db").exists() {
+                if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
+                    let _ = blobs.prune_lru_if_due(
+                        jeikcode_capabilities::session::DEFAULT_BLOBS_PRUNE_INTERVAL_MS,
+                    );
+                }
             }
-            if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
-                let _ =
-                    db.prune_older_than(jeikcode_capabilities::session::DEFAULT_TELEMETRY_TTL_MS);
+            if data_dir.join("telemetry.db").exists() {
+                if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                    let _ = db
+                        .prune_older_than(jeikcode_capabilities::session::DEFAULT_TELEMETRY_TTL_MS);
+                }
             }
         })
         .await;

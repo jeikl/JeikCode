@@ -4128,11 +4128,17 @@ impl SessionManager {
         }
         #[cfg(feature = "codeintel")]
         {
-            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
-                db.delete_session(id);
+            let tpath = super::blob_store::default_telemetry_db_path_for(&self.root);
+            if tpath.exists() {
+                if let Ok(db) = super::telemetry_db::TelemetryDb::open_shared(tpath) {
+                    db.delete_session(id);
+                }
             }
-            if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
-                blobs.release_session_refs(id);
+            let blobs_dir = super::blob_store::default_blobs_dir_for(&self.root);
+            if blobs_dir.join("meta.db").exists() {
+                if let Ok(blobs) = super::blob_store::GlobalBlobStore::open_shared(blobs_dir) {
+                    blobs.release_session_refs(id);
+                }
             }
         }
         crate::tools::purge_todo_board(id);
