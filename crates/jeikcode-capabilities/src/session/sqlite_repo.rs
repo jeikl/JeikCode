@@ -1204,9 +1204,53 @@ impl SqliteSessionStore {
             for (idx, rec) in parsed.into_iter().enumerate() {
                 // Namespace `DisplayRecord.id` by `session_id` because `timeline_items.id` is
                 // UNIQUE shard-wide and forked sessions preserve parent `DisplayRecord.id` values.
-                let item_id = match rec.id {
-                    Some(raw_id) => format!("{sid}:{raw_id}"),
-                    None => format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32)),
+                // Reuse pre-namespaced `raw_id` rows belonging to this exact session so existing
+                // v2/pre-fix shards update in place without cascade-deleting `timeline_parts`.
+                let (item_id, exists) = match rec.id {
+                    Some(raw_id) => {
+                        let namespaced = format!("{sid}:{raw_id}");
+                        let has_namespaced = tx
+                            .query_row(
+                                "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
+                                params![namespaced, sid],
+                                |_| Ok(()),
+                            )
+                            .optional()
+                            .map_err(io_err)?
+                            .is_some();
+                        if has_namespaced {
+                            (namespaced, true)
+                        } else {
+                            let has_legacy = tx
+                                .query_row(
+                                    "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
+                                    params![raw_id, sid],
+                                    |_| Ok(()),
+                                )
+                                .optional()
+                                .map_err(io_err)?
+                                .is_some();
+                            if has_legacy {
+                                (raw_id, true)
+                            } else {
+                                (namespaced, false)
+                            }
+                        }
+                    }
+                    None => {
+                        let fallback =
+                            format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32));
+                        let has_fallback = tx
+                            .query_row(
+                                "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
+                                params![fallback, sid],
+                                |_| Ok(()),
+                            )
+                            .optional()
+                            .map_err(io_err)?
+                            .is_some();
+                        (fallback, has_fallback)
+                    }
                 };
                 if replace_all {
                     retained_ids.insert(item_id.clone());
@@ -1223,15 +1267,6 @@ impl SqliteSessionStore {
                     .as_ref()
                     .and_then(|v| serde_json::to_value(v).ok())
                     .and_then(|v| v.as_str().map(str::to_string));
-                let exists = tx
-                    .query_row(
-                        "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
-                        params![item_id, sid],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(io_err)?
-                    .is_some();
                 if exists {
                     tx.execute(
                         "UPDATE timeline_items

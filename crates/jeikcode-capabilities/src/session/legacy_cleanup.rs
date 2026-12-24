@@ -18,7 +18,7 @@ use super::manager::strip_session_suffix;
 
 /// Bump whenever new retired entries or sweep rules are added so already-upgraded
 /// installs run the updated cleanup pass automatically on their next launch.
-pub const LEGACY_CLEANUP_SCHEMA_VERSION: u32 = 3;
+pub const LEGACY_CLEANUP_SCHEMA_VERSION: u32 = 4;
 
 const STATE_REL_PATH: &str = "cache/legacy-cleanup-state.json";
 const ORPHAN_GRACE: Duration = Duration::from_secs(24 * 3600);

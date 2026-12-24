@@ -943,16 +943,15 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
             None,
         );
         export_sqlite_sessions_into_staging(&data_dir, &staging)?;
-        if let Ok(engine) = ShardedSqliteEngine::open_shared(&data_dir) {
-            for (rel, ns, key) in [
-                ("sidebar-projects.json", "sidebar", "projects"),
-                ("git-bindings.json", "git_binding", "bindings"),
-                ("git-poll-state.json", "git_poll", "state"),
-                ("mcp_trust.json", "mcp_trust", "trust"),
-            ] {
-                if let Ok(Some(text)) = engine.kv_get(ns, key) {
-                    let _ = write_atomic(&staging.join(rel), text.as_bytes());
-                }
+        let engine = ShardedSqliteEngine::open_shared(&data_dir)?;
+        for (rel, ns, key) in [
+            ("sidebar-projects.json", "sidebar", "projects"),
+            ("git-bindings.json", "git_binding", "bindings"),
+            ("git-poll-state.json", "git_poll", "state"),
+            ("mcp_trust.json", "mcp_trust", "trust"),
+        ] {
+            if let Some(text) = engine.kv_get(ns, key)? {
+                write_atomic(&staging.join(rel), text.as_bytes())?;
             }
         }
     }
@@ -960,29 +959,47 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
     set_progress("rollback", 80, "Stopping SQLite handles", true, None);
     ShardedSqliteEngine::shutdown_shared(&data_dir);
 
-    // Create backup directory and relocate SQLite DB files FIRST so a Windows handle conflict
-    // fails cleanly before overwriting `home/` root JSONs or `ARCHIVE_DIRS`.
+    // Track every rename so any failure before `new_session_done(done: false)` unwinds cleanly.
+    struct RenameUndoGuard {
+        moves: Vec<(PathBuf, PathBuf)>,
+        committed: bool,
+    }
+    impl RenameUndoGuard {
+        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            fs::rename(from, to)?;
+            self.moves.push((from.to_path_buf(), to.to_path_buf()));
+            Ok(())
+        }
+    }
+    impl Drop for RenameUndoGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                for (orig, relocated) in self.moves.drain(..).rev() {
+                    let _ = fs::rename(relocated, orig);
+                }
+            }
+        }
+    }
+
+    // Create backup directory and relocate `catalog.db*` BEFORE `shards/` so concurrent readers
+    // stop resolving SQLite mode immediately and cannot recreate empty shards mid-rollback.
     let backup_dir = data_dir.join(format!("rollback-backup-{}", now_ms().max(0)));
     fs::create_dir_all(&backup_dir)?;
-    let mut moved_db_paths: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let shards = data_dir.join("shards");
-    if shards.exists() {
-        let dst = backup_dir.join("shards");
-        fs::rename(&shards, &dst)?;
-        moved_db_paths.push((shards, dst));
-    }
+    let mut undo = RenameUndoGuard {
+        moves: Vec::new(),
+        committed: false,
+    };
     for suffix in ["", "-wal", "-shm"] {
         let cat = data_dir.join(format!("catalog.db{suffix}"));
         if cat.exists() {
             let dst = backup_dir.join(format!("catalog.db{suffix}"));
-            if let Err(err) = fs::rename(&cat, &dst) {
-                for (orig, saved) in moved_db_paths.into_iter().rev() {
-                    let _ = fs::rename(saved, orig);
-                }
-                return Err(err);
-            }
-            moved_db_paths.push((cat, dst));
+            undo.rename(&cat, &dst)?;
         }
+    }
+    let shards = data_dir.join("shards");
+    if shards.exists() {
+        let dst = backup_dir.join("shards");
+        undo.rename(&shards, &dst)?;
     }
 
     // Move restored root machine-state JSON files back into `home`.
@@ -996,9 +1013,10 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
         if src.is_file() {
             let dst = home.join(rel);
             if dst.exists() {
-                fs::rename(&dst, backup_dir.join(format!("pre-rollback-{rel}")))?;
+                let saved = backup_dir.join(format!("pre-rollback-{rel}"));
+                undo.rename(&dst, &saved)?;
             }
-            fs::rename(&src, &dst)?;
+            undo.rename(&src, &dst)?;
         }
     }
 
@@ -1016,12 +1034,11 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
                 if let Some(parent) = saved.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::rename(&dst, &saved)?;
+                undo.rename(&dst, &saved)?;
             }
-            fs::rename(&src, &dst)?;
+            undo.rename(&src, &dst)?;
         }
     }
-    let _ = fs::remove_dir_all(&staging);
 
     write_done_marker(
         home,
@@ -1033,6 +1050,9 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
             archive_file: archive_info.map(|(name, _)| name),
         },
     )?;
+    undo.committed = true;
+    drop(undo);
+    let _ = fs::remove_dir_all(&staging);
     set_migration_dismissed(home, true)?;
     mark_reset_client_cache();
     set_progress("idle", 100, "Rollback complete", false, None);
