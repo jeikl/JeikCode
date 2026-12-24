@@ -411,7 +411,7 @@ mod tests {
         assert!(b3.starts_with("<command_execution>"));
         assert!(b3.contains("## COMMAND EXECUTION"));
         assert!(b3.contains("Wrong: check GitHub connectivity"));
-        assert!(b1.contains("query-loop iterations"));
+        assert!(b1.contains("Never run unbounded `**` scans on OS roots"));
         assert!(b2.contains("Modification closure"));
         assert!(b3.ends_with("</command_execution>"));
         assert!(!b3.contains("<todo_rules>"));
@@ -657,7 +657,7 @@ mod tests {
             "run_command schema must preserve built-in tool preference: {shell_desc}"
         );
         assert!(
-            p.contains("never run unbounded `**` recursive `glob`/`grep` scans"),
+            p.contains("Never run unbounded `**` scans on OS roots"),
             "persona must keep anti-blind-scan discipline: {p}"
         );
     }

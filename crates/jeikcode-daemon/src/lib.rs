@@ -39616,7 +39616,7 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         );
         assert!(loaded.snapshot.messages[0]
             .text
-            .contains(&format!("- Project working directory: `{dst_display}`.")));
+            .contains(&format!("- Project working directory: `{dst_display}` (")));
         assert!(!loaded
             .snapshot
             .messages

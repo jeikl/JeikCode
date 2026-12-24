@@ -5264,7 +5264,11 @@ fn rewrite_fork_context_in_messages(
             if trimmed_start.starts_with("- Project working directory:") {
                 let is_backticked_sentence =
                     trimmed_start.trim_end().ends_with('.') && trimmed_start.contains('`');
-                if is_backticked_sentence {
+                if trimmed_start.contains(" (project config under `./` or `./.jeikcode/`).") {
+                    rebuilt.push(format!(
+                        "{indent}- Project working directory: `{new_cwd}` (project config under `./` or `./.jeikcode/`).{cr}"
+                    ));
+                } else if is_backticked_sentence {
                     rebuilt.push(format!(
                         "{indent}- Project working directory: `{new_cwd}`.{cr}"
                     ));
