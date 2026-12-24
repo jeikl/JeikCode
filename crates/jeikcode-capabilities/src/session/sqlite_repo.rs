@@ -24,6 +24,14 @@ use super::sqlite_engine::ShardedSqliteEngine;
 
 const MAX_FTS_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
+/// Outcome returned by [`SqliteSessionStore::update_session_doc_atomic`].
+#[derive(Clone, Debug)]
+pub enum SessionDocMutation {
+    Keep,
+    Set(Vec<u8>),
+    Delete,
+}
+
 fn io_err(err: impl ToString) -> io::Error {
     io::Error::other(err.to_string())
 }
@@ -674,6 +682,63 @@ impl SqliteSessionStore {
             )
             .map_err(io_err)?;
             Ok(())
+        })
+    }
+
+    /// Atomically read-modify-write a `session_docs` entry inside a single `BEGIN IMMEDIATE`
+    /// transaction (cross-process safe without creating sidecar `.lock` files).
+    pub fn update_session_doc_atomic<T, F>(
+        &self,
+        session_id: &str,
+        doc_kind: &str,
+        f: F,
+    ) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Option<Vec<u8>>) -> io::Result<(SessionDocMutation, T)> + Send + 'static,
+    {
+        let sid = session_id.to_string();
+        let kind = doc_kind.to_string();
+        let ts = now_ms().max(0);
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            let existing: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload_blob FROM session_docs
+                     WHERE session_id = ?1 AND doc_kind = ?2",
+                    params![sid, kind],
+                    |row| row.get(0),
+                )
+                .ok();
+            let decoded = match existing {
+                Some(b) => Some(decompress_zstd_bytes(&b)?),
+                None => None,
+            };
+            let (mutation, value) = f(decoded)?;
+            match mutation {
+                SessionDocMutation::Keep => {}
+                SessionDocMutation::Set(bytes) => {
+                    let blob = compress_zstd_bytes(&bytes);
+                    tx.execute(
+                        "INSERT INTO session_docs (
+                             session_id, doc_kind, payload_blob, raw_len, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(session_id, doc_kind) DO UPDATE SET
+                             payload_blob = excluded.payload_blob,
+                             raw_len = excluded.raw_len,
+                             updated_at_ms = excluded.updated_at_ms",
+                        params![sid, kind, blob, bytes.len() as i64, ts],
+                    )
+                    .map_err(io_err)?;
+                }
+                SessionDocMutation::Delete => {
+                    tx.execute(
+                        "DELETE FROM session_docs WHERE session_id = ?1 AND doc_kind = ?2",
+                        params![sid, kind],
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            Ok(value)
         })
     }
 

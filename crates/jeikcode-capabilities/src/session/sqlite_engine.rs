@@ -136,7 +136,12 @@ pub fn sqlite_data_dir_for_sessions_root(sessions_root: &Path) -> Option<PathBuf
     if sessions_root.file_name()?.to_str()? != "sessions" {
         return None;
     }
-    let home = sessions_root.parent()?;
+    sqlite_data_dir_for_home(sessions_root.parent()?)
+}
+
+/// Resolve `data_dir` for any `<home>/<dir>` (`session-inputs`, `session-partials`, etc.)
+/// when SQLite mode is active with an initialized `data/catalog.db`.
+pub fn sqlite_data_dir_for_home(home: &Path) -> Option<PathBuf> {
     if active_storage_engine_mode(home) != StorageEngineMode::Sqlite {
         return None;
     }

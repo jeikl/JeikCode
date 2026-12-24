@@ -399,6 +399,8 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                     (".display.meta.json", "display_meta"),
                     (".images.json", "images"),
                     (".request.json", "request"),
+                    (".snapshot.inflight", "snapshot_inflight"),
+                    (".pending_permission.json", "pending_permission"),
                 ] {
                     let sidecar = bpath.join(format!("{sid}{suffix}"));
                     if let Ok(bytes) = fs::read(&sidecar) {
@@ -419,6 +421,30 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                 }
                 import_display_rows(&store, &mgr, &sid)?;
                 imported_sessions = imported_sessions.saturating_add(1);
+            }
+        }
+    }
+
+    // Import legacy `session-inputs/` and `session-partials/` sidecars into `session_docs`.
+    for (dir_rel, suffix, doc_kind) in [
+        ("session-inputs", ".jsonl", "inputs"),
+        ("session-partials", ".partial.json", "partial"),
+        ("session-partials", ".interrupted.json", "partial_archived"),
+    ] {
+        if let Ok(entries) = fs::read_dir(home.join(dir_rel)) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let Some(sid) = fname.strip_suffix(suffix) else {
+                    continue;
+                };
+                if validate_session_id(sid).is_err() {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(entry.path()) {
+                    if !bytes.is_empty() {
+                        let _ = store.save_session_doc(sid, doc_kind, &bytes);
+                    }
+                }
             }
         }
     }
@@ -641,9 +667,22 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             ("display_index", ".display.idx.jsonl"),
             ("images", ".images.json"),
             ("request", ".request.json"),
+            ("snapshot_inflight", ".snapshot.inflight"),
+            ("pending_permission", ".pending_permission.json"),
         ] {
             if let Ok(Some(bytes)) = store.load_session_doc(sid, doc_kind) {
                 write_atomic(&bucket_dir.join(format!("{sid}{suffix}")), &bytes)?;
+            }
+        }
+        for (doc_kind, dir_rel, suffix) in [
+            ("inputs", "session-inputs", ".jsonl"),
+            ("partial", "session-partials", ".partial.json"),
+            ("partial_archived", "session-partials", ".interrupted.json"),
+        ] {
+            if let Ok(Some(bytes)) = store.load_session_doc(sid, doc_kind) {
+                let dir = staging.join(dir_rel);
+                fs::create_dir_all(&dir)?;
+                write_atomic(&dir.join(format!("{sid}{suffix}")), &bytes)?;
             }
         }
     }

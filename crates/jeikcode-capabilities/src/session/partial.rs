@@ -101,14 +101,34 @@ fn path_for(root: &Path, session_id: &str) -> PathBuf {
     root.join(format!("{session_id}.partial.json"))
 }
 
+fn sqlite_data_dir_for_partials_root(root: &Path) -> Option<PathBuf> {
+    #[cfg(feature = "codeintel")]
+    {
+        if root.file_name()?.to_str()? != "session-partials" {
+            return None;
+        }
+        return super::sqlite_engine::sqlite_data_dir_for_home(root.parent()?);
+    }
+    #[cfg(not(feature = "codeintel"))]
+    {
+        let _ = root;
+        None
+    }
+}
+
 pub fn save(root: &Path, partial: &PartialStream) -> std::io::Result<()> {
     validate_id(&partial.session_id)?;
     if partial.text.is_empty() && partial.reasoning.is_empty() && partial.tool_calls.is_empty() {
         return Ok(());
     }
+    let bytes = serde_json::to_vec(partial).map_err(std::io::Error::other)?;
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        return store.save_session_doc(&partial.session_id, "partial", &bytes);
+    }
     std::fs::create_dir_all(root)?;
     let path = path_for(root, &partial.session_id);
-    let bytes = serde_json::to_vec(partial).map_err(std::io::Error::other)?;
     // Atomic replace with unique temp file so concurrent writers never clobber each other.
     atomic_write_bytes(&path, &bytes)
 }
@@ -150,6 +170,12 @@ fn remove_matching_tmp_files(path: &Path) {
 
 pub fn load(root: &Path, session_id: &str) -> Option<PartialStream> {
     validate_id(session_id).ok()?;
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+        let bytes = store.load_session_doc(session_id, "partial").ok()??;
+        return serde_json::from_slice::<PartialStream>(&bytes).ok();
+    }
     let path = path_for(root, session_id);
     if let Ok(bytes) = std::fs::read(&path) {
         if let Ok(partial) = serde_json::from_slice::<PartialStream>(&bytes) {
@@ -184,6 +210,16 @@ fn archived_path_for(root: &Path, session_id: &str) -> PathBuf {
 pub fn archive_global(session_id: &str) -> std::io::Result<()> {
     validate_id(session_id)?;
     let root = global_root();
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(&root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        if let Some(bytes) = store.load_session_doc(session_id, "partial")? {
+            if !bytes.is_empty() {
+                store.save_session_doc(session_id, "partial_archived", &bytes)?;
+            }
+        }
+        return Ok(());
+    }
     let current = path_for(&root, session_id);
     if !current.exists() {
         return Ok(());
@@ -199,7 +235,16 @@ pub fn archive_global(session_id: &str) -> std::io::Result<()> {
 
 pub fn load_archived_global(session_id: &str) -> Option<PartialStream> {
     validate_id(session_id).ok()?;
-    let path = archived_path_for(&global_root(), session_id);
+    let root = global_root();
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(&root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+        let bytes = store
+            .load_session_doc(session_id, "partial_archived")
+            .ok()??;
+        return serde_json::from_slice::<PartialStream>(&bytes).ok();
+    }
+    let path = archived_path_for(&root, session_id);
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice::<PartialStream>(&bytes).ok()
 }
@@ -208,13 +253,28 @@ pub fn clear_archived_global(session_id: &str) {
     if validate_id(session_id).is_err() {
         return;
     }
-    let path = archived_path_for(&global_root(), session_id);
+    let root = global_root();
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(&root) {
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            let _ = store.delete_session_doc(session_id, "partial_archived");
+        }
+        return;
+    }
+    let path = archived_path_for(&root, session_id);
     remove_matching_tmp_files(&path);
     let _ = std::fs::remove_file(path);
 }
 
 pub fn clear(root: &Path, session_id: &str) {
     if validate_id(session_id).is_err() {
+        return;
+    }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_partials_root(root) {
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            let _ = store.delete_session_doc(session_id, "partial");
+        }
         return;
     }
     let path = path_for(root, session_id);

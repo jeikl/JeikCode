@@ -222,6 +222,84 @@ pub fn global_root() -> PathBuf {
     crate::paths::config_dir().join("session-inputs")
 }
 
+#[cfg(feature = "codeintel")]
+fn sqlite_data_dir_for_inputs_root(root: &Path) -> Option<PathBuf> {
+    if root.file_name()?.to_str()? != "session-inputs" {
+        return None;
+    }
+    super::sqlite_engine::sqlite_data_dir_for_home(root.parent()?)
+}
+
+#[cfg(feature = "codeintel")]
+fn parse_raw_input_rows(bytes: &[u8]) -> (Vec<SessionInput>, usize) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut by_id: HashMap<String, SessionInput> = HashMap::new();
+    let mut lines = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines += 1;
+        let Ok(input) = serde_json::from_str::<SessionInput>(line) else {
+            continue;
+        };
+        match by_id.get(&input.id) {
+            Some(previous) if previous.seq >= input.seq => {}
+            _ => {
+                by_id.insert(input.id.clone(), input);
+            }
+        }
+    }
+    let mut rows: Vec<SessionInput> = by_id.into_values().collect();
+    rows.sort_by_key(|input| input.seq);
+    (rows, lines)
+}
+
+#[cfg(feature = "codeintel")]
+fn serialize_raw_rows(rows: &[SessionInput]) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(rows.len().saturating_mul(256));
+    for row in rows {
+        serde_json::to_writer(&mut bytes, row).map_err(std::io::Error::other)?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "codeintel")]
+fn compact_raw_rows(rows: Vec<SessionInput>, before_lines: usize) -> (Vec<SessionInput>, usize) {
+    let keep_from = rows.len().saturating_sub(KEEP_RECENT_PROMOTED);
+    let kept: Vec<SessionInput> = rows
+        .into_iter()
+        .enumerate()
+        .filter(|(index, row)| {
+            row.status == "admitted" || row.status == "submitted" || *index >= keep_from
+        })
+        .map(|(_, row)| row)
+        .collect();
+    let dropped = before_lines.saturating_sub(kept.len());
+    (kept, dropped)
+}
+
+#[cfg(feature = "codeintel")]
+fn append_sqlite_lines_and_maybe_compact(
+    existing: Option<Vec<u8>>,
+    appended: &[SessionInput],
+) -> std::io::Result<super::sqlite_repo::SessionDocMutation> {
+    let mut bytes = existing.unwrap_or_default();
+    for row in appended {
+        serde_json::to_writer(&mut bytes, row).map_err(std::io::Error::other)?;
+        bytes.push(b'\n');
+    }
+    if bytes.len() as u64 > MAX_INPUT_LOG_BYTES {
+        let (rows, before_lines) = parse_raw_input_rows(&bytes);
+        let (kept, dropped) = compact_raw_rows(rows, before_lines);
+        if dropped > 0 {
+            bytes = serialize_raw_rows(&kept)?;
+        }
+    }
+    Ok(super::sqlite_repo::SessionDocMutation::Set(bytes))
+}
+
 fn path_for(root: &Path, session_id: &str) -> PathBuf {
     root.join(format!("{session_id}.jsonl"))
 }
@@ -307,6 +385,20 @@ pub fn list(root: &Path, session_id: &str) -> Vec<SessionInput> {
     if validate_id(session_id).is_err() {
         return Vec::new();
     }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) else {
+            return Vec::new();
+        };
+        let Ok(Some(bytes)) = store.load_session_doc(session_id, "inputs") else {
+            return Vec::new();
+        };
+        let (mut rows, _) = parse_raw_input_rows(&bytes);
+        for row in &mut rows {
+            hydrate_input_from_disk(root, row);
+        }
+        return rows;
+    }
     read_file(&path_for(root, session_id))
 }
 
@@ -323,8 +415,31 @@ pub fn find_global(session_id: &str, input_id: &str) -> Option<SessionInput> {
 
 /// Append one admission row. `seq` is assigned by this writer.
 pub fn append(root: &Path, input: &mut SessionInput) -> std::io::Result<()> {
-    let _guard = lock();
     let session_id = input.session_id.clone();
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        validate_id(&session_id)?;
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        let mut stored = dehydrate_input_for_disk(root, input).unwrap_or_else(|| input.clone());
+        let next = store.update_session_doc_atomic(&session_id, "inputs", move |existing| {
+            let (rows, _) = existing
+                .as_deref()
+                .map(parse_raw_input_rows)
+                .unwrap_or_default();
+            let next = rows
+                .iter()
+                .map(|row| row.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            stored.seq = next;
+            let mutation = append_sqlite_lines_and_maybe_compact(existing, &[stored])?;
+            Ok((mutation, next))
+        })?;
+        input.seq = next;
+        return Ok(());
+    }
+    let _guard = lock();
     with_file_lock(root, &session_id, || {
         let path = path_for(root, &session_id);
         // The cache is keyed by the log's `(len, mtime)`: an external writer
@@ -382,6 +497,42 @@ pub fn mark_promoted_with_anchor(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        validate_id(session_id)?;
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            let Some(bytes) = existing else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, ()));
+            };
+            let (mut rows, _) = parse_raw_input_rows(&bytes);
+            let mut next = rows.iter().map(|row| row.seq).max().unwrap_or(0);
+            let mut out: Vec<SessionInput> = Vec::new();
+            for (client_id, message_id) in pairs {
+                let Some(index) = rows.iter().position(|row| row.id == client_id) else {
+                    continue;
+                };
+                if rows[index].status == "promoted" {
+                    continue;
+                }
+                next = next.saturating_add(1);
+                rows[index].seq = next;
+                rows[index].status = "promoted".into();
+                if message_id.is_some() {
+                    rows[index].message_id = message_id;
+                }
+                if rows[index].anchor_message_id.is_none() {
+                    rows[index].anchor_message_id = anchor.clone();
+                }
+                out.push(rows[index].clone());
+            }
+            if out.is_empty() {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, ()));
+            }
+            let mutation = append_sqlite_lines_and_maybe_compact(Some(bytes), &out)?;
+            Ok((mutation, ()))
+        });
+    }
     let _guard = lock();
     with_file_lock(root, session_id, || {
         let path = path_for(root, session_id);
@@ -442,6 +593,33 @@ fn mark_status(
     let client_input_id = client_input_id.trim();
     if client_input_id.is_empty() {
         return Ok(false);
+    }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        validate_id(session_id)?;
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        let cid = client_input_id.to_string();
+        let allowed: Vec<String> = allowed_from.iter().map(|s| (*s).to_string()).collect();
+        let target_status = status.to_string();
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            let Some(bytes) = existing else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+            };
+            let (mut rows, _) = parse_raw_input_rows(&bytes);
+            let mut next = rows.iter().map(|row| row.seq).max().unwrap_or(0);
+            let Some(index) = rows.iter().position(|row| row.id == cid) else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+            };
+            if !allowed.iter().any(|s| s == &rows[index].status) {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+            }
+            next = next.saturating_add(1);
+            rows[index].seq = next;
+            rows[index].status = target_status;
+            let row = rows[index].clone();
+            let mutation = append_sqlite_lines_and_maybe_compact(Some(bytes), &[row])?;
+            Ok((mutation, true))
+        });
     }
     let _guard = lock();
     with_file_lock(root, session_id, || {
@@ -519,6 +697,49 @@ pub fn mark_cancelled(
     if cid.is_none() && target_text.is_none() {
         return Ok(());
     }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        validate_id(session_id)?;
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        let cid_owned = cid.map(str::to_string);
+        let text_owned = target_text.map(str::to_string);
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            let Some(bytes) = existing else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, ()));
+            };
+            let (mut rows, _) = parse_raw_input_rows(&bytes);
+            let mut next = rows.iter().map(|row| row.seq).max().unwrap_or(0);
+            let mut out: Vec<SessionInput> = Vec::new();
+            for row in &mut rows {
+                if row.status != "admitted"
+                    && row.status != "submitted"
+                    && row.status != "rejected"
+                {
+                    continue;
+                }
+                let matched = if let Some(id) = cid_owned.as_deref() {
+                    row.id == id
+                } else if let Some(t) = text_owned.as_deref() {
+                    row.text.trim() == t
+                } else {
+                    false
+                };
+                if !matched {
+                    continue;
+                }
+                next = next.saturating_add(1);
+                row.seq = next;
+                row.status = "cancelled".into();
+                row.images.clear();
+                out.push(row.clone());
+            }
+            if out.is_empty() {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, ()));
+            }
+            let mutation = append_sqlite_lines_and_maybe_compact(Some(bytes), &out)?;
+            Ok((mutation, ()))
+        });
+    }
     let _guard = lock();
     with_file_lock(root, session_id, || {
         let path = path_for(root, session_id);
@@ -584,6 +805,60 @@ pub fn mark_rewound_after(
     target_created_at: Option<u64>,
     include_target: bool,
 ) -> std::io::Result<usize> {
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        validate_id(session_id)?;
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        let target_owned = target_id.map(str::to_string);
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            let Some(bytes) = existing else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            };
+            let (mut rows, _) = parse_raw_input_rows(&bytes);
+            let target = target_owned.as_deref().and_then(|id| {
+                rows.iter()
+                    .find(|row| row.id == id || row.message_id.as_deref() == Some(id))
+                    .cloned()
+            });
+            let cutoff = target
+                .as_ref()
+                .map(|row| row.created_at)
+                .filter(|created| *created > 0)
+                .or(target_created_at.filter(|created| *created > 0));
+            let Some(cutoff) = cutoff else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            };
+            let matched_id = target.as_ref().map(|row| row.id.as_str());
+            let mut next = rows.iter().map(|row| row.seq).max().unwrap_or(0);
+            let mut out: Vec<SessionInput> = Vec::new();
+            for row in &mut rows {
+                if !include_target && Some(row.id.as_str()) == matched_id {
+                    continue;
+                }
+                if include_target {
+                    if row.created_at < cutoff {
+                        continue;
+                    }
+                } else if row.created_at <= cutoff {
+                    continue;
+                }
+                if !matches!(row.status.as_str(), "admitted" | "submitted" | "promoted") {
+                    continue;
+                }
+                next = next.saturating_add(1);
+                row.seq = next;
+                row.status = "rewound".into();
+                row.images.clear();
+                out.push(row.clone());
+            }
+            if out.is_empty() {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            }
+            let count = out.len();
+            let mutation = append_sqlite_lines_and_maybe_compact(Some(bytes), &out)?;
+            Ok((mutation, count))
+        });
+    }
     let _guard = lock();
     with_file_lock(root, session_id, || {
         let path = path_for(root, session_id);
@@ -662,6 +937,44 @@ pub fn mark_rewound_not_in(
     session_id: &str,
     surviving_message_ids: &std::collections::HashSet<String>,
 ) -> std::io::Result<usize> {
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        validate_id(session_id)?;
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        let surviving = surviving_message_ids.clone();
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            let Some(bytes) = existing else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            };
+            let (mut rows, _) = parse_raw_input_rows(&bytes);
+            let mut next = rows.iter().map(|row| row.seq).max().unwrap_or(0);
+            let mut out: Vec<SessionInput> = Vec::new();
+            for row in &mut rows {
+                if !matches!(row.status.as_str(), "admitted" | "submitted" | "promoted") {
+                    continue;
+                }
+                let represented = surviving.contains(&row.id)
+                    || row
+                        .message_id
+                        .as_deref()
+                        .is_some_and(|id| surviving.contains(id));
+                if represented {
+                    continue;
+                }
+                next = next.saturating_add(1);
+                row.seq = next;
+                row.status = "rewound".into();
+                row.images.clear();
+                out.push(row.clone());
+            }
+            if out.is_empty() {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            }
+            let count = out.len();
+            let mutation = append_sqlite_lines_and_maybe_compact(Some(bytes), &out)?;
+            Ok((mutation, count))
+        });
+    }
     let _guard = lock();
     with_file_lock(root, session_id, || {
         let path = path_for(root, session_id);
@@ -741,6 +1054,15 @@ pub fn clear(root: &Path, session_id: &str) {
     if validate_id(session_id).is_err() {
         return;
     }
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        forget_seq(root, session_id);
+        forget_compact_attempt(root, session_id);
+        if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+            let _ = store.delete_session_doc(session_id, "inputs");
+        }
+        return;
+    }
     let _guard = lock();
     forget_seq(root, session_id);
     forget_compact_attempt(root, session_id);
@@ -760,6 +1082,47 @@ pub fn clear(root: &Path, session_id: &str) {
 #[cfg(feature = "codeintel")]
 pub fn dehydrate_inline_images_in_file(root: &Path, session_id: &str) -> std::io::Result<bool> {
     validate_id(session_id)?;
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        let root_owned = root.to_path_buf();
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            let Some(bytes) = existing else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+            };
+            if !bytes.windows(9).any(|w| w == b"\"images\":") {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+            }
+            let mut rows = Vec::new();
+            let mut changed = false;
+            for line in bytes.split(|b| *b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(row) = serde_json::from_slice::<SessionInput>(line) else {
+                    return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+                };
+                if row
+                    .images
+                    .iter()
+                    .any(|img| !img.data.is_empty() && !img.data.starts_with("blob:"))
+                {
+                    changed = true;
+                }
+                rows.push(row);
+            }
+            if !changed {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+            }
+            let mut out = Vec::with_capacity(bytes.len().min(512 * 1024));
+            for row in &rows {
+                let owned = dehydrate_input_for_disk(&root_owned, row);
+                serde_json::to_writer(&mut out, owned.as_ref().unwrap_or(row))
+                    .map_err(std::io::Error::other)?;
+                out.push(b'\n');
+            }
+            Ok((super::sqlite_repo::SessionDocMutation::Set(out), true))
+        });
+    }
     let path = path_for(root, session_id);
     let Ok(preview) = std::fs::read(&path) else {
         return Ok(false);
@@ -835,6 +1198,29 @@ pub fn dehydrate_inline_images_in_file(root: &Path, session_id: &str) -> std::io
 /// (`admitted` / `submitted`) and the most recent completed rows. Returns how
 /// many physical lines were dropped.
 pub fn compact(root: &Path, session_id: &str) -> std::io::Result<usize> {
+    #[cfg(feature = "codeintel")]
+    if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        validate_id(session_id)?;
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            let Some(bytes) = existing else {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            };
+            let (rows, before_lines) = parse_raw_input_rows(&bytes);
+            if rows.is_empty() {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            }
+            let (kept, dropped) = compact_raw_rows(rows, before_lines);
+            if dropped == 0 {
+                return Ok((super::sqlite_repo::SessionDocMutation::Keep, 0));
+            }
+            let compacted = serialize_raw_rows(&kept)?;
+            Ok((
+                super::sqlite_repo::SessionDocMutation::Set(compacted),
+                dropped,
+            ))
+        });
+    }
     let _guard = lock();
     let result = with_file_lock(root, session_id, || compact_locked(root, session_id));
     if result.is_ok() {

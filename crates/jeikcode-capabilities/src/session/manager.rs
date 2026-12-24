@@ -1943,6 +1943,14 @@ impl SessionManager {
             snapshot: stored_snap,
         };
         let bytes = serialize_bounded(&checkpoint, "inflight snapshot", MAX_SNAPSHOT_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, "snapshot_inflight", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
         // No meta lock — the inflight file is independent of the canonical
         // snapshot/meta/presentation aggregate. Catalog readers may use only its
         // validated existence as a visibility signal; its contents never replace
@@ -1965,36 +1973,65 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<Option<InflightSnapshot>> {
-        let path = self.inflight_path(id)?;
-        match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
-            Ok(bytes) => {
-                let mut checkpoint: InflightSnapshot = deserialize(&bytes, "inflight snapshot")?;
-                if checkpoint.version != INFLIGHT_SNAPSHOT_VERSION {
-                    return Err(SessionStoreError::Corrupt {
-                        kind: "inflight snapshot",
-                        message: format!(
-                            "unsupported version {} (expected {})",
-                            checkpoint.version, INFLIGHT_SNAPSHOT_VERSION
-                        ),
-                    });
-                }
-                #[cfg(feature = "codeintel")]
-                if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root)
-                {
-                    blobs.hydrate_messages_images(&mut checkpoint.snapshot.messages);
-                }
-                validate_snapshot(&checkpoint.snapshot)?;
-                Ok(Some(checkpoint))
+        #[cfg(feature = "codeintel")]
+        let bytes_opt = if let Some((data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            store
+                .load_session_doc(id, "snapshot_inflight")
+                .map_err(|e| io_at(&data_dir, e))?
+        } else {
+            let path = self.inflight_path(id)?;
+            match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+        };
+        #[cfg(not(feature = "codeintel"))]
+        let bytes_opt = {
+            let path = self.inflight_path(id)?;
+            match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let Some(bytes) = bytes_opt else {
+            return Ok(None);
+        };
+        ensure_size("inflight snapshot", bytes.len(), MAX_SNAPSHOT_BYTES)?;
+        let mut checkpoint: InflightSnapshot = deserialize(&bytes, "inflight snapshot")?;
+        if checkpoint.version != INFLIGHT_SNAPSHOT_VERSION {
+            return Err(SessionStoreError::Corrupt {
+                kind: "inflight snapshot",
+                message: format!(
+                    "unsupported version {} (expected {})",
+                    checkpoint.version, INFLIGHT_SNAPSHOT_VERSION
+                ),
+            });
         }
+        #[cfg(feature = "codeintel")]
+        if let Ok(blobs) = super::blob_store::GlobalBlobStore::for_sessions_root(&self.root) {
+            blobs.hydrate_messages_images(&mut checkpoint.snapshot.messages);
+        }
+        validate_snapshot(&checkpoint.snapshot)?;
+        Ok(Some(checkpoint))
     }
 
     /// Remove the inflight snapshot file. Called on a clean `turn_complete` so
     /// the next resume doesn't see a stale inflight from a turn that finished
     /// normally. Best-effort: a missing file is not an error.
     pub fn clear_inflight_snapshot(&self, id: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, "snapshot_inflight");
+            }
+            return;
+        }
         if let Ok(path) = self.inflight_path(id) {
             let _ = fs::remove_file(path);
         }
@@ -2010,10 +2047,32 @@ impl SessionManager {
         pending: &PendingPermission,
     ) -> SessionResult<()> {
         let bytes = serialize_bounded(pending, "pending permission", MAX_META_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, "pending_permission", &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
         atomic_write(&self.pending_permission_path(id)?, &bytes)
     }
 
     pub fn load_pending_permission(&self, id: &str) -> SessionResult<Option<PendingPermission>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, "pending_permission")
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(None);
+            };
+            ensure_size("pending permission", bytes.len(), MAX_META_BYTES)?;
+            let pending: PendingPermission = deserialize(&bytes, "pending permission")?;
+            return Ok(Some(pending));
+        }
         let path = self.pending_permission_path(id)?;
         match read_regular_file_bounded(&path, "pending permission", MAX_META_BYTES) {
             Ok(bytes) => {
@@ -2030,6 +2089,13 @@ impl SessionManager {
     }
 
     pub fn clear_pending_permission(&self, id: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, "pending_permission");
+            }
+            return;
+        }
         if let Ok(path) = self.pending_permission_path(id) {
             let _ = fs::remove_file(path);
         }
@@ -2118,6 +2184,16 @@ impl SessionManager {
     /// Test-only raw existence check used by cleanup/failure-path assertions.
     #[cfg(test)]
     pub(crate) fn has_inflight_snapshot(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                return store
+                    .stat_session_doc(id, "snapshot_inflight")
+                    .ok()
+                    .flatten()
+                    .is_some();
+            }
+        }
         self.inflight_path(id).map(|p| p.exists()).unwrap_or(false)
     }
 
