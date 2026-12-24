@@ -3263,7 +3263,10 @@ fn invalidate_session_precompute_after_mutation(
     manager.invalidate_precompact_if_stale(id, messages);
 }
 
-fn resync_todo_board_after_rewind(id: &str, messages: &[jeikcode_kernel::message::Message]) {
+pub(crate) fn resync_todo_board_after_rewind(
+    id: &str,
+    messages: &[jeikcode_kernel::message::Message],
+) {
     // 删除/回溯只回退被删掉的那些 todo 动作，保留更早轮次建立/修改过的项。
     // 按**剩余转录**重新推导；板身份（id + 单调 seq）原地重绑，撤销不会被
     // 看成“另起一板/版本回退”。
@@ -16399,7 +16402,7 @@ async fn get_session_inputs(
     }))
 }
 
-fn mark_session_telemetry_rewound(
+pub(crate) fn mark_session_telemetry_rewound(
     sessions_root: &std::path::Path,
     session_id: &str,
     from_turn_id: u64,

@@ -168,6 +168,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
         return Ok(CommandResult::Undo { undone: 0 });
     }
     let target = arg.trim().parse::<usize>().ok();
+    let prev_turn_counter = expected_snapshot.turn_counter;
     let undo = jeikcode_coding::runtime::undo_snapshot_to_prompt(&expected_snapshot, target)?;
     let message_count = undo.snapshot.messages.len();
     let persisted_message_count = u32::try_from(message_count)?;
@@ -205,9 +206,31 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             Ok(())
         },
     )?;
-    // 回溯 /undo 提交主快照后，立即校准并清理在飞与落盘预压缩侧文件，杜绝幽灵复活。
+    // 回溯 /undo 提交主快照后，立即对齐待办看板、在飞快照、输入账本、残稿、遥测与预压缩侧文件，杜绝幽灵复活。
     {
         let sid = session.lease.id().to_string();
+        crate::resync_todo_board_after_rewind(&sid, &undo.snapshot.messages);
+        let _ = session.manager.persist_todo_board(&sid);
+        session.manager.clear_inflight_snapshot(&sid);
+        let surviving_ids: std::collections::HashSet<String> = undo
+            .snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.clone())
+            .collect();
+        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
+            &sid,
+            &surviving_ids,
+        );
+        jeikcode_capabilities::session::partial::clear_global(&sid);
+        jeikcode_capabilities::session::partial::clear_archived_global(&sid);
+        if undo.snapshot.turn_counter < prev_turn_counter {
+            crate::mark_session_telemetry_rewound(
+                session.manager.root(),
+                &sid,
+                undo.snapshot.turn_counter.saturating_add(1),
+            );
+        }
         let _ = session.manager.update_telemetry(&sid, |telemetry| {
             telemetry.prompt = 0;
             telemetry.completion = 0;
@@ -265,7 +288,8 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                 &session.lease.id(),
                 crate::DisplayMutation::Truncate {
                     target_id: Some(target_id),
-                    inclusive: false,
+                    // `target_id` is the last surviving message in `undo.snapshot.messages`.
+                    inclusive: true,
                 },
                 surviving_last_turn,
                 &completed_turns,
