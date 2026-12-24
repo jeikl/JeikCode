@@ -11027,6 +11027,43 @@ fn lookup_persisted_task_log_path(
         return None;
     }
     let sessions_root = NativeSessionManager::sessions_root();
+    if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_data_dir_for_sessions_root(&sessions_root)
+    {
+        if let Ok(store) =
+            jeikcode_capabilities::session::SqliteSessionStore::open_shared(&data_dir)
+        {
+            if let Ok(metas) = store.list_all_catalog_metas() {
+                let mut rows = Vec::with_capacity(metas.len());
+                for (bucket, meta_json) in metas {
+                    let Ok(meta) = serde_json::from_str::<
+                        jeikcode_capabilities::session::SessionMeta,
+                    >(&meta_json) else {
+                        continue;
+                    };
+                    if let Ok(Some(bytes)) = store.load_session_doc(&meta.id, "tasks") {
+                        if let Ok(ledger) = serde_json::from_slice::<
+                            jeikcode_capabilities::session::SessionTaskLedger,
+                        >(&bytes)
+                        {
+                            if let Some(path) = lookup_task_log_in_ledger(&ledger, task_id) {
+                                return Some((meta.id, path));
+                            }
+                        }
+                    }
+                    rows.push((bucket, meta.id));
+                }
+                for (bucket, sid) in rows {
+                    let manager = NativeSessionManager::with_root(sessions_root.join(bucket));
+                    if let Some(path) = lookup_task_log_in_session_history(&manager, &sid, task_id)
+                    {
+                        return Some((sid, path));
+                    }
+                }
+                return None;
+            }
+        }
+    }
     let Ok(buckets) = std::fs::read_dir(&sessions_root) else {
         return None;
     };

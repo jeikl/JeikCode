@@ -1328,6 +1328,19 @@ impl SessionManager {
         self.path_for(id, "display.idx.jsonl")
     }
 
+    fn remove_display_index(&self, id: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, "display_index");
+            }
+            return;
+        }
+        if let Ok(path) = self.display_index_path(id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     fn write_display_index(&self, id: &str, rows: &[DisplayIndexRow]) -> SessionResult<()> {
         let path = self.display_index_path(id)?;
         let mut bytes = Vec::with_capacity(rows.len() * 128);
@@ -1599,9 +1612,7 @@ impl SessionManager {
                 self.append_jsonl_line_at(id, &path, "display transcript", &log_bytes)?;
             }
             self.write_display_meta_bytes(id, &meta_bytes)?;
-            if let Ok(path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(path);
-            }
+            self.remove_display_index(id);
             Ok(true)
         })
     }
@@ -1752,9 +1763,7 @@ impl SessionManager {
         // The append changed last_seq; the old index is stale. The next tail read
         // rebuilds it once from the (now complete) log.
         if !append_records.is_empty() {
-            if let Ok(path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(path);
-            }
+            self.remove_display_index(id);
         }
         Ok(())
     }
@@ -1772,6 +1781,25 @@ impl SessionManager {
 
     /// 检查会话是否已在主元数据或原生转录中落盘过历史轮次，避免丢失 `.display.meta.json` 时误新建半截 `complete: true` 账本吃掉早期轮次。
     fn has_prior_persisted_turns(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(meta) = self.read_meta(id) {
+                if meta.turn_count > 0 || !meta.turn_stats.is_empty() {
+                    return true;
+                }
+            }
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                if store
+                    .stat_session_doc(id, "transcript")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(len, _)| len > 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         if let Ok(meta_path) = self.meta_path(id) {
             if let Ok(bytes) = std::fs::read(&meta_path) {
                 if let Ok(meta) = serde_json::from_slice::<super::SessionMeta>(&bytes) {
@@ -1864,15 +1892,36 @@ impl SessionManager {
             let path = self.display_path(id)?;
             self.append_jsonl_line_at(id, &path, "display transcript", &bytes)?;
             self.write_display_meta_bytes(id, &meta_bytes)?;
-            if let Ok(idx_path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(idx_path);
-            }
+            self.remove_display_index(id);
             Ok(Some(record))
         })
     }
 
     fn read_last_non_diagnostic_anchor_id(&self, id: &str) -> Option<String> {
         use std::io::{Read, Seek, SeekFrom};
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
+            let buf = store.load_session_doc(id, "display_log").ok()??;
+            let decoded = String::from_utf8_lossy(&buf);
+            for line in decoded.lines().rev() {
+                let Ok(record) = serde_json::from_str::<DisplayRecord>(line) else {
+                    continue;
+                };
+                if record.synthetic
+                    || record.internal_origin.as_deref() == Some("turn_diagnostic")
+                    || record.internal_origin.as_deref() == Some("verify_cadence")
+                {
+                    continue;
+                }
+                if record.role.eq_ignore_ascii_case("user")
+                    || record.role.eq_ignore_ascii_case("assistant")
+                {
+                    return record.id;
+                }
+            }
+            return None;
+        }
         let path = self.display_path(id).ok()?;
         let mut file = std::fs::File::open(&path).ok()?;
         let len = file.metadata().ok()?.len();
@@ -2114,9 +2163,7 @@ impl SessionManager {
             let path = self.display_path(id)?;
             self.append_jsonl_line_at(id, &path, "display transcript", &bytes)?;
             self.write_display_meta_bytes(id, &meta_bytes)?;
-            if let Ok(idx_path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(idx_path);
-            }
+            self.remove_display_index(id);
             Ok(Some(notice))
         })
     }
@@ -2325,9 +2372,7 @@ impl SessionManager {
         // Drop the old index first: a crash between the log rewrite and the new
         // index must never leave a same-length stale index that still passes the
         // `last_seq` check.
-        if let Ok(path) = self.display_index_path(id) {
-            let _ = std::fs::remove_file(path);
-        }
+        self.remove_display_index(id);
         let surviving_user_ids = display_completed_prompt_ids(records);
         let (completed_prompt_ids, admitted_prompt_ids) =
             if let Some((prev_completed, prev_admitted)) = preserved_prompt_ids {
@@ -2390,9 +2435,7 @@ impl SessionManager {
         self.write_bytes_atomic(&path, &bytes, "display transcript", MAX_DISPLAY_BYTES)?;
         let index_rows = index_rows_for_bytes(&bytes);
         if self.write_display_index(id, &index_rows).is_err() {
-            if let Ok(path) = self.display_index_path(id) {
-                let _ = std::fs::remove_file(path);
-            }
+            self.remove_display_index(id);
         }
         incomplete.complete = true;
         incomplete.last_turn_id = last_turn_id;

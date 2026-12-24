@@ -170,7 +170,7 @@ fn build_guide(home: &Path) -> StorageGuidePayload {
              `timeline_items` across all `data/shards/sessions-*.db` shards.",
             "`session_inputs` and `stream_checkpoints` tables are reserved/unused DDL; active \
              writes live in `session_docs` (`inputs`, `partial`, `partial_archived`, \
-             `snapshot_inflight`, `pending_permission`, `rewind`, `rewind_txn`, `todo`, \
+             `snapshot_inflight`, `pending_permission`, `rewind`, `rewind_txn`, `todo`, `tasks`, \
              `precompact`).",
             "`timeline_items` does not index `notice_*` columns separately in schema v2 (v3+ \
              adds `notice_kind` and `severity`); decode `session_docs` (`doc_kind = 'display_log'`) \
@@ -416,6 +416,11 @@ fn doc_kind_entries() -> Vec<DocKindEntry> {
             doc_kind: "todo",
             legacy_path: "sessions/<bucket>/<id>.todo",
             purpose: "Active session todo board",
+        },
+        DocKindEntry {
+            doc_kind: "tasks",
+            legacy_path: "sessions/<bucket>/<id>.tasks.json",
+            purpose: "Background task and PTY ledger",
         },
         DocKindEntry {
             doc_kind: "precompact",

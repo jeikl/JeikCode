@@ -166,10 +166,17 @@ pub fn doc_kind_for_session_path(root: &Path, path: &Path) -> Option<(String, &'
         (".display.meta.json", "display_meta"),
         (".display.idx.jsonl", "display_index"),
         (".display.jsonl", "display_log"),
+        (".pending_permission.json", "pending_permission"),
+        (".snapshot.inflight", "snapshot_inflight"),
+        (".rewind.txn.json", "rewind_txn"),
+        (".rewind.json", "rewind"),
+        (".precompact.json", "precompact"),
         (".request.json", "request"),
         (".images.json", "images"),
+        (".tasks.json", "tasks"),
         (".ui.json", "presentation"),
         (".jsonl", "transcript"),
+        (".todo", "todo"),
         (".snapshot", "snapshot"),
         (".meta", "meta"),
     ];
@@ -450,9 +457,6 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_tl_errors
              ON timeline_items(session_id, created_at_ms DESC)
              WHERE is_error = 1;
-         CREATE INDEX IF NOT EXISTS idx_tl_notices
-             ON timeline_items(session_id, notice_kind, created_at_ms DESC)
-             WHERE notice_kind IS NOT NULL;
 
          CREATE VIRTUAL TABLE IF NOT EXISTS timeline_fts USING fts5(
              content_text,
@@ -539,7 +543,7 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              updated_at_ms INTEGER NOT NULL
          ) STRICT;
 
-         -- Reserved DDL: live input and partial/checkpoint state currently writes to `session_docs`.
+         -- Reserved DDL: live inputs and partials currently write to `session_docs`.
          CREATE TABLE IF NOT EXISTS session_inputs (
              session_id        TEXT NOT NULL,
              id                TEXT NOT NULL,

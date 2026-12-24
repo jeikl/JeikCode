@@ -289,8 +289,34 @@ pub fn read_log_lines_page_if_exists(
     Some(read_log_lines_page(trimmed, after_line, limit))
 }
 
-/// 无锁读取 `.tasks.json`；文件不存在时返回空账本。
+#[cfg(feature = "codeintel")]
+fn sqlite_tasks_target(path: &Path) -> Option<(PathBuf, String)> {
+    let parent = path.parent()?;
+    let fname = path.file_name()?.to_str()?;
+    let sid = fname.strip_suffix(".tasks.json")?;
+    let (data_dir, _) = super::sqlite_engine::sqlite_context_for_bucket(parent)?;
+    Some((data_dir, sid.to_string()))
+}
+
+/// 无锁读取 `.tasks.json`；SQLite 模式下读取 `session_docs("tasks")`。
 pub fn read_task_ledger_at(path: &Path) -> SessionResult<SessionTaskLedger> {
+    #[cfg(feature = "codeintel")]
+    if let Some((data_dir, sid)) = sqlite_tasks_target(path) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| map_io(&data_dir, e))?;
+        let Some(bytes) = store
+            .load_session_doc(&sid, "tasks")
+            .map_err(|e| map_io(&data_dir, e))?
+        else {
+            return Ok(SessionTaskLedger::default());
+        };
+        return serde_json::from_slice::<SessionTaskLedger>(&bytes).map_err(|error| {
+            SessionStoreError::Corrupt {
+                kind: "task ledger",
+                message: format!("{}: {error}", path.display()),
+            }
+        });
+    }
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<SessionTaskLedger>(&bytes).map_err(|error| {
             SessionStoreError::Corrupt {
@@ -304,6 +330,19 @@ pub fn read_task_ledger_at(path: &Path) -> SessionResult<SessionTaskLedger> {
 }
 
 fn write_task_ledger_atomic(path: &Path, ledger: &SessionTaskLedger) -> SessionResult<()> {
+    let payload =
+        serde_json::to_vec_pretty(ledger).map_err(|error| SessionStoreError::Corrupt {
+            kind: "task ledger",
+            message: format!("{}: {error}", path.display()),
+        })?;
+    #[cfg(feature = "codeintel")]
+    if let Some((data_dir, sid)) = sqlite_tasks_target(path) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| map_io(&data_dir, e))?;
+        return store
+            .save_session_doc(&sid, "tasks", &payload)
+            .map_err(|e| map_io(&data_dir, e));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| map_io(parent, e))?;
     }
@@ -316,11 +355,6 @@ fn write_task_ledger_atomic(path: &Path, ledger: &SessionTaskLedger) -> SessionR
         now_ms().max(0)
     );
     let tmp_path = path.with_file_name(tmp_name);
-    let payload =
-        serde_json::to_vec_pretty(ledger).map_err(|error| SessionStoreError::Corrupt {
-            kind: "task ledger",
-            message: format!("{}: {error}", path.display()),
-        })?;
     {
         let mut f = OpenOptions::new()
             .create(true)

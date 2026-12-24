@@ -45,6 +45,7 @@ pub fn trust_store_path() -> PathBuf {
     super::util::config_dir().join("mcp_trust.json")
 }
 
+#[cfg(all(feature = "session", feature = "codeintel"))]
 fn has_trust_store_env_override() -> bool {
     std::env::var("JEIKCODE_MCP_TRUST_STORE")
         .map(|p| !p.is_empty())

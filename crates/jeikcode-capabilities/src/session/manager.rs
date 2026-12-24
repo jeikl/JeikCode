@@ -3446,6 +3446,11 @@ impl SessionManager {
             snapshot: source.snapshot,
             presentation: presentation.clone(),
         };
+        #[cfg(feature = "codeintel")]
+        if super::sqlite_engine::sqlite_context_for_bucket(destination_manager.root()).is_none() {
+            let _ = fs::create_dir_all(destination_manager.root());
+        }
+        #[cfg(not(feature = "codeintel"))]
         let _ = fs::create_dir_all(destination_manager.root());
         let display_cut = match display_cut_target {
             Some((target_id, inclusive)) => super::display::DisplayForkCut::ByMessageId {
