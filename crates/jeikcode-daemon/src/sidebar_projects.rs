@@ -185,7 +185,17 @@ fn load_from_path(path: &Path) -> SidebarFile {
 }
 
 fn load() -> SidebarFile {
-    load_from_path(&state_path())
+    let path = state_path();
+    if let Some(home) = path.parent() {
+        if let Some(raw) =
+            jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "sidebar", "projects")
+        {
+            if let Ok(state) = serde_json::from_str::<SidebarFile>(&raw) {
+                return state;
+            }
+        }
+    }
+    load_from_path(&path)
 }
 
 fn save_to_path(path: &Path, state: &SidebarFile) {
@@ -206,6 +216,18 @@ fn save_to_path(path: &Path, state: &SidebarFile) {
             return;
         }
     };
+    if path == state_path() {
+        if let (Some(home), Ok(text)) = (path.parent(), std::str::from_utf8(&body)) {
+            if let Some(res) = jeikcode_capabilities::session::sqlite_kv_set_for_home(
+                home, "sidebar", "projects", text,
+            ) {
+                if let Err(err) = res {
+                    tracing::warn!(%err, "failed to persist sidebar state to kv_state");
+                }
+                return;
+            }
+        }
+    }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
         ".sidebar-projects.{}.{seq}.tmp",

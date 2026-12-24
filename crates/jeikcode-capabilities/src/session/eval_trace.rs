@@ -844,7 +844,12 @@ impl LifecycleHooks for SessionTraceHook {
                     drop(state);
 
                     let ts_ms = now_ms().max(0) as u64;
-                    db.record_eval_round_request(
+                    let thinking_budget = shared
+                        .mgr
+                        .read_meta(&shared.session_id)
+                        .ok()
+                        .and_then(|m| m.thinking_budget);
+                    db.record_eval_round_request_with_budget(
                         &shared.session_id,
                         seq,
                         ts_ms,
@@ -856,6 +861,7 @@ impl LifecycleHooks for SessionTraceHook {
                         &model,
                         &stored_hash,
                         &options,
+                        thinking_budget,
                         total_non_system_messages,
                         prefix_keep,
                         &delta,

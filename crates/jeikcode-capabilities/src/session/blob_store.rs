@@ -912,26 +912,43 @@ impl GlobalBlobStore {
         {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if max_age_ms > 0 {
+                // Use tiered retention when called with the default 30-day policy:
+                // eval_bundle = 7d, tool_artifact = 14d, image = 30d.
+                let use_tiered = max_age_ms == DEFAULT_BLOBS_MAX_AGE_MS;
+                let eval_cutoff = now.saturating_sub(7 * 24 * 3600 * 1000);
+                let tool_cutoff = now.saturating_sub(14 * 24 * 3600 * 1000);
                 let mut stmt = conn
                     .prepare(
-                        "SELECT sha256, stored_bytes
+                        "SELECT sha256, stored_bytes, kind, last_access_ms
                          FROM blobs_meta
                          WHERE pinned = 0
-                           AND last_access_ms < ?1
-                           AND (unpinned_at_ms IS NULL OR unpinned_at_ms <= ?2)
+                           AND (unpinned_at_ms IS NULL OR unpinned_at_ms <= ?1)
                          ORDER BY last_access_ms ASC",
                     )
                     .map_err(io_err_from_sqlite)?;
                 let rows = stmt
-                    .query_map(params![cutoff, grace_cutoff], |row| {
+                    .query_map(params![grace_cutoff], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, i64>(1)?.max(0) as u64,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
                         ))
                     })
                     .map_err(io_err_from_sqlite)?;
                 for row in rows.flatten() {
-                    victims.push(row);
+                    let kind_cutoff = if use_tiered {
+                        match row.2.as_str() {
+                            "eval_bundle" => eval_cutoff,
+                            "tool_artifact" => tool_cutoff,
+                            _ => cutoff,
+                        }
+                    } else {
+                        cutoff
+                    };
+                    if row.3 < kind_cutoff {
+                        victims.push((row.0, row.1));
+                    }
                 }
             }
 
@@ -1008,6 +1025,152 @@ impl GlobalBlobStore {
         }
 
         Ok((removed, freed))
+    }
+
+    /// Reconcile physical files under `blobs/00..ff/` against `blobs_meta` and optionally prune
+    /// `blob_refs` rows whose `owner_kind = 'session'` no longer belongs to `valid_session_ids`.
+    /// Returns `(orphan_files_removed, dangling_refs_removed, dangling_meta_removed)`.
+    pub fn reconcile_orphans_and_dangling_refs(
+        &self,
+        valid_session_ids: Option<&std::collections::HashSet<String>>,
+    ) -> io::Result<(usize, usize, usize)> {
+        let now = now_ms().max(0);
+        let grace_cutoff =
+            now.saturating_sub(i64::try_from(DEFAULT_BLOB_UNPIN_GRACE_MS).unwrap_or(0));
+
+        let mut dangling_refs = 0usize;
+        let tracked: std::collections::HashSet<String>;
+        let unpinned_candidates: Vec<String>;
+        {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(valid_ids) = valid_session_ids {
+                let session_owners: Vec<(String, String)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT sha256, owner_id FROM blob_refs WHERE owner_kind = 'session'",
+                        )
+                        .map_err(io_err_from_sqlite)?;
+                    let out = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(io_err_from_sqlite)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(io_err_from_sqlite)?;
+                    out
+                };
+                let stale: Vec<(String, String)> = session_owners
+                    .into_iter()
+                    .filter(|(_, owner_id)| !valid_ids.contains(owner_id))
+                    .collect();
+                if !stale.is_empty() {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(io_err_from_sqlite)?;
+                    for (sha, owner_id) in stale {
+                        dangling_refs += tx
+                            .execute(
+                                "DELETE FROM blob_refs
+                                 WHERE sha256 = ?1 AND owner_kind = 'session' AND owner_id = ?2",
+                                params![sha, owner_id],
+                            )
+                            .map_err(io_err_from_sqlite)?;
+                        let _ = tx.execute(
+                            "UPDATE blobs_meta
+                             SET pinned = 0, unpinned_at_ms = COALESCE(unpinned_at_ms, ?2)
+                             WHERE sha256 = ?1
+                               AND NOT EXISTS (SELECT 1 FROM blob_refs WHERE sha256 = ?1)",
+                            params![sha, now],
+                        );
+                    }
+                    tx.commit().map_err(io_err_from_sqlite)?;
+                }
+            }
+            tracked = {
+                let mut stmt = conn
+                    .prepare("SELECT sha256 FROM blobs_meta")
+                    .map_err(io_err_from_sqlite)?;
+                let out = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(io_err_from_sqlite)?
+                    .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+                    .map_err(io_err_from_sqlite)?;
+                out
+            };
+            unpinned_candidates = {
+                let mut stmt = conn
+                    .prepare("SELECT sha256 FROM blobs_meta WHERE pinned = 0")
+                    .map_err(io_err_from_sqlite)?;
+                let out = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(io_err_from_sqlite)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(io_err_from_sqlite)?;
+                out
+            };
+        }
+
+        let mut orphan_files = 0usize;
+        if let Ok(buckets) = fs::read_dir(&self.root) {
+            for bucket in buckets.flatten() {
+                let bname = bucket.file_name();
+                let Some(bstr) = bname.to_str() else {
+                    continue;
+                };
+                if bstr.len() != 2 || !bstr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(bucket.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let fname = file.file_name();
+                    let Some(fstr) = fname.to_str() else {
+                        continue;
+                    };
+                    if fstr.len() != 64 || !fstr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    if tracked.contains(fstr) {
+                        continue;
+                    }
+                    let is_old = file
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX) <= grace_cutoff)
+                        .unwrap_or(false);
+                    if is_old && fs::remove_file(file.path()).is_ok() {
+                        orphan_files += 1;
+                    }
+                }
+            }
+        }
+
+        let mut missing_meta = Vec::new();
+        for sha in unpinned_candidates {
+            if let Ok(path) = self.shard_path(&sha) {
+                if !path.exists() {
+                    missing_meta.push(sha);
+                }
+            }
+        }
+        let mut dangling_meta = 0usize;
+        if !missing_meta.is_empty() {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(io_err_from_sqlite)?;
+            for sha in missing_meta {
+                dangling_meta += tx
+                    .execute("DELETE FROM blobs_meta WHERE sha256 = ?1", params![sha])
+                    .map_err(io_err_from_sqlite)?;
+            }
+            tx.commit().map_err(io_err_from_sqlite)?;
+        }
+
+        Ok((orphan_files, dangling_refs, dangling_meta))
     }
 
     #[cfg(test)]

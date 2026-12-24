@@ -547,11 +547,11 @@ impl SqliteSessionStore {
         Ok(new_gen)
     }
 
-    pub fn save_context_snapshot(
+    fn prepare_snapshot_blob(
         &self,
         session_id: &str,
         snap: &SessionSnapshot,
-    ) -> io::Result<()> {
+    ) -> io::Result<(i64, Vec<u8>)> {
         let dehydrated = self.blobs.dehydrate_messages_images(&snap.messages);
         let slice = dehydrated.as_ref();
         self.blobs
@@ -563,9 +563,16 @@ impl SqliteSessionStore {
         } else {
             serde_json::to_vec(snap).map_err(io_err)?
         };
-        let payload_blob = compress_zstd_bytes(&payload_json);
+        Ok((snap.cache_epoch as i64, compress_zstd_bytes(&payload_json)))
+    }
+
+    pub fn save_context_snapshot(
+        &self,
+        session_id: &str,
+        snap: &SessionSnapshot,
+    ) -> io::Result<()> {
+        let (epoch, payload_blob) = self.prepare_snapshot_blob(session_id, snap)?;
         let sid = session_id.to_string();
-        let epoch = snap.cache_epoch as i64;
         let ts = now_ms().max(0);
         self.engine.shard(session_id).write_immediate(move |tx| {
             tx.execute(
@@ -793,35 +800,16 @@ impl SqliteSessionStore {
         })
     }
 
-    /// Persist full lossless `SessionMeta` JSON in `session_heads` and index columns in `catalog.db`.
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_raw_meta_json(
+    fn upsert_catalog_summary(
         &self,
         summary: &SqliteSessionSummary,
-        meta_json: &str,
+        shard_idx: usize,
         protocol_key: Option<&str>,
         parent_call_id: Option<&str>,
         preferred_model: Option<&str>,
         approval_mode: Option<&str>,
     ) -> io::Result<()> {
-        let shard_idx = self.engine.shard_idx(&summary.id);
-        let sid = summary.id.clone();
-        let gen = summary.generation.max(1) as i64;
-        let ts = summary.updated_at_ms as i64;
-        let json_owned = meta_json.to_string();
-        self.engine.shards[shard_idx].write_immediate(move |tx| {
-            tx.execute(
-                "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
-                 VALUES (?1, ?2, 1, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET
-                     meta_json = excluded.meta_json,
-                     updated_at_ms = excluded.updated_at_ms",
-                params![sid, gen, json_owned, ts],
-            )
-            .map_err(io_err)?;
-            Ok(())
-        })?;
-
         let s = summary.clone();
         let proto = protocol_key.map(str::to_string);
         let p_call = parent_call_id.map(str::to_string);
@@ -877,6 +865,103 @@ impl SqliteSessionStore {
             .map_err(io_err)?;
             Ok(())
         })
+    }
+
+    /// Atomically commit `session_heads` + optional `context_snapshots` + optional `presentation`
+    /// inside a single shard `BEGIN IMMEDIATE` transaction (satisfying the `context_snapshots` FK
+    /// on `session_heads`), then publish the searchable row into `catalog.db`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_session_aggregate(
+        &self,
+        summary: &SqliteSessionSummary,
+        meta_json: &str,
+        protocol_key: Option<&str>,
+        parent_call_id: Option<&str>,
+        preferred_model: Option<&str>,
+        approval_mode: Option<&str>,
+        snapshot: Option<&SessionSnapshot>,
+        presentation_bytes: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let shard_idx = self.engine.shard_idx(&summary.id);
+        let snap_entry = match snapshot {
+            Some(snap) => Some(self.prepare_snapshot_blob(&summary.id, snap)?),
+            None => None,
+        };
+        let pres_entry = presentation_bytes
+            .map(|bytes| (compress_zstd_bytes(bytes), bytes.len() as i64));
+        let sid = summary.id.clone();
+        let gen = summary.generation.max(1) as i64;
+        let ts = summary.updated_at_ms as i64;
+        let json_owned = meta_json.to_string();
+        self.engine.shards[shard_idx].write_immediate(move |tx| {
+            tx.execute(
+                "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
+                 VALUES (?1, ?2, 1, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                     meta_json = excluded.meta_json,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![sid, gen, json_owned, ts],
+            )
+            .map_err(io_err)?;
+            if let Some((epoch, payload_blob)) = snap_entry {
+                tx.execute(
+                    "INSERT INTO context_snapshots (
+                         session_id, cache_epoch, payload_blob, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                         cache_epoch = excluded.cache_epoch,
+                         payload_blob = excluded.payload_blob,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![sid, epoch, payload_blob, ts],
+                )
+                .map_err(io_err)?;
+            }
+            if let Some((payload_blob, raw_len)) = pres_entry {
+                tx.execute(
+                    "INSERT INTO session_docs (
+                         session_id, doc_kind, payload_blob, raw_len, updated_at_ms
+                     ) VALUES (?1, 'presentation', ?2, ?3, ?4)
+                     ON CONFLICT(session_id, doc_kind) DO UPDATE SET
+                         payload_blob = excluded.payload_blob,
+                         raw_len = excluded.raw_len,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![sid, payload_blob, raw_len, ts],
+                )
+                .map_err(io_err)?;
+            }
+            Ok(())
+        })?;
+        self.upsert_catalog_summary(
+            summary,
+            shard_idx,
+            protocol_key,
+            parent_call_id,
+            preferred_model,
+            approval_mode,
+        )
+    }
+
+    /// Persist full lossless `SessionMeta` JSON in `session_heads` and index columns in `catalog.db`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_raw_meta_json(
+        &self,
+        summary: &SqliteSessionSummary,
+        meta_json: &str,
+        protocol_key: Option<&str>,
+        parent_call_id: Option<&str>,
+        preferred_model: Option<&str>,
+        approval_mode: Option<&str>,
+    ) -> io::Result<()> {
+        self.commit_session_aggregate(
+            summary,
+            meta_json,
+            protocol_key,
+            parent_call_id,
+            preferred_model,
+            approval_mode,
+            None,
+            None,
+        )
     }
 
     pub fn load_raw_meta_json(&self, session_id: &str) -> io::Result<Option<String>> {
@@ -1033,6 +1118,16 @@ impl SqliteSessionStore {
                 });
                 let tool_name = rec.tool_calls.first().map(|tc| tc.name.clone());
                 let tool_args = rec.tool_calls.first().map(|tc| tc.arguments.clone());
+                let notice_kind = rec
+                    .notice_kind
+                    .as_ref()
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .and_then(|v| v.as_str().map(str::to_string));
+                let severity = rec
+                    .severity
+                    .as_ref()
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .and_then(|v| v.as_str().map(str::to_string));
                 let exists = tx
                     .query_row(
                         "SELECT 1 FROM timeline_items WHERE id = ?1",
@@ -1048,7 +1143,9 @@ impl SqliteSessionStore {
                              tool_name = ?4,
                              tool_args_idx = ?5,
                              is_error = ?6,
-                             elapsed_ms = ?7
+                             elapsed_ms = ?7,
+                             notice_kind = ?8,
+                             severity = ?9
                          WHERE id = ?1",
                         params![
                             item_id,
@@ -1058,6 +1155,8 @@ impl SqliteSessionStore {
                             tool_args,
                             i64::from(rec.is_error),
                             rec.elapsed_ms.map(|v| v as i64),
+                            notice_kind,
+                            severity,
                         ],
                     )
                     .map_err(io_err)?;
@@ -1077,10 +1176,10 @@ impl SqliteSessionStore {
                              id, session_id, seq, turn_id, role, item_kind, audience, synthetic,
                              is_root_turn, client_input_id, content_text, reasoning_text,
                              tool_name, tool_args_idx, tool_output_idx, stop_reason, is_error,
-                             elapsed_ms, created_at_ms
+                             elapsed_ms, notice_kind, severity, created_at_ms
                          ) VALUES (
                              ?1, ?2, ?3, ?4, ?5, 'message', 'both', ?6, ?7, NULL, ?8, ?9,
-                             ?10, ?11, NULL, NULL, ?12, ?13, ?14
+                             ?10, ?11, NULL, NULL, ?12, ?13, ?14, ?15, ?16
                          )",
                         params![
                             item_id,
@@ -1096,6 +1195,8 @@ impl SqliteSessionStore {
                             tool_args,
                             i64::from(rec.is_error),
                             rec.elapsed_ms.map(|v| v as i64),
+                            notice_kind,
+                            severity,
                             rec.created_at.unwrap_or(0) as i64,
                         ],
                     )

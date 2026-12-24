@@ -340,6 +340,16 @@ impl SessionRepo for SessionManager {
     }
 
     fn has_precompact(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                return store
+                    .stat_session_doc(id, "precompact")
+                    .ok()
+                    .flatten()
+                    .is_some();
+            }
+        }
         self.precompact_path(id).ok().is_some_and(|p| p.exists())
     }
 
@@ -369,6 +379,13 @@ impl SessionRepo for SessionManager {
     }
 
     fn remove_precompact(&self, id: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, "precompact");
+            }
+            return;
+        }
         if let Ok(path) = self.precompact_path(id) {
             let _ = fs::remove_file(path);
         }

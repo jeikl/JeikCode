@@ -393,18 +393,34 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                 if let Ok(snap) = mgr.load_snapshot(&sid) {
                     let _ = store.save_context_snapshot(&sid, &snap);
                 }
+                let mut wrote_presentation = false;
                 for (suffix, doc_kind) in [
                     (".ui.json", "presentation"),
                     (".jsonl", "transcript"),
                     (".display.meta.json", "display_meta"),
                     (".images.json", "images"),
                     (".request.json", "request"),
+                    (".rewind.json", "rewind"),
+                    (".rewind.txn.json", "rewind_txn"),
+                    (".todo", "todo"),
+                    (".precompact.json", "precompact"),
                     (".snapshot.inflight", "snapshot_inflight"),
                     (".pending_permission.json", "pending_permission"),
                 ] {
                     let sidecar = bpath.join(format!("{sid}{suffix}"));
                     if let Ok(bytes) = fs::read(&sidecar) {
-                        let _ = store.save_session_doc(&sid, doc_kind, &bytes);
+                        if store.save_session_doc(&sid, doc_kind, &bytes).is_ok()
+                            && doc_kind == "presentation"
+                        {
+                            wrote_presentation = true;
+                        }
+                    }
+                }
+                if !wrote_presentation {
+                    if let Ok(empty_pres) =
+                        serde_json::to_vec(&super::presentation::PresentationFile::default())
+                    {
+                        let _ = store.save_session_doc(&sid, "presentation", &empty_pres);
                     }
                 }
                 let display_path = bpath.join(format!("{sid}.display.jsonl"));
@@ -667,6 +683,10 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             ("display_index", ".display.idx.jsonl"),
             ("images", ".images.json"),
             ("request", ".request.json"),
+            ("rewind", ".rewind.json"),
+            ("rewind_txn", ".rewind.txn.json"),
+            ("todo", ".todo"),
+            ("precompact", ".precompact.json"),
             ("snapshot_inflight", ".snapshot.inflight"),
             ("pending_permission", ".pending_permission.json"),
         ] {
@@ -720,10 +740,39 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
             None,
         );
         export_sqlite_sessions_into_staging(&data_dir, &staging)?;
+        if let Ok(engine) = ShardedSqliteEngine::open_shared(&data_dir) {
+            for (rel, ns, key) in [
+                ("sidebar-projects.json", "sidebar", "projects"),
+                ("git-bindings.json", "git_binding", "bindings"),
+                ("git-poll-state.json", "git_poll", "state"),
+                ("mcp_trust.json", "mcp_trust", "trust"),
+            ] {
+                if let Ok(Some(text)) = engine.kv_get(ns, key) {
+                    let _ = write_atomic(&staging.join(rel), text.as_bytes());
+                }
+            }
+        }
     }
 
     set_progress("rollback", 80, "Stopping SQLite handles", true, None);
     ShardedSqliteEngine::shutdown_shared(&data_dir);
+
+    // Move restored root machine-state JSON files back into `home`.
+    for rel in [
+        "sidebar-projects.json",
+        "git-bindings.json",
+        "git-poll-state.json",
+        "mcp_trust.json",
+    ] {
+        let src = staging.join(rel);
+        if src.is_file() {
+            let dst = home.join(rel);
+            if dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+            let _ = fs::rename(&src, &dst);
+        }
+    }
 
     // Move restored legacy directories back into `home`.
     for rel in ARCHIVE_DIRS {
@@ -1072,7 +1121,40 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, sid_new);
+        // Simulate a migrated session missing `presentation` doc: read/resume must not NotFound.
+        store.delete_session_doc(sid_new, "presentation").unwrap();
+        assert!(live_mgr.read_presentation(sid_new).is_ok());
+        live_mgr.write_presentation(sid_new, &pres).unwrap();
         drop(store);
+
+        // Regression for the `f2298bec` split-brain bug: fresh session created via
+        // `commit_native_import` followed by `commit_native_runtime_mutation` must stay strictly
+        // inside SQLite with zero files written to `sessions/` and zero OwnershipConflict errors.
+        let sid_imp = "33333333-3333-3333-3333-333333333333";
+        let imp_lease = live_mgr.acquire_lease(sid_imp).unwrap();
+        let mut imp_meta = SessionMeta::new(sid_imp, "/repo", 300);
+        imp_meta.owner = super::manager::StorageOwner::Native;
+        imp_meta.name = "Imported Fresh On SQLite".into();
+        let imp_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            jeikcode_kernel::message::Message::user("first turn"),
+        ]);
+        live_mgr
+            .commit_native_import(&imp_lease, Some(&imp_snap), Some(&pres), &imp_meta)
+            .unwrap();
+        let imp_snap_2 = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            jeikcode_kernel::message::Message::user("first turn"),
+            jeikcode_kernel::message::Message::assistant("reply"),
+        ]);
+        live_mgr
+            .commit_native_runtime_mutation(&imp_lease, &imp_snap_2, |_cur, m, _p| {
+                m.turn_count = 1;
+                m.message_count = 2;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(live_mgr.read_meta(sid_imp).unwrap().turn_count, 1);
+        assert_eq!(live_mgr.load_snapshot(sid_imp).unwrap().messages.len(), 2);
+        drop(imp_lease);
         assert!(!home.join("sessions").exists());
 
         // Long filename (>100 chars) round-trips cleanly via GNU LongLink header.

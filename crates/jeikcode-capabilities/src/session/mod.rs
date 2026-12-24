@@ -125,9 +125,9 @@ pub use snapshot::{RewindTransactionReceipt, SnapshotHook};
 pub use sqlite_engine::{
     active_storage_engine_mode, doc_kind_for_session_path, parse_requested_shard_count,
     shard_index_for, sqlite_context_for_bucket, sqlite_data_dir_for_home,
-    sqlite_data_dir_for_sessions_root, sqlite_lock_path, DbHandle, ShardedSqliteEngine,
-    StorageEngineMode, SyncDurability, ALLOWED_SHARD_COUNTS, DEFAULT_SHARD_COUNT,
-    SQLITE_ENGINE_SCHEMA_VERSION, WAL_WARN_BYTES,
+    sqlite_data_dir_for_sessions_root, sqlite_kv_get_for_home, sqlite_kv_set_for_home,
+    sqlite_lock_path, DbHandle, ShardedSqliteEngine, StorageEngineMode, SyncDurability,
+    ALLOWED_SHARD_COUNTS, DEFAULT_SHARD_COUNT, SQLITE_ENGINE_SCHEMA_VERSION, WAL_WARN_BYTES,
 };
 #[cfg(feature = "codeintel")]
 pub use sqlite_repo::{

@@ -79,7 +79,14 @@ fn get_state_cache() -> &'static Mutex<GitPollStateStore> {
 
 fn load_poll_state_from_disk() -> GitPollStateStore {
     let path = poll_state_file_path();
-    let Ok(bytes) = std::fs::read(&path) else {
+    let bytes = path
+        .parent()
+        .and_then(|home| {
+            jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "git_poll", "state")
+        })
+        .map(String::into_bytes)
+        .or_else(|| std::fs::read(&path).ok());
+    let Some(bytes) = bytes else {
         return GitPollStateStore::default();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
@@ -106,12 +113,22 @@ fn prune_poll_state(store: &mut GitPollStateStore, now_secs: u64) {
 
 fn save_poll_state_to_disk(store: &GitPollStateStore) {
     let path = poll_state_file_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let mut snapshot = store.clone();
     prune_poll_state(&mut snapshot, current_epoch_secs());
     if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
+        if let (Some(home), Ok(text)) = (path.parent(), std::str::from_utf8(&bytes)) {
+            if let Some(res) = jeikcode_capabilities::session::sqlite_kv_set_for_home(
+                home, "git_poll", "state", text,
+            ) {
+                if let Err(err) = res {
+                    tracing::warn!(%err, "failed to persist git poll state to kv_state");
+                }
+                return;
+            }
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let tmp = path.with_file_name(format!(".git-poll-state.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, bytes).is_ok() {
             #[cfg(windows)]

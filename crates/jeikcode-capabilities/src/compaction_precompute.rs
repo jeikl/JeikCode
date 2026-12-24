@@ -155,6 +155,12 @@ pub fn invalidate_precompute_sidecar_if_stale_at(
         "compaction precompute sidecar on disk invalidated (bounds or fingerprint mismatch)"
     );
     let _ = std::fs::remove_file(precompact_path);
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some((data_dir, sid)) = sqlite_precompact_target(precompact_path) {
+        if let Ok(store) = crate::session::SqliteSessionStore::open_shared(&data_dir) {
+            let _ = store.delete_session_doc(&sid, "precompact");
+        }
+    }
     if let (Some(dir), Some(aid)) = (archive_dir, sidecar.artifact_id.as_deref()) {
         #[cfg(all(feature = "session", feature = "codeintel"))]
         let store = match dir.parent() {
@@ -306,17 +312,31 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// 原子写盘 `<id>.precompact.json`（临时文件写 + flush + sync_all + Windows 友好原子替换）。
+#[cfg(all(feature = "session", feature = "codeintel"))]
+fn sqlite_precompact_target(path: &Path) -> Option<(std::path::PathBuf, String)> {
+    let parent = path.parent()?;
+    let fname = path.file_name()?.to_str()?;
+    let sid = fname.strip_suffix(".precompact.json")?;
+    let (data_dir, _) = crate::session::sqlite_context_for_bucket(parent)?;
+    Some((data_dir, sid.to_string()))
+}
+
+/// 原子写盘 `<id>.precompact.json`（SQLite 模式下路由进 `session_docs("precompact")`）。
 pub(super) fn save_sidecar_atomic(
     path: &Path,
     sidecar: &PrecomputedSidecar,
 ) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(sidecar).map_err(std::io::Error::other)?;
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some((data_dir, sid)) = sqlite_precompact_target(path) {
+        let store = crate::session::SqliteSessionStore::open_shared(&data_dir)?;
+        return store.save_session_doc(&sid, "precompact", &bytes);
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let bytes = serde_json::to_vec(sidecar).map_err(std::io::Error::other)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(&bytes)?;
     tmp.flush()?;
@@ -340,8 +360,20 @@ pub(super) fn save_sidecar_atomic(
     }
 }
 
-/// 容错加载 `<id>.precompact.json`；若遇 JSON 损坏或版本号不匹配，静默删文件视为空槽，绝不阻塞启动。
+/// 容错加载 `<id>.precompact.json`；若遇 JSON 损坏或版本号不匹配，静默删记录视为空槽，绝不阻塞启动。
 pub(super) fn load_sidecar_tolerant(path: &Path) -> Option<PrecomputedSidecar> {
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some((data_dir, sid)) = sqlite_precompact_target(path) {
+        let store = crate::session::SqliteSessionStore::open_shared(&data_dir).ok()?;
+        let bytes = store.load_session_doc(&sid, "precompact").ok()??;
+        return match serde_json::from_slice::<PrecomputedSidecar>(&bytes) {
+            Ok(sc) if sc.schema_version == PRECOMPACT_SCHEMA_VERSION => Some(sc),
+            Ok(_) | Err(_) => {
+                let _ = store.delete_session_doc(&sid, "precompact");
+                None
+            }
+        };
+    }
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(_) => return None,
@@ -362,6 +394,15 @@ pub(super) fn purge_sidecar_and_unpin(
     archive: Option<&ArtifactStore>,
 ) {
     if let Some(p) = path {
+        #[cfg(all(feature = "session", feature = "codeintel"))]
+        if let Some((data_dir, sid)) = sqlite_precompact_target(p) {
+            if let Ok(store) = crate::session::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(&sid, "precompact");
+            }
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
+        #[cfg(not(all(feature = "session", feature = "codeintel")))]
         let _ = std::fs::remove_file(p);
     }
     if let (Some(aid), Some(store)) = (artifact_id, archive) {

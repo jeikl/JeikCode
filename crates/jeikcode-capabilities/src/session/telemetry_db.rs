@@ -1426,8 +1426,61 @@ impl TelemetryDb {
         prefix_keep: usize,
         messages_delta: &[Message],
     ) {
-        let Ok(options_json) = serde_json::to_string(options) else {
-            return;
+        self.record_eval_round_request_with_budget(
+            session_id,
+            seq_no,
+            ts_ms,
+            turn_id,
+            round,
+            request_id,
+            cache_epoch,
+            provider,
+            model,
+            context_bundle_sha256,
+            options,
+            None,
+            total_non_sys_msgs,
+            prefix_keep,
+            messages_delta,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_eval_round_request_with_budget(
+        &self,
+        session_id: &str,
+        seq_no: u64,
+        ts_ms: u64,
+        turn_id: u64,
+        round: u32,
+        request_id: u64,
+        cache_epoch: u64,
+        provider: &str,
+        model: &str,
+        context_bundle_sha256: &str,
+        options: &ChatOptions,
+        thinking_budget: Option<u32>,
+        total_non_sys_msgs: usize,
+        prefix_keep: usize,
+        messages_delta: &[Message],
+    ) {
+        let options_json = match thinking_budget {
+            Some(budget) => match serde_json::to_value(options) {
+                Ok(mut val) => {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("thinking_budget".to_string(), serde_json::json!(budget));
+                    }
+                    match serde_json::to_string(&val) {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    }
+                }
+                Err(_) => return,
+            },
+            None => match serde_json::to_string(options) {
+                Ok(s) => s,
+                Err(_) => return,
+            },
         };
         let blobs = self.blobs_store();
         let dehydrated_delta = blobs

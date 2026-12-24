@@ -685,7 +685,65 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
             }
         }
     }
+    // Remove superseded root `provider-capabilities.json` only after `cache/` holds the live copy.
+    if home.join("cache").join("provider-capabilities.json").is_file() {
+        let old_caps = home.join("provider-capabilities.json");
+        if old_caps.is_file() {
+            let _ = remove_file_counted(&old_caps, &mut report);
+        }
+    }
+    // Safe no-op unless `state/` is completely empty.
+    let _ = fs::remove_dir(home.join("state"));
+    sweep_stale_lock_files(
+        &home.join("data").join("locks"),
+        now,
+        STALE_CACHE_TTL,
+        &mut report,
+    );
     report
+}
+
+/// Remove aged 0-byte lock/lease files in `data/locks/` only when an exclusive non-blocking
+/// probe lock succeeds, guaranteeing live session locks are never unlinked.
+fn sweep_stale_lock_files(
+    dir: &Path,
+    now: SystemTime,
+    grace: Duration,
+    report: &mut LegacyCleanupReport,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(fname) = name.to_str() else {
+            continue;
+        };
+        let is_lock = fname.ends_with(".meta.lock")
+            || fname.ends_with(".display.lock")
+            || fname.ends_with(".lease");
+        if !is_lock {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 0 {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if !is_older_than(modified, now, grace) {
+            continue;
+        }
+        if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) {
+            if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+                let _ = fs2::FileExt::unlock(&file);
+                drop(file);
+                let _ = remove_file_counted(&path, report);
+            }
+        }
+    }
 }
 
 /// Spawn the version-gated cleanup once per process on a detached background thread.

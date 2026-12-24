@@ -45,7 +45,23 @@ pub fn trust_store_path() -> PathBuf {
     super::util::config_dir().join("mcp_trust.json")
 }
 
+fn has_trust_store_env_override() -> bool {
+    std::env::var("JEIKCODE_MCP_TRUST_STORE")
+        .map(|p| !p.is_empty())
+        .unwrap_or(false)
+}
+
 fn load_store() -> TrustStore {
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if !has_trust_store_env_override() {
+        let home = super::util::config_dir();
+        if let Some(raw) = crate::session::sqlite_kv_get_for_home(&home, "mcp_trust", "trust") {
+            return serde_json::from_str(&raw).unwrap_or_else(|e| {
+                tracing::debug!("mcp trust kv_state unreadable ({}); treating as empty", e);
+                TrustStore::default()
+            });
+        }
+    }
     let path = trust_store_path();
     match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
@@ -57,11 +73,23 @@ fn load_store() -> TrustStore {
 }
 
 fn save_store(store: &TrustStore) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(store)?;
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if !has_trust_store_env_override() {
+        let home = super::util::config_dir();
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Some(res) =
+                crate::session::sqlite_kv_set_for_home(&home, "mcp_trust", "trust", text)
+            {
+                res?;
+                return Ok(());
+            }
+        }
+    }
     let path = trust_store_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let bytes = serde_json::to_vec_pretty(store)?;
     crate::fs::atomic_write(&path, &bytes, 0o600)?;
     Ok(())
 }

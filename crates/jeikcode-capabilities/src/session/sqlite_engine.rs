@@ -27,7 +27,7 @@ use super::now_ms;
 /// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
 pub const DEFAULT_SHARD_COUNT: usize = 8;
 pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
-pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 2;
+pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 3;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 8_192;
@@ -379,6 +379,8 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              stop_reason     TEXT,
              is_error        INTEGER NOT NULL DEFAULT 0,
              elapsed_ms      INTEGER,
+             notice_kind     TEXT,
+             severity        TEXT,
              created_at_ms   INTEGER NOT NULL,
              UNIQUE(session_id, seq)
          ) STRICT;
@@ -398,6 +400,9 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_tl_errors
              ON timeline_items(session_id, created_at_ms DESC)
              WHERE is_error = 1;
+         CREATE INDEX IF NOT EXISTS idx_tl_notices
+             ON timeline_items(session_id, notice_kind, created_at_ms DESC)
+             WHERE notice_kind IS NOT NULL;
 
          CREATE VIRTUAL TABLE IF NOT EXISTS timeline_fts USING fts5(
              content_text,
@@ -484,6 +489,7 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              updated_at_ms INTEGER NOT NULL
          ) STRICT;
 
+         -- Reserved DDL: live input and partial/checkpoint state currently writes to `session_docs`.
          CREATE TABLE IF NOT EXISTS session_inputs (
              session_id        TEXT NOT NULL,
              id                TEXT NOT NULL,
@@ -507,11 +513,37 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              raw_len       INTEGER NOT NULL DEFAULT 0,
              updated_at_ms INTEGER NOT NULL,
              PRIMARY KEY (session_id, doc_kind)
-         ) STRICT, WITHOUT ROWID;
-
-         PRAGMA user_version = 2;",
+         ) STRICT, WITHOUT ROWID;",
     )
     .map_err(io_err)?;
+    if version < 3 {
+        let cols: Vec<String> = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(timeline_items)")
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            out
+        };
+        if !cols.iter().any(|c| c == "notice_kind") {
+            tx.execute_batch("ALTER TABLE timeline_items ADD COLUMN notice_kind TEXT;")
+                .map_err(io_err)?;
+        }
+        if !cols.iter().any(|c| c == "severity") {
+            tx.execute_batch("ALTER TABLE timeline_items ADD COLUMN severity TEXT;")
+                .map_err(io_err)?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tl_notices
+                 ON timeline_items(session_id, notice_kind, created_at_ms DESC)
+                 WHERE notice_kind IS NOT NULL;
+             PRAGMA user_version = 3;",
+        )
+        .map_err(io_err)?;
+    }
     tx.commit().map_err(io_err)
 }
 
@@ -1120,4 +1152,42 @@ impl ShardedSqliteEngine {
         }
         self.catalog.shutdown();
     }
+
+    /// Reclaim up to `max_pages` freed pages per database using `PRAGMA incremental_vacuum`.
+    pub fn incremental_vacuum_all(&self, max_pages: u32) -> io::Result<()> {
+        let pages = max_pages.max(1);
+        for shard in &self.shards {
+            shard.write_immediate(move |tx| {
+                tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+                    .map_err(io_err)
+            })?;
+        }
+        self.catalog.write_immediate(move |tx| {
+            tx.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))
+                .map_err(io_err)
+        })
+    }
+}
+
+/// Read a JSON entry from `catalog.db.kv_state` when SQLite mode is active for `home`.
+pub fn sqlite_kv_get_for_home(home: &Path, namespace: &str, key: &str) -> Option<String> {
+    let data_dir = sqlite_data_dir_for_home(home)?;
+    let engine = ShardedSqliteEngine::open_shared(&data_dir).ok()?;
+    engine.kv_get(namespace, key).ok().flatten()
+}
+
+/// Write a JSON entry into `catalog.db.kv_state` when SQLite mode is active for `home`.
+/// Returns `None` when SQLite mode is not active so callers fall back to legacy JSON files.
+pub fn sqlite_kv_set_for_home(
+    home: &Path,
+    namespace: &str,
+    key: &str,
+    value_json: &str,
+) -> Option<io::Result<()>> {
+    let data_dir = sqlite_data_dir_for_home(home)?;
+    let engine = match ShardedSqliteEngine::open_shared(&data_dir) {
+        Ok(engine) => engine,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(engine.kv_set(namespace, key, value_json))
 }

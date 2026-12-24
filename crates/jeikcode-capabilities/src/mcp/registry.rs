@@ -121,13 +121,26 @@ fn is_project_trusted_local(project_dir: &std::path::Path) -> bool {
     let key = project_trust_key(project_dir);
 
     // Locate the trust store (same logic as core's `trust_store_path`).
+    let has_override = std::env::var("JEIKCODE_MCP_TRUST_STORE")
+        .map(|p| !p.is_empty())
+        .unwrap_or(false);
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if !has_override {
+        let home = super::util::config_dir();
+        if let Some(raw) = crate::session::sqlite_kv_get_for_home(&home, "mcp_trust", "trust") {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return false; // corrupt => untrusted (fail-closed)
+            };
+            return val
+                .get("projects")
+                .and_then(|p| p.as_object())
+                .map(|m| m.contains_key(&key))
+                .unwrap_or(false);
+        }
+    }
     let store_path: std::path::PathBuf = {
-        if let Ok(p) = std::env::var("JEIKCODE_MCP_TRUST_STORE") {
-            if !p.is_empty() {
-                std::path::PathBuf::from(p)
-            } else {
-                super::util::config_dir().join("mcp_trust.json")
-            }
+        if has_override {
+            std::path::PathBuf::from(std::env::var("JEIKCODE_MCP_TRUST_STORE").unwrap_or_default())
         } else {
             super::util::config_dir().join("mcp_trust.json")
         }

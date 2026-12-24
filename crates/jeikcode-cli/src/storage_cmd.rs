@@ -67,7 +67,9 @@ struct StorageGuidePayload {
     session_doc_kinds: Vec<DocKindEntry>,
     join_keys: &'static [&'static str],
     pitfalls: &'static [&'static str],
+    multi_match_contract: &'static str,
     quick_query_node: &'static str,
+    screenshot_search_node: &'static str,
 }
 
 pub fn handle_storage(cmd: &StorageCli) -> Result<()> {
@@ -163,17 +165,29 @@ fn build_guide(home: &Path) -> StorageGuidePayload {
         pitfalls: &[
             "`trace_spans` keys sessions by `root_session_id` (and `agent_run_id`), NOT \
              `session_id`.",
-            "`session_inputs` and `stream_checkpoints` tables exist in shard DDL, but active \
+            "`catalog.db` (`sessions_fts`) only indexes title and `working_dir`, NOT message \
+             bodies. To locate a session from a screenshot/chat quote, query `timeline_fts` / \
+             `timeline_items` across all `data/shards/sessions-*.db` shards.",
+            "`session_inputs` and `stream_checkpoints` tables are reserved/unused DDL; active \
              writes live in `session_docs` (`inputs`, `partial`, `partial_archived`, \
-             `snapshot_inflight`, `pending_permission`).",
-            "`timeline_items` does not index `notice_*` columns separately; decode \
-             `session_docs` (`doc_kind = 'display_log'`) for full system notice cards.",
-            "`sessions/<project_bucket>/<id>.precompact.json` is currently the only ephemeral \
-             sidecar still written outside `data/` (removed after compaction consumes it).",
+             `snapshot_inflight`, `pending_permission`, `rewind`, `rewind_txn`, `todo`, \
+             `precompact`).",
+            "`timeline_items` does not index `notice_*` columns separately in schema v2 (v3+ \
+             adds `notice_kind` and `severity`); decode `session_docs` (`doc_kind = 'display_log'`) \
+             for full system notice cards.",
+            "Per-round `thinking_budget` (when set) is recorded inside \
+             `eval_round_deltas.options_json.thinking_budget` (older rows only have the latest \
+             value in `session_heads.meta_json.thinking_budget`).",
             "If a `blob:<sha256>` file is missing, check `blobs_meta.unpinned_at_ms` and \
              `blob_refs` (24-hour unpin grace window before GC).",
         ],
+        multi_match_contract: "When a title, keyword, or message snippet matches multiple \
+                               sessions, return a JSON array of compact session outline objects \
+                               (`id`, `shard_id`, `name`, `working_dir`, `turn_count`, \
+                               `message_count`, `updated_at_ms`, `hit_count`, `sample_matches[]`) \
+                               sorted by `updated_at_ms DESC` — never pick one silently.",
         quick_query_node: QUICK_QUERY_NODE,
+        screenshot_search_node: SCREENSHOT_SEARCH_NODE,
     }
 }
 
@@ -188,6 +202,16 @@ fn scenario_entries() -> Vec<ScenarioEntry> {
                       preferred_model, turn_count, message_count, has_error, generation, \
                       created_at_ms, last_sent_at_ms, updated_at_ms, deleted_at_ms",
             notes: "Use FTS5 for >=3-char phrases; fallback to LIKE for <3 chars.",
+        },
+        ScenarioEntry {
+            scenario: "Find session from screenshot or historical message quote",
+            file: "data/shards/sessions-00..XX.db + data/catalog.db",
+            table: "timeline_fts + timeline_items (+ catalog.sessions)",
+            filter_key: "content_text | reasoning_text | tool_args_idx | tool_output_idx",
+            columns: "session_id, seq, turn_id, role, created_at_ms, substr(content_text, 1, 160)",
+            notes: "Quote >=3-char phrase in `timeline_fts MATCH '\"phrase\"'` (trigram); use \
+                    LIKE for <3 chars. Group hits by `session_id`, enrich via `catalog.db`, and \
+                    return a JSON array of session outline objects when multiple sessions match.",
         },
         ScenarioEntry {
             scenario: "Global app/sidebar/git/MCP state",
@@ -242,8 +266,9 @@ fn scenario_entries() -> Vec<ScenarioEntry> {
             filter_key: "session_id",
             columns: "seq, turn_id, role, item_kind, audience, content_text, reasoning_text, \
                       tool_name, tool_args_idx, tool_output_idx, stop_reason, is_error, \
-                      elapsed_ms",
-            notes: "Use `timeline_fts` for >=3 chars, `LIKE` for <3 chars.",
+                      elapsed_ms, notice_kind, severity",
+            notes: "Use `timeline_fts` for >=3 chars, `LIKE` for <3 chars; v3 shards index \
+                    `notice_kind`/`severity` directly.",
         },
         ScenarioEntry {
             scenario: "Request origin, inflight checkpoint, inputs, partial, permission",
@@ -265,11 +290,11 @@ fn scenario_entries() -> Vec<ScenarioEntry> {
         },
         ScenarioEntry {
             scenario: "Precompaction hot cache",
-            file: "sessions/<project_bucket>/<id>.precompact.json",
-            table: "(file on disk)",
-            filter_key: "project_bucket, session_id",
-            columns: "JSON sidecar",
-            notes: "Only ephemeral sidecar outside `data/`; deleted once consumed or stale.",
+            file: "data/shards/sessions-XX.db",
+            table: "session_docs",
+            filter_key: "session_id, doc_kind = 'precompact'",
+            columns: "payload_blob, raw_len, updated_at_ms",
+            notes: "Legacy `.precompact.json` moved into SQLite; deleted once consumed or stale.",
         },
         ScenarioEntry {
             scenario: "Tool timings, TTFT, retries, backoff, HTTP errors",
@@ -309,7 +334,8 @@ fn scenario_entries() -> Vec<ScenarioEntry> {
             filter_key: "sha256 | (owner_kind, owner_id)",
             columns: "sha256, kind, media_type, raw_bytes, stored_bytes, pinned, \
                       unpinned_at_ms, created_at_ms, last_access_ms",
-            notes: "Physical path: `data/blobs/<sha256[0..2]>/<sha256>`.",
+            notes: "Physical path: `data/blobs/<sha256[0..2]>/<sha256>`. Tiered TTL: \
+                    eval_bundle 7d, tool_artifact 14d, image 30d.",
         },
     ]
 }
@@ -376,6 +402,26 @@ fn doc_kind_entries() -> Vec<DocKindEntry> {
             legacy_path: "session-partials/<id>.interrupted.json",
             purpose: "Archived interrupted partial reply",
         },
+        DocKindEntry {
+            doc_kind: "rewind",
+            legacy_path: "sessions/<bucket>/<id>.rewind.json",
+            purpose: "Session rewind ledger",
+        },
+        DocKindEntry {
+            doc_kind: "rewind_txn",
+            legacy_path: "sessions/<bucket>/<id>.rewind.txn.json",
+            purpose: "In-flight rewind transaction journal",
+        },
+        DocKindEntry {
+            doc_kind: "todo",
+            legacy_path: "sessions/<bucket>/<id>.todo",
+            purpose: "Active session todo board",
+        },
+        DocKindEntry {
+            doc_kind: "precompact",
+            legacy_path: "sessions/<bucket>/<id>.precompact.json",
+            purpose: "Precompaction hot cache",
+        },
     ]
 }
 
@@ -440,8 +486,15 @@ fn render_markdown(p: &StorageGuidePayload) -> String {
         out.push_str(&format!("- {pitfall}\n"));
     }
 
+    out.push_str("\n## Multi-Match Output Contract\n\n");
+    out.push_str(&format!("- {}\n", p.multi_match_contract));
+
     out.push_str("\n## Quick Read-Only Query (Node 24 `node:sqlite`)\n\n```js\n");
     out.push_str(p.quick_query_node);
+    out.push_str("\n```\n");
+
+    out.push_str("\n## Find Session by Message Snippet / Screenshot Quote (All Shards)\n\n```js\n");
+    out.push_str(p.screenshot_search_node);
     out.push_str("\n```\n");
     out
 }
@@ -449,7 +502,7 @@ fn render_markdown(p: &StorageGuidePayload) -> String {
 const QUICK_QUERY_NODE: &str = r#"const { DatabaseSync } = require('node:sqlite');
 const path = require('node:path');
 const home = process.env.JEIKCODE_HOME || path.join(require('node:os').homedir(), '.jeikcode');
-const q = process.argv[1];
+const q = (process.argv.length > 2 ? process.argv[2] : process.argv[1] || '').trim();
 const cat = new DatabaseSync(path.join(home, 'data', 'catalog.db'), { readOnly: true });
 const hits = cat.prepare(
   'SELECT id, shard_id, project_bucket, name, turn_count, message_count, working_dir ' +
@@ -477,6 +530,60 @@ console.log('BLOBS:', bl.prepare(
   'FROM blob_refs r JOIN blobs_meta m ON m.sha256 = r.sha256 WHERE r.owner_id = ? GROUP BY m.kind'
 ).all(sid));"#;
 
+const SCREENSHOT_SEARCH_NODE: &str = r#"const { DatabaseSync } = require('node:sqlite');
+const fs = require('node:fs');
+const path = require('node:path');
+const home = process.env.JEIKCODE_HOME || path.join(require('node:os').homedir(), '.jeikcode');
+const phrase = (process.argv.length > 2 ? process.argv[2] : process.argv[1] || '').trim();
+if (!phrase) process.exit(1);
+const useFts = [...phrase].length >= 3;
+const ftsQuery = '"' + phrase.replace(/"/g, '""') + '"';
+const likePat = '%' + phrase + '%';
+const shardsDir = path.join(home, 'data', 'shards');
+const shardFiles = fs.readdirSync(shardsDir).filter(f => /^sessions-\d+\.db$/.test(f)).sort();
+const bySession = new Map();
+for (const file of shardFiles) {
+  const sh = new DatabaseSync(path.join(shardsDir, file), { readOnly: true });
+  const rows = useFts
+    ? sh.prepare(
+        'SELECT t.session_id, t.seq, t.turn_id, t.role, t.created_at_ms, ' +
+        'substr(COALESCE(NULLIF(t.content_text, \'\'), NULLIF(t.reasoning_text, \'\'), ' +
+        't.tool_output_idx, t.tool_args_idx, \'\'), 1, 160) AS snippet ' +
+        'FROM timeline_fts f JOIN timeline_items t ON t.doc_id = f.rowid ' +
+        'WHERE timeline_fts MATCH ? ORDER BY t.created_at_ms DESC LIMIT 20'
+      ).all(ftsQuery)
+    : sh.prepare(
+        'SELECT session_id, seq, turn_id, role, created_at_ms, ' +
+        'substr(COALESCE(NULLIF(content_text, \'\'), NULLIF(reasoning_text, \'\'), ' +
+        'tool_output_idx, tool_args_idx, \'\'), 1, 160) AS snippet FROM timeline_items ' +
+        'WHERE content_text LIKE ? OR COALESCE(reasoning_text, \'\') LIKE ? ' +
+        'OR COALESCE(tool_output_idx, \'\') LIKE ? ORDER BY created_at_ms DESC LIMIT 20'
+      ).all(likePat, likePat, likePat);
+  for (const r of rows) {
+    let entry = bySession.get(r.session_id);
+    if (!entry) {
+      entry = { session_id: r.session_id, shard_file: 'shards/' + file, hit_count: 0, sample_matches: [] };
+      bySession.set(r.session_id, entry);
+    }
+    entry.hit_count++;
+    if (entry.sample_matches.length < 3) {
+      entry.sample_matches.push({ turn_id: r.turn_id, seq: r.seq, role: r.role, snippet: r.snippet });
+    }
+  }
+}
+const cat = new DatabaseSync(path.join(home, 'data', 'catalog.db'), { readOnly: true });
+const metaStmt = cat.prepare(
+  'SELECT id, shard_id, name, working_dir, turn_count, message_count, updated_at_ms ' +
+  'FROM sessions WHERE id = ? AND deleted_at_ms IS NULL'
+);
+const out = [];
+for (const entry of bySession.values()) {
+  const m = metaStmt.get(entry.session_id);
+  if (m) out.push({ ...m, shard_file: entry.shard_file, hit_count: entry.hit_count, sample_matches: entry.sample_matches });
+}
+out.sort((a, b) => (b.updated_at_ms || 0) - (a.updated_at_ms || 0));
+console.log(JSON.stringify(out, null, 2));"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,8 +605,14 @@ mod tests {
             "snapshot_inflight",
             "pending_permission",
             "partial_archived",
-            "precompact.json",
+            "rewind_txn",
+            "precompact",
+            "thinking_budget",
             "JEIKCODE-ZSTD-V1",
+            "timeline_fts",
+            "screenshot",
+            "sample_matches",
+            "multi_match_contract",
         ] {
             assert!(json.contains(needle), "missing {needle} in guide JSON");
         }
