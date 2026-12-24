@@ -810,7 +810,8 @@ impl SqliteSessionStore {
         preferred_model: Option<&str>,
         approval_mode: Option<&str>,
     ) -> io::Result<()> {
-        let s = summary.clone();
+        let mut s = summary.clone();
+        s.working_dir = super::sqlite_engine::normalize_catalog_working_dir(&s.working_dir);
         let proto = protocol_key.map(str::to_string);
         let p_call = parent_call_id.map(str::to_string);
         let model = preferred_model.map(str::to_string);

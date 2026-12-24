@@ -230,6 +230,31 @@ fn configure_reader_conn(conn: &Connection) -> io::Result<()> {
     conn.execute_batch(mmap_pragma_sql()).map_err(io_err)
 }
 
+/// Normalize Windows drive-letter / UNC paths (strip `\\?\`, convert `/` -> `\`, drop trailing `\`)
+/// while leaving POSIX paths untouched so `catalog.db` rows and `sessions_fts` stay consistent.
+pub fn normalize_catalog_working_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| trimmed.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| trimmed.to_string());
+    let bytes = stripped.as_bytes();
+    let is_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    let is_unc = stripped.starts_with(r"\\");
+    if !is_drive && !is_unc {
+        return stripped;
+    }
+    let mut out = stripped.replace('/', r"\");
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
 fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
     let version: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -329,11 +354,36 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
              value_json    TEXT NOT NULL,
              updated_at_ms INTEGER NOT NULL,
              PRIMARY KEY (namespace, key)
-         ) STRICT, WITHOUT ROWID;
-
-         PRAGMA user_version = 2;",
+         ) STRICT, WITHOUT ROWID;",
     )
     .map_err(io_err)?;
+    if version < 3 {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, working_dir FROM sessions")
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            out
+        };
+        for (id, raw_dir) in rows {
+            let normalized = normalize_catalog_working_dir(&raw_dir);
+            if normalized != raw_dir {
+                tx.execute(
+                    "UPDATE sessions SET working_dir = ?2 WHERE id = ?1",
+                    params![id, normalized],
+                )
+                .map_err(io_err)?;
+            }
+        }
+        tx.execute_batch("PRAGMA user_version = 3;")
+            .map_err(io_err)?;
+    }
     tx.commit().map_err(io_err)
 }
 
@@ -1190,4 +1240,27 @@ pub fn sqlite_kv_set_for_home(
         Err(err) => return Some(Err(err)),
     };
     Some(engine.kv_set(namespace, key, value_json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_catalog_working_dir;
+
+    #[test]
+    fn normalize_catalog_working_dir_handles_windows_and_posix() {
+        assert_eq!(
+            normalize_catalog_working_dir("E:/code/jeikcode/"),
+            r"E:\code\jeikcode"
+        );
+        assert_eq!(
+            normalize_catalog_working_dir(r"\\?\E:\code\jeikcode"),
+            r"E:\code\jeikcode"
+        );
+        assert_eq!(
+            normalize_catalog_working_dir(r"\\?\UNC\server\share\repo\"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(normalize_catalog_working_dir("E:/"), r"E:\");
+        assert_eq!(normalize_catalog_working_dir("/repo"), "/repo");
+    }
 }
