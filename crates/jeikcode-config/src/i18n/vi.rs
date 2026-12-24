@@ -946,7 +946,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::GuideMenuTip => "   Mẹo: nhập /guide <câu hỏi của bạn> để nhận trả lời cụ thể.   Ví dụ: /guide Cách đặt mô hình mặc định ".into(),
         Msg::GuideMenuDocUrl => "".into(),
         Msg::CmdGuideFallbackPrompt { question } => format!(
-            "Trả lời câu hỏi cách dùng/cấu hình JeikCode của người dùng. TRƯỚC TIÊN gọi công cụ `jeikcode_config_guide` với `topic` phù hợp nhất (overview, prompts, models, mcp, skills, thesaurus, tools, directories, project, updates, hoặc all). SAU ĐÓ trả lời ngắn gọn bằng ngôn ngữ của người dùng, chỉ dựa trên kết quả công cụ. Không bịa thiết lập và không quảng bá kho kỹ năng bên thứ ba.\n\nCâu hỏi của người dùng: {question}"
+            "Trả lời câu hỏi cách dùng/cấu hình JeikCode của người dùng. TRƯỚC TIÊN gọi công cụ `jeikcode_config_guide` với `topic` phù hợp nhất (overview, prompts, models, mcp, codeexplore, tools, project, updates, session, hoặc all). SAU ĐÓ trả lời ngắn gọn bằng ngôn ngữ của người dùng, chỉ dựa trên kết quả công cụ. Không bịa thiết lập và không quảng bá kho kỹ năng bên thứ ba.\n\nCâu hỏi của người dùng: {question}"
         ).into(),
         Msg::CmdGuideInstalling => "Đang chuẩn bị trả lời hướng dẫn, vui lòng chờ...".into(),
         Msg::CmdGuideAutoInstall => "Chưa cài kỹ năng hỏi tùy chọn — dùng hướng dẫn tích hợp.".into(),

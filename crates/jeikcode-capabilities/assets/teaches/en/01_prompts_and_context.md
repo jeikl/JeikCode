@@ -1,35 +1,25 @@
-# 01 - Prompts and Input Wrapper Configuration Guide
+# 01 - Prompts and Input Wrapper Guide
 
----
+## Assembly Order & Reload
 
-## 1. Assembly Order, Files & Hot-Reload
-
-- System prompt blocks (`10`–`27+`): Built-in `Environment` + global system blocks + workspace system blocks (appended).
-- Context blocks (`30`–`80+`): Fixed assembly order for skills, MCP, memory, rules, and custom user blocks.
-- Prefix blocks `10`–`70` remain preserved across compaction.
-
-| Order | Block / Component | Path & Scope (Merge Behavior) | Hot-Reload |
+| Order | Item | Path | Reload |
 | :--- | :--- | :--- | :--- |
-| `10` | Built-in `Environment` | Compiled read-only | Built into binary |
-| `20` | `System Rules.md` | Global `~/.jeikcode/prompts/System Rules.md` | Dynamic Hot-Reload by mtime |
-| `25` | `Command Execution.md` | Global `~/.jeikcode/prompts/Command Execution.md` | Dynamic Hot-Reload by mtime |
-| `26` | `Explore Strategy.md` | Global `~/.jeikcode/prompts/Explore Strategy.md` | Dynamic Hot-Reload by mtime |
-| `27+` | Custom system blocks (`role="system"`) | Global `~/.jeikcode/prompts/<Label>.md`<br>Workspace `<workspace>/.jeikcode/prompts/<Label>.md` (**appended**) | Dynamic Hot-Reload by mtime |
-| `30` | `<available_skills>` | Global `~/.jeikcode/skills/`, `~/.jeikcode/skills/disabled.json`<br>Workspace `<workspace>/.skills/`, `<workspace>/.jeikcode/skills/disabled.json` (filtered) | `jeikcode_config(action="reload")` or `/reload` |
-| `40` | `<mcp_server_instructions>` | Global `~/.jeikcode/mcp.json`<br>Workspace `<workspace>/.jeikcode/mcp.json` (fallback `.mcp.json`) (merged) | `jeikcode_config(action="reload")` or `/reload` |
-| `50` | `<memory>` | Global `~/.jeikcode/preferences/memory.md`<br>Workspace `<workspace>/.jeikcode/preferences/memory.md` (**merged**) | Read at session start |
-| `55` | `<user_preferences>` | Global `~/.jeikcode/preferences/{AGENTS.md,JEIKCODE.md}` | Read by mtime per turn |
-| `60` | `<project_instructions>` | Workspace `<workspace>/AGENTS.md`, etc. & knowledge packs | Read by mtime per turn |
-| `70` | `<user_prompt name="<Label>">` | Global `~/.jeikcode/prompts/<Label>.md`<br>Workspace `<workspace>/.jeikcode/prompts/<Label>.md` (**workspace overrides global**)<br>Built-in default: `Toolcall Batch.md` | Dynamic Hot-Reload by mtime |
-| `80+` | User input wrapping & first-turn context | `preferences/user-wrap.md` applies on every turn; `order.json` `first_user_query` applies on the first turn of a session (both prefer workspace config and fall back to global `~/.jeikcode/`) | Dynamic Hot-Reload by mtime |
+| `10` | Built-in `Environment` | Built-in read-only | Built-in |
+| `20` | `System Rules.md` | `~/.jeikcode/prompts/System Rules.md` | Dynamic Hot-Reload |
+| `25` | `Command Execution.md` | `~/.jeikcode/prompts/Command Execution.md` | Dynamic Hot-Reload |
+| `26` | `Explore Strategy.md` | `~/.jeikcode/prompts/Explore Strategy.md` | Dynamic Hot-Reload |
+| `27+` | Custom system blocks | `~/.jeikcode/prompts/<Label>.md`, `<workspace>/.jeikcode/prompts/<Label>.md` | Dynamic Hot-Reload, workspace appended |
+| `30` | `<available_skills>` | `~/.jeikcode/skills/`, `<workspace>/.skills/` | `jeikcode_config(action="reload")` or `/reload` |
+| `40` | `<mcp_server_instructions>` | `~/.jeikcode/mcp.json`, `<workspace>/.jeikcode/mcp.json` or `.mcp.json` | `jeikcode_config(action="reload")` or `/reload` |
+| `50` | `<memory>` | `~/.jeikcode/preferences/memory.md`, `<workspace>/.jeikcode/preferences/memory.md` | Session start, merged |
+| `55` | `<user_preferences>` | `~/.jeikcode/preferences/{AGENTS.md,JEIKCODE.md}` | Every turn |
+| `60` | `<project_instructions>` | `<workspace>/AGENTS.md` etc. & knowledge packs | Every turn |
+| `70` | `<user_prompt name="<Label>">` | `~/.jeikcode/prompts/<Label>.md`, `<workspace>/.jeikcode/prompts/<Label>.md`, built-in `Toolcall Batch.md` | Dynamic Hot-Reload, workspace overrides global |
+| `80+` | Input wrap & first-turn context | `preferences/user-wrap.md`, `order.json` `first_user_query` | Dynamic Hot-Reload, workspace first |
 
----
+## Custom Blocks & `prompts/order.json`
 
-## 2. Configuration, Template Variables & UI Isolation
-
-### 2.1 Custom Blocks & `prompts/order.json`
-
-To add or reorder blocks, write the body to `prompts/<Label>.md` and register ordering and toggles in `prompts/order.json` in the same directory:
+Put block text in `prompts/<Label>.md` and register ordering and toggles in `prompts/order.json`:
 
 ```json
 {
@@ -58,21 +48,15 @@ To add or reorder blocks, write the body to `prompts/<Label>.md` and register or
 }
 ```
 
-- `label` maps to `<Label>.md` (valid path characters only, excluding `.`, `..`, `\ / : * ? " < > |`, and control chars); setting `tag` on `role="system"` wraps with `<tag>...</tag>` when absent, and `role="user"` wraps with `<user_prompt name="<Label>">` at runtime.
-- The built-in user-area block `Toolcall Batch` (`usr-1`, `kind=core_editable`, backed by `prompts/Toolcall Batch.md`) is enabled by default and can be edited, toggled, or reset in settings; only a workspace block with the same label overrides it.
-- In WebUI Prompts settings, custom blocks can be reordered or moved between System and User areas and persisted on save.
+- `role="system"` with `tag` wraps in `<tag>...</tag>`; `role="user"` wraps in `<user_prompt name="<Label>">`.
+- `prompts/Toolcall Batch.md` is the default user block; a workspace block with the same name overrides it.
 
-### 2.2 `preferences/user-wrap.md` & `First User Query`
+## Input Wrapping
 
-- **`preferences/user-wrap.md` (every turn)**: Uses `{{input}}` to insert the raw user message (lines starting with `#` are skipped as comments):
-  ```markdown
-  {{input}}
-  ```
-- **`First User Query` (first turn only)**: Wraps the `user-wrap.md`-rendered input (`{{user_input_wrap}}`) using `first_user_query.prefix` and `suffix` in `order.json`, together with `<system-reminder>` (`{{current_date}}`, `{{current_session_id}}`).
-- **UI Visibility vs. Model Payload**: Frontend chat bubbles, outlines, and auto-titles display only the raw user message, while the wrapped content and `<system-reminder>` are sent to the model. Save a custom prompt or wrapper and send a test message to verify from the model's response.
+- `preferences/user-wrap.md`: Wraps every turn using `{{input}}`.
+- `order.json` `first_user_query.prefix` / `suffix`: Wraps `{{user_input_wrap}}` on the first turn only, with `{{current_date}}` and `{{current_session_id}}`.
+- Wrappers are sent only to the model; the UI shows raw user input.
 
----
+## Guide Overrides
 
-## 3. Guide Resolution Order
-
-- When `~/.jeikcode/teaches/` exists on disk, `jeikcode_config(action="guide")` reads from disk first; otherwise it serves the compiled built-in guide.
+Files under `~/.jeikcode/teaches/` override built-in guides with the same name.

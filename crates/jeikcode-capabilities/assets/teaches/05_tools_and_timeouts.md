@@ -1,105 +1,68 @@
 # 05 - 工具与超时配置指南
 
-配置文件路径：`~/.jeikcode/config.toml`。
+配置文件：`~/.jeikcode/config.toml`。修改后调用 `jeikcode_config(action="reload")` 或输入 `/reload` 生效。
 
----
-
-## 1. 命令工具超时配置 (`[tools.bash]`)
+## 命令与工具超时
 
 ```toml
 [tools.bash]
-max_timeout_secs = 3600         # 子进程硬上限（秒，默认 3600 = 60 分钟），到期强制终止
-pty_pulse_interval_secs = 30     # 交互终端巡视默认间隔（秒，默认 30，范围 5–240）
-```
+max_timeout_secs = 3600           # 子进程硬上限，默认 3600 秒
+pty_pulse_interval_secs = 30      # 交互终端默认巡视间隔，默认 30 秒，范围 5–240
 
----
-
-## 2. 进程内短超时预算 (`[tools.timeouts]` & `[mcp.session]`)
-
-控制内部检索、HTTP、Skill 模板、钩子与会话级 MCP 的超时预算（与 bash 硬寿命隔离）：
-
-```toml
 [tools.timeouts]
-search_secs = 30            # grep / glob 遍历超时（秒，默认 30；工作区内外统一默认 30，显式配置优先）
-web_request_secs = 72       # web_fetch / web_search 请求单次超时（秒）
-mcp_secs = 180              # MCP 单次工具调用超时（秒）
-skill_cmd_secs = 40         # Skill 模板命令超时（秒）
-hook_secs = 30              # Hook 钩子执行超时（秒）
-fs_gate_secs = 36           # 权限校验与路径解析超时（秒）
+search_secs = 30                  # grep / glob 超时
+web_request_secs = 72             # web_fetch / web_search 单次超时
+mcp_secs = 180                    # MCP 单次调用超时
+skill_cmd_secs = 40               # Skill 模板命令超时
+hook_secs = 30                    # Hook 执行超时
+fs_gate_secs = 36                 # 权限校验与路径解析超时
 
 [mcp.session]
-idle_ttl_secs = 600         # scope="session" 的 MCP 进程闲置回收超时（秒，默认 10 分钟；0 为关闭回收）
+idle_ttl_secs = 600               # scope="session" MCP 闲置回收时间，0 关闭
 ```
 
----
-
-## 3. 工具输出白名单配置 (`[tools.tool_output]`)
-
-配置免折叠的工具白名单（输出直接完整保留）：
+## 输出免折叠与联网搜索
 
 ```toml
 [tools.tool_output]
-no_fold_tools = [               # 白名单工具列表：输出原样保留，不参与折叠
-    "code_explore",
-    "web_search"
-]
+no_fold_tools = ["code_explore", "web_search"]   # 原样保留输出的工具列表
 
 [web_search]
-provider = "exa"                # 联网搜索后端："exa"（默认）或 "duckduckgo"
-# api_key = ""                  # 可选 Exa API 密钥（环境变量 EXA_API_KEY 优先级更高）
+provider = "exa"                  # "exa" 或 "duckduckgo"
+# api_key = ""                    # 可选，EXA_API_KEY 环境变量优先
 ```
 
-- 仅用于临时调试覆盖时，仍支持环境变量：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES`、`JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。
+环境变量覆盖：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES`、`JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。
 
----
-
-## 4. 流式超时与自动压缩 (`[coding]`)
+## 流式超时与自动压缩
 
 ```toml
 [coding]
-connect_timeout_secs = 10       # 模型通信与网页请求（web_fetch / web_search）共用的 TCP/TLS 建连超时
-open_timeout_secs = 240         # 等 HTTP 响应头（TTFB），不截断流式 body
-ttft_secs = 240                 # 首个思考/正文/工具 token（别名 first_token_timeout_secs）
-transition_secs = 360           # 阶段切换与长准备最大超时（思考后/流式切换准备超大工具调用等）
-streaming_sliding_secs = 360    # 相邻业务 token 滑动窗口
-first_token_timeout_retries = 20 # 每轮最大自动重试次数（默认 20；0 禁用）
-compact_threshold = 0.88        # 自动大压缩水位比例（默认 0.88；>= 1.0 关闭按比例触发）
+connect_timeout_secs = 10         # TCP/TLS 建连超时
+open_timeout_secs = 240           # 等待 HTTP 响应头超时
+ttft_secs = 240                   # 首 token 超时，别名 first_token_timeout_secs
+transition_secs = 360             # 阶段切换与长准备超时
+streaming_sliding_secs = 360      # 相邻 token 滑动超时
+first_token_timeout_retries = 20  # 每轮最大自动重试次数，0 禁用
+compact_threshold = 0.88          # 自动压缩比例阈值，>= 1.0 关闭
 ```
 
-环境变量覆盖：`JEIKCODE_CONNECT_TIMEOUT_SECS`、`JEIKCODE_OPEN_TIMEOUT_SECS`、`JEIKCODE_TTFT_SECS`（或 `JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS`）、`JEIKCODE_TRANSITION_SECS`、`JEIKCODE_STREAMING_SECS`（或 `JEIKCODE_STREAM_TIMEOUT_SECS`）。超时项设为 `0` 表示关闭该档计时。
+超时项设为 `0` 表示关闭。环境变量覆盖：`JEIKCODE_CONNECT_TIMEOUT_SECS`、`JEIKCODE_OPEN_TIMEOUT_SECS`、`JEIKCODE_TTFT_SECS`、`JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS`、`JEIKCODE_TRANSITION_SECS`、`JEIKCODE_STREAMING_SECS`、`JEIKCODE_STREAM_TIMEOUT_SECS`。
 
----
-
-## 5. 子代理轮次上限 (`[subagent]`)
+## 子代理、代理与界面
 
 ```toml
 [subagent]
-max_rounds = 300                # 每个子代理最大交互轮次（默认 300；0 表示无限制）
-```
+max_rounds = 300                  # 子代理最大轮次，0 无限制
 
----
-
-## 6. 网络代理 (`[network.proxy]`)
-
-```toml
 [network.proxy]
-mode = "follow_system"          # 模式："follow_system" (跟随系统) | "default_proxy" | "no_proxy"
+mode = "follow_system"            # "follow_system" | "default_proxy" | "no_proxy"
 # http = "http://127.0.0.1:7890"
 # https = "http://127.0.0.1:7890"
-```
 
----
-
-## 7. 中断保护与界面配置
-
-```toml
-keep_interrupted_context = true # 按 Ctrl+C 中断时保留已生成上下文，方便无缝续接（WebUI / HTTP 回合始终开启）
+keep_interrupted_context = true   # Ctrl+C 中断时保留已生成上下文
 
 [ui]
-theme = "auto"                  # 终端主题："auto" | "dark" | "light"
-ai_session_naming = true        # 异步通过 AI 自动生成会话标题
+theme = "auto"                    # "auto" | "dark" | "light"
+ai_session_naming = true          # 自动生成会话标题
 ```
-
----
-
-> 修改 `config.toml` 后调用 `jeikcode_config(action="reload")` 或输入 `/reload` 生效，无需重启进程（热重载总览详见 `00`）。

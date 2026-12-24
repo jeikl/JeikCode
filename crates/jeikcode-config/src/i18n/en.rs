@@ -983,7 +983,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
 ".into(),
         Msg::GuideMenuDocUrl => "".into(),
         Msg::CmdGuideFallbackPrompt { question } => format!(
-            "Answer the user's JeikCode usage/config question. FIRST call the `jeikcode_config_guide` tool with the best-matching `topic` (overview, prompts, models, mcp, skills, thesaurus, tools, directories, project, updates, or all). THEN answer concisely in the user's language based only on that tool output. Do not invent settings, and do not promote third-party skill stores.\n\nUser question: {question}"
+            "Answer the user's JeikCode usage/config question. FIRST call the `jeikcode_config_guide` tool with the best-matching `topic` (overview, prompts, models, mcp, codeexplore, tools, project, updates, session, or all). THEN answer concisely in the user's language based only on that tool output. Do not invent settings, and do not promote third-party skill stores.\n\nUser question: {question}"
         ).into(),
         Msg::CmdGuideInstalling => "Preparing guide answer, please wait...".into(),
         Msg::CmdGuideAutoInstall => "Optional ask skill not installed — using built-in guide.".into(),

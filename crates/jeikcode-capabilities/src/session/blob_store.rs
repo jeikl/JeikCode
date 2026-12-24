@@ -32,14 +32,10 @@ pub const IMAGE_BLOB_REF_PREFIX: &str = "blob:";
 pub const MISSING_IMAGE_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-/// Private framing header for `zstd`-compressed blobs (avoids ambiguity with arbitrary binaries).
+/// Private framing header for legacy `zstd`-compressed blobs (kept for read compatibility).
 pub const BLOB_ZSTD_MAGIC: &[u8] = b"JEIKCODE-ZSTD-V1\0";
 pub const BLOB_ZSTD_HEADER_LEN: usize = BLOB_ZSTD_MAGIC.len() + 8;
 
-/// Compress blobs at or above 1 KiB when compression strictly reduces stored size.
-const BLOB_COMPRESS_THRESHOLD: usize = 1024;
-/// Compress hot delta payloads at or above 256 bytes using fast level 1.
-const DELTA_COMPRESS_THRESHOLD: usize = 256;
 /// Avoid write amplification on hot repeated blob reads by only refreshing `last_access_ms`
 /// when the stored timestamp is at least 60 seconds old.
 const ACCESS_TOUCH_DEBOUNCE_MS: i64 = 60_000;
@@ -132,26 +128,10 @@ pub fn is_valid_sha256(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn encode_framed(bytes: &[u8], threshold: usize, level: i32) -> Cow<'_, [u8]> {
-    if bytes.len() < threshold {
-        return Cow::Borrowed(bytes);
-    }
-    let Ok(compressed) = zstd::bulk::compress(bytes, level) else {
-        return Cow::Borrowed(bytes);
-    };
-    if compressed.len().saturating_add(BLOB_ZSTD_HEADER_LEN) >= bytes.len() {
-        return Cow::Borrowed(bytes);
-    }
-    let mut out = Vec::with_capacity(BLOB_ZSTD_HEADER_LEN + compressed.len());
-    out.extend_from_slice(BLOB_ZSTD_MAGIC);
-    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(&compressed);
-    Cow::Owned(out)
-}
-
-/// Compress a payload into the shared `JEIKCODE-ZSTD-V1\0` framing when beneficial.
+/// Store payloads uncompressed as plain raw bytes for direct readability without zstd tooling.
+/// Existing legacy `JEIKCODE-ZSTD-V1\0`-framed rows are still decoded by [`decompress_zstd_bytes`].
 pub fn compress_zstd_bytes(bytes: &[u8]) -> Vec<u8> {
-    encode_framed(bytes, DELTA_COMPRESS_THRESHOLD, 1).into_owned()
+    bytes.to_vec()
 }
 
 /// Decode a payload written by [`compress_zstd_bytes`] or raw uncompressed bytes.
@@ -383,12 +363,6 @@ impl GlobalBlobStore {
         let path = self.shard_path(&sha)?;
         let now = now_ms().max(0);
         let raw_bytes = bytes.len() as i64;
-        // Pre-encode outside `self.conn` so zstd compression never blocks other blob metadata ops.
-        let pre_encoded = if !path.exists() {
-            Some(encode_framed(bytes, BLOB_COMPRESS_THRESHOLD, 3))
-        } else {
-            None
-        };
         let mut wrote_new_file = false;
         {
             // Check physical existence and write inside `self.conn` so concurrent LRU/reconcile
@@ -398,15 +372,10 @@ impl GlobalBlobStore {
                 fs::metadata(&path)
                     .map(|m| m.len() as i64)
                     .unwrap_or(raw_bytes)
-            } else if let Some(encoded) = pre_encoded {
-                atomic_write_blob_file(&path, encoded.as_ref())?;
-                wrote_new_file = true;
-                encoded.len() as i64
             } else {
-                let encoded = encode_framed(bytes, BLOB_COMPRESS_THRESHOLD, 3);
-                atomic_write_blob_file(&path, encoded.as_ref())?;
+                atomic_write_blob_file(&path, bytes)?;
                 wrote_new_file = true;
-                encoded.len() as i64
+                raw_bytes
             };
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1351,8 +1320,8 @@ mod tests {
 
         let shard = dir.path().join("blobs").join(&id1[..2]).join(&id1);
         let raw_on_disk = fs::read(&shard).unwrap();
-        assert!(raw_on_disk.starts_with(BLOB_ZSTD_MAGIC));
-        assert!(raw_on_disk.len() < text.len());
+        assert!(!raw_on_disk.starts_with(BLOB_ZSTD_MAGIC));
+        assert_eq!(raw_on_disk, text.as_bytes());
 
         assert_eq!(store.get_bytes(&id1).unwrap().unwrap(), text.as_bytes());
         assert_eq!(
@@ -1360,6 +1329,30 @@ mod tests {
             text.as_bytes()[5..12].to_vec()
         );
         assert_eq!(store.size(&id1).unwrap(), Some(text.len() as u64));
+
+        // Legacy zstd-framed blobs must remain transparently readable.
+        let legacy_text = "legacy compressed blob payload\n".repeat(100);
+        let legacy_compressed = zstd::bulk::compress(legacy_text.as_bytes(), 1).unwrap();
+        let mut legacy_framed = Vec::with_capacity(BLOB_ZSTD_HEADER_LEN + legacy_compressed.len());
+        legacy_framed.extend_from_slice(BLOB_ZSTD_MAGIC);
+        legacy_framed.extend_from_slice(&(legacy_text.len() as u64).to_le_bytes());
+        legacy_framed.extend_from_slice(&legacy_compressed);
+        let legacy_sha = sha256_hex(legacy_text.as_bytes());
+        let legacy_path = dir
+            .path()
+            .join("blobs")
+            .join(&legacy_sha[..2])
+            .join(&legacy_sha);
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, &legacy_framed).unwrap();
+        assert_eq!(
+            store.get_bytes(&legacy_sha).unwrap().unwrap(),
+            legacy_text.as_bytes()
+        );
+        assert_eq!(
+            store.size(&legacy_sha).unwrap(),
+            Some(legacy_text.len() as u64)
+        );
 
         assert!(store.get_bytes("../escape").unwrap().is_none());
         assert!(store.size("not-a-sha").unwrap().is_none());

@@ -133,8 +133,8 @@ fn guide_prompt(question: &str) -> String {
     format!(
         "Answer the user's JeikCode usage/config question. FIRST call the \
          `jeikcode_config_guide` tool with the best-matching `topic` \
-         (overview, prompts, models, mcp, skills, thesaurus, tools, directories, \
-         project, updates, or all). THEN answer concisely in the user's language \
+         (overview, prompts, models, mcp, codeexplore, tools, \
+         project, updates, session, or all). THEN answer concisely in the user's language \
          based only on that tool output. Do not invent settings, and do not \
          promote third-party skill stores.\n\n\
          User question: {question}"

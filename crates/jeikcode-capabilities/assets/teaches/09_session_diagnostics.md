@@ -34,5 +34,4 @@
 ## 读取要点
 
 - 只读打开 SQLite（`{ readOnly: true }` / `?mode=ro`）；勿递归扫描 `data/blobs/00..ff/`。
-- `payload_blob` 以 `JEIKCODE-ZSTD-V1\0`（17 字节）开头时，跳过 `17 + 8` 字节（`uint64_le` 原始长度）后做 zstd 解压；否则直接读取原始字节。
 - `trace_spans` 按 `root_session_id`（或 `agent_run_id`）过滤，不是 `session_id`。

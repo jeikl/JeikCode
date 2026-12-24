@@ -1,47 +1,33 @@
-# 04 - Thesaurus and Code Retrieval Guide (Thesaurus)
+# 04 - CodeExplore and Thesaurus Guide
 
----
+## Initialization
 
-## 1. Configuration File Paths
+Run under an appropriate working directory:
 
-- **Workspace Project-Level**: `<workspace>/.jeikcode/thesaurus/*.txt` (Loaded with highest precedence)
-- **User Global-Level**: `~/.jeikcode/thesaurus/*.txt`
+- `jeikcode init`: Incremental index update.
+- `jeikcode init --force`: Force index rebuild.
 
----
+After initialization, the graph updates incrementally automatically; no need to run it frequently.
 
-## 2. Configuration Schema & Syntax
+## Unindexed Workspace Guidance
 
-Configure Chinese-to-English and synonym term mappings line by line:
+1. Use `read` to inspect the current workspace layout first.
+2. Scenario A, single standalone repo: Run `jeikcode init --force` directly, then retry `code_explore`.
+3. Scenario B, multi-repo directory: Do not index unrelated repositories together at the parent root; run `jeikcode init --force` inside each sub-repo instead. If the subdirectories belong to one tightly coupled project, run `jeikcode init --force` at the current root.
+4. Scenario C, system-wide directories such as `/`, `/root`, or `~`: Do not call `code_explore`; use `read`, `glob`, or `grep`.
 
-```text
-# Comments start with #
-Chinese_word1, Chinese_word2 = en_word1, en_word2
-```
+## Retrieval Accuracy & Thesaurus
 
-- **Separators**: `=` or `<=>` separates bidirectional mappings.
-- **Synonym Separators**: `,`, `，`, `|`, `/`.
-- Supports 1:1, 1:N, and N:M term mappings.
+When domain Chinese terms do not match English code symbols automatically, add thesaurus mappings to improve `code_explore` recall; saving `*.txt` hot-reloads for the next search:
 
-### Configuration Example
+- Project: `<workspace>/.jeikcode/thesaurus/*.txt`, loaded first
+- Global: `~/.jeikcode/thesaurus/*.txt`
+
+### Example
+
 Create `.jeikcode/thesaurus/biz.txt`:
+
 ```text
 风控, 反欺诈, 黑名单 = risk_control, anti_fraud, blacklist
 积分商城, 积分兑换 = points_mall, point_exchange
 ```
-
-### Built-in Thesaurus Reference
-| File Name | Domain | Example |
-| :--- | :--- | :--- |
-| `admin_system.txt` | Admin Console / RBAC Permissions | 权限, 鉴权 = permission, auth, rbac |
-| `agent_core.txt` | Agent Core Concepts | 提示词, 工具调用 = prompt, tool_call |
-| `ai_agent.txt` | LLM Interaction & Agent Runtime | 流式输出, 记忆 = stream, memory |
-| `computer_science.txt` | Computer Systems & Core Algorithms | 事务, 锁, 队列 = transaction, lock, queue |
-| `ailaierp.txt` | ERP & Retail Systems | 订单, 提成 = order, commission |
-| `fullstack_dev.txt` | Fullstack Web Architecture | 控制器, 路由, 拦截器 = controller, route, interceptor |
-| `medical.txt` | Healthcare & EMR | 患者, 病历, 处方 = patient, emr, prescription |
-| `robotics.txt` | Robotics & Control | 位姿, 机械臂 = pose, manipulator |
-| `web_http.txt` | HTTP Protocol & Networking | 鉴权头, 状态码 = authorization, status_code |
-
----
-
-> Saving `*.txt` thesaurus files triggers automatic mtime-based hot-reloading for the next search (see `00`).

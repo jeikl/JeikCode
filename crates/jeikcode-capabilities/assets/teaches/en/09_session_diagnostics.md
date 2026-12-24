@@ -34,5 +34,4 @@ Shard lookup: `jeikcode storage inspect <session_id_or_keyword>`
 ## Read Notes
 
 - Open SQLite read-only (`{ readOnly: true }` / `?mode=ro`); never recursively scan `data/blobs/00..ff/`.
-- When `payload_blob` starts with `JEIKCODE-ZSTD-V1\0` (17 bytes), skip `17 + 8` bytes (`uint64_le` raw length) and zstd-decompress the remainder; otherwise read raw bytes directly.
 - `trace_spans` filters by `root_session_id` (or `agent_run_id`), not `session_id`.

@@ -232,7 +232,7 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
         content: include_str!(
             "../../jeikcode-capabilities/assets/teaches/04_thesaurus_and_retrieval.md"
         ),
-        description: "词林检索相关性指南 (teaches/04_thesaurus_and_retrieval.md)",
+        description: "CodeExplore 代码图谱与词林指南 (teaches/04_thesaurus_and_retrieval.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/05_tools_and_timeouts.md",
@@ -240,13 +240,6 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
             "../../jeikcode-capabilities/assets/teaches/05_tools_and_timeouts.md"
         ),
         description: "工具超时与策略指南 (teaches/05_tools_and_timeouts.md)",
-    },
-    BundledFileEntry {
-        relative_path: "teaches/06_directories_and_system.md",
-        content: include_str!(
-            "../../jeikcode-capabilities/assets/teaches/06_directories_and_system.md"
-        ),
-        description: "系统目录与文件全景指南 (teaches/06_directories_and_system.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/07_project_constraints_and_rules.md",
@@ -298,7 +291,8 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
         content: include_str!(
             "../../jeikcode-capabilities/assets/teaches/en/04_thesaurus_and_retrieval.md"
         ),
-        description: "英文词林检索指南 (teaches/en/04_thesaurus_and_retrieval.md)",
+        description:
+            "英文 CodeExplore 代码图谱与词林指南 (teaches/en/04_thesaurus_and_retrieval.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/en/05_tools_and_timeouts.md",
@@ -306,13 +300,6 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
             "../../jeikcode-capabilities/assets/teaches/en/05_tools_and_timeouts.md"
         ),
         description: "英文工具超时与策略指南 (teaches/en/05_tools_and_timeouts.md)",
-    },
-    BundledFileEntry {
-        relative_path: "teaches/en/06_directories_and_system.md",
-        content: include_str!(
-            "../../jeikcode-capabilities/assets/teaches/en/06_directories_and_system.md"
-        ),
-        description: "英文系统目录与文件指南 (teaches/en/06_directories_and_system.md)",
     },
     BundledFileEntry {
         relative_path: "teaches/en/07_project_constraints_and_rules.md",
@@ -433,9 +420,8 @@ pub fn localized_asset_description(relative_path: &str, zh_fallback: &str) -> St
         "teaches/01_prompts_and_context.md" => "Prompts and context guide",
         "teaches/02_models_and_providers.md" => "Models and providers guide",
         "teaches/03_mcp_and_skills.md" => "MCP and skills guide",
-        "teaches/04_thesaurus_and_retrieval.md" => "Thesaurus and retrieval guide",
+        "teaches/04_thesaurus_and_retrieval.md" => "CodeExplore and thesaurus guide",
         "teaches/05_tools_and_timeouts.md" => "Tools and timeouts guide",
-        "teaches/06_directories_and_system.md" => "Directories and system guide",
         "teaches/07_project_constraints_and_rules.md" => "Project rules guide",
         "teaches/08_updates_and_releases.md" => "Updates and releases guide",
         "teaches/09_session_diagnostics.md" => "Session diagnostics guide",
@@ -443,9 +429,8 @@ pub fn localized_asset_description(relative_path: &str, zh_fallback: &str) -> St
         "teaches/en/01_prompts_and_context.md" => "English prompts and context guide",
         "teaches/en/02_models_and_providers.md" => "English models and providers guide",
         "teaches/en/03_mcp_and_skills.md" => "English MCP and skills guide",
-        "teaches/en/04_thesaurus_and_retrieval.md" => "English thesaurus and retrieval guide",
+        "teaches/en/04_thesaurus_and_retrieval.md" => "English CodeExplore and thesaurus guide",
         "teaches/en/05_tools_and_timeouts.md" => "English tools and timeouts guide",
-        "teaches/en/06_directories_and_system.md" => "English directories and system guide",
         "teaches/en/07_project_constraints_and_rules.md" => "English project rules guide",
         "teaches/en/08_updates_and_releases.md" => "English updates and releases guide",
         "teaches/en/09_session_diagnostics.md" => "English session diagnostics guide",
@@ -1640,7 +1625,6 @@ max_rounds = 230
             "teaches/en/03_mcp_and_skills.md",
             "teaches/en/04_thesaurus_and_retrieval.md",
             "teaches/en/05_tools_and_timeouts.md",
-            "teaches/en/06_directories_and_system.md",
             "teaches/en/07_project_constraints_and_rules.md",
             "teaches/en/08_updates_and_releases.md",
             "teaches/en/09_session_diagnostics.md",

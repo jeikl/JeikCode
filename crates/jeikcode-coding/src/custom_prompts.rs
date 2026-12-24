@@ -109,8 +109,13 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 ## Configuration & Rules
 ### Paths
 - User home: `{user_home}` (`~` expands here in built-in tools).
-- JeikCode data directory: `{jeikcode_data_dir}`{data_dir_suffix}. Stores config, session data, and logs.
+- JeikCode data directory: `{jeikcode_data_dir}`{data_dir_suffix}. Before inspecting the data directory, call `jeikcode_config(action=\"guide\", topic=...)` for guidance instead of blind `grep` sweeps.
 - Project working directory: `{working_dir}` (project config under `./` or `./.jeikcode/`).
+
+### Configuration Read Boundary
+Read config files proactively only when explicitly asked to configure or troubleshoot issues:
+- By default, answer questions about visible tools, MCP, Skills, rules, or conversation history directly from context.
+- Only when explicitly asked to inspect or change config, query session records, or troubleshoot JeikCode issues or logs, call `jeikcode_config` first, then look up only what you need. Session history is stored in SQLite rather than plain text, so it cannot be grepped directly—read the guide first.
 
 ### Rule Sources & Precedence
 - `<project_instructions>`: project rules (`AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`); when editing project rules, update only `./AGENTS.md`.
@@ -119,10 +124,6 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 - `prompts/`, `preferences/`, and project `AGENTS.md` apply on the next turn; `config.toml`, `mcp.json`, and `skills` require reload.
 - Non-conflicting rules stack; on conflict: `project_instructions >> memory > user_preferences > system_rules`.
 - When a rule governs normative work directed at others (e.g. opinions on others' work, requests, code review, coding standards, or PR review), apply only the public `project_instructions` rules; do not include personal preferences from `user_preferences`, `memory`, etc. In all other cases, determine each rule's effective scope by whether the work conflicts.
-
-### Configuration Read Boundary
-- Answer questions about visible tools, MCP, Skills, rules, or conversation history directly from context without reading config files.
-- Call `jeikcode_config` only when explicitly asked to inspect or change config, query session records (`topic=\"session\"`), or troubleshoot JeikCode logs.
 
 ## Tool Invocation
 - Precedence when multiple options apply: `Skills > MCP > Built-in Tools > Custom Scripts`.
@@ -2330,7 +2331,9 @@ mod tests {
         assert!(env.contains(
             "opinions on others' work, requests, code review, coding standards, or PR review"
         ));
-        assert!(env.contains("topic=\"session\""));
+        assert!(env.contains("jeikcode_config"));
+        assert!(env.contains("SQLite"));
+        assert!(!env.contains("topic=\"session\""));
         assert!(env.contains("- Hardware: "));
         assert!(env.contains("Project working directory: `E:/code/jeikcode` ("));
         assert!(!env.contains("locate executables with"));
