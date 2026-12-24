@@ -1425,6 +1425,15 @@ pub(crate) fn delete_catalog_project_in_root(
         )?;
         for sid in store.list_bucket_session_ids(project_bucket)? {
             store.delete_session_hard(&sid)?;
+            let tpath = jeikcode_capabilities::session::default_telemetry_db_path_for(
+                &sessions_root.join(project_bucket),
+            );
+            if tpath.exists() {
+                if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_shared(tpath) {
+                    db.delete_session(&sid);
+                }
+            }
+            jeikcode_capabilities::tools::purge_todo_board(&sid);
         }
     }
     let bucket_dir = sessions_root.join(project_bucket);
@@ -1534,12 +1543,17 @@ pub(crate) fn delete_catalog_session_in_root(
     validate_project_bucket(project_bucket)?;
     let manager = SessionManager::with_root(sessions_root.join(project_bucket));
     let lease = manager.acquire_lease(id)?;
-    let mut found = false;
-    for spec in jeikcode_capabilities::session::SESSION_SIDECAR_SPECS {
-        if spec.delete_on_session_delete {
-            let ext = spec.suffix.trim_start_matches('.');
-            let target = manager.root().join(format!("{id}.{ext}"));
-            found |= target.try_exists()?;
+    let mut found = {
+        use jeikcode_capabilities::session::SessionRepo as _;
+        manager.has_existing_session(id)
+    };
+    if !found {
+        for spec in jeikcode_capabilities::session::SESSION_SIDECAR_SPECS {
+            if spec.delete_on_session_delete {
+                let ext = spec.suffix.trim_start_matches('.');
+                let target = manager.root().join(format!("{id}.{ext}"));
+                found |= target.try_exists()?;
+            }
         }
     }
     if !found {

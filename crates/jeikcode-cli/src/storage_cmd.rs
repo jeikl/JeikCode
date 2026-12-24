@@ -214,10 +214,12 @@ fn scenario_entries() -> Vec<ScenarioEntry> {
             scenario: "Find session from screenshot or historical message quote",
             file: "data/shards/sessions-00..XX.db + data/catalog.db",
             table: "timeline_fts + timeline_items (+ catalog.sessions)",
-            filter_key: "content_text | reasoning_text | tool_args_idx | tool_output_idx",
+            filter_key: "content_text | reasoning_text | tool_args_idx",
             columns: "session_id, seq, turn_id, role, created_at_ms, substr(content_text, 1, 160)",
             notes: "Quote >=3-char phrase in `timeline_fts MATCH '\"phrase\"'` (trigram); use \
-                    LIKE for <3 chars. Group hits by `session_id`, enrich via `catalog.db`, and \
+                    LIKE for <3 chars. Live `display_log` sync leaves `tool_output_idx` NULL and \
+                    indexes only the first tool call; read `session_docs('display_log')` for full \
+                    tool calls/outputs. Group hits by `session_id`, enrich via `catalog.db`, and \
                     return a JSON array of session outline objects when multiple sessions match.",
         },
         ScenarioEntry {

@@ -135,7 +135,7 @@ export function StorageEngineCard({ onStorageChanged }: StorageEngineCardProps) 
               {t('storage.btnMigrate')}
             </button>
           )}
-          {isSqlite && status.archive_file && (
+          {isSqlite && (
             <>
               <button
                 type="button"
@@ -146,15 +146,17 @@ export function StorageEngineCard({ onStorageChanged }: StorageEngineCardProps) 
                 <RotateCcw size={13} strokeWidth={2} aria-hidden="true" />
                 <span>{t('storage.btnRollback')}</span>
               </button>
-              <button
-                type="button"
-                class="btn btn-secondary"
-                disabled={busy}
-                onClick={handleCleanArchive}
-              >
-                <Trash2 size={13} strokeWidth={2} aria-hidden="true" />
-                <span>{t('storage.btnCleanArchive')}</span>
-              </button>
+              {status.archive_file && (
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  disabled={busy}
+                  onClick={handleCleanArchive}
+                >
+                  <Trash2 size={13} strokeWidth={2} aria-hidden="true" />
+                  <span>{t('storage.btnCleanArchive')}</span>
+                </button>
+              )}
             </>
           )}
         </div>

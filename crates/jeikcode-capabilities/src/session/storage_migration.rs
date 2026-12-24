@@ -29,14 +29,9 @@ use super::sqlite_repo::{
     NewTimelineItem, NewTimelinePart, SqliteSessionStore, SqliteSessionSummary,
 };
 
-const ARCHIVE_DIRS: &[&str] = &[
-    "sessions",
-    "session-inputs",
-    "session-partials",
-    "state/queues",
-    "session-compat",
-    "eval",
-];
+// Keep `state/queues` and `session-compat` out of `ARCHIVE_DIRS`: both are still active
+// disk paths in SQLite mode (offline queued steers and provider compat cache).
+const ARCHIVE_DIRS: &[&str] = &["sessions", "session-inputs", "session-partials", "eval"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageMigrationPref {
@@ -346,7 +341,32 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging)?;
 
-    set_progress("scan", 10, "Scanning legacy sessions", true, None);
+    set_progress(
+        "scan",
+        10,
+        "Migrating telemetry and media bundles",
+        true,
+        None,
+    );
+    // Run Stage 4B synchronously before archiving/deleting `sessions/` and `eval/` so telemetry,
+    // model switches, tool metrics, traces, and eval bundles are never stranded inside `.tar.zst`.
+    for _ in 0..64 {
+        let report = super::legacy_migrate::run_legacy_data_migration(home);
+        let progressed = report.provider_activity_rows > 0
+            || report.telemetry_kv_migrated > 0
+            || report.tool_metrics_migrated > 0
+            || report.model_switches_migrated > 0
+            || report.trace_sessions_migrated > 0
+            || report.eval_bundles_migrated > 0
+            || report.snapshots_dehydrated > 0
+            || report.displays_dehydrated > 0
+            || report.inputs_dehydrated > 0;
+        if !report.has_more_images || !progressed {
+            break;
+        }
+    }
+
+    set_progress("scan", 20, "Scanning legacy sessions", true, None);
     let shard_count = parse_requested_shard_count().unwrap_or(DEFAULT_SHARD_COUNT);
     let engine = std::sync::Arc::new(ShardedSqliteEngine::open(&staging, Some(shard_count))?);
     let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
@@ -412,7 +432,7 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                     meta.approval_mode.as_deref(),
                 )?;
                 if let Ok(snap) = mgr.load_snapshot(&sid) {
-                    let _ = store.save_context_snapshot(&sid, &snap);
+                    store.save_context_snapshot(&sid, &snap)?;
                 }
                 let mut wrote_presentation = false;
                 for (suffix, doc_kind) in [
@@ -430,34 +450,47 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                     (".pending_permission.json", "pending_permission"),
                 ] {
                     let sidecar = bpath.join(format!("{sid}{suffix}"));
-                    if let Ok(bytes) = fs::read(&sidecar) {
-                        if store.save_session_doc(&sid, doc_kind, &bytes).is_ok()
-                            && doc_kind == "presentation"
-                        {
-                            wrote_presentation = true;
+                    match fs::read(&sidecar) {
+                        Ok(bytes) => {
+                            store.save_session_doc(&sid, doc_kind, &bytes)?;
+                            if doc_kind == "presentation" {
+                                wrote_presentation = true;
+                            }
                         }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
                     }
                 }
                 if !wrote_presentation {
-                    if let Ok(empty_pres) =
+                    let empty_pres =
                         serde_json::to_vec(&super::presentation::PresentationFile::default())
-                    {
-                        let _ = store.save_session_doc(&sid, "presentation", &empty_pres);
-                    }
+                            .map_err(io::Error::other)?;
+                    store.save_session_doc(&sid, "presentation", &empty_pres)?;
                 }
                 let display_path = bpath.join(format!("{sid}.display.jsonl"));
-                if let Ok(raw_display) = fs::read(&display_path) {
-                    let (stored_display, changed) =
-                        dehydrate_display_bytes_for_migration(&blobs, &sid, &raw_display);
-                    let _ = store.save_session_doc(&sid, "display_log", &stored_display);
-                    if !changed {
-                        let idx_path = bpath.join(format!("{sid}.display.idx.jsonl"));
-                        if let Ok(idx_bytes) = fs::read(&idx_path) {
-                            let _ = store.save_session_doc(&sid, "display_index", &idx_bytes);
+                match fs::read(&display_path) {
+                    Ok(raw_display) => {
+                        let (stored_display, changed) =
+                            dehydrate_display_bytes_for_migration(&blobs, &sid, &raw_display);
+                        store.save_session_doc(&sid, "display_log", &stored_display)?;
+                        if !changed {
+                            let idx_path = bpath.join(format!("{sid}.display.idx.jsonl"));
+                            match fs::read(&idx_path) {
+                                Ok(idx_bytes) => {
+                                    store.save_session_doc(&sid, "display_index", &idx_bytes)?;
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                                Err(err) => return Err(err),
+                            }
                         }
                     }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
                 }
                 import_display_rows(&store, &mgr, &sid)?;
+                // `append_timeline_item` asynchronously increments `sessions.message_count`;
+                // overwrite with the authoritative pre-migration count queued strictly after it.
+                store.set_catalog_message_count(&sid, u64::from(meta.message_count))?;
                 imported_sessions = imported_sessions.saturating_add(1);
             }
         }
@@ -478,10 +511,18 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                 if validate_session_id(sid).is_err() {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(entry.path()) {
-                    if !bytes.is_empty() {
-                        let _ = store.save_session_doc(sid, doc_kind, &bytes);
+                match fs::read(entry.path()) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let stored = if doc_kind == "inputs" {
+                            dehydrate_inputs_bytes_for_migration(&blobs, sid, &bytes)
+                        } else {
+                            bytes
+                        };
+                        store.save_session_doc(sid, doc_kind, &stored)?;
                     }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -494,8 +535,10 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
         ("git-poll-state.json", "git_poll", "state"),
         ("mcp_trust.json", "mcp_trust", "trust"),
     ] {
-        if let Ok(text) = fs::read_to_string(home.join(rel)) {
-            let _ = engine.kv_set(ns, key, &text);
+        match fs::read_to_string(home.join(rel)) {
+            Ok(text) => engine.kv_set(ns, key, &text)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
 
@@ -557,6 +600,145 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     mark_reset_client_cache();
     set_progress("done", 100, "Migration complete", false, None);
     Ok(marker)
+}
+
+fn dehydrate_inputs_bytes_for_migration(blobs: &GlobalBlobStore, sid: &str, raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(mut row) = serde_json::from_slice::<super::inputs::SessionInput>(line) {
+            let has_inline = row
+                .images
+                .iter()
+                .any(|img| !img.data.is_empty() && !img.data.starts_with(IMAGE_BLOB_REF_PREFIX));
+            if has_inline {
+                blobs.dehydrate_image_contents(&mut row.images);
+                blobs.record_image_refs_from_contents("session", sid, &row.images);
+                if let Ok(encoded) = serde_json::to_vec(&row) {
+                    out.extend_from_slice(&encoded);
+                    out.push(b'\n');
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn hydrate_display_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(mut rec) = serde_json::from_slice::<super::display::DisplayRecord>(line) {
+            if rec
+                .images
+                .iter()
+                .any(|img| img.data.starts_with(IMAGE_BLOB_REF_PREFIX))
+            {
+                blobs.hydrate_display_images(&mut rec.images);
+                if let Ok(encoded) = serde_json::to_vec(&rec) {
+                    out.extend_from_slice(&encoded);
+                    out.push(b'\n');
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn hydrate_inputs_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(mut row) = serde_json::from_slice::<super::inputs::SessionInput>(line) {
+            if row
+                .images
+                .iter()
+                .any(|img| img.data.starts_with(IMAGE_BLOB_REF_PREFIX))
+            {
+                blobs.hydrate_image_contents(&mut row.images);
+                if let Ok(encoded) = serde_json::to_vec(&row) {
+                    out.extend_from_slice(&encoded);
+                    out.push(b'\n');
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn hydrate_images_sidecar_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return raw.to_vec();
+    };
+    let mut changed = false;
+    if let Some(sets) = val.get_mut("sets").and_then(|v| v.as_array_mut()) {
+        for set in sets {
+            if let Some(imgs) = set.as_array_mut() {
+                for img in imgs {
+                    let Some(obj) = img.as_object_mut() else {
+                        continue;
+                    };
+                    let Some(data) = obj.get("data").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if data.starts_with(IMAGE_BLOB_REF_PREFIX) {
+                        match blobs.hydrate_image_data(data) {
+                            Some(encoded) => {
+                                obj.insert("data".into(), serde_json::Value::String(encoded));
+                            }
+                            None => {
+                                obj.insert(
+                                    "data".into(),
+                                    serde_json::Value::String(
+                                        super::blob_store::MISSING_IMAGE_PNG_BASE64.to_string(),
+                                    ),
+                                );
+                                obj.insert("missing".into(), serde_json::Value::Bool(true));
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        serde_json::to_vec(&val).unwrap_or_else(|_| raw.to_vec())
+    } else {
+        raw.to_vec()
+    }
+}
+
+fn hydrate_snapshot_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) -> Vec<u8> {
+    let Ok(mut snap) = serde_json::from_slice::<jeikcode_kernel::message::SessionSnapshot>(raw)
+    else {
+        return raw.to_vec();
+    };
+    let has_blob = snap.messages.iter().any(|m| {
+        m.images
+            .iter()
+            .any(|img| img.data.starts_with(IMAGE_BLOB_REF_PREFIX))
+    });
+    if !has_blob {
+        return raw.to_vec();
+    }
+    blobs.hydrate_messages_images(&mut snap.messages);
+    serde_json::to_vec(&snap).unwrap_or_else(|_| raw.to_vec())
 }
 
 fn dehydrate_display_bytes_for_migration(
@@ -695,6 +877,7 @@ pub(crate) fn backfill_residual_v2_to_v3(home: &Path) -> io::Result<()> {
                                 let (stored, _) =
                                     dehydrate_display_bytes_for_migration(&blobs, sid, &bytes);
                                 store.save_session_doc(sid, doc_kind, &stored)?;
+                                let _ = store.index_display_jsonl_into_timeline(sid, &stored, true);
                                 continue;
                             }
                             store.save_session_doc(sid, doc_kind, &bytes)?;
@@ -839,7 +1022,10 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
         }
     }
 
-    // Export every active SQLite session losslessly over the extracted archive baseline.
+    // Export every active SQLite session losslessly over the extracted archive baseline,
+    // re-hydrating `blob:<sha256>` refs so even a binary downgrade to v7.7.0 remains readable.
+    let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
+    let mut exported_sids = std::collections::HashSet::new();
     for (bucket, meta_json) in store.list_all_catalog_metas()? {
         let Ok(meta) = serde_json::from_str::<SessionMeta>(&meta_json) else {
             continue;
@@ -848,6 +1034,7 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             continue;
         }
         let sid = meta.id.as_str();
+        exported_sids.insert(sid.to_string());
         let bucket_dir = sessions_staging.join(&bucket);
         fs::create_dir_all(&bucket_dir)?;
         write_atomic(
@@ -862,6 +1049,7 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             }
             None => remove_if_exists(&bucket_dir.join(format!("{sid}.snapshot")))?,
         }
+        let mut display_log_hydrated = false;
         for (doc_kind, suffix) in [
             ("presentation", ".ui.json"),
             ("transcript", ".jsonl"),
@@ -879,8 +1067,26 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             ("pending_permission", ".pending_permission.json"),
         ] {
             let dst = bucket_dir.join(format!("{sid}{suffix}"));
+            if doc_kind == "display_index" && display_log_hydrated {
+                remove_if_exists(&dst)?;
+                continue;
+            }
             match store.load_session_doc(sid, doc_kind)? {
-                Some(bytes) => write_atomic(&dst, &bytes)?,
+                Some(bytes) => {
+                    let out = match doc_kind {
+                        "display_log" => {
+                            let hydrated = hydrate_display_bytes_for_export(&blobs, &bytes);
+                            if hydrated != bytes {
+                                display_log_hydrated = true;
+                            }
+                            hydrated
+                        }
+                        "images" => hydrate_images_sidecar_bytes_for_export(&blobs, &bytes),
+                        "snapshot_inflight" => hydrate_snapshot_bytes_for_export(&blobs, &bytes),
+                        _ => bytes,
+                    };
+                    write_atomic(&dst, &out)?;
+                }
                 None => remove_if_exists(&dst)?,
             }
         }
@@ -895,9 +1101,41 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    write_atomic(&dst, &bytes)?;
+                    let out = if doc_kind == "inputs" {
+                        hydrate_inputs_bytes_for_export(&blobs, &bytes)
+                    } else {
+                        bytes
+                    };
+                    write_atomic(&dst, &out)?;
                 }
                 None => remove_if_exists(&dst)?,
+            }
+        }
+    }
+    // Also export orphan `inputs`/`partial`/`partial_archived` docs for unsaved draft sessions.
+    for (doc_kind, dir_rel, suffix) in [
+        ("inputs", "session-inputs", ".jsonl"),
+        ("partial", "session-partials", ".partial.json"),
+        ("partial_archived", "session-partials", ".interrupted.json"),
+    ] {
+        for sid in store.list_doc_session_ids(doc_kind)? {
+            if exported_sids.contains(&sid)
+                || deleted_ids.contains(&sid)
+                || validate_session_id(&sid).is_err()
+            {
+                continue;
+            }
+            if let Some(bytes) = store.load_session_doc(&sid, doc_kind)? {
+                let dst = staging.join(dir_rel).join(format!("{sid}{suffix}"));
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let out = if doc_kind == "inputs" {
+                    hydrate_inputs_bytes_for_export(&blobs, &bytes)
+                } else {
+                    bytes
+                };
+                write_atomic(&dst, &out)?;
             }
         }
     }

@@ -1113,6 +1113,56 @@ impl SqliteSessionStore {
         })
     }
 
+    pub fn list_all_active_session_ids(&self) -> io::Result<std::collections::HashSet<String>> {
+        self.engine.catalog.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id FROM sessions WHERE deleted_at_ms IS NULL")
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+                .map_err(io_err)?;
+            Ok(out)
+        })
+    }
+
+    pub fn list_doc_session_ids(&self, doc_kind: &str) -> io::Result<Vec<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for idx in 0..self.engine.shard_count() {
+            let chunk: Vec<String> = self.engine.shards[idx].with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT DISTINCT session_id FROM session_docs WHERE doc_kind = ?1")
+                    .map_err(io_err)?;
+                let out = stmt
+                    .query_map(params![doc_kind], |row| row.get::<_, String>(0))
+                    .map_err(io_err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(io_err)?;
+                Ok(out)
+            })?;
+            ids.extend(chunk);
+        }
+        Ok(ids.into_iter().collect())
+    }
+
+    pub fn set_catalog_message_count(
+        &self,
+        session_id: &str,
+        message_count: u64,
+    ) -> io::Result<()> {
+        let sid = session_id.to_string();
+        let count = message_count as i64;
+        self.engine.catalog.write_immediate(move |tx| {
+            tx.execute(
+                "UPDATE sessions SET message_count = ?2 WHERE id = ?1",
+                params![sid, count],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
     pub fn list_bucket_session_ids(&self, project_bucket: &str) -> io::Result<Vec<String>> {
         self.engine.catalog.with_reader(|conn| {
             let mut stmt = conn

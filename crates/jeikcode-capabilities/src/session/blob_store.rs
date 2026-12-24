@@ -442,10 +442,11 @@ impl GlobalBlobStore {
                 let blobs_dir = self.root.clone();
                 let prune_job = move || {
                     if let Ok(store) = GlobalBlobStore::open_shared(blobs_dir) {
-                        let _ = store.prune_lru(
+                        let _ = store.prune_lru_with_grace(
                             DEFAULT_BLOBS_MAX_BYTES,
                             DEFAULT_BLOBS_MAX_FILES,
                             DEFAULT_BLOBS_MAX_AGE_MS,
+                            DEFAULT_BLOB_UNPIN_GRACE_MS,
                         );
                     }
                 };

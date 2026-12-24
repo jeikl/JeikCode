@@ -33100,23 +33100,59 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let _ = jeikcode_capabilities::tools::artifact_watchdog::ArtifactWatchdog::global();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        let _ = spawn_blocking_isolated(|| {
-            let data_dir = Config::config_dir().join("data");
-            if data_dir.join("blobs").join("meta.db").exists() {
-                if let Ok(blobs) = jeikcode_capabilities::session::GlobalBlobStore::open_default() {
-                    let _ = blobs.prune_lru_if_due(
-                        jeikcode_capabilities::session::DEFAULT_BLOBS_PRUNE_INTERVAL_MS,
-                    );
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let _ = spawn_blocking_isolated(|| {
+                let home = Config::config_dir();
+                let data_dir = home.join("data");
+                let active_ids =
+                    if jeikcode_capabilities::session::active_storage_engine_mode(&home)
+                        == jeikcode_capabilities::session::StorageEngineMode::Sqlite
+                        && data_dir.join("catalog.db").exists()
+                    {
+                        if let Ok(engine) =
+                            jeikcode_capabilities::session::ShardedSqliteEngine::open_shared(
+                                &data_dir,
+                            )
+                        {
+                            for (wal_path, wal_bytes) in engine.wal_size_warnings() {
+                                tracing::warn!(
+                                    target: "jeikcode::sqlite_engine",
+                                    path = %wal_path.display(),
+                                    wal_bytes,
+                                    "SQLite WAL file exceeded warning threshold"
+                                );
+                            }
+                            let _ = engine.incremental_vacuum_all(500);
+                        }
+                        jeikcode_capabilities::session::SqliteSessionStore::open_shared(&data_dir)
+                            .ok()
+                            .and_then(|s| s.list_all_active_session_ids().ok())
+                    } else {
+                        None
+                    };
+                if data_dir.join("blobs").join("meta.db").exists() {
+                    if let Ok(blobs) =
+                        jeikcode_capabilities::session::GlobalBlobStore::open_default()
+                    {
+                        let _ = blobs.reconcile_orphans_and_dangling_refs(active_ids.as_ref());
+                        let _ = blobs.prune_lru_if_due(
+                            jeikcode_capabilities::session::DEFAULT_BLOBS_PRUNE_INTERVAL_MS,
+                        );
+                    }
                 }
-            }
-            if data_dir.join("telemetry.db").exists() {
-                if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
-                    let _ = db
-                        .prune_older_than(jeikcode_capabilities::session::DEFAULT_TELEMETRY_TTL_MS);
+                if data_dir.join("telemetry.db").exists() {
+                    if let Ok(db) = jeikcode_capabilities::session::TelemetryDb::open_default() {
+                        let _ = db.prune_older_than(
+                            jeikcode_capabilities::session::DEFAULT_TELEMETRY_TTL_MS,
+                        );
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
+        }
     });
     crate::session_host::spawn_tasks_changed_bridge();
 

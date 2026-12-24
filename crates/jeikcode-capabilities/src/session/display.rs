@@ -531,34 +531,6 @@ fn hydrate_record_images(root: &std::path::Path, record: &mut DisplayRecord) {
     let _ = (root, record);
 }
 
-fn index_rows_for_records(records: &[DisplayRecord]) -> Vec<DisplayIndexRow> {
-    let mut offset = 0u64;
-    records
-        .iter()
-        .map(|record| {
-            let line_len = serde_json::to_vec(record)
-                .map(|line| line.len())
-                .unwrap_or(0) as u64;
-            let row = DisplayIndexRow {
-                seq: record.seq,
-                offset,
-                role: record.role.clone(),
-                turn_id: record.turn_id,
-                id: record.id.clone(),
-                synthetic: record.synthetic,
-                has_system_event: record.system_event.is_some(),
-                content: if record.role.eq_ignore_ascii_case("user") {
-                    record.content.clone()
-                } else {
-                    String::new()
-                },
-            };
-            offset = offset.saturating_add(line_len).saturating_add(1);
-            row
-        })
-        .collect()
-}
-
 fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
     let mut offset = 0u64;
     let mut rows = Vec::new();
@@ -1439,10 +1411,41 @@ impl SessionManager {
             return Ok(Some((meta, rows)));
         }
         let _ = self.with_display_lock(id, || self.ensure_v5_display_unlocked(id));
-        let Some((meta, records)) = self.read_display(id)? else {
+        let Some(meta) = self.read_display_meta(id)? else {
             return Ok(None);
         };
-        let rows = index_rows_for_records(&records);
+        // Compute byte offsets against the raw dehydrated `display_log` bytes (never hydrated
+        // inline base64), so tail-offset reads stay aligned for sessions containing images.
+        let path = self.display_path(id)?;
+        let raw_bytes = match self.read_bytes_bounded(&path, "display log", MAX_DISPLAY_READ_BYTES)
+        {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut rows = Vec::new();
+        let mut offset = 0u64;
+        for line in raw_bytes.split(|byte| *byte == b'\n') {
+            if !line.is_empty() {
+                if let Ok(record) = serde_json::from_slice::<DisplayRecord>(line) {
+                    rows.push(DisplayIndexRow {
+                        seq: record.seq,
+                        offset,
+                        role: record.role.clone(),
+                        turn_id: record.turn_id,
+                        id: record.id.clone(),
+                        synthetic: record.synthetic,
+                        has_system_event: record.system_event.is_some(),
+                        content: if record.role.eq_ignore_ascii_case("user") {
+                            record.content
+                        } else {
+                            String::new()
+                        },
+                    });
+                }
+            }
+            offset = offset.saturating_add(line.len() as u64).saturating_add(1);
+        }
         if self.write_display_index(id, &rows).is_err() {
             return Ok(None);
         }
