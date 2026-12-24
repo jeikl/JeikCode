@@ -1113,20 +1113,6 @@ impl SqliteSessionStore {
         })
     }
 
-    pub fn list_all_active_session_ids(&self) -> io::Result<std::collections::HashSet<String>> {
-        self.engine.catalog.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT id FROM sessions WHERE deleted_at_ms IS NULL")
-                .map_err(io_err)?;
-            let out = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(io_err)?
-                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
-                .map_err(io_err)?;
-            Ok(out)
-        })
-    }
-
     pub fn list_doc_session_ids(&self, doc_kind: &str) -> io::Result<Vec<String>> {
         let mut ids = std::collections::BTreeSet::new();
         for idx in 0..self.engine.shard_count() {

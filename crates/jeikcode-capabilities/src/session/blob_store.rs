@@ -1057,6 +1057,75 @@ impl GlobalBlobStore {
         Ok((removed, freed))
     }
 
+    /// Release `blob_refs` strictly for sessions explicitly marked deleted in `catalog.db`,
+    /// avoiding any race with brand-new in-flight sessions or unsaved drafts lacking a catalog row.
+    pub fn release_deleted_session_refs(
+        &self,
+        deleted_session_ids: &std::collections::HashSet<String>,
+    ) -> io::Result<usize> {
+        if deleted_session_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms().max(0);
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let owned_refs: Vec<(String, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT sha256, owner_kind, owner_id FROM blob_refs
+                     WHERE owner_kind IN ('session', 'eval_delta')",
+                )
+                .map_err(io_err_from_sqlite)?;
+            let out = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(io_err_from_sqlite)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err_from_sqlite)?;
+            out
+        };
+        let stale: Vec<(String, String, String)> = owned_refs
+            .into_iter()
+            .filter(|(_, owner_kind, owner_id)| {
+                let sid = if owner_kind == "eval_delta" {
+                    owner_id.split(':').next().unwrap_or(owner_id.as_str())
+                } else {
+                    owner_id.as_str()
+                };
+                deleted_session_ids.contains(sid)
+            })
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io_err_from_sqlite)?;
+        for (sha, owner_kind, owner_id) in stale {
+            removed += tx
+                .execute(
+                    "DELETE FROM blob_refs
+                     WHERE sha256 = ?1 AND owner_kind = ?2 AND owner_id = ?3",
+                    params![sha, owner_kind, owner_id],
+                )
+                .map_err(io_err_from_sqlite)?;
+            let _ = tx.execute(
+                "UPDATE blobs_meta
+                 SET pinned = 0, unpinned_at_ms = COALESCE(unpinned_at_ms, ?2)
+                 WHERE sha256 = ?1
+                   AND NOT EXISTS (SELECT 1 FROM blob_refs WHERE sha256 = ?1)",
+                params![sha, now],
+            );
+        }
+        tx.commit().map_err(io_err_from_sqlite)?;
+        Ok(removed)
+    }
+
     /// Reconcile physical files under `blobs/00..ff/` against `blobs_meta` and optionally prune
     /// `blob_refs` rows whose `owner_kind = 'session'` or `'eval_delta'` no longer belongs to
     /// `valid_session_ids`. Returns `(orphan_files_removed, dangling_refs_removed, dangling_meta_removed)`.

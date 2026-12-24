@@ -551,6 +551,7 @@ fn read_display_tail_view(
     let display_ids: std::collections::HashSet<String> =
         index.iter().filter_map(|row| row.id.clone()).collect();
     if index.is_empty()
+        || !meta.complete
         || meta.v != jeikcode_capabilities::session::DISPLAY_VERSION
         || display_needs_compacted_steer_heal(
             &meta,
@@ -33105,9 +33106,12 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         loop {
             interval.tick().await;
             let _ = spawn_blocking_isolated(|| {
+                if jeikcode_capabilities::session::is_migration_busy() {
+                    return;
+                }
                 let home = Config::config_dir();
                 let data_dir = home.join("data");
-                let active_ids =
+                let deleted_ids =
                     if jeikcode_capabilities::session::active_storage_engine_mode(&home)
                         == jeikcode_capabilities::session::StorageEngineMode::Sqlite
                         && data_dir.join("catalog.db").exists()
@@ -33129,7 +33133,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                         }
                         jeikcode_capabilities::session::SqliteSessionStore::open_shared(&data_dir)
                             .ok()
-                            .and_then(|s| s.list_all_active_session_ids().ok())
+                            .and_then(|s| s.list_deleted_session_ids().ok())
+                            .map(|v| v.into_iter().collect::<std::collections::HashSet<_>>())
                     } else {
                         None
                     };
@@ -33137,7 +33142,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                     if let Ok(blobs) =
                         jeikcode_capabilities::session::GlobalBlobStore::open_default()
                     {
-                        let _ = blobs.reconcile_orphans_and_dangling_refs(active_ids.as_ref());
+                        if let Some(ref deleted) = deleted_ids {
+                            let _ = blobs.release_deleted_session_refs(deleted);
+                        }
+                        let _ = blobs.reconcile_orphans_and_dangling_refs(None);
                         let _ = blobs.prune_lru_if_due(
                             jeikcode_capabilities::session::DEFAULT_BLOBS_PRUNE_INTERVAL_MS,
                         );

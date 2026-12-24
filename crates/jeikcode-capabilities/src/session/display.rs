@@ -1411,11 +1411,11 @@ impl SessionManager {
             return Ok(Some((meta, rows)));
         }
         let _ = self.with_display_lock(id, || self.ensure_v5_display_unlocked(id));
-        let Some(meta) = self.read_display_meta(id)? else {
+        let Some(meta) = self.read_complete_display_meta(id)? else {
             return Ok(None);
         };
         // Compute byte offsets against the raw dehydrated `display_log` bytes (never hydrated
-        // inline base64), so tail-offset reads stay aligned for sessions containing images.
+        // inline base64) while enforcing the exact validation contract of `parse_display_records_bytes`.
         let path = self.display_path(id)?;
         let raw_bytes = match self.read_bytes_bounded(&path, "display log", MAX_DISPLAY_READ_BYTES)
         {
@@ -1424,27 +1424,56 @@ impl SessionManager {
             Err(error) => return Err(error),
         };
         let mut rows = Vec::new();
+        let mut last_seq = 0u64;
         let mut offset = 0u64;
-        for line in raw_bytes.split(|byte| *byte == b'\n') {
+        let mut lines = raw_bytes.split(|byte| *byte == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            let is_last = lines.peek().is_none();
             if !line.is_empty() {
-                if let Ok(record) = serde_json::from_slice::<DisplayRecord>(line) {
-                    rows.push(DisplayIndexRow {
-                        seq: record.seq,
-                        offset,
-                        role: record.role.clone(),
-                        turn_id: record.turn_id,
-                        id: record.id.clone(),
-                        synthetic: record.synthetic,
-                        has_system_event: record.system_event.is_some(),
-                        content: if record.role.eq_ignore_ascii_case("user") {
-                            record.content
-                        } else {
-                            String::new()
-                        },
+                if rows.len() >= MAX_DISPLAY_LINES {
+                    return Err(SessionStoreError::TooLarge {
+                        kind: "display lines",
+                        limit: MAX_DISPLAY_LINES,
+                        actual: rows.len() + 1,
                     });
+                }
+                match serde_json::from_slice::<DisplayRecord>(line) {
+                    Ok(record) if matches!(record.v, 2 | 3 | 4 | DISPLAY_VERSION) => {
+                        if matches!(record.v, 4 | DISPLAY_VERSION) {
+                            if record.seq == 0 || record.seq <= last_seq {
+                                return Ok(None);
+                            }
+                            last_seq = record.seq;
+                        }
+                        rows.push(DisplayIndexRow {
+                            seq: record.seq,
+                            offset,
+                            role: record.role.clone(),
+                            turn_id: record.turn_id,
+                            id: record.id.clone(),
+                            synthetic: record.synthetic,
+                            has_system_event: record.system_event.is_some(),
+                            content: if record.role.eq_ignore_ascii_case("user") {
+                                record.content
+                            } else {
+                                String::new()
+                            },
+                        });
+                    }
+                    Ok(_) => return Ok(None),
+                    Err(_) if is_last => break,
+                    Err(error) => {
+                        return Err(SessionStoreError::Corrupt {
+                            kind: "display record",
+                            message: error.to_string(),
+                        });
+                    }
                 }
             }
             offset = offset.saturating_add(line.len() as u64).saturating_add(1);
+        }
+        if matches!(meta.v, 4 | DISPLAY_VERSION) && meta.last_seq != last_seq {
+            return Ok(None);
         }
         if self.write_display_index(id, &rows).is_err() {
             return Ok(None);

@@ -724,12 +724,11 @@ fn hydrate_images_sidecar_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) 
     }
 }
 
-fn hydrate_snapshot_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) -> Vec<u8> {
-    let Ok(mut snap) = serde_json::from_slice::<jeikcode_kernel::message::SessionSnapshot>(raw)
-    else {
+fn hydrate_inflight_snapshot_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) -> Vec<u8> {
+    let Ok(mut inflight) = serde_json::from_slice::<super::manager::InflightSnapshot>(raw) else {
         return raw.to_vec();
     };
-    let has_blob = snap.messages.iter().any(|m| {
+    let has_blob = inflight.snapshot.messages.iter().any(|m| {
         m.images
             .iter()
             .any(|img| img.data.starts_with(IMAGE_BLOB_REF_PREFIX))
@@ -737,8 +736,8 @@ fn hydrate_snapshot_bytes_for_export(blobs: &GlobalBlobStore, raw: &[u8]) -> Vec
     if !has_blob {
         return raw.to_vec();
     }
-    blobs.hydrate_messages_images(&mut snap.messages);
-    serde_json::to_vec(&snap).unwrap_or_else(|_| raw.to_vec())
+    blobs.hydrate_messages_images(&mut inflight.snapshot.messages);
+    serde_json::to_vec(&inflight).unwrap_or_else(|_| raw.to_vec())
 }
 
 fn dehydrate_display_bytes_for_migration(
@@ -1082,7 +1081,9 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
                             hydrated
                         }
                         "images" => hydrate_images_sidecar_bytes_for_export(&blobs, &bytes),
-                        "snapshot_inflight" => hydrate_snapshot_bytes_for_export(&blobs, &bytes),
+                        "snapshot_inflight" => {
+                            hydrate_inflight_snapshot_bytes_for_export(&blobs, &bytes)
+                        }
                         _ => bytes,
                     };
                     write_atomic(&dst, &out)?;

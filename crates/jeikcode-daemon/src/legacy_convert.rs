@@ -1543,9 +1543,16 @@ pub(crate) fn delete_catalog_session_in_root(
     validate_project_bucket(project_bucket)?;
     let manager = SessionManager::with_root(sessions_root.join(project_bucket));
     let lease = manager.acquire_lease(id)?;
-    let mut found = {
-        use jeikcode_capabilities::session::SessionRepo as _;
-        manager.has_existing_session(id)
+    let mut found = if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+            sessions_root,
+        ) {
+        jeikcode_capabilities::session::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .ok()
+            .and_then(|store| store.session_belongs_to_bucket(id, project_bucket).ok())
+            .unwrap_or(false)
+    } else {
+        false
     };
     if !found {
         for spec in jeikcode_capabilities::session::SESSION_SIDECAR_SPECS {
