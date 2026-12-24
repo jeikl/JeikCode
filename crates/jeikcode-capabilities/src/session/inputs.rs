@@ -711,9 +711,7 @@ pub fn mark_cancelled(
             let mut next = rows.iter().map(|row| row.seq).max().unwrap_or(0);
             let mut out: Vec<SessionInput> = Vec::new();
             for row in &mut rows {
-                if row.status != "admitted"
-                    && row.status != "submitted"
-                    && row.status != "rejected"
+                if row.status != "admitted" && row.status != "submitted" && row.status != "rejected"
                 {
                     continue;
                 }
