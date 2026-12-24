@@ -1611,7 +1611,7 @@ mod tests {
         let sid_imp = "66666666-6666-6666-6666-666666666666";
         let imp_lease = live_mgr.acquire_lease(sid_imp).unwrap();
         let mut imp_meta = SessionMeta::new(sid_imp, "/repo", 300);
-        imp_meta.owner = super::manager::StorageOwner::Native;
+        imp_meta.owner = super::super::manager::StorageOwner::Native;
         imp_meta.name = "Imported Fresh On SQLite".into();
         let imp_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![
             jeikcode_kernel::message::Message::user("first turn"),
@@ -1621,7 +1621,7 @@ mod tests {
             .unwrap();
         let imp_snap_2 = jeikcode_kernel::message::SessionSnapshot::new(vec![
             jeikcode_kernel::message::Message::user("first turn"),
-            jeikcode_kernel::message::Message::assistant("reply"),
+            jeikcode_kernel::message::Message::assistant("reply", Vec::new()),
         ]);
         live_mgr
             .commit_native_runtime_mutation(&imp_lease, &imp_snap_2, |_cur, m, _p| {
