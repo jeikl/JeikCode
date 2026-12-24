@@ -13,7 +13,8 @@ Global root directory path: `~/.jeikcode/` (or `$JEIKCODE_HOME`).
 | **`thesaurus/`** | Bilingual code search thesaurus files (`*.txt`) | **Automatic hot-reload** (Reloaded on next code search) |
 | **`skills/`** | Global user skills directory (subdirectories containing `SKILL.md`) | Requires manual reload trigger (`jeikcode_config(action="reload")`) |
 | **`plugins/`** | Installed plugin marketplaces and extensions | Requires manual reload trigger (`jeikcode_config(action="reload")`) |
-| **`sessions/`** | Persisted session state, checkpoints, and incremental traces (`*.trace.jsonl` / `*.toolmetrics.jsonl`) | Historical session transcripts |
+| **`data/`** | Session SQLite databases (`catalog.db`, `shards/`, `telemetry.db`, `blobs/`; tables and columns in `09`) | Core data |
+| **`sessions/`** | Legacy flat session files (compatibility or archived after migration) | Historical assets |
 | **`eval/`** | SHA-256 deduplicated upstream request context bundles (`bundles/`, auto-pruned) | Safe to prune |
 | **`cache/`** | AST syntax tree and symbol index temporary caches | Safe to delete (automatically rebuilt) |
 | **`image-cache/`** | Temporary image preprocessing cache for vision models | Safe to delete |

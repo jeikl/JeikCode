@@ -13,7 +13,8 @@
 | **`thesaurus/`** | 中英双语代码检索词林文件（`*.txt`） | **自动热生效**（下次检索自动重载） |
 | **`skills/`** | 全局用户技能目录（子目录包含 `SKILL.md`） | 需触发热生效（`jeikcode_config(action="reload")`） |
 | **`plugins/`** | 已安装插件市场与扩展 | 需触发热生效（`jeikcode_config(action="reload")`） |
-| **`sessions/`** | 会话持久化数据、状态检查点与增量轨迹（`*.trace.jsonl` / `*.toolmetrics.jsonl`） | 历史资产 |
+| **`data/`** | 会话 SQLite 数据库（`catalog.db`、`shards/`、`telemetry.db`、`blobs/`；表与字段见 `09`） | 核心数据 |
+| **`sessions/`** | 旧版扁平会话文件（迁移后仅作兼容或归档） | 历史资产 |
 | **`eval/`** | 按 SHA-256 去重归档的上游请求上下文包（`bundles/`，自动配额裁剪） | 可按需清理 |
 | **`cache/`** | AST 语法树与符号索引临时缓存 | 可安全删除（自动重建） |
 | **`image-cache/`** | 视觉模型图片预处理临时缓存 | 可安全删除 |

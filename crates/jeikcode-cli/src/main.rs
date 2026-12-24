@@ -1333,7 +1333,7 @@ enum Commands {
     /// Manage host services installed by `--host` (list/uninstall).
     #[command(subcommand)]
     Server(server_cmd::ServerCli),
-    /// Print the AI/ops storage lookup guide (files, tables, columns, framing, pitfalls).
+    /// Resolve a session ID or keyword to its SQLite shard file path as JSON.
     #[command(subcommand)]
     Storage(storage_cmd::StorageCli),
     /// Generate a shell completion script on stdout.

@@ -263,6 +263,13 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
         description: "升级与发版指南 (teaches/08_updates_and_releases.md)",
     },
     BundledFileEntry {
+        relative_path: "teaches/09_session_diagnostics.md",
+        content: include_str!(
+            "../../jeikcode-capabilities/assets/teaches/09_session_diagnostics.md"
+        ),
+        description: "会话存储与排查指南 (teaches/09_session_diagnostics.md)",
+    },
+    BundledFileEntry {
         relative_path: "teaches/en/00_overview_index.md",
         content: include_str!("../../jeikcode-capabilities/assets/teaches/en/00_overview_index.md"),
         description: "英文配置知识库索引 (teaches/en/00_overview_index.md)",
@@ -320,6 +327,13 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
             "../../jeikcode-capabilities/assets/teaches/en/08_updates_and_releases.md"
         ),
         description: "英文升级与发版指南 (teaches/en/08_updates_and_releases.md)",
+    },
+    BundledFileEntry {
+        relative_path: "teaches/en/09_session_diagnostics.md",
+        content: include_str!(
+            "../../jeikcode-capabilities/assets/teaches/en/09_session_diagnostics.md"
+        ),
+        description: "英文会话存储与排查指南 (teaches/en/09_session_diagnostics.md)",
     },
 ];
 
@@ -424,6 +438,7 @@ pub fn localized_asset_description(relative_path: &str, zh_fallback: &str) -> St
         "teaches/06_directories_and_system.md" => "Directories and system guide",
         "teaches/07_project_constraints_and_rules.md" => "Project rules guide",
         "teaches/08_updates_and_releases.md" => "Updates and releases guide",
+        "teaches/09_session_diagnostics.md" => "Session diagnostics guide",
         "teaches/en/00_overview_index.md" => "English guide index (teaches/en/00_overview_index.md)",
         "teaches/en/01_prompts_and_context.md" => "English prompts and context guide",
         "teaches/en/02_models_and_providers.md" => "English models and providers guide",
@@ -433,6 +448,7 @@ pub fn localized_asset_description(relative_path: &str, zh_fallback: &str) -> St
         "teaches/en/06_directories_and_system.md" => "English directories and system guide",
         "teaches/en/07_project_constraints_and_rules.md" => "English project rules guide",
         "teaches/en/08_updates_and_releases.md" => "English updates and releases guide",
+        "teaches/en/09_session_diagnostics.md" => "English session diagnostics guide",
         _ => return zh_fallback.to_string(),
     };
     en.to_string()
@@ -1627,6 +1643,7 @@ max_rounds = 230
             "teaches/en/06_directories_and_system.md",
             "teaches/en/07_project_constraints_and_rules.md",
             "teaches/en/08_updates_and_releases.md",
+            "teaches/en/09_session_diagnostics.md",
         ] {
             assert!(
                 BUNDLED_ASSETS.iter().any(|e| e.relative_path == n),

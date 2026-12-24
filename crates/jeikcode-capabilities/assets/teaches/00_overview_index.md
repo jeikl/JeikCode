@@ -14,6 +14,7 @@
 | **06** | `directories` / `files` | `teaches/06_directories_and_system.md` | `~/.jeikcode/` 目录结构与配置文件清单、清理与维护建议 |
 | **07** | `project` / `rules` | `teaches/07_project_constraints_and_rules.md` | 两层指令（`~/.jeikcode/preferences/{AGENTS.md,JEIKCODE.md}` → `<user_preferences>`；项目 `AGENTS.md` → `<project_instructions>`）、业务知识包（rules.md、glossary.md、dbwords.md） |
 | **08** | `updates` / `upgrade` | `teaches/08_updates_and_releases.md` | 更新源配置（github.com/jeikl/JeikCode / latest.json）、自升级命令（/upgrade）、环境变量覆盖 |
+| **09** | `session` | `teaches/09_session_diagnostics.md` | 会话分片定位命令、核心库表字段与 `zstd` 帧头 |
 
 ---
 

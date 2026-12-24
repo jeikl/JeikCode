@@ -29,6 +29,7 @@ const DOC_TOOLS: &str = include_str!("../../assets/teaches/05_tools_and_timeouts
 const DOC_DIRECTORIES: &str = include_str!("../../assets/teaches/06_directories_and_system.md");
 const DOC_PROJECT: &str = include_str!("../../assets/teaches/07_project_constraints_and_rules.md");
 const DOC_UPDATES: &str = include_str!("../../assets/teaches/08_updates_and_releases.md");
+const DOC_SESSION: &str = include_str!("../../assets/teaches/09_session_diagnostics.md");
 
 const DOC_OVERVIEW_EN: &str = include_str!("../../assets/teaches/en/00_overview_index.md");
 const DOC_PROMPTS_EN: &str = include_str!("../../assets/teaches/en/01_prompts_and_context.md");
@@ -42,6 +43,7 @@ const DOC_DIRECTORIES_EN: &str =
 const DOC_PROJECT_EN: &str =
     include_str!("../../assets/teaches/en/07_project_constraints_and_rules.md");
 const DOC_UPDATES_EN: &str = include_str!("../../assets/teaches/en/08_updates_and_releases.md");
+const DOC_SESSION_EN: &str = include_str!("../../assets/teaches/en/09_session_diagnostics.md");
 
 #[derive(Default)]
 pub struct JeikcodeConfigTool;
@@ -121,6 +123,10 @@ impl JeikcodeConfigTool {
                 "updates",
                 self.load_document("08_updates_and_releases.md", DOC_UPDATES_EN, true),
             );
+            map.insert(
+                "session",
+                self.load_document("09_session_diagnostics.md", DOC_SESSION_EN, true),
+            );
         } else {
             map.insert(
                 "overview",
@@ -157,6 +163,10 @@ impl JeikcodeConfigTool {
             map.insert(
                 "updates",
                 self.load_document("08_updates_and_releases.md", DOC_UPDATES, false),
+            );
+            map.insert(
+                "session",
+                self.load_document("09_session_diagnostics.md", DOC_SESSION, false),
             );
         }
         map
@@ -218,6 +228,7 @@ impl Tool for JeikcodeConfigTool {
                         "updates",
                         "upgrade",
                         "release",
+                        "session",
                         "all"
                     ],
                     "default": "overview",
@@ -302,6 +313,7 @@ impl Tool for JeikcodeConfigTool {
             "updates" | "upgrade" | "release" => {
                 topic_map.get("updates").cloned().unwrap_or_default()
             }
+            "session" => topic_map.get("session").cloned().unwrap_or_default(),
             "all" => {
                 let mut combined = String::new();
                 let docs = if is_english {
@@ -351,6 +363,11 @@ impl Tool for JeikcodeConfigTool {
                             "08_updates_and_releases.md",
                             DOC_UPDATES_EN,
                         ),
+                        (
+                            "09_session_diagnostics.md",
+                            "09_session_diagnostics.md",
+                            DOC_SESSION_EN,
+                        ),
                     ]
                 } else {
                     [
@@ -395,6 +412,11 @@ impl Tool for JeikcodeConfigTool {
                             "08_updates_and_releases.md",
                             DOC_UPDATES,
                         ),
+                        (
+                            "09_session_diagnostics.md",
+                            "09_session_diagnostics.md",
+                            DOC_SESSION,
+                        ),
                     ]
                 };
                 for (doc_name, filename, embedded) in docs {
@@ -417,6 +439,7 @@ impl Tool for JeikcodeConfigTool {
                          - `directories`: Full directory and file layout of `~/.jeikcode`\n\
                          - `project`: Project constraints (`preferences/AGENTS.md`, AGENTS.md, rules.md, glossary.md, dbwords.md)\n\
                          - `updates` / `upgrade`: Default update endpoints, manifest schema, self-update and cross-compilation release workflow\n\
+                         - `session`: Session SQLite shard lookup, core tables/columns, and zstd framing\n\
                          - `all`: Complete comprehensive guide."
                     )
                 } else {
@@ -431,6 +454,7 @@ impl Tool for JeikcodeConfigTool {
                          - `directories`: `~/.jeikcode` 完整目录结构与文件清单\n\
                          - `project`: 项目约束（`preferences/AGENTS.md`、AGENTS.md、rules.md、glossary.md、dbwords.md）\n\
                          - `updates` / `upgrade`: 默认更新源、清单格式、自升级与发版流程\n\
+                         - `session`: 会话 SQLite 分片定位、核心表字段与 zstd 帧头\n\
                          - `all`: 完整配置指南汇总。"
                     )
                 }
@@ -559,6 +583,23 @@ mod tests {
         assert!(res.content.contains("JEIKCODE.md"));
         assert!(res.content.contains("dbwords.md"));
         assert!(res.content.contains("glossary.md"));
+    }
+
+    #[tokio::test]
+    async fn guide_tool_session_topic_returns_diagnostics_map() {
+        let tool = JeikcodeConfigGuideTool::new();
+        let ctx = ToolContext {
+            working_dir: PathBuf::from("."),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::noop(),
+            requester: None,
+        };
+        let res = tool.execute(r#"{"topic":"session"}"#, &ctx).await;
+        assert!(!res.is_error);
+        assert!(res.content.contains("JEIKCODE_HOME_WIN"));
+        assert!(res.content.contains("jeikcode storage inspect"));
+        assert!(res.content.contains("root_session_id"));
+        assert!(res.content.contains("JEIKCODE-ZSTD-V1"));
     }
 
     #[tokio::test]
@@ -701,6 +742,7 @@ mod tests {
             DOC_DIRECTORIES,
             DOC_PROJECT,
             DOC_UPDATES,
+            DOC_SESSION,
             DOC_OVERVIEW_EN,
             DOC_PROMPTS_EN,
             DOC_MODELS_EN,
@@ -710,6 +752,7 @@ mod tests {
             DOC_DIRECTORIES_EN,
             DOC_PROJECT_EN,
             DOC_UPDATES_EN,
+            DOC_SESSION_EN,
         ];
         for doc in docs {
             for forbidden in [

@@ -29,6 +29,8 @@ pub mod context;
 pub mod display;
 pub mod eval_trace;
 pub mod inputs;
+#[cfg(feature = "codeintel")]
+pub mod inspect;
 pub mod instructions;
 pub mod legacy_cleanup;
 #[cfg(feature = "codeintel")]
