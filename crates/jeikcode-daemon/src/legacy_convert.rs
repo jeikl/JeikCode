@@ -1415,6 +1415,18 @@ pub(crate) fn delete_catalog_project_in_root(
     project_bucket: &str,
 ) -> anyhow::Result<()> {
     validate_project_bucket(project_bucket)?;
+    if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+            sessions_root,
+        )
+    {
+        let store = jeikcode_capabilities::session::sqlite_repo::SqliteSessionStore::open_shared(
+            &data_dir,
+        )?;
+        for sid in store.list_bucket_session_ids(project_bucket)? {
+            store.delete_session_hard(&sid)?;
+        }
+    }
     let bucket_dir = sessions_root.join(project_bucket);
     if bucket_dir.exists() {
         std::fs::remove_dir_all(bucket_dir)?;

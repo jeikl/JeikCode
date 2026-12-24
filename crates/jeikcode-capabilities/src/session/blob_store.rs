@@ -383,20 +383,31 @@ impl GlobalBlobStore {
         let path = self.shard_path(&sha)?;
         let now = now_ms().max(0);
         let raw_bytes = bytes.len() as i64;
-        let mut wrote_new_file = false;
-        let stored_bytes = if path.exists() {
-            fs::metadata(&path)
-                .map(|m| m.len() as i64)
-                .unwrap_or(raw_bytes)
+        // Pre-encode outside `self.conn` so zstd compression never blocks other blob metadata ops.
+        let pre_encoded = if !path.exists() {
+            Some(encode_framed(bytes, BLOB_COMPRESS_THRESHOLD, 3))
         } else {
-            let encoded = encode_framed(bytes, BLOB_COMPRESS_THRESHOLD, 3);
-            atomic_write_blob_file(&path, encoded.as_ref())?;
-            wrote_new_file = true;
-            encoded.len() as i64
+            None
         };
-
+        let mut wrote_new_file = false;
         {
+            // Check physical existence and write inside `self.conn` so concurrent LRU/reconcile
+            // sweeps cannot unlink a blob between `path.exists()` and committing `pinned = 1`.
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let stored_bytes = if path.exists() {
+                fs::metadata(&path)
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(raw_bytes)
+            } else if let Some(encoded) = pre_encoded {
+                atomic_write_blob_file(&path, encoded.as_ref())?;
+                wrote_new_file = true;
+                encoded.len() as i64
+            } else {
+                let encoded = encode_framed(bytes, BLOB_COMPRESS_THRESHOLD, 3);
+                atomic_write_blob_file(&path, encoded.as_ref())?;
+                wrote_new_file = true;
+                encoded.len() as i64
+            };
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(io_err_from_sqlite)?;
@@ -995,41 +1006,59 @@ impl GlobalBlobStore {
 
         let mut removed = 0usize;
         let mut freed = 0u64;
-        let mut deleted_shas = Vec::with_capacity(victims.len());
-        for (sha, bytes) in victims {
-            if let Ok(path) = self.shard_path(&sha) {
-                match fs::remove_file(&path) {
-                    Ok(()) => {
-                        removed += 1;
-                        freed = freed.saturating_add(bytes);
-                        deleted_shas.push(sha);
+        {
+            // Keep `self.conn` held across victim verification, file unlink, and guarded DELETE
+            // so `put_typed_pinned` cannot concurrently pin a blob as it is being evicted.
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut deleted_shas = Vec::with_capacity(victims.len());
+            for (sha, bytes) in victims {
+                let still_unpinned = conn
+                    .query_row(
+                        "SELECT 1 FROM blobs_meta
+                         WHERE sha256 = ?1 AND pinned = 0
+                           AND (unpinned_at_ms IS NULL OR unpinned_at_ms <= ?2)",
+                        params![sha, grace_cutoff],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+                if !still_unpinned {
+                    continue;
+                }
+                if let Ok(path) = self.shard_path(&sha) {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {
+                            removed += 1;
+                            freed = freed.saturating_add(bytes);
+                            deleted_shas.push(sha);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            deleted_shas.push(sha);
+                        }
+                        Err(_) => {}
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        deleted_shas.push(sha);
-                    }
-                    Err(_) => {}
                 }
             }
-        }
-
-        if !deleted_shas.is_empty() {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(io_err_from_sqlite)?;
-            for sha in &deleted_shas {
-                let _ = tx.execute("DELETE FROM blobs_meta WHERE sha256 = ?1", params![sha]);
+            if !deleted_shas.is_empty() {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(io_err_from_sqlite)?;
+                for sha in &deleted_shas {
+                    let _ = tx.execute(
+                        "DELETE FROM blobs_meta WHERE sha256 = ?1 AND pinned = 0",
+                        params![sha],
+                    );
+                }
+                tx.commit().map_err(io_err_from_sqlite)?;
+                let _ = conn.execute_batch("PRAGMA incremental_vacuum(500);");
             }
-            tx.commit().map_err(io_err_from_sqlite)?;
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(500);");
         }
 
         Ok((removed, freed))
     }
 
     /// Reconcile physical files under `blobs/00..ff/` against `blobs_meta` and optionally prune
-    /// `blob_refs` rows whose `owner_kind = 'session'` no longer belongs to `valid_session_ids`.
-    /// Returns `(orphan_files_removed, dangling_refs_removed, dangling_meta_removed)`.
+    /// `blob_refs` rows whose `owner_kind = 'session'` or `'eval_delta'` no longer belongs to
+    /// `valid_session_ids`. Returns `(orphan_files_removed, dangling_refs_removed, dangling_meta_removed)`.
     pub fn reconcile_orphans_and_dangling_refs(
         &self,
         valid_session_ids: Option<&std::collections::HashSet<String>>,
@@ -1039,40 +1068,50 @@ impl GlobalBlobStore {
             now.saturating_sub(i64::try_from(DEFAULT_BLOB_UNPIN_GRACE_MS).unwrap_or(0));
 
         let mut dangling_refs = 0usize;
-        let tracked: std::collections::HashSet<String>;
-        let unpinned_candidates: Vec<String>;
         {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(valid_ids) = valid_session_ids {
-                let session_owners: Vec<(String, String)> = {
+                let owned_refs: Vec<(String, String, String)> = {
                     let mut stmt = conn
                         .prepare(
-                            "SELECT sha256, owner_id FROM blob_refs WHERE owner_kind = 'session'",
+                            "SELECT sha256, owner_kind, owner_id FROM blob_refs
+                             WHERE owner_kind IN ('session', 'eval_delta')",
                         )
                         .map_err(io_err_from_sqlite)?;
                     let out = stmt
                         .query_map([], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
                         })
                         .map_err(io_err_from_sqlite)?
                         .collect::<rusqlite::Result<Vec<_>>>()
                         .map_err(io_err_from_sqlite)?;
                     out
                 };
-                let stale: Vec<(String, String)> = session_owners
+                let stale: Vec<(String, String, String)> = owned_refs
                     .into_iter()
-                    .filter(|(_, owner_id)| !valid_ids.contains(owner_id))
+                    .filter(|(_, owner_kind, owner_id)| {
+                        let sid = if owner_kind == "eval_delta" {
+                            owner_id.split(':').next().unwrap_or(owner_id.as_str())
+                        } else {
+                            owner_id.as_str()
+                        };
+                        !valid_ids.contains(sid)
+                    })
                     .collect();
                 if !stale.is_empty() {
                     let tx = conn
                         .transaction_with_behavior(TransactionBehavior::Immediate)
                         .map_err(io_err_from_sqlite)?;
-                    for (sha, owner_id) in stale {
+                    for (sha, owner_kind, owner_id) in stale {
                         dangling_refs += tx
                             .execute(
                                 "DELETE FROM blob_refs
-                                 WHERE sha256 = ?1 AND owner_kind = 'session' AND owner_id = ?2",
-                                params![sha, owner_id],
+                                 WHERE sha256 = ?1 AND owner_kind = ?2 AND owner_id = ?3",
+                                params![sha, owner_kind, owner_id],
                             )
                             .map_err(io_err_from_sqlite)?;
                         let _ = tx.execute(
@@ -1086,31 +1125,11 @@ impl GlobalBlobStore {
                     tx.commit().map_err(io_err_from_sqlite)?;
                 }
             }
-            tracked = {
-                let mut stmt = conn
-                    .prepare("SELECT sha256 FROM blobs_meta")
-                    .map_err(io_err_from_sqlite)?;
-                let out = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(io_err_from_sqlite)?
-                    .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
-                    .map_err(io_err_from_sqlite)?;
-                out
-            };
-            unpinned_candidates = {
-                let mut stmt = conn
-                    .prepare("SELECT sha256 FROM blobs_meta WHERE pinned = 0")
-                    .map_err(io_err_from_sqlite)?;
-                let out = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(io_err_from_sqlite)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(io_err_from_sqlite)?;
-                out
-            };
         }
 
-        let mut orphan_files = 0usize;
+        // Collect aged physical candidates outside `self.conn`, then verify & delete inside
+        // `self.conn` so concurrent `put_typed_pinned` calls can never race with unlinks.
+        let mut aged_files: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(buckets) = fs::read_dir(&self.root) {
             for bucket in buckets.flatten() {
                 let bname = bucket.file_name();
@@ -1131,9 +1150,6 @@ impl GlobalBlobStore {
                     if fstr.len() != 64 || !fstr.bytes().all(|b| b.is_ascii_hexdigit()) {
                         continue;
                     }
-                    if tracked.contains(fstr) {
-                        continue;
-                    }
                     let is_old = file
                         .metadata()
                         .ok()
@@ -1141,33 +1157,67 @@ impl GlobalBlobStore {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX) <= grace_cutoff)
                         .unwrap_or(false);
-                    if is_old && fs::remove_file(file.path()).is_ok() {
-                        orphan_files += 1;
+                    if is_old {
+                        aged_files.push((fstr.to_string(), file.path()));
                     }
                 }
             }
         }
 
-        let mut missing_meta = Vec::new();
-        for sha in unpinned_candidates {
-            if let Ok(path) = self.shard_path(&sha) {
-                if !path.exists() {
-                    missing_meta.push(sha);
+        let mut orphan_files = 0usize;
+        let mut dangling_meta = 0usize;
+        {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tracked: std::collections::HashSet<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT sha256 FROM blobs_meta")
+                    .map_err(io_err_from_sqlite)?;
+                let out = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(io_err_from_sqlite)?
+                    .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+                    .map_err(io_err_from_sqlite)?;
+                out
+            };
+            for (sha, path) in aged_files {
+                if !tracked.contains(&sha) && fs::remove_file(&path).is_ok() {
+                    orphan_files += 1;
                 }
             }
-        }
-        let mut dangling_meta = 0usize;
-        if !missing_meta.is_empty() {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(io_err_from_sqlite)?;
-            for sha in missing_meta {
-                dangling_meta += tx
-                    .execute("DELETE FROM blobs_meta WHERE sha256 = ?1", params![sha])
+
+            let unpinned_candidates: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT sha256 FROM blobs_meta WHERE pinned = 0")
                     .map_err(io_err_from_sqlite)?;
+                let out = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(io_err_from_sqlite)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(io_err_from_sqlite)?;
+                out
+            };
+            let mut missing_meta = Vec::new();
+            for sha in unpinned_candidates {
+                if let Ok(path) = self.shard_path(&sha) {
+                    if !path.exists() {
+                        missing_meta.push(sha);
+                    }
+                }
             }
-            tx.commit().map_err(io_err_from_sqlite)?;
+            if !missing_meta.is_empty() {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(io_err_from_sqlite)?;
+                for sha in missing_meta {
+                    dangling_meta += tx
+                        .execute(
+                            "DELETE FROM blobs_meta WHERE sha256 = ?1 AND pinned = 0",
+                            params![sha],
+                        )
+                        .map_err(io_err_from_sqlite)?;
+                }
+                tx.commit().map_err(io_err_from_sqlite)?;
+            }
         }
 
         Ok((orphan_files, dangling_refs, dangling_meta))

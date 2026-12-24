@@ -1082,43 +1082,48 @@ pub fn dehydrate_inline_images_in_file(root: &Path, session_id: &str) -> std::io
     validate_id(session_id)?;
     if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
         let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)?;
-        let root_owned = root.to_path_buf();
-        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
-            let Some(bytes) = existing else {
-                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+        let Some(orig) = store.load_session_doc(session_id, "inputs")? else {
+            return Ok(false);
+        };
+        if !orig.windows(9).any(|w| w == b"\"images\":") {
+            return Ok(false);
+        }
+        let mut rows = Vec::new();
+        let mut changed = false;
+        for line in orig.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<SessionInput>(line) else {
+                return Ok(false);
             };
-            if !bytes.windows(9).any(|w| w == b"\"images\":") {
-                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
+            if row
+                .images
+                .iter()
+                .any(|img| !img.data.is_empty() && !img.data.starts_with("blob:"))
+            {
+                changed = true;
             }
-            let mut rows = Vec::new();
-            let mut changed = false;
-            for line in bytes.split(|b| *b == b'\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(row) = serde_json::from_slice::<SessionInput>(line) else {
-                    return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
-                };
-                if row
-                    .images
-                    .iter()
-                    .any(|img| !img.data.is_empty() && !img.data.starts_with("blob:"))
-                {
-                    changed = true;
-                }
-                rows.push(row);
+            rows.push(row);
+        }
+        if !changed {
+            return Ok(false);
+        }
+        // Dehydrate outside `BEGIN IMMEDIATE` so blob disk I/O and `blobs/meta.db` commits never
+        // stall the shard writer actor or invert the global `blobs -> shard` lock order.
+        let mut out = Vec::with_capacity(orig.len().min(512 * 1024));
+        for row in &rows {
+            let owned = dehydrate_input_for_disk(root, row);
+            serde_json::to_writer(&mut out, owned.as_ref().unwrap_or(row))
+                .map_err(std::io::Error::other)?;
+            out.push(b'\n');
+        }
+        return store.update_session_doc_atomic(session_id, "inputs", move |existing| {
+            if existing.as_deref() == Some(orig.as_slice()) {
+                Ok((super::sqlite_repo::SessionDocMutation::Set(out), true))
+            } else {
+                Ok((super::sqlite_repo::SessionDocMutation::Keep, false))
             }
-            if !changed {
-                return Ok((super::sqlite_repo::SessionDocMutation::Keep, false));
-            }
-            let mut out = Vec::with_capacity(bytes.len().min(512 * 1024));
-            for row in &rows {
-                let owned = dehydrate_input_for_disk(&root_owned, row);
-                serde_json::to_writer(&mut out, owned.as_ref().unwrap_or(row))
-                    .map_err(std::io::Error::other)?;
-                out.push(b'\n');
-            }
-            Ok((super::sqlite_repo::SessionDocMutation::Set(out), true))
         });
     }
     let path = path_for(root, session_id);

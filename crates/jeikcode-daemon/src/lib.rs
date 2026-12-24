@@ -15641,26 +15641,38 @@ fn collect_project_bucket_session_ids_in_root(
     project_bucket: &str,
 ) -> Vec<String> {
     let mut ids = std::collections::BTreeSet::new();
-    let bucket_dir = sessions_root.join(project_bucket);
-    let Ok(entries) = std::fs::read_dir(&bucket_dir) else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".lock") {
-            continue;
-        }
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            // `artifacts/<id>` or subdirs named by session id
-            if uuid::Uuid::parse_str(&name).is_ok() {
-                ids.insert(name);
+    if let Some(data_dir) =
+        jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+            sessions_root,
+        )
+    {
+        if let Ok(store) =
+            jeikcode_capabilities::session::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+        {
+            if let Ok(sqlite_ids) = store.list_bucket_session_ids(project_bucket) {
+                ids.extend(sqlite_ids);
             }
-            continue;
         }
-        if let Some((stem, _)) = jeikcode_capabilities::session::strip_session_suffix(&name) {
-            let clean = stem.trim();
-            if !clean.is_empty() {
-                ids.insert(clean.to_string());
+    }
+    let bucket_dir = sessions_root.join(project_bucket);
+    if let Ok(entries) = std::fs::read_dir(&bucket_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".lock") {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                // `artifacts/<id>` or subdirs named by session id
+                if uuid::Uuid::parse_str(&name).is_ok() {
+                    ids.insert(name);
+                }
+                continue;
+            }
+            if let Some((stem, _)) = jeikcode_capabilities::session::strip_session_suffix(&name) {
+                let clean = stem.trim();
+                if !clean.is_empty() {
+                    ids.insert(clean.to_string());
+                }
             }
         }
     }

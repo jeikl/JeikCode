@@ -8,8 +8,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use jeikcode_capabilities::session::{
     clean_legacy_archives, collect_storage_status, execute_legacy_to_sqlite_migration,
-    execute_rollback_to_legacy, is_migration_busy, set_migration_dismissed, set_progress,
-    take_reset_client_cache,
+    execute_rollback_to_legacy, set_migration_dismissed, set_progress, take_reset_client_cache,
+    try_begin_migration_operation,
 };
 use jeikcode_config::Config;
 
@@ -56,7 +56,7 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-    if is_migration_busy() {
+    if !try_begin_migration_operation("scan", 5, "Starting migration") {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": "migration already in progress" })),
@@ -64,6 +64,7 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
             .into_response();
     }
     if state.active_chats.active_operation_count() > 0 {
+        set_progress("idle", 0, "", false, None);
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -73,7 +74,6 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-    set_progress("scan", 5, "Starting migration", true, None);
     let _ = tokio::task::spawn_blocking(|| {
         let home = Config::config_dir();
         if let Err(err) = execute_legacy_to_sqlite_migration(&home) {
@@ -93,7 +93,7 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
 }
 
 async fn start_storage_rollback(State(state): State<AppState>) -> Response {
-    if is_migration_busy() {
+    if !try_begin_migration_operation("rollback", 10, "Starting rollback") {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": "storage operation already in progress" })),
@@ -101,6 +101,7 @@ async fn start_storage_rollback(State(state): State<AppState>) -> Response {
             .into_response();
     }
     if state.active_chats.active_operation_count() > 0 {
+        set_progress("idle", 0, "", false, None);
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -110,7 +111,6 @@ async fn start_storage_rollback(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-    set_progress("rollback", 10, "Starting rollback", true, None);
     let res = spawn_blocking_isolated(|| execute_rollback_to_legacy(&Config::config_dir())).await;
     match res {
         Ok(Ok(())) => (
@@ -126,11 +126,14 @@ async fn start_storage_rollback(State(state): State<AppState>) -> Response {
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            set_progress("error", 0, "Rollback failed", false, Some(err.to_string()));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
     }
 }
 

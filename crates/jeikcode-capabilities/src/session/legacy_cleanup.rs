@@ -1,9 +1,9 @@
 //! Automatic, version-gated legacy clutter cleanup for `$JEIKCODE_HOME`.
 //!
 //! Runs once per `(LEGACY_CLEANUP_SCHEMA_VERSION, app_version)` bump in a background
-//! thread on startup so upgrades clean retired files, orphan sidecars, zero-byte
-//! stale locks, stale `.tmp` leftovers, and orphan `session-inputs/` entries without
-//! blocking HTTP/TUI startup or risking active sessions.
+//! thread on startup so upgrades clean retired files, orphan sidecars, stale `.tmp`
+//! leftovers, and orphan legacy `session-inputs/` entries without blocking HTTP/TUI
+//! startup or risking active sessions.
 
 use std::collections::HashSet;
 use std::fs;
@@ -512,6 +512,17 @@ pub fn run_post_upgrade_cleanup_if_due(
     if !is_cleanup_due(home, app_version) {
         return None;
     }
+    // Backfill any residual v2 sidecars/root JSONs into SQLite (insert-only-if-absent)
+    // before running post-upgrade cleanup sweeps.
+    #[cfg(feature = "codeintel")]
+    if let Err(err) = super::storage_migration::backfill_residual_v2_to_v3(home) {
+        tracing::warn!(
+            target: "jeikcode::legacy_cleanup",
+            %err,
+            "v2->v3 residual backfill failed; skipping post-upgrade cleanup pass"
+        );
+        return None;
+    }
     let report = run_cleanup_with_grace(home, ORPHAN_GRACE);
     write_state(
         home,
@@ -640,13 +651,22 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
     let mut report = LegacyCleanupReport::default();
     sweep_retired_entries(home, now, &mut report);
     let all_live_ids = sweep_sessions_dir(&home.join("sessions"), now, grace, &mut report);
-    sweep_session_inputs(
-        &home.join("session-inputs"),
-        &all_live_ids,
-        now,
-        grace,
-        &mut report,
-    );
+    // In SQLite mode `home/sessions/` no longer lists live sessions; sweeping `session-inputs/`
+    // against that incomplete set would delete unmigrated live session inputs.
+    #[cfg(feature = "codeintel")]
+    let skip_session_inputs = super::sqlite_engine::active_storage_engine_mode(home)
+        == super::sqlite_engine::StorageEngineMode::Sqlite;
+    #[cfg(not(feature = "codeintel"))]
+    let skip_session_inputs = false;
+    if !skip_session_inputs {
+        sweep_session_inputs(
+            &home.join("session-inputs"),
+            &all_live_ids,
+            now,
+            grace,
+            &mut report,
+        );
+    }
     sweep_stale_blob_tmp(&home.join("data").join("blobs"), now, grace, &mut report);
     sweep_partials_and_queues(home, now, grace, &mut report);
     sweep_aged_files_in_dir(
@@ -686,7 +706,11 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
         }
     }
     // Remove superseded root `provider-capabilities.json` only after `cache/` holds the live copy.
-    if home.join("cache").join("provider-capabilities.json").is_file() {
+    if home
+        .join("cache")
+        .join("provider-capabilities.json")
+        .is_file()
+    {
         let old_caps = home.join("provider-capabilities.json");
         if old_caps.is_file() {
             let _ = remove_file_counted(&old_caps, &mut report);
@@ -694,56 +718,10 @@ pub fn run_cleanup_with_grace(home: &Path, grace: Duration) -> LegacyCleanupRepo
     }
     // Safe no-op unless `state/` is completely empty.
     let _ = fs::remove_dir(home.join("state"));
-    sweep_stale_lock_files(
-        &home.join("data").join("locks"),
-        now,
-        STALE_CACHE_TTL,
-        &mut report,
-    );
+    // Never unlink `data/locks/*.{meta.lock,display.lock,lease}` here: `try_lock_exclusive ->
+    // unlock -> drop -> remove_file` has a TOCTOU race that breaks `fs2` mutual exclusion via
+    // double-inode creation on POSIX and `FILE_SHARE_DELETE` races on Windows.
     report
-}
-
-/// Remove aged 0-byte lock/lease files in `data/locks/` only when an exclusive non-blocking
-/// probe lock succeeds, guaranteeing live session locks are never unlinked.
-fn sweep_stale_lock_files(
-    dir: &Path,
-    now: SystemTime,
-    grace: Duration,
-    report: &mut LegacyCleanupReport,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(fname) = name.to_str() else {
-            continue;
-        };
-        let is_lock = fname.ends_with(".meta.lock")
-            || fname.ends_with(".display.lock")
-            || fname.ends_with(".lease");
-        if !is_lock {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > 0 {
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if !is_older_than(modified, now, grace) {
-            continue;
-        }
-        if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) {
-            if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
-                let _ = fs2::FileExt::unlock(&file);
-                drop(file);
-                let _ = remove_file_counted(&path, report);
-            }
-        }
-    }
 }
 
 /// Spawn the version-gated cleanup once per process on a detached background thread.

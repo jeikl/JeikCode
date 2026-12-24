@@ -1141,6 +1141,14 @@ fn fallback_session_files_may_match(
     file_buf: &mut Vec<u8>,
     cancel: &SearchCancelToken,
 ) -> bool {
+    // In SQLite mode residual files in `sessions/` may be stale relative to live shard data.
+    if jeikcode_capabilities::session::sqlite_engine::sqlite_data_dir_for_sessions_root(
+        sessions_root,
+    )
+    .is_some()
+    {
+        return true;
+    }
     let bucket_dir = sessions_root.join(&entry.project_bucket);
     let mut candidates = Vec::with_capacity(5);
     if entry.presence == CatalogPresence::LegacyOnly {

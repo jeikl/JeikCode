@@ -142,7 +142,8 @@ pub use storage_migration::{
     create_tar_zst_archive, current_progress, execute_legacy_to_sqlite_migration,
     execute_rollback_to_legacy, extract_tar_zst_archive, is_migration_busy,
     mark_reset_client_cache, set_migration_dismissed, set_progress, take_reset_client_cache,
-    NewSessionDoneMarker, StorageMigrationPref, StorageMigrationProgress, StorageStatusSnapshot,
+    try_begin_migration_operation, NewSessionDoneMarker, StorageMigrationPref,
+    StorageMigrationProgress, StorageStatusSnapshot,
 };
 pub use task_ledger::{
     format_closed_records_as_interrupt_events, read_log_lines_page, read_log_lines_page_if_exists,

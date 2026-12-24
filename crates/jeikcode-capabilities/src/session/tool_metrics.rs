@@ -233,9 +233,14 @@ impl SessionManager {
     pub fn append_tool_metric(&self, id: &str, record: &ToolMetricRecord) -> SessionResult<()> {
         super::manager::validate_session_id(id)?;
         #[cfg(feature = "codeintel")]
-        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
-            db.record_tool_metric(id, record);
-            return Ok(());
+        {
+            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+                db.record_tool_metric(id, record);
+                return Ok(());
+            }
+            if super::sqlite_engine::sqlite_context_for_bucket(self.root()).is_some() {
+                return Ok(());
+            }
         }
         let path = self.tool_metrics_path(id)?;
         let mut line = serde_json::to_vec(record).map_err(|error| SessionStoreError::Corrupt {
@@ -250,10 +255,15 @@ impl SessionManager {
     pub fn read_tool_metrics_events(&self, id: &str) -> SessionResult<Vec<ToolMetricRecord>> {
         super::manager::validate_session_id(id)?;
         #[cfg(feature = "codeintel")]
-        if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
-            let from_db = db.read_tool_metrics_events(id);
-            if !from_db.is_empty() {
-                return Ok(from_db);
+        {
+            let in_sqlite = super::sqlite_engine::sqlite_context_for_bucket(self.root()).is_some();
+            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(self.root()) {
+                let from_db = db.read_tool_metrics_events(id);
+                if in_sqlite || !from_db.is_empty() {
+                    return Ok(from_db);
+                }
+            } else if in_sqlite {
+                return Ok(Vec::new());
             }
         }
         let path = self.tool_metrics_path(id)?;

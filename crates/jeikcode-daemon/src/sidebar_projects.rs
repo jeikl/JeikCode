@@ -174,6 +174,7 @@ fn load_from_path_checked(path: &Path) -> std::io::Result<SidebarFile> {
     })
 }
 
+#[cfg(test)]
 fn load_from_path(path: &Path) -> SidebarFile {
     match load_from_path_checked(path) {
         Ok(state) => state,
@@ -184,18 +185,29 @@ fn load_from_path(path: &Path) -> SidebarFile {
     }
 }
 
-fn load() -> SidebarFile {
-    let path = state_path();
-    if let Some(home) = path.parent() {
-        if let Some(raw) =
-            jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "sidebar", "projects")
-        {
-            if let Ok(state) = serde_json::from_str::<SidebarFile>(&raw) {
-                return state;
+fn load_checked_for_path(path: &Path) -> Result<SidebarFile, String> {
+    if path == state_path() {
+        if let Some(home) = path.parent() {
+            if let Some(raw) =
+                jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "sidebar", "projects")
+            {
+                return serde_json::from_str::<SidebarFile>(&raw)
+                    .map_err(|err| format!("parse sidebar kv_state: {err}"));
             }
         }
     }
-    load_from_path(&path)
+    load_from_path_checked(path).map_err(|err| err.to_string())
+}
+
+fn load() -> SidebarFile {
+    let path = state_path();
+    match load_checked_for_path(&path) {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "failed to load sidebar state");
+            SidebarFile::default()
+        }
+    }
 }
 
 fn save_to_path(path: &Path, state: &SidebarFile) {
@@ -271,7 +283,7 @@ pub(crate) fn sidebar_file_path() -> PathBuf {
 fn with_state_in_path<T>(path: &Path, mutate: impl FnOnce(&mut SidebarFile) -> T) -> T {
     let _guard = lock();
     // 瞬态读/解析失败时严禁将空默认值写回覆盖原有置顶与隐藏配置。
-    let mut state = match load_from_path_checked(path) {
+    let mut state = match load_checked_for_path(path) {
         Ok(state) => state,
         Err(err) => {
             tracing::warn!(
@@ -442,7 +454,7 @@ fn reveal_live_locked(state: &mut SidebarFile) -> bool {
 
 fn snapshot_in(path: &Path) -> SidebarView {
     let _guard = lock();
-    let (mut state, writable) = match load_from_path_checked(path) {
+    let (mut state, writable) = match load_checked_for_path(path) {
         Ok(state) => (state, true),
         Err(err) => {
             tracing::warn!(

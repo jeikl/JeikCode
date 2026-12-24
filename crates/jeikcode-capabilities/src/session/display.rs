@@ -3057,6 +3057,12 @@ impl SessionManager {
                     }
                 })?;
             }
+            store.delete_timeline_items_for_session(id).map_err(|e| {
+                super::manager::SessionStoreError::Io {
+                    path: data_dir.clone(),
+                    source: e,
+                }
+            })?;
             return Ok(());
         }
         for path in [

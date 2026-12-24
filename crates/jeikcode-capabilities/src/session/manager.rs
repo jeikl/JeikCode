@@ -1901,8 +1901,8 @@ impl SessionManager {
                 });
             };
             ensure_size("rewind ledger", bytes.len(), MAX_META_BYTES)?;
-            let ledger: super::rewind::RewindLedger = serde_json::from_slice(&bytes)
-                .map_err(|source| SessionStoreError::Corrupt {
+            let ledger: super::rewind::RewindLedger =
+                serde_json::from_slice(&bytes).map_err(|source| SessionStoreError::Corrupt {
                     kind: "rewind ledger",
                     message: source.to_string(),
                 })?;
@@ -1984,9 +1984,13 @@ impl SessionManager {
             else {
                 return Ok(None);
             };
-            ensure_size("rewind transaction", bytes.len(), MAX_REWIND_TRANSACTION_BYTES)?;
-            let journal: super::rewind::RewindTransactionJournal = serde_json::from_slice(&bytes)
-                .map_err(|source| SessionStoreError::Corrupt {
+            ensure_size(
+                "rewind transaction",
+                bytes.len(),
+                MAX_REWIND_TRANSACTION_BYTES,
+            )?;
+            let journal: super::rewind::RewindTransactionJournal =
+                serde_json::from_slice(&bytes).map_err(|source| SessionStoreError::Corrupt {
                     kind: "rewind transaction",
                     message: source.to_string(),
                 })?;
@@ -3510,24 +3514,67 @@ impl SessionManager {
                 copy_dir_files_best_effort(&src_art, &dst_art);
             }
         }
-        if let (Ok(src_img), Ok(dst_img)) = (
-            self.path_for(source_id, "images.json"),
-            destination_manager.path_for(destination_id, "images.json"),
-        ) {
-            if src_img.is_file() {
-                let _ = fs::copy(&src_img, &dst_img);
+        #[cfg(feature = "codeintel")]
+        let copied_docs_via_sqlite = if let Some((src_data_dir, _)) =
+            super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        {
+            if let Ok(src_store) =
+                super::sqlite_repo::SqliteSessionStore::open_shared(&src_data_dir)
+            {
+                let dst_store =
+                    super::sqlite_engine::sqlite_context_for_bucket(&destination_manager.root)
+                        .and_then(|(dst_data_dir, _)| {
+                            super::sqlite_repo::SqliteSessionStore::open_shared(&dst_data_dir).ok()
+                        });
+                if let Some(dst_store) = dst_store {
+                    if let Ok(Some(bytes)) = src_store.load_session_doc(source_id, "images") {
+                        let _ = dst_store.save_session_doc(destination_id, "images", &bytes);
+                    }
+                    if let Ok(Some(bytes)) = src_store.load_session_doc(source_id, "transcript") {
+                        let _ = dst_store.save_session_doc(destination_id, "transcript", &bytes);
+                        if is_partial_or_custom {
+                            let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+                            let _ = destination_manager
+                                .retain_transcript_turns(destination_id, &surviving_turns);
+                        }
+                    }
+                    if !is_partial_or_custom {
+                        if let Ok(Some(bytes)) = src_store.load_session_doc(source_id, "todo") {
+                            let _ = dst_store.save_session_doc(destination_id, "todo", &bytes);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-        }
-        if let (Ok(src_jsonl), Ok(dst_jsonl)) = (
-            self.jsonl_path(source_id),
-            destination_manager.jsonl_path(destination_id),
-        ) {
-            if src_jsonl.is_file() {
-                let _ = fs::copy(&src_jsonl, &dst_jsonl);
-                if is_partial_or_custom {
-                    let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
-                    let _ = destination_manager
-                        .retain_transcript_turns(destination_id, &surviving_turns);
+        } else {
+            false
+        };
+        #[cfg(not(feature = "codeintel"))]
+        let copied_docs_via_sqlite = false;
+        if !copied_docs_via_sqlite {
+            if let (Ok(src_img), Ok(dst_img)) = (
+                self.path_for(source_id, "images.json"),
+                destination_manager.path_for(destination_id, "images.json"),
+            ) {
+                if src_img.is_file() {
+                    let _ = fs::copy(&src_img, &dst_img);
+                }
+            }
+            if let (Ok(src_jsonl), Ok(dst_jsonl)) = (
+                self.jsonl_path(source_id),
+                destination_manager.jsonl_path(destination_id),
+            ) {
+                if src_jsonl.is_file() {
+                    let _ = fs::copy(&src_jsonl, &dst_jsonl);
+                    if is_partial_or_custom {
+                        let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+                        let _ = destination_manager
+                            .retain_transcript_turns(destination_id, &surviving_turns);
+                    }
                 }
             }
         }
@@ -3540,12 +3587,14 @@ impl SessionManager {
             }
             let _ = destination_manager.persist_todo_board(destination_id);
         } else {
-            if let (Ok(src), Ok(dst)) = (
-                self.todo_board_path(source_id),
-                destination_manager.todo_board_path(destination_id),
-            ) {
-                if src.is_file() {
-                    let _ = fs::copy(&src, &dst);
+            if !copied_docs_via_sqlite {
+                if let (Ok(src), Ok(dst)) = (
+                    self.todo_board_path(source_id),
+                    destination_manager.todo_board_path(destination_id),
+                ) {
+                    if src.is_file() {
+                        let _ = fs::copy(&src, &dst);
+                    }
                 }
             }
             if let Some(board) = crate::tools::read_todo_board(source_id) {
@@ -3602,6 +3651,17 @@ impl SessionManager {
     }
 
     fn transcript_is_empty(&self, id: &str) -> bool {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) else {
+                return false;
+            };
+            return match store.stat_session_doc(id, "transcript") {
+                Ok(Some((len, _))) => len == 0,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+        }
         let Ok(path) = self.jsonl_path(id) else {
             return false;
         };
@@ -4928,7 +4988,7 @@ impl SessionManager {
                     .append_session_doc_bytes(&doc_id, doc_kind, line, MAX_JSONL_BYTES)
                     .map_err(|e| io_at(&data_dir, e))?;
                 if doc_kind == "display_log" {
-                    let _ = store.index_display_jsonl_into_timeline(&doc_id, line);
+                    let _ = store.index_display_jsonl_into_timeline(&doc_id, line, false);
                 }
                 return Ok(());
             }
@@ -5037,7 +5097,7 @@ impl SessionManager {
                     .save_session_doc(&doc_id, doc_kind, bytes)
                     .map_err(|e| io_at(&data_dir, e))?;
                 if doc_kind == "display_log" {
-                    let _ = store.index_display_jsonl_into_timeline(&doc_id, bytes);
+                    let _ = store.index_display_jsonl_into_timeline(&doc_id, bytes, true);
                 }
                 return Ok(());
             }
@@ -5860,18 +5920,23 @@ fn scan_single_session_in_bucket(
     #[cfg(feature = "codeintel")]
     if let Some(data_dir) = super::sqlite_engine::sqlite_data_dir_for_sessions_root(sessions_root) {
         if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
-            if let Ok(Some(json)) = store.load_raw_meta_json(id) {
-                if let Ok(meta) = deserialize::<SessionMeta>(json.as_bytes(), "session meta") {
-                    if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
-                        if let Some(entry) = catalog_entry(
-                            project_bucket.to_string(),
-                            id.to_string(),
-                            CatalogAggregate {
-                                native: Some(meta),
-                                legacy: None,
-                            },
-                        ) {
-                            scan.entries.push(entry);
+            if store
+                .session_belongs_to_bucket(id, project_bucket)
+                .unwrap_or(false)
+            {
+                if let Ok(Some(json)) = store.load_raw_meta_json(id) {
+                    if let Ok(meta) = deserialize::<SessionMeta>(json.as_bytes(), "session meta") {
+                        if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
+                            if let Some(entry) = catalog_entry(
+                                project_bucket.to_string(),
+                                id.to_string(),
+                                CatalogAggregate {
+                                    native: Some(meta),
+                                    legacy: None,
+                                },
+                            ) {
+                                scan.entries.push(entry);
+                            }
                         }
                     }
                 }

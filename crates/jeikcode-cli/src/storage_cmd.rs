@@ -90,13 +90,20 @@ pub fn handle_storage(cmd: &StorageCli) -> Result<()> {
 fn detect_storage_layout(home: &Path) -> StorageLayoutSnapshot {
     let data_dir = home.join("data");
     let has_catalog = data_dir.join("catalog.db").exists();
-    let has_marker = data_dir.join("new_session_done").exists();
-    let storage_mode = if has_catalog && has_marker {
-        "sqlite"
-    } else if has_catalog {
-        "sqlite_initializing"
-    } else {
-        "legacy"
+    let env_override = std::env::var("JEIKCODE_STORAGE_ENGINE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let marker_done = fs::read(data_dir.join("new_session_done"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|val| val.get("done").and_then(|v| v.as_bool()))
+        == Some(true);
+    let storage_mode = match env_override.as_deref() {
+        Some("sqlite") => "sqlite",
+        Some("legacy") => "legacy",
+        _ if has_catalog && marker_done => "sqlite",
+        _ if has_catalog => "sqlite_initializing",
+        _ => "legacy",
     };
 
     let mut shard_files = Vec::new();

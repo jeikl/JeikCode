@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use jeikcode_kernel::message::SessionSnapshot;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 
 use super::blob_store::{
@@ -86,6 +86,8 @@ pub struct NewTimelineItem {
     pub stop_reason: Option<String>,
     pub is_error: bool,
     pub elapsed_ms: Option<u64>,
+    pub notice_kind: Option<String>,
+    pub severity: Option<String>,
     pub created_at_ms: u64,
     pub parts: Vec<NewTimelinePart>,
 }
@@ -179,6 +181,7 @@ impl SqliteSessionStore {
                 "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
                  VALUES (?1, ?2, 1, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET
+                     generation = MAX(session_heads.generation, excluded.generation),
                      meta_json = excluded.meta_json,
                      updated_at_ms = excluded.updated_at_ms",
                 params![sid, gen, meta_json, ts],
@@ -200,6 +203,7 @@ impl SqliteSessionStore {
                      turn_count = excluded.turn_count,
                      message_count = excluded.message_count,
                      has_error = excluded.has_error,
+                     generation = MAX(sessions.generation, excluded.generation),
                      last_sent_at_ms = MAX(sessions.last_sent_at_ms, excluded.last_sent_at_ms),
                      updated_at_ms = excluded.updated_at_ms,
                      deleted_at_ms = NULL",
@@ -276,105 +280,112 @@ impl SqliteSessionStore {
 
         let item_w = item.clone();
         let part_kinds: Vec<String> = item.parts.iter().map(|p| p.part_kind.clone()).collect();
-        let seq = self.engine.shard(&item.session_id).write_immediate(move |tx| {
-            // Invariant 3: idempotency check BEFORE incrementing `next_seq`.
-            if let Some(cid) = item_w.client_input_id.as_deref() {
-                let existing: Option<i64> = tx
-                    .query_row(
-                        "SELECT seq FROM timeline_items
+        let seq = self
+            .engine
+            .shard(&item.session_id)
+            .write_immediate(move |tx| {
+                // Invariant 3: idempotency check BEFORE incrementing `next_seq`.
+                if let Some(cid) = item_w.client_input_id.as_deref() {
+                    let existing: Option<i64> = tx
+                        .query_row(
+                            "SELECT seq FROM timeline_items
                          WHERE session_id = ?1 AND client_input_id = ?2",
-                        params![item_w.session_id, cid],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                if let Some(seq) = existing {
-                    return Ok(seq.max(0) as u64);
+                            params![item_w.session_id, cid],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    if let Some(seq) = existing {
+                        return Ok(seq.max(0) as u64);
+                    }
                 }
-            }
 
-            // Invariant 1 + 2: fencing generation check + atomic monotonic seq allocation.
-            let allocated: i64 = tx
-                .query_row(
-                    "UPDATE session_heads
+                // Invariant 1 + 2: fencing generation check + atomic monotonic seq allocation.
+                let allocated: i64 = tx
+                    .query_row(
+                        "UPDATE session_heads
                      SET next_seq = next_seq + 1,
                          updated_at_ms = MAX(updated_at_ms, ?3)
                      WHERE id = ?1 AND generation = ?2
                      RETURNING next_seq - 1",
-                    params![
-                        item_w.session_id,
-                        item_w.expected_generation.max(1) as i64,
-                        item_w.created_at_ms as i64,
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => {
-                        io_err("fencing generation mismatch or session deleted")
-                    }
-                    other => io_err(other),
-                })?;
+                        params![
+                            item_w.session_id,
+                            item_w.expected_generation.max(1) as i64,
+                            item_w.created_at_ms as i64,
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => {
+                            io_err("fencing generation mismatch or session deleted")
+                        }
+                        other => io_err(other),
+                    })?;
 
-            let out_idx = item_w
-                .tool_output_idx
-                .as_deref()
-                .map(|s| truncate_utf8(s, MAX_FTS_TOOL_OUTPUT_BYTES));
-            tx.execute(
-                "INSERT INTO timeline_items (
+                let out_idx = item_w
+                    .tool_output_idx
+                    .as_deref()
+                    .map(|s| truncate_utf8(s, MAX_FTS_TOOL_OUTPUT_BYTES));
+                tx.execute(
+                    "INSERT INTO timeline_items (
                      id, session_id, seq, turn_id, role, item_kind, audience, synthetic,
                      is_root_turn, client_input_id, content_text, reasoning_text, tool_name,
-                     tool_args_idx, tool_output_idx, stop_reason, is_error, elapsed_ms, created_at_ms
+                     tool_args_idx, tool_output_idx, stop_reason, is_error, elapsed_ms,
+                     notice_kind, severity, created_at_ms
                  ) VALUES (
-                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18, ?19, ?20, ?21
                  )",
-                params![
-                    item_w.id,
-                    item_w.session_id,
-                    allocated,
-                    item_w.turn_id as i64,
-                    item_w.role,
-                    item_w.item_kind,
-                    item_w.audience,
-                    i64::from(item_w.synthetic),
-                    i64::from(item_w.is_root_turn),
-                    item_w.client_input_id,
-                    item_w.content_text,
-                    item_w.reasoning_text,
-                    item_w.tool_name,
-                    item_w.tool_args_idx,
-                    out_idx,
-                    item_w.stop_reason,
-                    i64::from(item_w.is_error),
-                    item_w.elapsed_ms.map(|v| v as i64),
-                    item_w.created_at_ms as i64,
-                ],
-            )
-            .map_err(io_err)?;
-
-            for ((order, part_id, call_id, event_id, blob_sha, payload), kind) in
-                resolved_parts.into_iter().zip(part_kinds.into_iter())
-            {
-                tx.execute(
-                    "INSERT INTO timeline_parts (
-                         part_id, session_id, item_id, part_order, part_kind,
-                         call_id, event_id, blob_sha256, payload_json, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
-                        part_id,
-                        item_w.session_id,
                         item_w.id,
-                        i64::from(order),
-                        kind,
-                        call_id,
-                        event_id,
-                        blob_sha,
-                        payload,
+                        item_w.session_id,
+                        allocated,
+                        item_w.turn_id as i64,
+                        item_w.role,
+                        item_w.item_kind,
+                        item_w.audience,
+                        i64::from(item_w.synthetic),
+                        i64::from(item_w.is_root_turn),
+                        item_w.client_input_id,
+                        item_w.content_text,
+                        item_w.reasoning_text,
+                        item_w.tool_name,
+                        item_w.tool_args_idx,
+                        out_idx,
+                        item_w.stop_reason,
+                        i64::from(item_w.is_error),
+                        item_w.elapsed_ms.map(|v| v as i64),
+                        item_w.notice_kind,
+                        item_w.severity,
                         item_w.created_at_ms as i64,
                     ],
                 )
                 .map_err(io_err)?;
-            }
-            Ok(allocated.max(0) as u64)
-        })?;
+
+                for ((order, part_id, call_id, event_id, blob_sha, payload), kind) in
+                    resolved_parts.into_iter().zip(part_kinds.into_iter())
+                {
+                    tx.execute(
+                        "INSERT INTO timeline_parts (
+                         part_id, session_id, item_id, part_order, part_kind,
+                         call_id, event_id, blob_sha256, payload_json, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            part_id,
+                            item_w.session_id,
+                            item_w.id,
+                            i64::from(order),
+                            kind,
+                            call_id,
+                            event_id,
+                            blob_sha,
+                            payload,
+                            item_w.created_at_ms as i64,
+                        ],
+                    )
+                    .map_err(io_err)?;
+                }
+                Ok(allocated.max(0) as u64)
+            })?;
 
         let sid = item.session_id.clone();
         let ts = item.created_at_ms as i64;
@@ -575,6 +586,21 @@ impl SqliteSessionStore {
         let sid = session_id.to_string();
         let ts = now_ms().max(0);
         self.engine.shard(session_id).write_immediate(move |tx| {
+            let has_head = tx
+                .query_row(
+                    "SELECT 1 FROM session_heads WHERE id = ?1",
+                    params![sid],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(io_err)?
+                .is_some();
+            if !has_head {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("session head missing for snapshot save: {sid}"),
+                ));
+            }
             tx.execute(
                 "INSERT INTO context_snapshots (session_id, cache_epoch, payload_blob, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4)
@@ -591,13 +617,13 @@ impl SqliteSessionStore {
 
     pub fn load_context_snapshot(&self, session_id: &str) -> io::Result<Option<SessionSnapshot>> {
         let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
-                    params![session_id],
-                    |row| row.get(0),
-                )
-                .ok())
+            conn.query_row(
+                "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io_err)
         })?;
         let Some(blob) = blob else {
             return Ok(None);
@@ -642,14 +668,14 @@ impl SqliteSessionStore {
         doc_kind: &str,
     ) -> io::Result<Option<Vec<u8>>> {
         let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT payload_blob FROM session_docs
-                     WHERE session_id = ?1 AND doc_kind = ?2",
-                    params![session_id, doc_kind],
-                    |row| row.get(0),
-                )
-                .ok())
+            conn.query_row(
+                "SELECT payload_blob FROM session_docs
+                 WHERE session_id = ?1 AND doc_kind = ?2",
+                params![session_id, doc_kind],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io_err)
         })?;
         match blob {
             Some(b) => Ok(Some(decompress_zstd_bytes(&b)?)),
@@ -663,19 +689,19 @@ impl SqliteSessionStore {
         doc_kind: &str,
     ) -> io::Result<Option<(u64, u64)>> {
         self.engine.shard(session_id).with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT raw_len, updated_at_ms FROM session_docs
-                     WHERE session_id = ?1 AND doc_kind = ?2",
-                    params![session_id, doc_kind],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?.max(0) as u64,
-                            row.get::<_, i64>(1)?.max(0) as u64,
-                        ))
-                    },
-                )
-                .ok())
+            conn.query_row(
+                "SELECT raw_len, updated_at_ms FROM session_docs
+                 WHERE session_id = ?1 AND doc_kind = ?2",
+                params![session_id, doc_kind],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u64,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(io_err)
         })
     }
 
@@ -715,7 +741,8 @@ impl SqliteSessionStore {
                     params![sid, kind],
                     |row| row.get(0),
                 )
-                .ok();
+                .optional()
+                .map_err(io_err)?;
             let decoded = match existing {
                 Some(b) => Some(decompress_zstd_bytes(&b)?),
                 None => None,
@@ -769,7 +796,8 @@ impl SqliteSessionStore {
                     params![sid, kind],
                     |row| row.get(0),
                 )
-                .ok();
+                .optional()
+                .map_err(io_err)?;
             let mut buf = match existing {
                 Some(b) => decompress_zstd_bytes(&b)?,
                 None => Vec::new(),
@@ -839,6 +867,7 @@ impl SqliteSessionStore {
                      turn_count = excluded.turn_count,
                      message_count = excluded.message_count,
                      has_error = excluded.has_error,
+                     generation = MAX(sessions.generation, excluded.generation),
                      last_sent_at_ms = MAX(sessions.last_sent_at_ms, excluded.last_sent_at_ms),
                      updated_at_ms = excluded.updated_at_ms,
                      deleted_at_ms = NULL",
@@ -888,8 +917,8 @@ impl SqliteSessionStore {
             Some(snap) => Some(self.prepare_snapshot_blob(&summary.id, snap)?),
             None => None,
         };
-        let pres_entry = presentation_bytes
-            .map(|bytes| (compress_zstd_bytes(bytes), bytes.len() as i64));
+        let pres_entry =
+            presentation_bytes.map(|bytes| (compress_zstd_bytes(bytes), bytes.len() as i64));
         let sid = summary.id.clone();
         let gen = summary.generation.max(1) as i64;
         let ts = summary.updated_at_ms as i64;
@@ -899,6 +928,7 @@ impl SqliteSessionStore {
                 "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
                  VALUES (?1, ?2, 1, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET
+                     generation = MAX(session_heads.generation, excluded.generation),
                      meta_json = excluded.meta_json,
                      updated_at_ms = excluded.updated_at_ms",
                 params![sid, gen, json_owned, ts],
@@ -1082,12 +1112,62 @@ impl SqliteSessionStore {
         })
     }
 
+    pub fn list_bucket_session_ids(&self, project_bucket: &str) -> io::Result<Vec<String>> {
+        self.engine.catalog.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM sessions
+                     WHERE project_bucket = ?1 AND deleted_at_ms IS NULL
+                     ORDER BY updated_at_ms DESC",
+                )
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map(params![project_bucket], |row| row.get::<_, String>(0))
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            Ok(out)
+        })
+    }
+
+    pub fn session_belongs_to_bucket(
+        &self,
+        session_id: &str,
+        project_bucket: &str,
+    ) -> io::Result<bool> {
+        self.engine.catalog.with_reader(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM sessions
+                 WHERE id = ?1 AND project_bucket = ?2 AND deleted_at_ms IS NULL",
+                params![session_id, project_bucket],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(io_err)
+            .map(|r| r.is_some())
+        })
+    }
+
+    pub fn delete_timeline_items_for_session(&self, session_id: &str) -> io::Result<()> {
+        let sid = session_id.to_string();
+        self.engine.shard(session_id).write_immediate(move |tx| {
+            tx.execute(
+                "DELETE FROM timeline_items WHERE session_id = ?1",
+                params![sid],
+            )
+            .map_err(io_err)?;
+            Ok(())
+        })
+    }
+
     /// Best-effort sync of `.display.jsonl` records into `timeline_items` so FTS5 `timeline_fts`
     /// stays live for messages written or rewritten while running on SQLite mode.
+    /// Pass `replace_all = true` when overwriting the full log so deleted/rewound rows are pruned.
     pub fn index_display_jsonl_into_timeline(
         &self,
         session_id: &str,
         bytes: &[u8],
+        replace_all: bool,
     ) -> io::Result<()> {
         let mut parsed = Vec::new();
         for line in bytes.split(|&b| b == b'\n') {
@@ -1098,7 +1178,7 @@ impl SqliteSessionStore {
                 parsed.push(rec);
             }
         }
-        if parsed.is_empty() {
+        if parsed.is_empty() && !replace_all {
             return Ok(());
         }
         let sid = session_id.to_string();
@@ -1109,14 +1189,24 @@ impl SqliteSessionStore {
                     params![sid],
                     |_| Ok(()),
                 )
-                .is_ok();
+                .optional()
+                .map_err(io_err)?
+                .is_some();
             if !has_head {
                 return Ok(());
             }
+            let mut retained_ids: std::collections::HashSet<String> = if replace_all {
+                std::collections::HashSet::with_capacity(parsed.len())
+            } else {
+                std::collections::HashSet::new()
+            };
             for (idx, rec) in parsed.into_iter().enumerate() {
                 let item_id = rec.id.unwrap_or_else(|| {
                     format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32))
                 });
+                if replace_all {
+                    retained_ids.insert(item_id.clone());
+                }
                 let tool_name = rec.tool_calls.first().map(|tc| tc.name.clone());
                 let tool_args = rec.tool_calls.first().map(|tc| tc.arguments.clone());
                 let notice_kind = rec
@@ -1135,7 +1225,9 @@ impl SqliteSessionStore {
                         params![item_id],
                         |_| Ok(()),
                     )
-                    .is_ok();
+                    .optional()
+                    .map_err(io_err)?
+                    .is_some();
                 if exists {
                     tx.execute(
                         "UPDATE timeline_items
@@ -1202,6 +1294,25 @@ impl SqliteSessionStore {
                         ],
                     )
                     .map_err(io_err)?;
+                }
+            }
+            if replace_all {
+                let existing_ids: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare("SELECT id FROM timeline_items WHERE session_id = ?1")
+                        .map_err(io_err)?;
+                    let out = stmt
+                        .query_map(params![sid], |row| row.get::<_, String>(0))
+                        .map_err(io_err)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(io_err)?;
+                    out
+                };
+                for old_id in existing_ids {
+                    if !retained_ids.contains(&old_id) {
+                        tx.execute("DELETE FROM timeline_items WHERE id = ?1", params![old_id])
+                            .map_err(io_err)?;
+                    }
                 }
             }
             Ok(())
@@ -1535,6 +1646,8 @@ mod tests {
                         stop_reason: None,
                         is_error: false,
                         elapsed_ms: None,
+                        notice_kind: None,
+                        severity: None,
                         created_at_ms: 2_000 + s_idx as u64,
                         parts: vec![NewTimelinePart {
                             part_id: format!("{sid}-p0"),
@@ -1579,6 +1692,8 @@ mod tests {
                                 stop_reason: None,
                                 is_error: false,
                                 elapsed_ms: None,
+                                notice_kind: None,
+                                severity: None,
                                 created_at_ms: 2_000 + s_idx as u64 + m,
                                 parts: Vec::new(),
                             })
@@ -1641,6 +1756,8 @@ mod tests {
             stop_reason: None,
             is_error: false,
             elapsed_ms: None,
+            notice_kind: None,
+            severity: None,
             created_at_ms: 9_999,
             parts: Vec::new(),
         });

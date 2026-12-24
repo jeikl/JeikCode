@@ -383,10 +383,39 @@ fn write_task_ledger_atomic(path: &Path, ledger: &SessionTaskLedger) -> SessionR
     }
 }
 
-fn mutate_task_ledger_at<R>(
+fn mutate_task_ledger_at<R: Send + 'static>(
     path: &Path,
-    f: impl FnOnce(&mut SessionTaskLedger) -> R,
+    f: impl FnOnce(&mut SessionTaskLedger) -> R + Send + 'static,
 ) -> SessionResult<R> {
+    #[cfg(feature = "codeintel")]
+    if let Some((data_dir, sid)) = sqlite_tasks_target(path) {
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| map_io(&data_dir, e))?;
+        let display_path = path.to_path_buf();
+        return store
+            .update_session_doc_atomic(&sid, "tasks", move |existing| {
+                let mut ledger = match existing {
+                    Some(bytes) if !bytes.is_empty() => {
+                        serde_json::from_slice::<SessionTaskLedger>(&bytes).map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{}: {error}", display_path.display()),
+                            )
+                        })?
+                    }
+                    _ => SessionTaskLedger::default(),
+                };
+                let out = f(&mut ledger);
+                let payload = serde_json::to_vec_pretty(&ledger).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: {error}", display_path.display()),
+                    )
+                })?;
+                Ok((super::sqlite_repo::SessionDocMutation::Set(payload), out))
+            })
+            .map_err(|e| map_io(&data_dir, e));
+    }
     let lock = lock_for_ledger_path(path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut ledger = read_task_ledger_at(path)?;
@@ -413,7 +442,7 @@ fn record_task_log_ref(task_logs: &mut Vec<PersistedTaskLogRef>, task_id: &str, 
 }
 
 pub fn upsert_running_task_at(path: &Path, task: PersistedRunningTask) -> SessionResult<()> {
-    mutate_task_ledger_at(path, |ledger| {
+    mutate_task_ledger_at(path, move |ledger| {
         record_task_log_ref(&mut ledger.task_logs, &task.task_id, &task.log_path);
         if let Some(existing) = ledger
             .running_tasks
@@ -428,7 +457,8 @@ pub fn upsert_running_task_at(path: &Path, task: PersistedRunningTask) -> Sessio
 }
 
 pub fn remove_running_task_at(path: &Path, task_id: &str) -> SessionResult<bool> {
-    mutate_task_ledger_at(path, |ledger| {
+    let task_id = task_id.to_string();
+    mutate_task_ledger_at(path, move |ledger| {
         let before = ledger.running_tasks.len();
         ledger.running_tasks.retain(|item| item.task_id != task_id);
         ledger.running_tasks.len() != before
@@ -437,7 +467,7 @@ pub fn remove_running_task_at(path: &Path, task_id: &str) -> SessionResult<bool>
 
 pub fn record_closed_task_at(path: &Path, mut record: ClosedTaskRecord) -> SessionResult<()> {
     record.incremental_tail = truncate_tail_utf8(&record.incremental_tail, MAX_CLOSED_TAIL_BYTES);
-    mutate_task_ledger_at(path, |ledger| {
+    mutate_task_ledger_at(path, move |ledger| {
         record_task_log_ref(&mut ledger.task_logs, &record.task_id, &record.log_path);
         ledger
             .running_tasks
@@ -471,11 +501,12 @@ pub fn reconcile_daemon_restart_at(path: &Path, current_boot_id: &str) -> Sessio
         return Ok(0);
     }
     let now_u64 = u64::try_from(now_ms().max(0)).unwrap_or(0);
-    mutate_task_ledger_at(path, |ledger| {
+    let boot_id = current_boot_id.to_string();
+    mutate_task_ledger_at(path, move |ledger| {
         let mut kept = Vec::with_capacity(ledger.running_tasks.len());
         let mut moved = 0usize;
         for entry in ledger.running_tasks.drain(..) {
-            if entry.daemon_boot_id == current_boot_id {
+            if entry.daemon_boot_id == boot_id {
                 kept.push(entry);
                 continue;
             }

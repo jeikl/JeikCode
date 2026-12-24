@@ -15,7 +15,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -624,12 +624,19 @@ enum DbCmd {
     Shutdown,
 }
 
+struct ReaderPoolState {
+    conns: Vec<Connection>,
+    active: usize,
+    closing: bool,
+}
+
 /// Handle to one SQLite file with a single dedicated OS writer thread and a bounded read pool.
 pub struct DbHandle {
     path: PathBuf,
     writer_tx: SyncSender<DbCmd>,
     writer_join: Mutex<Option<JoinHandle<()>>>,
-    readers: Mutex<Vec<Connection>>,
+    readers: Mutex<ReaderPoolState>,
+    readers_idle: Condvar,
 }
 
 impl DbHandle {
@@ -677,7 +684,12 @@ impl DbHandle {
             path,
             writer_tx,
             writer_join: Mutex::new(Some(join)),
-            readers: Mutex::new(readers),
+            readers: Mutex::new(ReaderPoolState {
+                conns: readers,
+                active: 0,
+                closing: false,
+            }),
+            readers_idle: Condvar::new(),
         })
     }
 
@@ -727,23 +739,44 @@ impl DbHandle {
 
     /// Borrow a short-lived read-only connection; callers must materialize results before return.
     pub fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
-        let pooled = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let pooled = {
+            let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.closing {
+                return Err(io_err("sqlite handle shutting down"));
+            }
+            pool.active += 1;
+            pool.conns.pop()
+        };
         let conn = match pooled {
             Some(c) => c,
-            None => {
-                let c = Connection::open_with_flags(
-                    &self.path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .map_err(io_err)?;
-                configure_reader_conn(&c)?;
-                c
-            }
+            None => match Connection::open_with_flags(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(io_err)
+            .and_then(|c| configure_reader_conn(&c).map(|()| c))
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.active = pool.active.saturating_sub(1);
+                    if pool.active == 0 {
+                        self.readers_idle.notify_all();
+                    }
+                    return Err(err);
+                }
+            },
         };
         let res = f(&conn);
         let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < DEFAULT_READ_POOL_SIZE {
-            pool.push(conn);
+        pool.active = pool.active.saturating_sub(1);
+        if !pool.closing && pool.conns.len() < DEFAULT_READ_POOL_SIZE {
+            pool.conns.push(conn);
+        } else {
+            drop(conn);
+        }
+        if pool.active == 0 {
+            self.readers_idle.notify_all();
         }
         res
     }
@@ -786,10 +819,17 @@ impl DbHandle {
     }
 
     pub fn shutdown(&self) {
-        self.readers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        {
+            let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+            pool.closing = true;
+            pool.conns.clear();
+            while pool.active > 0 {
+                pool = self
+                    .readers_idle
+                    .wait(pool)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
         let _ = self.writer_tx.send(DbCmd::Shutdown);
         if let Some(handle) = self
             .writer_join
@@ -1009,27 +1049,30 @@ impl ShardedSqliteEngine {
     }
 
     pub fn open_shared(data_dir: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
-        let key = data_dir.into();
+        let raw = data_dir.into();
+        let key = normalize_engine_cache_key(&raw);
         let cache = SHARED_ENGINES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
             return Ok(Arc::clone(existing));
         }
-        let engine = Arc::new(Self::open(&key, parse_requested_shard_count())?);
-        map.insert(key, Arc::clone(&engine));
+        let engine = Arc::new(Self::open(&raw, parse_requested_shard_count())?);
+        let canonical = normalize_engine_cache_key(&raw);
+        map.insert(canonical, Arc::clone(&engine));
         Ok(engine)
     }
 
     /// Evict and gracefully shut down a cached engine (required on Windows before rollback).
     pub fn shutdown_shared(data_dir: &Path) {
-        if let Some(cache) = SHARED_ENGINES.get() {
-            let removed = cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(data_dir);
-            if let Some(engine) = removed {
-                engine.graceful_shutdown();
-            }
+        let key = normalize_engine_cache_key(data_dir);
+        let removed = if let Some(cache) = SHARED_ENGINES.get() {
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key).or_else(|| map.remove(data_dir))
+        } else {
+            None
+        };
+        if let Some(engine) = removed {
+            engine.graceful_shutdown();
         }
     }
 
@@ -1221,6 +1264,10 @@ impl ShardedSqliteEngine {
                 .map_err(io_err)
         })
     }
+}
+
+fn normalize_engine_cache_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Read a JSON entry from `catalog.db.kv_state` when SQLite mode is active for `home`.

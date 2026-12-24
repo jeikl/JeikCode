@@ -13,6 +13,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,7 @@ pub struct StorageStatusSnapshot {
 }
 
 static PROGRESS_STATE: OnceLock<Mutex<StorageMigrationProgress>> = OnceLock::new();
+static MIGRATION_BUSY: AtomicBool = AtomicBool::new(false);
 
 fn progress_cell() -> &'static Mutex<StorageMigrationProgress> {
     PROGRESS_STATE.get_or_init(|| {
@@ -95,7 +97,26 @@ fn progress_cell() -> &'static Mutex<StorageMigrationProgress> {
     })
 }
 
+/// Atomically claim the single in-process migration/rollback slot.
+pub fn try_begin_migration_operation(phase: &str, percent: u8, message: &str) -> bool {
+    if MIGRATION_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    if let Ok(mut guard) = progress_cell().lock() {
+        guard.phase = phase.to_string();
+        guard.percent = percent;
+        guard.message = message.to_string();
+        guard.busy = true;
+        guard.error = None;
+    }
+    true
+}
+
 pub fn set_progress(phase: &str, percent: u8, message: &str, busy: bool, error: Option<String>) {
+    MIGRATION_BUSY.store(busy, Ordering::Release);
     if let Ok(mut guard) = progress_cell().lock() {
         guard.phase = phase.to_string();
         guard.percent = percent;
@@ -130,7 +151,7 @@ pub fn current_progress() -> StorageMigrationProgress {
 }
 
 pub fn is_migration_busy() -> bool {
-    progress_cell().lock().is_ok_and(|g| g.busy)
+    MIGRATION_BUSY.load(Ordering::Acquire) || progress_cell().lock().is_ok_and(|g| g.busy)
 }
 
 fn pref_path(home: &Path) -> PathBuf {
@@ -427,7 +448,7 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                 let display_path = bpath.join(format!("{sid}.display.jsonl"));
                 if let Ok(raw_display) = fs::read(&display_path) {
                     let (stored_display, changed) =
-                        dehydrate_display_bytes_for_migration(&blobs, &raw_display);
+                        dehydrate_display_bytes_for_migration(&blobs, &sid, &raw_display);
                     let _ = store.save_session_doc(&sid, "display_log", &stored_display);
                     if !changed {
                         let idx_path = bpath.join(format!("{sid}.display.idx.jsonl"));
@@ -538,7 +559,11 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     Ok(marker)
 }
 
-fn dehydrate_display_bytes_for_migration(blobs: &GlobalBlobStore, raw: &[u8]) -> (Vec<u8>, bool) {
+fn dehydrate_display_bytes_for_migration(
+    blobs: &GlobalBlobStore,
+    sid: &str,
+    raw: &[u8],
+) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(raw.len());
     let mut changed = false;
     for line in raw.split(|&b| b == b'\n') {
@@ -548,6 +573,7 @@ fn dehydrate_display_bytes_for_migration(blobs: &GlobalBlobStore, raw: &[u8]) ->
         if let Ok(mut rec) = serde_json::from_slice::<super::display::DisplayRecord>(line) {
             let before: Vec<String> = rec.images.iter().map(|i| i.data.clone()).collect();
             blobs.dehydrate_display_images(&mut rec.images);
+            blobs.record_image_refs_from_display("session", sid, &rec.images);
             let rec_changed = rec
                 .images
                 .iter()
@@ -568,6 +594,136 @@ fn dehydrate_display_bytes_for_migration(blobs: &GlobalBlobStore, raw: &[u8]) ->
     (out, changed)
 }
 
+/// Idempotently backfill residual v2 legacy sidecars (`session-inputs/`, `session-partials/`,
+/// sidecar files in `sessions/`, and the 4 root JSON files) into SQLite strictly when absent,
+/// so upgrading an already-migrated v2 home never hides or loses pre-v3 files.
+pub(crate) fn backfill_residual_v2_to_v3(home: &Path) -> io::Result<()> {
+    if active_storage_engine_mode(home) != StorageEngineMode::Sqlite {
+        return Ok(());
+    }
+    let data_dir = home.join("data");
+    if !data_dir.join("catalog.db").exists() {
+        return Ok(());
+    }
+    let engine = ShardedSqliteEngine::open_shared(&data_dir)?;
+    if engine
+        .kv_get("migration", "v3_residue_backfill_done")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true")
+    {
+        return Ok(());
+    }
+    let store = SqliteSessionStore::open_shared(&data_dir)?;
+
+    // Root machine-state JSONs: only populate when `kv_state` does not yet have a value.
+    for (rel, ns, key) in [
+        ("sidebar-projects.json", "sidebar", "projects"),
+        ("git-bindings.json", "git_binding", "bindings"),
+        ("git-poll-state.json", "git_poll", "state"),
+        ("mcp_trust.json", "mcp_trust", "trust"),
+    ] {
+        if engine.kv_get(ns, key).ok().flatten().is_none() {
+            if let Ok(text) = fs::read_to_string(home.join(rel)) {
+                if !text.trim().is_empty() {
+                    let _ = engine.kv_set(ns, key, &text);
+                }
+            }
+        }
+    }
+
+    // Residual `session-inputs/` and `session-partials/`: insert-only-if-absent.
+    for (dir_rel, suffix, doc_kind) in [
+        ("session-inputs", ".jsonl", "inputs"),
+        ("session-partials", ".partial.json", "partial"),
+        ("session-partials", ".interrupted.json", "partial_archived"),
+    ] {
+        if let Ok(entries) = fs::read_dir(home.join(dir_rel)) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let Some(sid) = fname.strip_suffix(suffix) else {
+                    continue;
+                };
+                if validate_session_id(sid).is_err() {
+                    continue;
+                }
+                if store
+                    .stat_session_doc(sid, doc_kind)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(entry.path()) {
+                    if !bytes.is_empty() {
+                        let _ = store.save_session_doc(sid, doc_kind, &bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    // Residual sidecars inside `sessions/<bucket>/`: insert-only-if-absent for existing SQLite sessions.
+    if let Ok(buckets) = fs::read_dir(home.join("sessions")) {
+        for bucket in buckets.flatten() {
+            let bpath = bucket.path();
+            if !bpath.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&bpath) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    let Some((sid, _)) = super::manager::strip_session_suffix(&fname) else {
+                        continue;
+                    };
+                    if validate_session_id(sid).is_err() {
+                        continue;
+                    }
+                    let Some((doc_sid, doc_kind)) =
+                        super::sqlite_engine::doc_kind_for_session_path(&bpath, &entry.path())
+                    else {
+                        continue;
+                    };
+                    if doc_sid != sid || matches!(doc_kind, "meta" | "snapshot") {
+                        continue;
+                    }
+                    if store.stat_session_meta(sid).ok().flatten().is_none() {
+                        continue;
+                    }
+                    if store
+                        .stat_session_doc(sid, doc_kind)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if let Ok(bytes) = fs::read(entry.path()) {
+                        if !bytes.is_empty() {
+                            if doc_kind == "display_log" {
+                                if let Ok(blobs) =
+                                    GlobalBlobStore::open_shared(data_dir.join("blobs"))
+                                {
+                                    let (stored, _) =
+                                        dehydrate_display_bytes_for_migration(&blobs, sid, &bytes);
+                                    let _ = store.save_session_doc(sid, doc_kind, &stored);
+                                    continue;
+                                }
+                            }
+                            let _ = store.save_session_doc(sid, doc_kind, &bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    engine.kv_set("migration", "v3_residue_backfill_done", "true")?;
+    Ok(())
+}
+
 fn import_display_rows(
     store: &SqliteSessionStore,
     mgr: &SessionManager,
@@ -578,7 +734,19 @@ fn import_display_rows(
         return Ok(());
     };
     for (idx, rec) in records.into_iter().enumerate() {
-        let item_id = rec.id.unwrap_or_else(|| format!("{sid}-d-{idx}"));
+        let item_id = rec
+            .id
+            .unwrap_or_else(|| format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32)));
+        let notice_kind = rec
+            .notice_kind
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
+        let severity = rec
+            .severity
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
         let mut parts = Vec::new();
         for (pi, img) in rec.images.into_iter().enumerate() {
             if !img.missing && !img.data.is_empty() {
@@ -621,6 +789,8 @@ fn import_display_rows(
             stop_reason: None,
             is_error: rec.is_error,
             elapsed_ms: rec.elapsed_ms,
+            notice_kind,
+            severity,
             created_at_ms: rec.created_at.unwrap_or(0),
             parts,
         });
@@ -635,20 +805,45 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
     // Remove sessions explicitly deleted while running on SQLite so they never resurrect.
     let deleted_ids: std::collections::HashSet<String> =
         store.list_deleted_session_ids()?.into_iter().collect();
-    if !deleted_ids.is_empty() && sessions_staging.is_dir() {
-        if let Ok(buckets) = fs::read_dir(&sessions_staging) {
-            for bucket in buckets.flatten() {
-                let bpath = bucket.path();
-                if !bpath.is_dir() {
-                    continue;
+    if !deleted_ids.is_empty() {
+        if sessions_staging.is_dir() {
+            if let Ok(buckets) = fs::read_dir(&sessions_staging) {
+                for bucket in buckets.flatten() {
+                    let bpath = bucket.path();
+                    if !bpath.is_dir() {
+                        continue;
+                    }
+                    if let Ok(entries) = fs::read_dir(&bpath) {
+                        for entry in entries.flatten() {
+                            let fname = entry.file_name().to_string_lossy().to_string();
+                            if let Some((sid, _spec)) = super::manager::strip_session_suffix(&fname)
+                            {
+                                if deleted_ids.contains(sid) {
+                                    let _ = fs::remove_file(entry.path());
+                                }
+                            }
+                        }
+                    }
                 }
-                if let Ok(entries) = fs::read_dir(&bpath) {
-                    for entry in entries.flatten() {
-                        let fname = entry.file_name().to_string_lossy().to_string();
-                        if let Some((sid, _spec)) = super::manager::strip_session_suffix(&fname) {
+            }
+        }
+        for (dir_rel, suffixes) in [
+            ("session-inputs", &[".jsonl"][..]),
+            (
+                "session-partials",
+                &[".partial.json", ".interrupted.json"][..],
+            ),
+        ] {
+            let dir = staging.join(dir_rel);
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    for suffix in suffixes {
+                        if let Some(sid) = fname.strip_suffix(suffix) {
                             if deleted_ids.contains(sid) {
                                 let _ = fs::remove_file(entry.path());
                             }
+                            break;
                         }
                     }
                 }
@@ -759,6 +954,10 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
     set_progress("rollback", 80, "Stopping SQLite handles", true, None);
     ShardedSqliteEngine::shutdown_shared(&data_dir);
 
+    // Create backup directory before mutating live files so every replaced item stays recoverable.
+    let backup_dir = data_dir.join(format!("rollback-backup-{}", now_ms().max(0)));
+    fs::create_dir_all(&backup_dir)?;
+
     // Move restored root machine-state JSON files back into `home`.
     for rel in [
         "sidebar-projects.json",
@@ -770,13 +969,14 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
         if src.is_file() {
             let dst = home.join(rel);
             if dst.exists() {
-                let _ = fs::remove_file(&dst);
+                fs::rename(&dst, backup_dir.join(format!("pre-rollback-{rel}")))?;
             }
-            let _ = fs::rename(&src, &dst);
+            fs::rename(&src, &dst)?;
         }
     }
 
-    // Move restored legacy directories back into `home`.
+    // Move restored legacy directories back into `home`, preserving any pre-existing residue
+    // inside `backup_dir/pre-rollback/` instead of deleting it unconditionally.
     for rel in ARCHIVE_DIRS {
         let src = staging.join(rel);
         if src.exists() {
@@ -785,24 +985,27 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
                 fs::create_dir_all(parent)?;
             }
             if dst.exists() {
-                let _ = fs::remove_dir_all(&dst);
+                let saved = backup_dir.join("pre-rollback").join(rel);
+                if let Some(parent) = saved.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&dst, &saved)?;
             }
             fs::rename(&src, &dst)?;
         }
     }
     let _ = fs::remove_dir_all(&staging);
 
-    // Move current SQLite DB files aside into a timestamped rollback backup dir.
-    let backup_dir = data_dir.join(format!("rollback-backup-{}", now_ms().max(0)));
-    fs::create_dir_all(&backup_dir)?;
+    // Move current SQLite DB files aside into the backup dir; fail instead of flipping `done: false`
+    // if Windows handles or permissions prevented moving `shards/` or `catalog.db*`.
     let shards = data_dir.join("shards");
     if shards.exists() {
-        let _ = fs::rename(shards, backup_dir.join("shards"));
+        fs::rename(&shards, backup_dir.join("shards"))?;
     }
     for suffix in ["", "-wal", "-shm"] {
         let cat = data_dir.join(format!("catalog.db{suffix}"));
         if cat.exists() {
-            let _ = fs::rename(cat, backup_dir.join(format!("catalog.db{suffix}")));
+            fs::rename(&cat, backup_dir.join(format!("catalog.db{suffix}")))?;
         }
     }
 
@@ -1132,7 +1335,7 @@ mod tests {
         // Regression for the `f2298bec` split-brain bug: fresh session created via
         // `commit_native_import` followed by `commit_native_runtime_mutation` must stay strictly
         // inside SQLite with zero files written to `sessions/` and zero OwnershipConflict errors.
-        let sid_imp = "33333333-3333-3333-3333-333333333333";
+        let sid_imp = "66666666-6666-6666-6666-666666666666";
         let imp_lease = live_mgr.acquire_lease(sid_imp).unwrap();
         let mut imp_meta = SessionMeta::new(sid_imp, "/repo", 300);
         imp_meta.owner = super::manager::StorageOwner::Native;
