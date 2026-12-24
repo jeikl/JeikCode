@@ -525,13 +525,16 @@ fn get_cache() -> &'static Mutex<HashMap<String, GitAdapterConfig>> {
 
 fn load_from_disk() -> HashMap<String, GitAdapterConfig> {
     let path = bindings_file_path();
-    let bytes = path
-        .parent()
-        .and_then(|home| {
-            jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "git_binding", "bindings")
-        })
-        .map(String::into_bytes)
-        .or_else(|| std::fs::read(&path).ok());
+    let bytes = match path.parent().and_then(|home| {
+        jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "git_binding", "bindings")
+    }) {
+        Some(Ok(Some(raw))) => Some(raw.into_bytes()),
+        Some(Err(err)) => {
+            tracing::warn!("[git_adapter] failed to read bindings from kv_state: {err}");
+            return HashMap::new();
+        }
+        Some(Ok(None)) | None => std::fs::read(&path).ok(),
+    };
     let Some(bytes) = bytes else {
         return HashMap::new();
     };

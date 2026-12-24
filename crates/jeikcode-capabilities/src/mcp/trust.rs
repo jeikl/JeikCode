@@ -56,11 +56,18 @@ fn load_store() -> TrustStore {
     #[cfg(all(feature = "session", feature = "codeintel"))]
     if !has_trust_store_env_override() {
         let home = super::util::config_dir();
-        if let Some(raw) = crate::session::sqlite_kv_get_for_home(&home, "mcp_trust", "trust") {
-            return serde_json::from_str(&raw).unwrap_or_else(|e| {
-                tracing::debug!("mcp trust kv_state unreadable ({}); treating as empty", e);
-                TrustStore::default()
-            });
+        match crate::session::sqlite_kv_get_for_home(&home, "mcp_trust", "trust") {
+            Some(Ok(Some(raw))) => {
+                return serde_json::from_str(&raw).unwrap_or_else(|e| {
+                    tracing::debug!("mcp trust kv_state unreadable ({}); treating as empty", e);
+                    TrustStore::default()
+                });
+            }
+            Some(Err(e)) => {
+                tracing::debug!("mcp trust kv_state read failed ({}); treating as empty", e);
+                return TrustStore::default();
+            }
+            Some(Ok(None)) | None => {}
         }
     }
     let path = trust_store_path();

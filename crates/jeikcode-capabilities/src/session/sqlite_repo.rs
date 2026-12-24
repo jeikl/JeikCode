@@ -997,31 +997,31 @@ impl SqliteSessionStore {
 
     pub fn load_raw_meta_json(&self, session_id: &str) -> io::Result<Option<String>> {
         self.engine.shard(session_id).with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT meta_json FROM session_heads WHERE id = ?1",
-                    params![session_id],
-                    |row| row.get(0),
-                )
-                .ok())
+            conn.query_row(
+                "SELECT meta_json FROM session_heads WHERE id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io_err)
         })
     }
 
     pub fn stat_session_meta(&self, session_id: &str) -> io::Result<Option<(u64, u64)>> {
         self.engine.shard(session_id).with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT LENGTH(CAST(meta_json AS BLOB)), updated_at_ms
-                     FROM session_heads WHERE id = ?1",
-                    params![session_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?.max(0) as u64,
-                            row.get::<_, i64>(1)?.max(0) as u64,
-                        ))
-                    },
-                )
-                .ok())
+            conn.query_row(
+                "SELECT LENGTH(CAST(meta_json AS BLOB)), updated_at_ms
+                 FROM session_heads WHERE id = ?1",
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u64,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(io_err)
         })
     }
 
@@ -1030,13 +1030,14 @@ impl SqliteSessionStore {
             return Ok(true);
         }
         let has_snap = self.engine.shard(session_id).with_reader(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT 1 FROM context_snapshots WHERE session_id = ?1",
-                    params![session_id],
-                    |_| Ok(()),
-                )
-                .is_ok())
+            conn.query_row(
+                "SELECT 1 FROM context_snapshots WHERE session_id = ?1",
+                params![session_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(io_err)
+            .map(|r| r.is_some())
         })?;
         Ok(has_snap)
     }
@@ -1201,9 +1202,12 @@ impl SqliteSessionStore {
                 std::collections::HashSet::new()
             };
             for (idx, rec) in parsed.into_iter().enumerate() {
-                let item_id = rec.id.unwrap_or_else(|| {
-                    format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32))
-                });
+                // Namespace `DisplayRecord.id` by `session_id` because `timeline_items.id` is
+                // UNIQUE shard-wide and forked sessions preserve parent `DisplayRecord.id` values.
+                let item_id = match rec.id {
+                    Some(raw_id) => format!("{sid}:{raw_id}"),
+                    None => format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32)),
+                };
                 if replace_all {
                     retained_ids.insert(item_id.clone());
                 }
@@ -1221,8 +1225,8 @@ impl SqliteSessionStore {
                     .and_then(|v| v.as_str().map(str::to_string));
                 let exists = tx
                     .query_row(
-                        "SELECT 1 FROM timeline_items WHERE id = ?1",
-                        params![item_id],
+                        "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
+                        params![item_id, sid],
                         |_| Ok(()),
                     )
                     .optional()
@@ -1231,17 +1235,18 @@ impl SqliteSessionStore {
                 if exists {
                     tx.execute(
                         "UPDATE timeline_items
-                         SET content_text = ?2,
-                             reasoning_text = ?3,
-                             tool_name = ?4,
-                             tool_args_idx = ?5,
-                             is_error = ?6,
-                             elapsed_ms = ?7,
-                             notice_kind = ?8,
-                             severity = ?9
-                         WHERE id = ?1",
+                         SET content_text = ?3,
+                             reasoning_text = ?4,
+                             tool_name = ?5,
+                             tool_args_idx = ?6,
+                             is_error = ?7,
+                             elapsed_ms = ?8,
+                             notice_kind = ?9,
+                             severity = ?10
+                         WHERE id = ?1 AND session_id = ?2",
                         params![
                             item_id,
+                            sid,
                             rec.content,
                             rec.reasoning,
                             tool_name,

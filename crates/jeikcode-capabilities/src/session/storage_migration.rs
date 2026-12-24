@@ -607,9 +607,7 @@ pub(crate) fn backfill_residual_v2_to_v3(home: &Path) -> io::Result<()> {
     }
     let engine = ShardedSqliteEngine::open_shared(&data_dir)?;
     if engine
-        .kv_get("migration", "v3_residue_backfill_done")
-        .ok()
-        .flatten()
+        .kv_get("migration", "v3_residue_backfill_done")?
         .as_deref()
         == Some("true")
     {
@@ -624,10 +622,10 @@ pub(crate) fn backfill_residual_v2_to_v3(home: &Path) -> io::Result<()> {
         ("git-poll-state.json", "git_poll", "state"),
         ("mcp_trust.json", "mcp_trust", "trust"),
     ] {
-        if engine.kv_get(ns, key).ok().flatten().is_none() {
+        if engine.kv_get(ns, key)?.is_none() {
             if let Ok(text) = fs::read_to_string(home.join(rel)) {
                 if !text.trim().is_empty() {
-                    let _ = engine.kv_set(ns, key, &text);
+                    engine.kv_set(ns, key, &text)?;
                 }
             }
         }
@@ -648,17 +646,12 @@ pub(crate) fn backfill_residual_v2_to_v3(home: &Path) -> io::Result<()> {
                 if validate_session_id(sid).is_err() {
                     continue;
                 }
-                if store
-                    .stat_session_doc(sid, doc_kind)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if store.stat_session_doc(sid, doc_kind)?.is_some() {
                     continue;
                 }
                 if let Ok(bytes) = fs::read(entry.path()) {
                     if !bytes.is_empty() {
-                        let _ = store.save_session_doc(sid, doc_kind, &bytes);
+                        store.save_session_doc(sid, doc_kind, &bytes)?;
                     }
                 }
             }
@@ -689,30 +682,22 @@ pub(crate) fn backfill_residual_v2_to_v3(home: &Path) -> io::Result<()> {
                     if doc_sid != sid || matches!(doc_kind, "meta" | "snapshot") {
                         continue;
                     }
-                    if store.stat_session_meta(sid).ok().flatten().is_none() {
+                    if store.stat_session_meta(sid)?.is_none() {
                         continue;
                     }
-                    if store
-                        .stat_session_doc(sid, doc_kind)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
+                    if store.stat_session_doc(sid, doc_kind)?.is_some() {
                         continue;
                     }
                     if let Ok(bytes) = fs::read(entry.path()) {
                         if !bytes.is_empty() {
                             if doc_kind == "display_log" {
-                                if let Ok(blobs) =
-                                    GlobalBlobStore::open_shared(data_dir.join("blobs"))
-                                {
-                                    let (stored, _) =
-                                        dehydrate_display_bytes_for_migration(&blobs, sid, &bytes);
-                                    let _ = store.save_session_doc(sid, doc_kind, &stored);
-                                    continue;
-                                }
+                                let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
+                                let (stored, _) =
+                                    dehydrate_display_bytes_for_migration(&blobs, sid, &bytes);
+                                store.save_session_doc(sid, doc_kind, &stored)?;
+                                continue;
                             }
-                            let _ = store.save_session_doc(sid, doc_kind, &bytes);
+                            store.save_session_doc(sid, doc_kind, &bytes)?;
                         }
                     }
                 }
@@ -734,9 +719,12 @@ fn import_display_rows(
         return Ok(());
     };
     for (idx, rec) in records.into_iter().enumerate() {
-        let item_id = rec
-            .id
-            .unwrap_or_else(|| format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32)));
+        // Namespace `DisplayRecord.id` by `session_id` to match live timeline indexing and
+        // avoid shard-wide UNIQUE collisions across forked sessions.
+        let item_id = match rec.id {
+            Some(raw_id) => format!("{sid}:{raw_id}"),
+            None => format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32)),
+        };
         let notice_kind = rec
             .notice_kind
             .as_ref()
@@ -866,10 +854,13 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             &bucket_dir.join(format!("{sid}.meta")),
             meta_json.as_bytes(),
         )?;
-        if let Ok(Some(snap)) = store.load_context_snapshot(sid) {
-            if let Ok(snap_bytes) = serde_json::to_vec(&snap) {
-                write_atomic(&bucket_dir.join(format!("{sid}.snapshot")), &snap_bytes)?;
+        match store.load_context_snapshot(sid)? {
+            Some(snap) => {
+                if let Ok(snap_bytes) = serde_json::to_vec(&snap) {
+                    write_atomic(&bucket_dir.join(format!("{sid}.snapshot")), &snap_bytes)?;
+                }
             }
+            None => remove_if_exists(&bucket_dir.join(format!("{sid}.snapshot")))?,
         }
         for (doc_kind, suffix) in [
             ("presentation", ".ui.json"),
@@ -887,8 +878,10 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             ("snapshot_inflight", ".snapshot.inflight"),
             ("pending_permission", ".pending_permission.json"),
         ] {
-            if let Ok(Some(bytes)) = store.load_session_doc(sid, doc_kind) {
-                write_atomic(&bucket_dir.join(format!("{sid}{suffix}")), &bytes)?;
+            let dst = bucket_dir.join(format!("{sid}{suffix}"));
+            match store.load_session_doc(sid, doc_kind)? {
+                Some(bytes) => write_atomic(&dst, &bytes)?,
+                None => remove_if_exists(&dst)?,
             }
         }
         for (doc_kind, dir_rel, suffix) in [
@@ -896,14 +889,27 @@ fn export_sqlite_sessions_into_staging(data_dir: &Path, staging: &Path) -> io::R
             ("partial", "session-partials", ".partial.json"),
             ("partial_archived", "session-partials", ".interrupted.json"),
         ] {
-            if let Ok(Some(bytes)) = store.load_session_doc(sid, doc_kind) {
-                let dir = staging.join(dir_rel);
-                fs::create_dir_all(&dir)?;
-                write_atomic(&dir.join(format!("{sid}{suffix}")), &bytes)?;
+            let dst = staging.join(dir_rel).join(format!("{sid}{suffix}"));
+            match store.load_session_doc(sid, doc_kind)? {
+                Some(bytes) => {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    write_atomic(&dst, &bytes)?;
+                }
+                None => remove_if_exists(&dst)?,
             }
         }
     }
     Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Restore the latest `.tar.zst` archive (if present) and losslessly overlay every active
@@ -954,9 +960,30 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
     set_progress("rollback", 80, "Stopping SQLite handles", true, None);
     ShardedSqliteEngine::shutdown_shared(&data_dir);
 
-    // Create backup directory before mutating live files so every replaced item stays recoverable.
+    // Create backup directory and relocate SQLite DB files FIRST so a Windows handle conflict
+    // fails cleanly before overwriting `home/` root JSONs or `ARCHIVE_DIRS`.
     let backup_dir = data_dir.join(format!("rollback-backup-{}", now_ms().max(0)));
     fs::create_dir_all(&backup_dir)?;
+    let mut moved_db_paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let shards = data_dir.join("shards");
+    if shards.exists() {
+        let dst = backup_dir.join("shards");
+        fs::rename(&shards, &dst)?;
+        moved_db_paths.push((shards, dst));
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let cat = data_dir.join(format!("catalog.db{suffix}"));
+        if cat.exists() {
+            let dst = backup_dir.join(format!("catalog.db{suffix}"));
+            if let Err(err) = fs::rename(&cat, &dst) {
+                for (orig, saved) in moved_db_paths.into_iter().rev() {
+                    let _ = fs::rename(saved, orig);
+                }
+                return Err(err);
+            }
+            moved_db_paths.push((cat, dst));
+        }
+    }
 
     // Move restored root machine-state JSON files back into `home`.
     for rel in [
@@ -995,19 +1022,6 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
         }
     }
     let _ = fs::remove_dir_all(&staging);
-
-    // Move current SQLite DB files aside into the backup dir; fail instead of flipping `done: false`
-    // if Windows handles or permissions prevented moving `shards/` or `catalog.db*`.
-    let shards = data_dir.join("shards");
-    if shards.exists() {
-        fs::rename(&shards, backup_dir.join("shards"))?;
-    }
-    for suffix in ["", "-wal", "-shm"] {
-        let cat = data_dir.join(format!("catalog.db{suffix}"));
-        if cat.exists() {
-            fs::rename(&cat, backup_dir.join(format!("catalog.db{suffix}")))?;
-        }
-    }
 
     write_done_marker(
         home,

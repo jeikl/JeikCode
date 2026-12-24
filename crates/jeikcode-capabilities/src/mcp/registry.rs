@@ -127,15 +127,19 @@ fn is_project_trusted_local(project_dir: &std::path::Path) -> bool {
     #[cfg(all(feature = "session", feature = "codeintel"))]
     if !has_override {
         let home = super::util::config_dir();
-        if let Some(raw) = crate::session::sqlite_kv_get_for_home(&home, "mcp_trust", "trust") {
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                return false; // corrupt => untrusted (fail-closed)
-            };
-            return val
-                .get("projects")
-                .and_then(|p| p.as_object())
-                .map(|m| m.contains_key(&key))
-                .unwrap_or(false);
+        match crate::session::sqlite_kv_get_for_home(&home, "mcp_trust", "trust") {
+            Some(Ok(Some(raw))) => {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    return false; // corrupt => untrusted (fail-closed)
+                };
+                return val
+                    .get("projects")
+                    .and_then(|p| p.as_object())
+                    .map(|m| m.contains_key(&key))
+                    .unwrap_or(false);
+            }
+            Some(Err(_)) => return false, // read error => untrusted (fail-closed)
+            Some(Ok(None)) | None => {}
         }
     }
     let store_path: std::path::PathBuf = {

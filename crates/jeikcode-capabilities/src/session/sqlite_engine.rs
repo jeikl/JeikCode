@@ -19,7 +19,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
+};
 
 use super::now_ms;
 
@@ -739,6 +741,28 @@ impl DbHandle {
 
     /// Borrow a short-lived read-only connection; callers must materialize results before return.
     pub fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
+        struct ReaderGuard<'a> {
+            handle: &'a DbHandle,
+            conn: Option<Connection>,
+        }
+        impl Drop for ReaderGuard<'_> {
+            fn drop(&mut self) {
+                let mut pool = self
+                    .handle
+                    .readers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                pool.active = pool.active.saturating_sub(1);
+                if let Some(conn) = self.conn.take() {
+                    if !pool.closing && pool.conns.len() < DEFAULT_READ_POOL_SIZE {
+                        pool.conns.push(conn);
+                    }
+                }
+                if pool.active == 0 {
+                    self.handle.readers_idle.notify_all();
+                }
+            }
+        }
         let pooled = {
             let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
             if pool.closing {
@@ -747,38 +771,21 @@ impl DbHandle {
             pool.active += 1;
             pool.conns.pop()
         };
-        let conn = match pooled {
-            Some(c) => c,
-            None => match Connection::open_with_flags(
+        let mut guard = ReaderGuard {
+            handle: self,
+            conn: pooled,
+        };
+        if guard.conn.is_none() {
+            let c = Connection::open_with_flags(
                 &self.path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
-            .map_err(io_err)
-            .and_then(|c| configure_reader_conn(&c).map(|()| c))
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-                    pool.active = pool.active.saturating_sub(1);
-                    if pool.active == 0 {
-                        self.readers_idle.notify_all();
-                    }
-                    return Err(err);
-                }
-            },
-        };
-        let res = f(&conn);
-        let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-        pool.active = pool.active.saturating_sub(1);
-        if !pool.closing && pool.conns.len() < DEFAULT_READ_POOL_SIZE {
-            pool.conns.push(conn);
-        } else {
-            drop(conn);
+            .map_err(io_err)?;
+            configure_reader_conn(&c)?;
+            guard.conn = Some(c);
         }
-        if pool.active == 0 {
-            self.readers_idle.notify_all();
-        }
-        res
+        let conn = guard.conn.as_ref().expect("reader connection initialized");
+        f(conn)
     }
 
     pub fn maintain(&self) -> io::Result<()> {
@@ -839,6 +846,12 @@ impl DbHandle {
         {
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for DbHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -989,7 +1002,8 @@ impl ShardedSqliteEngine {
                     [],
                     |row| row.get(0),
                 )
-                .ok();
+                .optional()
+                .map_err(io_err)?;
             Ok(val.and_then(|s| s.trim().parse::<usize>().ok()))
         })?;
 
@@ -1200,14 +1214,13 @@ impl ShardedSqliteEngine {
 
     pub fn kv_get(&self, namespace: &str, key: &str) -> io::Result<Option<String>> {
         self.catalog.with_reader(|conn| {
-            let val = conn
-                .query_row(
-                    "SELECT value_json FROM kv_state WHERE namespace = ?1 AND key = ?2",
-                    params![namespace, key],
-                    |row| row.get(0),
-                )
-                .ok();
-            Ok(val)
+            conn.query_row(
+                "SELECT value_json FROM kv_state WHERE namespace = ?1 AND key = ?2",
+                params![namespace, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io_err)
         })
     }
 
@@ -1271,10 +1284,19 @@ fn normalize_engine_cache_key(path: &Path) -> PathBuf {
 }
 
 /// Read a JSON entry from `catalog.db.kv_state` when SQLite mode is active for `home`.
-pub fn sqlite_kv_get_for_home(home: &Path, namespace: &str, key: &str) -> Option<String> {
+/// Returns `None` when SQLite mode is inactive so callers fall back to legacy JSON files,
+/// and `Some(Err(_))` on open/read errors so callers can fail closed.
+pub fn sqlite_kv_get_for_home(
+    home: &Path,
+    namespace: &str,
+    key: &str,
+) -> Option<io::Result<Option<String>>> {
     let data_dir = sqlite_data_dir_for_home(home)?;
-    let engine = ShardedSqliteEngine::open_shared(&data_dir).ok()?;
-    engine.kv_get(namespace, key).ok().flatten()
+    let engine = match ShardedSqliteEngine::open_shared(&data_dir) {
+        Ok(engine) => engine,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(engine.kv_get(namespace, key))
 }
 
 /// Write a JSON entry into `catalog.db.kv_state` when SQLite mode is active for `home`.

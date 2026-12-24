@@ -79,13 +79,16 @@ fn get_state_cache() -> &'static Mutex<GitPollStateStore> {
 
 fn load_poll_state_from_disk() -> GitPollStateStore {
     let path = poll_state_file_path();
-    let bytes = path
-        .parent()
-        .and_then(|home| {
-            jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "git_poll", "state")
-        })
-        .map(String::into_bytes)
-        .or_else(|| std::fs::read(&path).ok());
+    let bytes = match path.parent().and_then(|home| {
+        jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "git_poll", "state")
+    }) {
+        Some(Ok(Some(raw))) => Some(raw.into_bytes()),
+        Some(Err(err)) => {
+            tracing::warn!("[git_poll] failed to read poll state from kv_state: {err}");
+            return GitPollStateStore::default();
+        }
+        Some(Ok(None)) | None => std::fs::read(&path).ok(),
+    };
     let Some(bytes) = bytes else {
         return GitPollStateStore::default();
     };

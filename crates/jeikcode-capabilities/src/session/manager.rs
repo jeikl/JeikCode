@@ -3527,6 +3527,17 @@ impl SessionManager {
                             super::sqlite_repo::SqliteSessionStore::open_shared(&dst_data_dir).ok()
                         });
                 if let Some(dst_store) = dst_store {
+                    // `copy_display_cut_into` ran before `commit_native_import` created
+                    // `session_heads`; rebuild `timeline_items`/`timeline_fts` now for the fork.
+                    if let Ok(Some(display_bytes)) =
+                        dst_store.load_session_doc(destination_id, "display_log")
+                    {
+                        let _ = dst_store.index_display_jsonl_into_timeline(
+                            destination_id,
+                            &display_bytes,
+                            true,
+                        );
+                    }
                     if let Ok(Some(bytes)) = src_store.load_session_doc(source_id, "images") {
                         let _ = dst_store.save_session_doc(destination_id, "images", &bytes);
                     }

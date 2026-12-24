@@ -75,6 +75,21 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
             .into_response();
     }
     let _ = tokio::task::spawn_blocking(|| {
+        struct BusyResetGuard(bool);
+        impl Drop for BusyResetGuard {
+            fn drop(&mut self) {
+                if !self.0 {
+                    set_progress(
+                        "error",
+                        0,
+                        "Migration aborted",
+                        false,
+                        Some("migration task panicked".into()),
+                    );
+                }
+            }
+        }
+        let mut guard = BusyResetGuard(false);
         let home = Config::config_dir();
         if let Err(err) = execute_legacy_to_sqlite_migration(&home) {
             tracing::error!(
@@ -84,6 +99,7 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
             );
             set_progress("error", 0, "Migration failed", false, Some(err.to_string()));
         }
+        guard.0 = true;
     });
     (
         StatusCode::ACCEPTED,

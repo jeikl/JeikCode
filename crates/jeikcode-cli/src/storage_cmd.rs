@@ -637,7 +637,7 @@ mod tests {
         let shards = data.join("shards");
         fs::create_dir_all(&shards).unwrap();
         fs::write(data.join("catalog.db"), b"").unwrap();
-        fs::write(data.join("new_session_done"), b"{}").unwrap();
+        fs::write(data.join("new_session_done"), br#"{"done":true}"#).unwrap();
         fs::write(shards.join("sessions-01.db"), b"").unwrap();
         fs::write(shards.join("sessions-00.db"), b"").unwrap();
         fs::write(shards.join("sessions-00.db-wal"), b"").unwrap();
@@ -646,5 +646,11 @@ mod tests {
         assert_eq!(snap.storage_mode, "sqlite");
         assert_eq!(snap.shard_count, 2);
         assert_eq!(snap.shard_files, vec!["sessions-00.db", "sessions-01.db"]);
+
+        fs::write(data.join("new_session_done"), b"{}").unwrap();
+        assert_eq!(
+            detect_storage_layout(dir.path()).storage_mode,
+            "sqlite_initializing"
+        );
     }
 }

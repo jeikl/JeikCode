@@ -188,11 +188,17 @@ fn load_from_path(path: &Path) -> SidebarFile {
 fn load_checked_for_path(path: &Path) -> Result<SidebarFile, String> {
     if path == state_path() {
         if let Some(home) = path.parent() {
-            if let Some(raw) =
-                jeikcode_capabilities::session::sqlite_kv_get_for_home(home, "sidebar", "projects")
-            {
-                return serde_json::from_str::<SidebarFile>(&raw)
-                    .map_err(|err| format!("parse sidebar kv_state: {err}"));
+            match jeikcode_capabilities::session::sqlite_kv_get_for_home(
+                home, "sidebar", "projects",
+            ) {
+                Some(Ok(Some(raw))) => {
+                    return serde_json::from_str::<SidebarFile>(&raw)
+                        .map_err(|err| format!("parse sidebar kv_state: {err}"));
+                }
+                Some(Err(err)) => {
+                    return Err(format!("read sidebar kv_state: {err}"));
+                }
+                Some(Ok(None)) | None => {}
             }
         }
     }
