@@ -16,6 +16,7 @@ use clap_complete::Shell;
 mod schedule_cmd;
 mod schedule_os;
 mod server_cmd;
+mod storage_cmd;
 mod vision;
 use jeikcode::uninstall;
 
@@ -1332,6 +1333,9 @@ enum Commands {
     /// Manage host services installed by `--host` (list/uninstall).
     #[command(subcommand)]
     Server(server_cmd::ServerCli),
+    /// Print the AI/ops storage lookup guide (files, tables, columns, framing, pitfalls).
+    #[command(subcommand)]
+    Storage(storage_cmd::StorageCli),
     /// Generate a shell completion script on stdout.
     Completion(CompletionCommand),
     /// Internal: askpass helper invoked by sudo/ssh via SUDO_ASKPASS / SSH_ASKPASS.
@@ -2291,6 +2295,11 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
             Commands::Server(sub) => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
                 server_cmd::handle_server(&sub)?;
+                return Ok(0);
+            }
+            Commands::Storage(sub) => {
+                HEADLESS_MODE.store(true, Ordering::Relaxed);
+                storage_cmd::handle_storage(&sub)?;
                 return Ok(0);
             }
             Commands::SyncConfig { auto } => {
@@ -3974,6 +3983,9 @@ async fn handle_command(cmd: Commands) -> Result<()> {
         }
         Commands::Server(_) => {
             unreachable!("Server is handled inline in run() so its exit code survives")
+        }
+        Commands::Storage(_) => {
+            unreachable!("Storage is handled inline in run() before runtime startup")
         }
         Commands::Askpass { .. } => {
             unreachable!("__askpass is handled early in run() before handle_command")
