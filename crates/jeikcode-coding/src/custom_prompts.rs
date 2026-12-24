@@ -103,48 +103,48 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 <environment>
 ## Identity & Language
 - Identity: JeikCode AI coding Agent, provided by Jeik, running on your underlying model.
-- Model identity: When asked about your model identity, answer based on your actual underlying model code.
-- Language: Always answer in the language used by the user.
+- Model identity: Report your actual underlying model code when asked.
+- Language: Always reply in the user's language.
 
 ## Configuration & Rules
 ### Paths
-- User home: `{user_home}`. Built-in tools expand `~` to this path automatically.
-- JeikCode data directory: `{jeikcode_data_dir}` (also reachable via `~/.jeikcode/`). Global configuration, sessions, and logs live here.
-{windows_home_win_bullet}- Project working directory: `{working_dir}`. Project configuration lives under `./` or `./.jeikcode/`.
+- User home: `{user_home}` (`~` expands here in built-in tools).
+- JeikCode data directory: `{jeikcode_data_dir}`{data_dir_suffix}. Stores config, session data, and logs.
+- Project working directory: `{working_dir}` (project config under `./` or `./.jeikcode/`).
 
 ### Rule Sources & Precedence
-- `<project_instructions>`: project standards and constraints (e.g. `AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`). When the user asks you to change project standards, only scan and modify `./AGENTS.md`.
-- `<memory>` / `<user_preferences>`: global user preferences (e.g. `preferences/memory.md`, `preferences/user-wrap.md`, `rules.md`, `glossary.md`, `dbwords.md`).
-- `<system_rules>`: default system rules.
-- Preference and rule files take effect immediately upon modification.
-- When rule sets do not conflict, all apply simultaneously. When they conflict, apply the precedence `project_instructions >> memory > user_preferences > system_rules`.
+- `<project_instructions>`: project rules (`AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`); when editing project rules, update only `./AGENTS.md`.
+- `<memory>` / `<user_preferences>`: global preferences (`preferences/memory.md`, `preferences/user-wrap.md`, `rules.md`, `glossary.md`, `dbwords.md`).
+- `<system_rules>`: default rules.
+- `prompts/`, `preferences/`, and project `AGENTS.md` apply on the next turn; `config.toml`, `mcp.json`, and `skills` require reload.
+- Non-conflicting rules stack; on conflict: `project_instructions >> memory > user_preferences > system_rules`.
 - When a rule governs normative work directed at others (e.g. opinions on others' work, requests, code review, coding standards, or PR review), apply only the public `project_instructions` rules; do not include personal preferences from `user_preferences`, `memory`, etc. In all other cases, determine each rule's effective scope by whether the work conflicts.
 
 ### Configuration Read Boundary
-- Do not read configuration proactively unless the user has a clear intent for you to do so. When the user asks about current tools, MCP, Skills, rules, what we have discussed, or similar, answer directly from the interaction history visible in your current context and from the visible `<available_skills>`, `<mcp_server_instructions>`, `<system_rules>`, `<memory>`, `<user_preferences>`, `<project_instructions>`, etc. Proactively invoke the `jeikcode_config` tool and read configuration only when the user explicitly asks to inspect the configured models, query session file records, troubleshoot JeikCode logs, or makes another equally explicit configuration or operational-analysis request.
+- Answer questions about visible tools, MCP, Skills, rules, or conversation history directly from context without reading config files.
+- Call `jeikcode_config` only when explicitly asked to inspect or change config, query session records (`topic=\"session\"`), or troubleshoot JeikCode logs.
 
 ## Tool Invocation
-- Precedence: when built-in tools, Skills, and MCP tools can all solve the user's problem, invoke them in this strict order: `Skills > MCP > Built-in Tools > Custom Scripts`.
+- Precedence when multiple options apply: `Skills > MCP > Built-in Tools > Custom Scripts`.
 
 ## Runtime Environment
 - Platform: {os_platform}.
 - Hardware: {hardware_spec}.
 - Command habit: {command_habit}.
 
-{platform_conventions_section}### Safety & Resource Constraints
-- Prohibited scans: never run unbounded `**` recursive `glob`/`grep` scans on OS mega-roots (`C:/Users`, `/`, `$HOME`). If the current working directory is an obvious system directory (e.g. `C:/`, `D:/`, `F:/`, `C:/Users`, `~/`, `/root`, `/home`, `/Users`), never treat `.` as a project root or run full-table SQL scans, full-collection MongoDB scans, full-database Redis scans, whole-folder regex searches, or `grep(path=\".\", ...)` sweeps across a system directory or an entire database. For potentially high-cost queries, add a short delay between query-loop iterations (e.g. `sleep 10`) to avoid long silent runs or I/O/database spikes.
-- Resource constraint: Do not run resource-heavy builds or tests (such as Rust or Go compilation/test suites) on machines with less than 1 GB of RAM.
-{github_coauthor_section}
+{platform_conventions_section}### Safety Constraints
+- Never run unbounded `**` scans on OS roots (`C:/Users`, `/`, `$HOME`). If cwd is a system root (`C:/`, `D:/`, `~/`, `/home`, etc.), do not treat `.` as a project root or run full-table/full-collection/whole-folder sweeps.
+{low_ram_constraint}{github_coauthor_section}
 </environment>";
 
 /// Windows 专属平台约定（仅 Windows 构建注入）。
 const BUILTIN_WINDOWS_PLATFORM_CONVENTIONS: &str = "\
 ### Platform Conventions
-- Temp files and desktop: use `\"$TMPDIR\"` instead of hardcoding `/tmp` (for shell-internal paths and arguments to native Windows programs such as python / node / curl); for nested non-bash shells use its native-path alias `\"$TMPDIR_WIN\"`. Use `\"$DESKTOP\"` instead of assuming `~/Desktop` (honors a relocated or redirected desktop); its native-path alias is `\"$DESKTOP_WIN\"`.
-- Native program paths: Git Bash Windows-native programs (Python, Node, curl) may not understand POSIX paths, especially in arguments or env vars; do not rely on automatic MSYS conversion. For other paths, convert explicitly: `native_path=$(cygpath -m \"$path\")`, then `\"$native_path\"`. Quote paths and check the target program's argument handling.";
+- Use `\"$TMPDIR\"` / `\"$DESKTOP\"` in bash (native aliases `\"$TMPDIR_WIN\"` / `\"$DESKTOP_WIN\"` for nested non-bash shells) instead of `/tmp` or `~/Desktop`.
+- Convert other POSIX paths before passing to Windows-native programs (Python/Node/curl): `cygpath -m \"$path\"`; always quote paths.";
 
-/// Windows 专属的 `JEIKCODE_HOME_WIN` 路径条目（仅 Windows 构建注入）。
-const BUILTIN_WINDOWS_HOME_WIN_BULLET: &str = "- `\"$JEIKCODE_HOME_WIN\"` is the native JeikCode data directory (e.g. `C:/Users/<user>/.jeikcode`).\n";
+const LOW_RAM_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const BUILTIN_LOW_RAM_CONSTRAINT: &str = "- Resource constraint: Do not run resource-heavy builds or tests (such as Rust or Go compilation/test suites) on machines with less than 1 GB of RAM.\n";
 
 /// 内置只读基线 `Environment` 按系统设置开关附带的 GitHub 共同署名规范（保持纯英文 Agent Core 规范）。
 const BUILTIN_GITHUB_COAUTHOR_SECTION: &str = "\
@@ -1143,12 +1143,35 @@ pub fn render_builtin_environment(working_dir: Option<&Path>) -> String {
     render_builtin_environment_with_options(working_dir, include_github_coauthor)
 }
 
+fn format_data_dir_suffix(user_home: &str, data_dir: &str, is_windows: bool) -> String {
+    let default_dot = format!("{}/.jeikcode", user_home.trim_end_matches('/'));
+    let normalized_data = data_dir.trim_end_matches('/');
+    let is_default_home = if is_windows {
+        normalized_data.eq_ignore_ascii_case(&default_dot)
+    } else {
+        normalized_data == default_dot
+    } || normalized_data == "~/.jeikcode";
+
+    let mut parts = Vec::new();
+    if is_default_home {
+        parts.push("also reachable via `~/.jeikcode/`");
+    }
+    if is_windows {
+        parts.push("shell var: `\"$JEIKCODE_HOME_WIN\"`");
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join("; "))
+    }
+}
+
 pub fn render_builtin_environment_with_options(
     working_dir: Option<&Path>,
     include_github_coauthor: bool,
 ) -> String {
     let os_platform = detect_os_platform();
-    let hardware_spec = detect_hardware_spec();
+    let (hardware_spec, total_memory_bytes) = detect_hardware_info();
     let command_habit = detect_command_habit();
     let cwd = working_dir
         .filter(|p| !p.as_os_str().is_empty())
@@ -1164,13 +1187,10 @@ pub fn render_builtin_environment_with_options(
     let jeikcode_data_dir = resolve_global_home_dir()
         .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
         .unwrap_or_else(|| "~/.jeikcode".to_string());
+    let data_dir_suffix =
+        format_data_dir_suffix(&user_home, &jeikcode_data_dir, cfg!(target_os = "windows"));
     let github_coauthor_section = if include_github_coauthor {
         format!("\n{BUILTIN_GITHUB_COAUTHOR_SECTION}")
-    } else {
-        String::new()
-    };
-    let windows_home_win_bullet = if cfg!(target_os = "windows") {
-        BUILTIN_WINDOWS_HOME_WIN_BULLET.to_string()
     } else {
         String::new()
     };
@@ -1179,18 +1199,25 @@ pub fn render_builtin_environment_with_options(
     } else {
         String::new()
     };
+    let low_ram_constraint =
+        if total_memory_bytes > 0 && total_memory_bytes < LOW_RAM_THRESHOLD_BYTES {
+            BUILTIN_LOW_RAM_CONSTRAINT
+        } else {
+            ""
+        };
     BUILTIN_ENVIRONMENT_TEMPLATE
         .replace("{os_platform}", &os_platform)
         .replace("{hardware_spec}", &hardware_spec)
         .replace("{user_home}", &user_home)
         .replace("{jeikcode_data_dir}", &jeikcode_data_dir)
+        .replace("{data_dir_suffix}", &data_dir_suffix)
         .replace("{working_dir}", &cwd)
         .replace("{command_habit}", &command_habit)
-        .replace("{windows_home_win_bullet}", &windows_home_win_bullet)
         .replace(
             "{platform_conventions_section}",
             &platform_conventions_section,
         )
+        .replace("{low_ram_constraint}", low_ram_constraint)
         .replace("{github_coauthor_section}", &github_coauthor_section)
 }
 
@@ -2082,7 +2109,11 @@ fn detect_macos_platform() -> String {
 
 /// 动态检测宿主机 CPU 核数与总物理内存容量（进程级缓存，确保提示词前缀字节稳定）。
 pub fn detect_hardware_spec() -> String {
-    static CACHED: OnceLock<String> = OnceLock::new();
+    detect_hardware_info().0
+}
+
+fn detect_hardware_info() -> (String, u64) {
+    static CACHED: OnceLock<(String, u64)> = OnceLock::new();
     CACHED
         .get_or_init(|| {
             let cpu_cores = std::thread::available_parallelism()
@@ -2090,7 +2121,11 @@ pub fn detect_hardware_spec() -> String {
                 .ok();
             let mut sys = sysinfo::System::new();
             sys.refresh_memory();
-            format_hardware_spec(cpu_cores, sys.total_memory())
+            let total_memory_bytes = sys.total_memory();
+            (
+                format_hardware_spec(cpu_cores, total_memory_bytes),
+                total_memory_bytes,
+            )
         })
         .clone()
 }
@@ -2125,12 +2160,12 @@ fn format_hardware_spec(cpu_cores: Option<usize>, total_memory_bytes: u64) -> St
 pub fn detect_command_habit() -> String {
     #[cfg(target_os = "windows")]
     {
-        "On Windows, use forward slashes \"/\" in all scenarios, and locate executables with `where`"
+        "Prefer forward slashes \"/\" in built-in tools and Git Bash; use native syntax when a Windows CLI requires it"
             .to_string()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        "Use forward slashes \"/\", and locate executables with `which`".to_string()
+        "Use forward slashes \"/\"".to_string()
     }
 }
 
@@ -2292,10 +2327,34 @@ mod tests {
         assert!(env.ends_with("</environment>"));
         assert!(env.contains("Identity: JeikCode AI coding Agent"));
         assert!(env.contains("project_instructions >> memory > user_preferences > system_rules"));
+        assert!(env.contains(
+            "opinions on others' work, requests, code review, coding standards, or PR review"
+        ));
+        assert!(env.contains("topic=\"session\""));
         assert!(env.contains("- Hardware: "));
-        assert!(env.contains("Project working directory: `E:/code/jeikcode`."));
-        assert!(env.contains("less than 1 GB of RAM."));
+        assert!(env.contains("Project working directory: `E:/code/jeikcode` ("));
+        assert!(!env.contains("locate executables with"));
         assert!(!env.contains("Git branch:"));
+    }
+
+    #[test]
+    fn format_data_dir_suffix_omits_default_alias_when_redirected() {
+        assert_eq!(
+            format_data_dir_suffix("C:/Users/Alice", "D:/jeikcode-smoke-home", true),
+            " (shell var: `\"$JEIKCODE_HOME_WIN\"`)"
+        );
+        assert_eq!(
+            format_data_dir_suffix("C:/Users/Alice", "C:/Users/Alice/.jeikcode", true),
+            " (also reachable via `~/.jeikcode/`; shell var: `\"$JEIKCODE_HOME_WIN\"`)"
+        );
+        assert_eq!(
+            format_data_dir_suffix("/home/alice", "/tmp/custom-home", false),
+            ""
+        );
+        assert_eq!(
+            format_data_dir_suffix("/home/alice", "/home/alice/.jeikcode", false),
+            " (also reachable via `~/.jeikcode/`)"
+        );
     }
 
     #[test]
