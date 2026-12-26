@@ -5,6 +5,7 @@ import {
   getDesktopSettings,
   getModels,
   ModelInfo,
+  peekBootstrapCache,
   postDesktopSettings,
   postLiveReasoningEffort,
   probeUpstreamModel,
@@ -23,6 +24,18 @@ import { getPageZoom } from '../lib/pageZoom';
 import { showToast } from './Toast';
 import { ContextWindowControl } from './ContextWindowControl';
 import { ReasoningHistoryControl } from './ReasoningHistoryControl';
+
+let lastKnownModels: ModelInfo[] = [];
+
+function initialModelCatalog(): ModelInfo[] {
+  if (lastKnownModels.length > 0) return lastKnownModels;
+  const bootModels = peekBootstrapCache()?.models;
+  if (Array.isArray(bootModels) && bootModels.length > 0) {
+    lastKnownModels = bootModels;
+    return bootModels;
+  }
+  return [];
+}
 
 function areModelsEqual(a: ModelInfo[], b: ModelInfo[]): boolean {
   if (a.length !== b.length) return false;
@@ -152,8 +165,8 @@ export function ModelSelector({
   const t = useT();
   const narrow = useNarrowScreen();
   const isComposer = variant === 'composer';
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [modelsLoaded, setModelsLoaded] = useState(false);
+  const [models, setModels] = useState<ModelInfo[]>(() => initialModelCatalog());
+  const [modelsLoaded, setModelsLoaded] = useState(() => initialModelCatalog().length > 0);
   const [open, setOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
 
@@ -390,6 +403,7 @@ export function ModelSelector({
     getModels()
       .then((next) => {
         setModelsLoaded(true);
+        lastKnownModels = next;
         setModels(next);
         const defaultModel = next.find((model) => model.is_default) ?? next[0];
         if (defaultModel) onDefaultChange?.(defaultModel.provider);
@@ -408,6 +422,7 @@ export function ModelSelector({
     const applyModels = (next: ModelInfo[]) => {
       if (!active) return;
       setModelsLoaded(true);
+      lastKnownModels = next;
       if (!areModelsEqual(modelsRef.current, next)) {
         setModels(next);
         const defaultModel = next.find((model) => model.is_default) ?? next[0];
@@ -418,17 +433,24 @@ export function ModelSelector({
       getModels().then(applyModels).catch(() => {});
     };
 
-    // 冷启动优先复用共享的 `/api/bootstrap`，避免额外并发 `/models`
-    getBootstrap()
-      .then((boot) => {
-        if (!active) return;
-        if (Array.isArray(boot.models) && boot.models.length > 0) {
-          applyModels(boot.models);
-        } else {
-          fetchLatest();
-        }
-      })
-      .catch(() => fetchLatest());
+    if (modelsRef.current.length > 0) {
+      // Switching back to an already-loaded selector (e.g. chat-landing remount)
+      // renders immediately from cache and refreshes cheaply via `/models` instead
+      // of waiting on the full catalog scan in `/api/bootstrap`.
+      fetchLatest();
+    } else {
+      // 冷启动优先复用共享的 `/api/bootstrap`，避免额外并发 `/models`
+      getBootstrap()
+        .then((boot) => {
+          if (!active) return;
+          if (Array.isArray(boot.models) && boot.models.length > 0) {
+            applyModels(boot.models);
+          } else {
+            fetchLatest();
+          }
+        })
+        .catch(() => fetchLatest());
+    }
 
     // 联动：当 jeikcode_config (reload) 或外部触发重载时静默刷新一次，彻底杜绝无脑 2s 轮询！
     const onReload = () => fetchLatest();
@@ -450,6 +472,7 @@ export function ModelSelector({
       .then((next) => {
         if (cancelled) return;
         setModelsLoaded(true);
+        lastKnownModels = next;
         if (!areModelsEqual(modelsRef.current, next)) {
           setModels(next);
         }
