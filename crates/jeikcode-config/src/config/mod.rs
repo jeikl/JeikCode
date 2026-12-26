@@ -4014,7 +4014,7 @@ context_window = 131072
         let cfg: Config = toml::from_str(toml).unwrap();
         let r = cfg.resolve_model(None).unwrap();
         assert_eq!(r.provider_id, "deepseek");
-        assert_eq!(r.provider_type, "openai");
+        assert_eq!(r.provider_type, "chat-completions");
         // Falls back to the deepseek preset's default endpoint.
         assert_eq!(r.base_url.as_deref(), Some("https://api.deepseek.com/v1"));
     }

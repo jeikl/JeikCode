@@ -3068,7 +3068,7 @@ mod upstream_tests {
         .expect("resolve");
 
         assert_eq!(resolved.api_key, "sk-ds");
-        assert_eq!(resolved.protocol, "openai");
+        assert_eq!(resolved.protocol, "chat-completions");
         assert!(resolved.base_url.contains("deepseek"));
     }
 

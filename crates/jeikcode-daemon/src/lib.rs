@@ -35211,7 +35211,7 @@ mod tests {
             resolve_chat_provider(&config, Some("JeikCode-deepseek-v4-flash".into())).unwrap();
         assert_eq!(selection, "JeikCode-deepseek-v4-flash");
         assert_eq!(provider.model, "deepseek-v4-flash");
-        assert_eq!(provider.provider_type, "openai");
+        assert_eq!(provider.provider_type, "chat-completions");
     }
 
     #[test]
