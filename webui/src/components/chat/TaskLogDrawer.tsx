@@ -710,7 +710,9 @@ export function TaskLogPanelView({
         <div class="task-log-drawer-meta notranslate" translate={false} dir="auto">
           {task.command && (
             <div class="task-log-drawer-cmd-row">
-              <div class="task-log-drawer-cmd">{task.command}</div>
+              <div class="task-log-drawer-cmd-scroll" tabIndex={0}>
+                <div class="task-log-drawer-cmd">{task.command}</div>
+              </div>
               <button
                 type="button"
                 class={'task-log-drawer-cmd-copy' + (cmdCopied ? ' is-copied' : '')}
