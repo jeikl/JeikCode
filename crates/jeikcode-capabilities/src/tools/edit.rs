@@ -134,11 +134,13 @@ impl Tool for EditFileTool {
         // for sensitive targets.
         String::new()
     }
-    fn coalesce_group_key(&self, args: &str) -> Option<String> {
-        crate::tools::repair::edit_file_coalesce_key(args)
+    fn coalesce_group_key(&self, _args: &str) -> Option<String> {
+        // edit 在 agent.rs 写屏障与 acquire_edit_lock 下已按发射顺序串行落盘；
+        // 停用跨调用静默合流，避免单条 hunk 失败连坐同批其他独立调用。
+        None
     }
-    fn merge_coalesced_args(&self, args_list: &[&str]) -> Option<String> {
-        crate::tools::repair::merge_edit_file_args(args_list)
+    fn merge_coalesced_args(&self, _args_list: &[&str]) -> Option<String> {
+        None
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         // 调用方是否真的传了非空 `edits[]`（而非便捷形）。必须在归一化前判定：
@@ -634,104 +636,83 @@ fn apply_hunks_cpu(
 
         if failed_hunks.len() == 1 {
             let (hunk_idx, e) = &failed_hunks[0];
-            let prior_success_count = hunks
-                .iter()
-                .position(|h| h.original_index == *hunk_idx)
-                .unwrap_or(0);
-            let prior_note = if prior_success_count > 0 {
+            // 必须使用真实已通过的 applied_records.len()，不要拿拓扑重排后的下标配原始序号。
+            let applied_count = applied_records.len();
+            let other_note = if hunks.len() > 1 && applied_count > 0 {
                 format!(
-                    " (Note: previous {} hunk(s) applied cleanly in temporary buffer, but all changes were discarded)",
-                    prior_success_count
+                    " ({applied_count} other hunk(s) matched, but all changes were rolled back.)"
                 )
             } else {
                 String::new()
             };
+            if hunks.len() == 1 {
+                return Err(format!("edit: failed. The file was NOT modified. {e}"));
+            }
             return Err(format!(
-                "edit: hunk {}/{} failed. The file was NOT modified.{prior_note} {e}",
+                "edit: edits[{}] (hunk {}/{}) failed. The file was NOT modified.{other_note}\n{e}",
+                hunk_idx.saturating_sub(1),
                 hunk_idx,
-                hunks.len()
+                hunks.len(),
             ));
         } else {
+            let mut ordered_hunks: Vec<&EditHunk> = hunks.iter().collect();
+            ordered_hunks.sort_by_key(|h| h.original_index);
+            failed_hunks.sort_by_key(|(idx, _)| *idx);
+
             let mut report = format!(
-                "edit: {} of {} hunks failed verification. The file was NOT modified.\n(All changes were safely discarded; no partial dirty writes occurred)\n\n\
-                 {}\
-                 📋 Hunk Verification Summary:\n",
+                "edit: {} of {} hunks failed verification. The file was NOT modified.\n",
                 failed_hunks.len(),
                 hunks.len(),
-                EDIT_DIFF_PROTOCOL_LEGEND
             );
 
-            for (i, h) in hunks.iter().enumerate() {
+            for (i, h) in ordered_hunks.iter().enumerate() {
                 let original_idx = if h.original_index > 0 {
                     h.original_index
                 } else {
                     i + 1
                 };
                 let json_idx = original_idx.saturating_sub(1);
-                if let Some((fail_num, _)) = failed_hunks
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (idx, _))| *idx == original_idx)
-                {
+                if failed_hunks.iter().any(|(idx, _)| *idx == original_idx) {
                     if let Some(cause_id) = cascade_victims.get(&original_idx) {
                         report.push_str(&format!(
-                            "  [✗] Hunk {}/{} (edits[{}]) : CASCADE BLOCKED by Hunk {} (see Failure {} below)\n",
-                            original_idx,
+                            "- edits[{json_idx}] (hunk {original_idx}/{}): failed (overlaps edits[{}])\n",
                             hunks.len(),
-                            json_idx,
-                            cause_id,
-                            fail_num + 1
+                            cause_id.saturating_sub(1),
                         ));
                     } else {
                         report.push_str(&format!(
-                            "  [✗] Hunk {}/{} (edits[{}]) : failed verification (see Failure {} below)\n",
-                            original_idx,
+                            "- edits[{json_idx}] (hunk {original_idx}/{}): failed\n",
                             hunks.len(),
-                            json_idx,
-                            fail_num + 1
                         ));
                     }
                 } else if cascade_causes.contains(&original_idx) {
                     report.push_str(&format!(
-                        "  [✔] Hunk {}/{} (edits[{}]) : verified in memory (⚠️ CAUSE OF DOWNSTREAM CASCADE CONFLICTS)\n",
-                        original_idx,
+                        "- edits[{json_idx}] (hunk {original_idx}/{}): ok (rolled back; overlaps a failed hunk)\n",
                         hunks.len(),
-                        json_idx
                     ));
                 } else {
                     report.push_str(&format!(
-                        "  [✔] Hunk {}/{} (edits[{}]) : verified cleanly in memory\n",
-                        original_idx,
+                        "- edits[{json_idx}] (hunk {original_idx}/{}): ok (rolled back)\n",
                         hunks.len(),
-                        json_idx
                     ));
                 }
             }
 
-            report.push_str(
-                "\n========================================================================",
-            );
-
             for (fail_num, (hunk_idx, e)) in failed_hunks.iter().enumerate() {
-                // 已经在外层顶部统一渲染过协议说明，因此子错误块中如果包含重复说明则直接剔除，避免机械重复
-                let sanitized_e = e.trim().replace(EDIT_DIFF_PROTOCOL_LEGEND.trim(), "");
                 report.push_str(&format!(
-                    "\n--- [Failure {}] Hunk {}/{} (edits[{}]) ---\n{}\n",
+                    "\n[Failure {}] edits[{}] (hunk {}/{}):\n{}\n",
                     fail_num + 1,
+                    hunk_idx.saturating_sub(1),
                     hunk_idx,
                     hunks.len(),
-                    hunk_idx.saturating_sub(1),
-                    sanitized_e.trim()
+                    e.trim()
                 ));
             }
 
-            report.push_str(
-                "\n========================================================================\n",
-            );
             if !cascade_victims.is_empty() {
-                report.push_str("(Hint: cascading conflicts detected — merge overlapping sequential edits into ONE unified hunk instead of modifying overlapping lines sequentially)\n");
-            } else {
-                report.push_str("(Hint: fix only the failed hunks noted above; keep cleanly applied hunks intact; surrounding context lines without '-' or '+' are for reference only)\n");
+                report.push_str(
+                    "\nMerge overlapping edits into one hunk targeting the original file.\n",
+                );
             }
 
             return Err(report);
@@ -1367,10 +1348,26 @@ fn apply_text_hunk(
             }
         }
         if diagnose {
-            let hint =
-                find_closest_match_snippet_with_root(path, &file, old_string, workspace_root)
-                    .unwrap_or_default();
-            return Err(format!("old_string not found in file.\n{hint}"));
+            let target_display = path
+                .map(crate::pathnorm::to_display)
+                .unwrap_or_else(|| "target file".to_string());
+            let hint = find_closest_match_snippet_with_root(
+                path,
+                &file,
+                content,
+                old_string,
+                new_string,
+                workspace_root,
+            );
+            return Err(match hint {
+                Some(h) if h.starts_with("Warning: old_string was NOT found in") => h,
+                Some(h) => format!(
+                    "Could not find old_string in {target_display}. It must match exactly, including whitespace and indentation.\n\n{h}"
+                ),
+                None => format!(
+                    "Could not find old_string in {target_display}. It must match exactly, including whitespace and indentation."
+                ),
+            });
         }
         return Err("old_string not found in file.".into());
     }
@@ -2094,154 +2091,141 @@ fn try_comment_style_replace(
     ))
 }
 
-const MISMATCH_GREP_HINT: &str = "[Content Mismatch]: Target old_string could not be located in the file. Please use grep to locate the target symbol or read a narrow window with `read`.";
+const HINT_LINES: usize = 12;
+const HINT_LINE_LEN: usize = 200;
 
-/// Line-level similarity with a hard cap so a minified / data-URL line cannot
-/// run character Levenshtein on tens of thousands of chars.
-fn line_similarity(a: &str, b: &str) -> f32 {
-    if a == b {
-        return 1.0;
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    if a.len() > 256 || b.len() > 256 {
-        return 0.0;
-    }
-    strsim::normalized_levenshtein(a, b) as f32
+fn normalize_for_match(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
-/// Rolling multiset intersection of `old_tokens` against every window of
-/// `window_lines` file tokens. O(file lines) — no character DP.
-fn best_window_by_token_bag(
-    file: &NormalizedFile<'_>,
-    old_tokens: &[String],
-    window_lines: usize,
-) -> (usize, usize, f32) {
-    use std::collections::HashMap;
-    let m = file.tokens.len();
-    if m == 0 || old_tokens.is_empty() {
-        return (0, 0, 0.0);
-    }
-    let w = window_lines.max(1).min(m);
-    let need = old_tokens.len() as f32;
+fn has_unicode_confusable(value: &str) -> bool {
+    value.chars().any(|c| {
+        matches!(
+            c,
+            '\u{2018}'
+                | '\u{2019}'
+                | '\u{201A}'
+                | '\u{201B}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{201E}'
+                | '\u{201F}'
+                | '\u{2010}'
+                | '\u{2011}'
+                | '\u{2012}'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{2015}'
+                | '\u{2212}'
+                | '\u{00A0}'
+                | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+        )
+    })
+}
 
-    let mut old_freq: HashMap<&str, i32> = HashMap::new();
-    for t in old_tokens {
-        *old_freq.entry(t.as_str()).or_insert(0) += 1;
-    }
+fn miss_line_key(line: &str) -> String {
+    normalize_for_match(line)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
-    let mut win_freq: HashMap<&str, i32> = HashMap::new();
-    let mut hits: i32 = 0;
-    for tok in file.tokens.iter().take(w) {
-        let t = tok.as_str();
-        if t.is_empty() {
-            continue;
-        }
-        let c = win_freq.entry(t).or_insert(0);
-        *c += 1;
-        if *c <= old_freq.get(t).copied().unwrap_or(0) {
-            hits += 1;
-        }
-    }
-    let boundary_score = |start_idx: usize| -> i32 {
-        let mut b = 0;
-        if let Some(first) = old_tokens.first() {
-            if file.tokens.get(start_idx).map(|s| s.as_str()) == Some(first.as_str()) {
-                b += 2;
-            }
-        }
-        if let Some(last) = old_tokens.last() {
-            if file.tokens.get(start_idx + w - 1).map(|s| s.as_str()) == Some(last.as_str()) {
-                b += 1;
-            }
-        }
-        b
-    };
+fn is_distinct_line(line: &str) -> bool {
+    line.chars().any(|c| c.is_alphanumeric())
+}
 
-    let mut best_hits = hits;
-    let mut best_i = 0usize;
-    let mut best_boundary = boundary_score(0);
-
-    for start in 1..=m.saturating_sub(w) {
-        let drop = file.tokens[start - 1].as_str();
-        if !drop.is_empty() {
-            if let Some(c) = win_freq.get_mut(drop) {
-                if *c <= old_freq.get(drop).copied().unwrap_or(0) {
-                    hits -= 1;
-                }
-                *c -= 1;
-            }
-        }
-        let add = file.tokens[start + w - 1].as_str();
-        if !add.is_empty() {
-            let c = win_freq.entry(add).or_insert(0);
-            *c += 1;
-            if *c <= old_freq.get(add).copied().unwrap_or(0) {
-                hits += 1;
-            }
-        }
-        let cur_b = boundary_score(start);
-        if hits > best_hits || (hits == best_hits && cur_b > best_boundary) {
-            best_hits = hits;
-            best_i = start;
-            best_boundary = cur_b;
-        }
-    }
-
-    let end = (best_i + w).min(m);
-    let score = if need > 0.0 {
-        best_hits.max(0) as f32 / need
+fn truncate_hint_line(line: &str) -> String {
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(HINT_LINE_LEN).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
     } else {
-        0.0
-    };
-    (best_i, end, score)
+        head
+    }
 }
 
-/// Tiny-hunk fallback: mean per-line similarity. n is capped by the caller (≤ 8).
-fn best_window_by_line_similarity(
-    file: &NormalizedFile<'_>,
-    old_tokens: &[String],
-) -> (usize, usize, f32) {
-    let n = old_tokens.len().max(1);
-    let m = file.tokens.len();
-    if m == 0 {
-        return (0, 0, 0.0);
+fn format_numbered_lines(lines: &[&str], from: usize, to: usize) -> String {
+    let end = to.min(lines.len()).min(from + HINT_LINES);
+    lines[from..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}: {}", from + i + 1, truncate_hint_line(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 当精确偏移投票未过半（例如相邻行顺序写反）时，寻找覆盖至少一半（且不少于 2 条）
+/// 搜索行的最紧凑局部区间，直接展示带行号的文件原文。
+fn find_tight_reordered_span(
+    positions: &HashMap<String, Vec<usize>>,
+    distinct_search_keys: &[&str],
+    search_len: usize,
+    file_len: usize,
+) -> Option<(usize, usize)> {
+    let wanted = distinct_search_keys.len();
+    if wanted < 2 || file_len == 0 {
+        return None;
     }
-    let mut best = 0.0f32;
-    let mut best_i = 0usize;
-    for i in 0..m {
-        let end = (i + n).min(m);
-        let span = end - i;
-        if span == 0 {
-            continue;
-        }
-        let mut sum = 0.0f32;
-        for k in 0..span {
-            let a = old_tokens.get(k).map(|s| s.as_str()).unwrap_or("");
-            let b = file.tokens[i + k].as_str();
-            sum += line_similarity(a, b);
-        }
-        let sim = sum / n as f32;
-        if sim > best {
-            best = sim;
-            best_i = i;
-            if best >= 0.999 {
-                break;
+    let max_span = search_len.saturating_add(2).max(4);
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (k_idx, key) in distinct_search_keys.iter().enumerate() {
+        if let Some(list) = positions.get(*key) {
+            if list.len() > 64 {
+                continue;
+            }
+            for &pos in list {
+                hits.push((pos, k_idx));
             }
         }
     }
-    (best_i, (best_i + n).min(m), best)
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_unstable_by_key(|&(pos, _)| pos);
+
+    let mut counts = vec![0usize; wanted];
+    let mut covered = 0usize;
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize, usize)> = None; // (covered, neg_span, start)
+    for right in 0..hits.len() {
+        let (r_pos, r_key) = hits[right];
+        if counts[r_key] == 0 {
+            covered += 1;
+        }
+        counts[r_key] += 1;
+        while left <= right && r_pos.saturating_sub(hits[left].0) + 1 > max_span {
+            let (_, l_key) = hits[left];
+            counts[l_key] -= 1;
+            if counts[l_key] == 0 {
+                covered -= 1;
+            }
+            left += 1;
+        }
+        if covered >= 2 && covered * 2 >= wanted {
+            let start = hits[left].0;
+            let end = r_pos + 1;
+            let span = end - start;
+            let better = match best {
+                None => true,
+                Some((b_cov, b_span, _)) => covered > b_cov || (covered == b_cov && span < b_span),
+            };
+            if better {
+                best = Some((covered, span, start));
+            }
+        }
+    }
+    best.map(|(_, span, start)| (start, (start + span).min(file_len)))
 }
-
-const EDIT_DIFF_PROTOCOL_LEGEND: &str = "\
-Below is the discrepancy between your old_string and the actual file content:\n\
-Lines with '-' come from your old_string; the number is the physical file line it conflicts with (-- = no corresponding file line at this position).\n\
-Lines with '+' are actual file content; the number is the physical file line.\n\
-Lines without '-' or '+' are surrounding file context for reference only.\n\n";
-
-const MISMATCH_ACTION_HINT: &str =
-    "👉 Conflict found — adjust your old_string to match the actual file content above.";
 
 fn format_cascade_conflict_diagnostic(
     cause_orig_idx: usize,
@@ -2259,427 +2243,142 @@ fn format_cascade_conflict_diagnostic(
     let victim_json = victim_orig_idx.saturating_sub(1);
 
     let test_buf_norm = NormalizedFile::new(test_buf);
-    let diff_block = find_closest_match_snippet_with_root(
+    let hint_block = find_closest_match_snippet_with_root(
         path,
         &test_buf_norm,
+        test_buf,
         victim_old_string,
+        "",
         workspace_root,
     )
-    .unwrap_or_else(|| {
-        format!(
-            "```````diff\n- {}\n+ {}\n```````",
-            victim_old_string.trim(),
-            cause_new_string.trim()
-        )
-    });
+    .unwrap_or_else(|| cause_new_string.trim().to_string());
 
     format!(
-        "⚠️ Cascading Overlap Conflict (Hunk {cause_orig_idx} ➔ Hunk {victim_orig_idx}):\n\
-         Hunk {victim_orig_idx} (edits[{victim_json}]) targets code in lines {}-{} that was just modified or removed by Hunk {cause_orig_idx} (edits[{cause_json}]).\n\
-         Although Hunk {victim_orig_idx}'s old_string exists in the original file, it no longer matches the post-Hunk-{cause_orig_idx} buffer!\n\n\
-         📍 Overlap Site:\n  \
-         • Hunk {cause_orig_idx} (edits[{cause_json}]) targeted span  : lines {}-{} (based on original file)\n  \
-         • Hunk {victim_orig_idx} (edits[{victim_json}]) targeted span: lines {}-{} (based on original file)\n  \
-         • Intersection lines            : lines {}-{}\n\n\
-         {}\n",
-        victim_span.0, victim_span.1,
-        cause_span.0, cause_span.1,
-        victim_span.0, victim_span.1,
-        inter_span.0, inter_span.1,
-        diff_block.trim()
+        "Overlap conflict: edits[{victim_json}] (hunk {victim_orig_idx}, lines {}-{}) overlaps edits[{cause_json}] (hunk {cause_orig_idx}, lines {}-{}, intersection {}-{}).\n{hint_block}",
+        victim_span.0,
+        victim_span.1,
+        cause_span.0,
+        cause_span.1,
+        inter_span.0,
+        inter_span.1,
     )
 }
 
-/// Most similar real file line inside the hunk. Pairing by index alone loses
-/// reordered/shifted lines; `预设` should point at `预估`, not at whichever
-/// unrelated line happens to occupy the same slot.
-fn closest_file_line(
-    expect: &str,
-    file_lines: &[&str],
-    search_start: usize,
-    search_end: usize,
-) -> Option<(usize, f32)> {
-    let mut best: Option<(usize, f32)> = None;
-    for idx in search_start..search_end.min(file_lines.len()) {
-        let candidate = file_lines[idx];
-        let sim = line_similarity(expect, candidate);
-        if best.map_or(true, |(_, score)| sim > score) {
-            best = Some((idx, sim));
-        }
-    }
-    best.filter(|(_, sim)| *sim >= 0.60)
-}
-
-/// Render one hunk. `-`/`+` numbers are physical file lines: paired Replace
-/// lines share the number, and old lines with no counterpart use `--`.
-fn render_hunk(
-    ops: &[similar::DiffOp],
-    old_lines: &[&str],
-    file_lines: &[&str],
-    win_start: usize,
-    win_end: usize,
-    hunk_start: usize,
-    hunk_end: usize,
-    first_equal: Option<usize>,
-    last_equal: Option<usize>,
-) -> Vec<String> {
-    const MAX_HUNK_LINES: usize = 60;
-
-    let file_no = |new_index: usize| win_start + new_index + 1;
-    let search_start = hunk_start.saturating_sub(win_start + 1);
-    let search_end = hunk_end.saturating_sub(win_start);
-    let mut out = Vec::new();
-    let mut omitted = 0usize;
-    let mut push = |line: String| {
-        if out.len() < MAX_HUNK_LINES {
-            out.push(line);
-        } else {
-            omitted += 1;
-        }
-    };
-
-    for (op_idx, op) in ops.iter().enumerate() {
-        match *op {
-            similar::DiffOp::Equal { new_index, len, .. } => {
-                for k in 0..len {
-                    let no = file_no(new_index + k);
-                    if no >= hunk_start && no <= hunk_end {
-                        push(format!("  {:>4} | {}", no, file_lines[new_index + k]));
-                    }
-                }
-            }
-            similar::DiffOp::Delete {
-                old_index,
-                old_len,
-                new_index,
-                ..
-            } => {
-                let at = (win_start + new_index + 1).min(win_end);
-                if at < hunk_start || at > hunk_end {
-                    continue;
-                }
-                for k in 0..old_len {
-                    push(format!("-   -- | {}", old_lines[old_index + k]));
-                }
-            }
-            similar::DiffOp::Insert {
-                new_index, new_len, ..
-            } => {
-                let span_start = file_no(new_index);
-                let span_end = file_no(new_index + new_len.saturating_sub(1));
-                if span_end < hunk_start || span_start > hunk_end {
-                    continue;
-                }
-                let boundary = match (first_equal, last_equal) {
-                    (Some(f), Some(l)) => op_idx < f || op_idx > l,
-                    _ => false,
-                };
-                for k in 0..new_len {
-                    let no = file_no(new_index + k);
-                    if no < hunk_start || no > hunk_end {
-                        continue;
-                    }
-                    if boundary {
-                        push(format!("  {:>4} | {}", no, file_lines[new_index + k]));
-                    } else {
-                        push(format!("+ {:>4} | {}", no, file_lines[new_index + k]));
-                    }
-                }
-            }
-            similar::DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
-                let span_start = file_no(new_index);
-                let span_end = file_no(new_index + new_len.saturating_sub(1));
-                if span_end < hunk_start || span_start > hunk_end {
-                    continue;
-                }
-                for k in 0..old_len {
-                    let expect = old_lines[old_index + k];
-                    // Default to the positional pair; only jump to a different
-                    // real file line when it is clearly more similar (e.g.
-                    // '预设' matches '预估' better than its slot's neighbour).
-                    let paired = if k < new_len {
-                        Some((
-                            file_no(new_index + k),
-                            line_similarity(expect, file_lines[new_index + k]),
-                        ))
-                    } else {
-                        None
-                    };
-                    let best = closest_file_line(expect, file_lines, search_start, search_end);
-                    let num = match (paired, best) {
-                        (Some((_, paired_sim)), Some((idx, best_sim)))
-                            if best_sim > paired_sim + 0.15 =>
-                        {
-                            Some(win_start + idx + 1)
-                        }
-                        (Some((paired_no, _)), _) => Some(paired_no),
-                        (None, Some((idx, _))) => Some(win_start + idx + 1),
-                        (None, None) => None,
-                    }
-                    .map(|n| format!("{:>4}", n))
-                    .unwrap_or_else(|| "  --".to_string());
-                    push(format!("- {} | {}", num, expect));
-                }
-                for k in 0..new_len {
-                    push(format!(
-                        "+ {:>4} | {}",
-                        file_no(new_index + k),
-                        file_lines[new_index + k]
-                    ));
-                }
-            }
-        }
-    }
-    if omitted > 0 {
-        out.push(format!("  ... ({} more line(s) omitted)", omitted));
-    }
-    out
-}
-
-fn build_structured_mismatch_diff(
-    path: Option<&std::path::Path>,
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    start: usize,
-    end: usize,
-    score: f32,
-) -> String {
-    use similar::{DiffOp, TextDiff};
-
-    const CONTEXT: usize = 3;
-    const HUNK_GAP: usize = CONTEXT * 2;
-
-    let target_display = path
-        .map(|p| crate::pathnorm::to_display(p))
-        .map(|s| format!(" in {s}"))
-        .unwrap_or_default();
-
-    let old_lines: Vec<&str> = old_string.lines().collect();
-    if old_lines.is_empty() {
-        return MISMATCH_GREP_HINT.to_string();
-    }
-
-    // Widen the window: a real conflict may sit outside the token-bag pick
-    // (old_string can stitch together lines from different regions). Use
-    // terminator-free slices for the diff — `diff_lines(old_string, join(...))`
-    // used to invent a Replace on the last line when old_string ended with '\n'.
-    let win_start = start.saturating_sub(CONTEXT);
-    let win_end = end.saturating_add(CONTEXT).min(file.lines.len());
-    if win_start >= win_end {
-        return MISMATCH_GREP_HINT.to_string();
-    }
-    let file_lines: Vec<&str> = file.lines[win_start..win_end].to_vec();
-
-    let mut config = TextDiff::configure();
-    config.timeout(std::time::Duration::from_millis(200));
-    let diff = config.diff_slices(&old_lines, &file_lines);
-    let ops = diff.ops();
-    let first_equal = ops.iter().position(|op| matches!(op, DiffOp::Equal { .. }));
-    let last_equal = ops
-        .iter()
-        .rposition(|op| matches!(op, DiffOp::Equal { .. }));
-    let file_no = |new_index: usize| win_start + new_index + 1;
-    let insertion_no = |new_index: usize| (win_start + new_index + 1).min(win_end);
-
-    // Collect real (internal) changes. Leading/trailing Inserts are just the
-    // window boundary around old_string, not omissions, so they do not create
-    // their own hunk.
-    let mut changes: Vec<(usize, usize)> = Vec::new();
-    for (op_idx, op) in ops.iter().enumerate() {
-        match *op {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Delete { new_index, .. } => {
-                let at = insertion_no(new_index);
-                changes.push((at, at));
-            }
-            DiffOp::Insert {
-                new_index, new_len, ..
-            } => {
-                let boundary = match (first_equal, last_equal) {
-                    (Some(f), Some(l)) => op_idx < f || op_idx > l,
-                    _ => false,
-                };
-                if !boundary {
-                    changes.push((
-                        file_no(new_index),
-                        file_no(new_index + new_len.saturating_sub(1)),
-                    ));
-                }
-            }
-            DiffOp::Replace {
-                new_index, new_len, ..
-            } => {
-                changes.push((
-                    file_no(new_index),
-                    file_no(new_index + new_len.saturating_sub(1)),
-                ));
-            }
-        }
-    }
-    if changes.is_empty() {
-        // No internal change (all matches are Equal and only boundary inserts
-        // exist): fall back to every non-Equal op so the caller still sees the
-        // block. Low-similarity cases are refused before reaching here.
-        for op in ops {
-            match *op {
-                DiffOp::Equal { .. } => {}
-                DiffOp::Delete { new_index, .. } => {
-                    let at = insertion_no(new_index);
-                    changes.push((at, at));
-                }
-                DiffOp::Insert {
-                    new_index, new_len, ..
-                } => {
-                    changes.push((
-                        file_no(new_index),
-                        file_no(new_index + new_len.saturating_sub(1)),
-                    ));
-                }
-                DiffOp::Replace {
-                    new_index, new_len, ..
-                } => {
-                    changes.push((
-                        file_no(new_index),
-                        file_no(new_index + new_len.saturating_sub(1)),
-                    ));
-                }
-            }
-        }
-    }
-
-    // Merge changes whose untouched gap is <= 2*CONTEXT; farther clusters get
-    // their own action hint + diff block.
-    let mut hunks: Vec<Vec<(usize, usize)>> = Vec::new();
-    for change in changes {
-        let merge = hunks
-            .last()
-            .and_then(|hunk| hunk.last())
-            .is_some_and(|last| change.0 <= last.1.saturating_add(HUNK_GAP + 1));
-        if merge {
-            hunks.last_mut().unwrap().push(change);
-        } else {
-            hunks.push(vec![change]);
-        }
-    }
-
-    let mut out = String::new();
-    out.push_str(&format!(
-        "[Content Mismatch]: Closest matching block found around lines {}-{}{target_display} (similarity {:.0}%):\n\n",
-        win_start + 1,
-        win_end,
-        score * 100.0,
-    ));
-    out.push_str(EDIT_DIFF_PROTOCOL_LEGEND);
-
-    for hunk in &hunks {
-        let first = hunk.first().unwrap().0;
-        let last = hunk.last().unwrap().1;
-        let hunk_start = first.saturating_sub(CONTEXT).max(win_start + 1);
-        let hunk_end = last.saturating_add(CONTEXT).min(win_end);
-
-        out.push_str(MISMATCH_ACTION_HINT);
-        out.push_str("\n\n");
-
-        let lines = render_hunk(
-            ops,
-            &old_lines,
-            &file_lines,
-            win_start,
-            win_end,
-            hunk_start,
-            hunk_end,
-            first_equal,
-            last_equal,
-        );
-        out.push_str("```````diff\n");
-        out.push_str(&lines.join("\n"));
-        out.push_str("\n```````\n\n");
-    }
-
-    out.push_str("(Hint: surrounding context lines without '-' or '+' are for location reference only; do not blindly re-read the whole file)");
-
-    out
-}
-
-/// Diagnostic-only closest-region locator. Never used by the healing cascade or
-/// 3-way history rebase.
-///
-/// Previous implementation slid a character-level Levenshtein across every file
-/// line (`O(file_lines × |old| × |window|)`). A 280-line hunk against a 3.5k-line
-/// file is ~5×10^11 DP cells. This version:
-/// 1. scores every window with a rolling token-bag (O(file lines));
-/// 2. refines only tiny hunks (≤ 8 non-empty lines) with per-line similarity;
-/// 3. emits one bounded `similar` TextDiff of the winning window.
+/// 借鉴 OpenCode `missHint` 与 Grok Build `build_confusable_hint`：
+/// 1. `new_string` 已存在 → 直接提醒可能已应用；
+/// 2. 跨文件嗅探：近期其他修改文件精确命中 → 提示是否写错路径；
+/// 3. 文件内保序行偏移投票（至少一半有效行对齐同一偏移），直接吐 ≤12 行 `N: 原文`；
+///    未过半时仅检查紧邻乱序窗口（如相邻行顺序写反）；
+/// 4. 若命中区含弯引号/破折号/特殊空白等易混淆字符，附 1 行提示。
 fn find_closest_match_snippet_with_root(
     path: Option<&std::path::Path>,
     file: &NormalizedFile<'_>,
+    source: &str,
     old_string: &str,
+    new_string: &str,
     workspace_root: &std::path::Path,
 ) -> Option<String> {
-    let old_lines: Vec<&str> = old_string.lines().collect();
-    let old_tokens: Vec<String> = old_lines
-        .iter()
-        .map(|l| clean_token_normalize(l))
-        .filter(|l| !l.is_empty())
-        .collect();
-    if old_tokens.is_empty() {
-        return Some(MISMATCH_GREP_HINT.to_string());
-    }
-
-    let window_n = old_lines.len().max(1);
-    let (mut start, mut end, mut score) = best_window_by_token_bag(file, &old_tokens, window_n);
-
-    const SMALL_HUNK_LINES: usize = 8;
-    if old_tokens.len() <= SMALL_HUNK_LINES {
-        let refined = best_window_by_line_similarity(file, &old_tokens);
-        if refined.2 > score {
-            start = refined.0;
-            end = refined.1;
-            score = refined.2;
+    let replacement = new_string.replace("\r\n", "\n");
+    if replacement.trim().len() >= 20 {
+        let view = source.replace("\r\n", "\n");
+        if normalize_for_match(&view).contains(&normalize_for_match(&replacement)) {
+            return Some(
+                "new_string is already in the file, so this edit may already be applied."
+                    .to_string(),
+            );
         }
     }
 
-    // ── 建议 1 与建议 2 强化：当相似度 < 50% 时 ──
-    if score < 0.50 || end <= start {
-        // 场景 1：跨文件嗅探是否“走错门”（在最近编辑的其它文件中是否 100% 精确存在）
-        if let Some(target_path) = path {
-            if let Some(recent_file) = crate::tools::edit_history::find_exact_match_in_recent_files(
-                target_path,
-                old_string,
-                workspace_root,
-            ) {
-                let current_display = crate::pathnorm::to_display(target_path);
-                let recent_display = crate::pathnorm::to_display(&recent_file);
-                return Some(format!(
-                    "Warning: old_string was NOT found in {current_display}, but an EXACT match was found in {recent_display}!\nDid you specify the wrong file path? (Target best match in {current_display} was only {:.1}%)",
-                    score * 100.0
-                ));
+    if let Some(target_path) = path {
+        if let Some(recent_file) = crate::tools::edit_history::find_exact_match_in_recent_files(
+            target_path,
+            old_string,
+            workspace_root,
+        ) {
+            let current_display = crate::pathnorm::to_display(target_path);
+            let recent_display = crate::pathnorm::to_display(&recent_file);
+            return Some(format!(
+                "Warning: old_string was NOT found in {current_display}, but an EXACT match was found in {recent_display}!\nDid you specify the wrong file path?"
+            ));
+        }
+    }
+
+    let search: Vec<&str> = old_string.lines().collect();
+    let search_keys: Vec<String> = search.iter().map(|l| miss_line_key(l)).collect();
+    let mut positions: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, line) in file.lines.iter().enumerate() {
+        let key = miss_line_key(line);
+        if is_distinct_line(&key) {
+            positions.entry(key).or_default().push(idx);
+        }
+    }
+
+    let mut votes: HashMap<isize, usize> = HashMap::new();
+    let mut wanted = 0usize;
+    let mut distinct_search_keys: Vec<&str> = Vec::new();
+    for (offset, key) in search_keys.iter().enumerate() {
+        if !is_distinct_line(key) {
+            continue;
+        }
+        wanted += 1;
+        distinct_search_keys.push(key.as_str());
+        if let Some(found) = positions.get(key) {
+            for &idx in found {
+                let start = idx as isize - offset as isize;
+                *votes.entry(start).or_insert(0) += 1;
             }
         }
-
-        // 场景 3：完全不存在且其他文件也没有，给出干净利落的未找到提示，不再输出误导性 Diff
-        let target_display = path
-            .map(|p| crate::pathnorm::to_display(p))
-            .unwrap_or_else(|| "target file".to_string());
-        return Some(format!(
-            "old_string not found in {target_display}.\nBest match similarity was only {:.1}% (around lines {}-{}).\nThe target code block does not exist in this file. Please search or inspect the file before modifying.",
-            score * 100.0,
-            start + 1,
-            end
-        ));
+    }
+    if wanted == 0 {
+        return None;
     }
 
-    // 场景 2：代码确实在当前文件，但手抖漏写、多写或错位（相似度 >= 50%）
-    // 采用三段式带行号纯净上下文 + 行内微观差异标示：
-    // 上下各保留最多 3 行不带 +/- 的纯净上下文行，中间核心区间精确 Diff，杜绝无关行滥加 '+' 造成视觉噪音。
-    Some(build_structured_mismatch_diff(
-        path, file, old_string, start, end, score,
-    ))
+    let best = votes
+        .into_iter()
+        .max_by_key(|&(start, count)| (count, -start));
+    let span = if let Some((best_start, _)) = best.filter(|&(_, c)| c * 2 >= wanted) {
+        let mut matched: Vec<usize> = Vec::new();
+        for (offset, key) in search_keys.iter().enumerate() {
+            if key.is_empty() {
+                continue;
+            }
+            let idx = best_start + offset as isize;
+            if idx >= 0 && (idx as usize) < file.lines.len() {
+                let u = idx as usize;
+                if miss_line_key(file.lines[u]) == *key {
+                    matched.push(u);
+                }
+            }
+        }
+        matched
+            .first()
+            .zip(matched.last())
+            .map(|(&f, &l)| (f, l + 1))
+    } else {
+        find_tight_reordered_span(
+            &positions,
+            &distinct_search_keys,
+            search.len(),
+            file.lines.len(),
+        )
+    };
+
+    let (from, to) = span?;
+    let shown = format_numbered_lines(&file.lines, from, to);
+    if shown.is_empty() {
+        return None;
+    }
+    let slice_end = to.min(file.lines.len()).min(from + HINT_LINES);
+    let confusable = file.lines[from..slice_end]
+        .iter()
+        .any(|l| has_unicode_confusable(l))
+        || has_unicode_confusable(old_string);
+    let note = if confusable {
+        "\n\nNote: this region contains Unicode typography/whitespace characters (smart quotes, dashes, or special spaces)."
+    } else {
+        ""
+    };
+    Some(format!("The closest lines in the file:\n{shown}{note}"))
 }
 
 /// Metadata captured with a snapshot: preserves mode and refuses hard-linked /
@@ -3206,7 +2905,8 @@ fn find_closest_match_snippet(
     file: &NormalizedFile<'_>,
     old_string: &str,
 ) -> Option<String> {
-    find_closest_match_snippet_with_root(path, file, old_string, Path::new(""))
+    let source = file.lines.join("\n");
+    find_closest_match_snippet_with_root(path, file, &source, old_string, "", Path::new(""))
 }
 
 #[cfg(test)]
@@ -3424,7 +3124,11 @@ mod tests {
             "must refuse a structurally different old_string: {}",
             r.content
         );
-        assert!(r.content.contains("not found"), "{}", r.content);
+        assert!(
+            r.content.contains("Could not find old_string"),
+            "{}",
+            r.content
+        );
         let on_disk = std::fs::read_to_string(d.path().join("Coupon.java")).unwrap();
         assert!(
             on_disk.contains("createTime"),
@@ -3706,7 +3410,11 @@ mod tests {
             )
             .await;
         assert!(r.is_error, "{}", r.content);
-        assert!(r.content.contains("not found"), "{}", r.content);
+        assert!(
+            r.content.contains("Could not find old_string"),
+            "{}",
+            r.content
+        );
         assert_eq!(
             std::fs::read_to_string(d.path().join("a.txt")).unwrap(),
             "hello\n"
@@ -4178,17 +3886,12 @@ mod tests {
             .await;
         assert!(r.is_error);
         assert!(
-            r.content.contains("Closest matching block"),
+            r.content.contains("Could not find old_string in"),
             "{}",
             r.content
         );
-        assert!(r.content.contains("```diff"), "{}", r.content);
-        assert!(r.content.contains("👉 Conflict found"), "{}", r.content);
-        assert!(
-            r.content.contains("adjust your old_string"),
-            "{}",
-            r.content
-        );
+        assert!(!r.content.contains("similarity"), "{}", r.content);
+        assert!(!r.content.contains("Conflict found"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -4829,7 +4532,7 @@ fn b() { 2 }
             .await;
         assert!(r.is_error, "edit must fail when old_string is missing");
         assert!(
-            r.content.contains("hunk 1/3 failed"),
+            r.content.contains("edits[0] (hunk 1/3) failed"),
             "failure must report original input index 1/3, but got:\n{}",
             r.content
         );
@@ -5024,10 +4727,8 @@ fn b() { 2 }
             "conflicting edit on same line must be rejected"
         );
         assert!(
-            r2.content.contains("not found")
-                || r2.content.contains("diff")
-                || r2.content.contains("Closest"),
-            "should report failure and diff context: {}",
+            r2.content.contains("Could not find old_string"),
+            "should report failure clearly: {}",
             r2.content
         );
 
@@ -5093,13 +4794,13 @@ fn b() { 2 }
             "closest-match diagnostic hung: {elapsed:?}"
         );
         assert!(
-            r.content.contains("Closest matching block"),
+            r.content.contains("The closest lines in the file:"),
             "should still localize the planted region: {}",
             r.content
         );
         assert!(
-            r.content.contains("RouterPanel"),
-            "diagnostic should point at the planted block: {}",
+            r.content.contains("1802:"),
+            "diagnostic should point at the planted block with numbered lines: {}",
             r.content
         );
         assert_eq!(
@@ -5187,13 +4888,13 @@ fn b() { 2 }
 
         assert!(r.is_error);
         assert!(
-            r.content.contains("hunk 2/2 failed"),
+            r.content.contains("edits[1] (hunk 2/2) failed"),
             "content: {}",
             r.content
         );
         assert!(
             r.content
-                .contains("previous 1 hunk(s) applied cleanly in temporary buffer"),
+                .contains("1 other hunk(s) matched, but all changes were rolled back."),
             "should notify agent that prior hunks succeeded: {}",
             r.content
         );
@@ -5211,14 +4912,9 @@ fn b() { 2 }
             .collect::<Vec<_>>()
             .join("\n");
         let file = NormalizedFile::new(&content);
-        // 提供一个部分词袋重叠、相似度低于 0.50 的字符串
         let old_str = "fn unmapped_helper() { println!(\"totally_different\"); extra_call(); }";
-        let hint = find_closest_match_snippet(None, &file, old_str).unwrap();
-        assert!(
-            hint.contains("old_string not found in target file")
-                && hint.contains("The target code block does not exist in this file"),
-            "hint: {hint}"
-        );
+        let hint = find_closest_match_snippet(None, &file, old_str);
+        assert!(hint.is_none(), "expected no misleading hint, got: {hint:?}");
     }
 
     #[test]
@@ -5255,45 +4951,83 @@ fn b() { 2 }
     }
 
     #[test]
-    fn test_scenario_2_high_similarity_shows_expanded_diff() {
+    fn test_opencode_miss_hint_shows_numbered_lines_without_legend() {
         let content = "function demo() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  const d = 4;\n  return a + b + c + d;\n}\n";
         let file_norm = NormalizedFile::new(content);
+        let old_str_typo =
+            "function demo() {\n  const a = 1;\n  const wrongB = 20;\n  const c = 3;\n  const d = 4;\n  return a + b + c + d;\n}";
+        let hint = find_closest_match_snippet(None, &file_norm, old_str_typo).unwrap();
 
-        // 相似度 >= 50%：只手抖漏写了一行
-        let old_str_high_sim =
-            "function demo() {\n  const a = 1;\n  const c = 3;\n  return a + b + c + d;\n}";
-        let hint = find_closest_match_snippet(None, &file_norm, old_str_high_sim).unwrap();
+        assert!(hint.contains("The closest lines in the file:"), "{hint}");
+        assert!(hint.contains("3:   const b = 2;"), "{hint}");
+        assert!(hint.contains("4:   const c = 3;"), "{hint}");
+        assert!(!hint.contains("similarity"), "{hint}");
+        assert!(!hint.contains("```diff"), "{hint}");
+        assert!(!hint.contains("Conflict found"), "{hint}");
+    }
 
+    #[test]
+    fn test_swapped_lines_hint_shows_actual_file_order() {
+        let content = "FormField::ApiKey => form.api_key.push_str(clean),\nFormField::BaseUrl => form.base_url.push_str(clean),\nFormField::Name => form.name.push_str(clean),\nFormField::Preset => {}\n";
+        let file_norm = NormalizedFile::new(content);
+        let swapped = "FormField::Name => form.name.push_str(clean),\nFormField::BaseUrl => form.base_url.push_str(clean),\nFormField::Preset => {}";
+        let hint = find_closest_match_snippet(None, &file_norm, swapped).unwrap();
+
+        assert!(hint.contains("The closest lines in the file:"), "{hint}");
         assert!(
-            hint.contains("[Content Mismatch]: Closest matching block found around lines")
-                && hint.contains("```diff")
-                && hint.contains("(Hint: surrounding context lines without '-' or '+' are for location reference only; do not blindly re-read the whole file)"),
-            "Expected expanded Unified Diff, got: {hint}"
+            hint.contains("2: FormField::BaseUrl => form.base_url.push_str(clean),"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("3: FormField::Name => form.name.push_str(clean),"),
+            "{hint}"
+        );
+        assert!(hint.contains("4: FormField::Preset => {}"), "{hint}");
+        assert!(!hint.contains("100%"), "{hint}");
+    }
+
+    #[test]
+    fn test_new_string_already_in_file_hint() {
+        let content = "export function greet() {\n  return \"hello already applied world\";\n}\n";
+        let file_norm = NormalizedFile::new(content);
+        let hint = find_closest_match_snippet_with_root(
+            None,
+            &file_norm,
+            content,
+            "return \"missing old text\";",
+            "  return \"hello already applied world\";",
+            Path::new(""),
+        )
+        .unwrap();
+        assert_eq!(
+            hint,
+            "new_string is already in the file, so this edit may already be applied."
         );
     }
 
     #[test]
-    fn test_structured_mismatch_diff_with_line_numbers() {
+    fn test_confusable_unicode_hint_is_one_line() {
         let content =
-            "line 1\nline 2\n```bash [Linux]\ncurl install.sh | bash\n```\nline 7\nline 8\n";
+            "line 1\nconst title = \u{201C}Hello\u{201D};\nconst ok = true;\nconst done = true;\n";
         let file_norm = NormalizedFile::new(content);
+        let old = "const title = \"Wrong\";\nconst ok = true;\nconst done = true;";
+        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
+        assert!(hint.contains("3: const ok = true;"), "{hint}");
+        let old2 = "const title = \u{201C}Wrong\u{201D};\nconst ok = true;\nconst done = true;";
+        let hint2 = find_closest_match_snippet(None, &file_norm, old2).unwrap();
+        assert!(
+            hint2.contains("Unicode typography/whitespace characters"),
+            "{hint2}"
+        );
+    }
 
-        // 模型在末尾多传了 "}],path:"
-        let old_str_with_trailing = "```bash [Linux]\ncurl install.sh | bash\n```}],path:";
-        let path = std::path::Path::new("scripts/test.md");
-        let hint =
-            find_closest_match_snippet(Some(path), &file_norm, old_str_with_trailing).unwrap();
-
-        assert!(hint.contains("in scripts/test.md"));
-        assert!(hint.contains("👉 Conflict found — adjust your old_string"));
-        assert!(hint.contains(
-            "Below is the discrepancy between your old_string and the actual file content:"
-        ));
-        assert!(hint.contains("Lines with '-' come from your old_string"));
-        assert!(hint.contains("2 | line 2")); // 上下文行不带任何 - 或 +
-        assert!(hint.contains("-    5 | ```}],path:"));
-        assert!(hint.contains("+    5 | ```"));
-        assert!(hint.contains("6 | line 7")); // 下文上下文行不带任何 - 或 +
+    #[test]
+    fn test_edit_disables_cross_call_coalescing() {
+        let tool = EditFileTool;
+        let a = r#"{"path":"a.rs","edits":[{"old_string":"a","new_string":"A"}]}"#;
+        let b = r#"{"path":"a.rs","edits":[{"old_string":"b","new_string":"B"}]}"#;
+        assert!(tool.coalesce_group_key(a).is_none());
+        assert!(tool.merge_coalesced_args(&[a, b]).is_none());
     }
 
     #[test]
@@ -5301,17 +5035,10 @@ fn b() { 2 }
         let content = "function demo() {\n  const a = 1;\n  return a;\n}\n";
         let file_norm = NormalizedFile::new(content);
 
-        // 相似度极低且其他文件无匹配
         let totally_unrelated =
             "struct SpaceRocketTrajectory {\n  velocity: f64,\n  orbit: f64,\n}";
-        let hint = find_closest_match_snippet(None, &file_norm, totally_unrelated).unwrap();
-
-        assert!(
-            hint.contains("old_string not found in target file")
-                && hint.contains("The target code block does not exist in this file")
-                && !hint.contains("```diff"),
-            "Expected clean refusal without misleading diff, got: {hint}"
-        );
+        let hint = find_closest_match_snippet(None, &file_norm, totally_unrelated);
+        assert!(hint.is_none(), "Expected no misleading hint, got: {hint:?}");
     }
 
     #[tokio::test]
@@ -5342,375 +5069,61 @@ fn b() { 2 }
             r.content
         );
         assert!(
-            r.content.contains("[Failure 1] Hunk 1/3"),
+            r.content.contains("[Failure 1] edits[0] (hunk 1/3):"),
             "content: {}",
             r.content
         );
         assert!(
-            r.content.contains("[Failure 2] Hunk 3/3"),
+            r.content.contains("[Failure 2] edits[2] (hunk 3/3):"),
+            "content: {}",
+            r.content
+        );
+        assert!(
+            r.content
+                .contains("- edits[1] (hunk 2/3): ok (rolled back)"),
             "content: {}",
             r.content
         );
     }
 
-    #[test]
-    fn test_missing_lines_discrepancy_pinpointed() {
-        let content = "function demo() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  return a + b + c;\n}\n";
-        let file_norm = NormalizedFile::new(content);
-
-        // 漏掉了 const b = 2;
-        let old_str_missing_b =
-            "function demo() {\n  const a = 1;\n  const c = 3;\n  return a + b + c;\n}";
-        let hint = find_closest_match_snippet(None, &file_norm, old_str_missing_b).unwrap();
-
-        assert!(hint.contains("👉 Conflict found"), "hint: {hint}");
-        assert!(hint.contains("const b = 2;"), "hint: {hint}");
-        assert!(
-            hint.contains("```diff"),
-            "hint should still retain expanded diff: {hint}"
-        );
-    }
-
-    fn marked_lines(hint: &str, marker: char) -> Vec<(usize, String)> {
-        hint.lines()
-            .filter_map(|line| {
-                let rest = line.strip_prefix(marker)?.strip_prefix(' ')?;
-                let (no, text) = rest.split_once(" | ")?;
-                Some((no.trim().parse().ok()?, text.to_string()))
-            })
-            .collect()
-    }
-
-    /// Both '-' and '+' numbers are physical file lines; '--' marks an old line
-    /// with no counterpart (skipped by the parser). Neither side may repeat or
-    /// regress, and the same visible line must never be marked as both removed
-    /// and added (the old trailing-newline artifact).
-    fn assert_diff_invariants(hint: &str) {
-        let minus = marked_lines(hint, '-');
-        let plus = marked_lines(hint, '+');
-        for (name, lines) in [("-", &minus), ("+", &plus)] {
-            let mut prev = 0;
-            for (no, _) in lines {
-                assert!(
-                    *no > prev,
-                    "{name} line numbers must be unique and ascending: {no}\n{hint}"
-                );
-                prev = *no;
-            }
-        }
-        let minus_texts: std::collections::HashSet<&str> =
-            minus.iter().map(|(_, text)| text.as_str()).collect();
-        for (_, text) in &plus {
-            assert!(
-                !minus_texts.contains(text.as_str()),
-                "the same line must never be marked as both '-' and '+': {text:?}\n{hint}"
-            );
-        }
-    }
-
-    #[test]
-    fn multi_line_replace_keeps_block_together_and_never_reports_missing_lines() {
-        let content = "function demo() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  const d = 4;\n  return a + b + c + d;\n}\n";
-        let file_norm = NormalizedFile::new(content);
-        // Two consecutive wrong lines + a trailing newline (the old phantom-
-        // Replace trigger). The whole 2->2 block must stay one unit.
-        let old = "function demo() {\n  const a = 1;\n  const wrongB = 20;\n  const wrongC = 30;\n  const d = 4;\n  return a + b + c + d;\n}\n";
-        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "a line that exists in the file must never be reported as missing: {hint}"
-        );
-        assert!(hint.contains("-    3 |   const wrongB = 20;"), "{hint}");
-        assert!(hint.contains("-    4 |   const wrongC = 30;"), "{hint}");
-        assert!(hint.contains("+    3 |   const b = 2;"), "{hint}");
-        assert!(hint.contains("+    4 |   const c = 3;"), "{hint}");
-        assert!(hint.contains("👉 Conflict found"), "{hint}");
-    }
-
-    #[test]
-    fn multi_region_old_string_reports_real_conflicts_without_false_absence() {
-        let content = "const k0 = 0;\n  'tokens.estBadge': '预估',\n  'tokens.estimatedCache': '预估缓存',\n  'tokens.hitBadge': '命中',\n  'tokens.inputLabel': '輸入',\n  'tokens.inputTooltip': '輸入 (history): {n}',\n  'tokens.loopHitLabel': '累計缓存',\n  'tokens.loopSavingsLabel': '累計节省',\n  'tokens.onlineCacheHit': '缓存',\nconst k9 = 9;\n";
-        let file_norm = NormalizedFile::new(content);
-        // 复现真实故障：把文件中相隔几行的 key 拼成一个 old_string。
-        let old = "  'tokens.hitBadge': '命中',\n  'tokens.estBadge': '预设',\n  'tokens.loopHitLabel': '累計缓存',\n  'tokens.loopSavingsLabel': '累計节省',\n";
-        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "hitBadge/estBadge exist in the file; absence must not be fabricated: {hint}"
-        );
-        // Both conflict regions must be visible, not just the first one.
-        assert!(hint.contains("estimatedCache"), "{hint}");
-        assert!(hint.contains("inputLabel"), "{hint}");
-        assert!(hint.contains("预设"), "{hint}");
-        assert!(hint.contains("预估"), "{hint}");
-        // The old line points at the real file line it conflicts with, not at
-        // its own index inside old_string.
-        assert!(hint.contains("👉 Conflict found"), "{hint}");
-        assert!(
-            hint.contains("-    2 |   'tokens.estBadge': '预设',"),
-            "{hint}"
-        );
-    }
-
-    #[test]
-    fn long_multi_region_fixture_reports_every_conflict() {
-        let mut lines = vec!["// long generated fixture".to_string()];
-        for i in 0..40 {
-            lines.push(format!("const filler_a{i} = {i};"));
-        }
-        lines.push("function alphaBlock() {".into());
-        lines.push("  const alpha = 1;".into());
-        lines.push("  const beta = 2;".into());
-        lines.push("  const gamma = 3;".into());
-        lines.push("  return alpha + beta + gamma;".into());
-        lines.push("}".into());
-        for i in 0..40 {
-            lines.push(format!("const filler_b{i} = {i};"));
-        }
-        lines.push("function omegaBlock() {".into());
-        lines.push("  const omega = 10;".into());
-        lines.push("  const sigma = 20;".into());
-        lines.push("  return omega + sigma;".into());
-        lines.push("}".into());
-        let content = lines.join("\n") + "\n";
-        let file_norm = NormalizedFile::new(&content);
-
-        let mut old_lines = vec!["function alphaBlock() {".to_string()];
-        old_lines.push("  const alpha = 1;".into());
-        old_lines.push("  const betaWrong = 2;".into());
-        old_lines.push("  const gammaWrong = 3;".into());
-        old_lines.push("  return alpha + beta + gamma;".into());
-        old_lines.push("}".into());
-        for i in 0..40 {
-            old_lines.push(format!("const filler_b{i} = {i};"));
-        }
-        old_lines.push("function omegaBlock() {".into());
-        old_lines.push("  const omega = 10;".into());
-        old_lines.push("  const sigmaWrong = 20;".into());
-        old_lines.push("  return omega + sigma;".into());
-        old_lines.push("}".into());
-        let old = old_lines.join("\n") + "\n";
-
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-        assert_diff_invariants(&hint);
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "both wrong clusters exist in the file; no absence may be fabricated: {hint}"
-        );
-        // Each conflict cluster gets its own action hint + diff block.
-        assert_eq!(hint.matches("👉 Conflict found").count(), 2, "{hint}");
-        // Both clusters must be reported, not just the first one.
-        assert!(
-            hint.contains("betaWrong") && hint.contains("gammaWrong"),
-            "{hint}"
-        );
-        assert!(hint.contains("sigmaWrong"), "{hint}");
-        assert!(hint.contains("const beta = 2;"), "{hint}");
-        assert!(hint.contains("const sigma = 20;"), "{hint}");
-        // '-' lines use the same physical file numbers as '+' lines; the old
-        // string's own line numbers (3/4/49) must never leak into the diff.
-        assert!(hint.contains("-   44 |   const betaWrong = 2;"), "{hint}");
-        assert!(hint.contains("-   45 |   const gammaWrong = 3;"), "{hint}");
-        assert!(hint.contains("+   44 |   const beta = 2;"), "{hint}");
-        assert!(hint.contains("+   45 |   const gamma = 3;"), "{hint}");
-        assert!(hint.contains("-   90 |   const sigmaWrong = 20;"), "{hint}");
-        assert!(hint.contains("+   90 |   const sigma = 20;"), "{hint}");
-        assert!(!hint.contains("-    3 |   const betaWrong"), "{hint}");
-        assert!(!hint.contains("-   49 |   const sigmaWrong"), "{hint}");
-    }
-
-    fn one_block_fixture(wrong: &[usize]) -> (String, String) {
-        let mut lines = vec!["// header".to_string()];
-        for i in 0..10 {
-            lines.push(format!("const pre{i} = {i};"));
-        }
-        lines.push("function settings() {".into());
-        for i in 0..30 {
-            lines.push(format!("  const v{i} = {i};"));
-        }
-        lines.push("}".into());
-        let content = lines.join("\n") + "\n";
-
-        let mut old_lines = vec!["function settings() {".to_string()];
-        for i in 0..30 {
-            if wrong.contains(&i) {
-                old_lines.push(format!("  const v{i}Wrong = {i};"));
-            } else {
-                old_lines.push(format!("  const v{i} = {i};"));
-            }
-        }
-        old_lines.push("}".into());
-        (content, old_lines.join("\n") + "\n")
-    }
-
-    #[test]
-    fn one_block_with_sparse_mismatches_prints_multiple_hunks() {
-        // One contiguous old_string, three wrong lines separated by 8 Equal
-        // lines each (> 2*context), so each cluster must get its own
-        // discrepancy + diff block.
-        let (content, old) = one_block_fixture(&[3, 12, 21]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 3, "{hint}");
-        for (file_line, wrong, right) in [
-            (16, "v3Wrong", "v3"),
-            (25, "v12Wrong", "v12"),
-            (34, "v21Wrong", "v21"),
-        ] {
-            assert!(
-                hint.contains(&format!("-   {file_line} |   const {wrong} = ")),
-                "{hint}"
-            );
-            assert!(
-                hint.contains(&format!("+   {file_line} |   const {right} = ")),
-                "{hint}"
-            );
-        }
-        // old_string indices 5/14/23 must never appear as file lines.
-        assert!(!hint.contains("-    5 |   const v3Wrong"), "{hint}");
-        assert!(!hint.contains("-   14 |   const v12Wrong"), "{hint}");
-        assert!(!hint.contains("-   23 |   const v21Wrong"), "{hint}");
-        assert!(
-            !hint.contains("<no corresponding line at this position>"),
-            "{hint}"
-        );
-    }
-
-    #[test]
-    fn one_block_with_near_mismatches_merges_into_one_hunk() {
-        // Two wrong lines separated by only 2 Equal lines (<= 2*context) stay
-        // in one hunk, but both conflict runs are still printed.
-        let (content, old) = one_block_fixture(&[3, 6]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 1, "{hint}");
-        assert!(hint.contains("-   16 |   const v3Wrong = 3;"), "{hint}");
-        assert!(hint.contains("-   19 |   const v6Wrong = 6;"), "{hint}");
-        assert!(hint.contains("+   16 |   const v3 = 3;"), "{hint}");
-        assert!(hint.contains("+   19 |   const v6 = 6;"), "{hint}");
-        // Exactly three context lines above the first change and below the last.
-        assert!(hint.contains("   13 |   const v0 = 0;"), "{hint}");
-        assert!(hint.contains("   22 |   const v9 = 9;"), "{hint}");
-        assert!(!hint.contains("   12 | function settings()"), "{hint}");
-        assert!(!hint.contains("   23 |   const v10 = 10;"), "{hint}");
-    }
-
-    #[test]
-    fn hunk_merge_boundary_is_six_unchanged_lines() {
-        // Gap of 6 untouched lines -> the +/- 3 context windows touch, so the
-        // two conflicts merge into one hunk.
-        let (content, old) = one_block_fixture(&[3, 10]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 1, "{hint}");
-        // v3 is line 16, v10 is line 23; merged context = 13..26.
-        assert!(hint.contains("   13 |   const v0 = 0;"), "{hint}");
-        assert!(hint.contains("   26 |   const v13 = 13;"), "{hint}");
-        assert!(!hint.contains("   12 | function settings()"), "{hint}");
-        assert!(!hint.contains("   27 |   const v14 = 14;"), "{hint}");
-        assert!(hint.contains("-   16 |   const v3Wrong = 3;"), "{hint}");
-        assert!(hint.contains("-   23 |   const v10Wrong = 10;"), "{hint}");
-
-        // Gap of 7 untouched lines -> a one-line hole remains, so they split.
-        let (content, old) = one_block_fixture(&[3, 11]);
-        let file_norm = NormalizedFile::new(&content);
-        let hint = find_closest_match_snippet(None, &file_norm, &old).unwrap();
-        assert_diff_invariants(&hint);
-        assert_eq!(hint.matches("👉 Conflict found").count(), 2, "{hint}");
-        // Hunk 1 = 13..19, hunk 2 = 21..27; line 20 is the middle of the gap.
-        assert!(hint.contains("   19 |   const v6 = 6;"), "{hint}");
-        assert!(hint.contains("   21 |   const v8 = 8;"), "{hint}");
-        assert!(!hint.contains("   20 |   const v7 = 7;"), "{hint}");
-        assert!(hint.contains("   27 |   const v14 = 14;"), "{hint}");
-    }
-
-    /// Manual end-to-end smoke: node generates a long fixture and an
-    /// old_string with multiple cross-region conflicts, then the real tool is
-    /// invoked against it. Run with --ignored --nocapture and both env vars.
     #[tokio::test]
-    #[ignore = "manual smoke: set JEIKCODE_EDIT_DIAG_FIXTURE / JEIKCODE_EDIT_DIAG_OLD"]
-    async fn manual_node_fixture_multi_region_diagnostic() {
-        let (Ok(fixture), Ok(old_path)) = (
-            std::env::var("JEIKCODE_EDIT_DIAG_FIXTURE"),
-            std::env::var("JEIKCODE_EDIT_DIAG_OLD"),
-        ) else {
-            eprintln!("skip: set JEIKCODE_EDIT_DIAG_FIXTURE and JEIKCODE_EDIT_DIAG_OLD");
-            return;
-        };
-        let old = std::fs::read_to_string(&old_path).unwrap();
-        let fixture_path = std::path::PathBuf::from(&fixture);
-        let dir = fixture_path.parent().unwrap().to_path_buf();
-        let name = fixture_path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let args = serde_json::json!({
-            "path": name,
-            "edits": [{ "old_string": old, "new_string": "unused" }]
-        })
-        .to_string();
-        let r = EditFileTool.execute(&args, &ctx(&dir)).await;
+    async fn test_single_failed_hunk_uses_true_applied_count_not_sorted_index() {
+        let d = tempfile::tempdir().unwrap();
+        let file_path = d.path().join("order.rs");
+        std::fs::write(
+            &file_path,
+            "fn line_one() { 1 }\nfn line_two() { 2 }\nfn line_three() { 3 }\n",
+        )
+        .unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "order.rs",
+                    "edits": [
+                        { "old_string": "fn line_one() { 1 }", "new_string": "fn line_one() { 10 }" },
+                        { "old_string": "fn missing_early()", "new_string": "fn x()" },
+                        { "old_string": "fn line_three() { 3 }", "new_string": "fn line_three() { 30 }" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error);
         assert!(
-            r.is_error,
-            "the deliberately wrong old_string must fail: {}",
+            r.content.contains("edits[1] (hunk 2/3) failed"),
+            "content: {}",
             r.content
         );
-        println!("{}", r.content);
-        assert_diff_invariants(&r.content);
-        let allow_extra = std::env::var("JEIKCODE_EDIT_DIAG_ALLOW_EXTRA")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        if !allow_extra {
-            assert!(
-                !r.content
-                    .contains("<no corresponding line at this position>"),
-                "{}",
-                r.content
-            );
-        }
-        let expected_hunks: usize = std::env::var("JEIKCODE_EDIT_DIAG_EXPECT_HUNKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
-        assert_eq!(
-            r.content.matches("👉 Conflict found").count(),
-            expected_hunks,
-            "{}",
+        assert!(
+            r.content
+                .contains("2 other hunk(s) matched, but all changes were rolled back."),
+            "content: {}",
             r.content
         );
-    }
-
-    #[test]
-    fn test_token_bag_window_boundary_tie_break_avoids_bogus_discrepancy() {
-        let content = "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport {\n  buildTurnNavItems,\n  buildTurnNavItemsFromOutline,\n  filterTurnNavItems,\n  resolveActiveTurnId,\n  truncateTurnNavLabel,\n  turnNavId,\n  turnNavScrollTop,\n} from './turnNav.ts';\n\ntest('turnNavId is stable', () => {});\n";
-        let file_norm = NormalizedFile::new(content);
-
-        // old_string 从 import { 开始，但多写了 compactTurnNavText
-        let old_string = "import {\n  buildTurnNavItems,\n  buildTurnNavItemsFromOutline,\n  compactTurnNavText,\n  filterTurnNavItems,\n  resolveActiveTurnId,\n  truncateTurnNavLabel,\n  turnNavId,\n  turnNavScrollTop,\n} from './turnNav.ts';";
-        let hint = find_closest_match_snippet(None, &file_norm, old_string).unwrap();
-
-        // 核心验证：必须准确定位到真正冲突的 compactTurnNavText 所在行（第 6 行），
-        // 绝不能因为平局先到先得误将第 2 行的 import assert 当作 expected: "" 误报！
-        assert!(hint.contains("compactTurnNavText"), "hint: {hint}");
-        assert!(
-            !hint.contains("import assert"),
-            "hint should not claim line 2 import assert is mismatched: {hint}"
-        );
-        assert!(
-            hint.contains("-   -- |   compactTurnNavText,"),
-            "the extra old line must be visible in the diff: {hint}"
-        );
-        assert!(hint.contains("👉 Conflict found"), "hint: {hint}");
+        assert!(!r.content.contains("previous "), "content: {}", r.content);
     }
 
     #[tokio::test]
@@ -5791,12 +5204,13 @@ fn b() { 2 }
             "cascading overlap must be rejected: {}",
             r.content
         );
-        assert!(r
-            .content
-            .contains("⚠️ Cascading Overlap Conflict (Hunk 2 ➔ Hunk 1)"));
-        assert!(r.content.contains("Hunk 1 (edits[0]) targets code in lines 2-3 that was just modified or removed by Hunk 2 (edits[1])"));
-        assert!(r.content.contains("Overlap Site:"));
-        assert!(r.content.contains("Intersection lines"));
+        assert!(
+            r.content.contains(
+                "Overlap conflict: edits[0] (hunk 1, lines 2-3) overlaps edits[1] (hunk 2, lines 3-4, intersection 3-3)."
+            ),
+            "got: {}",
+            r.content
+        );
 
         // File must stay 100% untouched on disk
         let on_disk = std::fs::read_to_string(&file_path).unwrap();

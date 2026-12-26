@@ -603,16 +603,16 @@ pub(super) fn plan_step_split_in_span(
         .filter(|t| !t.is_empty())
         .collect();
 
-    // 采集从 `turn_start` 起被编辑过的活跃文件，在 `[floor..drain_to)` 区间内对应的最新 read 摘录（P0.1 修复）。
-    // 每条摘录开头显式标注 `=== File: <path> (offset=...) ===`，避免工具末尾的 `File:` 元信息被 4K 截断后丢失路径或前后粘连。
+    // 采集从 `turn_start` 起被编辑过的活跃文件，在 `[floor..drain_to)` 区间内对应的最新 read 摘录。
+    // 按最新优先扣减预算，避免早期改过的旧文件占满额度、挤掉当前正在改的大文件；输出前再恢复时间升序。
     let meta_map = collect_tool_call_meta(msgs);
     let mut active_reads: Vec<usize> =
         active_edited_latest_read_indices(msgs, turn_start, &meta_map)
             .into_iter()
             .filter(|&idx| idx >= floor && idx < drain_to)
             .collect();
-    active_reads.sort_unstable();
-    let mut preserved_active_reads = Vec::new();
+    active_reads.sort_unstable_by(|a, b| b.cmp(a));
+    let mut selected_active_reads: Vec<(usize, String)> = Vec::new();
     let mut total_excerpt_chars = 0usize;
     for idx in active_reads {
         let remaining_budget = ACTIVE_EDITED_READS_TOTAL_CHARS.saturating_sub(total_excerpt_chars);
@@ -639,10 +639,15 @@ pub(super) fn plan_step_split_in_span(
             if !body.is_empty() {
                 let block = format!("{header}{body}");
                 total_excerpt_chars += block.chars().count();
-                preserved_active_reads.push(block);
+                selected_active_reads.push((idx, block));
             }
         }
     }
+    selected_active_reads.sort_by_key(|(idx, _)| *idx);
+    let preserved_active_reads: Vec<String> = selected_active_reads
+        .into_iter()
+        .map(|(_, block)| block)
+        .collect();
 
     Some(GiantTurnSplitPlan {
         drain_to,
@@ -3044,6 +3049,71 @@ mod tests {
         );
         let normal = fit_summary_output_tokens_for_target(1_000_000, 100_000, 262_000);
         assert_eq!(normal, MAX_SUMMARY_TOKENS);
+    }
+
+    #[test]
+    fn active_edited_reads_prioritize_newest_files_within_budget() {
+        let mut msgs = vec![Message::system("sys"), Message::user("refactor providers")];
+        // 制造 5 个都被 read + edit 的活跃文件；每个 read 正文 4500 字符，
+        // 触发单条 4000 截断与总预算 16000 上限，确保最旧的文件 f0 被淘汰、最新的 f1..f4 保留。
+        for i in 0..5 {
+            let read_id = format!("read_{i}");
+            let edit_id = format!("edit_{i}");
+            let path = format!("src/f{i}.rs");
+            msgs.push(Message::assistant(
+                "",
+                vec![jeikcode_kernel::tool::ToolCall {
+                    id: read_id.clone(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({ "path": path }).to_string(),
+                }],
+            ));
+            msgs.push(Message::tool_result(
+                read_id,
+                format!("fn f{i}() {{}}\n{}", "x".repeat(4500)),
+                false,
+            ));
+            msgs.push(Message::assistant(
+                "",
+                vec![jeikcode_kernel::tool::ToolCall {
+                    id: edit_id.clone(),
+                    name: "edit".into(),
+                    arguments: serde_json::json!({
+                        "path": path,
+                        "edits": [{ "old_string": "a", "new_string": "b" }]
+                    })
+                    .to_string(),
+                }],
+            ));
+            msgs.push(Message::tool_result(edit_id, "updated", false));
+        }
+        // 再补一个尾部 step，让前面 5 个文件都落在 [floor..drain_to) 内。
+        msgs.push(Message::assistant(
+            "",
+            vec![jeikcode_kernel::tool::ToolCall {
+                id: "tail_read".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"src/tail.rs"}"#.into(),
+            }],
+        ));
+        msgs.push(Message::tool_result("tail_read", "tail ok", false));
+
+        let plan = plan_step_split_in_span(&msgs, 1, 1, msgs.len(), 100, 200, true, None)
+            .expect("should produce giant turn split plan");
+        let joined = plan.preserved_active_reads.join("\n---\n");
+        assert!(
+            !joined.contains("src/f0.rs"),
+            "oldest file must yield budget to newer files: {joined}"
+        );
+        for i in 1..=4 {
+            assert!(
+                joined.contains(&format!("src/f{i}.rs")),
+                "newer file f{i} must be preserved: {joined}"
+            );
+        }
+        let pos1 = joined.find("src/f1.rs").unwrap();
+        let pos4 = joined.find("src/f4.rs").unwrap();
+        assert!(pos1 < pos4, "display order should remain chronological");
     }
 }
 

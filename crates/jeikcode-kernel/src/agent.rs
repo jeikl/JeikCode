@@ -1542,15 +1542,20 @@ fn fan_out_coalesced_results(
                 cloned.result.call_id = call.id.clone();
                 // 合流调用未独立执行，保留自身 inflight 计时口径，不复用 leader 的真实耗时。
                 cloned.timing = None;
-                if !cloned.result.is_error {
-                    let leader_id = match &plans[*leader_idx] {
-                        CallPlan::Execute {
-                            call: leader_call, ..
-                        } => leader_call.id.as_str(),
-                        _ => "earlier call",
-                    };
+                let leader_id = match &plans[*leader_idx] {
+                    CallPlan::Execute {
+                        call: leader_call, ..
+                    } => leader_call.id.as_str(),
+                    _ => "earlier call",
+                };
+                if cloned.result.is_error {
                     cloned.result.content = format!(
-                        "coalesced with {leader_id} (same-file edits applied together)\n{}",
+                        "coalesced with {leader_id} (merged batch failed together)\n{}",
+                        cloned.result.content
+                    );
+                } else {
+                    cloned.result.content = format!(
+                        "coalesced with {leader_id} (merged batch applied together)\n{}",
                         cloned.result.content
                     );
                 }

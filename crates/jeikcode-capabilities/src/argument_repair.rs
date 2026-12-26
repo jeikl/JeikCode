@@ -1361,6 +1361,17 @@ pub fn repair_json(s: &str) -> String {
         }
     }
 
+    // 禁止把仅含左括号/空白的明显截断前缀（如 `"{"`、`"[ "`）静默补成空容器 `"{}"` / `"[]"`，
+    // 让中间件直接返回结构化缺失字段提示。
+    let orig_trimmed = s.trim();
+    if !orig_trimmed.is_empty()
+        && orig_trimmed
+            .chars()
+            .all(|c| matches!(c, '{' | '[' | ' ' | '\t' | '\r' | '\n'))
+    {
+        return s.to_string();
+    }
+
     result
 }
 
@@ -1866,6 +1877,64 @@ fn original_edits_are_incomplete(args: &str) -> bool {
     false
 }
 
+fn is_canonical_edit_args(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    const TOP_LEVEL_HUNK_KEYS: &[&str] = &[
+        "old_string",
+        "new_string",
+        "old_str",
+        "new_str",
+        "oldText",
+        "newText",
+        "search",
+        "replace",
+        "hunk",
+        "edit",
+    ];
+    if TOP_LEVEL_HUNK_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return false;
+    }
+    let Some(arr) = obj.get("edits").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let mut seen: Vec<(&str, &str)> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(h) = item.as_object() else {
+            return false;
+        };
+        if [
+            "old_str", "oldText", "search", "new_str", "newText", "replace",
+        ]
+        .iter()
+        .any(|k| h.contains_key(*k))
+        {
+            return false;
+        }
+        let Some(old) = h.get("old_string").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let Some(new) = h.get("new_string").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        if old.is_empty() && new.is_empty() {
+            return false;
+        }
+        if h.get("replace_all").is_some_and(|v| !v.is_boolean()) {
+            return false;
+        }
+        if h.get("occurrence").is_some_and(|v| !v.is_u64()) {
+            return false;
+        }
+        if seen.contains(&(old, new)) {
+            return false;
+        }
+        seen.push((old, new));
+    }
+    true
+}
+
 pub(crate) fn normalize_edit_file_args(args: &str) -> String {
     if args.len() > MAX_REPAIR_BYTES {
         return args.to_string();
@@ -1881,6 +1950,12 @@ pub(crate) fn normalize_edit_file_args(args: &str) -> String {
         .get("edits")
         .is_some_and(|v| validate_complete_edits(v).is_err())
     {
+        return args.to_string();
+    }
+
+    // 已经是标准 `{path, edits: [{old_string, new_string, ...}]}` 形态时原样透传，
+    // 避免强制补默认值或重排键序导致 `repaired_args` 假阳性。
+    if is_canonical_edit_args(obj) {
         return args.to_string();
     }
 
@@ -1917,24 +1992,11 @@ pub(crate) fn normalize_edit_file_args(args: &str) -> String {
     serde_json::to_string(&value).unwrap_or_else(|_| args.to_string())
 }
 
-/// Group key for same-file `edit_file` calls in one assistant batch.
-pub(crate) fn edit_file_coalesce_key(args: &str) -> Option<String> {
-    let normalized = normalize_edit_file_args(args);
-    let v: serde_json::Value = serde_json::from_str(&normalized).ok()?;
-    let path = ["path", "file_path", "target_file", "filePath", "filename"]
-        .iter()
-        .find_map(|key| v.get(*key).and_then(|x| x.as_str()))?;
-    let path = path.trim();
-    if path.is_empty() {
-        return None;
-    }
-    Some(canonicalize_edit_path_key(path))
-}
-
 /// Merge N already-classified `edit_file` payloads into one `edits` array so the
 /// in-file topological sort / WAR reorder runs. Returns `None` when any call has
 /// no recoverable hunk — those stay independent so a truncated payload still
 /// surfaces its own parse error instead of being silently dropped.
+#[cfg(test)]
 pub(crate) fn merge_edit_file_args(args_list: &[&str]) -> Option<String> {
     if args_list.len() < 2 {
         return None;
@@ -1969,18 +2031,6 @@ pub(crate) fn merge_edit_file_args(args_list: &[&str]) -> Option<String> {
     out.insert(path_key, serde_json::Value::String(path_value));
     out.insert("edits".into(), serde_json::Value::Array(hunks));
     Some(serde_json::Value::Object(out).to_string())
-}
-
-fn canonicalize_edit_path_key(path: &str) -> String {
-    let mut s = path.replace('\\', "/");
-    while s.len() > 1 && s.ends_with('/') {
-        s.pop();
-    }
-    #[cfg(windows)]
-    {
-        s.make_ascii_lowercase();
-    }
-    s
 }
 
 fn collect_hunks_from_edits_value(edits: &serde_json::Value, hunks: &mut Vec<serde_json::Value>) {
@@ -3867,5 +3917,19 @@ mod hardening_tests {
         .to_string();
         let bad = r#"{"path":"a.rs","edits":"[{\"old_string\":\"cut"}"#;
         assert!(merge_edit_file_args(&[a.as_str(), bad]).is_none());
+    }
+
+    #[test]
+    fn normalize_edit_file_args_preserves_canonical_input_byte_for_byte() {
+        let canonical = r#"{"path":"a.rs","edits":[{"old_string":"foo","new_string":"bar"}]}"#;
+        assert_eq!(normalize_edit_file_args(canonical), canonical);
+    }
+
+    #[test]
+    fn repair_tool_args_does_not_fabricate_empty_object_from_bare_brace() {
+        assert_eq!(repair_json("{"), "{");
+        assert_eq!(repair_json("  [  "), "  [  ");
+        assert_eq!(repair_tool_args("read", "{"), "{");
+        assert_eq!(repair_tool_args("read", "{}"), "{}");
     }
 }
