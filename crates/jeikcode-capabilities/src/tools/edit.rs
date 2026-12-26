@@ -2092,6 +2092,7 @@ fn try_comment_style_replace(
 }
 
 const HINT_LINES: usize = 12;
+const HINT_CONTEXT_MARGIN: usize = 4;
 const HINT_LINE_LEN: usize = 200;
 
 fn normalize_for_match(value: &str) -> String {
@@ -2364,6 +2365,24 @@ fn find_closest_match_snippet_with_root(
     };
 
     let (from, to) = span?;
+    // Expand matched region by up to HINT_CONTEXT_MARGIN lines on each side while
+    // keeping the core matched lines intact within HINT_LINES.
+    let core_end = to.min(file.lines.len());
+    let core_len = core_end.saturating_sub(from);
+    let spare = HINT_LINES.saturating_sub(core_len);
+    let pad_before = HINT_CONTEXT_MARGIN.min(spare.div_ceil(2)).min(from);
+    let pad_after = HINT_CONTEXT_MARGIN
+        .min(spare.saturating_sub(pad_before))
+        .min(file.lines.len().saturating_sub(core_end));
+    let spare_left = spare.saturating_sub(pad_before + pad_after);
+    let extra_before = spare_left
+        .min(HINT_CONTEXT_MARGIN.saturating_sub(pad_before))
+        .min(from - pad_before);
+    let extra_after = (spare_left - extra_before)
+        .min(HINT_CONTEXT_MARGIN.saturating_sub(pad_after))
+        .min(file.lines.len().saturating_sub(core_end + pad_after));
+    let from = from - pad_before - extra_before;
+    let to = core_end + pad_after + extra_after;
     let shown = format_numbered_lines(&file.lines, from, to);
     if shown.is_empty() {
         return None;
@@ -4964,6 +4983,22 @@ fn b() { 2 }
         assert!(!hint.contains("similarity"), "{hint}");
         assert!(!hint.contains("```diff"), "{hint}");
         assert!(!hint.contains("Conflict found"), "{hint}");
+    }
+
+    #[test]
+    fn test_closest_match_pads_context_lines_within_hint_limit() {
+        let lines: Vec<String> = (1..=20).map(|n| format!("const line_{n} = {n};")).collect();
+        let content = lines.join("\n") + "\n";
+        let file_norm = NormalizedFile::new(&content);
+        let old = "const line_10 = 10;\nconst line_11 = WRONG;\nconst line_12 = 12;";
+        let hint = find_closest_match_snippet(None, &file_norm, old).unwrap();
+
+        assert!(hint.contains("6: const line_6 = 6;"), "{hint}");
+        assert!(hint.contains("10: const line_10 = 10;"), "{hint}");
+        assert!(hint.contains("12: const line_12 = 12;"), "{hint}");
+        assert!(hint.contains("16: const line_16 = 16;"), "{hint}");
+        assert!(!hint.contains("5: const line_5 = 5;"), "{hint}");
+        assert!(!hint.contains("17: const line_17 = 17;"), "{hint}");
     }
 
     #[test]

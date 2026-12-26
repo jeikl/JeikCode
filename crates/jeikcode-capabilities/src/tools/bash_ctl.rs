@@ -140,6 +140,19 @@ fn format_kind_label(kind: TaskKind) -> &'static str {
     }
 }
 
+const LIST_COMMAND_MAX_CHARS: usize = 120;
+
+fn format_list_command_preview(command: &str) -> String {
+    let single_line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let preview: String = chars.by_ref().take(LIST_COMMAND_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
 fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
     let tasks = runtime.active_background_tasks();
     if tasks.is_empty() {
@@ -176,7 +189,7 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
             t.uptime_secs,
             t.log_path,
             pty,
-            t.command
+            format_list_command_preview(&t.command)
         ));
     }
     ok(out.trim_end().to_string())
@@ -554,5 +567,21 @@ mod tests {
             "list={:?}",
             list.content
         );
+    }
+
+    #[test]
+    fn list_command_preview_collapses_and_truncates() {
+        assert_eq!(
+            format_list_command_preview("npm run dev -- --host 127.0.0.1"),
+            "npm run dev -- --host 127.0.0.1"
+        );
+        assert_eq!(
+            format_list_command_preview("python - <<'PY'\nprint('hi')\nPY"),
+            "python - <<'PY' print('hi') PY"
+        );
+        let long = "命令".repeat(80);
+        let truncated = format_list_command_preview(&long);
+        assert_eq!(truncated.chars().count(), LIST_COMMAND_MAX_CHARS + 1);
+        assert!(truncated.ends_with('…'));
     }
 }

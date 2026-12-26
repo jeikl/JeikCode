@@ -468,10 +468,11 @@ impl Tool for BashTool {
             }
         }
 
-        let mut cmd = match build_command(&effective_command, a.shell) {
-            Ok(c) => c,
-            Err(reason) => return annotate(err(reason)),
-        };
+        let (mut cmd, temp_script_guard) =
+            match build_command_with_temp(&effective_command, a.shell, run_mode != RunMode::Pty) {
+                Ok(pair) => pair,
+                Err(reason) => return annotate(err(reason)),
+            };
         if run_mode == RunMode::Pty {
             #[cfg(unix)]
             crate::process_utils::apply_utf8_locale_env(&mut cmd);
@@ -919,6 +920,7 @@ impl Tool for BashTool {
                 child,
                 #[cfg(windows)]
                 job_guard,
+                temp_script_guard,
                 child_pid,
                 stdout,
                 stderr,
@@ -1368,6 +1370,7 @@ impl Tool for BashTool {
                     child,
                     #[cfg(windows)]
                     job_guard,
+                    temp_script_guard,
                     child_pid,
                     stdout,
                     stderr,
@@ -1565,6 +1568,7 @@ struct BackgroundMonitorArgs {
     child: PgroupChild,
     #[cfg(windows)]
     job_guard: Option<Arc<crate::process_utils::JobHandle>>,
+    temp_script_guard: Option<TempScriptGuard>,
     child_pid: Option<u32>,
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
@@ -1580,6 +1584,7 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
     tokio::spawn(async move {
         #[cfg(windows)]
         let _keep_job = args.job_guard;
+        let _keep_temp_script = args.temp_script_guard;
         let mut bg_child = args.child;
         let mut bg_stdout = args.stdout;
         let mut bg_stderr = args.stderr;
@@ -3489,6 +3494,35 @@ fn is_bash_executable(shell: &str) -> bool {
         })
 }
 
+/// MSYS2 / Git Bash on Windows silently truncates `bash -c "<script>"` around
+/// 8 KiB, breaking large heredocs without returning a spawn error. Route scripts
+/// above 4 KiB (64 KiB on Unix to avoid `E2BIG`) through a temporary `.sh` file.
+#[cfg(windows)]
+const POSIX_INLINE_SCRIPT_MAX_BYTES: usize = 4_096;
+#[cfg(not(windows))]
+const POSIX_INLINE_SCRIPT_MAX_BYTES: usize = 64 * 1024;
+
+struct TempScriptGuard(std::path::PathBuf);
+
+impl TempScriptGuard {
+    fn create(command: &str) -> Result<Self, String> {
+        let path = std::env::temp_dir().join(format!("jeikcode-cmd-{}.sh", uuid::Uuid::new_v4()));
+        std::fs::write(&path, command.as_bytes())
+            .map_err(|e| format!("bash: failed to write temp script {}: {e}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn shell_arg(&self) -> String {
+        self.0.to_string_lossy().replace('\\', "/")
+    }
+}
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Configure a POSIX shell invocation. Bash enables `pipefail` so pipeline
 /// failures propagate upstream exit codes (e.g. `cargo test | tail` → 101)
 /// instead of being masked by the last command's 0. `sh`/mksh fall back.
@@ -3498,6 +3532,26 @@ fn configure_posix_shell_command(cmd: &mut tokio::process::Command, shell: &str,
     } else {
         cmd.arg("-c").arg(command);
     }
+}
+
+fn configure_posix_shell_command_with_temp(
+    cmd: &mut tokio::process::Command,
+    shell: &str,
+    command: &str,
+    allow_temp_script: bool,
+) -> Result<Option<TempScriptGuard>, String> {
+    if allow_temp_script && command.len() > POSIX_INLINE_SCRIPT_MAX_BYTES {
+        let guard = TempScriptGuard::create(command)?;
+        let script_arg = guard.shell_arg();
+        if is_bash_executable(shell) {
+            cmd.arg("-o").arg("pipefail").arg(script_arg);
+        } else {
+            cmd.arg(script_arg);
+        }
+        return Ok(Some(guard));
+    }
+    configure_posix_shell_command(cmd, shell, command);
+    Ok(None)
 }
 
 fn detect_unix_shell() -> &'static str {
@@ -3520,9 +3574,18 @@ fn detect_unix_shell() -> &'static str {
 
 #[cfg(unix)]
 fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process::Command, String> {
+    build_command_with_temp(command, shell_mode, false).map(|(cmd, _)| cmd)
+}
+
+#[cfg(unix)]
+fn build_command_with_temp(
+    command: &str,
+    shell_mode: ShellMode,
+    allow_temp_script: bool,
+) -> Result<(tokio::process::Command, Option<TempScriptGuard>), String> {
     let command = command.replace("\r\n", "\n").replace('\r', "\n");
     if shell_mode == ShellMode::Powershell {
-        return Ok(build_powershell_command(&command));
+        return Ok((build_powershell_command(&command), None));
     }
     if shell_mode == ShellMode::Cmd {
         return Err("shell=cmd is available only on Windows".to_string());
@@ -3541,9 +3604,10 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
     for (k, v) in inline_envs {
         cmd.env(k, v);
     }
-    configure_posix_shell_command(&mut cmd, shell, &command);
+    let temp_guard =
+        configure_posix_shell_command_with_temp(&mut cmd, shell, &command, allow_temp_script)?;
     apply_shell_env(&mut cmd);
-    Ok(cmd)
+    Ok((cmd, temp_guard))
 }
 
 // ─── Windows shell compatibility (#882, #883) ────────────────────────────────────
@@ -4438,12 +4502,20 @@ fn build_cmd_command_uses_disable_autorun_and_skips_bash_env() {
 
 #[cfg(windows)]
 fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process::Command, String> {
+    build_command_with_temp(command, shell_mode, false).map(|(cmd, _)| cmd)
+}
+
+fn build_command_with_temp(
+    command: &str,
+    shell_mode: ShellMode,
+    allow_temp_script: bool,
+) -> Result<(tokio::process::Command, Option<TempScriptGuard>), String> {
     let command = command.replace("\r\n", "\n").replace('\r', "\n");
     if shell_mode == ShellMode::Powershell {
-        return Ok(build_powershell_command(&command));
+        return Ok((build_powershell_command(&command), None));
     }
     if shell_mode == ShellMode::Cmd {
-        return Ok(build_cmd_command(&command));
+        return Ok((build_cmd_command(&command), None));
     }
     if let Some(bash) = detect_windows_bash() {
         // Bash available (Git Bash / WSL / MSYS2) — route through it, unifying with
@@ -4492,8 +4564,13 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
         let layered_path = build_layered_windows_path(&raw_path, Some(&bash));
         cmd.env("PATH", layered_path);
 
-        configure_posix_shell_command(&mut cmd, &bash.to_string_lossy(), command.as_str());
-        return Ok(cmd);
+        let temp_guard = configure_posix_shell_command_with_temp(
+            &mut cmd,
+            &bash.to_string_lossy(),
+            command.as_str(),
+            allow_temp_script,
+        )?;
+        return Ok((cmd, temp_guard));
     }
     // No bash — cmd.exe fallback. Guard against constructs cmd.exe will silently corrupt
     // so the model gets a rewrite directive instead of a wasted turn (#883).
@@ -4506,7 +4583,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
             reason
         ));
     }
-    Ok(build_cmd_command(&command))
+    Ok((build_cmd_command(&command), None))
 }
 
 /// Decode subprocess output to text. UTF-8 is the fast path; if that fails we first
@@ -7786,6 +7863,36 @@ mod tests {
             Some(1),
             "pipefail must surface the upstream failure instead of `true`'s 0"
         );
+    }
+
+    #[tokio::test]
+    async fn long_posix_command_uses_temp_script_without_truncation() {
+        #[cfg(windows)]
+        let has_bash = detect_windows_bash().is_some();
+        #[cfg(not(windows))]
+        let has_bash = is_bash_executable(detect_unix_shell());
+        if !has_bash {
+            return;
+        }
+        let payload = "x".repeat(POSIX_INLINE_SCRIPT_MAX_BYTES + 19_000);
+        let script = format!("cat <<'EOF'\n{payload}\nEOF\n");
+        let (mut cmd, guard) =
+            build_command_with_temp(&script, ShellMode::Default, true).expect("build long bash");
+        let guard = guard.expect("long script must use temp file instead of -c");
+        let script_path = guard.0.clone();
+        assert!(script_path.is_file(), "temp script must exist before spawn");
+        let output = cmd.output().await.expect("run long script");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim().len(),
+            payload.len()
+        );
+        drop(guard);
+        assert!(!script_path.exists(), "temp script must be removed on drop");
     }
 
     #[test]
