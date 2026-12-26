@@ -1713,15 +1713,16 @@ export function Chat({
       frame.message_id && rawPrev.some((item) => item.messageId && item.messageId !== frame.message_id)
         ? []
         : rawPrev;
+    const idx = prev.findIndex((item) => item.index === frame.index);
+    const prevItem = idx >= 0 ? prev[idx] : undefined;
     const entry: PreparingToolCall = {
       index: frame.index,
-      id: frame.id,
-      name: frame.name,
+      id: frame.id ?? prevItem?.id,
+      name: frame.name ?? prevItem?.name,
       argChars: frame.arg_chars,
-      hint: frame.hint,
-      messageId: frame.message_id,
+      hint: frame.hint ?? prevItem?.hint,
+      messageId: frame.message_id ?? prevItem?.messageId,
     };
-    const idx = prev.findIndex((item) => item.index === frame.index);
     const next =
       idx >= 0
         ? prev.map((item, i) => (i === idx ? { ...item, ...entry } : item))

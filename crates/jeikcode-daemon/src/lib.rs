@@ -21696,6 +21696,7 @@ struct StreamingToolEmitState {
     id: Option<String>,
     name: Option<String>,
     arg_bytes: usize,
+    had_hint: bool,
     last_emit_at: std::time::Instant,
 }
 
@@ -21704,7 +21705,13 @@ const STREAMING_TOOL_HINT_MAX_CHARS: usize = 80;
 const STREAMING_TOOL_HINT_KEYS: &[&str] = &[
     "path",
     "file_path",
+    "filePath",
     "target_file",
+    "filename",
+    "file",
+    "target",
+    "dir",
+    "directory",
     "command",
     "summary",
     "pattern",
@@ -22805,19 +22812,33 @@ impl ChatRuntimeProjector {
                     })
                     .unwrap_or((None, None, 0, ""));
                 let now = std::time::Instant::now();
+                let mut precomputed_hint: Option<Option<String>> = None;
                 let should_emit = match self.streaming_tools.get(&index) {
                     None => acc_name.is_some() || acc_bytes > 0 || acc_id.is_some(),
                     Some(prev) => {
-                        (acc_name.is_some() && acc_name != prev.name)
-                            || (acc_id.is_some() && prev.id.is_none())
-                            || (acc_bytes > prev.arg_bytes
-                                && now.duration_since(prev.last_emit_at)
-                                    >= STREAMING_TOOL_EMIT_INTERVAL)
+                        let name_or_id_changed = (acc_name.is_some() && acc_name != prev.name)
+                            || (acc_id.is_some() && prev.id.is_none());
+                        let interval_elapsed = acc_bytes > prev.arg_bytes
+                            && now.duration_since(prev.last_emit_at)
+                                >= STREAMING_TOOL_EMIT_INTERVAL;
+                        // Emit immediately when the target path/hint first becomes available so
+                        // short calls like `read` do not sit empty behind the 180ms throttle.
+                        let hint_filled = if !prev.had_hint && acc_bytes > prev.arg_bytes {
+                            let h = extract_streaming_tool_hint(acc_args);
+                            let filled = h.is_some();
+                            precomputed_hint = Some(h);
+                            filled
+                        } else {
+                            false
+                        };
+                        name_or_id_changed || interval_elapsed || hint_filled
                     }
                 };
                 if should_emit {
                     let arg_chars = acc_args.chars().count();
-                    let hint = extract_streaming_tool_hint(acc_args);
+                    let hint =
+                        precomputed_hint.unwrap_or_else(|| extract_streaming_tool_hint(acc_args));
+                    let had_hint = hint.is_some();
                     let message_id = self.current_message_id.clone();
                     self.streaming_tools.insert(
                         index,
@@ -22825,6 +22846,7 @@ impl ChatRuntimeProjector {
                             id: acc_id.clone(),
                             name: acc_name.clone(),
                             arg_bytes: acc_bytes,
+                            had_hint,
                             last_emit_at: now,
                         },
                     );
