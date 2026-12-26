@@ -190,6 +190,7 @@ pub(crate) fn config_response(config: &Config) -> ConfigResponse {
             protocol: endpoint.protocol.clone(),
             base_url: endpoint.base_url.clone(),
             display_name: endpoint.display_name.clone(),
+            full_url: endpoint.compat.full_url.unwrap_or(false),
         })
         .collect();
 

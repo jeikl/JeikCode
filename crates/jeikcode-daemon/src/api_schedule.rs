@@ -807,6 +807,7 @@ async fn dispatch_schedule_task_inner(
         session_request_params: Default::default(),
         reasoning_effort: None,
         thinking_budget: None,
+        ephemeral_override: None,
     };
 
     let admitted = admit_chat_turn(state, chat_req, ChatAdmissionMode::RejectIfBusy, None)

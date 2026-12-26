@@ -45,6 +45,9 @@ pub struct ProviderCompatOptions {
     /// 用户模型级 override：严格网关是否要求 assistant 历史必须携带 reasoning 字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_require_assistant_field: Option<bool>,
+    /// 是否将 `base_url` 作为完整请求 URL 原样使用，不再自动补全协议路径或版本前缀。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_url: Option<bool>,
 }
 
 impl ProviderCompatOptions {
@@ -112,6 +115,7 @@ impl ProviderCompatOptions {
             reasoning_require_assistant_field: override_opts
                 .reasoning_require_assistant_field
                 .or(self.reasoning_require_assistant_field),
+            full_url: override_opts.full_url.or(self.full_url),
         }
     }
 }

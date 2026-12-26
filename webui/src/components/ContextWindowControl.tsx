@@ -21,14 +21,14 @@ export function fmtContextWindow(v: number): string {
   return String(v);
 }
 
-function contextOptions(t: (key: any) => string, allowAuto = false) {
+function contextOptions(t: (key: any) => string, allowAuto = false, value: number | '' = '') {
   return [
     ...(allowAuto ? [{ value: 'auto', label: t('settings.contextWindowAuto') }] : []),
     ...CONTEXT_WINDOW_PRESETS.map((preset) => ({
       value: String(preset),
       label: `${fmtContextWindow(preset)} (${preset.toLocaleString()})`,
     })),
-    { value: 'custom', label: t('settings.customTokens') },
+    { value: 'custom', label: t('settings.customTokens'), selectedLabel: !allowAuto && value === '' ? t('settings.notSet') : undefined },
   ];
 }
 
@@ -44,6 +44,7 @@ export function ContextWindowControl({
   disabled = false,
   onCommit,
   allowAuto = false,
+  portal = false,
 }: {
   value: number | '';
   onChange: (value: number | '') => void;
@@ -51,6 +52,7 @@ export function ContextWindowControl({
   disabled?: boolean;
   onCommit?: (value: number) => void | Promise<boolean>;
   allowAuto?: boolean;
+  portal?: boolean;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -265,9 +267,10 @@ export function ContextWindowControl({
     <div class="context-window-control">
       <div class="context-window-select">
         <Select
+          portal={portal}
           value={selected}
           disabled={disabled || saving}
-          options={contextOptions(t, allowAuto)}
+          options={contextOptions(t, allowAuto, value)}
           onChange={(next) => {
             if (next === 'auto') {
               setCustomOpen(false);

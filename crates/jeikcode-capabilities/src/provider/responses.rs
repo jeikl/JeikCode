@@ -74,6 +74,8 @@ pub struct ResponsesConfig {
     pub extra_body: Option<Value>,
     /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
     pub http_policy: crate::http_pool::ProviderHttpPolicy,
+    /// 为 true 时原样使用 `base_url` 作为完整请求 URL，不再自动补全 `/responses`。
+    pub full_url: bool,
 }
 
 impl ResponsesConfig {
@@ -107,6 +109,7 @@ impl ResponsesConfig {
             extra_headers: None,
             extra_body: None,
             http_policy: Default::default(),
+            full_url: false,
         }
     }
 }
@@ -139,7 +142,11 @@ impl ResponsesProvider {
         let connect_timeout = cfg.connect_timeout;
         let skip_tls_verify = cfg.skip_tls_verify;
         let user_agent = cfg.user_agent.clone();
-        let url = super::append_endpoint_path_idempotent(&cfg.base_url, "/responses");
+        let url = if cfg.full_url {
+            cfg.base_url.trim().to_string()
+        } else {
+            super::append_endpoint_path_idempotent(&cfg.base_url, "/responses")
+        };
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
         let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             connect_timeout,

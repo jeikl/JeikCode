@@ -292,6 +292,7 @@ pub fn build_protocol_provider(
             rc.extra_headers = cfg.compat.extra_headers.clone();
             rc.extra_body = cfg.compat.extra_body.clone();
             rc.http_policy = cfg.http_policy.clone();
+            rc.full_url = cfg.compat.full_url.unwrap_or(false);
             if let Some(authenticator) = authenticator {
                 rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
             }
@@ -335,6 +336,7 @@ pub fn build_protocol_provider(
             ac.extra_headers = cfg.compat.extra_headers.clone();
             ac.extra_body = cfg.compat.extra_body.clone();
             ac.http_policy = cfg.http_policy.clone();
+            ac.full_url = cfg.compat.full_url.unwrap_or(false);
             Arc::new(
                 AnthropicProvider::new(ac).map_err(|e| ProviderBuildError::Adapter(e.message))?,
             )
@@ -366,6 +368,7 @@ pub fn build_protocol_provider(
             gc.extra_headers = cfg.compat.extra_headers.clone();
             gc.extra_body = cfg.compat.extra_body.clone();
             gc.http_policy = cfg.http_policy.clone();
+            gc.full_url = cfg.compat.full_url.unwrap_or(false);
             Arc::new(GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?)
         }
         Some(ProviderType::OpenAi) | None => {
@@ -400,6 +403,7 @@ pub fn build_protocol_provider(
             pc.extra_headers = cfg.compat.extra_headers.clone();
             pc.extra_body = cfg.compat.extra_body.clone();
             pc.http_policy = cfg.http_policy.clone();
+            pc.full_url = cfg.compat.full_url.unwrap_or(false);
             if let Some(authenticator) = authenticator {
                 pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
             }

@@ -1205,6 +1205,28 @@ fn apply_effort_override_fields(
     }
 }
 
+/// 仅将单次兼容 API 请求携带的参数临时叠加到当前回合的运行态配置上（绝不写回全局或会话文件）。
+pub(crate) fn apply_ephemeral_turn_override(
+    runtime: &mut jeikcode_coding::CodingRuntimeConfig,
+    ov: &crate::EphemeralTurnOverride,
+) {
+    apply_effort_override_fields(runtime, &ov.reasoning_effort, ov.thinking_budget);
+    if let Some(cw) = ov.context_window.filter(|&v| v > 0) {
+        runtime.context_window = cw;
+    }
+    if let Some(mt) = ov.max_tokens.filter(|&v| v > 0) {
+        runtime.max_tokens = Some(mt);
+    }
+    if let Some(history) = ov
+        .reasoning_history
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        runtime.reasoning_history = Some(history.to_string());
+    }
+}
+
 /// Overlay this session's own reasoning-effort choice onto its runtime config.
 ///
 /// Effort is otherwise provider-wide in `config.toml`; scoping it to the session

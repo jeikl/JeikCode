@@ -6,7 +6,9 @@ import { ensureRandomUUIDPolyfill } from './lib/randomId';
 import { initPageZoom, initEditorFontSize } from './lib/pageZoom';
 import { installViewportSync } from './lib/viewport';
 import { installNativeContextMenuSuppression } from './lib/nativeContextMenu';
-// Bundled serif for the landing greeting (close to claude.ai's display serif).
+// Bundled UI sans, monospace, and landing serif (offline-ready, crisp lowercase Latin).
+import '@fontsource-variable/geist';
+import '@fontsource-variable/geist-mono';
 import '@fontsource/source-serif-4/400.css';
 import '@fontsource/source-serif-4/500.css';
 import './styles/theme.css';

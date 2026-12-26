@@ -2,20 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { modelAliasLabel, modelSourceLabel, providerDisplayName } from './modelLabel.ts';
 
-test('alias prefers display_name and falls back to selection id', () => {
+test('labels ignore legacy display_name and use the wire model id', () => {
   assert.equal(
-    modelAliasLabel({ provider: 'gemini-3.8-flash-high' }),
-    'gemini-3.8-flash-high',
+    modelAliasLabel({ provider: 'legacy-selection', model: 'gemini-3.8-flash', display_name: 'old-alias' }),
+    'gemini-3.8-flash',
   );
   assert.equal(
-    modelAliasLabel({ provider: 'newapi-2/gpt-4o', display_name: 'gpt-4o' }),
+    modelAliasLabel({ provider: 'newapi-2/gpt-4o', model: 'gpt-4o', display_name: 'old-alias' }),
     'gpt-4o',
   );
   assert.equal(
-    providerDisplayName({ name: 'newapi/gpt-4o', display_name: 'gpt-4o' }),
+    providerDisplayName({ name: 'newapi/gpt-4o', model: 'gpt-4o', display_name: 'old-alias' }),
     'gpt-4o',
   );
-  assert.equal(providerDisplayName({ name: 'legacy-alias' }), 'legacy-alias');
+  assert.equal(providerDisplayName({ name: 'legacy-alias', model: '' }), 'legacy-alias');
 });
 
 test('source is account/modelId', () => {

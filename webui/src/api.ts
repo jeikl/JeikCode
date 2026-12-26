@@ -2572,6 +2572,7 @@ export interface EndpointInfo {
   protocol: string;
   base_url: string;
   display_name?: string | null;
+  full_url?: boolean;
 }
 
 export interface ProviderDescriptor {
@@ -2609,6 +2610,7 @@ export interface ProviderSetupEndpoint {
   protocol: string;
   base_url: string;
   display_name?: string;
+  full_url?: boolean;
 }
 
 export interface ProviderSetupModel {
@@ -2666,6 +2668,9 @@ export interface ProviderInfo {
   reasoning_levels?: string[] | null;
   skip_tls_verify?: boolean;
   supports_vision?: boolean | null;
+  supports_video?: boolean | null;
+  supports_audio?: boolean | null;
+  supports_rich_media?: boolean | null;
   reasoning_model?: boolean | null;
   last_used_at?: number | null;
   created_at?: number | null;
@@ -4168,6 +4173,19 @@ export async function deleteProviderEndpoint(id: string): Promise<void> {
   }
 }
 
+/** POST /providers/:name/clone —— 服务端 1:1 复制模型配置（保留隐藏字段，自动追加 `-2` 等后缀）。 */
+export async function cloneProvider(name: string): Promise<ProviderInfo> {
+  const r = await apiFetch(`/providers/${encodeURIComponent(name)}/clone`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
 export async function deleteProvider(name: string): Promise<void> {
   const r = await apiFetch(`/providers/${encodeURIComponent(name)}`, { method: 'DELETE', headers: authHeaders() });
   if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error((e as any).error || `HTTP ${r.status}`); }
@@ -4187,6 +4205,9 @@ export interface UpdateProviderBody {
   max_tokens?: number | null;
   clear_max_tokens?: boolean;
   supports_vision?: boolean | null;
+  supports_video?: boolean | null;
+  supports_audio?: boolean | null;
+  supports_rich_media?: boolean | null;
   reasoning_model?: boolean | null;
   reasoning_effort?: string | null;
   reasoning_levels?: string[] | null;
@@ -4243,6 +4264,19 @@ export async function createOrUpdateAccount(
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
+/** POST /provider-accounts/:id/clone —— 服务端 1:1 复制提供商账号、端点与模型（不暴露 API Key）。 */
+export async function cloneAccount(id: string): Promise<AccountInfo> {
+  const r = await apiFetch(`/provider-accounts/${encodeURIComponent(id)}/clone`, {
+    method: 'POST',
+    headers: authHeaders(),
   });
   if (!r.ok) {
     const e = await r.json().catch(() => ({}));

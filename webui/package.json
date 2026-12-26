@@ -30,6 +30,8 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
+    "@fontsource-variable/geist": "^6.0.0",
+    "@fontsource-variable/geist-mono": "^6.0.0",
     "@fontsource/source-serif-4": "^5.2.9",
     "@preact/preset-vite": "^2.10.5",
     "autoprefixer": "^10.4.20",

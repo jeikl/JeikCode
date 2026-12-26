@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { MockProviderStore } from './mock-provider-store.ts';
+
+test('setup creates one account with multiple Base URL endpoints', () => {
+  const store = new MockProviderStore();
+  const initialEndpoints = store.config().endpoints?.length ?? 0;
+  const result = store.setup({
+    account: { id: 'relay', provider: 'custom', protocol: 'chat-completions', api_key: 'sk-mock' },
+    endpoints: [
+      { id: 'relay-default', account: 'relay', protocol: 'chat-completions', base_url: 'https://a.example/v1' },
+      { id: 'relay-responses', account: 'relay', protocol: 'responses', base_url: 'https://b.example/v1' },
+    ],
+  });
+
+  assert.equal(result.account_id, 'relay');
+  assert.deepEqual(result.endpoint_ids, ['relay-default', 'relay-responses']);
+  const config = store.config();
+  assert.equal(config.accounts?.filter((account) => account.id === 'relay').length, 1);
+  assert.equal(config.endpoints?.length, initialEndpoints + 2);
+  assert.deepEqual(
+    config.endpoints?.filter((endpoint) => endpoint.account === 'relay').map((endpoint) => endpoint.base_url),
+    ['https://a.example/v1', 'https://b.example/v1'],
+  );
+  assert.equal(config.accounts?.find((account) => account.id === 'relay')?.default_endpoint, 'relay-default');
+});
+
+test('model endpoint choices keep ids while endpoint updates refresh the visible URL', () => {
+  const store = new MockProviderStore();
+  store.setup({
+    account: { id: 'relay', provider: 'custom', protocol: 'chat-completions' },
+    endpoints: [
+      { id: 'relay-default', account: 'relay', protocol: 'chat-completions', base_url: 'https://a.example/v1' },
+      { id: 'relay-backup', account: 'relay', protocol: 'chat-completions', base_url: 'https://backup.example/v1' },
+    ],
+  });
+  const model = store.createModel({
+    name: 'relay/chat',
+    type: 'chat-completions',
+    model: 'chat',
+    account: 'relay',
+    endpoint: 'relay-default',
+  });
+
+  store.updateEndpoint('relay-default', {
+    id: 'relay-default',
+    account: 'relay',
+    protocol: 'chat-completions',
+    base_url: 'https://a2.example/v1',
+  });
+
+  const updated = store.config().providers.find((provider) => provider.name === model.name);
+  assert.equal(updated?.endpoint, 'relay-default');
+  assert.equal(updated?.base_url, 'https://a2.example/v1');
+});
+
+test('mock upstream catalogs differ by endpoint protocol and URL', () => {
+  const store = new MockProviderStore();
+  const chat = store.upstreamModels({ account: 'openai-default', endpoint: 'openai-default-default' });
+  const responses = store.upstreamModels({ account: 'openai-default', endpoint: 'openai-default-responses' });
+  assert.ok(chat.some((model) => model.id === 'gpt-4o-mini'));
+  assert.ok(!chat.some((model) => model.id === 'gpt-4.1'));
+  assert.ok(responses.some((model) => model.id === 'gpt-4.1'));
+  assert.ok(chat.some((model) => model.id === 'shared-chat'));
+  assert.ok(responses.some((model) => model.id === 'shared-chat'));
+
+  store.setup({
+    account: { id: 'relay', provider: 'custom', protocol: 'chat-completions' },
+    endpoints: [
+      { id: 'relay-a', account: 'relay', protocol: 'chat-completions', base_url: 'https://a.example/v1' },
+      { id: 'relay-b', account: 'relay', protocol: 'chat-completions', base_url: 'https://b.example/v1' },
+    ],
+  });
+  assert.ok(store.upstreamModels({ account: 'relay', endpoint: 'relay-a' }).some((model) => model.id === 'relay-a-only'));
+  assert.ok(store.upstreamModels({ account: 'relay', endpoint: 'relay-b' }).some((model) => model.id === 'relay-b-only'));
+});
+
+test('referenced endpoints cannot be deleted in the preview store', () => {
+  const store = new MockProviderStore();
+  assert.throws(
+    () => store.deleteEndpoint('openai-default-default'),
+    /still referenced by a model/,
+  );
+});
+
+test('renaming the default model and switching accounts keep mock references coherent', () => {
+  const store = new MockProviderStore();
+  const renamed = store.updateModel('gemini-2.5-pro', { name: 'gemini-primary' });
+  assert.equal(store.config().default_provider, 'gemini-primary');
+  assert.equal(renamed.is_default, true);
+
+  store.updateModel('gemini-primary', { account: 'openai-default' });
+  const moved = store.config().providers.find((provider) => provider.name === 'gemini-primary');
+  assert.equal(moved?.account, 'openai-default');
+  assert.equal(moved?.endpoint, undefined);
+  assert.equal(moved?.base_url, 'https://api.openai.com/v1');
+  assert.equal(moved?.type, 'chat-completions');
+});
+
+test('cloneAccount duplicates account, endpoints, and models 1:1 with -2 suffix', () => {
+  const store = new MockProviderStore();
+  const cloned = store.cloneAccount('openai-default');
+  assert.equal(cloned.id, 'openai-default-2');
+  assert.equal(cloned.has_api_key, true);
+
+  const config = store.config();
+  const clonedEndpoints = config.endpoints?.filter((endpoint) => endpoint.account === 'openai-default-2') ?? [];
+  assert.equal(clonedEndpoints.length, 2);
+  assert.equal(cloned.default_endpoint, 'openai-default-2-default');
+
+  const sourceModels = config.providers.filter((provider) => provider.account === 'openai-default');
+  const clonedModels = config.providers.filter((provider) => provider.account === 'openai-default-2');
+  assert.equal(clonedModels.length, sourceModels.length);
+  assert.ok(clonedModels.every((model) => !model.is_default));
+  assert.ok(clonedModels.every((model) => clonedEndpoints.some((endpoint) => endpoint.id === model.endpoint)));
+
+  const clonedAgain = store.cloneAccount('openai-default');
+  assert.equal(clonedAgain.id, 'openai-default-3');
+});
+
+test('endpoint full_url keeps exact URL verbatim without Gemini normalization', () => {
+  const store = new MockProviderStore();
+  const created = store.createEndpoint({
+    id: 'google-exact',
+    account: 'google-default',
+    protocol: 'gemini',
+    base_url: 'https://proxy.example/v1/custom-gemini',
+    full_url: true,
+  });
+  assert.equal(created.base_url, 'https://proxy.example/v1/custom-gemini');
+  assert.equal(created.full_url, true);
+
+  store.updateEndpoint('google-exact', {
+    id: 'google-exact',
+    account: 'google-default',
+    protocol: 'gemini',
+    base_url: 'https://proxy.example/v1/custom-gemini-2',
+    full_url: false,
+  });
+  const updated = store.config().endpoints?.find((ep) => ep.id === 'google-exact');
+  assert.equal(updated?.full_url, undefined);
+  assert.equal(updated?.base_url, 'https://proxy.example/v1/custom-gemini-2/v1beta');
+});
+
+test('cloneModel duplicates model under same account with -2 / -3 suffixes without stealing default', () => {
+  const store = new MockProviderStore();
+  const c2 = store.cloneModel('gemini-2.5-pro');
+  assert.equal(c2.name, 'google-default/gemini-2.5-pro-2');
+  assert.equal(c2.model, 'gemini-2.5-pro');
+  assert.equal(c2.is_default, false);
+  assert.equal(c2.display_name, undefined);
+
+  const c3 = store.cloneModel(c2.name);
+  assert.equal(c3.name, 'google-default/gemini-2.5-pro-3');
+  assert.equal(store.config().default_provider, 'gemini-2.5-pro');
+});

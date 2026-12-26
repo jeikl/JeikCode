@@ -1498,6 +1498,7 @@ impl ProviderPanel {
                 protocol,
                 base_url,
                 display_name: None,
+                full_url: false,
             }],
             models: Vec::new(),
             set_default: false,

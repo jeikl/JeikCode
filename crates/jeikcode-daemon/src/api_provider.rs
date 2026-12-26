@@ -225,6 +225,8 @@ pub(crate) struct EndpointRequest {
     pub display_name: Option<String>,
     #[serde(default)]
     pub set_default: bool,
+    #[serde(default)]
+    pub full_url: bool,
 }
 
 fn validate_endpoint_request(request: &EndpointRequest) -> Result<ProviderEndpointConfig, String> {
@@ -239,15 +241,23 @@ fn validate_endpoint_request(request: &EndpointRequest) -> Result<ProviderEndpoi
     if request.base_url.trim().is_empty() {
         return Err("endpoint base_url is required".into());
     }
+    let base_url = if request.full_url {
+        request.base_url.trim().to_string()
+    } else {
+        normalize_base_url_for_protocol(protocol.id, Some(request.base_url.clone()))
+            .unwrap_or_default()
+    };
     Ok(ProviderEndpointConfig {
         account: request.account.clone(),
         protocol: protocol.id.to_string(),
-        base_url: normalize_base_url_for_protocol(protocol.id, Some(request.base_url.clone()))
-            .unwrap_or_default(),
+        base_url,
         display_name: request.display_name.clone(),
         user_agent: None,
         skip_tls_verify: false,
-        compat: Default::default(),
+        compat: jeikcode_config::config::provider::ProviderCompatOptions {
+            full_url: request.full_url.then_some(true),
+            ..Default::default()
+        },
     })
 }
 
@@ -298,6 +308,7 @@ pub(crate) async fn get_provider_endpoints() -> axum::response::Response {
                 "protocol": endpoint.protocol,
                 "base_url": endpoint.base_url,
                 "display_name": endpoint.display_name,
+                "full_url": endpoint.compat.full_url.unwrap_or(false),
             })
         })
         .collect();
@@ -377,6 +388,7 @@ pub(crate) async fn update_provider_endpoint(
         endpoint.user_agent = previous.user_agent;
         endpoint.skip_tls_verify = previous.skip_tls_verify;
         endpoint.compat = previous.compat;
+        endpoint.compat.full_url = request.full_url.then_some(true);
         endpoint.display_name = request.display_name.clone().or(previous.display_name);
         if previous.account != endpoint.account
             && config
@@ -470,6 +482,7 @@ pub(crate) async fn get_providers() -> impl IntoResponse {
             protocol: endpoint.protocol.clone(),
             base_url: endpoint.base_url.clone(),
             display_name: endpoint.display_name.clone(),
+            full_url: endpoint.compat.full_url.unwrap_or(false),
         })
         .collect();
 
@@ -1275,6 +1288,100 @@ pub(crate) async fn patch_provider(
     }
 }
 
+/// POST /providers/:name/clone - Clone a model profile 1:1 under the same account.
+pub(crate) async fn clone_provider(Path(name): Path<String>) -> impl IntoResponse {
+    let mut missing = false;
+    let mut cloned_key = String::new();
+    let config = match update_config(|config| {
+        let source = match config
+            .models
+            .get(&name)
+            .cloned()
+            .or_else(|| config.logical_models().get(&name).cloned())
+        {
+            Some(model) => model,
+            None => {
+                missing = true;
+                anyhow::bail!("model {name:?} not found");
+            }
+        };
+        let account_prefix = format!("{}/", source.account);
+        let desired_display = source
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let raw = name.strip_prefix(&account_prefix).unwrap_or(name.as_str());
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+            .unwrap_or_else(|| {
+                if source.model.trim().is_empty() {
+                    name.clone()
+                } else {
+                    source.model.trim().to_string()
+                }
+            });
+        // 统一沿用模型键尾缀规则：第 1 个保持无后缀，副本依次追加 `-2`、`-3`...
+        let base_display = strip_numeric_clone_suffix(&desired_display, &source.model);
+        let (new_key, _) =
+            config.resolve_unique_model_in_account(&source.account, &base_display, None);
+        let mut cloned = source;
+        cloned.display_name = None;
+        config.models.insert(new_key.clone(), cloned);
+        cloned_key = new_key;
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(_) if missing => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("Provider '{}' not found", name),
+            )
+            .into_response();
+        }
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+    let default_provider = config.effective_model_selection().unwrap_or_default();
+    if let Some(p) = config.provider_config_for_selection(&cloned_key) {
+        (
+            StatusCode::CREATED,
+            Json(model_provider_info(
+                &config,
+                &cloned_key,
+                &p,
+                &default_provider,
+            )),
+        )
+            .into_response()
+    } else {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Provider '{}' vanished after clone", cloned_key),
+        )
+        .into_response()
+    }
+}
+
+/// 若被复制的模型本身已是 `model-2` 之类的副本，回退到原始 `wire_model` 作为前缀以分配 `-3` 而不是 `-2-2`。
+fn strip_numeric_clone_suffix(desired: &str, wire_model: &str) -> String {
+    let wire = wire_model.trim();
+    if !wire.is_empty() && desired.len() > wire.len() + 1 {
+        if let Some(rest) = desired.strip_prefix(wire) {
+            if let Some(digits) = rest.strip_prefix('-') {
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    return wire.to_string();
+                }
+            }
+        }
+    }
+    desired.to_string()
+}
+
 /// DELETE /providers/:name - Delete a provider.
 pub(crate) async fn delete_provider(Path(name): Path<String>) -> impl IntoResponse {
     let mut missing = false;
@@ -1837,6 +1944,152 @@ pub(crate) async fn create_or_update_provider_account(
         status,
         Json(crate::AccountInfo {
             id: resolved_id,
+            provider: acc.provider.clone(),
+            provider_type: acc.protocol.clone().unwrap_or_else(|| acc.provider.clone()),
+            protocol: acc.protocol.clone(),
+            default_endpoint: acc.default_endpoint.clone(),
+            base_url: acc.base_url.clone(),
+            has_api_key: acc.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+            skip_tls_verify: acc.skip_tls_verify,
+            last_used_at,
+            created_at,
+        }),
+    )
+        .into_response()
+}
+
+/// POST /provider-accounts/:id/clone - Clone an account, its endpoints, and its models 1:1.
+pub(crate) async fn clone_provider_account(Path(id): Path<String>) -> impl IntoResponse {
+    let mut missing = false;
+    let mut cloned_id = String::new();
+    let config = match update_config(|config| {
+        let source_account = match config
+            .provider_accounts
+            .get(&id)
+            .cloned()
+            .or_else(|| config.logical_accounts().get(&id).cloned())
+        {
+            Some(account) => account,
+            None => {
+                missing = true;
+                anyhow::bail!("account {id:?} not found");
+            }
+        };
+        let new_id = config.unique_account_id(&id, None);
+        cloned_id = new_id.clone();
+
+        // 按 key 排序克隆端点，确保生成的端点 ID 后缀顺序稳定。
+        let mut source_endpoints: Vec<(String, ProviderEndpointConfig)> = config
+            .provider_endpoints
+            .iter()
+            .filter(|(_, endpoint)| endpoint.account == id)
+            .map(|(endpoint_id, endpoint)| (endpoint_id.clone(), endpoint.clone()))
+            .collect();
+        source_endpoints.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut endpoint_map: HashMap<String, String> = HashMap::new();
+        let old_prefix = format!("{id}-");
+        for (old_endpoint_id, mut endpoint) in source_endpoints {
+            let base_endpoint_id = old_endpoint_id
+                .strip_prefix(&old_prefix)
+                .map(|suffix| format!("{new_id}-{suffix}"))
+                .unwrap_or_else(|| format!("{new_id}-{old_endpoint_id}"));
+            let new_endpoint_id = config.unique_endpoint_id(&base_endpoint_id, None);
+            endpoint.account = new_id.clone();
+            config
+                .provider_endpoints
+                .insert(new_endpoint_id.clone(), endpoint);
+            endpoint_map.insert(old_endpoint_id, new_endpoint_id);
+        }
+
+        let mut cloned_account = source_account;
+        cloned_account.ephemeral = false;
+        cloned_account.default_endpoint = cloned_account
+            .default_endpoint
+            .and_then(|old_endpoint_id| endpoint_map.get(&old_endpoint_id).cloned());
+        config
+            .provider_accounts
+            .insert(new_id.clone(), cloned_account);
+
+        // 同步 1:1 克隆该提供商下的模型，但不抢占当前默认模型。
+        let mut source_models: Vec<(String, ModelProfileConfig)> = config
+            .logical_models()
+            .into_iter()
+            .filter(|(_, model)| model.account == id)
+            .collect();
+        source_models.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let account_prefix = format!("{id}/");
+        for (old_model_key, mut model) in source_models {
+            let had_display_name = model
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let desired_display = model
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    old_model_key
+                        .strip_prefix(&account_prefix)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| {
+                    if model.model.trim().is_empty() {
+                        old_model_key.clone()
+                    } else {
+                        model.model.trim().to_string()
+                    }
+                });
+            let (new_model_key, resolved_display) =
+                config.resolve_unique_model_in_account(&new_id, &desired_display, None);
+            model.account = new_id.clone();
+            model.endpoint = model
+                .endpoint
+                .and_then(|old_endpoint_id| endpoint_map.get(&old_endpoint_id).cloned());
+            model.display_name = if had_display_name || resolved_display != desired_display {
+                Some(resolved_display)
+            } else {
+                None
+            };
+            config.models.insert(new_model_key, model);
+        }
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(_) if missing => {
+            return json_error(StatusCode::NOT_FOUND, format!("account '{id}' not found"))
+                .into_response();
+        }
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+
+    crate::provider_activity::record_account_created(&cloned_id);
+    let Some(acc) = config.provider_accounts.get(&cloned_id) else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("account '{cloned_id}' vanished after clone"),
+        )
+        .into_response();
+    };
+    let activity = crate::provider_activity::snapshot();
+    let logical_models = config.logical_models();
+    let model_ids: Vec<&str> = logical_models
+        .iter()
+        .filter(|(_, m)| m.account == cloned_id)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let (last_used_at, created_at) =
+        crate::provider_activity::effective_account_times(&activity, &cloned_id, &model_ids);
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+    (
+        StatusCode::CREATED,
+        Json(crate::AccountInfo {
+            id: cloned_id,
             provider: acc.provider.clone(),
             provider_type: acc.protocol.clone().unwrap_or_else(|| acc.provider.clone()),
             protocol: acc.protocol.clone(),
@@ -2488,6 +2741,15 @@ fn build_probe_runtime_config(
     runtime.api_key = resolved.api_key.clone();
     runtime.provider_id = resolved.provider_id.clone();
     runtime.endpoint_id = resolved.endpoint_id.clone();
+    if !resolved.custom_base_url {
+        if let Some(ep_id) = resolved.endpoint_id.as_deref() {
+            if let Some(ep) = config.provider_endpoints.get(ep_id) {
+                if ep.compat.full_url.is_some() {
+                    runtime.compat.full_url = ep.compat.full_url;
+                }
+            }
+        }
+    }
     runtime.base_url = resolved.base_url.clone();
     runtime.model = model.to_string();
     runtime.provider_type = resolved.protocol.clone();
@@ -4126,6 +4388,7 @@ mod tests {
             base_url: "https://a.example/anthropic".into(),
             display_name: None,
             set_default: true,
+            full_url: false,
         }))
         .await
         .into_response();
@@ -4163,6 +4426,7 @@ mod tests {
                 base_url: "https://a.example/responses".into(),
                 display_name: None,
                 set_default: true,
+                full_url: false,
             }),
         )
         .await

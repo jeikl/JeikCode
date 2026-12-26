@@ -1046,19 +1046,29 @@ export function ModelSelector({
 
   const runtimeSwitchControl = (
     <label
-      class={'model-runtime-switch-row' + (runtimeModelSwitch ? ' is-active' : '') + (savingRuntimeSwitch ? ' is-saving' : '')}
-      title={t('settings.runtimeModelSwitchHint')}
+      class={'model-runtime-switch-toggle' + (runtimeModelSwitch ? ' is-active' : '') + (savingRuntimeSwitch ? ' is-saving' : '')}
+      title={`${t('settings.runtimeModelSwitchLabel')} — ${t('settings.runtimeModelSwitchHint')}`}
     >
       <input
         type="checkbox"
         class="model-runtime-switch-checkbox"
+        aria-label={t('settings.runtimeModelSwitchLabel')}
         checked={runtimeModelSwitch}
         disabled={savingRuntimeSwitch}
         onChange={(e) => {
           void handleToggleRuntimeModelSwitch((e.target as HTMLInputElement).checked);
         }}
       />
-      <span class="model-runtime-switch-label">{t('settings.runtimeModelSwitchLabel')}</span>
+      <span class="model-runtime-switch-box" aria-hidden="true">
+        {runtimeModelSwitch && (
+          <svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.2 8.4l3.1 3.1 6.5-6.9" />
+          </svg>
+        )}
+      </span>
+      <svg class="model-runtime-switch-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+      </svg>
     </label>
   );
 
@@ -1226,129 +1236,8 @@ export function ModelSelector({
             aria-label={isComposer && !narrow ? t('model.label') : undefined}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* 单行精炼头部：左侧图标+Model标签，中间搜索框，右侧叉叉，一行搞定 */}
-            <div class="modal-header model-streamlined-header">
-              <div class="model-header-title-badge">
-                <span class="model-header-title-text">{t('model.label') || 'Model'}</span>
-              </div>
+            {/* 多级筛选级联区域：主列表贴顶展开，高频工具栏下沉到底部更贴手 */}
 
-              <div class="model-header-search-wrap">
-                <span class="model-search-icon" aria-hidden="true">
-                  <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
-                    <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001c.03.04.062.078.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1.007 1.007 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0z"/>
-                  </svg>
-                </span>
-                <input
-                  type="text"
-                  class="model-search-input"
-                  placeholder={t('model.searchPlaceholder')}
-                  value={searchQuery}
-                  onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
-                  onKeyDown={(e) => {
-                    if (!isComposer || narrow || (e as KeyboardEvent).isComposing) return;
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      if (activeModels.length > 0) {
-                        setKbIndex((i) => (i + 1) % activeModels.length);
-                      }
-                    } else if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      if (activeModels.length > 0) {
-                        setKbIndex((i) => (i - 1 + activeModels.length) % activeModels.length);
-                      }
-                    } else if (e.key === 'Enter') {
-                      e.preventDefault();
-                      const picked = activeModels[kbIndex] ?? activeModels[0];
-                      if (picked) {
-                        onChange(picked.provider);
-                        closeModelPicker(true);
-                      }
-                    }
-                  }}
-                  autoFocus={!narrow}
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    class="model-search-clear"
-                    onClick={() => setSearchQuery('')}
-                    title={t('common.clear')}
-                  >
-                    ✕
-                  </button>
-                )}
-              </div>
-
-              {/* 物理刷新按钮：用户随手点按即时重新拉取最新模型列表，彻底消除定时轮询 */}
-              <button
-                type="button"
-                class={'model-header-refresh-btn' + (refreshing ? ' is-spinning' : '')}
-                onClick={handleManualRefresh}
-                title={t('settings.upstreamRefresh')}
-                aria-label={t('settings.upstreamRefresh')}
-              >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M23 4v6h-6" />
-                  <path d="M1 20v-6h6" />
-                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-                </svg>
-              </button>
-
-              {onOpenModelConfig && (
-                <button
-                  type="button"
-                  class="model-header-config-btn"
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setOpen(false);
-                    onOpenModelConfig?.();
-                  }}
-                  title={t('settings.menuModel')}
-                  aria-label={t('settings.menuModel')}
-                >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="3" />
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06-.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                  </svg>
-                  <span>{t('settings.menuModel')}</span>
-                </button>
-              )}
-
-              {/* 思考强度快捷按钮：仅旧版对话框模式保留，输入框内联模式已在输入区直接提供 */}
-              {!isComposer && current?.effort_applicable && (
-                <button
-                  type="button"
-                  class={'model-header-effort-btn' + (effortOpen ? ' is-active' : '')}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setEffortOpen((o) => !o);
-                  }}
-                  title={t('effort.label')}
-                  aria-label={t('effort.label')}
-                >
-                  <span class="model-header-effort-label">{effortLabel(effort)}</span>
-                  <span class={'model-header-effort-chevron' + (effortOpen ? ' rotated' : '')}>▾</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                class="modal-close-btn"
-                onClick={() => closeModelPicker(true)}
-                aria-label="Close"
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
-              </button>
-            </div>
-
-            {/* 多级筛选级联区域 */}
             <div class="model-cascade-body">
               {/* 左栏（桌面端）/ 顶部筛选条（移动端）：提供商列表 */}
               <div class="model-cascade-providers-column">
@@ -1413,12 +1302,6 @@ export function ModelSelector({
                   )}
                 </div>
 
-                {/* 桌面端左下角：运行时切换模型快捷开关 */}
-                {!narrow && (
-                  <div class="model-provider-footer">
-                    {runtimeSwitchControl}
-                  </div>
-                )}
               </div>
 
               {/* 右栏（桌面端）/ 主滚动列表（移动端） */}
@@ -1580,11 +1463,125 @@ export function ModelSelector({
                 </div>
               </div>
 
-              {/* 手机端底部：把运行中热切开关移到底栏，不再挤占列表上方黄金视线 */}
-              {narrow && (
-                <div class="model-provider-footer model-mobile-footer">
-                  {runtimeSwitchControl}
-                </div>
+            </div>
+
+            {/* 底部紧凑图标工具栏：刷新 / 设置 / 运行中切换 / 搜索框，贴近底部触发器更跟手 */}
+            <div class="model-bottom-toolbar">
+              <button
+                type="button"
+                class={'model-header-refresh-btn' + (refreshing ? ' is-spinning' : '')}
+                onClick={handleManualRefresh}
+                title={t('settings.upstreamRefresh')}
+                aria-label={t('settings.upstreamRefresh')}
+              >
+                <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M23 4v6h-6" />
+                  <path d="M1 20v-6h6" />
+                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+                </svg>
+              </button>
+
+              {onOpenModelConfig && (
+                <button
+                  type="button"
+                  class="model-header-config-btn is-icon-only"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setOpen(false);
+                    onOpenModelConfig?.();
+                  }}
+                  title={t('settings.menuModel')}
+                  aria-label={t('settings.menuModel')}
+                >
+                  <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                  </svg>
+                </button>
+              )}
+
+              {runtimeSwitchControl}
+
+              <div class="model-header-search-wrap">
+                <span class="model-search-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                    <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001c.03.04.062.078.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1.007 1.007 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0z"/>
+                  </svg>
+                </span>
+                <input
+                  type="text"
+                  class="model-search-input"
+                  placeholder={t('model.searchPlaceholder')}
+                  value={searchQuery}
+                  onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
+                  onKeyDown={(e) => {
+                    if (!isComposer || narrow || (e as KeyboardEvent).isComposing) return;
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      if (activeModels.length > 0) {
+                        setKbIndex((i) => (i + 1) % activeModels.length);
+                      }
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      if (activeModels.length > 0) {
+                        setKbIndex((i) => (i - 1 + activeModels.length) % activeModels.length);
+                      }
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const picked = activeModels[kbIndex] ?? activeModels[0];
+                      if (picked) {
+                        onChange(picked.provider);
+                        closeModelPicker(true);
+                      }
+                    }
+                  }}
+                  autoFocus={!narrow}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    class="model-search-clear"
+                    onClick={() => setSearchQuery('')}
+                    title={t('common.clear')}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+
+              {!isComposer && current?.effort_applicable && (
+                <button
+                  type="button"
+                  class={'model-header-effort-btn' + (effortOpen ? ' is-active' : '')}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setEffortOpen((o) => !o);
+                  }}
+                  title={t('effort.label')}
+                  aria-label={t('effort.label')}
+                >
+                  <span class="model-header-effort-label">{effortLabel(effort)}</span>
+                  <span class={'model-header-effort-chevron' + (effortOpen ? ' rotated' : '')}>▾</span>
+                </button>
+              )}
+
+              {(narrow || !isComposer) && (
+                <button
+                  type="button"
+                  class="modal-close-btn"
+                  onClick={() => closeModelPicker(true)}
+                  aria-label={t('settings.close')}
+                  title={t('settings.close')}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
+                </button>
               )}
             </div>
           </div>

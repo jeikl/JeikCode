@@ -82,8 +82,11 @@ struct CompatTurn {
     /// Omitted / blank ⇒ ephemeral `api-<uuid>` session key (new session every request).
     session_key: Option<String>,
     /// Requested model (catalog key, `account/model`, or bare wire id).
-    /// Resolved every turn; the response always echoes `{account}/{wire_model}`.
+    /// Resolved every turn; unique models echo `{account}/{wire_model}`, while
+    /// duplicate models under the same account echo their unique `selection_id`.
     model_selection: Option<String>,
+    /// 单次请求级临时覆盖（不改全局 config.toml，也不落盘到会话 meta）。
+    override_params: Option<crate::EphemeralTurnOverride>,
     stream: bool,
 }
 
@@ -113,6 +116,16 @@ pub(crate) struct OpenAiChatRequest {
     user: Option<String>,
     #[serde(default)]
     metadata: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<u32>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_history: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +206,24 @@ pub(crate) struct OpenAiResponsesRequest {
     /// Full chat-style messages some SDKs still send.
     #[serde(default)]
     messages: Vec<OpenAiMessage>,
+    #[serde(default)]
+    reasoning: Option<ResponsesReasoning>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<u32>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_history: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesReasoning {
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +263,24 @@ pub(crate) struct AnthropicMessagesRequest {
     metadata: Option<AnthropicMetadata>,
     #[serde(default)]
     user: Option<String>,
+    #[serde(default)]
+    thinking: Option<AnthropicThinking>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_history: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicThinking {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    budget_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,6 +351,14 @@ struct OpenAiModel {
     root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -379,7 +436,9 @@ pub(super) fn now_unix() -> u64 {
 
 /// One catalog row for compat `/v1/models` — public id is always `account/model`.
 struct CompatModelRow {
-    /// Stable external id: `{account}/{wire_model}`.
+    /// Stable external id: `{account}/{wire_model}` when unique, or the unique
+    /// `selection_id` (`{account}/{wire_model}`, `{account}/{wire_model}-2`, ...)
+    /// when multiple profiles under the same account share one wire model.
     public_id: String,
     /// Internal catalog selection id (may be hyphenated CodingPlan key).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -387,16 +446,32 @@ struct CompatModelRow {
     account: String,
     wire_model: String,
     provider_type: String,
+    context_window: usize,
+    max_tokens: Option<usize>,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
     #[allow(dead_code)]
     is_default: bool,
 }
 
-/// Build the compat model catalog with unified `account/model` public ids.
-///
-/// Internal selection keys stay as-is for runtime resolution; only the **exposed**
-/// `id` is normalized so clients never mix `JeikCode-GLM-5.2` with `acc/ds`.
+fn duplicate_account_wire_models(config: &Config) -> std::collections::HashSet<(String, String)> {
+    let mut counts: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for profile in config.logical_models().into_values() {
+        *counts.entry((profile.account, profile.model)).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .filter_map(|(key, count)| (count > 1).then_some(key))
+        .collect()
+}
+
+/// Build the compat model catalog with unified `account/model` public ids
+/// (falling back to unique `selection_id` when duplicate entries share an
+/// account and wire model so copy 1 stays unsuffixed and copy 2 keeps `-2`).
 fn compat_models_from_config(config: &Config) -> Vec<CompatModelRow> {
     let default_selection = config.effective_model_selection().unwrap_or_default();
+    let duplicates = duplicate_account_wire_models(config);
     let mut entries: Vec<(String, _)> = config.logical_models().into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
@@ -405,12 +480,21 @@ fn compat_models_from_config(config: &Config) -> Vec<CompatModelRow> {
             let provider = config.provider_config_for_selection(&selection_id)?;
             let account = profile.account.clone();
             let wire_model = profile.model.clone();
+            let public_id = if duplicates.contains(&(account.clone(), wire_model.clone())) {
+                selection_id.clone()
+            } else {
+                public_compat_model_id(&account, &wire_model)
+            };
             Some(CompatModelRow {
-                public_id: public_compat_model_id(&account, &wire_model),
+                public_id,
                 selection_id: selection_id.clone(),
                 account,
                 wire_model,
                 provider_type: provider.provider_type,
+                context_window: provider.context_window,
+                max_tokens: provider.max_tokens,
+                reasoning_effort: provider.reasoning_effort,
+                thinking_budget: provider.thinking_budget,
                 is_default: selection_id == default_selection,
             })
         })
@@ -421,7 +505,7 @@ fn load_config() -> Result<Config, String> {
     Config::load(&Config::default_path()).map_err(|e| e.to_string())
 }
 
-/// GET /v1/models — OpenAI list (`id` = `account/model`).
+/// GET /v1/models — OpenAI list (`id` = `account/model`, or unique `selection_id` on duplicates).
 pub(crate) async fn openai_list_models() -> Response {
     let config = match load_config() {
         Ok(c) => c,
@@ -437,6 +521,10 @@ pub(crate) async fn openai_list_models() -> Response {
             owned_by: m.account,
             root: Some(m.wire_model),
             provider_type: Some(m.provider_type),
+            context_window: Some(m.context_window),
+            max_tokens: m.max_tokens,
+            reasoning_effort: m.reasoning_effort,
+            thinking_budget: m.thinking_budget,
         })
         .collect();
     Json(OpenAiModelList {
@@ -463,13 +551,12 @@ pub(crate) async fn openai_get_model(Path(id): Path<String>) -> Response {
     };
     match resolve_chat_provider(&config, Some(id)) {
         Ok((selection, provider)) => {
-            // Prefer account from resolved catalog when available.
             let account = config
                 .logical_models()
                 .get(&selection)
                 .map(|p| p.account.clone())
                 .unwrap_or_else(|| selection.clone());
-            let public_id = public_compat_model_id(&account, &provider.model);
+            let public_id = public_compat_id_for_selection(&config, &selection, &provider.model);
             Json(OpenAiModel {
                 id: public_id,
                 object: "model",
@@ -477,6 +564,10 @@ pub(crate) async fn openai_get_model(Path(id): Path<String>) -> Response {
                 owned_by: account,
                 root: Some(provider.model),
                 provider_type: Some(provider.provider_type),
+                context_window: Some(provider.context_window),
+                max_tokens: provider.max_tokens,
+                reasoning_effort: provider.reasoning_effort,
+                thinking_budget: provider.thinking_budget,
             })
             .into_response()
         }
@@ -943,8 +1034,8 @@ fn resolve_wire_model(
 }
 
 /// Public id echoed on OpenAI Chat, Responses, and Anthropic Messages.
-/// Always `{account}/{wire_model}` so the three protocol surfaces match
-/// `GET /v1/models` / `GET /v1/anthropic/models`.
+/// Returns `{account}/{wire_model}` when unique; preserves `selection_id` when
+/// duplicate entries share the same account and wire model.
 fn public_compat_id_for_selection(config: &Config, selection: &str, wire_model: &str) -> String {
     let account = config
         .logical_models()
@@ -952,7 +1043,42 @@ fn public_compat_id_for_selection(config: &Config, selection: &str, wire_model: 
         .map(|p| p.account.clone())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| selection.to_string());
+    if duplicate_account_wire_models(config).contains(&(account.clone(), wire_model.to_string())) {
+        return selection.to_string();
+    }
     public_compat_model_id(&account, wire_model)
+}
+
+fn build_ephemeral_override(
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    reasoning_history: Option<String>,
+) -> Option<crate::EphemeralTurnOverride> {
+    let effort = reasoning_effort
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let history = reasoning_history
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cw = context_window.filter(|&v| v > 0);
+    let mt = max_tokens.filter(|&v| v > 0);
+    if effort.is_none()
+        && thinking_budget.is_none()
+        && cw.is_none()
+        && mt.is_none()
+        && history.is_none()
+    {
+        return None;
+    }
+    Some(crate::EphemeralTurnOverride {
+        reasoning_effort: effort,
+        thinking_budget,
+        context_window: cw,
+        max_tokens: mt,
+        reasoning_history: history,
+    })
 }
 
 // ─── Drive a turn and project events ────────────────────────────────────────
@@ -1027,6 +1153,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         session_request_params: Default::default(),
         reasoning_effort: None,
         thinking_budget: None,
+        ephemeral_override: turn.override_params,
     };
 
     let occupancy = format!("compat-user:{session_key_raw}");
@@ -1691,6 +1818,13 @@ pub(crate) async fn openai_chat_completions(
         system_append: system,
         session_key,
         model_selection,
+        override_params: build_ephemeral_override(
+            body.reasoning_effort,
+            body.thinking_budget,
+            body.context_window,
+            body.max_tokens,
+            body.reasoning_history,
+        ),
         stream,
     };
     run_compat_turn(state, turn, WireFormat::OpenAiChat).await
@@ -1760,6 +1894,15 @@ pub(crate) async fn openai_responses(
         system_append: None,
         session_key,
         model_selection: body.model,
+        override_params: build_ephemeral_override(
+            body.reasoning
+                .and_then(|r| r.effort)
+                .or(body.reasoning_effort),
+            body.thinking_budget,
+            body.context_window,
+            body.max_tokens,
+            body.reasoning_history,
+        ),
         stream: body.stream.unwrap_or(false),
     };
     run_compat_turn(state, turn, WireFormat::OpenAiResponses).await
@@ -1778,12 +1921,31 @@ pub(crate) async fn anthropic_messages(
     let meta_user = body.metadata.as_ref().and_then(|m| m.user_id.clone());
     let session_key =
         session_key_from_request(&body.user, &meta_user.map(|u| json!({"user_id": u})));
+    let (thinking_effort, thinking_budget) = match body.thinking {
+        Some(th)
+            if th
+                .kind
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("disabled")) =>
+        {
+            (Some("off".to_string()), Some(0))
+        }
+        Some(th) => (body.reasoning_effort, th.budget_tokens),
+        None => (body.reasoning_effort, None),
+    };
     let turn = CompatTurn {
         message,
         images,
         system_append: None,
         session_key,
         model_selection: body.model,
+        override_params: build_ephemeral_override(
+            thinking_effort,
+            thinking_budget,
+            body.context_window,
+            body.max_tokens,
+            body.reasoning_history,
+        ),
         // Anthropic SDK defaults stream=false; many agent clients set true.
         stream: body.stream.unwrap_or(false),
     };
@@ -1881,6 +2043,47 @@ mod tests {
             echo(Some("claude/claude-opus-4-7")),
             "claude/claude-opus-4-7"
         );
+    }
+
+    #[test]
+    fn duplicate_models_keep_unsuffixed_first_and_suffix_copies() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "openai-default/gpt-4o",
+            "provider_accounts": {
+                "openai-default": { "provider": "custom", "protocol": "chat-completions", "base_url": "https://api.openai.com/v1" }
+            },
+            "models": {
+                "openai-default/gpt-4o": {
+                    "account": "openai-default",
+                    "model": "gpt-4o",
+                    "context_window": 128000,
+                    "reasoning_effort": "low"
+                },
+                "openai-default/gpt-4o-2": {
+                    "account": "openai-default",
+                    "model": "gpt-4o",
+                    "context_window": 256000,
+                    "reasoning_effort": "high"
+                }
+            }
+        }))
+        .unwrap();
+
+        let rows = compat_models_from_config(&config);
+        assert_eq!(rows.len(), 2);
+        let ids: Vec<&str> = rows.iter().map(|r| r.public_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["openai-default/gpt-4o", "openai-default/gpt-4o-2"]
+        );
+        assert_eq!(rows[0].context_window, 128000);
+        assert_eq!(rows[1].context_window, 256000);
+        assert_eq!(
+            public_compat_id_for_selection(&config, "openai-default/gpt-4o-2", "gpt-4o"),
+            "openai-default/gpt-4o-2"
+        );
+        let (sel, _) = resolve_wire_model(&config, Some("openai-default/gpt-4o-2".into())).unwrap();
+        assert_eq!(sel, "openai-default/gpt-4o-2");
     }
 
     #[test]

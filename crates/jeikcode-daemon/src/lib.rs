@@ -209,6 +209,8 @@ pub(crate) struct EndpointInfo {
     pub protocol: String,
     pub base_url: String,
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_url: bool,
 }
 
 /// Sanitized provider view (no api_key).
@@ -18802,6 +18804,16 @@ pub struct SessionRequestParamSeed {
     pub reasoning_history: Option<String>,
 }
 
+/// 仅对当前回合生效的内存临时参数覆盖（不修改全局 `config.toml`，也不落盘到会话 meta）。
+#[derive(Debug, Clone, Default)]
+pub struct EphemeralTurnOverride {
+    pub reasoning_effort: Option<String>,
+    pub thinking_budget: Option<u32>,
+    pub context_window: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub reasoning_history: Option<String>,
+}
+
 /// Chat request body
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
@@ -18853,6 +18865,9 @@ pub struct ChatRequest {
     /// 落地页新建会话首轮携带的思考预算（配合 `reasoning_effort` 落盘为会话级 meta）
     #[serde(default)]
     pub thinking_budget: Option<u32>,
+    /// 仅对当前回合生效的临时覆盖参数（由兼容 API 注入，绝不落盘到全局或会话配置）。
+    #[serde(skip)]
+    pub ephemeral_override: Option<EphemeralTurnOverride>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -24608,6 +24623,9 @@ pub(crate) async fn process_chat_request(
         let shared_mcp_reg = Some(mcp_pool.registry(&working_dir).await);
         let mut runtime_cfg = live_api::chat_runtime_config(&config, &provider_name, &working_dir);
         live_api::apply_session_effort_override(&mut runtime_cfg, &working_dir, Some(&session_id));
+        if let Some(ov) = &req.ephemeral_override {
+            live_api::apply_ephemeral_turn_override(&mut runtime_cfg, ov);
+        }
         runtime_cfg.shared_mcp_registry = shared_mcp_reg;
         runtime_cfg.extra_system_append = req.extra_system_append.clone();
         runtime_cfg.session_display_name = (!req.is_scheduled)
@@ -34631,6 +34649,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/providers/:name",
             patch(api_provider::patch_provider).delete(api_provider::delete_provider),
         )
+        .route("/providers/:name/clone", post(api_provider::clone_provider))
         .route(
             "/providers/:name/default",
             post(api_provider::set_default_provider),
@@ -34656,6 +34675,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/provider-accounts/:id",
             put(api_provider::create_or_update_provider_account)
                 .delete(api_provider::delete_provider_account),
+        )
+        .route(
+            "/provider-accounts/:id/clone",
+            post(api_provider::clone_provider_account),
         )
         // Scheduled Tasks API（定时任务调度 CRUD + 隔离式 AI 设定对话区）
         .route(
@@ -36813,6 +36836,7 @@ mod tests {
             session_request_params: Default::default(),
             reasoning_effort: None,
             thinking_budget: None,
+            ephemeral_override: None,
         };
 
         let first = chat_stream(
@@ -36870,6 +36894,7 @@ mod tests {
                 session_request_params: Default::default(),
                 reasoning_effort: None,
                 thinking_budget: None,
+                ephemeral_override: None,
             }),
         )
         .await
@@ -37761,6 +37786,7 @@ mod tests {
                 session_request_params: Default::default(),
                 reasoning_effort: None,
                 thinking_budget: None,
+                ephemeral_override: None,
             },
             event_tx,
             admission.cancellation,
@@ -39231,6 +39257,7 @@ mod tests {
                 session_request_params: Default::default(),
                 reasoning_effort: None,
                 thinking_budget: None,
+                ephemeral_override: None,
             },
             event_tx,
             admission.cancellation,

@@ -20,8 +20,9 @@ interface PortalMenuPos {
   maxHeight: number;
 }
 
-/** Portal 菜单的层级：与其它挂到 body 的浮层菜单一致，高于设置弹窗遮罩（99999）。 */
-const PORTAL_MENU_Z_INDEX = 100001;
+/** Portal 菜单的层级：挂在 body 时高于所有弹窗与确认框。 */
+const PORTAL_MENU_Z_INDEX = 2_147_483_647;
+let closeOpenSelect: (() => void) | null = null;
 
 export function Select<T extends string>({
   value,
@@ -31,6 +32,8 @@ export function Select<T extends string>({
   disabled,
   ariaLabel,
   portal = false,
+  placement = 'bottom',
+  menuWidth,
 }: {
   value: T;
   options: SelectOption<T>[];
@@ -38,8 +41,12 @@ export function Select<T extends string>({
   class?: string;
   disabled?: boolean;
   ariaLabel?: string;
-  /** 下拉挂到 document.body 并按视口定位：弹窗 / 滚动容器里不再被 overflow 裁掉。 */
+  /** 下拉挂到 document.body 并按视口定位，避免被弹窗 / 滚动容器裁切。 */
   portal?: boolean;
+  /** 浮层展开方向；端点行使用左右侧向展开，避免遮挡下一行。 */
+  placement?: 'bottom' | 'top' | 'left' | 'right';
+  /** 侧向浮层的 preferred 宽度（layout px）。 */
+  menuWidth?: number;
 }) {
   const [open, setOpen] = useState(false);
   const [dropUp, setDropUp] = useState(false);
@@ -91,20 +98,49 @@ export function Select<T extends string>({
       const viewHeight = (visualViewport ? visualViewport.height : window.innerHeight) / zoom;
       const margin = 8;
       const gap = 4;
-      const width = Math.min(rect.width / zoom, viewWidth - margin * 2);
-      const anchorLeft = Math.max(viewLeft + margin, Math.min(rect.left / zoom, viewLeft + viewWidth - width - margin));
-      const spaceBelow = viewTop + viewHeight - rect.bottom / zoom - gap - margin;
-      const spaceAbove = rect.top / zoom - viewTop - gap - margin;
-      // scrollHeight 是完整内容高度，不受当前 max-height 影响
-      const natural = menu.scrollHeight;
-      const openBelow = spaceBelow >= natural || spaceBelow >= spaceAbove;
-      const maxHeight = Math.max(96, Math.min(natural, openBelow ? spaceBelow : spaceAbove));
-      const top = openBelow
-        ? rect.bottom / zoom + gap
-        : Math.max(viewTop + margin, rect.top / zoom - gap - maxHeight);
-      // 菜单按内容撑宽（选项不折行）；比触发器宽时若超出视口右缘，整体左移
-      const overflow = anchorLeft + menu.offsetWidth - (viewLeft + viewWidth - margin);
-      const left = overflow > 0 ? Math.max(viewLeft + margin, anchorLeft - overflow) : anchorLeft;
+      const width = Math.max(
+        0,
+        Math.min(
+          Math.max(rect.width / zoom, (menuWidth ?? 0) / zoom),
+          viewWidth - margin * 2,
+        ),
+      );
+      const anchorLeft = rect.left / zoom;
+      const anchorTop = rect.top / zoom;
+      const anchorBottom = rect.bottom / zoom;
+      // box-sizing: border-box 下 max-height 包含上下边框，补回边框高度避免短列表出现 2px 冗余滚动条
+      const borderHeight = Math.max(0, menu.offsetHeight - menu.clientHeight);
+      const naturalHeight = Math.ceil(menu.scrollHeight + borderHeight);
+      const naturalWidth = menu.offsetWidth / zoom;
+      let top = anchorBottom + gap;
+      let left = anchorLeft;
+      let maxHeight = Math.max(48, Math.min(naturalHeight, viewTop + viewHeight - anchorBottom - gap - margin));
+
+      if (placement === 'top') {
+        maxHeight = Math.max(48, Math.min(naturalHeight, anchorTop - viewTop - gap - margin));
+        top = anchorTop - gap - maxHeight;
+      } else if (placement === 'left' || placement === 'right') {
+        const spaceRight = viewLeft + viewWidth - rect.right / zoom - gap - margin;
+        const spaceLeft = anchorLeft - viewLeft - gap - margin;
+        const openRight = placement === 'right'
+          ? spaceRight >= width || spaceRight >= spaceLeft
+          : spaceLeft < width && spaceRight >= width;
+        left = openRight ? rect.right / zoom + gap : anchorLeft - width - gap;
+        left = Math.max(viewLeft + margin, Math.min(left, viewLeft + viewWidth - width - margin));
+        maxHeight = Math.max(48, Math.min(naturalHeight, viewTop + viewHeight - anchorTop - margin));
+        top = Math.max(viewTop + margin, Math.min(anchorTop, viewTop + viewHeight - maxHeight - margin));
+      } else {
+        const spaceBelow = viewTop + viewHeight - anchorBottom - gap - margin;
+        const spaceAbove = anchorTop - viewTop - gap - margin;
+        const openBelow = spaceBelow >= naturalHeight || spaceBelow >= spaceAbove;
+        maxHeight = Math.max(48, Math.min(naturalHeight, openBelow ? spaceBelow : spaceAbove));
+        top = openBelow
+          ? anchorBottom + gap
+          : Math.max(viewTop + margin, anchorTop - gap - maxHeight);
+        left = Math.max(viewLeft + margin, Math.min(anchorLeft, viewLeft + viewWidth - width - margin));
+      }
+
+      void naturalWidth;
       const next: PortalMenuPos = {
         top: Math.round(top),
         left: Math.round(left),
@@ -135,10 +171,16 @@ export function Select<T extends string>({
       window.visualViewport?.removeEventListener('resize', place);
       window.visualViewport?.removeEventListener('scroll', place);
     };
-  }, [open, portal, options.length]);
+  }, [open, portal, placement, menuWidth, options.length]);
 
   const toggleOpen = () => {
     if (disabled) return;
+    if (!open) {
+      if (closeOpenSelect) closeOpenSelect();
+      closeOpenSelect = () => setOpen(false);
+    } else if (closeOpenSelect) {
+      closeOpenSelect = null;
+    }
     if (!open && !portal && ref.current) {
       // rect / bounds 为 :root CSS zoom 后的视觉坐标，换算回布局像素再与菜单高度阈值比较。
       const zoom = getPageZoom() || 1.0;
@@ -166,7 +208,7 @@ export function Select<T extends string>({
             top: `${menuPos.top}px`,
             left: `${menuPos.left}px`,
             right: 'auto',
-            width: 'max-content',
+            width: `${menuPos.width}px`,
             minWidth: `${menuPos.width}px`,
             maxWidth: `${menuPos.maxWidth}px`,
             maxHeight: `${menuPos.maxHeight}px`,

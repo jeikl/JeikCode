@@ -4,6 +4,7 @@ import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import pathMod from 'node:path';
 import { MockSettingsStore } from './mock-settings-state';
+import { MockProviderStore } from './mock-provider-store';
 import {
   normalizeImageCleanScope,
   normalizeImageCompressionMode,
@@ -15,6 +16,7 @@ import { extractSessionSearchMatches } from './src/lib/canvasSearch.ts';
 import { clonePolicyShape } from './src/lib/networkSecurityState.ts';
 
 const mockSettingsStore = new MockSettingsStore();
+const mockProviderStore = new MockProviderStore();
 
 type MockToolCall = {
   id: string;
@@ -2926,6 +2928,8 @@ export function mockApiPlugin(): Plugin {
           pathname.startsWith('/config/') ||
           pathname === '/models' ||
           pathname.startsWith('/providers') ||
+          pathname === '/provider-catalog' ||
+          pathname.startsWith('/provider-') ||
           pathname === '/skills';
 
         if (!isApi) {
@@ -3033,61 +3037,7 @@ export function mockApiPlugin(): Plugin {
             runtime_sessions: [],
             approval_mode: { ok: true, mode: 'build', global: false },
             desktop_settings: mockSettingsStore.desktopSettings,
-            models: [
-              {
-                provider: 'gemini-2.5-pro',
-                model: 'gemini-2.5-pro',
-                provider_type: 'gemini',
-                account: 'google-default',
-                supports_vision: true,
-                context_window: 1000000,
-                max_tokens: 65536,
-                effort_applicable: true,
-                reasoning_effort: 'high',
-                reasoning_levels: ['high', 'low', 'off', 'medium'],
-                is_default: true,
-              },
-              {
-                provider: 'claude-3-7-sonnet',
-                model: 'claude-3-7-sonnet-20250219',
-                provider_type: 'anthropic',
-                account: 'anthropic-primary',
-                supports_vision: true,
-                context_window: 200000,
-                max_tokens: 64000,
-                effort_applicable: true,
-                reasoning_effort: 'medium',
-                reasoning_levels: ['high', 'low', 'medium'],
-                is_default: false,
-              },
-              {
-                provider: 'o3-mini',
-                model: 'o3-mini',
-                provider_type: 'openai',
-                account: 'openai-default',
-                supports_vision: false,
-                context_window: 200000,
-                max_tokens: 100000,
-                effort_applicable: true,
-                reasoning_effort: 'high',
-                reasoning_levels: ['low', 'medium', 'high'],
-                is_default: false,
-              },
-              {
-                provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
-                display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
-                model: 'deepseek-v4.1-flash-0820-preview',
-                provider_type: 'openai',
-                account: 'openai-default',
-                supports_vision: true,
-                context_window: 1000000,
-                max_tokens: 65536,
-                effort_applicable: true,
-                reasoning_effort: 'max',
-                reasoning_levels: ['max', 'high', 'low', 'xhigh', 'medium'],
-                is_default: false,
-              },
-            ],
+            models: mockProviderStore.models(),
             health: {
               status: 'ok',
               version: '7.5.6-beta.7',
@@ -3101,102 +3051,7 @@ export function mockApiPlugin(): Plugin {
         // Config
         if (pathname === '/config') {
           return sendJson({
-            path: 'E:/code/jeikcode/config.toml',
-            default_provider: 'gemini-2.5-pro',
-            providers: [
-              {
-                name: 'gemini-2.5-pro',
-                model: 'gemini-2.5-pro',
-                type: 'gemini',
-                base_url: 'https://generativelanguage.googleapis.com',
-                has_api_key: true,
-                requires_login: false,
-                context_window: 1000000,
-                max_tokens: 65536,
-                supports_vision: true,
-                reasoning_model: true,
-                reasoning_effort: 'high',
-                reasoning_levels: ['high', 'low', 'off', 'medium'],
-                reasoning_history: 'include',
-                account: 'google-default',
-                skip_tls_verify: false,
-                is_default: true,
-              },
-              {
-                name: 'claude-3-7-sonnet',
-                model: 'claude-3-7-sonnet-20250219',
-                type: 'anthropic',
-                base_url: 'https://api.anthropic.com',
-                has_api_key: true,
-                requires_login: false,
-                context_window: 200000,
-                max_tokens: 64000,
-                supports_vision: true,
-                reasoning_model: true,
-                reasoning_effort: 'medium',
-                reasoning_levels: ['high', 'low', 'medium'],
-                reasoning_history: 'include',
-                account: 'anthropic-primary',
-                skip_tls_verify: false,
-                is_default: false,
-              },
-              {
-                name: 'o3-mini',
-                model: 'o3-mini',
-                type: 'openai',
-                has_api_key: true,
-                requires_login: false,
-                context_window: 200000,
-                max_tokens: 100000,
-                supports_vision: false,
-                reasoning_model: true,
-                reasoning_effort: 'high',
-                reasoning_levels: ['low', 'medium', 'high'],
-                account: 'openai-default',
-                skip_tls_verify: false,
-                is_default: false,
-              },
-              {
-                name: 'openkodo/deepseek-v4.1-flash-0820-preview',
-                display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
-                model: 'deepseek-v4.1-flash-0820-preview',
-                type: 'openai',
-                base_url: 'https://api.openai.com/v1',
-                has_api_key: true,
-                requires_login: false,
-                context_window: 1000000,
-                max_tokens: 65536,
-                supports_vision: true,
-                reasoning_model: true,
-                reasoning_effort: 'max',
-                reasoning_levels: ['max', 'high', 'low', 'xhigh', 'medium'],
-                reasoning_history: 'include',
-                account: 'openai-default',
-                skip_tls_verify: false,
-                is_default: false,
-              },
-            ],
-            accounts: [
-              {
-                id: 'google-default',
-                type: 'gemini',
-                base_url: 'https://generativelanguage.googleapis.com',
-                has_api_key: true,
-              },
-              {
-                id: 'anthropic-primary',
-                type: 'anthropic',
-                base_url: 'https://api.anthropic.com',
-                has_api_key: true,
-              },
-              {
-                id: 'openai-default',
-                type: 'openai',
-                base_url: 'https://api.openai.com/v1',
-                has_api_key: true,
-              },
-            ],
-            language: 'zh-CN',
+            ...mockProviderStore.config(),
             github_logo: mockSettingsStore.generalConfigSettings.github_logo,
             auto_git_sync: true,
           });
@@ -3204,61 +3059,119 @@ export function mockApiPlugin(): Plugin {
 
         // Models
         if (pathname === '/models') {
-          return sendJson([
-            {
-              provider: 'gemini-2.5-pro',
-              model: 'gemini-2.5-pro',
-              provider_type: 'gemini',
-              account: 'google-default',
-              supports_vision: true,
-              context_window: 1000000,
-              max_tokens: 65536,
-              effort_applicable: true,
-              reasoning_effort: 'high',
-              reasoning_levels: ['high', 'low', 'off', 'medium'],
-              is_default: true,
-            },
-            {
-              provider: 'claude-3-7-sonnet',
-              model: 'claude-3-7-sonnet-20250219',
-              provider_type: 'anthropic',
-              account: 'anthropic-primary',
-              supports_vision: true,
-              context_window: 200000,
-              max_tokens: 64000,
-              effort_applicable: true,
-              reasoning_effort: 'medium',
-              reasoning_levels: ['high', 'low', 'medium'],
-              is_default: false,
-            },
-            {
-              provider: 'o3-mini',
-              model: 'o3-mini',
-              provider_type: 'openai',
-              account: 'openai-default',
-              supports_vision: false,
-              context_window: 200000,
-              max_tokens: 100000,
-              effort_applicable: true,
-              reasoning_effort: 'high',
-              reasoning_levels: ['low', 'medium', 'high'],
-              is_default: false,
-            },
-            {
-              provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
-              display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
-              model: 'deepseek-v4.1-flash-0820-preview',
-              provider_type: 'openai',
-              account: 'openai-default',
-              supports_vision: true,
-              context_window: 1000000,
-              max_tokens: 65536,
-              effort_applicable: true,
-              reasoning_effort: 'max',
-              reasoning_levels: ['max', 'high', 'low', 'xhigh', 'medium'],
-              is_default: false,
-            },
-          ]);
+          return sendJson(mockProviderStore.models());
+        }
+
+        // Provider catalog / account / endpoint routes used by the model settings mock.
+        if (pathname === '/provider-catalog' && req.method === 'GET') {
+          return sendJson(mockProviderStore.catalog());
+        }
+        if (pathname === '/provider-setup' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            try {
+              const result = mockProviderStore.setup(body);
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(result);
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
+          });
+          return;
+        }
+        if (pathname === '/provider-endpoints' && req.method === 'GET') {
+          return sendJson({ endpoints: mockProviderStore.config().endpoints ?? [] });
+        }
+        if (pathname === '/provider-endpoints' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            try {
+              const endpoint = mockProviderStore.createEndpoint(body);
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson({ id: endpoint.id });
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
+          });
+          return;
+        }
+        const mockEndpointRoute = /^\/provider-endpoints\/([^/]+)$/.exec(pathname);
+        if (mockEndpointRoute && req.method === 'PUT') {
+          const id = decodeURIComponent(mockEndpointRoute[1]!);
+          void readJsonBody(req).then((body) => {
+            try {
+              mockProviderStore.updateEndpoint(id, body);
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson({ ok: true });
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
+          });
+          return;
+        }
+        if (mockEndpointRoute && req.method === 'DELETE') {
+          try {
+            mockProviderStore.deleteEndpoint(decodeURIComponent(mockEndpointRoute[1]!));
+            broadcastMockGlobalEvent({ type: 'config_reloaded' });
+            return sendJson({ ok: true });
+          } catch (error: any) {
+            return sendJson({ error: error?.message || String(error) }, 400);
+          }
+        }
+        if (pathname === '/provider-accounts' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            try {
+              const account = mockProviderStore.upsertAccount(undefined, body);
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(account, 201);
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
+          });
+          return;
+        }
+        const mockProviderCloneRoute = /^\/providers\/([^/]+)\/clone$/.exec(pathname);
+        if (mockProviderCloneRoute && req.method === 'POST') {
+          try {
+            const cloned = mockProviderStore.cloneModel(decodeURIComponent(mockProviderCloneRoute[1]!));
+            broadcastMockGlobalEvent({ type: 'config_reloaded' });
+            return sendJson(cloned, 201);
+          } catch (error: any) {
+            const message = error?.message || String(error);
+            return sendJson({ error: message }, /not found/i.test(message) ? 404 : 400);
+          }
+        }
+        const mockAccountCloneRoute = /^\/provider-accounts\/([^/]+)\/clone$/.exec(pathname);
+        if (mockAccountCloneRoute && req.method === 'POST') {
+          try {
+            const account = mockProviderStore.cloneAccount(decodeURIComponent(mockAccountCloneRoute[1]!));
+            broadcastMockGlobalEvent({ type: 'config_reloaded' });
+            return sendJson(account, 201);
+          } catch (error: any) {
+            const message = error?.message || String(error);
+            return sendJson({ error: message }, /unknown account/i.test(message) ? 404 : 400);
+          }
+        }
+        const mockAccountRoute = /^\/provider-accounts\/([^/]+)$/.exec(pathname);
+        if (mockAccountRoute && req.method === 'PUT') {
+          const id = decodeURIComponent(mockAccountRoute[1]!);
+          void readJsonBody(req).then((body) => {
+            try {
+              const account = mockProviderStore.upsertAccount(id, body);
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(account);
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
+          });
+          return;
+        }
+        if (mockAccountRoute && req.method === 'DELETE') {
+          try {
+            mockProviderStore.deleteAccount(decodeURIComponent(mockAccountRoute[1]!));
+            broadcastMockGlobalEvent({ type: 'config_reloaded' });
+            return sendJson({ ok: true });
+          } catch (error: any) {
+            return sendJson({ error: error?.message || String(error) }, 400);
+          }
         }
 
         // Provider model capabilities, upstream model list and CRUD (model config dialog preview).
@@ -3268,7 +3181,10 @@ export function mockApiPlugin(): Plugin {
             const isDeepSeek = modelId.includes('deepseek');
             const isGemini = modelId.includes('gemini');
             const isClaude = modelId.includes('claude');
+            const isGpt41 = modelId.includes('gpt-4.1');
+            const isGpt4o = modelId.includes('gpt-4o');
             const isOpenAiReasoning = modelId.includes('o3') || modelId.includes('o1') || modelId.includes('gpt-5');
+            const isKnown = isDeepSeek || isGemini || isClaude || isGpt41 || isGpt4o || isOpenAiReasoning;
             const hasReasoning = isDeepSeek || isGemini || isClaude || isOpenAiReasoning;
             // Intentionally unsorted: the WebUI must restore the global ladder order.
             const recommendedLevels = isDeepSeek
@@ -3278,15 +3194,37 @@ export function mockApiPlugin(): Plugin {
                 : hasReasoning
                   ? ['high', 'low', 'medium']
                   : null;
+            const contextWindow = isDeepSeek
+              ? 1000000
+              : isGemini
+                ? 1048576
+                : isClaude || isOpenAiReasoning
+                  ? 200000
+                  : isGpt41
+                    ? 1047576
+                    : isGpt4o
+                      ? 128000
+                      : null;
+            const maxOutputTokens = isDeepSeek || isGemini
+              ? 65536
+              : isClaude
+                ? 64000
+                : isOpenAiReasoning
+                  ? 100000
+                  : isGpt41
+                    ? 32768
+                    : isGpt4o
+                      ? 16384
+                      : null;
             sendJson({
-              context_window: isDeepSeek ? 1000000 : 200000,
-              max_output_tokens: isDeepSeek ? 65536 : 64000,
-              supports_vision: isDeepSeek || isGemini || isClaude,
-              reasoning_model: hasReasoning,
+              context_window: contextWindow,
+              max_output_tokens: maxOutputTokens,
+              supports_vision: isKnown ? (isDeepSeek || isGemini || isClaude || isGpt41 || isGpt4o) : null,
+              reasoning_model: isKnown ? hasReasoning : null,
               reasoning_levels: recommendedLevels,
-              context_window_source: 'vendor_list',
-              max_output_tokens_source: 'vendor_list',
-              supports_vision_source: 'vendor_list',
+              context_window_source: contextWindow !== null ? 'vendor_list' : 'unknown',
+              max_output_tokens_source: maxOutputTokens !== null ? 'vendor_list' : 'unknown',
+              supports_vision_source: isKnown ? 'vendor_list' : 'unknown',
               reasoning_model_source: hasReasoning ? 'vendor_list' : 'unknown',
               reasoning_levels_source: recommendedLevels ? 'vendor_list' : 'unknown',
             });
@@ -3299,46 +3237,56 @@ export function mockApiPlugin(): Plugin {
               sendJson({ ok: true, latency_ms: 128 });
               return;
             }
-            sendJson({
-              entries: [
-                { id: 'deepseek-v4.1-flash-0820-preview', name: 'deepseek-v4.1-flash-0820-preview' },
-                { id: 'gemini-2.5-pro', name: 'gemini-2.5-pro' },
-                { id: 'claude-3-7-sonnet-20250219', name: 'claude-3-7-sonnet-20250219' },
-                { id: 'o3-mini', name: 'o3-mini' },
-              ],
-            });
+            const entries = mockProviderStore.upstreamModels(body);
+            sendJson({ entries });
           });
           return;
         }
         if (pathname === '/providers' && req.method === 'POST') {
           void readJsonBody(req).then((body) => {
-            sendJson({
-              name: body?.name || 'mock-model',
-              model: body?.model || 'mock-model',
-              type: body?.type || 'openai',
-              account: body?.account || 'openai-default',
-              ...body,
-            });
+            try {
+              const provider = mockProviderStore.createModel(body);
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(provider);
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
           });
           return;
         }
         if (/^\/providers\/[^/]+\/default$/.test(pathname) && req.method === 'POST') {
-          sendJson({ ok: true });
+          const name = decodeURIComponent(pathname.split('/')[2]!);
+          try {
+            mockProviderStore.setDefault(name);
+            broadcastMockGlobalEvent({ type: 'config_reloaded' });
+            sendJson({ ok: true });
+          } catch (error: any) {
+            sendJson({ error: error?.message || String(error) }, 400);
+          }
           return;
         }
         const mockProviderPatch = /^\/providers\/([^/]+)$/.exec(pathname);
         if (mockProviderPatch && req.method === 'PATCH') {
-          const currentName = decodeURIComponent(mockProviderPatch[1]);
+          const currentName = decodeURIComponent(mockProviderPatch[1]!);
           void readJsonBody(req).then((body) => {
-            sendJson({
-              name: body?.name || currentName,
-              model: body?.model || currentName,
-              type: body?.type || 'openai',
-              account: body?.account || 'openai-default',
-              ...body,
-            });
+            try {
+              const provider = mockProviderStore.updateModel(currentName, body);
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(provider);
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
           });
           return;
+        }
+        if (mockProviderPatch && req.method === 'DELETE') {
+          try {
+            mockProviderStore.deleteModel(decodeURIComponent(mockProviderPatch[1]!));
+            broadcastMockGlobalEvent({ type: 'config_reloaded' });
+            return sendJson({ ok: true });
+          } catch (error: any) {
+            return sendJson({ error: error?.message || String(error) }, 400);
+          }
         }
 
         // Skills

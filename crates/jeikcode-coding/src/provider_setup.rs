@@ -34,6 +34,8 @@ pub struct ProviderSetupEndpoint {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_url: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,7 +196,10 @@ pub fn apply_provider_setup(
             display_name: endpoint.display_name.clone(),
             user_agent: None,
             skip_tls_verify: false,
-            compat: Default::default(),
+            compat: jeikcode_config::config::provider::ProviderCompatOptions {
+                full_url: endpoint.full_url.then_some(true),
+                ..Default::default()
+            },
         };
         endpoint_id_map.insert(endpoint.id.clone(), endpoint_id.clone());
         endpoint_ids.push(endpoint_id.clone());
@@ -338,6 +343,7 @@ mod tests {
                     protocol: "chat-completions".into(),
                     base_url: "https://gateway.example/v1".into(),
                     display_name: None,
+                    full_url: false,
                 },
                 ProviderSetupEndpoint {
                     id: "gateway-responses".into(),
@@ -345,6 +351,7 @@ mod tests {
                     protocol: "responses".into(),
                     base_url: "https://gateway.example/v1".into(),
                     display_name: None,
+                    full_url: false,
                 },
             ],
             models: vec![
@@ -423,6 +430,7 @@ mod tests {
                 protocol: "responses".into(),
                 base_url: "https://old.example/v1".into(),
                 display_name: None,
+                full_url: false,
             }],
             models: Vec::new(),
             set_default: false,

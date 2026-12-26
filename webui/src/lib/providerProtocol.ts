@@ -108,11 +108,11 @@ export function normalizeGeminiBaseUrl(baseUrl: string): string {
   return `${noTrailing}/v1beta`;
 }
 
-/** 分组头部展示的协议小标签。 */
+/** 分组头部展示的协议小标签：Chat Completions 淡绿、Responses 深绿、Anthropic 琥珀黄、Gemini 天蓝。 */
 export function protocolTag(type: string | undefined): { label: string; tone: string } | null {
   const normalized = normalizeProviderType(type);
   if (normalized === 'chat-completions') return { label: 'completions', tone: 'green' };
-  if (normalized === 'responses') return { label: 'responses', tone: 'green' };
+  if (normalized === 'responses') return { label: 'responses', tone: 'green-deep' };
   if (normalized === 'anthropic') return { label: 'anthropic', tone: 'amber' };
   if (normalized === 'gemini') return { label: 'gemini', tone: 'blue' };
   return { label: normalized || 'custom', tone: 'neutral' };

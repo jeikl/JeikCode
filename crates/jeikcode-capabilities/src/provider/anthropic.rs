@@ -114,6 +114,8 @@ pub struct AnthropicConfig {
     pub extra_body: Option<Value>,
     /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
     pub http_policy: crate::http_pool::ProviderHttpPolicy,
+    /// 为 true 时原样使用 `base_url` 作为完整请求 URL，不再自动补全 `/v1/messages`。
+    pub full_url: bool,
 }
 
 impl AnthropicConfig {
@@ -149,6 +151,7 @@ impl AnthropicConfig {
             extra_headers: None,
             extra_body: None,
             http_policy: Default::default(),
+            full_url: false,
         }
     }
 }
@@ -193,7 +196,11 @@ impl AnthropicProvider {
 
     pub fn new(cfg: AnthropicConfig) -> Result<Self, ProviderError> {
         let policy = Self::resolve_policy(&cfg);
-        let url = messages_endpoint_url(&cfg.base_url);
+        let url = if cfg.full_url {
+            cfg.base_url.trim().to_string()
+        } else {
+            messages_endpoint_url(&cfg.base_url)
+        };
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
         let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             cfg.connect_timeout,
