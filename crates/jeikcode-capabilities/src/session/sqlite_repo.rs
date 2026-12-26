@@ -43,6 +43,124 @@ fn io_err(err: impl ToString) -> io::Error {
     io::Error::other(err.to_string())
 }
 
+fn load_session_doc_in_conn(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    doc_kind: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    let row: Option<(Vec<u8>, i64)> = conn
+        .query_row(
+            "SELECT payload_blob, raw_len FROM session_docs
+             WHERE session_id = ?1 AND doc_kind = ?2",
+            params![session_id, doc_kind],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let Some((blob, raw_len)) = row else {
+        return Ok(None);
+    };
+    if !blob.is_empty() || raw_len <= 0 {
+        return Ok(Some(decompress_zstd_bytes(&blob)?));
+    }
+    let mut out = Vec::with_capacity(raw_len.max(0) as usize);
+    let mut stmt = conn
+        .prepare(
+            "SELECT payload FROM session_doc_chunks
+             WHERE session_id = ?1 AND doc_kind = ?2
+             ORDER BY chunk_idx ASC",
+        )
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map(params![session_id, doc_kind], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(io_err)?;
+    for chunk in rows {
+        out.extend_from_slice(&chunk.map_err(io_err)?);
+    }
+    Ok(Some(out))
+}
+
+fn load_session_doc_from_offset_in_conn(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    doc_kind: &str,
+    byte_offset: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let row: Option<(Vec<u8>, i64)> = conn
+        .query_row(
+            "SELECT payload_blob, raw_len FROM session_docs
+             WHERE session_id = ?1 AND doc_kind = ?2",
+            params![session_id, doc_kind],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let Some((blob, raw_len)) = row else {
+        return Ok(None);
+    };
+    if !blob.is_empty() || raw_len <= 0 {
+        let decoded = decompress_zstd_bytes(&blob)?;
+        let off = match usize::try_from(byte_offset) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        return Ok(decoded.get(off..).map(|slice| slice.to_vec()));
+    }
+    let total = raw_len.max(0) as u64;
+    if byte_offset > total {
+        return Ok(None);
+    }
+    if byte_offset == total {
+        return Ok(Some(Vec::new()));
+    }
+    let start_idx: Option<i64> = conn
+        .query_row(
+            "SELECT chunk_idx FROM session_doc_chunks
+             WHERE session_id = ?1 AND doc_kind = ?2 AND byte_offset <= ?3
+             ORDER BY byte_offset DESC
+             LIMIT 1",
+            params![session_id, doc_kind, byte_offset as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    let Some(start_idx) = start_idx else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity((total - byte_offset) as usize);
+    let mut stmt = conn
+        .prepare(
+            "SELECT byte_offset, payload FROM session_doc_chunks
+             WHERE session_id = ?1 AND doc_kind = ?2 AND chunk_idx >= ?3
+             ORDER BY chunk_idx ASC",
+        )
+        .map_err(io_err)?;
+    let mut rows = stmt
+        .query_map(params![session_id, doc_kind, start_idx], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(io_err)?;
+    if let Some(first) = rows.next() {
+        let (chunk_off, payload) = first.map_err(io_err)?;
+        let rel = match byte_offset
+            .checked_sub(chunk_off.max(0) as u64)
+            .and_then(|v| usize::try_from(v).ok())
+        {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let Some(slice) = payload.get(rel..) else {
+            return Ok(None);
+        };
+        out.extend_from_slice(slice);
+    }
+    for row in rows {
+        let (_, payload) = row.map_err(io_err)?;
+        out.extend_from_slice(&payload);
+    }
+    Ok(Some(out))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqliteSessionSummary {
     pub id: String,
@@ -669,6 +787,11 @@ impl SqliteSessionStore {
         let ts = now_ms().max(0);
         self.engine.shard(session_id).write_immediate(move |tx| {
             tx.execute(
+                "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                params![sid, kind],
+            )
+            .map_err(io_err)?;
+            tx.execute(
                 "INSERT INTO session_docs (session_id, doc_kind, payload_blob, raw_len, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(session_id, doc_kind) DO UPDATE SET
@@ -687,20 +810,22 @@ impl SqliteSessionStore {
         session_id: &str,
         doc_kind: &str,
     ) -> io::Result<Option<Vec<u8>>> {
-        let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
-            conn.query_row(
-                "SELECT payload_blob FROM session_docs
-                 WHERE session_id = ?1 AND doc_kind = ?2",
-                params![session_id, doc_kind],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(io_err)
-        })?;
-        match blob {
-            Some(b) => Ok(Some(decompress_zstd_bytes(&b)?)),
-            None => Ok(None),
-        }
+        self.engine
+            .shard(session_id)
+            .with_reader(|conn| load_session_doc_in_conn(conn, session_id, doc_kind))
+    }
+
+    /// Read a suffix of a session document starting at `byte_offset`, seeking via
+    /// `idx_doc_chunks_offset` for chunked append logs so earlier bytes are never read.
+    pub fn load_session_doc_from_offset(
+        &self,
+        session_id: &str,
+        doc_kind: &str,
+        byte_offset: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.engine.shard(session_id).with_reader(|conn| {
+            load_session_doc_from_offset_in_conn(conn, session_id, doc_kind, byte_offset)
+        })
     }
 
     pub fn stat_session_doc(
@@ -730,6 +855,11 @@ impl SqliteSessionStore {
         let kind = doc_kind.to_string();
         self.engine.shard(session_id).write_immediate(move |tx| {
             tx.execute(
+                "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                params![sid, kind],
+            )
+            .map_err(io_err)?;
+            tx.execute(
                 "DELETE FROM session_docs WHERE session_id = ?1 AND doc_kind = ?2",
                 params![sid, kind],
             )
@@ -754,24 +884,17 @@ impl SqliteSessionStore {
         let kind = doc_kind.to_string();
         let ts = now_ms().max(0);
         self.engine.shard(session_id).write_immediate(move |tx| {
-            let existing: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT payload_blob FROM session_docs
-                     WHERE session_id = ?1 AND doc_kind = ?2",
-                    params![sid, kind],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(io_err)?;
-            let decoded = match existing {
-                Some(b) => Some(decompress_zstd_bytes(&b)?),
-                None => None,
-            };
+            let decoded = load_session_doc_in_conn(tx, &sid, &kind)?;
             let (mutation, value) = f(decoded)?;
             match mutation {
                 SessionDocMutation::Keep => {}
                 SessionDocMutation::Set(bytes) => {
                     let blob = compress_zstd_bytes(&bytes);
+                    tx.execute(
+                        "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                        params![sid, kind],
+                    )
+                    .map_err(io_err)?;
                     tx.execute(
                         "INSERT INTO session_docs (
                              session_id, doc_kind, payload_blob, raw_len, updated_at_ms
@@ -786,6 +909,11 @@ impl SqliteSessionStore {
                 }
                 SessionDocMutation::Delete => {
                     tx.execute(
+                        "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                        params![sid, kind],
+                    )
+                    .map_err(io_err)?;
+                    tx.execute(
                         "DELETE FROM session_docs WHERE session_id = ?1 AND doc_kind = ?2",
                         params![sid, kind],
                     )
@@ -796,7 +924,9 @@ impl SqliteSessionStore {
         })
     }
 
-    /// Atomically append bytes to a zstd-compressed `session_docs` entry inside `BEGIN IMMEDIATE`.
+    /// Atomically append bytes to a session document using `session_doc_chunks` in O(len(append)).
+    /// Legacy inline rows in `session_docs` are split once into chunk 0 + chunk 1 inside the same
+    /// `BEGIN IMMEDIATE` transaction, leaving `session_docs.payload_blob = X''` as the O(1) header.
     pub fn append_session_doc_bytes(
         &self,
         session_id: &str,
@@ -809,41 +939,144 @@ impl SqliteSessionStore {
         let extra = append.to_vec();
         let ts = now_ms().max(0);
         self.engine.shard(session_id).write_immediate(move |tx| {
-            let existing: Option<Vec<u8>> = tx
+            let existing: Option<(Vec<u8>, i64)> = tx
                 .query_row(
-                    "SELECT payload_blob FROM session_docs
+                    "SELECT payload_blob, raw_len FROM session_docs
                      WHERE session_id = ?1 AND doc_kind = ?2",
                     params![sid, kind],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(io_err)?;
-            let mut buf = match existing {
-                Some(b) => decompress_zstd_bytes(&b)?,
-                None => Vec::new(),
-            };
-            let next_len = buf
-                .len()
-                .checked_add(extra.len())
-                .ok_or_else(|| io_err("session doc size overflow"))?;
-            if next_len > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("session doc exceeds limit ({next_len} > {max_bytes})"),
-                ));
+            match existing {
+                None => {
+                    if extra.len() > max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("session doc exceeds limit ({} > {max_bytes})", extra.len()),
+                        ));
+                    }
+                    if !extra.is_empty() {
+                        tx.execute(
+                            "INSERT INTO session_doc_chunks (
+                                 session_id, doc_kind, chunk_idx, byte_offset, payload
+                             ) VALUES (?1, ?2, 0, 0, ?3)",
+                            params![sid, kind, extra],
+                        )
+                        .map_err(io_err)?;
+                    }
+                    tx.execute(
+                        "INSERT INTO session_docs (
+                             session_id, doc_kind, payload_blob, raw_len, updated_at_ms
+                         ) VALUES (?1, ?2, X'', ?3, ?4)",
+                        params![sid, kind, extra.len() as i64, ts],
+                    )
+                    .map_err(io_err)?;
+                }
+                Some((blob, _)) if !blob.is_empty() => {
+                    if extra.is_empty() {
+                        return Ok(());
+                    }
+                    let prior = decompress_zstd_bytes(&blob)?;
+                    let prior_len = prior.len();
+                    let next_len = prior_len
+                        .checked_add(extra.len())
+                        .ok_or_else(|| io_err("session doc size overflow"))?;
+                    if next_len > max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("session doc exceeds limit ({next_len} > {max_bytes})"),
+                        ));
+                    }
+                    tx.execute(
+                        "INSERT INTO session_doc_chunks (
+                             session_id, doc_kind, chunk_idx, byte_offset, payload
+                         ) VALUES (?1, ?2, 0, 0, ?3)",
+                        params![sid, kind, prior],
+                    )
+                    .map_err(io_err)?;
+                    tx.execute(
+                        "INSERT INTO session_doc_chunks (
+                             session_id, doc_kind, chunk_idx, byte_offset, payload
+                         ) VALUES (?1, ?2, 1, ?3, ?4)",
+                        params![sid, kind, prior_len as i64, extra],
+                    )
+                    .map_err(io_err)?;
+                    tx.execute(
+                        "UPDATE session_docs
+                         SET payload_blob = X'', raw_len = ?3, updated_at_ms = ?4
+                         WHERE session_id = ?1 AND doc_kind = ?2",
+                        params![sid, kind, next_len as i64, ts],
+                    )
+                    .map_err(io_err)?;
+                }
+                Some((_, raw_len)) => {
+                    if extra.is_empty() {
+                        return Ok(());
+                    }
+                    let cur_len = usize::try_from(raw_len.max(0))
+                        .map_err(|_| io_err("session doc size overflow"))?;
+                    let projected = cur_len
+                        .checked_add(extra.len())
+                        .ok_or_else(|| io_err("session doc size overflow"))?;
+                    if projected > max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("session doc exceeds limit ({projected} > {max_bytes})"),
+                        ));
+                    }
+                    let last: Option<(i64, i64, i64)> = tx
+                        .query_row(
+                            "SELECT chunk_idx, byte_offset, length(payload)
+                             FROM session_doc_chunks
+                             WHERE session_id = ?1 AND doc_kind = ?2
+                             ORDER BY chunk_idx DESC
+                             LIMIT 1",
+                            params![sid, kind],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(io_err)?;
+                    let (next_idx, next_offset) = match last {
+                        Some((idx, off, len)) => (
+                            idx.checked_add(1)
+                                .ok_or_else(|| io_err("session doc chunk index overflow"))?,
+                            usize::try_from(off.max(0))
+                                .ok()
+                                .and_then(|o| {
+                                    usize::try_from(len.max(0))
+                                        .ok()
+                                        .and_then(|l| o.checked_add(l))
+                                })
+                                .ok_or_else(|| io_err("session doc offset overflow"))?,
+                        ),
+                        None => (0, 0),
+                    };
+                    let final_len = next_offset
+                        .checked_add(extra.len())
+                        .ok_or_else(|| io_err("session doc size overflow"))?;
+                    if final_len > max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("session doc exceeds limit ({final_len} > {max_bytes})"),
+                        ));
+                    }
+                    tx.execute(
+                        "INSERT INTO session_doc_chunks (
+                             session_id, doc_kind, chunk_idx, byte_offset, payload
+                         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![sid, kind, next_idx, next_offset as i64, extra],
+                    )
+                    .map_err(io_err)?;
+                    tx.execute(
+                        "UPDATE session_docs
+                         SET raw_len = ?3, updated_at_ms = ?4
+                         WHERE session_id = ?1 AND doc_kind = ?2",
+                        params![sid, kind, final_len as i64, ts],
+                    )
+                    .map_err(io_err)?;
+                }
             }
-            buf.extend_from_slice(&extra);
-            let blob = compress_zstd_bytes(&buf);
-            tx.execute(
-                "INSERT INTO session_docs (session_id, doc_kind, payload_blob, raw_len, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(session_id, doc_kind) DO UPDATE SET
-                     payload_blob = excluded.payload_blob,
-                     raw_len = excluded.raw_len,
-                     updated_at_ms = excluded.updated_at_ms",
-                params![sid, kind, blob, buf.len() as i64, ts],
-            )
-            .map_err(io_err)?;
             Ok(())
         })
     }
@@ -992,6 +1225,11 @@ impl SqliteSessionStore {
                 .map_err(io_err)?;
             }
             if let Some((payload_blob, raw_len)) = pres_entry {
+                tx.execute(
+                    "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = 'presentation'",
+                    params![sid],
+                )
+                .map_err(io_err)?;
                 tx.execute(
                     "INSERT INTO session_docs (
                          session_id, doc_kind, payload_blob, raw_len, updated_at_ms
@@ -1465,6 +1703,11 @@ impl SqliteSessionStore {
         let sid = session_id.to_string();
         self.engine.shard(session_id).write_immediate(move |tx| {
             tx.execute(
+                "DELETE FROM session_doc_chunks WHERE session_id = ?1",
+                params![sid],
+            )
+            .map_err(io_err)?;
+            tx.execute(
                 "DELETE FROM session_docs WHERE session_id = ?1",
                 params![sid],
             )
@@ -1921,6 +2164,168 @@ mod tests {
         assert_eq!(files.len(), 9);
         engine.quick_check_all().unwrap();
         engine.checkpoint_and_optimize_all().unwrap();
+        engine.graceful_shutdown();
+    }
+
+    #[test]
+    fn append_session_doc_chunks_migrates_inline_serves_offsets_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(1)).unwrap());
+        let blobs = Arc::new(GlobalBlobStore::open(data_dir.join("blobs")).unwrap());
+        let store = SqliteSessionStore::new(Arc::clone(&engine), Arc::clone(&blobs));
+
+        // 1. Fresh append path creates empty header + chunk 0.
+        let line0 = "{\"i\":0,\"t\":\"你好\"}\n".as_bytes();
+        let line1 = "{\"i\":1,\"t\":\"alpha\"}\n".as_bytes();
+        let line2 = "{\"i\":2,\"t\":\"beta\"}\n".as_bytes();
+        store
+            .append_session_doc_bytes("s-fresh", "display_log", line0, 1024)
+            .unwrap();
+        store
+            .append_session_doc_bytes("s-fresh", "display_log", b"", 1024)
+            .unwrap();
+        store
+            .append_session_doc_bytes("s-fresh", "display_log", line1, 1024)
+            .unwrap();
+        store
+            .append_session_doc_bytes("s-fresh", "display_log", line2, 1024)
+            .unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(line0);
+        expected.extend_from_slice(line1);
+        expected.extend_from_slice(line2);
+
+        assert_eq!(
+            store.load_session_doc("s-fresh", "display_log").unwrap(),
+            Some(expected.clone())
+        );
+        let (raw_len, _) = store
+            .stat_session_doc("s-fresh", "display_log")
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw_len, expected.len() as u64);
+
+        let (header_blob, chunk_meta): (Vec<u8>, Vec<(i64, i64, i64)>) = engine
+            .shard("s-fresh")
+            .with_reader(|conn| {
+                let blob: Vec<u8> = conn
+                    .query_row(
+                        "SELECT payload_blob FROM session_docs WHERE session_id='s-fresh' AND doc_kind='display_log'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT chunk_idx, byte_offset, length(payload)
+                         FROM session_doc_chunks
+                         WHERE session_id='s-fresh' AND doc_kind='display_log'
+                         ORDER BY chunk_idx ASC",
+                    )
+                    .map_err(io_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(io_err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(io_err)?;
+                Ok((blob, rows))
+            })
+            .unwrap();
+        assert!(header_blob.is_empty());
+        assert_eq!(
+            chunk_meta,
+            vec![
+                (0, 0, line0.len() as i64),
+                (1, line0.len() as i64, line1.len() as i64),
+                (2, (line0.len() + line1.len()) as i64, line2.len() as i64),
+            ]
+        );
+
+        // Offset reads: start, chunk boundary, mid-chunk, EOF, past EOF.
+        for off in [
+            0u64,
+            line0.len() as u64,
+            (line0.len() + 3) as u64,
+            expected.len() as u64,
+        ] {
+            let got = store
+                .load_session_doc_from_offset("s-fresh", "display_log", off)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, expected[off as usize..]);
+        }
+        assert!(store
+            .load_session_doc_from_offset("s-fresh", "display_log", expected.len() as u64 + 1)
+            .unwrap()
+            .is_none());
+
+        // Size limit rejects cleanly without mutating chunks or raw_len.
+        assert!(store
+            .append_session_doc_bytes("s-fresh", "display_log", b"too-big", expected.len() + 2)
+            .is_err());
+        assert_eq!(
+            store
+                .stat_session_doc("s-fresh", "display_log")
+                .unwrap()
+                .unwrap()
+                .0,
+            expected.len() as u64
+        );
+
+        // 2. Legacy inline row splits once on first append and stays readable across atomic updates.
+        let legacy = b"legacy-line-0\n";
+        store
+            .save_session_doc("s-legacy", "transcript", legacy)
+            .unwrap();
+        // Offset read works before migration too.
+        assert_eq!(
+            store
+                .load_session_doc_from_offset("s-legacy", "transcript", 7)
+                .unwrap(),
+            Some(b"line-0\n".to_vec())
+        );
+        store
+            .append_session_doc_bytes("s-legacy", "transcript", b"next\n", 1024)
+            .unwrap();
+        assert_eq!(
+            store.load_session_doc("s-legacy", "transcript").unwrap(),
+            Some(b"legacy-line-0\nnext\n".to_vec())
+        );
+        store
+            .update_session_doc_atomic("s-legacy", "transcript", |cur| {
+                assert_eq!(cur, Some(b"legacy-line-0\nnext\n".to_vec()));
+                Ok((SessionDocMutation::Set(b"rewritten\n".to_vec()), ()))
+            })
+            .unwrap();
+        let legacy_chunks_after_set: i64 = engine
+            .shard("s-legacy")
+            .with_reader(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM session_doc_chunks WHERE session_id='s-legacy'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(io_err)
+            })
+            .unwrap();
+        assert_eq!(legacy_chunks_after_set, 0);
+
+        // 3. Delete paths leave zero orphan chunks.
+        store.delete_session_doc("s-fresh", "display_log").unwrap();
+        store
+            .append_session_doc_bytes("s-del", "display_log", b"x\n", 1024)
+            .unwrap();
+        store.delete_session_hard("s-del").unwrap();
+        let leftover_chunks: i64 = engine
+            .shard("s-fresh")
+            .with_reader(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM session_doc_chunks", [], |r| r.get(0))
+                    .map_err(io_err)
+            })
+            .unwrap();
+        assert_eq!(leftover_chunks, 0);
         engine.graceful_shutdown();
     }
 }

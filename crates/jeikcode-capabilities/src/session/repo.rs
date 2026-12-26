@@ -535,9 +535,9 @@ impl TimelineReader for SessionManager {
             super::sqlite_engine::sqlite_context_for_bucket(self.root())
         {
             let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
-            let full = store.load_session_doc(id, "display_log").ok()??;
-            let offset = usize::try_from(indexed_start.offset).ok()?;
-            full.get(offset..)?.to_vec()
+            store
+                .load_session_doc_from_offset(id, "display_log", indexed_start.offset)
+                .ok()??
         } else {
             let path = self.display_path(id).ok()?;
             let mut file = fs::File::open(path).ok()?;

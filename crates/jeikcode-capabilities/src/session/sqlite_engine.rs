@@ -29,11 +29,11 @@ use super::now_ms;
 /// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
 pub const DEFAULT_SHARD_COUNT: usize = 8;
 pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
-pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 5;
+pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 6;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 8_192;
-const DEFAULT_READ_POOL_SIZE: usize = 4;
+const DEFAULT_READ_POOL_SIZE: usize = 2;
 
 static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =
     OnceLock::new();
@@ -218,7 +218,7 @@ fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::R
          PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -65536;
+         PRAGMA cache_size = -8192;
          PRAGMA wal_autocheckpoint = 500;
          PRAGMA journal_size_limit = 67108864;",
     )
@@ -233,7 +233,7 @@ fn configure_reader_conn(conn: &Connection) -> io::Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16384;",
+         PRAGMA cache_size = -4096;",
     )
     .map_err(io_err)?;
     conn.execute_batch(mmap_pragma_sql()).map_err(io_err)
@@ -401,6 +401,10 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
         tx.execute_batch("PRAGMA user_version = 5;")
             .map_err(io_err)?;
     }
+    if version < 6 {
+        tx.execute_batch("PRAGMA user_version = 6;")
+            .map_err(io_err)?;
+    }
     tx.commit().map_err(io_err)?;
     if version > 0 {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -564,7 +568,18 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              raw_len       INTEGER NOT NULL DEFAULT 0,
              updated_at_ms INTEGER NOT NULL,
              PRIMARY KEY (session_id, doc_kind)
-         ) STRICT, WITHOUT ROWID;",
+         ) STRICT, WITHOUT ROWID;
+
+         CREATE TABLE IF NOT EXISTS session_doc_chunks (
+             session_id  TEXT NOT NULL,
+             doc_kind    TEXT NOT NULL,
+             chunk_idx   INTEGER NOT NULL,
+             byte_offset INTEGER NOT NULL,
+             payload     BLOB NOT NULL,
+             PRIMARY KEY (session_id, doc_kind, chunk_idx)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_doc_chunks_offset
+             ON session_doc_chunks(session_id, doc_kind, byte_offset);",
     )
     .map_err(io_err)?;
     if version < 3 {
@@ -767,6 +782,10 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
             .map_err(io_err)?;
         }
         tx.execute_batch("PRAGMA user_version = 5;")
+            .map_err(io_err)?;
+    }
+    if version < 6 {
+        tx.execute_batch("PRAGMA user_version = 6;")
             .map_err(io_err)?;
     }
     tx.commit().map_err(io_err)?;
@@ -1594,7 +1613,7 @@ mod tests {
         let ver: u32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, super::SQLITE_ENGINE_SCHEMA_VERSION);
         let inputs_exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_inputs'",
@@ -1603,6 +1622,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(inputs_exists, 0);
+        let chunks_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_doc_chunks'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunks_exists, 1);
 
         let (doc_blob, doc_len): (Vec<u8>, i64) = conn
             .query_row(
@@ -1684,7 +1711,7 @@ mod tests {
         let ver: u32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, super::SQLITE_ENGINE_SCHEMA_VERSION);
         let ok_head: (i64, i64, i64) = conn
             .query_row(
                 "SELECT cache_epoch, turn_counter, request_counter FROM session_heads WHERE id = 's-ok'",

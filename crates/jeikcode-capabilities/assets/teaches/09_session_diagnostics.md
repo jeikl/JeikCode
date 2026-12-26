@@ -15,7 +15,8 @@
 | | `kv_state` | 全局键值状态 | `namespace`, `key`, `value_json`, `updated_at_ms` |
 | `data/shards/sessions-XX.db` | `session_heads` | 会话头信息与序号游标 | `id`, `generation`, `next_seq`, `cache_epoch`, `turn_counter`, `request_counter`, `meta_json`, `updated_at_ms` |
 | | `context_snapshots` | 实际发给模型的压缩上下文快照 | `session_id`, `cache_epoch`, `payload_blob`, `updated_at_ms` |
-| | `session_docs` | 展示日志、原始记录与附属文档 | `session_id`, `doc_kind`, `payload_blob`, `raw_len`, `updated_at_ms` |
+| | `session_docs` | 展示日志、原始记录与附属文档头 | `session_id`, `doc_kind`, `payload_blob`, `raw_len`, `updated_at_ms` |
+| | `session_doc_chunks` | 追加式文档分块内容（当 `session_docs.payload_blob` 为空且 `raw_len > 0` 时按 `chunk_idx` 顺序拼接） | `session_id`, `doc_kind`, `chunk_idx`, `byte_offset`, `payload` |
 | | `timeline_items` / `timeline_fts` | 时间线与正文全文检索索引 | `session_id`, `seq`, `turn_id`, `role`, `item_kind`, `audience`, `content_text`, `reasoning_text`, `tool_name`, `tool_args_idx`, `tool_output_idx`, `stop_reason`, `is_error`, `elapsed_ms`, `notice_kind`, `severity`, `created_at_ms` |
 | | `timeline_parts` | 结构化消息分片与附件关联 | `part_id`, `session_id`, `item_id`, `part_kind`, `call_id`, `event_id`, `blob_sha256`, `payload_json` |
 | `data/telemetry.db` | `trace_spans` / `trace_errors_fts` | 工具耗时、首字延迟、重试、错误、压缩、审批、steer、取消与 PTY 输入 | `root_session_id`, `agent_run_id`, `turn_id`, `round_index`, `call_id`, `kind`, `name`, `duration_ms`, `approval_wait_ms`, `status`, `error_kind`, `error_message`, `http_status`, `retry_attempt`, `backoff_ms`, `utilization`, `stop_reason`, `detail_json` |

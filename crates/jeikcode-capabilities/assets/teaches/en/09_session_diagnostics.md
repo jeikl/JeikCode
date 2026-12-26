@@ -15,7 +15,8 @@ Shard lookup: `jeikcode storage inspect <session_id_or_keyword>`
 | | `kv_state` | Global key-value state | `namespace`, `key`, `value_json`, `updated_at_ms` |
 | `data/shards/sessions-XX.db` | `session_heads` | Session header and sequence cursor | `id`, `generation`, `next_seq`, `cache_epoch`, `turn_counter`, `request_counter`, `meta_json`, `updated_at_ms` |
 | | `context_snapshots` | Compacted context snapshot sent to the model | `session_id`, `cache_epoch`, `payload_blob`, `updated_at_ms` |
-| | `session_docs` | Display log, transcript, and sidecar docs | `session_id`, `doc_kind`, `payload_blob`, `raw_len`, `updated_at_ms` |
+| | `session_docs` | Display log, transcript, and sidecar doc headers | `session_id`, `doc_kind`, `payload_blob`, `raw_len`, `updated_at_ms` |
+| | `session_doc_chunks` | Append-only doc chunks (concatenate by `chunk_idx` when `session_docs.payload_blob` is empty and `raw_len > 0`) | `session_id`, `doc_kind`, `chunk_idx`, `byte_offset`, `payload` |
 | | `timeline_items` / `timeline_fts` | Timeline index and message full-text search | `session_id`, `seq`, `turn_id`, `role`, `item_kind`, `audience`, `content_text`, `reasoning_text`, `tool_name`, `tool_args_idx`, `tool_output_idx`, `stop_reason`, `is_error`, `elapsed_ms`, `notice_kind`, `severity`, `created_at_ms` |
 | | `timeline_parts` | Structured message parts and blob links | `part_id`, `session_id`, `item_id`, `part_kind`, `call_id`, `event_id`, `blob_sha256`, `payload_json` |
 | `data/telemetry.db` | `trace_spans` / `trace_errors_fts` | Tool timings, TTFT, retries, errors, compaction, approvals, steer, cancel, and PTY input | `root_session_id`, `agent_run_id`, `turn_id`, `round_index`, `call_id`, `kind`, `name`, `duration_ms`, `approval_wait_ms`, `status`, `error_kind`, `error_message`, `http_status`, `retry_attempt`, `backoff_ms`, `utilization`, `stop_reason`, `detail_json` |
