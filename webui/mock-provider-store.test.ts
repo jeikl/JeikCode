@@ -154,3 +154,58 @@ test('cloneModel duplicates model under same account with -2 / -3 suffixes witho
   assert.equal(c3.name, 'google-default/gemini-2.5-pro-3');
   assert.equal(store.config().default_provider, 'gemini-2.5-pro');
 });
+
+test('multimodal capability flags, skip_tls_verify, and full_url upstream guard stay in sync', () => {
+  const store = new MockProviderStore();
+  const setup = store.setup({
+    account: {
+      id: 'omni-gw',
+      provider: 'custom',
+      protocol: 'chat-completions',
+      api_key: 'sk-omni',
+      skip_tls_verify: true,
+    },
+    endpoints: [
+      {
+        id: 'omni-gw-full',
+        account: 'omni-gw',
+        protocol: 'chat-completions',
+        base_url: 'https://proxy.example/custom/chat',
+        full_url: true,
+      },
+    ],
+    models: [
+      {
+        name: 'omni-gw/omni-1',
+        model: 'omni-1',
+        endpoint: 'omni-gw-full',
+        supports_vision: true,
+        supports_video: true,
+        supports_audio: false,
+        supports_rich_media: true,
+      },
+    ],
+  });
+
+  const account = store.config().accounts?.find((entry) => entry.id === setup.account_id);
+  assert.equal(account?.skip_tls_verify, true);
+
+  const created = store.models().find((entry) => entry.provider === 'omni-gw/omni-1');
+  assert.equal(created?.supports_vision, true);
+  assert.equal(created?.supports_video, true);
+  assert.equal(created?.supports_audio, false);
+  assert.equal(created?.supports_rich_media, true);
+
+  const updated = store.updateModel('omni-gw/omni-1', { supports_audio: true, clear_supports_video: true });
+  assert.equal(updated.supports_audio, true);
+  assert.equal(updated.supports_video, undefined);
+
+  const cloned = store.cloneModel('omni-gw/omni-1');
+  assert.equal(cloned.supports_audio, true);
+  assert.equal(cloned.supports_rich_media, true);
+
+  assert.throws(
+    () => store.upstreamModels({ account: 'omni-gw', endpoint: 'omni-gw-full' }),
+    /full-URL endpoint/,
+  );
+});

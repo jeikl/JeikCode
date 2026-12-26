@@ -1491,6 +1491,7 @@ impl ProviderPanel {
                 protocol: Some(protocol.clone()),
                 api_key: (!api_key.is_empty()).then(|| api_key.clone()),
                 base_url: None,
+                skip_tls_verify: None,
             },
             endpoints: vec![jeikcode_coding::provider_setup::ProviderSetupEndpoint {
                 id: endpoint_id,
@@ -2038,6 +2039,9 @@ impl ProviderPanel {
                             compat: Default::default(),
                             pricing: None,
                             supports_vision: Some(supports_vision),
+                            supports_video: None,
+                            supports_audio: None,
+                            supports_rich_media: None,
                             reasoning_model: Some(signed_thinking || reasoning_model),
                         },
                     );

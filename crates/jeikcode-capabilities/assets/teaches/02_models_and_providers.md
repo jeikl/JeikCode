@@ -76,6 +76,9 @@ extra_body = { provider = { order = ["openai"] } }
 | `thinking_budget` | Claude ≤4.6 与 Gemini 2.5 的思考 Token 预算，`0` 关闭 |
 | `thinking_enabled` | 显式思考开关 |
 | `image_input` | 允许直接输入图片，别名 `supports_vision` |
+| `video_input` | 允许直接输入视频，别名 `supports_video` |
+| `audio_input` | 允许直接输入音频，别名 `supports_audio` |
+| `rich_media_input` | 允许直接输入 PDF/文档/富媒体，别名 `supports_rich_media` |
 | `skip_tls_verify` | 跳过 TLS 证书校验 |
 | `vision_preprocessor_provider` | 顶层键，指定纯文本主模型的视觉 OCR 模型 |
 | `evaluator_provider` | 顶层键，指定 `/goal` 评估模型 |
@@ -97,5 +100,6 @@ extra_body = { provider = { order = ["openai"] } }
 | `max_tokens_field` | 覆盖 `chat-completions` 输出上限字段名，`max_tokens` 或 `max_completion_tokens` |
 | `auth_mode` | Anthropic 鉴权头格式，`x-api-key` / `bearer` / `both` / `none` |
 | `tool_schema_sanitizer` | 工具参数 Schema 方言，`default` / `gemini` / `moonshot` / `none` |
+| `full_url` | 将 `base_url` 作为完整请求 URL 原样使用，不自动补全协议路径或版本前缀（启用后无法拉取上游 `/models` 列表，需手动录入模型 ID） |
 | `extra_headers` | 附加自定义 HTTP Header |
 | `extra_body` | 合并到请求体顶层的自定义字段 |

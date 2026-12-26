@@ -24,6 +24,8 @@ pub struct ProviderSetupAccount {
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_tls_verify: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +64,12 @@ pub struct ProviderSetupModel {
     pub reasoning_model: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_rich_media: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +135,11 @@ pub fn apply_provider_setup(
                 account.api_key = Some(api_key.clone());
             }
         }
+        if let Some(skip_tls_verify) = request.account.skip_tls_verify {
+            if let Some(account) = next.provider_accounts.get_mut(requested_account_id) {
+                account.skip_tls_verify = skip_tls_verify;
+            }
+        }
     }
     let account_id = if existing_account.is_some() {
         requested_account_id.to_string()
@@ -161,7 +174,7 @@ pub fn apply_provider_setup(
             api_key: request.account.api_key.clone(),
             base_url: request.account.base_url.clone(),
             user_agent: None,
-            skip_tls_verify: false,
+            skip_tls_verify: request.account.skip_tls_verify.unwrap_or(false),
             enterprise_url: None,
             ephemeral: false,
             compat: Default::default(),
@@ -270,6 +283,9 @@ pub fn apply_provider_setup(
             thinking_enabled: model.thinking_enabled,
             thinking_budget: model.thinking_budget,
             supports_vision: model.supports_vision,
+            supports_video: model.supports_video,
+            supports_audio: model.supports_audio,
+            supports_rich_media: model.supports_rich_media,
             reasoning_model: model.reasoning_model,
             compat: Default::default(),
             pricing: None,
@@ -321,6 +337,9 @@ mod tests {
             reasoning_levels: None,
             reasoning_model: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             thinking_enabled: None,
             thinking_budget: None,
         }
@@ -335,6 +354,7 @@ mod tests {
                 protocol: Some("chat-completions".into()),
                 api_key: Some("sk-shared".into()),
                 base_url: None,
+                skip_tls_verify: None,
             },
             endpoints: vec![
                 ProviderSetupEndpoint {
@@ -386,6 +406,7 @@ mod tests {
                 protocol: None,
                 api_key: None,
                 base_url: None,
+                skip_tls_verify: None,
             },
             endpoints: Vec::new(),
             models: Vec::new(),
@@ -423,6 +444,7 @@ mod tests {
                 protocol: Some("responses".into()),
                 api_key: None,
                 base_url: None,
+                skip_tls_verify: None,
             },
             endpoints: vec![ProviderSetupEndpoint {
                 id: "legacy-responses".into(),

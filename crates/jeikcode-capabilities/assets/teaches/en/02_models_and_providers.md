@@ -76,6 +76,9 @@ extra_body = { provider = { order = ["openai"] } }
 | `thinking_budget` | Thinking token budget for Claude <= 4.6 and Gemini 2.5; `0` disables |
 | `thinking_enabled` | Explicit thinking toggle |
 | `image_input` | Enables direct image input, alias `supports_vision` |
+| `video_input` | Enables direct video input, alias `supports_video` |
+| `audio_input` | Enables direct audio input, alias `supports_audio` |
+| `rich_media_input` | Enables direct PDF/document/rich-media input, alias `supports_rich_media` |
 | `skip_tls_verify` | Skips TLS certificate verification |
 | `vision_preprocessor_provider` | Top-level key specifying an OCR model for text-only primary models |
 | `evaluator_provider` | Top-level key specifying the `/goal` evaluation model |
@@ -97,5 +100,6 @@ Place these fields under `[provider_accounts.*]`, `[provider_endpoints.*]`, or `
 | `max_tokens_field` | Overrides the `chat-completions` output-limit field: `max_tokens` or `max_completion_tokens` |
 | `auth_mode` | Anthropic auth header format: `x-api-key` / `bearer` / `both` / `none` |
 | `tool_schema_sanitizer` | Tool-schema dialect: `default` / `gemini` / `moonshot` / `none` |
+| `full_url` | Uses `base_url` verbatim as the complete request URL without appending protocol paths or version prefixes (disables upstream `/models` discovery; add model IDs manually) |
 | `extra_headers` | Adds custom HTTP headers |
 | `extra_body` | Merges custom top-level request body fields |

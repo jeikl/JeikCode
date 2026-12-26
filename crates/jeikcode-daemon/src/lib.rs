@@ -240,6 +240,12 @@ pub(crate) struct ProviderInfo {
     pub pricing: Option<jeikcode_config::config::provider::ProviderPricing>,
     /// Explicit vision flag from config (`None` = unset / protocol default opt-in false).
     pub supports_vision: Option<bool>,
+    /// 显式配置的视频输入能力（`None` = 未设置）。
+    pub supports_video: Option<bool>,
+    /// 显式配置的音频输入能力（`None` = 未设置）。
+    pub supports_audio: Option<bool>,
+    /// 显式配置的文档/富媒体输入能力（`None` = 未设置）。
+    pub supports_rich_media: Option<bool>,
     /// Explicit reasoning-model flag (`None` = unset / name heuristics).
     pub reasoning_model: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -18235,6 +18241,18 @@ pub struct ModelInfo {
     /// Explicit reasoning-model capability, when configured or inferred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_model: Option<bool>,
+    /// 显式配置的视觉输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    /// 显式配置的视频输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_video: Option<bool>,
+    /// 显式配置的音频输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
+    /// 显式配置的文档/富媒体输入能力（未设置时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_rich_media: Option<bool>,
     /// Model-level thinking-history policy; session overrides live separately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_history: Option<String>,
@@ -18296,6 +18314,10 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                     })
                     .unwrap_or_default(),
                 reasoning_model: Some(p.is_reasoning_model()),
+                supports_vision: p.supports_vision,
+                supports_video: p.supports_video,
+                supports_audio: p.supports_audio,
+                supports_rich_media: p.supports_rich_media,
                 reasoning_history: p.reasoning_history.clone(),
                 context_window: Some(p.context_window).filter(|w| *w > 0),
                 thinking_budget: p.thinking_budget,
@@ -37919,6 +37941,9 @@ mod tests {
             compat: Default::default(),
             pricing: None,
             supports_vision: Some(jeikcode_config::util::model_name_suggests_vision(model)),
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
         }
     }

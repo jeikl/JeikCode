@@ -317,11 +317,17 @@ pub struct ModelCapabilities {
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub supports_vision: Option<bool>,
+    pub supports_video: Option<bool>,
+    pub supports_audio: Option<bool>,
+    pub supports_rich_media: Option<bool>,
     pub reasoning_model: Option<bool>,
     pub reasoning_levels: Option<Vec<String>>,
     pub context_window_source: CapabilitySource,
     pub max_output_tokens_source: CapabilitySource,
     pub supports_vision_source: CapabilitySource,
+    pub supports_video_source: CapabilitySource,
+    pub supports_audio_source: CapabilitySource,
+    pub supports_rich_media_source: CapabilitySource,
     pub reasoning_model_source: CapabilitySource,
     pub reasoning_levels_source: CapabilitySource,
 }
@@ -332,11 +338,17 @@ impl Default for ModelCapabilities {
             context_window: None,
             max_output_tokens: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             reasoning_levels: None,
             context_window_source: CapabilitySource::Unknown,
             max_output_tokens_source: CapabilitySource::Unknown,
             supports_vision_source: CapabilitySource::Unknown,
+            supports_video_source: CapabilitySource::Unknown,
+            supports_audio_source: CapabilitySource::Unknown,
+            supports_rich_media_source: CapabilitySource::Unknown,
             reasoning_model_source: CapabilitySource::Unknown,
             reasoning_levels_source: CapabilitySource::Unknown,
         }
@@ -349,6 +361,12 @@ struct ModelVotes {
     output: HashMap<u32, usize>,
     image_yes: usize,
     image_no: usize,
+    video_yes: usize,
+    video_no: usize,
+    audio_yes: usize,
+    audio_no: usize,
+    rich_media_yes: usize,
+    rich_media_no: usize,
     reasoning_yes: usize,
     reasoning_no: usize,
     levels: HashMap<Vec<String>, usize>,
@@ -359,9 +377,24 @@ struct CatalogCapabilities {
     context_window: Option<u32>,
     max_output_tokens: Option<u32>,
     supports_vision: Option<bool>,
+    supports_video: Option<bool>,
+    supports_audio: Option<bool>,
+    supports_rich_media: Option<bool>,
     reasoning_model: Option<bool>,
     reasoning_levels: Option<Vec<String>>,
     release_date: Option<String>,
+}
+
+fn input_has_modality(input: &[String], expected: &str) -> bool {
+    input.iter().any(|kind| kind.eq_ignore_ascii_case(expected))
+}
+
+fn input_has_rich_media(input: &[String]) -> bool {
+    input.iter().any(|kind| {
+        kind.eq_ignore_ascii_case("pdf")
+            || kind.eq_ignore_ascii_case("document")
+            || kind.eq_ignore_ascii_case("file")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -467,11 +500,25 @@ impl CapabilityIndex {
                 }
                 if let Some(modalities) = model.modalities.as_ref() {
                     if let Some(input) = modalities.input.as_ref() {
-                        let images = input.iter().any(|kind| kind.eq_ignore_ascii_case("image"));
-                        if images {
+                        if input_has_modality(input, "image") {
                             vote.image_yes += 1;
                         } else {
                             vote.image_no += 1;
+                        }
+                        if input_has_modality(input, "video") {
+                            vote.video_yes += 1;
+                        } else {
+                            vote.video_no += 1;
+                        }
+                        if input_has_modality(input, "audio") {
+                            vote.audio_yes += 1;
+                        } else {
+                            vote.audio_no += 1;
+                        }
+                        if input_has_rich_media(input) {
+                            vote.rich_media_yes += 1;
+                        } else {
+                            vote.rich_media_no += 1;
                         }
                     }
                 }
@@ -511,6 +558,9 @@ impl CapabilityIndex {
                     context_window: most_common_number(&vote.context),
                     max_output_tokens: most_common_number(&vote.output),
                     supports_vision: majority(vote.image_yes, vote.image_no),
+                    supports_video: majority(vote.video_yes, vote.video_no),
+                    supports_audio: majority(vote.audio_yes, vote.audio_no),
+                    supports_rich_media: majority(vote.rich_media_yes, vote.rich_media_no),
                     reasoning_model,
                     reasoning_levels,
                     release_date: dates.get(&key).cloned(),
@@ -698,11 +748,31 @@ fn resolve_with_index(
     }
 
     if let Some(input) = vendor.and_then(|model| model.input_modalities.as_ref()) {
-        result.supports_vision = Some(input.iter().any(|kind| kind == "image"));
+        result.supports_vision = Some(input_has_modality(input, "image"));
         result.supports_vision_source = CapabilitySource::VendorList;
-    } else if let Some(images) = catalog.and_then(|model| model.supports_vision) {
-        result.supports_vision = Some(images);
-        result.supports_vision_source = CapabilitySource::ModelsDev;
+        result.supports_video = Some(input_has_modality(input, "video"));
+        result.supports_video_source = CapabilitySource::VendorList;
+        result.supports_audio = Some(input_has_modality(input, "audio"));
+        result.supports_audio_source = CapabilitySource::VendorList;
+        result.supports_rich_media = Some(input_has_rich_media(input));
+        result.supports_rich_media_source = CapabilitySource::VendorList;
+    } else {
+        if let Some(images) = catalog.and_then(|model| model.supports_vision) {
+            result.supports_vision = Some(images);
+            result.supports_vision_source = CapabilitySource::ModelsDev;
+        }
+        if let Some(video) = catalog.and_then(|model| model.supports_video) {
+            result.supports_video = Some(video);
+            result.supports_video_source = CapabilitySource::ModelsDev;
+        }
+        if let Some(audio) = catalog.and_then(|model| model.supports_audio) {
+            result.supports_audio = Some(audio);
+            result.supports_audio_source = CapabilitySource::ModelsDev;
+        }
+        if let Some(rich_media) = catalog.and_then(|model| model.supports_rich_media) {
+            result.supports_rich_media = Some(rich_media);
+            result.supports_rich_media_source = CapabilitySource::ModelsDev;
+        }
     }
 
     if let Some(reasoning) = vendor.and_then(|model| model.reasoning_model) {
@@ -939,6 +1009,45 @@ mod tests {
             CapabilitySource::VendorList
         );
         assert_eq!(result.supports_vision_source, CapabilitySource::VendorList);
+        assert_eq!(result.supports_video, Some(false));
+        assert_eq!(result.supports_audio, Some(false));
+        assert_eq!(result.supports_rich_media, Some(false));
+    }
+
+    #[test]
+    fn capability_resolution_tracks_video_audio_and_rich_media_modalities() {
+        let catalog: Catalog = serde_json::from_str(
+            r#"{
+                "a":{"id":"a","models":{"omni":{"id":"omni","modalities":{"input":["text","image","video","audio","pdf"]}}}},
+                "b":{"id":"b","models":{"omni":{"id":"omni","modalities":{"input":["text","image","video","audio","document"]}}}},
+                "c":{"id":"c","models":{"omni":{"id":"omni","modalities":{"input":["text","image"]}}}}
+            }"#,
+        )
+        .unwrap();
+        let index = CapabilityIndex::build(&catalog);
+        let from_catalog = resolve_with_index(&index, "omni", None);
+        assert_eq!(from_catalog.supports_vision, Some(true));
+        assert_eq!(from_catalog.supports_video, Some(true));
+        assert_eq!(from_catalog.supports_audio, Some(true));
+        assert_eq!(from_catalog.supports_rich_media, Some(true));
+        assert_eq!(
+            from_catalog.supports_rich_media_source,
+            CapabilitySource::ModelsDev
+        );
+
+        let vendor = UpstreamModel {
+            id: "omni".into(),
+            input_modalities: Some(vec!["text".into(), "file".into()]),
+            ..Default::default()
+        };
+        let from_vendor = resolve_with_index(&index, "omni", Some(&vendor));
+        assert_eq!(from_vendor.supports_video, Some(false));
+        assert_eq!(from_vendor.supports_audio, Some(false));
+        assert_eq!(from_vendor.supports_rich_media, Some(true));
+        assert_eq!(
+            from_vendor.supports_rich_media_source,
+            CapabilitySource::VendorList
+        );
     }
 
     #[test]

@@ -136,6 +136,9 @@ export class MockProviderStore {
       provider_type: provider.type,
       account: provider.account,
       supports_vision: provider.supports_vision,
+      supports_video: provider.supports_video,
+      supports_audio: provider.supports_audio,
+      supports_rich_media: provider.supports_rich_media,
       context_window: provider.context_window,
       max_tokens: provider.max_tokens,
       effort_applicable: provider.reasoning_model === true,
@@ -154,6 +157,9 @@ export class MockProviderStore {
       : account?.default_endpoint
         ? this.endpoint(account.default_endpoint)
         : undefined;
+    if (endpoint?.full_url) {
+      throw new Error('cannot fetch model list for a full-URL endpoint; add model IDs manually');
+    }
     const protocol = normalizeProviderType(endpoint?.protocol ?? body.protocol ?? account?.protocol ?? account?.type);
     const baseUrl = endpoint?.base_url ?? body.base_url ?? account?.base_url ?? '';
     const common: UpstreamModel[] = [
@@ -220,6 +226,7 @@ export class MockProviderStore {
         protocol: request.account.protocol ?? 'chat-completions',
         has_api_key: Boolean(request.account.api_key),
         base_url: request.account.base_url,
+        skip_tls_verify: Boolean(request.account.skip_tls_verify),
       });
     } else if (request.account.protocol) {
       existing.protocol = request.account.protocol;
@@ -228,6 +235,7 @@ export class MockProviderStore {
     const account = this.account(accountId);
     if (request.account.api_key) account.has_api_key = true;
     if (request.account.base_url) account.base_url = request.account.base_url;
+    if (request.account.skip_tls_verify !== undefined) account.skip_tls_verify = request.account.skip_tls_verify;
 
     const endpointIds: string[] = [];
     const endpointMap = new Map<string, string>();
@@ -253,6 +261,9 @@ export class MockProviderStore {
         context_window: model.context_window,
         max_tokens: model.max_tokens,
         supports_vision: model.supports_vision,
+        supports_video: model.supports_video,
+        supports_audio: model.supports_audio,
+        supports_rich_media: model.supports_rich_media,
         reasoning_model: model.reasoning_model,
         reasoning_effort: model.reasoning_effort,
         reasoning_levels: model.reasoning_levels,
@@ -384,6 +395,9 @@ export class MockProviderStore {
       context_window: body.context_window ?? 128000,
       max_tokens: body.max_tokens ?? undefined,
       supports_vision: body.supports_vision,
+      supports_video: body.supports_video,
+      supports_audio: body.supports_audio,
+      supports_rich_media: body.supports_rich_media,
       reasoning_model: body.reasoning_model,
       reasoning_effort: body.reasoning_effort,
       reasoning_levels: body.reasoning_levels,
@@ -432,8 +446,13 @@ export class MockProviderStore {
     if (body.base_url !== undefined) provider.base_url = body.base_url;
     if (body.context_window !== undefined) provider.context_window = body.context_window;
     if (body.max_tokens !== undefined) provider.max_tokens = body.max_tokens ?? undefined;
+    if (body.clear_supports_vision) provider.supports_vision = undefined;
+    if (body.clear_supports_video) provider.supports_video = undefined;
+    if (body.clear_supports_audio) provider.supports_audio = undefined;
+    if (body.clear_supports_rich_media) provider.supports_rich_media = undefined;
     for (const key of [
-      'supports_vision', 'reasoning_model', 'reasoning_effort', 'reasoning_levels',
+      'supports_vision', 'supports_video', 'supports_audio', 'supports_rich_media',
+      'reasoning_model', 'reasoning_effort', 'reasoning_levels',
       'reasoning_history', 'thinking_enabled', 'thinking_type', 'thinking_budget',
     ] as const) {
       if (body[key] !== undefined) provider[key] = body[key] as never;

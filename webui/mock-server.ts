@@ -3220,11 +3220,17 @@ export function mockApiPlugin(): Plugin {
               context_window: contextWindow,
               max_output_tokens: maxOutputTokens,
               supports_vision: isKnown ? (isDeepSeek || isGemini || isClaude || isGpt41 || isGpt4o) : null,
+              supports_video: isKnown ? isGemini : null,
+              supports_audio: isKnown ? (isGemini || isDeepSeek) : null,
+              supports_rich_media: isKnown ? (isGemini || isClaude) : null,
               reasoning_model: isKnown ? hasReasoning : null,
               reasoning_levels: recommendedLevels,
               context_window_source: contextWindow !== null ? 'vendor_list' : 'unknown',
               max_output_tokens_source: maxOutputTokens !== null ? 'vendor_list' : 'unknown',
               supports_vision_source: isKnown ? 'vendor_list' : 'unknown',
+              supports_video_source: isKnown ? 'vendor_list' : 'unknown',
+              supports_audio_source: isKnown ? 'vendor_list' : 'unknown',
+              supports_rich_media_source: isKnown ? 'vendor_list' : 'unknown',
               reasoning_model_source: hasReasoning ? 'vendor_list' : 'unknown',
               reasoning_levels_source: recommendedLevels ? 'vendor_list' : 'unknown',
             });
@@ -3237,8 +3243,12 @@ export function mockApiPlugin(): Plugin {
               sendJson({ ok: true, latency_ms: 128 });
               return;
             }
-            const entries = mockProviderStore.upstreamModels(body);
-            sendJson({ entries });
+            try {
+              const entries = mockProviderStore.upstreamModels(body);
+              sendJson({ entries });
+            } catch (error: any) {
+              sendJson({ error: error?.message || String(error) }, 400);
+            }
           });
           return;
         }

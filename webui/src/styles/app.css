@@ -15163,6 +15163,66 @@ html[data-keyboard-open] .chat-landing {
   border-bottom: 0;
 }
 
+/* 模型输入模态能力切换网格：复用既有 11 语言文案与统一图标，紧凑呈现 4 项可选输入能力 */
+.provider-form-modality-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--app-input-border) 42%, transparent);
+}
+
+.provider-form-modality-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--app-input-border) 88%, transparent);
+  background: color-mix(in srgb, var(--app-input-background) 80%, transparent);
+  color: color-mix(in srgb, var(--app-primary-foreground) 68%, transparent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.provider-form-modality-chip:hover {
+  border-color: color-mix(in srgb, var(--app-primary-foreground) 24%, transparent);
+  color: var(--app-primary-foreground);
+}
+
+.provider-form-modality-chip.is-active {
+  border-color: color-mix(in srgb, var(--app-brand) 52%, transparent);
+  background: color-mix(in srgb, var(--app-brand) 12%, var(--app-input-background));
+  color: var(--app-primary-foreground);
+}
+
+:root[data-theme='light'] .provider-form-modality-chip {
+  background: #ffffff;
+  border-color: #cbd5e1;
+}
+
+:root[data-theme='light'] .provider-form-modality-chip.is-active {
+  background: #eff6ff;
+  border-color: #60a5fa;
+  color: #0f172a;
+}
+
+.provider-form-modality-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 520px) {
+  .provider-form-modality-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* 思考模型参数子卡片：清晰嵌套在开关下方，右侧控件左缘与外层完全对齐 */
 .provider-form-reasoning-panel {
   margin: 0 16px 12px;

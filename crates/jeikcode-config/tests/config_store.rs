@@ -24,6 +24,9 @@ fn provider(model: &str) -> ProviderConfig {
         capable_model: None,
         pricing: None,
         supports_vision: None,
+        supports_video: None,
+        supports_audio: None,
+        supports_rich_media: None,
         reasoning_model: None,
         compat: Default::default(),
     }

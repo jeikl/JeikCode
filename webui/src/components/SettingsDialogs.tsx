@@ -450,9 +450,19 @@ function AccountFormDialog({
     const descriptor = catalog.providers.find((entry) => entry.id === nextProvider);
     if (descriptor) {
       if (!isEdit) {
-        setBaseUrlRows((rows) => rows.map((row, index) => index === 0
-          ? { ...row, protocol: descriptor.default_protocol, value: descriptor.default_base_url ?? '' }
-          : row));
+        if (descriptor.default_endpoints && descriptor.default_endpoints.length > 0) {
+          setBaseUrlRows(descriptor.default_endpoints.map((ep) => ({
+            key: `base-url-${baseUrlRowSeq.current++}`,
+            endpointId: '',
+            protocol: ep.protocol,
+            value: ep.base_url,
+            fullUrl: false,
+          })));
+        } else {
+          setBaseUrlRows((rows) => rows.map((row, index) => index === 0
+            ? { ...row, protocol: descriptor.default_protocol, value: descriptor.default_base_url ?? '', fullUrl: false }
+            : row));
+        }
       }
     }
   };
@@ -578,6 +588,7 @@ function AccountFormDialog({
             protocol: primaryProtocol,
             api_key: apiKey.trim() || undefined,
             base_url: primaryBaseUrl || undefined,
+            skip_tls_verify: skipTls,
           },
           endpoints: normalizedRows.map((row, index) => ({
             id: index === 0 ? `${trimmedId}-default` : `${trimmedId}-endpoint-${index + 1}`,
@@ -1756,6 +1767,9 @@ function ProviderFormDialog({
     contextWindow: number | '';
     maxTokens: number | '';
     supportsVision: boolean;
+    supportsVideo: boolean;
+    supportsAudio: boolean;
+    supportsRichMedia: boolean;
     reasoningModel: boolean;
     reasoningEffort: string;
     useFullReasoningLevels: boolean;
@@ -1768,6 +1782,9 @@ function ProviderFormDialog({
       contextWindow: boolean;
       maxTokens: boolean;
       supportsVision: boolean;
+      supportsVideo: boolean;
+      supportsAudio: boolean;
+      supportsRichMedia: boolean;
       reasoningModel: boolean;
       reasoningHistory: boolean;
     };
@@ -1787,6 +1804,15 @@ function ProviderFormDialog({
     supportsVision: source
       ? Boolean(source.supports_vision)
       : Boolean(candidate?.input_modalities?.some((m) => m.toLowerCase() === 'image')),
+    supportsVideo: source
+      ? Boolean(source.supports_video)
+      : Boolean(candidate?.input_modalities?.some((m) => m.toLowerCase() === 'video')),
+    supportsAudio: source
+      ? Boolean(source.supports_audio)
+      : Boolean(candidate?.input_modalities?.some((m) => m.toLowerCase() === 'audio')),
+    supportsRichMedia: source
+      ? Boolean(source.supports_rich_media)
+      : Boolean(candidate?.input_modalities?.some((m) => ['pdf', 'document', 'file'].includes(m.toLowerCase()))),
     reasoningModel: source ? Boolean(source.reasoning_model) : Boolean(candidate?.reasoning_model),
     reasoningEffort: source?.reasoning_effort ?? '',
     useFullReasoningLevels: false,
@@ -1799,6 +1825,9 @@ function ProviderFormDialog({
       contextWindow: false,
       maxTokens: false,
       supportsVision: false,
+      supportsVideo: false,
+      supportsAudio: false,
+      supportsRichMedia: false,
       reasoningModel: false,
       reasoningHistory: false,
     },
@@ -1862,6 +1891,9 @@ function ProviderFormDialog({
   const setContextWindow = (value: number | '') => updateDraft({ contextWindow: value });
   const setMaxTokens = (value: number | '') => updateDraft({ maxTokens: value });
   const setSupportsVision = (value: boolean) => updateDraft({ supportsVision: value });
+  const setSupportsVideo = (value: boolean) => updateDraft({ supportsVideo: value });
+  const setSupportsAudio = (value: boolean) => updateDraft({ supportsAudio: value });
+  const setSupportsRichMedia = (value: boolean) => updateDraft({ supportsRichMedia: value });
   const setReasoningModel = (value: boolean) => updateDraft({ reasoningModel: value });
   const setReasoningEffort = (value: string) => updateDraft({ reasoningEffort: value });
   const setUseFullReasoningLevels = (value: boolean) => updateDraft({ useFullReasoningLevels: value });
@@ -2060,6 +2092,15 @@ function ProviderFormDialog({
       if (force || !current.touched.supportsVision) {
         if (next.supports_vision !== null) patch.supportsVision = next.supports_vision;
       }
+      if (force || !current.touched.supportsVideo) {
+        if (next.supports_video !== null) patch.supportsVideo = next.supports_video;
+      }
+      if (force || !current.touched.supportsAudio) {
+        if (next.supports_audio !== null) patch.supportsAudio = next.supports_audio;
+      }
+      if (force || !current.touched.supportsRichMedia) {
+        if (next.supports_rich_media !== null) patch.supportsRichMedia = next.supports_rich_media;
+      }
       if (force || !current.touched.reasoningModel) {
         if (next.reasoning_model !== null) patch.reasoningModel = next.reasoning_model;
       }
@@ -2072,6 +2113,9 @@ function ProviderFormDialog({
         contextWindow: next.context_window !== null,
         maxTokens: next.max_output_tokens !== null,
         supportsVision: next.supports_vision !== null,
+        supportsVideo: next.supports_video !== null,
+        supportsAudio: next.supports_audio !== null,
+        supportsRichMedia: next.supports_rich_media !== null,
         reasoningModel: next.reasoning_model !== null,
       } : current.touched;
       return { ...previous, [tagKey]: { ...current, ...patch, touched } };
@@ -2284,6 +2328,15 @@ function ProviderFormDialog({
         const finalSupportsVision = !tag.selectionName && !tagDraft.touched.supportsVision && recommended?.supports_vision != null
           ? recommended.supports_vision
           : tagDraft.supportsVision;
+        const finalSupportsVideo = !tag.selectionName && !tagDraft.touched.supportsVideo && recommended?.supports_video != null
+          ? recommended.supports_video
+          : tagDraft.supportsVideo;
+        const finalSupportsAudio = !tag.selectionName && !tagDraft.touched.supportsAudio && recommended?.supports_audio != null
+          ? recommended.supports_audio
+          : tagDraft.supportsAudio;
+        const finalSupportsRichMedia = !tag.selectionName && !tagDraft.touched.supportsRichMedia && recommended?.supports_rich_media != null
+          ? recommended.supports_rich_media
+          : tagDraft.supportsRichMedia;
         const finalReasoningModel = !tag.selectionName && !tagDraft.touched.reasoningModel && recommended?.reasoning_model != null
           ? recommended.reasoning_model
           : tagDraft.reasoningModel;
@@ -2292,6 +2345,9 @@ function ProviderFormDialog({
         const recommendedLevels = cleanReasoningLevels(recommended?.reasoning_levels);
         const advanced = {
           supports_vision: finalSupportsVision,
+          supports_video: finalSupportsVideo,
+          supports_audio: finalSupportsAudio,
+          supports_rich_media: finalSupportsRichMedia,
           reasoning_model: finalReasoningModel,
           reasoning_effort: finalReasoningModel && tagDraft.reasoningEffort ? tagDraft.reasoningEffort : null,
           reasoning_levels: finalReasoningModel
@@ -2352,6 +2408,9 @@ function ProviderFormDialog({
             context_window: contextWindow,
             max_tokens: maxTokensValue ?? undefined,
             supports_vision: advanced.supports_vision,
+            supports_video: advanced.supports_video,
+            supports_audio: advanced.supports_audio,
+            supports_rich_media: advanced.supports_rich_media,
             reasoning_model: advanced.reasoning_model,
             reasoning_effort: advanced.reasoning_effort ?? undefined,
             reasoning_levels: advanced.reasoning_levels ?? undefined,
@@ -2413,6 +2472,9 @@ function ProviderFormDialog({
       capabilities.context_window != null
       || capabilities.max_output_tokens != null
       || capabilities.supports_vision != null
+      || capabilities.supports_video != null
+      || capabilities.supports_audio != null
+      || capabilities.supports_rich_media != null
       || capabilities.reasoning_model != null
     ),
   );
@@ -2852,22 +2914,56 @@ function ProviderFormDialog({
                 </span>
               </label>
 
-              <label class="provider-form-toggle-row">
-                <span class="provider-form-field-label">{t('settings.supportsVision')}</span>
-                <span class="ds-switch">
-                  <input
-                    type="checkbox"
-                    class="ds-switch-input"
-                    aria-label={t('settings.supportsVision')}
-                    checked={draft.supportsVision}
-                    onChange={(event) => {
-                      markTouched('supportsVision');
-                      setSupportsVision((event.target as HTMLInputElement).checked);
-                    }}
-                  />
-                  <span class="ds-switch-track" aria-hidden="true"><span class="ds-switch-thumb" /></span>
-                </span>
-              </label>
+              <div class="provider-form-modality-grid">
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsVision ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsVision}
+                  onClick={() => {
+                    markTouched('supportsVision');
+                    setSupportsVision(!draft.supportsVision);
+                  }}
+                >
+                  <ImageCapabilityIcon size={14} />
+                  <span>{t('settings.supportsVision')}</span>
+                </button>
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsVideo ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsVideo}
+                  onClick={() => {
+                    markTouched('supportsVideo');
+                    setSupportsVideo(!draft.supportsVideo);
+                  }}
+                >
+                  <VideoCapabilityIcon size={14} />
+                  <span>{t('settings.supportsVideo')}</span>
+                </button>
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsAudio ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsAudio}
+                  onClick={() => {
+                    markTouched('supportsAudio');
+                    setSupportsAudio(!draft.supportsAudio);
+                  }}
+                >
+                  <AudioCapabilityIcon size={14} />
+                  <span>{t('settings.supportsAudio')}</span>
+                </button>
+                <button
+                  type="button"
+                  class={`provider-form-modality-chip${draft.supportsRichMedia ? ' is-active' : ''}`}
+                  aria-pressed={draft.supportsRichMedia}
+                  onClick={() => {
+                    markTouched('supportsRichMedia');
+                    setSupportsRichMedia(!draft.supportsRichMedia);
+                  }}
+                >
+                  <RichMediaCapabilityIcon size={14} />
+                  <span>{t('settings.supportsRichMedia')}</span>
+                </button>
+              </div>
 
               <label class="provider-form-toggle-row">
                 <span class="provider-form-field-label">{t('settings.reasoningModel')}</span>

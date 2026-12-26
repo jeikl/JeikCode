@@ -8,6 +8,14 @@
 use super::provider_preset::{AuthKind, ModelSource, ProviderType};
 use std::sync::{OnceLock, RwLock};
 
+/// Compiled default endpoint definition for a built-in provider integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ProviderDefaultEndpoint {
+    #[serde(serialize_with = "serialize_default_protocol")]
+    pub protocol: ProviderType,
+    pub base_url: &'static str,
+}
+
 /// Compiled metadata for one provider integration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ProviderDescriptor {
@@ -16,9 +24,15 @@ pub struct ProviderDescriptor {
     #[serde(serialize_with = "serialize_default_protocol")]
     pub default_protocol: ProviderType,
     pub default_base_url: Option<&'static str>,
+    #[serde(skip_serializing_if = "is_empty_endpoints")]
+    pub default_endpoints: &'static [ProviderDefaultEndpoint],
     pub auth_kind: AuthKind,
     pub api_key_env: Option<&'static str>,
     pub model_source: ModelSource,
+}
+
+fn is_empty_endpoints(endpoints: &[ProviderDefaultEndpoint]) -> bool {
+    endpoints.is_empty()
 }
 
 fn serialize_default_protocol<S>(protocol: &ProviderType, serializer: S) -> Result<S::Ok, S::Error>
@@ -42,6 +56,7 @@ pub const CUSTOM_PROVIDER: ProviderDescriptor = ProviderDescriptor {
     display_name: "Custom provider",
     default_protocol: ProviderType::OpenAi,
     default_base_url: None,
+    default_endpoints: &[],
     auth_kind: AuthKind::ApiKey,
     api_key_env: None,
     model_source: ModelSource::Manual,
@@ -152,10 +167,43 @@ mod tests {
     fn catalog_serializes_standard_protocol_ids() {
         let value = serde_json::to_value(CUSTOM_PROVIDER).unwrap();
         assert_eq!(value["default_protocol"], "chat-completions");
+        assert!(value.get("default_endpoints").is_none());
 
         for protocol in PROTOCOLS {
             assert_eq!(resolve_protocol(protocol.id), Some(protocol));
             assert_eq!(protocol.provider_type.config_protocol(), protocol.id);
         }
+    }
+
+    #[test]
+    fn catalog_serializes_multi_endpoint_defaults() {
+        const ENDPOINTS: &[ProviderDefaultEndpoint] = &[
+            ProviderDefaultEndpoint {
+                protocol: ProviderType::OpenAi,
+                base_url: "https://api.example.com/v1",
+            },
+            ProviderDefaultEndpoint {
+                protocol: ProviderType::Responses,
+                base_url: "https://api.example.com/v1",
+            },
+        ];
+        let descriptor = ProviderDescriptor {
+            id: "multi-test",
+            display_name: "Multi Test",
+            default_protocol: ProviderType::OpenAi,
+            default_base_url: Some("https://api.example.com/v1"),
+            default_endpoints: ENDPOINTS,
+            auth_kind: AuthKind::ApiKey,
+            api_key_env: None,
+            model_source: ModelSource::Manual,
+        };
+        let value = serde_json::to_value(descriptor).unwrap();
+        assert_eq!(
+            value["default_endpoints"],
+            serde_json::json!([
+                { "protocol": "chat-completions", "base_url": "https://api.example.com/v1" },
+                { "protocol": "responses", "base_url": "https://api.example.com/v1" },
+            ])
+        );
     }
 }

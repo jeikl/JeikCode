@@ -248,6 +248,9 @@ pub(crate) fn provider_info(
         ephemeral: p.ephemeral,
         pricing: p.pricing,
         supports_vision: p.supports_vision,
+        supports_video: p.supports_video,
+        supports_audio: p.supports_audio,
+        supports_rich_media: p.supports_rich_media,
         reasoning_model: p.reasoning_model,
         account: None,
         provider_id: None,
@@ -2630,6 +2633,9 @@ mod tests {
             compat: Default::default(),
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
         }
     }

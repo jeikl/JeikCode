@@ -52,6 +52,12 @@ pub(crate) struct CreateProviderRequest {
     pub pricing: Option<ProviderPricing>,
     /// Whether the model accepts image inputs. Omitted → protocol default (opt-in false).
     pub supports_vision: Option<bool>,
+    /// 该模型是否支持视频输入。
+    pub supports_video: Option<bool>,
+    /// 该模型是否支持音频输入。
+    pub supports_audio: Option<bool>,
+    /// 该模型是否支持文档/富媒体输入。
+    pub supports_rich_media: Option<bool>,
     /// Whether the model is a reasoning model.
     pub reasoning_model: Option<bool>,
     #[serde(default)]
@@ -115,6 +121,18 @@ pub(crate) struct PatchProviderRequest {
     pub supports_vision: Option<Option<bool>>,
     #[serde(default)]
     pub clear_supports_vision: bool,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub supports_video: Option<Option<bool>>,
+    #[serde(default)]
+    pub clear_supports_video: bool,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub supports_audio: Option<Option<bool>>,
+    #[serde(default)]
+    pub clear_supports_audio: bool,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub supports_rich_media: Option<Option<bool>>,
+    #[serde(default)]
+    pub clear_supports_rich_media: bool,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub reasoning_model: Option<Option<bool>>,
     #[serde(default)]
@@ -634,6 +652,9 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                 compat: Default::default(),
                 pricing: req.pricing.clone(),
                 supports_vision: req.supports_vision,
+                supports_video: req.supports_video,
+                supports_audio: req.supports_audio,
+                supports_rich_media: req.supports_rich_media,
                 reasoning_model: req.reasoning_model,
             };
             if let Some(endpoint_id) = &req.endpoint {
@@ -718,6 +739,9 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         compat: Default::default(),
         pricing: req.pricing,
         supports_vision: req.supports_vision,
+        supports_video: req.supports_video,
+        supports_audio: req.supports_audio,
+        supports_rich_media: req.supports_rich_media,
         reasoning_model: req.reasoning_model,
     };
 
@@ -951,6 +975,21 @@ pub(crate) async fn patch_provider(
             } else if let Some(value) = req.supports_vision {
                 existing.supports_vision = value;
             }
+            if req.clear_supports_video {
+                existing.supports_video = None;
+            } else if let Some(value) = req.supports_video {
+                existing.supports_video = value;
+            }
+            if req.clear_supports_audio {
+                existing.supports_audio = None;
+            } else if let Some(value) = req.supports_audio {
+                existing.supports_audio = value;
+            }
+            if req.clear_supports_rich_media {
+                existing.supports_rich_media = None;
+            } else if let Some(value) = req.supports_rich_media {
+                existing.supports_rich_media = value;
+            }
             if req.clear_reasoning_model {
                 existing.reasoning_model = None;
             } else if let Some(value) = req.reasoning_model {
@@ -1052,6 +1091,21 @@ pub(crate) async fn patch_provider(
                 existing_model.supports_vision = None;
             } else if let Some(value) = req.supports_vision {
                 existing_model.supports_vision = value;
+            }
+            if req.clear_supports_video {
+                existing_model.supports_video = None;
+            } else if let Some(value) = req.supports_video {
+                existing_model.supports_video = value;
+            }
+            if req.clear_supports_audio {
+                existing_model.supports_audio = None;
+            } else if let Some(value) = req.supports_audio {
+                existing_model.supports_audio = value;
+            }
+            if req.clear_supports_rich_media {
+                existing_model.supports_rich_media = None;
+            } else if let Some(value) = req.supports_rich_media {
+                existing_model.supports_rich_media = value;
             }
             if req.clear_reasoning_model {
                 existing_model.reasoning_model = None;
@@ -1270,6 +1324,9 @@ pub(crate) async fn patch_provider(
             ephemeral: acc.ephemeral,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             account: Some(final_name.clone()),
             provider_id: Some(acc.provider.clone()),
@@ -2210,6 +2267,7 @@ struct UpstreamResolve {
     api_key: String,
     skip_tls_verify: bool,
     custom_base_url: bool,
+    full_url: bool,
     provider_id: String,
     endpoint_id: Option<String>,
 }
@@ -2354,7 +2412,7 @@ fn resolve_upstream_request_with_config(
         .map(str::to_string);
     let caller_supplied_key = caller_key.is_some();
 
-    let mut saved_endpoint: Option<(String, String, String, bool, String)> = None;
+    let mut saved_endpoint: Option<(String, String, String, bool, String, bool)> = None;
     if let Some(endpoint_id) = req.endpoint.as_deref() {
         let config =
             config.ok_or_else(|| "endpoint resolution requires a loaded config".to_string())?;
@@ -2384,6 +2442,7 @@ fn resolve_upstream_request_with_config(
             resolved.base_url.unwrap_or_default(),
             resolved.skip_tls_verify,
             endpoint_id.to_string(),
+            resolved.compat.full_url.unwrap_or(false),
         ));
     } else if let Some(account_id) = req
         .account
@@ -2407,6 +2466,7 @@ fn resolve_upstream_request_with_config(
                     resolved.base_url.unwrap_or_default(),
                     resolved.skip_tls_verify,
                     resolved.id.unwrap_or_default(),
+                    resolved.compat.full_url.unwrap_or(false),
                 ));
                 let _ = provider_id;
             }
@@ -2422,7 +2482,7 @@ fn resolve_upstream_request_with_config(
 
     let mut protocol = req.protocol.trim().to_string();
     let mut base_url = caller_base_url.clone();
-    if let Some((_, saved_protocol, saved_base_url, _, _)) = &saved_endpoint {
+    if let Some((_, saved_protocol, saved_base_url, _, _, _)) = &saved_endpoint {
         if !saved_protocol.is_empty() {
             protocol = saved_protocol.clone();
         }
@@ -2440,7 +2500,7 @@ fn resolve_upstream_request_with_config(
 
     let saved_base_url = saved_endpoint
         .as_ref()
-        .map(|(_, _, base_url, _, _)| base_url.clone())
+        .map(|(_, _, base_url, _, _, _)| base_url.clone())
         .or_else(|| {
             selected_provider
                 .as_ref()
@@ -2453,7 +2513,7 @@ fn resolve_upstream_request_with_config(
 
     let mut api_key = caller_key.unwrap_or_default();
     if api_key.is_empty() && !custom_base_url {
-        if let Some((account_id, _, _, _, _)) = &saved_endpoint {
+        if let Some((account_id, _, _, _, _, _)) = &saved_endpoint {
             api_key = config
                 .and_then(|config| config.resolve_account_api_key(account_id))
                 .unwrap_or_default();
@@ -2467,7 +2527,7 @@ fn resolve_upstream_request_with_config(
     if custom_base_url && !caller_supplied_key {
         let has_saved_key = saved_endpoint
             .as_ref()
-            .is_some_and(|(account_id, _, _, _, _)| {
+            .is_some_and(|(account_id, _, _, _, _, _)| {
                 config
                     .and_then(|config| config.resolve_account_api_key(account_id))
                     .is_some_and(|key| !key.trim().is_empty())
@@ -2489,7 +2549,7 @@ fn resolve_upstream_request_with_config(
     if !custom_base_url {
         skip_tls_verify |= saved_endpoint
             .as_ref()
-            .map(|(_, _, _, skip_tls_verify, _)| *skip_tls_verify)
+            .map(|(_, _, _, skip_tls_verify, _, _)| *skip_tls_verify)
             .unwrap_or_else(|| {
                 selected_provider
                     .as_ref()
@@ -2504,8 +2564,20 @@ fn resolve_upstream_request_with_config(
     }
     provider_preset::validate_supported_protocol(&protocol).map_err(str::to_string)?;
 
+    let saved_full_url = if custom_base_url {
+        false
+    } else {
+        saved_endpoint
+            .as_ref()
+            .map(|(_, _, _, _, _, full_url)| *full_url)
+            .unwrap_or_else(|| {
+                selected_provider
+                    .as_ref()
+                    .is_some_and(|provider| provider.compat.full_url.unwrap_or(false))
+            })
+    };
     let (provider_id, endpoint_id) =
-        if let Some((account_id, _, _, _, endpoint_id)) = saved_endpoint {
+        if let Some((account_id, _, _, _, endpoint_id, _)) = saved_endpoint {
             let provider_id = config
                 .and_then(|config| {
                     config
@@ -2529,6 +2601,7 @@ fn resolve_upstream_request_with_config(
         api_key,
         skip_tls_verify,
         custom_base_url,
+        full_url: saved_full_url,
         provider_id,
         endpoint_id,
     })
@@ -2594,6 +2667,13 @@ pub(crate) async fn list_upstream_models(
             }))
             .into_response(),
         };
+    }
+    if !req.probe && resolved.full_url {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "cannot fetch model list for a full-URL endpoint; add model IDs manually",
+        )
+        .into_response();
     }
     match fetch_upstream_models_with_policy(
         &resolved.protocol,
@@ -2742,6 +2822,9 @@ fn build_probe_runtime_config(
     runtime.provider_id = resolved.provider_id.clone();
     runtime.endpoint_id = resolved.endpoint_id.clone();
     if !resolved.custom_base_url {
+        if resolved.full_url {
+            runtime.compat.full_url = Some(true);
+        }
         if let Some(ep_id) = resolved.endpoint_id.as_deref() {
             if let Some(ep) = config.provider_endpoints.get(ep_id) {
                 if ep.compat.full_url.is_some() {
@@ -3202,6 +3285,7 @@ mod upstream_tests {
             api_key: "sk-probe".into(),
             skip_tls_verify: false,
             custom_base_url: false,
+            full_url: false,
             provider_id: "custom".into(),
             endpoint_id: None,
         };
@@ -3377,6 +3461,9 @@ mod upstream_tests {
                     compat: Default::default(),
                     pricing: None,
                     supports_vision: None,
+                    supports_video: None,
+                    supports_audio: None,
+                    supports_rich_media: None,
                     reasoning_model: None,
                 },
             );
@@ -3519,6 +3606,7 @@ mod upstream_tests {
             api_key: String::new(),
             skip_tls_verify: false,
             custom_base_url: false,
+            full_url: false,
             provider_id: "custom".into(),
             endpoint_id: None,
         };
@@ -3626,6 +3714,9 @@ mod tests {
             compat,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
         }
     }
@@ -3719,6 +3810,9 @@ mod tests {
                     compat: Default::default(),
                     pricing: None,
                     supports_vision: Some(true),
+                    supports_video: None,
+                    supports_audio: None,
+                    supports_rich_media: None,
                     reasoning_model: Some(true),
                 },
             );
@@ -3758,6 +3852,12 @@ mod tests {
             clear_pricing: false,
             supports_vision: Some(Some(true)),
             clear_supports_vision: false,
+            supports_video: None,
+            clear_supports_video: false,
+            supports_audio: None,
+            clear_supports_audio: false,
+            supports_rich_media: None,
+            clear_supports_rich_media: false,
             reasoning_model: Some(Some(true)),
             clear_reasoning_model: false,
         };
@@ -4739,6 +4839,7 @@ mod tests {
             api_key: "sk-acct".into(),
             skip_tls_verify: false,
             custom_base_url: false,
+            full_url: false,
             provider_id: "custom".into(),
             endpoint_id: None,
         };
@@ -4774,6 +4875,7 @@ mod tests {
             api_key: "sk-dummy".into(),
             skip_tls_verify: false,
             custom_base_url: true,
+            full_url: false,
             provider_id: "custom".into(),
             endpoint_id: None,
         };
@@ -4931,6 +5033,7 @@ mod tests {
             api_key: "sk-dummy".into(),
             skip_tls_verify: false,
             custom_base_url: true,
+            full_url: false,
             provider_id: "custom".into(),
             endpoint_id: None,
         };
@@ -4988,6 +5091,7 @@ mod tests {
             api_key: "sk-dummy".into(),
             skip_tls_verify: false,
             custom_base_url: false,
+            full_url: false,
             provider_id: "custom".into(),
             endpoint_id: None,
         };

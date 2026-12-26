@@ -27,12 +27,6 @@ pub struct ProviderCompatOptions {
     /// 工具参数 Schema 投影方言（`"default"` | `"gemini"` | `"moonshot"` | `"none"`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_schema_sanitizer: Option<String>,
-    /// 额外附加到 HTTP 请求的自定义 Header（键大小写原样透传）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_headers: Option<BTreeMap<String, String>>,
-    /// 额外合并到请求体顶层的自定义 JSON 字段（仅对象值参与合并）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_body: Option<serde_json::Value>,
     /// 用户模型级 override：关闭思考时使用/探测到的 wire 值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_off_wire: Option<String>,
@@ -48,6 +42,14 @@ pub struct ProviderCompatOptions {
     /// 是否将 `base_url` 作为完整请求 URL 原样使用，不再自动补全协议路径或版本前缀。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_url: Option<bool>,
+    /// 额外附加到 HTTP 请求的自定义 Header（键大小写原样透传）。
+    /// 必须放在所有标量字段之后，避免 `toml` 序列化触发 value-after-table 错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    /// 额外合并到请求体顶层的自定义 JSON 字段（仅对象值参与合并）。
+    /// 必须放在所有标量字段之后，避免 `toml` 序列化触发 value-after-table 错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Value>,
 }
 
 impl ProviderCompatOptions {
@@ -240,6 +242,30 @@ pub struct ProviderConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub supports_vision: Option<bool>,
+    /// 该模型是否支持视频输入（TOML 键为 `video_input`，兼容别名 `supports_video`）。
+    #[serde(
+        default,
+        rename = "video_input",
+        alias = "supports_video",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_video: Option<bool>,
+    /// 该模型是否支持音频输入（TOML 键为 `audio_input`，兼容别名 `supports_audio`）。
+    #[serde(
+        default,
+        rename = "audio_input",
+        alias = "supports_audio",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_audio: Option<bool>,
+    /// 该模型是否支持 PDF/文档/富媒体输入（TOML 键为 `rich_media_input`，兼容别名 `supports_rich_media`）。
+    #[serde(
+        default,
+        rename = "rich_media_input",
+        alias = "supports_rich_media",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_rich_media: Option<bool>,
     /// Whether this model is a reasoning / thinking model that requires echoing
     /// reasoning content or thinking blocks on subsequent turns.
     /// `None` = unset (auto-detected from model name and base URL).
@@ -503,6 +529,30 @@ pub struct ModelProfileConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub supports_vision: Option<bool>,
+    /// 该模型是否支持视频输入（TOML 键为 `video_input`，兼容别名 `supports_video`）。
+    #[serde(
+        default,
+        rename = "video_input",
+        alias = "supports_video",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_video: Option<bool>,
+    /// 该模型是否支持音频输入（TOML 键为 `audio_input`，兼容别名 `supports_audio`）。
+    #[serde(
+        default,
+        rename = "audio_input",
+        alias = "supports_audio",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_audio: Option<bool>,
+    /// 该模型是否支持 PDF/文档/富媒体输入（TOML 键为 `rich_media_input`，兼容别名 `supports_rich_media`）。
+    #[serde(
+        default,
+        rename = "rich_media_input",
+        alias = "supports_rich_media",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_rich_media: Option<bool>,
     /// Whether this model is a reasoning / thinking model.
     #[serde(
         default,
@@ -556,6 +606,12 @@ pub struct ResolvedModelConfig {
     pub pricing: Option<ProviderPricing>,
     /// Explicit config value (may be `None` when unset).
     pub supports_vision: Option<bool>,
+    /// 显式配置的视频输入能力（未设置时为 `None`）。
+    pub supports_video: Option<bool>,
+    /// 显式配置的音频输入能力（未设置时为 `None`）。
+    pub supports_audio: Option<bool>,
+    /// 显式配置的文档/富媒体输入能力（未设置时为 `None`）。
+    pub supports_rich_media: Option<bool>,
     /// Explicit config value (may be `None` when unset).
     pub reasoning_model: Option<bool>,
     /// 合并账号级与模型级后的通用协议兼容旋钮。
@@ -618,6 +674,9 @@ impl ResolvedModelConfig {
             capable_model: self.capable_model,
             pricing: self.pricing,
             supports_vision: self.supports_vision,
+            supports_video: self.supports_video,
+            supports_audio: self.supports_audio,
+            supports_rich_media: self.supports_rich_media,
             reasoning_model: self.reasoning_model,
             compat: self.compat.clone(),
         }
@@ -1034,6 +1093,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1067,6 +1129,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1184,6 +1249,27 @@ output_per_million = 0
     }
 
     #[test]
+    fn multimodal_input_flags_round_trip_with_aliases() {
+        let profile: ModelProfileConfig = toml::from_str(
+            r#"
+            account = "google"
+            model = "gemini-2.5-pro"
+            video_input = true
+            audio_input = false
+            supports_rich_media = true
+            "#,
+        )
+        .expect("parse multimodal profile");
+        assert_eq!(profile.supports_video, Some(true));
+        assert_eq!(profile.supports_audio, Some(false));
+        assert_eq!(profile.supports_rich_media, Some(true));
+        let rendered = toml::to_string(&profile).expect("serialize");
+        assert!(rendered.contains("video_input = true"));
+        assert!(rendered.contains("audio_input = false"));
+        assert!(rendered.contains("rich_media_input = true"));
+    }
+
+    #[test]
     fn gemini_major_version_reads_3_plus_and_2_5() {
         assert_eq!(gemini_major_version("gemini-2.5-flash"), Some(2));
         assert_eq!(gemini_major_version("gemini-live-2.5-flash"), Some(2));
@@ -1230,6 +1316,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1283,6 +1372,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1315,6 +1407,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1347,6 +1442,9 @@ output_per_million = 0
             capable_model: None,
             pricing: None,
             supports_vision: None,
+            supports_video: None,
+            supports_audio: None,
+            supports_rich_media: None,
             reasoning_model: None,
             compat: Default::default(),
         };
@@ -1361,6 +1459,9 @@ output_per_million = 0
             model = "custom-model"
             base_url = "https://proxy.example/v1"
             supports_vision = true
+            supports_video = true
+            supports_audio = false
+            supports_rich_media = true
             is_reasoning_model = true
             coalesce_system = false
             supports_strict_mode = false
@@ -1369,6 +1470,8 @@ output_per_million = 0
             max_tokens_field = "max_completion_tokens"
             auth_mode = "bearer"
             tool_schema_sanitizer = "gemini"
+            reasoning_require_assistant_field = true
+            full_url = true
 
             [extra_headers]
             X-Custom = "abc"
@@ -1414,10 +1517,18 @@ output_per_million = 0
 
         // 确保序列化回 TOML 不会触发 value-after-table 错误，且能完整反序列化回来。
         let serialized = toml::to_string(&cfg).expect("serialize compat + pricing toml");
+        assert!(serialized.contains("video_input = true"));
+        assert!(serialized.contains("audio_input = false"));
+        assert!(serialized.contains("rich_media_input = true"));
+        assert!(serialized.contains("full_url = true"));
+        assert!(serialized.contains("reasoning_require_assistant_field = true"));
         let reparsed: ProviderConfig = toml::from_str(&serialized).expect("reparse");
         assert_eq!(reparsed.compat, cfg.compat);
         assert_eq!(reparsed.pricing, cfg.pricing);
         assert_eq!(reparsed.supports_vision, Some(true));
+        assert_eq!(reparsed.supports_video, Some(true));
+        assert_eq!(reparsed.supports_audio, Some(false));
+        assert_eq!(reparsed.supports_rich_media, Some(true));
         assert_eq!(reparsed.reasoning_model, Some(true));
     }
 

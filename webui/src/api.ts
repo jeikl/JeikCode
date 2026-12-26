@@ -1002,6 +1002,10 @@ export interface ModelInfo {
   reasoning_model?: boolean | null;
   /** Model-level thinking history policy. */
   reasoning_history?: 'include' | 'exclude' | null;
+  supports_vision?: boolean | null;
+  supports_video?: boolean | null;
+  supports_audio?: boolean | null;
+  supports_rich_media?: boolean | null;
   context_window?: number;
   /** Configured thinking budget in tokens, if any. */
   thinking_budget?: number | null;
@@ -2575,11 +2579,17 @@ export interface EndpointInfo {
   full_url?: boolean;
 }
 
+export interface ProviderDefaultEndpoint {
+  protocol: string;
+  base_url: string;
+}
+
 export interface ProviderDescriptor {
   id: string;
   display_name: string;
   default_protocol: string;
   default_base_url?: string | null;
+  default_endpoints?: ProviderDefaultEndpoint[];
   auth_kind: string;
   api_key_env?: string | null;
   model_source: string;
@@ -2602,6 +2612,7 @@ export interface ProviderSetupAccount {
   protocol?: string;
   api_key?: string;
   base_url?: string;
+  skip_tls_verify?: boolean;
 }
 
 export interface ProviderSetupEndpoint {
@@ -2626,6 +2637,9 @@ export interface ProviderSetupModel {
   reasoning_levels?: string[];
   reasoning_model?: boolean;
   supports_vision?: boolean;
+  supports_video?: boolean;
+  supports_audio?: boolean;
+  supports_rich_media?: boolean;
   thinking_enabled?: boolean;
   thinking_budget?: number;
 }
@@ -2668,9 +2682,13 @@ export interface ProviderInfo {
   reasoning_levels?: string[] | null;
   skip_tls_verify?: boolean;
   supports_vision?: boolean | null;
+  clear_supports_vision?: boolean;
   supports_video?: boolean | null;
+  clear_supports_video?: boolean;
   supports_audio?: boolean | null;
+  clear_supports_audio?: boolean;
   supports_rich_media?: boolean | null;
+  clear_supports_rich_media?: boolean;
   reasoning_model?: boolean | null;
   last_used_at?: number | null;
   created_at?: number | null;
@@ -4085,6 +4103,9 @@ export interface CreateProviderBody {
   context_window?: number;
   max_tokens?: number | null;
   supports_vision?: boolean;
+  supports_video?: boolean;
+  supports_audio?: boolean;
+  supports_rich_media?: boolean;
   reasoning_model?: boolean;
   reasoning_effort?: string | null;
   reasoning_levels?: string[] | null;
@@ -4205,9 +4226,13 @@ export interface UpdateProviderBody {
   max_tokens?: number | null;
   clear_max_tokens?: boolean;
   supports_vision?: boolean | null;
+  clear_supports_vision?: boolean;
   supports_video?: boolean | null;
+  clear_supports_video?: boolean;
   supports_audio?: boolean | null;
+  clear_supports_audio?: boolean;
   supports_rich_media?: boolean | null;
+  clear_supports_rich_media?: boolean;
   reasoning_model?: boolean | null;
   reasoning_effort?: string | null;
   reasoning_levels?: string[] | null;
@@ -4317,11 +4342,17 @@ export interface ModelCapabilities {
   context_window: number | null;
   max_output_tokens: number | null;
   supports_vision: boolean | null;
+  supports_video: boolean | null;
+  supports_audio: boolean | null;
+  supports_rich_media: boolean | null;
   reasoning_model: boolean | null;
   reasoning_levels: string[] | null;
   context_window_source: CapabilitySource;
   max_output_tokens_source: CapabilitySource;
   supports_vision_source: CapabilitySource;
+  supports_video_source: CapabilitySource;
+  supports_audio_source: CapabilitySource;
+  supports_rich_media_source: CapabilitySource;
   reasoning_model_source: CapabilitySource;
   reasoning_levels_source: CapabilitySource;
 }
