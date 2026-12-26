@@ -3353,6 +3353,9 @@ export function Chat({
   const providerRef = useRef<string | null>(provider);
   providerRef.current = provider;
   const providerPinnedRef = useRef(false);
+  const providerOwnerSessionIdRef = useRef<string | null>(sessionId ?? null);
+  const prevLayoutSessionIdRef = useRef<string | null>(sessionId ?? null);
+  const providerResetInLayoutRef = useRef(false);
   const NEW_SESSION_PROVIDER_KEY = '__new__';
   const providerCacheRef = useRef(new Map<string, string>());
   const NEW_SESSION_MODE_KEY = '__new__';
@@ -6297,6 +6300,45 @@ export function Chat({
   const artifactFenceLenRef = useRef(3);
   const artifactOpenBySessionRef = useRef<Map<string, number>>(new Map());
 
+  // 切会话前在绘制前同步重置模型选择，防止新建页先闪现上一个会话的模型。
+  useLayoutEffect(() => {
+    const prevLayoutId = prevLayoutSessionIdRef.current;
+    prevLayoutSessionIdRef.current = sessionId;
+    if (prevLayoutId === sessionId) return;
+    // `session_assigned` already bound `activeIdRef` to a brand-new turn; keep
+    // the model that turn was sent with instead of resetting to default.
+    if (sessionId !== null && activeIdRef.current === sessionId) {
+      providerOwnerSessionIdRef.current = sessionId;
+      return;
+    }
+    if (prevLayoutId && providerOwnerSessionIdRef.current === prevLayoutId && providerRef.current) {
+      providerCacheRef.current.set(prevLayoutId, providerRef.current);
+    }
+    providerOwnerSessionIdRef.current = sessionId;
+    providerResetInLayoutRef.current = true;
+    if (sessionId === null) {
+      providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+      setProvider(defaultProviderName());
+      providerPinnedRef.current = false;
+      return;
+    }
+    const cachedProvider = providerCacheRef.current.get(sessionId);
+    if (cachedProvider) {
+      setProvider(cachedProvider);
+      providerPinnedRef.current = true;
+      return;
+    }
+    const preferred = activeSession?.id === sessionId ? activeSession.preferred_model : null;
+    if (preferred) {
+      setProvider(preferred);
+      providerCacheRef.current.set(sessionId, preferred);
+      providerPinnedRef.current = true;
+      return;
+    }
+    setProvider(defaultProviderName());
+    providerPinnedRef.current = false;
+  }, [sessionId]);
+
   // 切换/恢复会话时重置画布并加载历史。依赖 project_hash：刷新后 sessionId 先于
   // 元数据就绪，此时只显示提示；待 App 从会话列表回填 project_hash，本 effect 因
   // 依赖变化重跑，再真正拉取历史。
@@ -6306,6 +6348,8 @@ export function Chat({
     if (sessionId !== activeIdRef.current) {
       blockQueueDrainRef.current = true;
       const prevId = activeIdRef.current;
+      const providerResetInLayout = providerResetInLayoutRef.current;
+      providerResetInLayoutRef.current = false;
       if (!isFirstMountRef.current) {
         saveComposerDraft(prevId, {
           text: inputRef.current,
@@ -6315,7 +6359,7 @@ export function Chat({
       } else {
         isFirstMountRef.current = false;
       }
-      if (prevId && provider) {
+      if (prevId && provider && providerOwnerSessionIdRef.current === prevId) {
         providerCacheRef.current.set(prevId, provider);
       }
       if (prevId && !globalModeRef.current) {
@@ -6451,13 +6495,23 @@ export function Chat({
       compactingRef.current = nextCompacting;
       isCompactingRef.current = nextCompacting;
       // 进入新建空白会话时清掉临时草稿模型缓存，确保每次新建都从最新全局默认起步。
-      if (sessionId === null && prevId !== null) {
-        providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+      if (!providerResetInLayout) {
+        if (sessionId === null && prevId !== null) {
+          providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+        }
+        providerOwnerSessionIdRef.current = sessionId;
+        restoreProviderForSession(
+          sessionId,
+          activeSession?.id === sessionId ? activeSession.preferred_model : null,
+        );
+      } else if (
+        sessionId !== null &&
+        !providerPinnedRef.current &&
+        activeSession?.id === sessionId &&
+        activeSession.preferred_model
+      ) {
+        restoreProviderForSession(sessionId, activeSession.preferred_model);
       }
-      restoreProviderForSession(
-        sessionId,
-        activeSession?.id === sessionId ? activeSession.preferred_model : null,
-      );
       restoreSessionEffort(
         sessionId,
         activeSession?.id === sessionId
@@ -12128,13 +12182,28 @@ export function Chat({
     switch (event.type) {
       case 'runtime_info': {
         const rtSid = eventSessionId ?? activeIdRef.current ?? sessionId;
-        const rtKey = providerCacheKey(rtSid);
-        if (event.provider && (!replayFrame || !providerCacheRef.current.has(rtKey))) {
-          providerCacheRef.current.set(rtKey, event.provider);
-          if (!rtSid || activeIdRef.current === rtSid) {
-            setProvider(event.provider);
-            providerPinnedRef.current = true;
+        if (!event.provider) break;
+        if (rtSid) {
+          const rtKey = providerCacheKey(rtSid);
+          if (!replayFrame || !providerCacheRef.current.has(rtKey)) {
+            providerCacheRef.current.set(rtKey, event.provider);
+            if (activeIdRef.current === rtSid) {
+              setProvider(event.provider);
+              providerPinnedRef.current = true;
+            }
           }
+        } else if (
+          !observerOnly &&
+          !replayFrame &&
+          (abortRef.current !== null || activeStreamRequestIdRef.current !== null)
+        ) {
+          // Only let an unaddressed `runtime_info` update the new-chat draft
+          // when this tab owns an active local `/chat` turn before
+          // `session_assigned` arrives; background/replay frames without a
+          // session id must never overwrite or pin `'__new__'`.
+          providerCacheRef.current.set(NEW_SESSION_PROVIDER_KEY, event.provider);
+          setProvider(event.provider);
+          providerPinnedRef.current = true;
         }
         break;
       }
