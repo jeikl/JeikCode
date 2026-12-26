@@ -926,19 +926,15 @@ fn session_compat_file_path(dir: &std::path::Path, session_id: &str) -> std::pat
     dir.join(format!("{label}-{hash:016x}.json"))
 }
 
+#[cfg(all(feature = "session", feature = "codeintel"))]
 fn sqlite_session_compat_store() -> Option<crate::session::SqliteSessionStore> {
-    #[cfg(all(feature = "session", feature = "codeintel"))]
+    let home = crate::paths::config_dir();
+    if crate::session::active_storage_engine_mode(&home)
+        != crate::session::StorageEngineMode::Sqlite
     {
-        let home = crate::paths::config_dir();
-        if crate::session::active_storage_engine_mode(&home)
-            != crate::session::StorageEngineMode::Sqlite
-        {
-            return None;
-        }
-        crate::session::SqliteSessionStore::open_shared(&home.join("data")).ok()
+        return None;
     }
-    #[cfg(not(all(feature = "session", feature = "codeintel")))]
-    None
+    crate::session::SqliteSessionStore::open_shared(&home.join("data")).ok()
 }
 
 fn ensure_session_loaded(cache: &mut SessionCompatCache, dir: &std::path::Path, sid: &str) {
