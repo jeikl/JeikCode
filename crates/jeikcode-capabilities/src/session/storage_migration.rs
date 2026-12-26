@@ -938,8 +938,22 @@ fn import_display_rows(
                 });
             }
         }
-        let tool_args = rec.tool_calls.first().map(|tc| tc.arguments.clone());
-        let tool_name = rec.tool_calls.first().map(|tc| tc.name.clone());
+        let tool_args = (!rec.tool_calls.is_empty()).then(|| {
+            rec.tool_calls
+                .iter()
+                .map(|tc| tc.arguments.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let tool_name = (!rec.tool_calls.is_empty()).then(|| {
+            rec.tool_calls
+                .iter()
+                .map(|tc| tc.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let tool_output_idx = (rec.role == "tool" && !rec.content.is_empty())
+            .then(|| rec.content.chars().take(1024).collect::<String>());
         let _ = store.append_timeline_item(&NewTimelineItem {
             id: item_id,
             session_id: sid.to_string(),
@@ -955,7 +969,7 @@ fn import_display_rows(
             reasoning_text: rec.reasoning,
             tool_name,
             tool_args_idx: tool_args,
-            tool_output_idx: None,
+            tool_output_idx,
             stop_reason: None,
             is_error: rec.is_error,
             elapsed_ms: rec.elapsed_ms,

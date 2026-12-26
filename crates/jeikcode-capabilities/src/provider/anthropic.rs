@@ -549,7 +549,17 @@ async fn open_stream(
         let send = match retry::send_with_ttfb(req, open_timeout).await {
             retry::OpenSend::Timeout => {
                 if attempt < policy.max_attempts {
-                    tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
+                    let wait = retry::compute_backoff(attempt, policy);
+                    super::record_provider_open_retry(
+                        Some(session_id),
+                        "anthropic",
+                        "timeout",
+                        None,
+                        attempt,
+                        wait.as_millis() as u64,
+                        "ttfb open timeout; retrying",
+                    );
+                    tokio::time::sleep(wait).await;
                     attempt += 1;
                     continue;
                 }
@@ -571,6 +581,15 @@ async fn open_stream(
                     {
                         let wait = retry::parse_retry_after(resp.headers())
                             .unwrap_or_else(|| retry::compute_backoff(attempt, policy));
+                        super::record_provider_open_retry(
+                            Some(session_id),
+                            "anthropic",
+                            "retry",
+                            Some(code),
+                            attempt,
+                            wait.as_millis() as u64,
+                            &format!("HTTP {code} open retry"),
+                        );
                         tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;

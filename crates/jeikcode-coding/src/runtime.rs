@@ -1266,7 +1266,9 @@ pub async fn compact_snapshot_with_context(
         if let Ok(pre_path) = c.manager.precompact_path(&c.session_id) {
             strategy = strategy.with_precompute_path(pre_path);
         }
-        strategy = strategy.with_session_id(&c.session_id);
+        strategy = strategy
+            .with_session_id(&c.session_id)
+            .with_telemetry_sessions_root(c.manager.root().to_path_buf());
         if let Some(shared) = c.compaction_config {
             if let Ok(g) = shared.read() {
                 runtime_cfg = Some(g.normalized());
@@ -6293,7 +6295,25 @@ fn spawn_runtime_owner_with_optional_agent(
                                 runtime.config.goal_max_rounds,
                                 runtime.config.goal_max_duration_secs,
                             );
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(next.progress()));
+                            let progress = next.progress();
+                            if let Some(binding) = runtime.parts.session.as_ref() {
+                                let val = serde_json::json!({
+                                    "active": progress.active,
+                                    "terminal": progress.terminal.map(|t| format!("{t:?}")),
+                                    "phase": format!("{:?}", progress.phase),
+                                    "round": progress.round,
+                                    "max_rounds": progress.max_rounds,
+                                    "elapsed_secs": progress.elapsed_secs,
+                                    "condition": progress.condition,
+                                    "last_reason": progress.last_reason,
+                                });
+                                let _ = binding.manager.save_session_doc_json(
+                                    &binding.id,
+                                    "goal",
+                                    &val,
+                                );
+                            }
+                            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(progress));
                             goal = Some(next);
                             let _ = done.send(Ok(()));
                             // Only spawn the quota fetch when it could actually change the cap:
@@ -6934,8 +6954,13 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 &runtime_event_tx,
                                             );
                                             let tx = goal_eval_tx.clone();
+                                            let eval_session_meta = resources.as_ref().and_then(|runtime| {
+                                                let binding = runtime.parts.session.as_ref()?;
+                                                Some((binding.manager.root().to_path_buf(), binding.id.clone()))
+                                            });
                                             if let Some(provider) = provider {
                                                 tokio::spawn(async move {
+                                                    let eval_started = std::time::Instant::now();
                                                     let inner = tokio::spawn(async move {
                                                         evaluate_goal(generation, controller_id, provider, condition, summary, cancel).await
                                                     });
@@ -6950,6 +6975,31 @@ fn spawn_runtime_owner_with_optional_agent(
                                                             usage: None,
                                                         },
                                                     };
+                                                    if let Some((root, sid)) = eval_session_meta {
+                                                        if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                                                            let (status, err) = match &outcome.result {
+                                                                GoalResult::Met(_) => ("met", None),
+                                                                GoalResult::NotMet(_) => ("not_met", None),
+                                                                GoalResult::Error(e) => ("error", Some(e.clone())),
+                                                            };
+                                                            db.record_named_event(
+                                                                &sid,
+                                                                "goal_eval",
+                                                                "evaluate",
+                                                                status,
+                                                                eval_started.elapsed().as_millis() as u64,
+                                                                0,
+                                                                None,
+                                                                err,
+                                                                serde_json::json!({
+                                                                    "generation": outcome.generation,
+                                                                    "controller_id": outcome.controller_id,
+                                                                    "tokens_in": outcome.usage.map(|u| u.prompt),
+                                                                    "tokens_out": outcome.usage.map(|u| u.completion),
+                                                                }),
+                                                            );
+                                                        }
+                                                    }
                                                     let _ = tx.send(outcome);
                                                 });
                                                 continue;
@@ -9061,6 +9111,9 @@ fn execute_runtime_cancel(
                                 log_path: ev.log_path.unwrap_or_default(),
                                 incremental_tail: ev.error_snippet.unwrap_or(ev.summary_text),
                                 closed_at_ms,
+                                pty: ev.pty,
+                                input_owner: ev.input_owner,
+                                input_bytes: 0,
                             },
                         );
                     }

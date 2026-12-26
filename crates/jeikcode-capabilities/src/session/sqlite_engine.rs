@@ -29,7 +29,7 @@ use super::now_ms;
 /// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
 pub const DEFAULT_SHARD_COUNT: usize = 8;
 pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
-pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 3;
+pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 4;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 8_192;
@@ -393,6 +393,10 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
         tx.execute_batch("PRAGMA user_version = 3;")
             .map_err(io_err)?;
     }
+    if version < 4 {
+        tx.execute_batch("PRAGMA user_version = 4;")
+            .map_err(io_err)?;
+    }
     tx.commit().map_err(io_err)
 }
 
@@ -545,23 +549,6 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              updated_at_ms INTEGER NOT NULL
          ) STRICT;
 
-         -- Reserved DDL: live inputs and partials currently write to `session_docs`.
-         CREATE TABLE IF NOT EXISTS session_inputs (
-             session_id        TEXT NOT NULL,
-             id                TEXT NOT NULL,
-             seq               INTEGER NOT NULL,
-             delivery          TEXT NOT NULL,
-             status            TEXT NOT NULL,
-             operation_id      TEXT,
-             anchor_message_id TEXT,
-             turn_id           INTEGER,
-             payload_json      TEXT NOT NULL,
-             created_at_ms     INTEGER NOT NULL,
-             PRIMARY KEY (session_id, id)
-         ) STRICT, WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS idx_inputs_status
-             ON session_inputs(session_id, status, seq);
-
          CREATE TABLE IF NOT EXISTS session_docs (
              session_id    TEXT NOT NULL,
              doc_kind      TEXT NOT NULL,
@@ -599,6 +586,116 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              PRAGMA user_version = 3;",
         )
         .map_err(io_err)?;
+    }
+    if version < 4 {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_inputs_status;
+             DROP TABLE IF EXISTS session_inputs;",
+        )
+        .map_err(io_err)?;
+        let magic = super::blob_store::BLOB_ZSTD_MAGIC;
+        let magic_len = magic.len() as i64;
+        let doc_keys: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT session_id, doc_kind FROM session_docs
+                     WHERE length(payload_blob) >= ?1 AND substr(payload_blob, 1, ?2) = ?3",
+                )
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map(
+                    params![
+                        super::blob_store::BLOB_ZSTD_HEADER_LEN as i64,
+                        magic_len,
+                        magic
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            out
+        };
+        for (sid, kind) in doc_keys {
+            let blob: Vec<u8> = match tx.query_row(
+                "SELECT payload_blob FROM session_docs WHERE session_id = ?1 AND doc_kind = ?2",
+                params![sid, kind],
+                |row| row.get(0),
+            ) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            match super::blob_store::decompress_zstd_bytes(&blob) {
+                Ok(plain) => {
+                    tx.execute(
+                        "UPDATE session_docs
+                         SET payload_blob = ?1, raw_len = ?2
+                         WHERE session_id = ?3 AND doc_kind = ?4",
+                        params![plain, plain.len() as i64, sid, kind],
+                    )
+                    .map_err(io_err)?;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "jeikcode::sqlite_engine",
+                        session_id = %sid,
+                        doc_kind = %kind,
+                        %error,
+                        "failed to decode legacy zstd session_doc during v4 migration; leaving row untouched"
+                    );
+                }
+            }
+        }
+        let snap_keys: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT session_id FROM context_snapshots
+                     WHERE length(payload_blob) >= ?1 AND substr(payload_blob, 1, ?2) = ?3",
+                )
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map(
+                    params![
+                        super::blob_store::BLOB_ZSTD_HEADER_LEN as i64,
+                        magic_len,
+                        magic
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            out
+        };
+        for sid in snap_keys {
+            let blob: Vec<u8> = match tx.query_row(
+                "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
+                params![sid],
+                |row| row.get(0),
+            ) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            match super::blob_store::decompress_zstd_bytes(&blob) {
+                Ok(plain) => {
+                    tx.execute(
+                        "UPDATE context_snapshots SET payload_blob = ?1 WHERE session_id = ?2",
+                        params![plain, sid],
+                    )
+                    .map_err(io_err)?;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "jeikcode::sqlite_engine",
+                        session_id = %sid,
+                        %error,
+                        "failed to decode legacy zstd context_snapshot during v4 migration; leaving row untouched"
+                    );
+                }
+            }
+        }
+        tx.execute_batch("PRAGMA user_version = 4;")
+            .map_err(io_err)?;
     }
     tx.commit().map_err(io_err)
 }
@@ -1335,5 +1432,120 @@ mod tests {
         );
         assert_eq!(normalize_catalog_working_dir("E:/"), r"E:\");
         assert_eq!(normalize_catalog_working_dir("/repo"), "/repo");
+    }
+
+    #[test]
+    fn migrate_shard_v4_drops_session_inputs_and_decodes_legacy_zstd_blobs() {
+        use super::super::blob_store::{BLOB_ZSTD_HEADER_LEN, BLOB_ZSTD_MAGIC};
+        use super::migrate_shard;
+        use rusqlite::{params, Connection};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_heads (
+                 id TEXT PRIMARY KEY,
+                 generation INTEGER NOT NULL DEFAULT 1,
+                 next_seq INTEGER NOT NULL DEFAULT 1,
+                 cache_epoch INTEGER NOT NULL DEFAULT 0,
+                 turn_counter INTEGER NOT NULL DEFAULT 0,
+                 request_counter INTEGER NOT NULL DEFAULT 0,
+                 meta_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE session_inputs (
+                 session_id TEXT NOT NULL,
+                 id TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 delivery TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 operation_id TEXT,
+                 anchor_message_id TEXT,
+                 turn_id INTEGER,
+                 payload_json TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, id)
+             ) STRICT, WITHOUT ROWID;
+             CREATE INDEX idx_inputs_status ON session_inputs(session_id, status, seq);
+             CREATE TABLE session_docs (
+                 session_id TEXT NOT NULL,
+                 doc_kind TEXT NOT NULL,
+                 payload_blob BLOB NOT NULL,
+                 raw_len INTEGER NOT NULL DEFAULT 0,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, doc_kind)
+             ) STRICT, WITHOUT ROWID;
+             CREATE TABLE context_snapshots (
+                 session_id TEXT PRIMARY KEY REFERENCES session_heads(id) ON DELETE CASCADE,
+                 cache_epoch INTEGER NOT NULL DEFAULT 0,
+                 payload_blob BLOB NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+
+        let doc_plain = br#"{"hello":"plain-doc"}"#.repeat(20);
+        let snap_plain = br#"{"version":1,"messages":[]}"#.repeat(20);
+        let wrap = |plain: &[u8]| {
+            let compressed = zstd::bulk::compress(plain, 1).unwrap();
+            let mut framed = Vec::with_capacity(BLOB_ZSTD_HEADER_LEN + compressed.len());
+            framed.extend_from_slice(BLOB_ZSTD_MAGIC);
+            framed.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+            framed.extend_from_slice(&compressed);
+            framed
+        };
+        conn.execute(
+            "INSERT INTO session_heads (id, meta_json, updated_at_ms) VALUES ('s1', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_docs (session_id, doc_kind, payload_blob, raw_len, updated_at_ms)
+             VALUES ('s1', 'presentation', ?1, ?2, 10)",
+            params![wrap(&doc_plain), doc_plain.len() as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO context_snapshots (session_id, cache_epoch, payload_blob, updated_at_ms)
+             VALUES ('s1', 2, ?1, 20)",
+            params![wrap(&snap_plain)],
+        )
+        .unwrap();
+
+        migrate_shard(&mut conn).unwrap();
+
+        let ver: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 4);
+        let inputs_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_inputs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inputs_exists, 0);
+
+        let (doc_blob, doc_len): (Vec<u8>, i64) = conn
+            .query_row(
+                "SELECT payload_blob, raw_len FROM session_docs WHERE session_id='s1' AND doc_kind='presentation'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!doc_blob.starts_with(BLOB_ZSTD_MAGIC));
+        assert_eq!(doc_blob, doc_plain);
+        assert_eq!(doc_len, doc_plain.len() as i64);
+
+        let snap_blob: Vec<u8> = conn
+            .query_row(
+                "SELECT payload_blob FROM context_snapshots WHERE session_id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!snap_blob.starts_with(BLOB_ZSTD_MAGIC));
+        assert_eq!(snap_blob, snap_plain);
     }
 }

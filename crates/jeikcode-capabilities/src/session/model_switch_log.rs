@@ -34,6 +34,12 @@ pub struct ModelSwitchRecord {
     /// `applied_at - requested_at`, for ops latency analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
 }
 
 impl SessionManager {
@@ -142,6 +148,9 @@ mod tests {
                 applied_at: None,
                 message_id: None,
                 wait_ms: None,
+                context_window: None,
+                max_tokens: None,
+                thinking_budget: None,
             },
         )
         .unwrap();
@@ -157,6 +166,9 @@ mod tests {
                 applied_at: Some(25),
                 message_id: Some("m-1".into()),
                 wait_ms: Some(15),
+                context_window: None,
+                max_tokens: None,
+                thinking_budget: None,
             },
         )
         .unwrap();

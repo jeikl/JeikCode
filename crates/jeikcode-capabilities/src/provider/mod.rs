@@ -86,6 +86,52 @@ pub(crate) async fn handle_open_transport_retry(
     }
     Ok(true)
 }
+
+/// Emit a structured provider-level OPEN retry/timeout span into `telemetry.db`.
+pub(crate) fn record_provider_open_retry(
+    session_id: Option<&str>,
+    provider: &str,
+    status: &str,
+    http_status: Option<u16>,
+    attempt: u32,
+    backoff_ms: u64,
+    error_message: &str,
+) {
+    #[cfg(all(feature = "session", feature = "codeintel", not(test)))]
+    {
+        let Some(sid) = session_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Ok(db) = crate::session::telemetry_db::TelemetryDb::open_default() {
+            db.record_named_event(
+                sid,
+                "llm_request",
+                provider,
+                status,
+                0,
+                backoff_ms,
+                None,
+                Some(error_message.chars().take(512).collect()),
+                serde_json::json!({
+                    "layer": "provider_open_retry",
+                    "http_status": http_status,
+                    "retry_attempt": attempt,
+                    "backoff_ms": backoff_ms,
+                }),
+            );
+        }
+    }
+    #[cfg(not(all(feature = "session", feature = "codeintel", not(test))))]
+    let _ = (
+        session_id,
+        provider,
+        status,
+        http_status,
+        attempt,
+        backoff_ms,
+        error_message,
+    );
+}
 pub use gemini::{model_supports_thinking, GeminiConfig, GeminiProvider};
 pub use openai_compat::{
     effort_control_applicable, model_suggests_vision, reason_effort_applicable,
@@ -880,13 +926,53 @@ fn session_compat_file_path(dir: &std::path::Path, session_id: &str) -> std::pat
     dir.join(format!("{label}-{hash:016x}.json"))
 }
 
+fn sqlite_session_compat_store() -> Option<crate::session::SqliteSessionStore> {
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    {
+        let home = crate::paths::config_dir();
+        if crate::session::active_storage_engine_mode(&home)
+            != crate::session::StorageEngineMode::Sqlite
+        {
+            return None;
+        }
+        crate::session::SqliteSessionStore::open_shared(&home.join("data")).ok()
+    }
+    #[cfg(not(all(feature = "session", feature = "codeintel")))]
+    None
+}
+
 fn ensure_session_loaded(cache: &mut SessionCompatCache, dir: &std::path::Path, sid: &str) {
     if cache.loaded_sessions.contains(sid) {
         return;
     }
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some(store) = sqlite_session_compat_store() {
+        if let Ok(Some(raw)) = store.load_session_doc(sid, "provider_compat") {
+            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, SessionCompatProfile>>(&raw)
+            {
+                if cache.profiles.len().saturating_add(map.len()) >= MAX_SESSION_COMPAT_ENTRIES {
+                    cache.profiles.clear();
+                    cache.loaded_sessions.clear();
+                }
+                for (scope, profile) in map {
+                    if !profile.is_empty() {
+                        cache.profiles.insert((sid.to_string(), scope), profile);
+                    }
+                }
+            }
+            cache.loaded_sessions.insert(sid.to_string());
+            return;
+        }
+    }
     let path = session_compat_file_path(dir, sid);
     if let Ok(raw) = std::fs::read(&path) {
         if let Ok(map) = serde_json::from_slice::<BTreeMap<String, SessionCompatProfile>>(&raw) {
+            #[cfg(all(feature = "session", feature = "codeintel"))]
+            if let Some(store) = sqlite_session_compat_store() {
+                if store.save_session_doc(sid, "provider_compat", &raw).is_ok() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
             if cache.profiles.len().saturating_add(map.len()) >= MAX_SESSION_COMPAT_ENTRIES {
                 cache.profiles.clear();
                 cache.loaded_sessions.clear();
@@ -908,6 +994,28 @@ fn persist_session_entries(cache: &SessionCompatCache, dir: &std::path::Path, si
         .filter(|((s, _), profile)| s == sid && !profile.is_empty())
         .map(|((_, scope), profile)| (scope.clone(), profile.clone()))
         .collect();
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some(store) = sqlite_session_compat_store() {
+        if entries.is_empty() {
+            let _ = store.delete_session_doc(sid, "provider_compat");
+            let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&entries) {
+            if store
+                .save_session_doc(sid, "provider_compat", &bytes)
+                .is_ok()
+            {
+                let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
+                return;
+            }
+        }
+        tracing::warn!(
+            session_id = sid,
+            "failed to persist provider_compat to SQLite; skipping legacy flat file write"
+        );
+        return;
+    }
     if entries.is_empty() {
         let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
         return;
@@ -924,6 +1032,24 @@ fn persist_session_entries(cache: &SessionCompatCache, dir: &std::path::Path, si
         if tmp.write_all(&bytes).is_ok() && tmp.as_file_mut().sync_all().is_ok() {
             let _ = tmp.persist(&path);
         }
+    }
+}
+
+/// Remove cached and persisted per-session provider compatibility flags on session delete.
+pub fn delete_session_compat(session_id: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = session_compat_store().lock() {
+        guard.profiles.retain(|(s, _), _| s != sid);
+        guard.loaded_sessions.remove(sid);
+    }
+    let dir = session_compat_dir();
+    let _ = std::fs::remove_file(session_compat_file_path(&dir, sid));
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    if let Some(store) = sqlite_session_compat_store() {
+        let _ = store.delete_session_doc(sid, "provider_compat");
     }
 }
 

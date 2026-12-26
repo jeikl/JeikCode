@@ -1389,15 +1389,23 @@ impl SessionManager {
             let bytes =
                 serialize_pretty_bounded(&telemetry, "session telemetry", MAX_TELEMETRY_BYTES)?;
             #[cfg(feature = "codeintel")]
-            if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
-                if let Ok(payload_json) = String::from_utf8(bytes.clone()) {
-                    db.upsert_session_telemetry(
-                        id,
-                        payload_json,
-                        telemetry.rev,
-                        telemetry.updated_at_ms,
+            {
+                if let Ok(db) = super::telemetry_db::TelemetryDb::for_sessions_root(&self.root) {
+                    if let Ok(payload_json) = String::from_utf8(bytes.clone()) {
+                        db.upsert_session_telemetry(
+                            id,
+                            payload_json,
+                            telemetry.rev,
+                            telemetry.updated_at_ms,
+                        );
+                        db.flush();
+                        return Ok(telemetry);
+                    }
+                } else if super::sqlite_engine::sqlite_context_for_bucket(&self.root).is_some() {
+                    tracing::warn!(
+                        session_id = id,
+                        "failed to open telemetry.db in sqlite mode; skipping legacy telemetry sidecar write"
                     );
-                    db.flush();
                     return Ok(telemetry);
                 }
             }
@@ -2205,6 +2213,67 @@ impl SessionManager {
 
     pub fn pending_permission_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.path_for(id, "pending_permission.json")
+    }
+
+    pub fn save_session_doc_json(
+        &self,
+        id: &str,
+        doc_kind: &'static str,
+        value: &serde_json::Value,
+    ) -> SessionResult<()> {
+        let bytes = serialize_bounded(value, doc_kind, MAX_META_BYTES)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            return store
+                .save_session_doc(id, doc_kind, &bytes)
+                .map_err(|e| io_at(&data_dir, e));
+        }
+        atomic_write(&self.path_for(id, &format!("{doc_kind}.json"))?, &bytes)
+    }
+
+    pub fn load_session_doc_json(
+        &self,
+        id: &str,
+        doc_kind: &'static str,
+    ) -> SessionResult<Option<serde_json::Value>> {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                .map_err(|e| io_at(&data_dir, e))?;
+            let Some(bytes) = store
+                .load_session_doc(id, doc_kind)
+                .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(None);
+            };
+            ensure_size(doc_kind, bytes.len(), MAX_META_BYTES)?;
+            return Ok(Some(deserialize(&bytes, doc_kind)?));
+        }
+        let path = self.path_for(id, &format!("{doc_kind}.json"))?;
+        match read_regular_file_bounded(&path, doc_kind, MAX_META_BYTES) {
+            Ok(bytes) => Ok(Some(deserialize(&bytes, doc_kind)?)),
+            Err(SessionStoreError::Io { source, .. })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn clear_session_doc_json(&self, id: &str, doc_kind: &str) {
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(id, doc_kind);
+            }
+            return;
+        }
+        if let Ok(path) = self.path_for(id, &format!("{doc_kind}.json")) {
+            let _ = fs::remove_file(path);
+        }
     }
 
     pub fn save_pending_permission(
@@ -4897,6 +4966,7 @@ impl SessionManager {
             }
         }
         crate::tools::purge_todo_board(id);
+        crate::provider::delete_session_compat(id);
         invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
     }

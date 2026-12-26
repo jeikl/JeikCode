@@ -2734,17 +2734,24 @@ impl RunningAgent {
         let pre_compact_anchor = Self::last_visible_anchor(convo);
         if report.committed {
             let Some(candidate) = prepared.candidate() else {
+                let err = CompactionCheckpointError::new(
+                    "committed compaction did not produce a candidate",
+                );
+                self.hooks
+                    .on_compaction_failed(&trigger_for_event, &err.to_string(), ctx)
+                    .await;
                 self.rt.emit(AgentEvent::CompactionFailed {
                     trigger: trigger_for_event,
-                    error: CompactionCheckpointError::new(
-                        "committed compaction did not produce a candidate",
-                    ),
+                    error: err,
                 });
                 return None;
             };
             let candidate_snapshot = self.capture_snapshot(candidate);
             if let Some(checkpoint) = &self.compaction_checkpoint {
                 if let Err(error) = checkpoint.save(&candidate_snapshot) {
+                    self.hooks
+                        .on_compaction_failed(&trigger_for_event, &error.to_string(), ctx)
+                        .await;
                     self.rt.emit(AgentEvent::CompactionFailed {
                         trigger: trigger_for_event,
                         error,
@@ -2846,7 +2853,9 @@ impl RunningAgent {
                 turn_id: ctx.map(|c| c.turn_id),
                 persist: true,
             };
-            self.hooks.post_compaction(&report, &notice, ctx).await;
+            self.hooks
+                .post_compaction(&report, &notice, plan_metrics.as_ref(), ctx)
+                .await;
             post_compact_notice = Some(notice);
         }
         let compacted_prompt_tokens = if report.committed {
@@ -3380,6 +3389,11 @@ impl RunningAgent {
             .then(|| explicit_display_text.unwrap_or_else(|| text.clone()));
         if is_turn_boundary {
             if let Err(reason) = self.hooks.user_prompt_submit(&mut text).await {
+                let reject_ctx = TurnCtx {
+                    session_id: self.session_id.clone(),
+                    ..Default::default()
+                };
+                self.hooks.on_prompt_rejected(&reason, &reject_ctx).await;
                 self.rt.emit(AgentEvent::Error {
                     message: format!("prompt rejected: {reason}"),
                     http_status: None,
@@ -4155,6 +4169,10 @@ impl RunningAgent {
         }
         if persist {
             self.hooks.on_system_notice(&notice, convo, turn_ctx).await;
+        } else {
+            self.hooks
+                .on_system_notice_telemetry(&notice, turn_ctx)
+                .await;
         }
         self.rt.emit(AgentEvent::SystemNotice(notice.clone()));
         notice
@@ -4171,6 +4189,21 @@ impl RunningAgent {
         text: String,
         explicit_anchor: Option<String>,
     ) {
+        self.hooks
+            .on_llm_attempt(
+                &crate::hook::LlmAttemptReport {
+                    status: "retry",
+                    http_status: None,
+                    retry_attempt: step.number,
+                    backoff_ms: step.wait.as_millis() as u64,
+                    duration_ms: None,
+                    error_kind: Some(format!("{kind:?}").to_lowercase()),
+                    error_message: Some(text.clone()),
+                    provider_model: None,
+                },
+                turn_ctx,
+            )
+            .await;
         self.emit_system_notice(
             convo,
             turn_ctx,
@@ -4397,6 +4430,21 @@ impl RunningAgent {
             // cancelled prompt + partial work leaves NO trace.
             convo.messages.truncate(rollback_len);
         }
+        self.hooks
+            .on_llm_attempt(
+                &crate::hook::LlmAttemptReport {
+                    status: "cancelled",
+                    http_status: None,
+                    retry_attempt: 0,
+                    backoff_ms: 0,
+                    duration_ms: None,
+                    error_kind: Some("cancelled".to_string()),
+                    error_message: Some("turn cancelled".to_string()),
+                    provider_model: None,
+                },
+                ctx,
+            )
+            .await;
         self.rt.emit(AgentEvent::Cancelled);
         self.finish_turn(convo, StopReason::Cancelled, ctx).await;
     }
@@ -5337,6 +5385,24 @@ impl RunningAgent {
                             // Retry-After) recovers silently — no banner spam. Sustained
                             // limits re-trip and surface from the second wait onward.
                             let wait = if quiet_first_eligible && rate_limit_waits == 1 {
+                                self.hooks
+                                    .on_llm_attempt(
+                                        &crate::hook::LlmAttemptReport {
+                                            status: "silent_retry",
+                                            http_status: Some(429),
+                                            retry_attempt: rate_limit_waits,
+                                            backoff_ms: SILENT_FIRST_RATE_LIMIT_RETRY.as_millis()
+                                                as u64,
+                                            duration_ms: None,
+                                            error_kind: Some("rate_limit".to_string()),
+                                            error_message: Some(
+                                                "silent first 429 retry".to_string(),
+                                            ),
+                                            provider_model: None,
+                                        },
+                                        &turn_ctx,
+                                    )
+                                    .await;
                                 SILENT_FIRST_RATE_LIMIT_RETRY
                             } else {
                                 self.emit_system_notice(
@@ -5540,6 +5606,21 @@ impl RunningAgent {
                             e.message.clone(),
                             None,
                             true,
+                        )
+                        .await;
+                    self.hooks
+                        .on_llm_attempt(
+                            &crate::hook::LlmAttemptReport {
+                                status: "error",
+                                http_status: e.http_status,
+                                retry_attempt: retry_engine.incident_attempts(),
+                                backoff_ms: 0,
+                                duration_ms: None,
+                                error_kind: Some("provider_error".to_string()),
+                                error_message: Some(e.message.clone()),
+                                provider_model: None,
+                            },
+                            &turn_ctx,
                         )
                         .await;
                     self.hooks.on_error(&e.message).await;
@@ -5777,6 +5858,21 @@ impl RunningAgent {
                                         true,
                                     )
                                     .await;
+                                self.hooks
+                                    .on_llm_attempt(
+                                        &crate::hook::LlmAttemptReport {
+                                            status: "timeout",
+                                            http_status: None,
+                                            retry_attempt: retry_engine.incident_attempts(),
+                                            backoff_ms: 0,
+                                            duration_ms: None,
+                                            error_kind: Some("ttft_timeout".to_string()),
+                                            error_message: Some(msg.clone()),
+                                            provider_model: None,
+                                        },
+                                        &turn_ctx,
+                                    )
+                                    .await;
                                 self.hooks.on_error(&msg).await;
                                 self.rt.emit(AgentEvent::Error { message: msg.clone(), http_status: None, code: None });
                                 Self::persist_system_notice_message(convo, &notice);
@@ -5841,6 +5937,21 @@ impl RunningAgent {
                                     msg.clone(),
                                     Some(assistant_message_id.clone()),
                                     true,
+                                )
+                                .await;
+                            self.hooks
+                                .on_llm_attempt(
+                                    &crate::hook::LlmAttemptReport {
+                                        status: "timeout",
+                                        http_status: None,
+                                        retry_attempt: retry_engine.incident_attempts(),
+                                        backoff_ms: 0,
+                                        duration_ms: None,
+                                        error_kind: Some("stream_stall".to_string()),
+                                        error_message: Some(msg.clone()),
+                                        provider_model: None,
+                                    },
+                                    &turn_ctx,
                                 )
                                 .await;
                             self.hooks.on_error(&msg).await;
@@ -5969,6 +6080,21 @@ impl RunningAgent {
                             )
                             .await;
                         Self::persist_system_notice_message(convo, &notice);
+                        self.hooks
+                            .on_llm_attempt(
+                                &crate::hook::LlmAttemptReport {
+                                    status: "timeout",
+                                    http_status: None,
+                                    retry_attempt: retry_engine.incident_attempts(),
+                                    backoff_ms: 0,
+                                    duration_ms: None,
+                                    error_kind: Some("stream_stall".to_string()),
+                                    error_message: Some(msg.clone()),
+                                    provider_model: None,
+                                },
+                                &turn_ctx,
+                            )
+                            .await;
                         self.hooks.on_error(&msg).await;
                         self.rt.emit(AgentEvent::Error { message: msg.clone(), http_status: None, code: None });
                         self.finish_turn(convo, StopReason::Timeout, &turn_ctx).await;
@@ -6371,6 +6497,25 @@ impl RunningAgent {
                                 // 429 before any content, with no host verdict and no
                                 // Retry-After, recovers silently.
                                 let wait = if quiet_first_eligible && rate_limit_waits == 1 {
+                                    self.hooks
+                                        .on_llm_attempt(
+                                            &crate::hook::LlmAttemptReport {
+                                                status: "silent_retry",
+                                                http_status: Some(429),
+                                                retry_attempt: rate_limit_waits,
+                                                backoff_ms: SILENT_FIRST_RATE_LIMIT_RETRY
+                                                    .as_millis()
+                                                    as u64,
+                                                duration_ms: None,
+                                                error_kind: Some("rate_limit".to_string()),
+                                                error_message: Some(
+                                                    "silent first 429 retry".to_string(),
+                                                ),
+                                                provider_model: None,
+                                            },
+                                            &turn_ctx,
+                                        )
+                                        .await;
                                     SILENT_FIRST_RATE_LIMIT_RETRY
                                 } else {
                                     self.emit_system_notice(
@@ -6705,6 +6850,21 @@ impl RunningAgent {
                             )
                             .await;
                         Self::persist_system_notice_message(convo, &notice);
+                        self.hooks
+                            .on_llm_attempt(
+                                &crate::hook::LlmAttemptReport {
+                                    status: "error",
+                                    http_status: e.http_status,
+                                    retry_attempt: retry_engine.incident_attempts(),
+                                    backoff_ms: 0,
+                                    duration_ms: None,
+                                    error_kind: Some("stream_error".to_string()),
+                                    error_message: Some(e.message.clone()),
+                                    provider_model: None,
+                                },
+                                &turn_ctx,
+                            )
+                            .await;
                         self.hooks.on_error(&e.message).await;
                         self.rt.emit(AgentEvent::Error {
                             message: e.message,
@@ -6915,6 +7075,21 @@ impl RunningAgent {
                         msg.clone(),
                         Some(assistant_message_id.clone()),
                         true,
+                    )
+                    .await;
+                self.hooks
+                    .on_llm_attempt(
+                        &crate::hook::LlmAttemptReport {
+                            status: "error",
+                            http_status: None,
+                            retry_attempt: retry_engine.incident_attempts(),
+                            backoff_ms: 0,
+                            duration_ms: None,
+                            error_kind: Some("empty_response".to_string()),
+                            error_message: Some(msg.clone()),
+                            provider_model: None,
+                        },
+                        &turn_ctx,
                     )
                     .await;
                 self.hooks.on_error(&msg).await;

@@ -63,6 +63,12 @@ pub struct ClosedTaskRecord {
     pub log_path: String,
     pub incremental_tail: String,
     pub closed_at_ms: u64,
+    #[serde(default)]
+    pub pty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_owner: Option<String>,
+    #[serde(default)]
+    pub input_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +533,9 @@ pub fn reconcile_daemon_restart_at(path: &Path, current_boot_id: &str) -> Sessio
                     log_path: entry.log_path,
                     incremental_tail: tail,
                     closed_at_ms: now_u64,
+                    pty: false,
+                    input_owner: (entry.kind == TaskKind::UserHandoff).then(|| "user".to_string()),
+                    input_bytes: 0,
                 });
                 moved += 1;
             }
@@ -540,6 +549,18 @@ pub fn reconcile_daemon_restart_at(path: &Path, current_boot_id: &str) -> Sessio
                 .saturating_add(u32::try_from(overflow).unwrap_or(u32::MAX));
         }
         moved
+    })
+}
+
+/// Remove a single task from `pending_closure` after live interrupt delivery succeeds.
+pub fn remove_pending_closure_at(path: &Path, task_id: &str) -> SessionResult<()> {
+    let preview = read_task_ledger_at(path)?;
+    if !preview.pending_closure.iter().any(|c| c.task_id == task_id) {
+        return Ok(());
+    }
+    let task_id = task_id.to_string();
+    mutate_task_ledger_at(path, move |ledger| {
+        ledger.pending_closure.retain(|c| c.task_id != task_id);
     })
 }
 
@@ -640,8 +661,8 @@ pub fn format_closed_records_as_interrupt_events(
         events.push(InterruptEvent {
             task_id: rec.task_id.clone(),
             kind: rec.kind,
-            pty: false,
-            input_owner: None,
+            pty: rec.pty,
+            input_owner: rec.input_owner.clone(),
             event_kind,
             command: rec.command.clone(),
             exit_code,
@@ -740,6 +761,9 @@ mod tests {
                     log_path: "/tmp/a.log".into(),
                     incremental_tail: giant_tail.clone(),
                     closed_at_ms: 100 + i as u64,
+                    pty: false,
+                    input_owner: None,
+                    input_bytes: 0,
                 },
             )
             .unwrap();
@@ -817,6 +841,9 @@ mod tests {
                 log_path: "a.log".into(),
                 incremental_tail: String::new(),
                 closed_at_ms: 100,
+                pty: true,
+                input_owner: Some("user".into()),
+                input_bytes: 12,
             },
             ClosedTaskRecord {
                 task_id: "job_handoff_fail".into(),
@@ -827,6 +854,9 @@ mod tests {
                 log_path: "b.log".into(),
                 incremental_tail: "error line".into(),
                 closed_at_ms: 101,
+                pty: true,
+                input_owner: Some("user".into()),
+                input_bytes: 0,
             },
         ];
         let events = format_closed_records_as_interrupt_events(&records, 0);
@@ -858,6 +888,9 @@ mod tests {
                 log_path: "/tmp/a.log".into(),
                 incremental_tail: String::new(),
                 closed_at_ms: 100,
+                pty: false,
+                input_owner: None,
+                input_bytes: 0,
             },
             ClosedTaskRecord {
                 task_id: "job_user_stop".into(),
@@ -868,6 +901,9 @@ mod tests {
                 log_path: "/tmp/a.log".into(),
                 incremental_tail: String::new(),
                 closed_at_ms: 101,
+                pty: false,
+                input_owner: None,
+                input_bytes: 0,
             },
         ];
         let events = format_closed_records_as_interrupt_events(&records, 0);

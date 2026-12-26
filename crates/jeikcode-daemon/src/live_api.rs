@@ -1876,6 +1876,17 @@ async fn drive_prepared_chat_turn(
                     match steer {
                         Some(ChatSteerSignal::Submit(req)) => {
                             let handle = handle.clone();
+                            let sid_ev = session_id.clone();
+                            let bucket_ev = naming_project_bucket.clone();
+                            let preview: String = req
+                                .display_text
+                                .as_deref()
+                                .unwrap_or(&req.text)
+                                .chars()
+                                .take(240)
+                                .collect();
+                            let cid = req.client_input_id.clone();
+                            let urgent = req.urgent;
                             tokio::spawn(async move {
                                 let outcome = steer_into_running_turn(
                                     &handle,
@@ -1886,16 +1897,67 @@ async fn drive_prepared_chat_turn(
                                     req.urgent,
                                 )
                                 .await;
+                                let root = jeikcode_capabilities::session::SessionManager::sessions_root()
+                                    .join(&bucket_ev);
+                                if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                                    let (status, err) = match &outcome {
+                                        Ok(s) => (format!("{s:?}").to_lowercase(), None),
+                                        Err(e) => ("error".to_string(), Some(e.clone())),
+                                    };
+                                    db.record_named_event(
+                                        &sid_ev,
+                                        "steer",
+                                        "submit",
+                                        &status,
+                                        0,
+                                        0,
+                                        None,
+                                        err,
+                                        serde_json::json!({
+                                            "client_input_id": cid,
+                                            "urgent": urgent,
+                                            "text_preview": preview,
+                                        }),
+                                    );
+                                }
                                 let _ = req.done.send(outcome);
                             });
                         }
                         Some(ChatSteerSignal::Cancel { text, message_id, done }) => {
                             let handle = handle.clone();
+                            let sid_ev = session_id.clone();
+                            let bucket_ev = naming_project_bucket.clone();
+                            let mid = message_id.clone();
+                            let preview: Option<String> = text
+                                .as_deref()
+                                .map(|s| s.chars().take(240).collect());
                             tokio::spawn(async move {
                                 let outcome = handle
                                     .cancel_steer(text, message_id)
                                     .await
                                     .map_err(|e| e.to_string());
+                                let root = jeikcode_capabilities::session::SessionManager::sessions_root()
+                                    .join(&bucket_ev);
+                                if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                                    let (status, err) = match &outcome {
+                                        Ok(()) => ("cancelled", None),
+                                        Err(e) => ("error", Some(e.clone())),
+                                    };
+                                    db.record_named_event(
+                                        &sid_ev,
+                                        "steer",
+                                        "cancel",
+                                        status,
+                                        0,
+                                        0,
+                                        None,
+                                        err,
+                                        serde_json::json!({
+                                            "message_id": mid,
+                                            "text_preview": preview,
+                                        }),
+                                    );
+                                }
                                 let _ = done.send(outcome);
                             });
                         }
@@ -1921,6 +1983,20 @@ async fn drive_prepared_chat_turn(
         match &ev {
             CodingRuntimeEvent::ProviderChanged { provider, model } => {
                 crate::update_session_config_from_runtime(&session_id, provider, Some(model), None);
+                let bucket = naming_project_bucket.clone();
+                let sid_m = naming_session_id.clone();
+                let p = provider.clone();
+                let m = model.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                        jeikcode_capabilities::session::SessionManager::sessions_root()
+                            .join(bucket),
+                    );
+                    if let Ok(mut meta) = mgr.read_meta(&sid_m) {
+                        meta.preferred_model = Some(if !p.trim().is_empty() { p } else { m });
+                        let _ = mgr.write_meta(&meta);
+                    }
+                });
             }
             CodingRuntimeEvent::ModelSwitched {
                 provider,
@@ -1934,6 +2010,22 @@ async fn drive_prepared_chat_turn(
                     Some(model),
                     reasoning_effort.as_deref(),
                 );
+                let bucket = naming_project_bucket.clone();
+                let sid_m = naming_session_id.clone();
+                let p = provider.clone();
+                let m = model.clone();
+                let re = reasoning_effort.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                        jeikcode_capabilities::session::SessionManager::sessions_root()
+                            .join(bucket),
+                    );
+                    if let Ok(mut meta) = mgr.read_meta(&sid_m) {
+                        meta.preferred_model = Some(if !p.trim().is_empty() { p } else { m });
+                        meta.reasoning_effort = re;
+                        let _ = mgr.write_meta(&meta);
+                    }
+                });
             }
             _ => {}
         }
@@ -2003,9 +2095,15 @@ async fn drive_prepared_chat_turn(
                 let current_mode = session_mode();
                 let mut accepted_envelope = None;
                 let mut externally_resolved = false;
+                let approval_wait_started = std::time::Instant::now();
+                let mut approval_source = "interactive";
                 let (decision, persist_requested) = match &permission_responders {
-                    None => (fallback_approval_decision(current_mode), false),
+                    None => {
+                        approval_source = "fallback";
+                        (fallback_approval_decision(current_mode), false)
+                    }
                     Some(_) if current_mode == ApprovalMode::Auto => {
+                        approval_source = "auto";
                         let _ = handle.set_mode(jeikcode_coding::RuntimeMode::Auto).await;
                         (PermissionDecision::AllowOnce, false)
                     }
@@ -2032,6 +2130,7 @@ async fn drive_prepared_chat_turn(
                             jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
                                 &session_id,
                             );
+                            approval_source = "channel_closed";
                             (PermissionDecision::Deny, false)
                         } else {
                             let response = await_chat_permission_response(rx, None);
@@ -2051,6 +2150,7 @@ async fn drive_prepared_chat_turn(
                                         jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
                                             &session_id,
                                         );
+                                        approval_source = "cancelled";
                                         break (PermissionDecision::Deny, false);
                                     }
                                     ChatPermissionDriverEvent::Response(outcome) => {
@@ -2074,9 +2174,11 @@ async fn drive_prepared_chat_turn(
                                                 jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
                                                     &session_id,
                                                 );
+                                                approval_source = "timed_out";
                                                 break (PermissionDecision::Deny, false);
                                             }
                                             ChatPermissionWaitOutcome::Closed => {
+                                                approval_source = "closed";
                                                 break (PermissionDecision::Deny, false);
                                             }
                                         }
@@ -2085,6 +2187,7 @@ async fn drive_prepared_chat_turn(
                                         if session_mode() == ApprovalMode::Auto {
                                             let _ = handle.set_mode(jeikcode_coding::RuntimeMode::Auto).await;
                                             responders.unregister(&session_id, &approval_id);
+                                            approval_source = "mode_auto";
                                             break (PermissionDecision::AllowOnce, false);
                                         }
                                         // Another view already answered this request
@@ -2094,6 +2197,7 @@ async fn drive_prepared_chat_turn(
                                         {
                                             responders.unregister(&session_id, &approval_id);
                                             externally_resolved = true;
+                                            approval_source = "external";
                                             break (PermissionDecision::Deny, false);
                                         }
                                     }
@@ -2102,6 +2206,54 @@ async fn drive_prepared_chat_turn(
                         }
                     }
                 };
+                let root = jeikcode_capabilities::session::SessionManager::sessions_root()
+                    .join(&naming_project_bucket);
+                if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root) {
+                    let wait_ms = approval_wait_started.elapsed().as_millis() as u64;
+                    let status = if externally_resolved {
+                        "external"
+                    } else if matches!(
+                        approval_source,
+                        "cancelled" | "timed_out" | "closed" | "channel_closed"
+                    ) {
+                        approval_source
+                    } else {
+                        match decision {
+                            PermissionDecision::AllowOnce => "allow_once",
+                            PermissionDecision::AllowAlways => "allow_always",
+                            _ => "deny",
+                        }
+                    };
+                    db.record_named_event(
+                        &session_id,
+                        "permission",
+                        &approval.tool,
+                        status,
+                        wait_ms,
+                        wait_ms,
+                        Some(approval.call_id.clone()),
+                        None,
+                        serde_json::json!({
+                            "approval_id": approval_id,
+                            "source": approval_source,
+                            "mode": format!("{current_mode:?}"),
+                            "persist": persist_requested,
+                        }),
+                    );
+                    if approval_source == "cancelled" {
+                        db.record_named_event(
+                            &session_id,
+                            "cancel",
+                            "turn_cancel",
+                            "cancelled",
+                            0,
+                            0,
+                            Some(approval.call_id.clone()),
+                            None,
+                            serde_json::json!({ "phase": "waiting_approval", "tool": approval.tool }),
+                        );
+                    }
+                }
                 if externally_resolved {
                     accepted_envelope.take();
                     continue;
@@ -2193,6 +2345,20 @@ async fn drive_prepared_chat_turn(
                     .expect("checked is_some above");
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 responders.register(session_id.clone(), request.id, tx);
+                {
+                    let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                        jeikcode_capabilities::session::SessionManager::sessions_root()
+                            .join(&naming_project_bucket),
+                    );
+                    let _ = mgr.save_session_doc_json(
+                        &session_id,
+                        "pending_user_input",
+                        &serde_json::json!({
+                            "request_id": request.id,
+                            "payload": request.payload,
+                        }),
+                    );
+                }
                 // Register before publishing the SSE event so a very fast browser answer
                 // cannot race the response route and be rejected as stale.
                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Request(request.clone()));
@@ -3946,6 +4112,9 @@ fn log_model_switch_queued(
         applied_at: None,
         message_id: None,
         wait_ms: None,
+        context_window: None,
+        max_tokens: None,
+        thinking_budget: None,
     };
     if let Err(error) = manager.append_model_switch(session_id, &record) {
         tracing::warn!(%error, %session_id, "failed to append queued model-switch log");
@@ -5318,6 +5487,21 @@ pub(crate) async fn live_cancel(
     let cancelled = session_id
         .as_deref()
         .is_some_and(|sid| crate::native_live::cancel_via_registry(sid).is_ok());
+    if let Some(sid) = session_id.as_deref() {
+        if let Ok(db) = crate::daemon_telemetry_db_for_cwd(None) {
+            db.record_named_event(
+                sid,
+                "cancel",
+                "live_cancel",
+                if cancelled { "cancelled" } else { "noop" },
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({ "source": "POST /live/cancel", "cancelled": cancelled }),
+            );
+        }
+    }
     Json(serde_json::json!({ "cancelled": cancelled }))
 }
 

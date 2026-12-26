@@ -155,6 +155,8 @@ fn build_coding_agent_from_tools(
             if let Some(ref shared) = cfg.shared_compaction_config {
                 strategy = strategy.with_compaction_config(Arc::clone(shared));
             }
+            let mgr = jeikcode_capabilities::session::SessionManager::for_project(&cfg.working_dir);
+            strategy = strategy.with_telemetry_sessions_root(mgr.root().to_path_buf());
             Arc::new(strategy)
         })
         .compaction_config(shared_compaction_config)

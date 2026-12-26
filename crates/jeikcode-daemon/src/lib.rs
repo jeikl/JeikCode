@@ -11625,6 +11625,19 @@ async fn post_session_task_input_owner(
                     .into_response();
             }
         };
+    if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+        db.record_named_event(
+            &session_id,
+            "task_ctl",
+            "input_owner",
+            &owner,
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "task_id": trimmed, "input_owner": owner }),
+        );
+    }
     if let (Some(event), Some(coord)) = (return_event, rt.coordinator()) {
         coord.push_task_update(vec![event]).await;
     }
@@ -11664,6 +11677,19 @@ async fn kill_session_task(
     let killed = rt.cancel_tasks(jeikcode_kernel::task_coordinator::CancelScope::SingleTask(
         trimmed.clone(),
     ));
+    if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+        db.record_named_event(
+            &session_id,
+            "task_ctl",
+            "kill",
+            if killed > 0 { "killed" } else { "noop" },
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "task_id": trimmed, "killed": killed }),
+        );
+    }
     publish_tasks_changed(&session_id);
     Json(serde_json::json!({
         "ok": killed > 0,
@@ -15754,6 +15780,10 @@ async fn clear_session_queue_completely(session_id: &str) {
     claims.write().await.remove(session_id);
     let revisions = get_session_queue_revisions_map().await;
     revisions.write().await.remove(session_id);
+    if let Some(store) = sqlite_queue_store() {
+        let _ = store.delete_session_doc(session_id, "queue");
+        let _ = store.delete_session_doc(session_id, "queue_claimed");
+    }
     if let Some(path) = session_queue_file_path(session_id) {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -16402,6 +16432,26 @@ async fn get_session_inputs(
     }))
 }
 
+pub(crate) fn daemon_telemetry_db_for_cwd(
+    cwd: Option<&str>,
+) -> std::io::Result<std::sync::Arc<jeikcode_capabilities::session::telemetry_db::TelemetryDb>> {
+    let root = match cwd.filter(|s| !s.trim().is_empty()) {
+        Some(path) => NativeSessionManager::for_project(std::path::Path::new(path))
+            .root()
+            .to_path_buf(),
+        None => NativeSessionManager::sessions_root().join("_daemon"),
+    };
+    jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(&root)
+}
+
+pub(crate) fn redact_pty_input(input: &str, output_tail: &str) -> String {
+    if jeikcode_capabilities::tools::bash_pty::looks_sensitive_input(input, output_tail) {
+        "[REDACTED]".to_string()
+    } else {
+        input.chars().take(500).collect()
+    }
+}
+
 pub(crate) fn mark_session_telemetry_rewound(
     sessions_root: &std::path::Path,
     session_id: &str,
@@ -16771,6 +16821,25 @@ async fn patch_session_message(
         revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&bucket),
+    ) {
+        db.record_named_event(
+            &id,
+            "session_action",
+            "edit",
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "source_index": real_index,
+                "truncated": truncate_after,
+                "revision": revision,
+            }),
+        );
+    }
 
     (
         StatusCode::OK,
@@ -16962,9 +17031,8 @@ async fn delete_session_message(
                 &id_bg,
                 snapshot.turn_counter.saturating_add(1),
             );
-        }
-        if let Err(error) = manager.write_meta(&meta) {
-            tracing::warn!(session_id = %id_bg, %error, "failed to write session meta after delete");
+        } else if delete_turn {
+            mark_session_telemetry_rewound(manager.root(), &id_bg, snapshot.turn_counter);
         }
         clear_session_telemetry_on_mutation(&manager, &id_bg);
         if let Some(surviving) = derived_turns.as_ref() {
@@ -17061,6 +17129,25 @@ async fn delete_session_message(
         revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&bucket),
+    ) {
+        db.record_named_event(
+            &id,
+            "session_action",
+            "delete",
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "source_index": mutation_start_idx,
+                "delete_turn": delete_turn,
+                "revision": revision,
+            }),
+        );
+    }
 
     (
         StatusCode::OK,
@@ -17329,6 +17416,24 @@ async fn truncate_session(
         revision,
     });
     publish_session_upsert_in_bucket(&bucket, &id);
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&bucket),
+    ) {
+        db.record_named_event(
+            &id,
+            "session_action",
+            "truncate",
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "target_index": keep_count,
+                "revision": revision,
+            }),
+        );
+    }
 
     (
         StatusCode::OK,
@@ -17847,19 +17952,38 @@ async fn fork_session(
 
     let response = ForkSessionResponse {
         success: true,
-        id: new_id,
+        id: new_id.clone(),
         name: forked.meta.name,
-        parent_id: source_id,
-        root_id,
+        parent_id: source_id.clone(),
+        root_id: root_id.clone(),
         working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
             &forked.meta.working_dir,
         )),
-        project_hash: dest_project_hash,
+        project_hash: dest_project_hash.clone(),
         message_count: forked.meta.message_count,
         turn_count: forked.meta.turn_count,
         created_at: u64::try_from(forked.meta.created_at.max(0)).unwrap_or(0) / 1_000,
         source_deleted: is_move,
     };
+    if let Ok(db) = jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(
+        &NativeSessionManager::sessions_root().join(&dest_project_hash),
+    ) {
+        db.record_named_event(
+            &new_id,
+            "session_action",
+            if is_move { "move" } else { "fork" },
+            "ok",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "parent_id": source_id,
+                "root_id": root_id,
+                "source_deleted": is_move,
+            }),
+        );
+    }
 
     (StatusCode::OK, Json(response)).into_response()
 }
@@ -19808,12 +19932,28 @@ async fn chat_steer_cancel(
 
     // 2. 若存在全局活跃 runner handle（Live / 共享会话模式），通过 handle 撤回
     if let Some(handle) = crate::native_live::existing_runner_handle(&req.session_id) {
-        if handle
+        let outcome = handle
             .cancel_steer(req.message.clone(), req.client_input_id.clone())
-            .await
-            .is_ok()
-        {
+            .await;
+        let ok = outcome.is_ok();
+        if ok {
             _cancelled = true;
+        }
+        if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+            db.record_named_event(
+                &resolved_sid,
+                "steer",
+                "cancel",
+                if ok { "cancelled" } else { "error" },
+                0,
+                0,
+                None,
+                outcome.err().map(|e| e.to_string()),
+                serde_json::json!({
+                    "source": "live_handle",
+                    "client_input_id": req.client_input_id,
+                }),
+            );
         }
     }
     publish_session_view(
@@ -24125,6 +24265,9 @@ pub(crate) async fn process_chat_request(
                     applied_at: Some(*applied_at),
                     message_id: Some(message_id.clone()),
                     wait_ms: Some(applied_at.saturating_sub(*requested_at)),
+                    context_window: None,
+                    max_tokens: None,
+                    thinking_budget: None,
                 };
                 if let Err(error) =
                     switch_metrics_manager.append_model_switch(&perm_session_key, &record)
@@ -26365,6 +26508,22 @@ async fn stop_chat(
         });
     let released = cleared_alias && !live_busy;
     if (had_active_op && cleared_alias) || stopped_reg {
+        if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+            db.record_named_event(
+                resolved_session_id.as_deref().unwrap_or(&req.session_id),
+                "cancel",
+                "turn_stop",
+                "cancelled",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "source": "POST /chat/stop",
+                    "released": released,
+                }),
+            );
+        }
         (
             axum::http::StatusCode::OK,
             Json(StopChatResponse {
@@ -26501,19 +26660,61 @@ fn decode_queue_file(content: &str) -> Option<(Vec<QueuedMessageItem>, u64)> {
 
 /// Must be called while holding [`queue_claim_lock_for_session`], so the first read cannot
 /// race a claim or whole-list update for this session.
+fn sqlite_queue_store() -> Option<jeikcode_capabilities::session::SqliteSessionStore> {
+    let home = jeikcode_config::Config::config_dir();
+    if jeikcode_capabilities::session::active_storage_engine_mode(&home)
+        != jeikcode_capabilities::session::StorageEngineMode::Sqlite
+    {
+        return None;
+    }
+    jeikcode_capabilities::session::SqliteSessionStore::open_shared(&home.join("data")).ok()
+}
+
 async fn ensure_session_queue_loaded(session_id: &str) {
     let map = get_session_queues_map().await;
     if map.read().await.contains_key(session_id) {
         return;
     }
 
-    let loaded = if let Some(path) = session_queue_file_path(session_id) {
-        match tokio::fs::read_to_string(path).await {
-            Ok(content) => decode_queue_file(&content),
-            Err(_) => None,
+    let sid_owned = session_id.to_string();
+    let loaded = spawn_blocking_isolated(move || {
+        if let Some(store) = sqlite_queue_store() {
+            if let Ok(Some(bytes)) = store.load_session_doc(&sid_owned, "queue") {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    return decode_queue_file(&text);
+                }
+            }
         }
-    } else {
         None
+    })
+    .await
+    .ok()
+    .flatten();
+    let loaded = match loaded {
+        Some(v) => Some(v),
+        None => {
+            if let Some(path) = session_queue_file_path(session_id) {
+                match tokio::fs::read_to_string(&path).await {
+                    Ok(content) => {
+                        let parsed = decode_queue_file(&content);
+                        if let (Some(ref q), Some(store)) = (&parsed, sqlite_queue_store()) {
+                            if let Ok(bytes) = serde_json::to_vec(&QueueFile {
+                                revision: q.1,
+                                items: q.0.clone(),
+                            }) {
+                                if store.save_session_doc(session_id, "queue", &bytes).is_ok() {
+                                    let _ = tokio::fs::remove_file(&path).await;
+                                }
+                            }
+                        }
+                        parsed
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        }
     };
     let (items, revision) = loaded.unwrap_or_default();
     map.write().await.insert(session_id.to_string(), items);
@@ -26649,9 +26850,35 @@ async fn load_queue_claims(session_id: &str) -> Vec<String> {
         }
     }
     let mut claims = Vec::new();
-    if let Some(path) = session_queue_claims_path(session_id) {
+    let sid_owned = session_id.to_string();
+    let from_db = spawn_blocking_isolated(move || {
+        if let Some(store) = sqlite_queue_store() {
+            if let Ok(Some(bytes)) = store.load_session_doc(&sid_owned, "queue_claimed") {
+                return serde_json::from_slice::<Vec<String>>(&bytes).ok();
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(db_claims) = from_db {
+        claims = db_claims;
+    } else if let Some(path) = session_queue_claims_path(session_id) {
         if let Ok(text) = tokio::fs::read_to_string(&path).await {
             claims = serde_json::from_str::<Vec<String>>(&text).unwrap_or_default();
+            if !claims.is_empty() {
+                if let Some(store) = sqlite_queue_store() {
+                    if let Ok(bytes) = serde_json::to_vec(&claims) {
+                        if store
+                            .save_session_doc(session_id, "queue_claimed", &bytes)
+                            .is_ok()
+                        {
+                            let _ = tokio::fs::remove_file(&path).await;
+                        }
+                    }
+                }
+            }
         }
     }
     let mut writer = map.write().await;
@@ -26667,6 +26894,21 @@ async fn save_queue_claims(session_id: &str, claims: &[String]) {
             writer.remove(session_id);
         } else {
             writer.insert(session_id.to_string(), claims.to_vec());
+        }
+    }
+    if let Some(store) = sqlite_queue_store() {
+        let res = if claims.is_empty() {
+            store.delete_session_doc(session_id, "queue_claimed")
+        } else if let Ok(bytes) = serde_json::to_vec(claims) {
+            store.save_session_doc(session_id, "queue_claimed", &bytes)
+        } else {
+            return;
+        };
+        if res.is_ok() {
+            if let Some(path) = session_queue_claims_path(session_id) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            return;
         }
     }
     if let Some(path) = session_queue_claims_path(session_id) {
@@ -27206,6 +27448,24 @@ async fn persist_session_queue(session_id: &str) {
         .cloned()
         .unwrap_or_default();
     let revision = queue_revision(session_id).await;
+    if let Some(store) = sqlite_queue_store() {
+        let res = if items.is_empty() {
+            store.delete_session_doc(session_id, "queue")
+        } else if let Ok(bytes) = serde_json::to_vec(&QueueFile {
+            revision,
+            items: items.clone(),
+        }) {
+            store.save_session_doc(session_id, "queue", &bytes)
+        } else {
+            return;
+        };
+        if res.is_ok() {
+            if let Some(path) = session_queue_file_path(session_id) {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            return;
+        }
+    }
     if let Some(path) = session_queue_file_path(session_id) {
         if items.is_empty() {
             let _ = tokio::fs::remove_file(&path).await;
@@ -28745,7 +29005,10 @@ async fn handle_terminal_socket(
     });
 
     let proc_input = proc.clone();
+    let term_id_input = term_id.clone();
+    let cwd_input = cwd.clone();
     let mut recv_task = tokio::spawn(async move {
+        let mut line_buf = String::new();
         while let Some(Ok(msg)) = ws_receiver.next().await {
             match msg {
                 Message::Text(text) => {
@@ -28754,6 +29017,51 @@ async fn handle_terminal_socket(
                         continue;
                     }
                     terminal_session::write_terminal_bytes(&proc_input, text.as_bytes());
+                    for ch in text.chars() {
+                        if ch == '\x03' {
+                            line_buf.clear();
+                            if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd_input)) {
+                                db.record_named_event(
+                                    &format!("terminal:{term_id_input}"),
+                                    "pty_input",
+                                    &term_id_input,
+                                    "interrupt",
+                                    0,
+                                    0,
+                                    None,
+                                    None,
+                                    serde_json::json!({ "source": "ws", "input": "^C", "raw_log_persisted": false }),
+                                );
+                            }
+                        } else if ch == '\r' || ch == '\n' {
+                            let cmd = std::mem::take(&mut line_buf);
+                            let trimmed = cmd.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd_input)) {
+                                    db.record_named_event(
+                                        &format!("terminal:{term_id_input}"),
+                                        "pty_input",
+                                        &term_id_input,
+                                        "sent",
+                                        0,
+                                        0,
+                                        None,
+                                        None,
+                                        serde_json::json!({
+                                            "source": "ws",
+                                            "input": redact_pty_input(trimmed, ""),
+                                            "input_bytes": trimmed.len(),
+                                            "raw_log_persisted": false,
+                                        }),
+                                    );
+                                }
+                            }
+                        } else if ch == '\x7f' || ch == '\x08' {
+                            line_buf.pop();
+                        } else if !ch.is_control() && line_buf.len() < 1024 {
+                            line_buf.push(ch);
+                        }
+                    }
                 }
                 Message::Binary(bin) => {
                     terminal_session::write_terminal_bytes(&proc_input, &bin);
@@ -28835,6 +29143,19 @@ async fn terminal_create(Json(req): Json<TerminalCreatePayload>) -> impl IntoRes
         timestamp: now.as_millis() as i64,
     };
     guard.insert(term_id.clone(), item);
+    if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd)) {
+        db.record_named_event(
+            &format!("terminal:{term_id}"),
+            "pty_lifecycle",
+            &term_id,
+            "created",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "cwd": cwd, "raw_log_persisted": false }),
+        );
+    }
     publish_global(GlobalWireEvent::TerminalUpdated { cwd: cwd.clone() });
     Json(serde_json::json!({
         "success": true,
@@ -28900,6 +29221,19 @@ async fn terminal_close(Json(req): Json<TerminalClosePayload>) -> impl IntoRespo
     let cwd = removed
         .map(|item| item.cwd)
         .unwrap_or_else(|| ".".to_string());
+    if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd)) {
+        db.record_named_event(
+            &format!("terminal:{}", req.terminal_id),
+            "pty_lifecycle",
+            &req.terminal_id,
+            "closed",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "cwd": cwd, "raw_log_persisted": false }),
+        );
+    }
     publish_global(GlobalWireEvent::TerminalUpdated { cwd });
     if let Some(proc) = terminal_session::take_live_terminal(&req.terminal_id) {
         tokio::task::spawn_blocking(move || {
@@ -28924,12 +29258,52 @@ async fn terminal_input(Json(req): Json<TerminalInputPayload>) -> impl IntoRespo
         if let Some(proc) = terminal_session::lookup_live_terminal(&req.terminal_id) {
             terminal_session::write_terminal_bytes(&proc, b"\x03");
         }
+        let term_cwd = daemon_terminals()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.terminal_id)
+            .map(|t| t.cwd.clone());
+        if let Ok(db) = daemon_telemetry_db_for_cwd(term_cwd.as_deref()) {
+            db.record_named_event(
+                &format!("terminal:{}", req.terminal_id),
+                "pty_input",
+                &req.terminal_id,
+                "interrupt",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({ "input": "^C", "raw_log_persisted": false }),
+            );
+        }
         return Json(serde_json::json!({ "success": true, "output": "^C\r\n" }));
     }
 
     // 交互式 PTY 用 `\r` 提交；不要再追加 `\n`，否则 bash 会连着执行两次。
     if let Some(proc) = terminal_session::lookup_live_terminal(&req.terminal_id) {
         terminal_session::write_terminal_command(&proc, &input);
+        let term_cwd = daemon_terminals()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.terminal_id)
+            .map(|t| t.cwd.clone());
+        if let Ok(db) = daemon_telemetry_db_for_cwd(term_cwd.as_deref()) {
+            db.record_named_event(
+                &format!("terminal:{}", req.terminal_id),
+                "pty_input",
+                &req.terminal_id,
+                "sent",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "input": redact_pty_input(&input, ""),
+                    "input_bytes": input.len(),
+                    "raw_log_persisted": false,
+                }),
+            );
+        }
         return Json(serde_json::json!({ "success": true, "output": "" }));
     }
 
@@ -28941,6 +29315,8 @@ async fn terminal_input(Json(req): Json<TerminalInputPayload>) -> impl IntoRespo
             .unwrap_or_else(|| ".".to_string())
     };
 
+    let input_for_telemetry = input.clone();
+    let cwd_for_telemetry = cwd.clone();
     let output_str = tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         let output = std::process::Command::new("powershell")
@@ -28982,6 +29358,25 @@ async fn terminal_input(Json(req): Json<TerminalInputPayload>) -> impl IntoRespo
                 }
             }
         }
+    }
+    if let Ok(db) = daemon_telemetry_db_for_cwd(Some(&cwd_for_telemetry)) {
+        let input_preview = redact_pty_input(&input_for_telemetry, &output_str);
+        let output_preview: String = output_str.chars().take(240).collect();
+        db.record_named_event(
+            &format!("terminal:{}", req.terminal_id),
+            "pty_input",
+            &req.terminal_id,
+            "ran",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "input": input_preview,
+                "output_preview": output_preview,
+                "raw_log_persisted": false,
+            }),
+        );
     }
 
     Json(serde_json::json!({ "success": true, "output": output_str }))
@@ -29214,6 +29609,19 @@ async fn admit_chat_steer(
                 );
             }
             "cancelled" => {
+                if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+                    db.record_named_event(
+                        &req.session_id,
+                        "steer",
+                        "reject",
+                        "cancelled",
+                        0,
+                        0,
+                        None,
+                        Some("steer was cancelled".to_string()),
+                        serde_json::json!({ "client_input_id": req.client_input_id }),
+                    );
+                }
                 return (
                     StatusCode::CONFLICT,
                     Json(ChatSteerResponse {
@@ -29465,6 +29873,19 @@ async fn chat_steer(
                 }
             }
             "cancelled" => {
+                if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+                    db.record_named_event(
+                        &req.session_id,
+                        "steer",
+                        "reject",
+                        "cancelled",
+                        0,
+                        0,
+                        None,
+                        Some("steer was cancelled".to_string()),
+                        serde_json::json!({ "client_input_id": req.client_input_id }),
+                    );
+                }
                 return (
                     StatusCode::CONFLICT,
                     Json(ChatSteerResponse {
@@ -29527,6 +29948,27 @@ async fn chat_steer(
         };
         if !existing_admitted {
             let _ = append_session_input_async(input).await;
+            if let Ok(db) = daemon_telemetry_db_for_cwd(None) {
+                db.record_named_event(
+                    &req.session_id,
+                    "steer",
+                    if req.urgent {
+                        "promote_urgent"
+                    } else {
+                        "admit"
+                    },
+                    "admitted",
+                    0,
+                    0,
+                    None,
+                    None,
+                    serde_json::json!({
+                        "client_input_id": client_id,
+                        "urgent": req.urgent,
+                        "text_preview": req.message.chars().take(240).collect::<String>(),
+                    }),
+                );
+            }
         }
         Some(make_queue_item(client_id, "steering"))
     } else {
@@ -43275,6 +43717,7 @@ mod adaptive_sentry_phase3_tests {
                     round: Some(1),
                     task_id: Some("job_det".into()),
                     background_kind: Some(TaskKind::DetachedService),
+                    error_message: None,
                 },
             )
             .unwrap();

@@ -1776,18 +1776,19 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
         if agent_stop {
             // Agent 主动停止：`task_ctl` 已同步拿到终态，静默收口协调器，不投递中断、不弹卡。
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &bg_live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &bg_live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    false,
+                    None,
+                    0,
+                );
             }
             if claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -1797,18 +1798,19 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
             bg_live.publish_terminal(reason, duration_secs);
         } else {
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &bg_live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &bg_live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    false,
+                    None,
+                    0,
+                );
             }
             if !live_wakeup && claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -1831,6 +1833,13 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                         None,
                     ) {
                         coord.push_interrupt_blocking_gate(event).await;
+                        #[cfg(feature = "session")]
+                        if let Some((ref ledger_path, _)) = ledger_binding {
+                            let _ = crate::session::remove_pending_closure_at(
+                                ledger_path,
+                                &bg_live.task_id,
+                            );
+                        }
                     }
                 }
             }
@@ -2213,20 +2222,29 @@ fn spawn_pty_monitor(
             .as_ref()
             .is_some_and(|c| c.can_deliver_live_interrupt());
         let agent_stop = matches!(reason, TaskExitReason::AgentStop);
+        let (agent_input, user_input) = session.input_totals();
+        let pty_input_owner = if task_kind == TaskKind::UserHandoff || session.user_input_takeover()
+        {
+            Some("user".to_string())
+        } else {
+            Some("agent".to_string())
+        };
+        let pty_input_bytes = agent_input.saturating_add(user_input);
         if agent_stop {
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    true,
+                    pty_input_owner.clone(),
+                    pty_input_bytes,
+                );
             }
             if claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -2236,18 +2254,19 @@ fn spawn_pty_monitor(
             live.publish_terminal(reason, duration_secs);
         } else {
             #[cfg(feature = "session")]
-            if !live_wakeup {
-                if let Some((ref ledger_path, _)) = ledger_binding {
-                    record_closed_task_for_exit(
-                        ledger_path,
-                        &live,
-                        task_kind,
-                        &reason,
-                        duration_secs,
-                        log_path.as_deref(),
-                        &tail_lines,
-                    );
-                }
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                record_closed_task_for_exit(
+                    ledger_path,
+                    &live,
+                    task_kind,
+                    &reason,
+                    duration_secs,
+                    log_path.as_deref(),
+                    &tail_lines,
+                    true,
+                    pty_input_owner.clone(),
+                    pty_input_bytes,
+                );
             }
             if !live_wakeup && claimed_coord {
                 if let Some(ref coord) = coord_opt {
@@ -2257,7 +2276,6 @@ fn spawn_pty_monitor(
             live.publish_terminal(reason.clone(), duration_secs);
             if claimed_coord && live_wakeup {
                 if let Some(ref coord) = coord_opt {
-                    let (agent_input, user_input) = session.input_totals();
                     let final_state = match exit_code {
                         Some(code) => format!("exited (code {code})"),
                         None => "exited (code unknown)".to_string(),
@@ -2266,12 +2284,6 @@ fn spawn_pty_monitor(
                         "PTY Final State: {final_state} | Input totals: you {agent_input} / user {user_input} bytes | Output total: {} bytes",
                         session.output_end_offset()
                     );
-                    let pty_input_owner =
-                        if task_kind == TaskKind::UserHandoff || session.user_input_takeover() {
-                            Some("user".to_string())
-                        } else {
-                            Some("agent".to_string())
-                        };
                     if let Some(event) = build_terminal_interrupt_event(
                         &live.task_id,
                         task_kind,
@@ -2285,6 +2297,13 @@ fn spawn_pty_monitor(
                         Some(&pty_detail),
                     ) {
                         coord.push_interrupt_blocking_gate(event).await;
+                        #[cfg(feature = "session")]
+                        if let Some((ref ledger_path, _)) = ledger_binding {
+                            let _ = crate::session::remove_pending_closure_at(
+                                ledger_path,
+                                &live.task_id,
+                            );
+                        }
                     }
                 }
             }
@@ -2298,6 +2317,7 @@ fn spawn_pty_monitor(
 }
 
 #[cfg(feature = "session")]
+#[allow(clippy::too_many_arguments)]
 fn record_closed_task_for_exit(
     ledger_path: &std::path::Path,
     live: &LiveBash,
@@ -2306,6 +2326,9 @@ fn record_closed_task_for_exit(
     duration_secs: u64,
     log_path: Option<&str>,
     tail_lines: &[String],
+    pty: bool,
+    input_owner: Option<String>,
+    input_bytes: u64,
 ) {
     let exit_code = match reason {
         TaskExitReason::NormalExit { code } | TaskExitReason::CommandErrorExit { code } => {
@@ -2331,6 +2354,9 @@ fn record_closed_task_for_exit(
             log_path: log_path.unwrap_or_default().to_string(),
             incremental_tail: tail_lines.join("\n"),
             closed_at_ms,
+            pty,
+            input_owner,
+            input_bytes,
         },
     );
 }

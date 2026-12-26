@@ -157,6 +157,36 @@ pub fn invalidate_precompute_sidecar_if_stale_at(
     let _ = std::fs::remove_file(precompact_path);
     #[cfg(all(feature = "session", feature = "codeintel"))]
     if let Some((data_dir, sid)) = sqlite_precompact_target(precompact_path) {
+        if let Ok(db) =
+            crate::session::telemetry_db::TelemetryDb::open_shared(data_dir.join("telemetry.db"))
+        {
+            db.record_trace_event(
+                &sid,
+                &crate::session::eval_trace::TraceRecord::CompactionEvent {
+                    v: crate::session::eval_trace::EVAL_TRACE_VERSION,
+                    ts_ms: super::compaction_now_ms(),
+                    turn_id: None,
+                    round: None,
+                    epoch_before: None,
+                    epoch_after: None,
+                    lifecycle: "precompute_invalidated".to_string(),
+                    status: "invalidated".to_string(),
+                    strategy: Some("precompute".to_string()),
+                    stage: None,
+                    duration_ms: None,
+                    timeout_secs: None,
+                    used_tokens: None,
+                    ctx_window: None,
+                    reason: Some("bounds_or_fingerprint_mismatch".to_string()),
+                    error_message: None,
+                    detail: Some(serde_json::json!({
+                        "messages": msgs.len(),
+                        "summarized_end": sidecar.summarized_end,
+                        "drain_to": sidecar.drain_to,
+                    })),
+                },
+            );
+        }
         if let Ok(store) = crate::session::SqliteSessionStore::open_shared(&data_dir) {
             let _ = store.delete_session_doc(&sid, "precompact");
         }
@@ -664,11 +694,78 @@ pub(super) struct PrecomputeRuntimeState {
     pub(super) instance_id: u64,
     pub(super) precompute_path: Option<PathBuf>,
     pub(super) session_id: Option<String>,
+    pub(super) telemetry_sessions_root: Option<PathBuf>,
     pub(super) archive: Option<Arc<ArtifactStore>>,
     #[allow(dead_code)]
     pub(super) summary_provider: Option<Arc<dyn LlmProvider>>,
     pub(super) runtime_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     pub(super) shared: Arc<SharedPrecomputeSlot>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_lifecycle_event(
+    sessions_root: Option<&Path>,
+    session_id: Option<&str>,
+    lifecycle: &str,
+    status: &str,
+    strategy: Option<&str>,
+    stage: Option<&str>,
+    duration_ms: Option<u64>,
+    timeout_secs: Option<u64>,
+    used_tokens: Option<u64>,
+    ctx_window: Option<u64>,
+    reason: Option<&str>,
+    error_message: Option<String>,
+    detail: Option<serde_json::Value>,
+) {
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    {
+        let (Some(root), Some(sid)) = (sessions_root, session_id.filter(|s| !s.is_empty())) else {
+            return;
+        };
+        if let Ok(db) = crate::session::telemetry_db::TelemetryDb::for_sessions_root(root) {
+            db.record_trace_event(
+                sid,
+                &crate::session::eval_trace::TraceRecord::CompactionEvent {
+                    v: crate::session::eval_trace::EVAL_TRACE_VERSION,
+                    ts_ms: super::compaction_now_ms(),
+                    turn_id: None,
+                    round: None,
+                    epoch_before: None,
+                    epoch_after: None,
+                    lifecycle: lifecycle.to_string(),
+                    status: status.to_string(),
+                    strategy: strategy.map(str::to_string),
+                    stage: stage.map(str::to_string),
+                    duration_ms,
+                    timeout_secs,
+                    used_tokens,
+                    ctx_window,
+                    reason: reason.map(str::to_string),
+                    error_message,
+                    detail,
+                },
+            );
+        }
+    }
+    #[cfg(not(all(feature = "session", feature = "codeintel")))]
+    {
+        let _ = (
+            sessions_root,
+            session_id,
+            lifecycle,
+            status,
+            strategy,
+            stage,
+            duration_ms,
+            timeout_secs,
+            used_tokens,
+            ctx_window,
+            reason,
+            error_message,
+            detail,
+        );
+    }
 }
 
 impl std::ops::Deref for PrecomputeRuntimeState {
@@ -679,7 +776,11 @@ impl std::ops::Deref for PrecomputeRuntimeState {
     }
 }
 
-fn trace_precompute_restored(session_id: &str, saved: Option<&PrecomputedSidecar>) {
+fn trace_precompute_restored(
+    sessions_root: Option<&Path>,
+    session_id: &str,
+    saved: Option<&PrecomputedSidecar>,
+) {
     let Some(sc) = saved else {
         return;
     };
@@ -694,12 +795,33 @@ fn trace_precompute_restored(session_id: &str, saved: Option<&PrecomputedSidecar
         summary_mode = %sc.summary_mode,
         "compaction precompute sidecar restored from disk"
     );
+    emit_lifecycle_event(
+        sessions_root,
+        Some(session_id),
+        "precompute_restored",
+        "ready",
+        Some("precompute"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(serde_json::json!({
+            "takeoff_at_ms": sc.created_ms,
+            "drain_to": sc.drain_to,
+            "summarized_end": sc.summarized_end,
+            "summary_mode": sc.summary_mode,
+        })),
+    );
 }
 
 impl PrecomputeRuntimeState {
     pub(super) fn new(
         precompute_path: Option<PathBuf>,
         session_id: Option<String>,
+        telemetry_sessions_root: Option<PathBuf>,
         archive: Option<Arc<ArtifactStore>>,
         summary_provider: Option<Arc<dyn LlmProvider>>,
         runtime_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
@@ -712,20 +834,29 @@ impl PrecomputeRuntimeState {
                 existing
             } else {
                 let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
-                trace_precompute_restored(sid, initial_saved.as_ref());
+                trace_precompute_restored(
+                    telemetry_sessions_root.as_deref(),
+                    sid,
+                    initial_saved.as_ref(),
+                );
                 let slot = Arc::new(SharedPrecomputeSlot::new(initial_saved));
                 slots.insert(key, Arc::downgrade(&slot));
                 slot
             }
         } else {
             let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
-            trace_precompute_restored(session_id.as_deref().unwrap_or("-"), initial_saved.as_ref());
+            trace_precompute_restored(
+                telemetry_sessions_root.as_deref(),
+                session_id.as_deref().unwrap_or("-"),
+                initial_saved.as_ref(),
+            );
             Arc::new(SharedPrecomputeSlot::new(initial_saved))
         };
         let rt = Arc::new(Self {
             instance_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             precompute_path,
             session_id,
+            telemetry_sessions_root,
             archive,
             summary_provider,
             runtime_config,
@@ -773,6 +904,24 @@ impl PrecomputeRuntimeState {
             had_inflight = inflight_handle.is_some(),
             "compaction precompute cancelled and purged"
         );
+        emit_lifecycle_event(
+            self.telemetry_sessions_root.as_deref(),
+            self.session_id.as_deref(),
+            "precompute_cancelled",
+            "cancelled",
+            Some("precompute"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("purged"),
+            None,
+            Some(serde_json::json!({
+                "had_saved": stale_saved.is_some(),
+                "had_inflight": inflight_handle.is_some(),
+            })),
+        );
         drop(inflight_handle);
         purge_sidecar_and_unpin(
             self.precompute_path.as_deref(),
@@ -800,6 +949,21 @@ impl PrecomputeRuntimeState {
                 status = "cancelled",
                 generation,
                 "compaction precompute inflight cancelled"
+            );
+            emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "precompute_cancelled",
+                "cancelled",
+                Some("precompute"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("inflight_only"),
+                None,
+                Some(serde_json::json!({ "generation": generation })),
             );
         }
     }
@@ -830,6 +994,25 @@ impl PrecomputeRuntimeState {
                         messages = msgs.len(),
                         "compaction precompute result invalidated (edited or rewound)"
                     );
+                    emit_lifecycle_event(
+                        self.telemetry_sessions_root.as_deref(),
+                        self.session_id.as_deref(),
+                        "precompute_invalidated",
+                        "invalidated",
+                        Some("precompute"),
+                        Some("saved_sidecar"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("edited_or_rewound"),
+                        None,
+                        Some(serde_json::json!({
+                            "summarized_end": sc.summarized_end,
+                            "drain_to": sc.drain_to,
+                            "messages": msgs.len(),
+                        })),
+                    );
                     artifact_to_unpin = sc.artifact_id.clone();
                     g.saved = None;
                     g.held_discard_reason = Some("edited_or_rewound".to_string());
@@ -853,6 +1036,25 @@ impl PrecomputeRuntimeState {
                         drain_to = inf.drain_to,
                         messages = msgs.len(),
                         "compaction precompute inflight invalidated (edited or rewound)"
+                    );
+                    emit_lifecycle_event(
+                        self.telemetry_sessions_root.as_deref(),
+                        self.session_id.as_deref(),
+                        "precompute_invalidated",
+                        "invalidated",
+                        Some("precompute"),
+                        Some("inflight_task"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("edited_or_rewound"),
+                        None,
+                        Some(serde_json::json!({
+                            "summarized_end": inf.summarized_end,
+                            "drain_to": inf.drain_to,
+                            "messages": msgs.len(),
+                        })),
                     );
                     cancel_tok = Some(inf.cancel.clone());
                     g.generation = g.generation.saturating_add(1);

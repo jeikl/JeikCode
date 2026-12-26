@@ -1153,6 +1153,7 @@ impl LifecycleHooks for DisplayHook {
         &self,
         _report: &CompactReport,
         notice: &SystemNotice,
+        _metrics: Option<&jeikcode_kernel::message::CompactionMetrics>,
         ctx: Option<&TurnCtx>,
     ) {
         let turn_id = ctx.map(|c| c.turn_id).unwrap_or(0);
@@ -3831,7 +3832,7 @@ mod tests {
             turn_id: Some(1),
             persist: true,
         };
-        hook.post_compaction(&compact_report, &compact_notice, Some(&ctx))
+        hook.post_compaction(&compact_report, &compact_notice, None, Some(&ctx))
             .await;
 
         let mut a2 = Message::assistant("最终回复", Vec::new());

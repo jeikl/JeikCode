@@ -1647,7 +1647,9 @@ pub fn assemble(
                 if let Ok(pre_path) = binding.manager.precompact_path(&binding.id) {
                     strategy = strategy.with_precompute_path(pre_path);
                 }
-                strategy = strategy.with_session_id(&binding.id);
+                strategy = strategy
+                    .with_session_id(&binding.id)
+                    .with_telemetry_sessions_root(binding.manager.root().to_path_buf());
             }
             strategy = strategy
                 .with_compaction_config(Arc::clone(&parts.shared_compaction_config))

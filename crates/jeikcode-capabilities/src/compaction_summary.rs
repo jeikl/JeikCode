@@ -1093,6 +1093,7 @@ async fn collect_with_thinking_fallback(
     opts: &mut ChatOptions,
     cancel: Option<&CancellationToken>,
     deadline: Instant,
+    telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
     let max_body =
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
@@ -1116,13 +1117,31 @@ async fn collect_with_thinking_fallback(
     {
         Ok(result) => result,
         Err(_) => {
+            let elapsed_ms = first_started.elapsed().as_millis() as u64;
             tracing::warn!(
                 attempt = 1,
                 reasoning_effort = ?first_effort,
-                elapsed_ms = first_started.elapsed().as_millis() as u64,
+                elapsed_ms,
                 budget_ms = first_budget.as_millis() as u64,
                 outcome = "timed_out",
                 "compaction summary attempt timed out"
+            );
+            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                telemetry.0,
+                telemetry.1,
+                "summary_attempt",
+                "timed_out",
+                Some("summary"),
+                Some("attempt_1"),
+                Some(elapsed_ms),
+                Some(first_budget.as_secs()),
+                None,
+                None,
+                Some("attempt_1_timed_out"),
+                None,
+                Some(
+                    serde_json::json!({ "attempt": 1, "reasoning_effort": format!("{first_effort:?}") }),
+                ),
             );
             if first_off {
                 return Err(SummarizeFailure::TimedOut);
@@ -1142,6 +1161,7 @@ async fn collect_with_thinking_fallback(
                 TokenUsage::default(),
                 deadline,
                 "timeout_fallback",
+                telemetry,
             )
             .await;
         }
@@ -1149,12 +1169,30 @@ async fn collect_with_thinking_fallback(
     let first = match first_result {
         Ok(first) => first,
         Err(error) => {
+            let elapsed_ms = first_started.elapsed().as_millis() as u64;
             tracing::warn!(
                 attempt = 1,
                 reasoning_effort = ?first_effort,
-                elapsed_ms = first_started.elapsed().as_millis() as u64,
+                elapsed_ms,
                 outcome = error.log_kind().0,
                 "compaction summary attempt failed"
+            );
+            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                telemetry.0,
+                telemetry.1,
+                "summary_attempt",
+                "failed",
+                Some("summary"),
+                Some("attempt_1"),
+                Some(elapsed_ms),
+                Some(first_budget.as_secs()),
+                None,
+                None,
+                Some(error.log_kind().0),
+                None,
+                Some(
+                    serde_json::json!({ "attempt": 1, "reasoning_effort": format!("{first_effort:?}") }),
+                ),
             );
             return Err(error);
         }
@@ -1163,16 +1201,42 @@ async fn collect_with_thinking_fallback(
     let first_body = normalize_generated_body(&first.text, max_body);
     let thinking_exhausted =
         !first_off && (first.truncated || (first_body.is_empty() && first.saw_reasoning));
+    let elapsed_ms = first_started.elapsed().as_millis() as u64;
     tracing::info!(
         attempt = 1,
         reasoning_effort = ?first_effort,
-        elapsed_ms = first_started.elapsed().as_millis() as u64,
+        elapsed_ms,
         truncated = first.truncated,
         saw_reasoning = first.saw_reasoning,
         called_tool = first.called_tool,
         body_chars = first_body.chars().count(),
         outcome = if thinking_exhausted { "thinking_exhausted" } else { "ok" },
         "compaction summary attempt finished"
+    );
+    crate::compaction::compaction_precompute::emit_lifecycle_event(
+        telemetry.0,
+        telemetry.1,
+        "summary_attempt",
+        if thinking_exhausted { "warning" } else { "ok" },
+        Some("summary"),
+        Some("attempt_1"),
+        Some(elapsed_ms),
+        Some(first_budget.as_secs()),
+        None,
+        None,
+        Some(if thinking_exhausted {
+            "thinking_exhausted"
+        } else {
+            "ok"
+        }),
+        None,
+        Some(serde_json::json!({
+            "attempt": 1,
+            "truncated": first.truncated,
+            "saw_reasoning": first.saw_reasoning,
+            "called_tool": first.called_tool,
+            "body_chars": first_body.chars().count(),
+        })),
     );
     if thinking_exhausted {
         let retry_remaining = deadline.saturating_duration_since(Instant::now());
@@ -1194,6 +1258,7 @@ async fn collect_with_thinking_fallback(
             } else {
                 "empty_reasoning_fallback"
             },
+            telemetry,
         )
         .await;
     }
@@ -1212,6 +1277,7 @@ async fn run_off_thinking_retry(
     mut total_usage: TokenUsage,
     deadline: Instant,
     reason: &'static str,
+    telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
     let mut off_opts = opts.clone();
     off_opts.reasoning_effort = Some(ReasoningEffort::Off);
@@ -1225,6 +1291,21 @@ async fn run_off_thinking_retry(
         budget_ms = remaining.as_millis() as u64,
         "compaction summary retrying with reasoning disabled"
     );
+    crate::compaction::compaction_precompute::emit_lifecycle_event(
+        telemetry.0,
+        telemetry.1,
+        "summary_off_thinking_retry",
+        "started",
+        Some("summary"),
+        Some("attempt_2_off_thinking"),
+        None,
+        Some(remaining.as_secs()),
+        None,
+        None,
+        Some(reason),
+        None,
+        None,
+    );
     let second = match tokio::time::timeout(
         remaining,
         collect_stream_once(provider, pinned, msgs, tools, &off_opts, cancel),
@@ -1233,23 +1314,55 @@ async fn run_off_thinking_retry(
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             tracing::warn!(
                 attempt = 2,
                 reasoning_effort = "off",
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms,
                 outcome = error.log_kind().0,
                 "compaction summary off-thinking retry failed"
+            );
+            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                telemetry.0,
+                telemetry.1,
+                "summary_off_thinking_retry",
+                "failed",
+                Some("summary"),
+                Some("attempt_2_off_thinking"),
+                Some(elapsed_ms),
+                Some(remaining.as_secs()),
+                None,
+                None,
+                Some(error.log_kind().0),
+                None,
+                None,
             );
             return Err(error);
         }
         Err(_) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             tracing::warn!(
                 attempt = 2,
                 reasoning_effort = "off",
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms,
                 budget_ms = remaining.as_millis() as u64,
                 outcome = "timed_out",
                 "compaction summary off-thinking retry timed out"
+            );
+            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                telemetry.0,
+                telemetry.1,
+                "summary_off_thinking_retry",
+                "timed_out",
+                Some("summary"),
+                Some("attempt_2_off_thinking"),
+                Some(elapsed_ms),
+                Some(remaining.as_secs()),
+                None,
+                None,
+                Some("timed_out"),
+                None,
+                None,
             );
             return Err(SummarizeFailure::TimedOut);
         }
@@ -1257,16 +1370,37 @@ async fn run_off_thinking_retry(
     total_usage.merge_max(second.usage);
     *opts = off_opts;
     let second_body = normalize_generated_body(&second.text, max_body);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     tracing::info!(
         attempt = 2,
         reasoning_effort = "off",
-        elapsed_ms = started.elapsed().as_millis() as u64,
+        elapsed_ms,
         truncated = second.truncated,
         saw_reasoning = second.saw_reasoning,
         called_tool = second.called_tool,
         body_chars = second_body.chars().count(),
         outcome = "ok",
         "compaction summary off-thinking retry finished"
+    );
+    crate::compaction::compaction_precompute::emit_lifecycle_event(
+        telemetry.0,
+        telemetry.1,
+        "summary_off_thinking_retry",
+        "ok",
+        Some("summary"),
+        Some("attempt_2_off_thinking"),
+        Some(elapsed_ms),
+        Some(remaining.as_secs()),
+        None,
+        None,
+        Some(reason),
+        None,
+        Some(serde_json::json!({
+            "truncated": second.truncated,
+            "saw_reasoning": second.saw_reasoning,
+            "called_tool": second.called_tool,
+            "body_chars": second_body.chars().count(),
+        })),
     );
     Ok((second_body, second.called_tool, total_usage))
 }
@@ -1406,6 +1540,7 @@ pub(super) async fn execute_unified_summary(
     giant_prefix: Option<&str>,
     pointer: Option<&str>,
     cancel: Option<&CancellationToken>,
+    telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<SummarizeSuccess, SummarizeFailure> {
     let started = Instant::now();
     let timeout_secs = view
@@ -1437,6 +1572,7 @@ pub(super) async fn execute_unified_summary(
             cancel,
             drained_tokens,
             deadline,
+            telemetry,
         )
     };
 
@@ -1485,6 +1621,21 @@ pub(super) async fn execute_unified_summary(
                     tier: CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema,
                     ..
                 }) => {
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "summary_shrink_fallback",
+                        "warning",
+                        Some("summary"),
+                        Some("full_prefix_to_shrink_ladder"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("size_or_schema_suppressed"),
+                        None,
+                        None,
+                    );
                     // 全量自身超出上限或网关协议拒收时，自动降级到草稿瘦身阶梯与分块递归重算。
                 }
                 Err(e) => return Err(e),
@@ -1580,11 +1731,45 @@ pub(super) async fn execute_unified_summary(
                 Err(SummarizeFailure::ProviderSuppressed {
                     tier: CompactionSuppressionTier::Size,
                     ..
-                }) => continue,
+                }) => {
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "summary_shrink_step",
+                        "warning",
+                        Some("summary"),
+                        Some("shrink_ladder"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("size_suppressed"),
+                        None,
+                        Some(serde_json::json!({ "pass_idx": pass_idx, "ratio": ratio })),
+                    );
+                    continue;
+                }
                 Err(SummarizeFailure::ProviderSuppressed {
                     tier: CompactionSuppressionTier::Schema,
                     ..
-                }) if sent_tools => continue,
+                }) if sent_tools => {
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "summary_shrink_step",
+                        "warning",
+                        Some("summary"),
+                        Some("shrink_ladder"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("schema_suppressed"),
+                        None,
+                        Some(serde_json::json!({ "pass_idx": pass_idx, "ratio": ratio })),
+                    );
+                    continue;
+                }
                 // 若 `pass_tools` 已为空且图片/思考均已剥离，继续缩小草稿无法消除 400 Schema 拒收，立即返回避免无效重试。
                 Err(e) => return Err(e),
             }
@@ -1610,6 +1795,7 @@ pub(super) async fn execute_unified_summary(
         0,
         started,
         deadline,
+        telemetry,
     )
     .await
 }
@@ -1625,9 +1811,10 @@ async fn run_summary_with_optional_nudge(
     cancel: Option<&CancellationToken>,
     drained_tokens: usize,
     deadline: Instant,
+    telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<(String, TokenUsage, bool), SummarizeFailure> {
     let (first_body, called_tool, mut total_usage) = collect_with_thinking_fallback(
-        provider, pinned, &msgs, &tools, &mut opts, cancel, deadline,
+        provider, pinned, &msgs, &tools, &mut opts, cancel, deadline, telemetry,
     )
     .await?;
     let need_nudge = (called_tool && first_body.is_empty())
@@ -1636,6 +1823,25 @@ async fn run_summary_with_optional_nudge(
                 || is_summary_degenerate(&first_body, drained_tokens)));
 
     if need_nudge {
+        crate::compaction::compaction_precompute::emit_lifecycle_event(
+            telemetry.0,
+            telemetry.1,
+            "summary_nudge",
+            "warning",
+            Some("summary"),
+            Some("nudge"),
+            None,
+            None,
+            None,
+            None,
+            Some(if called_tool && first_body.is_empty() {
+                "called_tool_empty"
+            } else {
+                "quality_or_degenerate"
+            }),
+            None,
+            None,
+        );
         let mut retry_msgs = msgs;
         let assist_text = if first_body.is_empty() {
             "(no summary produced)".to_string()
@@ -1652,6 +1858,7 @@ async fn run_summary_with_optional_nudge(
             &mut opts,
             cancel,
             deadline,
+            telemetry,
         )
         .await?;
         total_usage.merge_max(second_usage);
@@ -1660,6 +1867,21 @@ async fn run_summary_with_optional_nudge(
             || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
                 && !passes_p1_quality_check(&second_body, second_called_tool))
         {
+            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                telemetry.0,
+                telemetry.1,
+                "summary_degenerate",
+                "failed",
+                Some("summary"),
+                Some("nudge"),
+                None,
+                None,
+                None,
+                None,
+                Some("degenerate_after_nudge"),
+                None,
+                None,
+            );
             return Err(SummarizeFailure::Degenerate);
         }
         return Ok((second_body, total_usage, true));
@@ -1669,6 +1891,21 @@ async fn run_summary_with_optional_nudge(
         || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
             && !passes_p1_quality_check(&first_body, called_tool))
     {
+        crate::compaction::compaction_precompute::emit_lifecycle_event(
+            telemetry.0,
+            telemetry.1,
+            "summary_degenerate",
+            "failed",
+            Some("summary"),
+            Some("attempt_1"),
+            None,
+            None,
+            None,
+            None,
+            Some("degenerate"),
+            None,
+            None,
+        );
         return Err(SummarizeFailure::Degenerate);
     }
     Ok((first_body, total_usage, false))
@@ -1693,6 +1930,7 @@ fn chunk_recursive_summarize<'a>(
     depth: u8,
     started: Instant,
     deadline: Instant,
+    telemetry: (Option<&'a std::path::Path>, Option<&'a str>),
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<SummarizeSuccess, SummarizeFailure>> + Send + 'a>>
 {
     Box::pin(async move {
@@ -1729,6 +1967,7 @@ fn chunk_recursive_summarize<'a>(
                 &mut opts,
                 cancel,
                 deadline,
+                telemetry,
             )
             .await?;
             if is_summary_degenerate(&body, drained_tokens)
@@ -1779,6 +2018,7 @@ fn chunk_recursive_summarize<'a>(
                     &mut call_opts,
                     cancel,
                     deadline,
+                    telemetry,
                 )
                 .await?;
                 Ok::<_, SummarizeFailure>((chunk_idx, raw, usage))
@@ -1821,6 +2061,7 @@ fn chunk_recursive_summarize<'a>(
             depth + 1,
             started,
             deadline,
+            telemetry,
         )
         .await?;
         merged_usage.merge_max(next.usage);

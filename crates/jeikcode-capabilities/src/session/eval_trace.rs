@@ -114,6 +114,74 @@ pub enum TraceRecord {
         bytes_before: usize,
         bytes_after: usize,
         notice_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fold_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_warm: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_hit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_wait_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_watermark_takeover: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_discard_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_tokens_in: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_tokens_out: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_cache_read: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_nudged: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_degenerate: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committed: Option<bool>,
+    },
+    CompactionEvent {
+        v: u32,
+        ts_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch_before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch_after: Option<u64>,
+        lifecycle: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ctx_window: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<serde_json::Value>,
     },
     SystemNotice {
         v: u32,
@@ -230,6 +298,10 @@ struct TraceShared {
     pending_compact_trigger: Mutex<Option<CompactTrigger>>,
     inflight_tools: Mutex<HashMap<String, InflightTool>>,
     io_lock: Mutex<()>,
+    #[cfg(feature = "codeintel")]
+    linkage: RwLock<Option<super::telemetry_db::SpanLinkage>>,
+    #[cfg(not(feature = "codeintel"))]
+    linkage: RwLock<Option<(String, String, Option<String>, Option<String>)>>,
 }
 
 /// 会话级统一追踪与工具指标落盘核心钩子（挂接内核 `LifecycleHooks` + 成对工具中间件）。
@@ -458,12 +530,49 @@ impl SessionTraceHook {
             pending_compact_trigger: Mutex::new(None),
             inflight_tools: Mutex::new(HashMap::new()),
             io_lock: Mutex::new(()),
+            linkage: RwLock::new(None),
         });
         Self { shared }
     }
 
+    pub fn with_parent_context(
+        self,
+        root_session_id: impl Into<String>,
+        agent_run_id: impl Into<String>,
+        parent_call_id: Option<String>,
+        parent_span_id: Option<String>,
+    ) -> Self {
+        if let Ok(mut g) = self.shared.linkage.write() {
+            #[cfg(feature = "codeintel")]
+            {
+                *g = Some(super::telemetry_db::SpanLinkage {
+                    root_session_id: root_session_id.into(),
+                    agent_run_id: agent_run_id.into(),
+                    parent_call_id,
+                    parent_span_id,
+                });
+            }
+            #[cfg(not(feature = "codeintel"))]
+            {
+                *g = Some((
+                    root_session_id.into(),
+                    agent_run_id.into(),
+                    parent_call_id,
+                    parent_span_id,
+                ));
+            }
+        }
+        self
+    }
+
     pub fn with_bundles_dir(self, dir: impl Into<PathBuf>) -> Self {
         // 仅在独立测试或自定义布局初始化期替换目录：构造后立刻设置无并发写入。
+        let linkage = self
+            .shared
+            .linkage
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or(None);
         let shared = Arc::new(TraceShared {
             mgr: self.shared.mgr.clone(),
             session_id: self.shared.session_id.clone(),
@@ -490,6 +599,7 @@ impl SessionTraceHook {
             pending_compact_trigger: Mutex::new(None),
             inflight_tools: Mutex::new(HashMap::new()),
             io_lock: Mutex::new(()),
+            linkage: RwLock::new(linkage),
         });
         Self { shared }
     }
@@ -530,6 +640,11 @@ impl TraceShared {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    #[cfg(feature = "codeintel")]
+    fn current_linkage(&self) -> Option<super::telemetry_db::SpanLinkage> {
+        self.linkage.read().ok().and_then(|g| g.clone())
     }
 
     /// 将单条 trace 记录追加写入 `<id>.trace.jsonl`；超出 `MAX_TRACE_FILE_BYTES` 时自动旋转。
@@ -808,65 +923,80 @@ impl LifecycleHooks for SessionTraceHook {
 
             #[cfg(feature = "codeintel")]
             if !shared.custom_bundles_dir {
-                if let (Ok(blobs), Ok(db)) = (
+                match (
                     super::blob_store::GlobalBlobStore::for_sessions_root(shared.mgr.root()),
                     super::telemetry_db::TelemetryDb::for_sessions_root(shared.mgr.root()),
                 ) {
-                    let stored_hash = if state.known_bundles.contains(&context_hash) {
-                        context_hash.clone()
-                    } else {
-                        match blobs.put_typed(
-                            &encoded_bundle,
-                            super::blob_store::BlobKind::EvalBundle,
-                            Some("application/json"),
-                        ) {
-                            Ok(sha) => {
-                                state.known_bundles.insert(sha.clone());
-                                sha
+                    (Ok(blobs), Ok(db)) => {
+                        let stored_hash = if state.known_bundles.contains(&context_hash) {
+                            context_hash.clone()
+                        } else {
+                            match blobs.put_typed(
+                                &encoded_bundle,
+                                super::blob_store::BlobKind::EvalBundle,
+                                Some("application/json"),
+                            ) {
+                                Ok(sha) => {
+                                    state.known_bundles.insert(sha.clone());
+                                    sha
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        target: "jeikcode::eval",
+                                        %error,
+                                        "failed to store eval context bundle in data/blobs"
+                                    );
+                                    return;
+                                }
                             }
-                            Err(error) => {
-                                tracing::warn!(
-                                    target: "jeikcode::eval",
-                                    %error,
-                                    "failed to store eval context bundle in data/blobs"
-                                );
-                                return;
-                            }
-                        }
-                    };
-                    let seq = state.next_seq;
-                    state.next_seq = state.next_seq.saturating_add(1);
-                    let total_non_system_messages = non_sys.len();
-                    let prev_snapshot = std::mem::take(&mut state.prev_wire_non_sys);
-                    let prefix_keep = common_prefix_len(&prev_snapshot, &non_sys);
-                    let delta = non_sys[prefix_keep..].to_vec();
-                    state.prev_wire_non_sys = non_sys;
-                    drop(state);
+                        };
+                        let seq = state.next_seq;
+                        state.next_seq = state.next_seq.saturating_add(1);
+                        let total_non_system_messages = non_sys.len();
+                        let prev_snapshot = std::mem::take(&mut state.prev_wire_non_sys);
+                        let prefix_keep = common_prefix_len(&prev_snapshot, &non_sys);
+                        let delta = non_sys[prefix_keep..].to_vec();
+                        state.prev_wire_non_sys = non_sys;
+                        drop(state);
 
-                    let ts_ms = now_ms().max(0) as u64;
-                    let thinking_budget = shared
-                        .mgr
-                        .read_meta(&shared.session_id)
-                        .ok()
-                        .and_then(|m| m.thinking_budget);
-                    db.record_eval_round_request_with_budget(
-                        &shared.session_id,
-                        seq,
-                        ts_ms,
-                        ctx.turn_id,
-                        ctx.round,
-                        ctx.request_id,
-                        ctx.cache_epoch,
-                        &provider,
-                        &model,
-                        &stored_hash,
-                        &options,
-                        thinking_budget,
-                        total_non_system_messages,
-                        prefix_keep,
-                        &delta,
-                    );
-                    return;
+                        let ts_ms = now_ms().max(0) as u64;
+                        let thinking_budget = shared
+                            .mgr
+                            .read_meta(&shared.session_id)
+                            .ok()
+                            .and_then(|m| m.thinking_budget);
+                        let linkage = shared.current_linkage();
+                        db.record_eval_round_request_linked(
+                            &shared.session_id,
+                            linkage.as_ref(),
+                            seq,
+                            ts_ms,
+                            ctx.turn_id,
+                            ctx.round,
+                            ctx.request_id,
+                            ctx.cache_epoch,
+                            &provider,
+                            &model,
+                            &stored_hash,
+                            &options,
+                            thinking_budget,
+                            total_non_system_messages,
+                            prefix_keep,
+                            &delta,
+                        );
+                        return;
+                    }
+                    _ if super::sqlite_engine::sqlite_context_for_bucket(shared.mgr.root())
+                        .is_some() =>
+                    {
+                        tracing::warn!(
+                            target: "jeikcode::eval",
+                            session_id = %shared.session_id,
+                            "telemetry/blob store unavailable in sqlite mode; skipping legacy trace write"
+                        );
+                        return;
+                    }
+                    _ => {}
                 }
             }
 
@@ -928,28 +1058,42 @@ impl LifecycleHooks for SessionTraceHook {
         };
         #[cfg(feature = "codeintel")]
         if !self.shared.custom_bundles_dir {
-            if let Ok(db) =
-                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
-            {
-                db.record_eval_round_response(
-                    &self.shared.session_id,
-                    now_ms().max(0) as u64,
-                    meta.turn_id,
-                    meta.round,
-                    meta.request_id,
-                    meta.ttft_ms,
-                    meta.reasoning_elapsed_ms,
-                    meta.elapsed_ms,
-                    meta.tokens,
-                    meta.used_tokens,
-                    meta.ctx_window,
-                    meta.utilization,
-                    &meta.finish_reason,
-                    meta.provider_model.as_deref(),
-                    meta.provider_response_id.as_deref(),
-                    response,
-                );
-                return;
+            match super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root()) {
+                Ok(db) => {
+                    let linkage = self.shared.current_linkage();
+                    db.record_eval_round_response_linked(
+                        &self.shared.session_id,
+                        linkage.as_ref(),
+                        now_ms().max(0) as u64,
+                        meta.turn_id,
+                        meta.round,
+                        meta.request_id,
+                        meta.ttft_ms,
+                        meta.reasoning_elapsed_ms,
+                        meta.elapsed_ms,
+                        meta.tokens,
+                        meta.used_tokens,
+                        meta.ctx_window,
+                        meta.utilization,
+                        &meta.finish_reason,
+                        meta.provider_model.as_deref(),
+                        meta.provider_response_id.as_deref(),
+                        response,
+                    );
+                    return;
+                }
+                Err(_)
+                    if super::sqlite_engine::sqlite_context_for_bucket(self.shared.mgr.root())
+                        .is_some() =>
+                {
+                    tracing::warn!(
+                        target: "jeikcode::eval",
+                        session_id = %self.shared.session_id,
+                        "telemetry.db unavailable in sqlite mode; skipping legacy trace response write"
+                    );
+                    return;
+                }
+                Err(_) => {}
             }
         }
         let record = TraceRecord::RoundResponse {
@@ -992,6 +1136,7 @@ impl LifecycleHooks for SessionTraceHook {
         &self,
         report: &CompactReport,
         notice: &SystemNotice,
+        metrics: Option<&jeikcode_kernel::message::CompactionMetrics>,
         ctx: Option<&TurnCtx>,
     ) {
         let trigger = self
@@ -1013,14 +1158,55 @@ impl LifecycleHooks for SessionTraceHook {
             bytes_before: report.bytes_before,
             bytes_after: report.bytes_after,
             notice_text: notice.text.clone(),
+            strategy: metrics
+                .map(|m| m.strategy.clone())
+                .filter(|s| !s.is_empty()),
+            stage: metrics.map(|m| m.stage.clone()).filter(|s| !s.is_empty()),
+            summary_mode: metrics
+                .map(|m| m.summary_mode.clone())
+                .filter(|s| !s.is_empty()),
+            fold_reason: metrics
+                .and_then(|m| m.fold_reason)
+                .map(|r| format!("{r:?}")),
+            cache_warm: metrics.map(|m| m.cache_warm),
+            summary_ms: metrics.map(|m| m.summary_ms).filter(|&ms| ms > 0),
+            commit_ms: metrics.map(|m| m.commit_ms),
+            held_hit: metrics.map(|m| m.held_hit),
+            held_wait_ms: metrics.map(|m| m.held_wait_ms).filter(|&ms| ms > 0),
+            max_watermark_takeover: metrics.map(|m| m.max_watermark_takeover),
+            suppressed_reason: metrics.and_then(|m| m.suppressed_reason.clone()),
+            held_discard_reason: metrics.and_then(|m| m.held_discard_reason.clone()),
+            summary_tokens_in: metrics.map(|m| m.summary_tokens_in).filter(|&n| n > 0),
+            summary_tokens_out: metrics.map(|m| m.summary_tokens_out).filter(|&n| n > 0),
+            summary_cache_read: metrics.map(|m| m.summary_cache_read).filter(|&n| n > 0),
+            summary_nudged: metrics.map(|m| m.summary_nudged).filter(|&b| b),
+            summary_degenerate: metrics.map(|m| m.summary_degenerate).filter(|&b| b),
+            committed: Some(report.committed),
         };
         #[cfg(feature = "codeintel")]
         if !self.shared.custom_bundles_dir {
-            if let Ok(db) =
-                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
-            {
-                db.record_trace_event(&self.shared.session_id, &record);
-                return;
+            match super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root()) {
+                Ok(db) => {
+                    let linkage = self.shared.current_linkage();
+                    db.record_trace_event_linked(
+                        &self.shared.session_id,
+                        linkage.as_ref(),
+                        &record,
+                    );
+                    return;
+                }
+                Err(_)
+                    if super::sqlite_engine::sqlite_context_for_bucket(self.shared.mgr.root())
+                        .is_some() =>
+                {
+                    tracing::warn!(
+                        target: "jeikcode::eval",
+                        session_id = %self.shared.session_id,
+                        "telemetry.db unavailable in sqlite mode; skipping legacy trace compaction write"
+                    );
+                    return;
+                }
+                Err(_) => {}
             }
         }
         let shared = Arc::clone(&self.shared);
@@ -1046,11 +1232,28 @@ impl LifecycleHooks for SessionTraceHook {
         };
         #[cfg(feature = "codeintel")]
         if !self.shared.custom_bundles_dir {
-            if let Ok(db) =
-                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
-            {
-                db.record_trace_event(&self.shared.session_id, &record);
-                return;
+            match super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root()) {
+                Ok(db) => {
+                    let linkage = self.shared.current_linkage();
+                    db.record_trace_event_linked(
+                        &self.shared.session_id,
+                        linkage.as_ref(),
+                        &record,
+                    );
+                    return;
+                }
+                Err(_)
+                    if super::sqlite_engine::sqlite_context_for_bucket(self.shared.mgr.root())
+                        .is_some() =>
+                {
+                    tracing::warn!(
+                        target: "jeikcode::eval",
+                        session_id = %self.shared.session_id,
+                        "telemetry.db unavailable in sqlite mode; skipping legacy trace notice write"
+                    );
+                    return;
+                }
+                Err(_) => {}
             }
         }
         let shared = Arc::clone(&self.shared);
@@ -1058,6 +1261,185 @@ impl LifecycleHooks for SessionTraceHook {
             shared.append_trace_record(&record);
         })
         .await;
+    }
+
+    async fn on_system_notice_telemetry(&self, notice: &SystemNotice, ctx: &TurnCtx) {
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                let record = TraceRecord::SystemNotice {
+                    v: EVAL_TRACE_VERSION,
+                    ts_ms: now_ms().max(0) as u64,
+                    turn_id: ctx.turn_id,
+                    round: ctx.round,
+                    request_id: ctx.request_id,
+                    event_id: notice.event_id.clone(),
+                    kind: notice.kind.clone(),
+                    severity: notice.severity,
+                    status: notice.status,
+                    revision: notice.revision,
+                    text: notice.text.clone(),
+                };
+                let linkage = self.shared.current_linkage();
+                db.record_trace_event_linked(&self.shared.session_id, linkage.as_ref(), &record);
+            }
+        }
+        #[cfg(not(feature = "codeintel"))]
+        let _ = (notice, ctx);
+    }
+
+    async fn on_error(&self, error: &str) {
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                let linkage = self.shared.current_linkage();
+                let (root_sid, agent_sid) = linkage
+                    .as_ref()
+                    .map(|l| l.resolve(&self.shared.session_id))
+                    .unwrap_or((
+                        self.shared.session_id.as_str(),
+                        self.shared.session_id.as_str(),
+                    ));
+                let turn_id = self.shared.current_turn_id.load(Ordering::Relaxed);
+                let round = self.shared.current_round.load(Ordering::Relaxed);
+                let truncated: String = error.chars().take(512).collect();
+                db.record_named_event_ctx(
+                    root_sid,
+                    Some(agent_sid),
+                    linkage.as_ref().and_then(|l| l.parent_call_id.as_deref()),
+                    turn_id,
+                    round,
+                    "error",
+                    "runtime_error",
+                    "error",
+                    0,
+                    0,
+                    None,
+                    Some(truncated),
+                    serde_json::json!({ "source": "hook_on_error" }),
+                );
+            }
+        }
+        #[cfg(not(feature = "codeintel"))]
+        let _ = error;
+    }
+
+    async fn on_llm_attempt(
+        &self,
+        report: &jeikcode_kernel::hook::LlmAttemptReport,
+        ctx: &TurnCtx,
+    ) {
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                let linkage = self.shared.current_linkage();
+                let (_, fallback_model) = self.shared.current_attribution();
+                let model = report
+                    .provider_model
+                    .as_deref()
+                    .unwrap_or(fallback_model.as_str());
+                db.record_llm_attempt(
+                    &self.shared.session_id,
+                    linkage.as_ref(),
+                    ctx.turn_id,
+                    ctx.round,
+                    ctx.request_id,
+                    model,
+                    report.status,
+                    report.http_status.map(i64::from),
+                    report.retry_attempt,
+                    report.backoff_ms,
+                    report.duration_ms,
+                    report.error_kind.clone(),
+                    report
+                        .error_message
+                        .as_deref()
+                        .map(|s| s.chars().take(512).collect()),
+                    None,
+                );
+            }
+        }
+        #[cfg(not(feature = "codeintel"))]
+        let _ = (report, ctx);
+    }
+
+    async fn on_compaction_failed(
+        &self,
+        trigger: &CompactTrigger,
+        error: &str,
+        ctx: Option<&TurnCtx>,
+    ) {
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                let linkage = self.shared.current_linkage();
+                let record = TraceRecord::CompactionEvent {
+                    v: EVAL_TRACE_VERSION,
+                    ts_ms: now_ms().max(0) as u64,
+                    turn_id: ctx.map(|c| c.turn_id),
+                    round: ctx.map(|c| c.round),
+                    epoch_before: ctx.map(|c| c.cache_epoch),
+                    epoch_after: ctx.map(|c| c.cache_epoch),
+                    lifecycle: "compaction_failed".to_string(),
+                    status: "failed".to_string(),
+                    strategy: None,
+                    stage: None,
+                    duration_ms: None,
+                    timeout_secs: None,
+                    used_tokens: ctx.map(|c| u64::from(c.used_tokens)),
+                    ctx_window: ctx.map(|c| u64::from(c.context_window)),
+                    reason: Some(format!("{trigger:?}")),
+                    error_message: Some(error.chars().take(512).collect()),
+                    detail: None,
+                };
+                db.record_trace_event_linked(&self.shared.session_id, linkage.as_ref(), &record);
+            }
+        }
+        #[cfg(not(feature = "codeintel"))]
+        let _ = (trigger, error, ctx);
+    }
+
+    async fn on_prompt_rejected(&self, reason: &str, ctx: &TurnCtx) {
+        #[cfg(feature = "codeintel")]
+        if !self.shared.custom_bundles_dir {
+            if let Ok(db) =
+                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
+            {
+                let linkage = self.shared.current_linkage();
+                let (root_sid, agent_sid) = linkage
+                    .as_ref()
+                    .map(|l| l.resolve(&self.shared.session_id))
+                    .unwrap_or((
+                        self.shared.session_id.as_str(),
+                        self.shared.session_id.as_str(),
+                    ));
+                db.record_named_event_ctx(
+                    root_sid,
+                    Some(agent_sid),
+                    linkage.as_ref().and_then(|l| l.parent_call_id.as_deref()),
+                    ctx.turn_id,
+                    ctx.round,
+                    "turn_complete",
+                    "prompt_rejected",
+                    "error",
+                    0,
+                    0,
+                    None,
+                    Some(reason.chars().take(512).collect()),
+                    serde_json::json!({ "stop_reason": "prompt_rejected" }),
+                );
+            }
+        }
+        #[cfg(not(feature = "codeintel"))]
+        let _ = (reason, ctx);
     }
 
     async fn turn_complete(&self, _convo: &Conversation, reason: &StopReason, ctx: &TurnCtx) {
@@ -1091,6 +1473,7 @@ impl LifecycleHooks for SessionTraceHook {
                 round: info.round.or(Some(ctx.round)),
                 task_id: None,
                 background_kind: None,
+                error_message: None,
             });
         }
 
@@ -1103,14 +1486,31 @@ impl LifecycleHooks for SessionTraceHook {
         };
         #[cfg(feature = "codeintel")]
         if !self.shared.custom_bundles_dir {
-            if let Ok(db) =
-                super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root())
-            {
-                for metric in &metrics {
-                    self.shared.persist_and_log_tool_metric(metric);
+            match super::telemetry_db::TelemetryDb::for_sessions_root(self.shared.mgr.root()) {
+                Ok(db) => {
+                    for metric in &metrics {
+                        self.shared.persist_and_log_tool_metric(metric);
+                    }
+                    let linkage = self.shared.current_linkage();
+                    db.record_trace_event_linked(
+                        &self.shared.session_id,
+                        linkage.as_ref(),
+                        &record,
+                    );
+                    return;
                 }
-                db.record_trace_event(&self.shared.session_id, &record);
-                return;
+                Err(_)
+                    if super::sqlite_engine::sqlite_context_for_bucket(self.shared.mgr.root())
+                        .is_some() =>
+                {
+                    tracing::warn!(
+                        target: "jeikcode::eval",
+                        session_id = %self.shared.session_id,
+                        "telemetry.db unavailable in sqlite mode; skipping legacy trace turn_complete write"
+                    );
+                    return;
+                }
+                Err(_) => {}
             }
         }
         let shared = Arc::clone(&self.shared);
@@ -1221,6 +1621,19 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
         };
         let truncated = signals.truncated || contains_truncation_marker(&result.content);
         let raw_bytes = signals.raw_result_bytes.unwrap_or(result.content.len());
+        let error_message = if matches!(status, ToolMetricStatus::Error) {
+            let single_line = result
+                .content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            (!single_line.is_empty()).then(|| single_line.chars().take(512).collect())
+        } else {
+            None
+        };
         let record = ToolMetricRecord {
             v: TOOL_METRIC_VERSION,
             call_id: result.call_id.clone(),
@@ -1239,6 +1652,7 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
             round: info.round,
             task_id: background_meta.map(|m| m.task_id.clone()),
             background_kind: background_meta.map(|m| m.kind),
+            error_message,
         };
         let shared = Arc::clone(&self.shared);
         let _ = tokio::task::spawn_blocking(move || {
@@ -1515,6 +1929,7 @@ pub fn evaluate_session_metrics(
                     report.overflow_compaction_count += 1;
                 }
             }
+            TraceRecord::CompactionEvent { .. } => {}
             TraceRecord::SystemNotice {
                 kind,
                 status,
@@ -1821,7 +2236,8 @@ mod tests {
             turn_id: Some(1),
             persist: true,
         };
-        hook.post_compaction(&report, &notice, Some(&ctx)).await;
+        hook.post_compaction(&report, &notice, None, Some(&ctx))
+            .await;
 
         let summary_anchor = Message::synthetic_user("Compacted summary");
         let r2 = vec![sys, summary_anchor];

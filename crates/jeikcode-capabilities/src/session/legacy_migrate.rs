@@ -733,6 +733,9 @@ mod tests {
             applied_at: Some(2_010),
             message_id: Some("m-1".into()),
             wait_ms: Some(10),
+            context_window: None,
+            max_tokens: None,
+            thinking_budget: None,
         };
         fs::write(
             bucket.join(format!("{sid}.model-switches.jsonl")),

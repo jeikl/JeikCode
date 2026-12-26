@@ -104,6 +104,9 @@ pub struct ToolMetricRecord {
     /// 后台任务类型（`promoted_foreground` | `detached_service`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_kind: Option<jeikcode_kernel::tool::TaskKind>,
+    /// Error summary captured when `status == ToolMetricStatus::Error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 const MAX_TARGET_HINT_CHARS: usize = 80;
@@ -206,6 +209,7 @@ impl ToolMetricRecord {
             round: None,
             task_id: None,
             background_kind: None,
+            error_message: None,
         }
     }
 

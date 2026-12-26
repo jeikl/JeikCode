@@ -756,12 +756,15 @@ impl Tool for TaskTool {
                 } else {
                     "subagent-fast"
                 };
-                let trace_hook = Arc::new(SessionTraceHook::new(
-                    mgr.clone(),
-                    &child_id,
-                    provider_label,
-                    &model,
-                ));
+                let trace_hook = Arc::new(
+                    SessionTraceHook::new(mgr.clone(), &child_id, provider_label, &model)
+                        .with_parent_context(
+                            parent_sid.as_str(),
+                            &child_id,
+                            parent_call_id.clone(),
+                            None,
+                        ),
+                );
                 let snap_hook = Arc::new(SnapshotHook::new(mgr.clone(), &child_id, &wd_str));
                 (
                     parent_sid.clone(),

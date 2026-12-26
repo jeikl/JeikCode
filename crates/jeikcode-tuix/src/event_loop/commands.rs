@@ -3155,6 +3155,17 @@ fn execute_slash_command_impl(
                                     ctx.reasoning_effort.as_deref(),
                                     Some(n),
                                 );
+                                {
+                                    let mgr =
+                                        jeikcode_capabilities::session::SessionManager::for_project(
+                                            &ctx.working_dir,
+                                        );
+                                    if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+                                        meta.reasoning_effort = ctx.reasoning_effort.clone();
+                                        meta.thinking_budget = Some(n);
+                                        let _ = mgr.write_meta(&meta);
+                                    }
+                                }
                             }
                             Ok(n) => {
                                 renderer.render(UiLine::Error(
@@ -3215,13 +3226,25 @@ fn execute_slash_command_impl(
                             "  ○ Reasoning effort: default (API auto)\n".to_string(),
                             false,
                         );
+                        let budget = ctx
+                            .config
+                            .provider_config_for_selection(&provider_name)
+                            .and_then(|p| p.thinking_budget);
                         jeikcode_daemon::update_session_config_effort(
                             &ctx.current_session.id,
                             None,
-                            ctx.config
-                                .provider_config_for_selection(&provider_name)
-                                .and_then(|p| p.thinking_budget),
+                            budget,
                         );
+                        {
+                            let mgr = jeikcode_capabilities::session::SessionManager::for_project(
+                                &ctx.working_dir,
+                            );
+                            if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+                                meta.reasoning_effort = None;
+                                meta.thinking_budget = budget;
+                                let _ = mgr.write_meta(&meta);
+                            }
+                        }
                     } else if levels.iter().any(|l| l.eq_ignore_ascii_case(&sub)) || !sub.is_empty()
                     {
                         let mut desired = ctx.config.clone();
@@ -3235,13 +3258,25 @@ fn execute_slash_command_impl(
                             format!("  ○ Reasoning effort set to: {sub}\n"),
                             false,
                         );
+                        let budget = ctx
+                            .config
+                            .provider_config_for_selection(&provider_name)
+                            .and_then(|p| p.thinking_budget);
                         jeikcode_daemon::update_session_config_effort(
                             &ctx.current_session.id,
                             Some(&sub),
-                            ctx.config
-                                .provider_config_for_selection(&provider_name)
-                                .and_then(|p| p.thinking_budget),
+                            budget,
                         );
+                        {
+                            let mgr = jeikcode_capabilities::session::SessionManager::for_project(
+                                &ctx.working_dir,
+                            );
+                            if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+                                meta.reasoning_effort = Some(sub.to_string());
+                                meta.thinking_budget = budget;
+                                let _ = mgr.write_meta(&meta);
+                            }
+                        }
                     } else {
                         renderer.render(UiLine::CommandOutput(format!(
                             "  Usage: /effort {levels_str} | off\n  Shortcut: Ctrl+T\n"

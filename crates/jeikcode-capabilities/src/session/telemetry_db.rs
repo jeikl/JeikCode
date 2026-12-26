@@ -190,8 +190,34 @@ struct ToolDetailMeta {
     background_kind: Option<jeikcode_kernel::tool::TaskKind>,
 }
 
+/// Correlation IDs linking spans across subagent trees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpanLinkage {
+    pub root_session_id: String,
+    pub agent_run_id: String,
+    pub parent_call_id: Option<String>,
+    pub parent_span_id: Option<String>,
+}
+
+impl SpanLinkage {
+    pub fn resolve<'a>(&'a self, fallback_session_id: &'a str) -> (&'a str, &'a str) {
+        let root = if self.root_session_id.is_empty() {
+            fallback_session_id
+        } else {
+            self.root_session_id.as_str()
+        };
+        let agent = if self.agent_run_id.is_empty() {
+            fallback_session_id
+        } else {
+            self.agent_run_id.as_str()
+        };
+        (root, agent)
+    }
+}
+
 struct RoundRequestWrite {
     session_id: String,
+    linkage: Option<SpanLinkage>,
     seq: u64,
     ts_ms: u64,
     turn_id: u64,
@@ -209,6 +235,7 @@ struct RoundRequestWrite {
 
 struct RoundResponseWrite {
     session_id: String,
+    linkage: Option<SpanLinkage>,
     ts_ms: u64,
     turn_id: u64,
     round: u32,
@@ -226,6 +253,24 @@ struct RoundResponseWrite {
     response_msg_blob: Vec<u8>,
 }
 
+struct RoundAttemptWrite {
+    session_id: String,
+    linkage: Option<SpanLinkage>,
+    ts_ms: u64,
+    turn_id: u64,
+    round: u32,
+    request_id: u64,
+    model: String,
+    status: String,
+    http_status: Option<i64>,
+    retry_attempt: u32,
+    backoff_ms: u64,
+    duration_ms: Option<u64>,
+    error_kind: Option<String>,
+    error_message: Option<String>,
+    detail_json: Option<String>,
+}
+
 enum TelemetryWriteCmd {
     Span {
         seq: u64,
@@ -234,6 +279,7 @@ enum TelemetryWriteCmd {
     ToolMetric {
         seq: u64,
         session_id: String,
+        linkage: Option<SpanLinkage>,
         record: Box<ToolMetricRecord>,
     },
     RoundRequest {
@@ -243,6 +289,10 @@ enum TelemetryWriteCmd {
     RoundResponse {
         seq: u64,
         resp: Box<RoundResponseWrite>,
+    },
+    RoundAttempt {
+        seq: u64,
+        attempt: Box<RoundAttemptWrite>,
     },
     ModelSwitch {
         seq: u64,
@@ -304,6 +354,7 @@ impl TelemetryWriteCmd {
             | Self::ToolMetric { seq, .. }
             | Self::RoundRequest { seq, .. }
             | Self::RoundResponse { seq, .. }
+            | Self::RoundAttempt { seq, .. }
             | Self::ModelSwitch { seq, .. }
             | Self::SessionTelemetry { seq, .. }
             | Self::ProviderActivityUpsert { seq, .. }
@@ -507,6 +558,25 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
              PRAGMA user_version = 2;",
         )?;
     }
+    if version < 3 {
+        let mut existing = std::collections::HashSet::new();
+        {
+            let mut stmt = tx.prepare("PRAGMA table_info(model_switches)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                existing.insert(name);
+            }
+        }
+        for col in ["context_window", "max_tokens", "thinking_budget"] {
+            if !existing.contains(col) {
+                tx.execute(
+                    &format!("ALTER TABLE model_switches ADD COLUMN {col} INTEGER"),
+                    [],
+                )?;
+            }
+        }
+        tx.execute_batch("PRAGMA user_version = 3;")?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -563,7 +633,10 @@ fn apply_span(tx: &Transaction<'_>, span: &SpanWrite) -> Result<(), rusqlite::Er
              error_kind = COALESCE(excluded.error_kind, trace_spans.error_kind),
              error_message = COALESCE(excluded.error_message, trace_spans.error_message),
              http_status = COALESCE(excluded.http_status, trace_spans.http_status),
+             retry_attempt = MAX(excluded.retry_attempt, trace_spans.retry_attempt),
+             backoff_ms = MAX(excluded.backoff_ms, trace_spans.backoff_ms),
              target_resource = COALESCE(excluded.target_resource, trace_spans.target_resource),
+             args_hash = COALESCE(excluded.args_hash, trace_spans.args_hash),
              result_hash = COALESCE(excluded.result_hash, trace_spans.result_hash),
              repaired_args = MAX(excluded.repaired_args, trace_spans.repaired_args),
              truncated = MAX(excluded.truncated, trace_spans.truncated),
@@ -617,7 +690,11 @@ fn apply_span(tx: &Transaction<'_>, span: &SpanWrite) -> Result<(), rusqlite::Er
         ],
     )?;
 
-    if span.status == "error" || span.error_message.is_some() {
+    if matches!(
+        span.status.as_str(),
+        "error" | "timeout" | "incomplete" | "cancelled" | "deny" | "timed_out"
+    ) || span.error_message.is_some()
+    {
         let _ = tx.execute(
             "DELETE FROM trace_errors_fts WHERE span_id = ?1",
             params![span.span_id],
@@ -647,7 +724,10 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
     match cmd {
         TelemetryWriteCmd::Span { span, .. } => apply_span(tx, &span),
         TelemetryWriteCmd::ToolMetric {
-            session_id, record, ..
+            session_id,
+            linkage,
+            record,
+            ..
         } => {
             let status = tool_status_to_span_status(record.status);
             let error_kind = match record.status {
@@ -658,8 +738,10 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
             let error_message = match record.status {
                 ToolMetricStatus::Error => Some(
                     record
-                        .target_hint
+                        .error_message
                         .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| record.target_hint.clone())
                         .unwrap_or_else(|| format!("{} failed", record.name)),
                 ),
                 ToolMetricStatus::Incomplete => Some(format!("{} incomplete", record.name)),
@@ -673,7 +755,11 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
                     "{}:{}:{}",
                     record.name,
                     status,
-                    record.target_hint.as_deref().unwrap_or("")
+                    record
+                        .error_message
+                        .as_deref()
+                        .or(record.target_hint.as_deref())
+                        .unwrap_or("")
                 );
                 Some(sha256_hex(sig.as_bytes())[..16].to_string())
             } else {
@@ -685,12 +771,16 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
                 background_kind: record.background_kind,
             })
             .ok();
+            let (root_sid, agent_sid) = linkage
+                .as_ref()
+                .map(|l| l.resolve(&session_id))
+                .unwrap_or((session_id.as_str(), session_id.as_str()));
             let span = SpanWrite {
                 span_id: format!("tool:{session_id}:{}", record.call_id),
-                parent_span_id: None,
-                root_session_id: session_id.clone(),
-                agent_run_id: session_id,
-                parent_call_id: None,
+                parent_span_id: linkage.as_ref().and_then(|l| l.parent_span_id.clone()),
+                root_session_id: root_sid.to_string(),
+                agent_run_id: agent_sid.to_string(),
+                parent_call_id: linkage.as_ref().and_then(|l| l.parent_call_id.clone()),
                 turn_id: record.turn_id.unwrap_or(0),
                 round_index: record.round.unwrap_or(0),
                 part_id: None,
@@ -760,7 +850,55 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
                     req.ts_ms as i64,
                 ],
             )?;
-            Ok(())
+            let (root_sid, agent_sid) = req
+                .linkage
+                .as_ref()
+                .map(|l| l.resolve(&req.session_id))
+                .unwrap_or((req.session_id.as_str(), req.session_id.as_str()));
+            let span = SpanWrite {
+                span_id: format!(
+                    "llm:{}:{}:{}:{}",
+                    req.session_id, req.turn_id, req.round, req.request_id
+                ),
+                parent_span_id: req.linkage.as_ref().and_then(|l| l.parent_span_id.clone()),
+                root_session_id: root_sid.to_string(),
+                agent_run_id: agent_sid.to_string(),
+                parent_call_id: req.linkage.as_ref().and_then(|l| l.parent_call_id.clone()),
+                turn_id: req.turn_id,
+                round_index: req.round,
+                part_id: None,
+                event_id: None,
+                call_id: None,
+                kind: "llm_request".to_string(),
+                name: req.model,
+                started_at_ms: req.ts_ms,
+                first_token_ms: None,
+                reasoning_elapsed_ms: None,
+                ended_at_ms: None,
+                duration_ms: None,
+                switch_ms: 0,
+                approval_wait_ms: 0,
+                status: "in_progress".to_string(),
+                error_kind: None,
+                error_message: None,
+                http_status: None,
+                retry_attempt: 0,
+                backoff_ms: 0,
+                target_resource: None,
+                args_hash: None,
+                result_hash: None,
+                repaired_args: false,
+                truncated: false,
+                result_bytes: None,
+                is_repeat_failure: false,
+                utilization: None,
+                stop_reason: None,
+                tokens_in: 0,
+                tokens_out: 0,
+                tokens_cached: 0,
+                detail_json: None,
+            };
+            apply_span(tx, &span)
         }
         TelemetryWriteCmd::RoundResponse { resp, .. } => {
             let updated = tx.execute(
@@ -855,15 +993,20 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
                     ],
                 )?;
             }
+            let (root_sid, agent_sid) = resp
+                .linkage
+                .as_ref()
+                .map(|l| l.resolve(&resp.session_id))
+                .unwrap_or((resp.session_id.as_str(), resp.session_id.as_str()));
             let llm_span = SpanWrite {
                 span_id: format!(
                     "llm:{}:{}:{}:{}",
                     resp.session_id, resp.turn_id, resp.round, resp.request_id
                 ),
-                parent_span_id: None,
-                root_session_id: resp.session_id.clone(),
-                agent_run_id: resp.session_id,
-                parent_call_id: None,
+                parent_span_id: resp.linkage.as_ref().and_then(|l| l.parent_span_id.clone()),
+                root_session_id: root_sid.to_string(),
+                agent_run_id: agent_sid.to_string(),
+                parent_call_id: resp.linkage.as_ref().and_then(|l| l.parent_call_id.clone()),
                 turn_id: resp.turn_id,
                 round_index: resp.round,
                 part_id: None,
@@ -900,14 +1043,132 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
             };
             apply_span(tx, &llm_span)
         }
+        TelemetryWriteCmd::RoundAttempt { seq, attempt } => {
+            let (root_sid, agent_sid) = attempt
+                .linkage
+                .as_ref()
+                .map(|l| l.resolve(&attempt.session_id))
+                .unwrap_or((attempt.session_id.as_str(), attempt.session_id.as_str()));
+            let parent_span_id = format!(
+                "llm:{}:{}:{}:{}",
+                attempt.session_id, attempt.turn_id, attempt.round, attempt.request_id
+            );
+            let span = SpanWrite {
+                span_id: format!(
+                    "llm_att:{}:{}:{}:{}:{}:{}",
+                    attempt.session_id,
+                    attempt.turn_id,
+                    attempt.round,
+                    attempt.request_id,
+                    attempt.retry_attempt,
+                    seq
+                ),
+                parent_span_id: Some(parent_span_id.clone()),
+                root_session_id: root_sid.to_string(),
+                agent_run_id: agent_sid.to_string(),
+                parent_call_id: attempt
+                    .linkage
+                    .as_ref()
+                    .and_then(|l| l.parent_call_id.clone()),
+                turn_id: attempt.turn_id,
+                round_index: attempt.round,
+                part_id: None,
+                event_id: None,
+                call_id: None,
+                kind: "llm_request".to_string(),
+                name: attempt.model.clone(),
+                started_at_ms: attempt
+                    .ts_ms
+                    .saturating_sub(attempt.duration_ms.unwrap_or(0)),
+                first_token_ms: None,
+                reasoning_elapsed_ms: None,
+                ended_at_ms: Some(attempt.ts_ms),
+                duration_ms: attempt.duration_ms,
+                switch_ms: 0,
+                approval_wait_ms: 0,
+                status: attempt.status.clone(),
+                error_kind: attempt.error_kind.clone(),
+                error_message: attempt.error_message.clone(),
+                http_status: attempt.http_status,
+                retry_attempt: attempt.retry_attempt,
+                backoff_ms: attempt.backoff_ms,
+                target_resource: None,
+                args_hash: None,
+                result_hash: None,
+                repaired_args: false,
+                truncated: false,
+                result_bytes: None,
+                is_repeat_failure: false,
+                utilization: None,
+                stop_reason: None,
+                tokens_in: 0,
+                tokens_out: 0,
+                tokens_cached: 0,
+                detail_json: attempt.detail_json.clone(),
+            };
+            apply_span(tx, &span)?;
+            if matches!(attempt.status.as_str(), "error" | "timeout" | "cancelled") {
+                let parent_update = SpanWrite {
+                    span_id: parent_span_id,
+                    parent_span_id: attempt
+                        .linkage
+                        .as_ref()
+                        .and_then(|l| l.parent_span_id.clone()),
+                    root_session_id: root_sid.to_string(),
+                    agent_run_id: agent_sid.to_string(),
+                    parent_call_id: attempt
+                        .linkage
+                        .as_ref()
+                        .and_then(|l| l.parent_call_id.clone()),
+                    turn_id: attempt.turn_id,
+                    round_index: attempt.round,
+                    part_id: None,
+                    event_id: None,
+                    call_id: None,
+                    kind: "llm_request".to_string(),
+                    name: attempt.model,
+                    started_at_ms: attempt
+                        .ts_ms
+                        .saturating_sub(attempt.duration_ms.unwrap_or(0)),
+                    first_token_ms: None,
+                    reasoning_elapsed_ms: None,
+                    ended_at_ms: Some(attempt.ts_ms),
+                    duration_ms: attempt.duration_ms,
+                    switch_ms: 0,
+                    approval_wait_ms: 0,
+                    status: attempt.status,
+                    error_kind: attempt.error_kind,
+                    error_message: attempt.error_message,
+                    http_status: attempt.http_status,
+                    retry_attempt: attempt.retry_attempt,
+                    backoff_ms: attempt.backoff_ms,
+                    target_resource: None,
+                    args_hash: None,
+                    result_hash: None,
+                    repaired_args: false,
+                    truncated: false,
+                    result_bytes: None,
+                    is_repeat_failure: false,
+                    utilization: None,
+                    stop_reason: None,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    tokens_cached: 0,
+                    detail_json: None,
+                };
+                apply_span(tx, &parent_update)?;
+            }
+            Ok(())
+        }
         TelemetryWriteCmd::ModelSwitch {
             session_id, record, ..
         } => {
             tx.execute(
                 "INSERT INTO model_switches (
                      session_id, provider, model, reasoning_effort, status,
-                     requested_at, applied_at, message_id, wait_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     requested_at, applied_at, message_id, wait_ms,
+                     context_window, max_tokens, thinking_budget
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     session_id,
                     record.provider,
@@ -918,6 +1179,9 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
                     record.applied_at.map(|v| v as i64),
                     record.message_id,
                     record.wait_ms.map(|v| v as i64),
+                    record.context_window.map(i64::from),
+                    record.max_tokens.map(i64::from),
+                    record.thinking_budget.map(i64::from),
                 ],
             )?;
             Ok(())
@@ -1394,10 +1658,20 @@ impl TelemetryDb {
     }
 
     pub fn record_tool_metric(&self, session_id: &str, record: &ToolMetricRecord) {
+        self.record_tool_metric_linked(session_id, None, record);
+    }
+
+    pub fn record_tool_metric_linked(
+        &self,
+        session_id: &str,
+        linkage: Option<&SpanLinkage>,
+        record: &ToolMetricRecord,
+    ) {
         let seq = self.next_seq();
         self.send_nonblocking(TelemetryWriteCmd::ToolMetric {
             seq,
             session_id: session_id.to_string(),
+            linkage: linkage.cloned(),
             record: Box::new(record.clone()),
         });
     }
@@ -1464,6 +1738,46 @@ impl TelemetryDb {
         prefix_keep: usize,
         messages_delta: &[Message],
     ) {
+        self.record_eval_round_request_linked(
+            session_id,
+            None,
+            seq_no,
+            ts_ms,
+            turn_id,
+            round,
+            request_id,
+            cache_epoch,
+            provider,
+            model,
+            context_bundle_sha256,
+            options,
+            thinking_budget,
+            total_non_sys_msgs,
+            prefix_keep,
+            messages_delta,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_eval_round_request_linked(
+        &self,
+        session_id: &str,
+        linkage: Option<&SpanLinkage>,
+        seq_no: u64,
+        ts_ms: u64,
+        turn_id: u64,
+        round: u32,
+        request_id: u64,
+        cache_epoch: u64,
+        provider: &str,
+        model: &str,
+        context_bundle_sha256: &str,
+        options: &ChatOptions,
+        thinking_budget: Option<u32>,
+        total_non_sys_msgs: usize,
+        prefix_keep: usize,
+        messages_delta: &[Message],
+    ) {
         let options_json = match thinking_budget {
             Some(budget) => match serde_json::to_value(options) {
                 Ok(mut val) => {
@@ -1501,6 +1815,7 @@ impl TelemetryDb {
             seq,
             req: Box::new(RoundRequestWrite {
                 session_id: session_id.to_string(),
+                linkage: linkage.cloned(),
                 seq: seq_no,
                 ts_ms,
                 turn_id,
@@ -1538,6 +1853,48 @@ impl TelemetryDb {
         provider_response_id: Option<&str>,
         assistant_message: &Message,
     ) {
+        self.record_eval_round_response_linked(
+            session_id,
+            None,
+            ts_ms,
+            turn_id,
+            round,
+            request_id,
+            ttft_ms,
+            reasoning_elapsed_ms,
+            elapsed_ms,
+            tokens,
+            used_tokens,
+            ctx_window,
+            utilization,
+            finish_reason,
+            provider_model,
+            provider_response_id,
+            assistant_message,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_eval_round_response_linked(
+        &self,
+        session_id: &str,
+        linkage: Option<&SpanLinkage>,
+        ts_ms: u64,
+        turn_id: u64,
+        round: u32,
+        request_id: u64,
+        ttft_ms: Option<u64>,
+        reasoning_elapsed_ms: u64,
+        elapsed_ms: u64,
+        tokens: TokenUsage,
+        used_tokens: u32,
+        ctx_window: u32,
+        utilization: f32,
+        finish_reason: &str,
+        provider_model: Option<&str>,
+        provider_response_id: Option<&str>,
+        assistant_message: &Message,
+    ) {
         let blobs = self.blobs_store();
         let dehydrated_msg = blobs
             .as_ref()
@@ -1555,6 +1912,7 @@ impl TelemetryDb {
             seq,
             resp: Box::new(RoundResponseWrite {
                 session_id: session_id.to_string(),
+                linkage: linkage.cloned(),
                 ts_ms,
                 turn_id,
                 round,
@@ -1574,10 +1932,65 @@ impl TelemetryDb {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_llm_attempt(
+        &self,
+        session_id: &str,
+        linkage: Option<&SpanLinkage>,
+        turn_id: u64,
+        round: u32,
+        request_id: u64,
+        model: &str,
+        status: &str,
+        http_status: Option<i64>,
+        retry_attempt: u32,
+        backoff_ms: u64,
+        duration_ms: Option<u64>,
+        error_kind: Option<String>,
+        error_message: Option<String>,
+        detail_json: Option<String>,
+    ) {
+        let seq = self.next_seq();
+        self.send_nonblocking(TelemetryWriteCmd::RoundAttempt {
+            seq,
+            attempt: Box::new(RoundAttemptWrite {
+                session_id: session_id.to_string(),
+                linkage: linkage.cloned(),
+                ts_ms: now_ms_u64(),
+                turn_id,
+                round,
+                request_id,
+                model: model.to_string(),
+                status: status.to_string(),
+                http_status,
+                retry_attempt,
+                backoff_ms,
+                duration_ms,
+                error_kind,
+                error_message,
+                detail_json,
+            }),
+        });
+    }
+
     pub fn record_trace_event(&self, session_id: &str, record: &TraceRecord) {
+        self.record_trace_event_linked(session_id, None, record);
+    }
+
+    pub fn record_trace_event_linked(
+        &self,
+        session_id: &str,
+        linkage: Option<&SpanLinkage>,
+        record: &TraceRecord,
+    ) {
         let Ok(detail_json) = serde_json::to_string(record) else {
             return;
         };
+        let mut duration_ms = 0u64;
+        let mut utilization: Option<f32> = None;
+        let mut http_status: Option<i64> = None;
+        let mut retry_attempt: u32 = 0;
+        let mut error_kind: Option<String> = None;
         let (span_id, kind, name, ts_ms, turn_id, round, event_id, stop_reason, status, err_msg) =
             match record {
                 TraceRecord::Compaction {
@@ -1585,29 +1998,126 @@ impl TelemetryDb {
                     turn_id,
                     round,
                     epoch_after,
+                    trigger,
+                    stage,
+                    commit_ms,
+                    suppressed_reason,
+                    committed,
                     ..
-                } => (
-                    format!("compact:{session_id}:{epoch_after}:{ts_ms}"),
-                    "compaction",
-                    "compaction",
-                    *ts_ms,
-                    turn_id.unwrap_or(0),
-                    round.unwrap_or(0),
-                    None,
-                    None,
-                    "ok",
-                    None,
-                ),
+                } => {
+                    duration_ms = commit_ms.unwrap_or(0);
+                    utilization = match trigger {
+                        jeikcode_kernel::message::CompactTrigger::Auto { utilization } => {
+                            Some(*utilization)
+                        }
+                        _ => None,
+                    };
+                    let span_name = stage
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("compaction");
+                    let status = if *committed == Some(false) {
+                        if suppressed_reason.is_some() {
+                            "suppressed"
+                        } else {
+                            "skipped"
+                        }
+                    } else {
+                        "ok"
+                    };
+                    (
+                        format!("compact:{session_id}:{epoch_after}:{ts_ms}"),
+                        "compaction",
+                        span_name,
+                        *ts_ms,
+                        turn_id.unwrap_or(0),
+                        round.unwrap_or(0),
+                        None,
+                        None,
+                        status,
+                        suppressed_reason.clone(),
+                    )
+                }
+                TraceRecord::CompactionEvent {
+                    ts_ms,
+                    turn_id,
+                    round,
+                    lifecycle,
+                    status: raw_status,
+                    duration_ms: ev_dur,
+                    used_tokens,
+                    ctx_window,
+                    error_message,
+                    ..
+                } => {
+                    duration_ms = ev_dur.unwrap_or(0);
+                    if let (Some(u), Some(w)) = (*used_tokens, *ctx_window) {
+                        if w > 0 {
+                            utilization = Some(u as f32 / w as f32);
+                        }
+                    }
+                    let norm_status = match raw_status.as_str() {
+                        "succeeded" | "ok" | "ready" | "consumed" | "restored" | "saved" => "ok",
+                        "timed_out" | "timeout" => "timeout",
+                        "failed" | "error" => "error",
+                        other => other,
+                    };
+                    if norm_status == "error" || norm_status == "timeout" {
+                        error_kind = Some(format!("compaction_{norm_status}"));
+                    }
+                    let ev_seq = self.next_seq();
+                    (
+                        format!("compact_ev:{session_id}:{lifecycle}:{ts_ms}:{ev_seq}"),
+                        "compaction_event",
+                        lifecycle.as_str(),
+                        *ts_ms,
+                        turn_id.unwrap_or(0),
+                        round.unwrap_or(0),
+                        None,
+                        None,
+                        norm_status,
+                        error_message.clone(),
+                    )
+                }
                 TraceRecord::SystemNotice {
                     ts_ms,
                     turn_id,
                     round,
                     event_id,
+                    kind: notice_kind,
                     severity,
                     text,
                     ..
                 } => {
-                    let is_err = matches!(severity, jeikcode_kernel::event::NoticeSeverity::Error);
+                    use jeikcode_kernel::event::{NoticeKind, NoticeSeverity};
+                    let is_err = matches!(severity, NoticeSeverity::Error);
+                    http_status = parse_http_status_from_text(text);
+                    retry_attempt = parse_retry_attempt_from_text(text);
+                    let status = if is_err {
+                        error_kind = Some(match notice_kind {
+                            NoticeKind::Timeout => "timeout".to_string(),
+                            NoticeKind::RateLimit => "rate_limit".to_string(),
+                            _ => "notice_error".to_string(),
+                        });
+                        "error"
+                    } else if matches!(notice_kind, NoticeKind::RateLimit) {
+                        error_kind = Some("rate_limit".to_string());
+                        "warning"
+                    } else if matches!(notice_kind, NoticeKind::Timeout) {
+                        error_kind = Some("timeout".to_string());
+                        "timeout"
+                    } else if matches!(notice_kind, NoticeKind::Retry) {
+                        error_kind = Some("retry".to_string());
+                        "ok"
+                    } else {
+                        "ok"
+                    };
+                    let captured_msg = (is_err
+                        || matches!(
+                            notice_kind,
+                            NoticeKind::Retry | NoticeKind::RateLimit | NoticeKind::Timeout
+                        ))
+                    .then(|| text.clone());
                     (
                         format!("notice:{session_id}:{event_id}:{ts_ms}"),
                         "system_notice",
@@ -1617,8 +2127,8 @@ impl TelemetryDb {
                         *round,
                         Some(event_id.clone()),
                         None,
-                        if is_err { "error" } else { "ok" },
-                        is_err.then(|| text.clone()),
+                        status,
+                        captured_msg,
                     )
                 }
                 TraceRecord::TurnComplete {
@@ -1627,26 +2137,52 @@ impl TelemetryDb {
                     round,
                     stop_reason,
                     ..
-                } => (
-                    format!("turn:{session_id}:{turn_id}:{ts_ms}"),
-                    "turn_complete",
-                    stop_reason.as_str(),
-                    *ts_ms,
-                    *turn_id,
-                    *round,
-                    None,
-                    Some(stop_reason.clone()),
-                    "ok",
-                    None,
-                ),
+                } => {
+                    let norm_status = match stop_reason.as_str() {
+                        "stopped" => "ok",
+                        "cancelled" => {
+                            error_kind = Some("cancelled".to_string());
+                            "cancelled"
+                        }
+                        "timeout" => {
+                            error_kind = Some("timeout".to_string());
+                            "timeout"
+                        }
+                        "provider_error" | "prompt_rejected" => {
+                            error_kind = Some(stop_reason.clone());
+                            "error"
+                        }
+                        "rate_limited" | "max_rounds" | "max_continuations" | "repeat_loop"
+                        | "tool_loop_detected" | "policy_denied" => {
+                            error_kind = Some(stop_reason.clone());
+                            "warning"
+                        }
+                        _ => "ok",
+                    };
+                    (
+                        format!("turn:{session_id}:{turn_id}:{ts_ms}"),
+                        "turn_complete",
+                        stop_reason.as_str(),
+                        *ts_ms,
+                        *turn_id,
+                        *round,
+                        None,
+                        Some(stop_reason.clone()),
+                        norm_status,
+                        None,
+                    )
+                }
                 TraceRecord::RoundRequest { .. } | TraceRecord::RoundResponse { .. } => return,
             };
+        let (root_sid, agent_sid) = linkage
+            .map(|l| l.resolve(session_id))
+            .unwrap_or((session_id, session_id));
         self.record_span(SpanWrite {
             span_id,
-            parent_span_id: None,
-            root_session_id: session_id.to_string(),
-            agent_run_id: session_id.to_string(),
-            parent_call_id: None,
+            parent_span_id: linkage.and_then(|l| l.parent_span_id.clone()),
+            root_session_id: root_sid.to_string(),
+            agent_run_id: agent_sid.to_string(),
+            parent_call_id: linkage.and_then(|l| l.parent_call_id.clone()),
             turn_id,
             round_index: round,
             part_id: None,
@@ -1657,15 +2193,15 @@ impl TelemetryDb {
             started_at_ms: ts_ms,
             first_token_ms: None,
             reasoning_elapsed_ms: None,
-            ended_at_ms: Some(ts_ms),
-            duration_ms: Some(0),
+            ended_at_ms: Some(ts_ms.saturating_add(duration_ms)),
+            duration_ms: Some(duration_ms),
             switch_ms: 0,
             approval_wait_ms: 0,
             status: status.to_string(),
-            error_kind: (status == "error").then(|| "notice_error".to_string()),
+            error_kind,
             error_message: err_msg,
-            http_status: None,
-            retry_attempt: 0,
+            http_status,
+            retry_attempt,
             backoff_ms: 0,
             target_resource: None,
             args_hash: None,
@@ -1674,7 +2210,7 @@ impl TelemetryDb {
             truncated: false,
             result_bytes: None,
             is_repeat_failure: false,
-            utilization: None,
+            utilization,
             stop_reason,
             tokens_in: 0,
             tokens_out: 0,
@@ -1689,6 +2225,102 @@ impl TelemetryDb {
             seq,
             session_id: session_id.to_string(),
             record: Box::new(record.clone()),
+        });
+    }
+
+    pub fn record_named_event(
+        &self,
+        root_session_id: &str,
+        kind: &str,
+        name: &str,
+        status: &str,
+        duration_ms: u64,
+        approval_wait_ms: u64,
+        call_id: Option<String>,
+        error_message: Option<String>,
+        detail: serde_json::Value,
+    ) {
+        self.record_named_event_ctx(
+            root_session_id,
+            None,
+            None,
+            0,
+            0,
+            kind,
+            name,
+            status,
+            duration_ms,
+            approval_wait_ms,
+            call_id,
+            error_message,
+            detail,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_named_event_ctx(
+        &self,
+        root_session_id: &str,
+        agent_run_id: Option<&str>,
+        parent_call_id: Option<&str>,
+        turn_id: u64,
+        round_index: u32,
+        kind: &str,
+        name: &str,
+        status: &str,
+        duration_ms: u64,
+        approval_wait_ms: u64,
+        call_id: Option<String>,
+        error_message: Option<String>,
+        detail: serde_json::Value,
+    ) {
+        let ts_ms = now_ms_u64();
+        let seq = self.next_seq();
+        let detail_json = serde_json::to_string(&detail).ok();
+        let error_kind = matches!(
+            status,
+            "cancelled" | "timeout" | "failed" | "error" | "deny" | "timed_out"
+        )
+        .then(|| kind.to_string());
+        self.record_span(SpanWrite {
+            span_id: format!("{kind}:{root_session_id}:{name}:{ts_ms}:{seq}"),
+            parent_span_id: None,
+            root_session_id: root_session_id.to_string(),
+            agent_run_id: agent_run_id.unwrap_or(root_session_id).to_string(),
+            parent_call_id: parent_call_id.map(str::to_string),
+            turn_id,
+            round_index,
+            part_id: None,
+            event_id: None,
+            call_id,
+            kind: kind.to_string(),
+            name: name.to_string(),
+            started_at_ms: ts_ms,
+            first_token_ms: None,
+            reasoning_elapsed_ms: None,
+            ended_at_ms: Some(ts_ms.saturating_add(duration_ms)),
+            duration_ms: Some(duration_ms),
+            switch_ms: 0,
+            approval_wait_ms,
+            status: status.to_string(),
+            error_kind,
+            error_message,
+            http_status: None,
+            retry_attempt: 0,
+            backoff_ms: 0,
+            target_resource: None,
+            args_hash: None,
+            result_hash: None,
+            repaired_args: false,
+            truncated: false,
+            result_bytes: None,
+            is_repeat_failure: false,
+            utilization: None,
+            stop_reason: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cached: 0,
+            detail_json,
         });
     }
 
@@ -1982,6 +2614,7 @@ impl TelemetryDb {
                 round: (round > 0).then_some(round),
                 task_id: meta.as_ref().and_then(|m| m.task_id.clone()),
                 background_kind: meta.as_ref().and_then(|m| m.background_kind),
+                error_message: None,
             })
         }) else {
             return Vec::new();
@@ -1996,7 +2629,8 @@ impl TelemetryDb {
         };
         let Ok(mut stmt) = conn.prepare(
             "SELECT provider, model, reasoning_effort, status, requested_at,
-                    applied_at, message_id, wait_ms
+                    applied_at, message_id, wait_ms,
+                    context_window, max_tokens, thinking_budget
              FROM model_switches
              WHERE session_id = ?1
              ORDER BY id ASC",
@@ -2014,6 +2648,9 @@ impl TelemetryDb {
                 applied_at: row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
                 message_id: row.get(6)?,
                 wait_ms: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                context_window: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+                max_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
+                thinking_budget: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
             })
         }) else {
             return Vec::new();
@@ -2158,12 +2795,15 @@ impl TelemetryDb {
                         if let Some(store) = &blobs {
                             store.hydrate_image_contents(&mut assistant_message.images);
                         }
+                        let resp_ts = row
+                            .created_at_ms
+                            .saturating_add(row.elapsed_ms.unwrap_or(0));
                         keyed.push((
-                            row.created_at_ms,
+                            resp_ts,
                             1,
                             TraceRecord::RoundResponse {
                                 v: EVAL_TRACE_VERSION,
-                                ts_ms: row.created_at_ms,
+                                ts_ms: resp_ts,
                                 turn_id: row.turn_id,
                                 round: row.round_index,
                                 request_id: row.request_id,
@@ -2192,7 +2832,7 @@ impl TelemetryDb {
         for span in spans {
             if !matches!(
                 span.kind.as_str(),
-                "compaction" | "system_notice" | "turn_complete"
+                "compaction" | "compaction_event" | "system_notice" | "turn_complete"
             ) {
                 continue;
             }
@@ -2206,6 +2846,54 @@ impl TelemetryDb {
         keyed.sort_by_key(|(ts, ord, _)| (*ts, *ord));
         keyed.into_iter().map(|(_, _, rec)| rec).collect()
     }
+}
+
+fn now_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_http_status_from_text(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+        {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_digit();
+            if prev_ok && next_ok {
+                if let Ok(code) = text[i..i + 3].parse::<i64>() {
+                    if matches!(code, 400..=499 | 500..=599) {
+                        return Some(code);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_retry_attempt_from_text(text: &str) -> u32 {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["retry #", "attempt #", "attempt ", "retry ", "#"] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = &lower[pos + marker.len()..];
+            let digits: String = tail
+                .chars()
+                .skip_while(|c| *c == ' ')
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 && n <= 100 {
+                    return n;
+                }
+            }
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -2478,6 +3166,9 @@ mod tests {
                 applied_at: None,
                 message_id: None,
                 wait_ms: None,
+                context_window: None,
+                max_tokens: None,
+                thinking_budget: None,
             },
         );
         db.upsert_session_telemetry("s-rw", "{}".into(), 3, 5_000);
@@ -2530,5 +3221,182 @@ mod tests {
         assert!(db.read_model_switches("s-rw").is_empty());
         assert_eq!(db.session_telemetry_revision("s-rw"), None);
         drop(blobs);
+    }
+
+    #[test]
+    fn records_compaction_tiers_lifecycle_notice_metadata_and_named_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = TelemetryDb::open(dir.path().join("telemetry.db")).unwrap();
+
+        db.record_trace_event(
+            "s-events",
+            &TraceRecord::Compaction {
+                v: 1,
+                ts_ms: 1000,
+                turn_id: Some(3),
+                round: Some(2),
+                epoch_before: 1,
+                epoch_after: 2,
+                trigger: jeikcode_kernel::message::CompactTrigger::Auto { utilization: 0.77 },
+                removed: 0,
+                bytes_before: 1000,
+                bytes_after: 600,
+                notice_text: "folded".to_string(),
+                strategy: Some("precompute".to_string()),
+                stage: Some("tier1_cold_fold".to_string()),
+                summary_mode: None,
+                fold_reason: Some("ColdCache".to_string()),
+                cache_warm: Some(false),
+                summary_ms: None,
+                commit_ms: Some(167),
+                held_hit: Some(false),
+                held_wait_ms: None,
+                max_watermark_takeover: Some(false),
+                suppressed_reason: None,
+                held_discard_reason: None,
+                summary_tokens_in: None,
+                summary_tokens_out: None,
+                summary_cache_read: None,
+                summary_nudged: None,
+                summary_degenerate: None,
+                committed: Some(true),
+            },
+        );
+        for _ in 0..2 {
+            db.record_trace_event(
+                "s-events",
+                &TraceRecord::CompactionEvent {
+                    v: 1,
+                    ts_ms: 2000,
+                    turn_id: Some(3),
+                    round: Some(2),
+                    epoch_before: Some(1),
+                    epoch_after: Some(1),
+                    lifecycle: "precompute_finished".to_string(),
+                    status: "timed_out".to_string(),
+                    strategy: Some("precompute".to_string()),
+                    stage: None,
+                    duration_ms: Some(180_000),
+                    timeout_secs: Some(180),
+                    used_tokens: Some(800_000),
+                    ctx_window: Some(1_000_000),
+                    reason: Some("timed_out".to_string()),
+                    error_message: None,
+                    detail: None,
+                },
+            );
+        }
+        db.record_trace_event(
+            "s-events",
+            &TraceRecord::SystemNotice {
+                v: 1,
+                ts_ms: 3000,
+                turn_id: 3,
+                round: 2,
+                request_id: 9,
+                event_id: "retry:1".to_string(),
+                kind: jeikcode_kernel::event::NoticeKind::Retry,
+                severity: jeikcode_kernel::event::NoticeSeverity::Warning,
+                status: jeikcode_kernel::event::NoticeStatus::Active,
+                revision: 1,
+                text: "HTTP 429 rate limited, retry #3".to_string(),
+            },
+        );
+        db.record_named_event(
+            "s-events",
+            "permission",
+            "run_command",
+            "allow_once",
+            420,
+            420,
+            Some("c1".to_string()),
+            None,
+            serde_json::json!({ "source": "interactive" }),
+        );
+        db.record_named_event(
+            "s-events",
+            "steer",
+            "submit",
+            "applied",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "text_preview": "switch direction" }),
+        );
+        db.record_named_event(
+            "s-events",
+            "cancel",
+            "turn_cancel",
+            "cancelled",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "phase": "waiting_approval" }),
+        );
+        db.record_named_event(
+            "terminal:t1",
+            "pty_input",
+            "t1",
+            "sent",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({ "input": "git status", "raw_log_persisted": false }),
+        );
+        db.flush();
+
+        let conn = db.open_reader().unwrap();
+        let (name, dur, util, detail): (String, i64, f64, String) = conn
+            .query_row(
+                "SELECT name, duration_ms, utilization, detail_json FROM trace_spans WHERE root_session_id = 's-events' AND kind = 'compaction'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "tier1_cold_fold");
+        assert_eq!(dur, 167);
+        assert!((util - 0.77).abs() < 0.01);
+        assert!(detail.contains("\"fold_reason\":\"ColdCache\""));
+
+        let ev_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_spans WHERE root_session_id = 's-events' AND kind = 'compaction_event' AND status = 'timeout' AND duration_ms = 180000",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ev_count, 2);
+
+        let (http, retry): (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT http_status, retry_attempt FROM trace_spans WHERE root_session_id = 's-events' AND kind = 'system_notice'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(http, Some(429));
+        assert_eq!(retry, 3);
+
+        for kind in ["permission", "steer", "cancel"] {
+            let cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM trace_spans WHERE root_session_id = 's-events' AND kind = ?1",
+                    params![kind],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 1, "missing span for kind={kind}");
+        }
+        let pty_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_spans WHERE root_session_id = 'terminal:t1' AND kind = 'pty_input'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pty_cnt, 1);
     }
 }

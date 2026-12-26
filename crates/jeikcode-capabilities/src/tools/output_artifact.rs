@@ -82,6 +82,22 @@ impl ArtifactStore {
                 global_blobs: Some(global_blobs),
             },
             Err(error) => {
+                let in_sqlite = dir
+                    .parent()
+                    .and_then(crate::session::sqlite_context_for_bucket)
+                    .is_some();
+                if in_sqlite {
+                    tracing::warn!(
+                        target: "jeikcode::blob_store",
+                        %error,
+                        "failed to open global blob store in sqlite mode; keeping handle fail-closed"
+                    );
+                    return Self {
+                        dir,
+                        watchdog: None,
+                        global_blobs: None,
+                    };
+                }
                 tracing::warn!(
                     target: "jeikcode::blob_store",
                     %error,

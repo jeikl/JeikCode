@@ -1439,8 +1439,35 @@ pub fn write_user_stdin_for_task_checked(
             current_epoch,
         });
     }
+    let end_off = pty.output_end_offset();
+    let tail_for_mask = pty.output_range(end_off.saturating_sub(256), end_off, 256);
     pty.write_stdin_user(data)
         .map_err(WriteUserStdinError::WriteFailed)?;
+    #[cfg(all(feature = "session", feature = "codeintel", not(test)))]
+    if let Ok(db) = crate::session::telemetry_db::TelemetryDb::open_default() {
+        let masked = if crate::tools::bash_pty::looks_sensitive_input(data, &tail_for_mask) {
+            "[REDACTED]".to_string()
+        } else {
+            data.chars().take(500).collect()
+        };
+        db.record_named_event(
+            &_session_id,
+            "pty_input",
+            target,
+            "sent",
+            0,
+            0,
+            None,
+            None,
+            serde_json::json!({
+                "source": "bash_pty",
+                "input": masked,
+                "input_bytes": data.len(),
+                "raw_log_persisted": false,
+            }),
+        );
+    }
+    let _ = tail_for_mask;
     if let Some(coord) = state.coordinator() {
         coord.note_pty_activity(target);
     }

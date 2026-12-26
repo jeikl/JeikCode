@@ -14133,6 +14133,13 @@ pub(crate) fn set_agent_mode(
         .ok();
     jeikcode_daemon::live_set_mode(mode); // daemon ApprovalMode == core Mode
     jeikcode_daemon::update_session_config_approval_mode(&ctx.current_session.id, mode.wire());
+    {
+        let mgr = jeikcode_capabilities::session::SessionManager::for_project(&ctx.working_dir);
+        if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+            meta.approval_mode = Some(mode.wire().to_string());
+            let _ = mgr.write_meta(&meta);
+        }
+    }
     // The footer persistently shows the current mode, so a scrollback feedback line
     // is redundant in the interactive renderer — and it spams on rapid Tab / Shift+Tab
     // cycling. Emit it ONLY in plain mode (pipe / CI), which has no persistent footer.
@@ -15353,6 +15360,26 @@ fn withdraw_pending_steer_to_draft(
             Some(display_text.clone()),
             pending.message_id.clone(),
         );
+        let mgr = jeikcode_capabilities::session::SessionManager::for_project(&ctx.working_dir);
+        if let Ok(db) =
+            jeikcode_capabilities::session::telemetry_db::TelemetryDb::for_sessions_root(mgr.root())
+        {
+            db.record_named_event(
+                &ctx.current_session.id,
+                "steer",
+                "cancel",
+                "cancelled",
+                0,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "source": "tui_withdraw",
+                    "message_id": pending.message_id,
+                    "text_preview": display_text.chars().take(240).collect::<String>(),
+                }),
+            );
+        }
     }
     app.buf.restore_cancelled_text(display_text);
     use std::collections::hash_map::DefaultHasher;
@@ -20615,6 +20642,15 @@ fn handle_runtime_event(
                         &ctx.current_session.id,
                         agent_mode.wire(),
                     );
+                    {
+                        let mgr = jeikcode_capabilities::session::SessionManager::for_project(
+                            &ctx.working_dir,
+                        );
+                        if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+                            meta.approval_mode = Some(agent_mode.wire().to_string());
+                            let _ = mgr.write_meta(&meta);
+                        }
+                    }
                     return;
                 }
                 CodingRuntimeEvent::WorkingDirectoryChanged(directory) => {
@@ -28758,13 +28794,23 @@ fn persist_reasoning_effort(ctx: &mut LoopCtx) {
         Ok(commit) => ctx.observed_config_revision = Some(commit.snapshot.revision),
         Err(e) => eprintln!("[reasoning_effort] failed to save config: {e}"),
     }
+    let budget = ctx
+        .config
+        .provider_config_for_selection(&selection)
+        .and_then(|provider| provider.thinking_budget);
     jeikcode_daemon::update_session_config_effort(
         &ctx.current_session.id,
         ctx.reasoning_effort.as_deref(),
-        ctx.config
-            .provider_config_for_selection(&selection)
-            .and_then(|provider| provider.thinking_budget),
+        budget,
     );
+    {
+        let mgr = jeikcode_capabilities::session::SessionManager::for_project(&ctx.working_dir);
+        if let Ok(mut meta) = mgr.read_meta(&ctx.current_session.id) {
+            meta.reasoning_effort = ctx.reasoning_effort.clone();
+            meta.thinking_budget = budget;
+            let _ = mgr.write_meta(&meta);
+        }
+    }
 }
 
 pub(crate) fn reasoning_effort_applicable_on_provider(ctx: &LoopCtx) -> bool {

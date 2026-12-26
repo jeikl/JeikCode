@@ -634,7 +634,7 @@ impl SqliteSessionStore {
         Ok(Some(snap))
     }
 
-    /// Store a lossless zstd-compressed session document (`presentation`, `transcript`,
+    /// Store a plain UTF-8 session document (`presentation`, `transcript`,
     /// `display_meta`, `display_log`, `display_index`, `images`, `request`) inside the session shard.
     pub fn save_session_doc(
         &self,
@@ -1291,8 +1291,23 @@ impl SqliteSessionStore {
                 if replace_all {
                     retained_ids.insert(item_id.clone());
                 }
-                let tool_name = rec.tool_calls.first().map(|tc| tc.name.clone());
-                let tool_args = rec.tool_calls.first().map(|tc| tc.arguments.clone());
+                let tool_name = (!rec.tool_calls.is_empty()).then(|| {
+                    rec.tool_calls
+                        .iter()
+                        .map(|tc| tc.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                let tool_args = (!rec.tool_calls.is_empty()).then(|| {
+                    rec.tool_calls
+                        .iter()
+                        .map(|tc| tc.arguments.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                let tool_output_idx = (rec.role == "tool" && !rec.content.is_empty())
+                    .then(|| rec.content.chars().take(1024).collect::<String>());
+                let stop_reason: Option<String> = None;
                 let notice_kind = rec
                     .notice_kind
                     .as_ref()
@@ -1310,10 +1325,12 @@ impl SqliteSessionStore {
                              reasoning_text = ?4,
                              tool_name = ?5,
                              tool_args_idx = ?6,
-                             is_error = ?7,
-                             elapsed_ms = ?8,
-                             notice_kind = ?9,
-                             severity = ?10
+                             tool_output_idx = COALESCE(?7, tool_output_idx),
+                             is_error = ?8,
+                             elapsed_ms = ?9,
+                             notice_kind = ?10,
+                             severity = ?11,
+                             created_at_ms = CASE WHEN created_at_ms = 0 AND ?12 > 0 THEN ?12 ELSE created_at_ms END
                          WHERE id = ?1 AND session_id = ?2",
                         params![
                             item_id,
@@ -1322,10 +1339,12 @@ impl SqliteSessionStore {
                             rec.reasoning,
                             tool_name,
                             tool_args,
+                            tool_output_idx,
                             i64::from(rec.is_error),
                             rec.elapsed_ms.map(|v| v as i64),
                             notice_kind,
                             severity,
+                            rec.created_at.unwrap_or(0) as i64,
                         ],
                     )
                     .map_err(io_err)?;
@@ -1348,7 +1367,7 @@ impl SqliteSessionStore {
                              elapsed_ms, notice_kind, severity, created_at_ms
                          ) VALUES (
                              ?1, ?2, ?3, ?4, ?5, 'message', 'both', ?6, ?7, NULL, ?8, ?9,
-                             ?10, ?11, NULL, NULL, ?12, ?13, ?14, ?15, ?16
+                             ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
                          )",
                         params![
                             item_id,
@@ -1362,6 +1381,8 @@ impl SqliteSessionStore {
                             rec.reasoning,
                             tool_name,
                             tool_args,
+                            tool_output_idx,
+                            stop_reason,
                             i64::from(rec.is_error),
                             rec.elapsed_ms.map(|v| v as i64),
                             notice_kind,
@@ -1401,11 +1422,6 @@ impl SqliteSessionStore {
         self.engine.shard(session_id).write_immediate(move |tx| {
             tx.execute(
                 "DELETE FROM session_docs WHERE session_id = ?1",
-                params![sid],
-            )
-            .map_err(io_err)?;
-            tx.execute(
-                "DELETE FROM session_inputs WHERE session_id = ?1",
                 params![sid],
             )
             .map_err(io_err)?;

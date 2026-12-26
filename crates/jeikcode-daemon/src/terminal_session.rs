@@ -641,19 +641,41 @@ fn register_daemon_terminal(term_id: &str, shell_name: &str, cwd: &str) {
 }
 
 fn reap_when_exited(proc: Arc<LiveTerminalProcess>, term_id: String, cwd: String) {
+    let started_at_ms = now_unix_ms();
     tokio::spawn(async move {
         let waited = proc.clone();
-        let _ = tokio::task::spawn_blocking(move || loop {
+        let exit_code: Option<u32> = tokio::task::spawn_blocking(move || loop {
             let status = {
                 let mut child = lock(&waited.child);
                 child.try_wait()
             };
             match status {
-                Ok(Some(_)) | Err(_) => break,
+                Ok(Some(st)) => break Some(st.exit_code()),
+                Err(_) => break None,
                 Ok(None) => std::thread::sleep(Duration::from_millis(200)),
             }
         })
-        .await;
+        .await
+        .ok()
+        .flatten();
+        let duration_ms = now_unix_ms().saturating_sub(started_at_ms).max(0) as u64;
+        if let Ok(db) = crate::daemon_telemetry_db_for_cwd(Some(&cwd)) {
+            db.record_named_event(
+                &format!("terminal:{term_id}"),
+                "pty_lifecycle",
+                &term_id,
+                "exited",
+                duration_ms,
+                0,
+                None,
+                None,
+                serde_json::json!({
+                    "exit_code": exit_code,
+                    "cwd": cwd,
+                    "raw_log_persisted": false,
+                }),
+            );
+        }
         shutdown_pty(&proc);
         {
             let mut guard = lock(live_terminals());

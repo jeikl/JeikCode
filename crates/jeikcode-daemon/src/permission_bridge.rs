@@ -166,6 +166,13 @@ impl UserInputResponders {
             .remove(&(session_id.to_owned(), request_id))
             .is_some();
         if removed {
+            if let Ok(Some(resolved)) = crate::resolve_session_by_id(session_id) {
+                let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                    jeikcode_capabilities::session::SessionManager::sessions_root()
+                        .join(resolved.project_hash),
+                );
+                mgr.clear_session_doc_json(session_id, "pending_user_input");
+            }
             // 提问因取消/超时注销路由时，同步广播全局撤卡事件，避免前端残留无法关闭的弹窗。
             crate::publish_global(crate::GlobalWireEvent::ReviewResolved {
                 session_id: session_id.to_owned(),
@@ -189,6 +196,15 @@ impl UserInputResponders {
             });
             ids
         };
+        if !removed_ids.is_empty() {
+            if let Ok(Some(resolved)) = crate::resolve_session_by_id(session_id) {
+                let mgr = jeikcode_capabilities::session::SessionManager::with_root(
+                    jeikcode_capabilities::session::SessionManager::sessions_root()
+                        .join(resolved.project_hash),
+                );
+                mgr.clear_session_doc_json(session_id, "pending_user_input");
+            }
+        }
         for request_id in removed_ids {
             // 会话清理时将仍未解决的提问逐条广播撤卡，确保多端/弹窗同步退场。
             crate::publish_global(crate::GlobalWireEvent::ReviewResolved {
