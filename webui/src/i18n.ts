@@ -597,6 +597,9 @@ const zh = {
   'tool.cost': '耗时',
   'tool.metricsTip': '切换：上一段活动结束到本工具启动的延迟（{switch}）；耗时：本工具执行时间（{cost}）',
   'chat.thinking': '思考过程',
+  'chat.preparingTool': '正在准备',
+  'chat.preparingToolGeneric': '正在准备工具调用…',
+  'chat.preparingToolChars': '{count} 字符',
   'chat.modelSwitch': 'To',
   'subtask.summary': '子代理 · {done}/{total} 完成 · {running} 运行中 · {pending} 等待 · {failed} 失败',
 
@@ -2599,6 +2602,9 @@ export const en: Record<MsgKey, string> = {
   'tool.cost': 'cost',
   'tool.metricsTip': 'switch: delay from the previous activity to this tool start ({switch}); cost: tool execution time ({cost})',
   'chat.thinking': 'Thinking',
+  'chat.preparingTool': 'Preparing',
+  'chat.preparingToolGeneric': 'Preparing tool call…',
+  'chat.preparingToolChars': '{count} chars',
   'chat.modelSwitch': 'To',
   'subtask.summary': 'Subtasks · {done}/{total} done · {running} running · {pending} pending · {failed} failed',
 

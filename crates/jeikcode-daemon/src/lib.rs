@@ -7362,6 +7362,43 @@ impl ReplayLog {
                     false
                 }
             }
+            ChatEvent::ToolCallStreaming {
+                index,
+                id,
+                name,
+                arg_chars,
+                hint,
+                message_id,
+            } => {
+                if let Some((
+                    prev_seq,
+                    ChatEvent::ToolCallStreaming {
+                        id: prev_id,
+                        name: prev_name,
+                        arg_chars: prev_chars,
+                        hint: prev_hint,
+                        ..
+                    },
+                )) = self.events.iter_mut().rev().find(|(_, candidate)| {
+                    matches!(
+                        candidate,
+                        ChatEvent::ToolCallStreaming {
+                            index: prev_idx,
+                            message_id: prev_msg,
+                            ..
+                        } if prev_idx == index && prev_msg == message_id
+                    )
+                }) {
+                    *prev_id = id.clone();
+                    *prev_name = name.clone();
+                    *prev_chars = *arg_chars;
+                    *prev_hint = hint.clone();
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
             // TextDelta / ReasoningDelta 允许跨越透明遥测帧向前合并；ToolOutputChunk 允许跨越遥测与其它工具输出向前合并
             ChatEvent::TextDelta {
                 content,
@@ -7445,6 +7482,7 @@ impl ReplayLog {
             ChatEvent::ModelPerfUpdate { .. }
                 | ChatEvent::ModelFirstToken { .. }
                 | ChatEvent::ToolProgress { .. }
+                | ChatEvent::ToolCallStreaming { .. }
         )
     }
 
@@ -18892,6 +18930,21 @@ pub enum ChatEvent {
     /// Used heavily by `task` subagents (per-child queued/running/done lines).
     #[serde(rename = "tool_progress")]
     ToolProgress { id: String, progress: String },
+    /// Ephemeral throttled progress while a model streams tool-call arguments
+    /// before the complete `tool_start` lands. Never persisted to disk.
+    #[serde(rename = "tool_call_streaming")]
+    ToolCallStreaming {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        arg_chars: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
     /// One or more inputs folded into the active turn at a round boundary (steer).
     #[serde(rename = "steered")]
     Steered {
@@ -21591,9 +21644,98 @@ struct PendingModelSwitch {
     applied_at: u64,
 }
 
+struct StreamingToolEmitState {
+    id: Option<String>,
+    name: Option<String>,
+    arg_bytes: usize,
+    last_emit_at: std::time::Instant,
+}
+
+const STREAMING_TOOL_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(180);
+const STREAMING_TOOL_HINT_MAX_CHARS: usize = 80;
+const STREAMING_TOOL_HINT_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "target_file",
+    "command",
+    "summary",
+    "pattern",
+    "query",
+    "url",
+    "description",
+    "task_id",
+];
+
+fn extract_partial_json_string_value(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search = raw;
+    while let Some(pos) = search.find(&needle) {
+        let after_key = &search[pos + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val_start = after_colon.trim_start();
+            if let Some(content) = val_start.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = content.chars();
+                let mut truncated = false;
+                while let Some(ch) = chars.next() {
+                    if ch == '"' {
+                        break;
+                    }
+                    let decoded = if ch == '\\' {
+                        match chars.next() {
+                            Some('n') | Some('r') | Some('t') => ' ',
+                            Some('"') => '"',
+                            Some('\\') => '\\',
+                            Some('/') => '/',
+                            Some(other) => other,
+                            None => break,
+                        }
+                    } else if ch.is_whitespace() {
+                        ' '
+                    } else {
+                        ch
+                    };
+                    if decoded == ' ' && (out.is_empty() || out.ends_with(' ')) {
+                        continue;
+                    }
+                    if out.chars().count() >= STREAMING_TOOL_HINT_MAX_CHARS {
+                        truncated = true;
+                        break;
+                    }
+                    out.push(decoded);
+                }
+                let cleaned = out.trim().to_string();
+                if !cleaned.is_empty() {
+                    return Some(if truncated {
+                        format!("{cleaned}…")
+                    } else {
+                        cleaned
+                    });
+                }
+            }
+        }
+        search = &search[pos + needle.len()..];
+    }
+    None
+}
+
+fn extract_streaming_tool_hint(arguments: &str) -> Option<String> {
+    if arguments.trim().is_empty() {
+        return None;
+    }
+    for key in STREAMING_TOOL_HINT_KEYS {
+        if let Some(val) = extract_partial_json_string_value(arguments, key) {
+            return Some(val);
+        }
+    }
+    None
+}
+
 struct ChatRuntimeProjector {
     artifacts: ArtifactDetector,
     live_tools: HashMap<String, LiveToolTiming>,
+    streaming_tools: HashMap<u32, StreamingToolEmitState>,
     /// Epoch ms of the last user-visible activity in this turn (user echo,
     /// text/reasoning delta, tool completion). Drives the per-tool `switch`
     /// latency: how long the agent took to move from that edge to the next tool.
@@ -21651,6 +21793,7 @@ impl Default for ChatRuntimeProjector {
         Self {
             artifacts: ArtifactDetector::new(),
             live_tools: HashMap::new(),
+            streaming_tools: HashMap::new(),
             last_activity_at_ms: ChatRuntimeProjector::now_ms(),
             pending_model_switch: None,
             total_tokens: 0,
@@ -22098,6 +22241,7 @@ impl ChatRuntimeProjector {
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
                 self.pending_model_switch = None;
+                self.streaming_tools.clear();
                 // 回合已到达终态，清理本回合登记的压缩与休眠阶段，避免 /chat/runtime 在 complete() 之前继续报告 running。
                 let _ = crate::note_compaction_finished_for_prefix(
                     permission_session_id,
@@ -22148,6 +22292,7 @@ impl ChatRuntimeProjector {
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
                 self.pending_model_switch = None;
+                self.streaming_tools.clear();
                 // 异常终态同样需要清理本回合登记的压缩与休眠阶段。
                 let _ = crate::note_compaction_finished_for_prefix(
                     permission_session_id,
@@ -22415,6 +22560,7 @@ impl ChatRuntimeProjector {
         self.partial_session_id = Some(session_id.to_string());
         match event {
             Agent::AssistantMessage { message_id } => {
+                self.streaming_tools.clear();
                 // Boundary marker: tag subsequent deltas with this identity.
                 // 不在此处刷新活动时间戳，与 `SessionTraceHook` 保持一致（仅在真实用户消息、
                 // 思考/文本增量与工具完成处记活动边沿），避免实时 `switch_ms` 与落盘口径不一致。
@@ -22472,6 +22618,7 @@ impl ChatRuntimeProjector {
                 }]
             }
             Agent::ToolBatchStarted { calls, .. } => {
+                self.streaming_tools.clear();
                 // A tool batch closes the current prose run: the next delta must open a
                 // NEW part id. Sharing one part id across a tool boundary makes pre- and
                 // post-tool prose indistinguishable on replay, so the browser cannot
@@ -22494,6 +22641,20 @@ impl ChatRuntimeProjector {
                 vec![ChatEvent::ToolBatchStarted { calls }]
             }
             Agent::ToolStarted { call } => {
+                if let Some(matched_idx) = self
+                    .streaming_tools
+                    .iter()
+                    .find(|(_, st)| st.id.as_deref() == Some(call.id.as_str()))
+                    .map(|(&idx, _)| idx)
+                    .or_else(|| {
+                        self.streaming_tools
+                            .iter()
+                            .find(|(_, st)| st.name.as_deref() == Some(call.name.as_str()))
+                            .map(|(&idx, _)| idx)
+                    })
+                {
+                    self.streaming_tools.remove(&matched_idx);
+                }
                 if let Some(existing) = self
                     .partial_tools
                     .iter_mut()
@@ -22576,7 +22737,55 @@ impl ChatRuntimeProjector {
                 self.partial_bytes_since_save =
                     self.partial_bytes_since_save.saturating_add(argument_len);
                 self.maybe_save_partial();
-                Vec::new()
+
+                let (acc_id, acc_name, acc_bytes, acc_args) = self
+                    .partial_tools
+                    .iter()
+                    .find(|tool| tool.index == index)
+                    .map(|tool| {
+                        (
+                            tool.id.clone(),
+                            tool.name.clone(),
+                            tool.arguments.len(),
+                            tool.arguments.as_str(),
+                        )
+                    })
+                    .unwrap_or((None, None, 0, ""));
+                let now = std::time::Instant::now();
+                let should_emit = match self.streaming_tools.get(&index) {
+                    None => acc_name.is_some() || acc_bytes > 0 || acc_id.is_some(),
+                    Some(prev) => {
+                        (acc_name.is_some() && acc_name != prev.name)
+                            || (acc_id.is_some() && prev.id.is_none())
+                            || (acc_bytes > prev.arg_bytes
+                                && now.duration_since(prev.last_emit_at)
+                                    >= STREAMING_TOOL_EMIT_INTERVAL)
+                    }
+                };
+                if should_emit {
+                    let arg_chars = acc_args.chars().count();
+                    let hint = extract_streaming_tool_hint(acc_args);
+                    let message_id = self.current_message_id.clone();
+                    self.streaming_tools.insert(
+                        index,
+                        StreamingToolEmitState {
+                            id: acc_id.clone(),
+                            name: acc_name.clone(),
+                            arg_bytes: acc_bytes,
+                            last_emit_at: now,
+                        },
+                    );
+                    vec![ChatEvent::ToolCallStreaming {
+                        index,
+                        id: acc_id,
+                        name: acc_name,
+                        arg_chars,
+                        hint,
+                        message_id,
+                    }]
+                } else {
+                    Vec::new()
+                }
             }
             Agent::ToolProgress { call_id, message } => {
                 if let Some(progress) = message.strip_prefix('\u{1e}') {

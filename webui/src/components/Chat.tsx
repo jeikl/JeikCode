@@ -286,6 +286,7 @@ import {
   isWritingTool,
   isViewOnlyShellDiff,
   computeToolDiffStats,
+  frontendToolAlias,
   type DiffPreviewLine,
 } from '../lib/toolDisplay';
 import {
@@ -957,7 +958,10 @@ export function Chat({
     if (next) {
       startTurnClock(undefined, explicitStartTs);
       lastLiveContentRef.current = serverNowMs();
-    } else finishTurnClock(opts);
+    } else {
+      finishTurnClock(opts);
+      clearPreparingTools(activeIdRef.current);
+    }
     busyRef.current = next;
     setBusy(next);
   }
@@ -1675,6 +1679,79 @@ export function Chat({
   const pendingSteersRef = useRef(pendingSteers);
   pendingSteersRef.current = pendingSteers;
   const pendingSteersBySessionRef = useRef(new Map<string, PendingLiveSteer[]>());
+  type PreparingToolCall = {
+    index: number;
+    id?: string;
+    name?: string;
+    argChars: number;
+    hint?: string;
+    messageId?: string;
+  };
+  const [preparingTools, setPreparingTools] = useState<PreparingToolCall[]>([]);
+  const preparingToolsBySessionRef = useRef(new Map<string, PreparingToolCall[]>());
+  function setPreparingToolsForSession(sid: string | null | undefined, next: PreparingToolCall[]) {
+    if (!sid) return;
+    if (next.length > 0) preparingToolsBySessionRef.current.set(sid, next);
+    else preparingToolsBySessionRef.current.delete(sid);
+    if (activeIdRef.current === sid) setPreparingTools(next);
+  }
+  function upsertPreparingTool(
+    sid: string | null | undefined,
+    frame: {
+      index: number;
+      id?: string;
+      name?: string;
+      arg_chars: number;
+      hint?: string;
+      message_id?: string;
+    },
+  ) {
+    if (!sid) return;
+    const prev = preparingToolsBySessionRef.current.get(sid) ?? [];
+    const entry: PreparingToolCall = {
+      index: frame.index,
+      id: frame.id,
+      name: frame.name,
+      argChars: frame.arg_chars,
+      hint: frame.hint,
+      messageId: frame.message_id,
+    };
+    const idx = prev.findIndex((item) => item.index === frame.index);
+    const next =
+      idx >= 0
+        ? prev.map((item, i) => (i === idx ? { ...item, ...entry } : item))
+        : [...prev, entry].sort((a, b) => a.index - b.index);
+    setPreparingToolsForSession(sid, next);
+  }
+  function removePreparingToolOnStart(
+    sid: string | null | undefined,
+    id: string,
+    name: string,
+  ) {
+    if (!sid) return;
+    const prev = preparingToolsBySessionRef.current.get(sid);
+    if (!prev || prev.length === 0) return;
+    const matchById = prev.findIndex((item) => item.id && item.id === id);
+    const dropIdx =
+      matchById >= 0 ? matchById : prev.findIndex((item) => item.name === name);
+    if (dropIdx < 0) return;
+    setPreparingToolsForSession(
+      sid,
+      prev.filter((_, i) => i !== dropIdx),
+    );
+  }
+  function clearPreparingTools(sid: string | null | undefined) {
+    if (!sid) {
+      setPreparingTools([]);
+      return;
+    }
+    preparingToolsBySessionRef.current.delete(sid);
+    if (activeIdRef.current === sid) setPreparingTools([]);
+  }
+  function formatPreparingChars(count: number): string {
+    if (count >= 1000) return `${(count / 1000).toFixed(1)}K`;
+    return String(count);
+  }
   // 已被内核 fold（`steered` 回执）的转向指纹，保留到本回合终态。
   // 终态判断排队卡是否已经并入本轮时必须先看这份账本：画布可能因刷新/缓存落后丢了气泡，
   // 但内核确实已经消费过这条转向；只看画布会把它当成未发送再 drain 一遍，
@@ -6402,6 +6479,9 @@ export function Chat({
       } else {
         setPendingSteers([]);
       }
+      setPreparingTools(
+        sessionId ? (preparingToolsBySessionRef.current.get(sessionId) ?? []) : [],
+      );
       loadedForRef.current = null;
       const openFence = sessionId ? artifactOpenBySessionRef.current.get(sessionId) : undefined;
       artifactOpenRef.current = openFence != null;
@@ -11632,7 +11712,13 @@ export function Chat({
     let next: Message[] = msgs;
 
     switch (event.type) {
+      case 'tool_call_streaming':
+        if ((event as { replay?: boolean }).replay !== true) {
+          upsertPreparingTool(targetSid, event);
+        }
+        break;
       case 'tool_start': {
+        removePreparingToolOnStart(targetSid, event.id, event.name);
         const argsStr = formatArgs(event.arguments);
         const subtasks = event.name === 'task' ? subtasksFromTaskArgs(argsStr) ?? undefined : undefined;
         next = reduceCanvasEvent(next, {
@@ -11770,6 +11856,7 @@ export function Chat({
       case 'done':
       case 'stopped':
       case 'error': {
+        clearPreparingTools(targetSid);
         if (event.type !== 'done' || isCancelledChatStopReason(event.stop_reason)) {
           restoreTokenBaseline(targetSid);
         } else {
@@ -12353,7 +12440,18 @@ export function Chat({
         break;
       }
 
+      case 'tool_call_streaming':
+        if (!replayFrame) {
+          upsertPreparingTool(eventSessionId ?? activeIdRef.current ?? sessionId, event);
+        }
+        break;
+
       case 'tool_start': {
+        removePreparingToolOnStart(
+          eventSessionId ?? activeIdRef.current ?? sessionId,
+          event.id,
+          event.name,
+        );
         const argsStr = formatArgs(event.arguments);
         if (!replayFrame && !cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) {
           const toolDelta = estimateTextTokens(argsStr);
@@ -12692,6 +12790,7 @@ export function Chat({
 
       case 'done': {
         const doneSid = event.session_id || activeIdRef.current || sessionId;
+        clearPreparingTools(doneSid);
         // A terminal stamped for a displaced turn must never settle the turn
         // that replaced it. Legacy daemons send no id; their behaviour is kept.
         if (isTerminalFromOtherTurn(event, doneSid)) break;
@@ -13158,6 +13257,7 @@ export function Chat({
 
       case 'stopped': {
         const stoppedSid = event.session_id ?? activeIdRef.current ?? sessionId;
+        clearPreparingTools(stoppedSid);
         if (isTerminalFromOtherTurn(event, stoppedSid)) break;
         const isProgrammaticStopped = consumesProgrammaticStopMark(
           programmaticStopMarkRef.current,
@@ -13211,6 +13311,7 @@ export function Chat({
 
       case 'error':
         if (isTerminalFromOtherTurn(event, activeIdRef.current ?? sessionId)) break;
+        clearPreparingTools(activeIdRef.current ?? sessionId);
         closeOpenArtifactFence();
         // 压缩失败也走 Error：临时“正在压缩…”行同样要撤回；同时将遗留 active 通知收敛为 settled。
         retireCompactPendingNotice();
@@ -18420,7 +18521,40 @@ export function Chat({
             lastVisibleRole,
             lastRole,
           });
-          if (!mode) return null;
+          const preparingNode =
+            busy && preparingTools.length > 0 ? (
+              <div class="tool-preparing-list" role="status" aria-live="polite">
+                {preparingTools.map((item) => (
+                  <div
+                    key={`prep-${item.messageId ?? 'live'}-${item.index}`}
+                    class="tool-preparing-row"
+                  >
+                    <span class="tool-preparing-dot" aria-hidden="true" />
+                    {item.name ? (
+                      <>
+                        <span class="tool-preparing-label">{t('chat.preparingTool')}</span>
+                        <span class="tool-preparing-name">{frontendToolAlias(item.name)}</span>
+                      </>
+                    ) : (
+                      <span class="tool-preparing-label">{t('chat.preparingToolGeneric')}</span>
+                    )}
+                    {item.hint && (
+                      <span class="tool-preparing-hint" title={item.hint}>
+                        {item.hint}
+                      </span>
+                    )}
+                    {item.argChars > 0 && (
+                      <span class="tool-preparing-size">
+                        {t('chat.preparingToolChars', {
+                          count: formatPreparingChars(item.argChars),
+                        })}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null;
+          if (!mode) return preparingNode;
           const lastUserTs = rootTurnUserTs(messages, messages.length);
           const statusAnchor = busy
             ? resolveLiveElapsedAnchor({
@@ -18431,12 +18565,15 @@ export function Chat({
               })
             : undefined;
           return (
-            <StatusRow
-              mode={mode}
-              liveAnchorMs={statusAnchor}
-              livePausedAtMs={turnTimerPause.pausedSinceMs}
-              livePausedOffsetMs={turnTimerPause.accumulatedPausedMs}
-            />
+            <>
+              {preparingNode}
+              <StatusRow
+                mode={mode}
+                liveAnchorMs={statusAnchor}
+                livePausedAtMs={turnTimerPause.pausedSinceMs}
+                livePausedOffsetMs={turnTimerPause.accumulatedPausedMs}
+              />
+            </>
           );
         })()}
 
