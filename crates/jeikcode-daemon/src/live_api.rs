@@ -4179,18 +4179,14 @@ pub(crate) async fn live_provider(
         }));
     }
     let requested_provider = req.provider.clone();
-    let switched_account = config
-        .logical_models()
-        .get(&requested_provider)
-        .map(|m| m.account.clone());
-    crate::provider_activity::record_model_used(switched_account.as_deref(), &requested_provider);
     let working_dir = { state.project.read().await.working_dir.clone() };
     let requested_session_id = parse_session_id(req.session_id);
     if requested_session_id.is_none() {
         // New-session landing page has no session_id yet: keep the selection
         // local to the client and let `process_chat_request` promote it to the
         // global default when the first message is actually sent. Never write
-        // config.toml or reload an unrelated bound runtime at selection time.
+        // config.toml, update recency, or reload an unrelated bound runtime at
+        // selection time.
         return Json(serde_json::json!({
             "ok": true,
             "deferred": false,
@@ -4198,6 +4194,11 @@ pub(crate) async fn live_provider(
             "queued": false,
         }));
     }
+    let switched_account = config
+        .logical_models()
+        .get(&requested_provider)
+        .map(|m| m.account.clone());
+    crate::provider_activity::record_model_used(switched_account.as_deref(), &requested_provider);
     let session_wd = requested_session_id
         .as_deref()
         .and_then(|sid| crate::resolve_session_by_id(sid).ok().flatten())

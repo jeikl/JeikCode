@@ -10945,7 +10945,7 @@ export function Chat({
     }
   };
 
-  /** Switch the active provider and notify the backend immediately so default model persists and syncs. */
+  /** Switch the active provider; on a new session keep it local until Send promotes global default. */
   function switchProvider(name: string) {
     providerPinnedRef.current = true;
     providerCacheRef.current.set(providerCacheKey(sessionId), name);
@@ -10972,7 +10972,12 @@ export function Chat({
     };
     setProvider(name);
     if (switchedProvider) resetProviderCacheTelemetry(targetSid);
-    void postLiveProvider(name, sessionId).then((res) => {
+    if (!targetSid) {
+      // New-session landing page keeps model selection local until Send promotes
+      // it to the global default via `POST /chat`.
+      return;
+    }
+    void postLiveProvider(name, targetSid).then((res) => {
       if (res.ok) {
         if (res.queued) {
           showToast(t('cmd.model.queued'), 'info');
