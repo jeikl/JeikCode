@@ -2682,6 +2682,7 @@ impl RunningAgent {
         let target_model_name = self.provider.effective_model_name();
         let target_provider_scope = self.provider.provider_scope();
         let downshift_provider = self.provider.downshift_snapshot(raw_window);
+        let downshift_prev_window = downshift_provider.as_ref().map(|p| p.context_window);
         let wire_messages = convo.model_history();
         let history_before_est = crate::message::estimate_history_tokens(&convo.messages) as usize;
         let tool_defs = self.tools.defs();
@@ -2860,14 +2861,13 @@ impl RunningAgent {
                         est_after,
                         fold_reason,
                     );
-                    if let (Some(ref m), Some(ref prev)) =
-                        (&plan_metrics, self.provider.downshift_snapshot(raw_window))
+                    if let (Some(ref m), Some(prev_window)) = (&plan_metrics, downshift_prev_window)
                     {
                         if m.summary_mode == "model_downshift" {
                             format!(
                                 "{base} · {}",
                                 i18n::format_compaction_model_downshift_note(
-                                    prev.context_window,
+                                    prev_window,
                                     raw_window,
                                 )
                             )
@@ -5362,6 +5362,21 @@ impl RunningAgent {
                         && media_budget_scale_shift < MAX_OVERFLOW_ATTEMPTS =>
                 {
                     media_budget_scale_shift = media_budget_scale_shift.saturating_add(1);
+                    self.hooks
+                        .on_llm_attempt(
+                            &crate::hook::LlmAttemptReport {
+                                status: "retry",
+                                http_status: e.http_status,
+                                retry_attempt: u32::from(media_budget_scale_shift),
+                                backoff_ms: 0,
+                                duration_ms: None,
+                                error_kind: Some("media_limit".to_string()),
+                                error_message: Some(e.message.clone()),
+                                provider_model: None,
+                            },
+                            &turn_ctx,
+                        )
+                        .await;
                     tracing::warn!(
                         target: "jeikcode_kernel::agent",
                         shift = media_budget_scale_shift,

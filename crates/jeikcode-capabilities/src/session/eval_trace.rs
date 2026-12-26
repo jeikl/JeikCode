@@ -149,6 +149,10 @@ pub enum TraceRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_degenerate: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        lookahead_skipped_fold: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intra_turn_step_split: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         committed: Option<bool>,
     },
     CompactionEvent {
@@ -1179,8 +1183,10 @@ impl LifecycleHooks for SessionTraceHook {
             summary_tokens_in: metrics.map(|m| m.summary_tokens_in).filter(|&n| n > 0),
             summary_tokens_out: metrics.map(|m| m.summary_tokens_out).filter(|&n| n > 0),
             summary_cache_read: metrics.map(|m| m.summary_cache_read).filter(|&n| n > 0),
-            summary_nudged: metrics.map(|m| m.summary_nudged).filter(|&b| b),
-            summary_degenerate: metrics.map(|m| m.summary_degenerate).filter(|&b| b),
+            summary_nudged: metrics.map(|m| m.summary_nudged),
+            summary_degenerate: metrics.map(|m| m.summary_degenerate),
+            lookahead_skipped_fold: metrics.map(|m| m.lookahead_skipped_fold),
+            intra_turn_step_split: metrics.map(|m| m.intra_turn_step_split),
             committed: Some(report.committed),
         };
         #[cfg(feature = "codeintel")]
@@ -1396,7 +1402,14 @@ impl LifecycleHooks for SessionTraceHook {
                     timeout_secs: None,
                     used_tokens: ctx.map(|c| u64::from(c.used_tokens)),
                     ctx_window: ctx.map(|c| u64::from(c.context_window)),
-                    reason: Some(format!("{trigger:?}")),
+                    reason: Some(
+                        match trigger {
+                            CompactTrigger::Manual { .. } => "manual",
+                            CompactTrigger::Auto { .. } => "auto",
+                            CompactTrigger::Overflow { .. } => "overflow",
+                        }
+                        .to_string(),
+                    ),
                     error_message: Some(error.chars().take(512).collect()),
                     detail: None,
                 };

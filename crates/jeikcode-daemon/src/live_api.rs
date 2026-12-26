@@ -3896,12 +3896,22 @@ enum QueueRuntimeSwitchOutcome {
     Deferred,
 }
 
+struct QueuedModelSwitchInfo {
+    requested_at: u64,
+    provider_name: String,
+    model: String,
+    reasoning_effort: Option<String>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    thinking_budget: Option<u32>,
+}
+
 /// Queue a provider for the next kernel round without stopping the active turn.
-/// Returns `(requested_at, provider_name, model, reasoning_effort)` for the ops log/UI.
+/// Returns switch metadata for the ops log/UI.
 async fn queue_runtime_model_switch(
     handle: &jeikcode_coding::CodingRuntimeHandle,
     runtime_config: &jeikcode_coding::CodingRuntimeConfig,
-) -> Result<(u64, String, String, Option<String>), jeikcode_coding::RuntimeError> {
+) -> Result<QueuedModelSwitchInfo, jeikcode_coding::RuntimeError> {
     let next = crate::kernel_runtime::coding_config_from_runtime(runtime_config);
     let provider_name = next.provider_name.clone();
     let model = next.model.clone();
@@ -3910,10 +3920,21 @@ async fn queue_runtime_model_switch(
         .reasoning_effort
         .as_ref()
         .map(|effort| effort.as_str().to_string());
+    let context_window = (next.context_window > 0).then_some(next.context_window);
+    let max_tokens = next.chat_options.max_tokens;
+    let thinking_budget = next.thinking_budget;
     let requested_at = handle
         .swap_provider_for_next_round(next, provider_name.clone(), model.clone())
         .await?;
-    Ok((requested_at, provider_name, model, reasoning_effort))
+    Ok(QueuedModelSwitchInfo {
+        requested_at,
+        provider_name,
+        model,
+        reasoning_effort,
+        context_window,
+        max_tokens,
+        thinking_budget,
+    })
 }
 
 /// 若已开启运行中切换模型，则在活跃运行态上排队登记下一小轮热切换（切模型与改思考等级共用）。
@@ -3937,18 +3958,8 @@ async fn try_queue_runtime_switch(
     } else {
         session_chat_runtime_config(config, provider_selection, working_dir, Some(sid))
     };
-    if let Ok((requested_at, provider_name, model, reasoning_effort)) =
-        queue_runtime_model_switch(handle, &runtime_config).await
-    {
-        log_model_switch_queued_async(
-            working_dir.to_path_buf(),
-            sid.to_string(),
-            provider_name,
-            model,
-            reasoning_effort,
-            requested_at,
-        )
-        .await;
+    if let Ok(info) = queue_runtime_model_switch(handle, &runtime_config).await {
+        log_model_switch_async(working_dir.to_path_buf(), sid.to_string(), info, "queued").await;
         if registry_managed {
             // 仅已排队尚未应用时清空旧指纹，避免本轮直接结束而未消费切换时误判后续切换为已命中。
             jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
@@ -4004,13 +4015,33 @@ pub(crate) async fn reload_or_queue_session_provider(
                     QueueRuntimeSwitchOutcome::Deferred => deferred = true,
                 }
             } else {
-                match handle
-                    .reassemble_provider(crate::kernel_runtime::coding_config_from_runtime(
-                        &runtime_config,
-                    ))
-                    .await
-                {
+                let next_cfg = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
+                let idle_info = QueuedModelSwitchInfo {
+                    requested_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    provider_name: next_cfg.provider_name.clone(),
+                    model: next_cfg.model.clone(),
+                    reasoning_effort: next_cfg
+                        .chat_options
+                        .reasoning_effort
+                        .as_ref()
+                        .map(|effort| effort.as_str().to_string()),
+                    context_window: (next_cfg.context_window > 0)
+                        .then_some(next_cfg.context_window),
+                    max_tokens: next_cfg.chat_options.max_tokens,
+                    thinking_budget: next_cfg.thinking_budget,
+                };
+                match handle.reassemble_provider(next_cfg).await {
                     Ok(_) => {
+                        log_model_switch_async(
+                            session_wd.to_path_buf(),
+                            session_id.to_string(),
+                            idle_info,
+                            "applied",
+                        )
+                        .await;
                         if registry_managed {
                             let fingerprint = crate::native_live::session_provider_fingerprint(
                                 config,
@@ -4072,59 +4103,53 @@ async fn try_queue_active_runtime_switch(
     }
 }
 
-async fn log_model_switch_queued_async(
+async fn log_model_switch_async(
     working_dir: std::path::PathBuf,
     session_id: String,
-    provider: String,
-    model: String,
-    reasoning_effort: Option<String>,
-    requested_at: u64,
+    info: QueuedModelSwitchInfo,
+    status: &'static str,
 ) {
     let _ = crate::spawn_blocking_isolated(move || {
-        log_model_switch_queued(
-            &working_dir,
-            &session_id,
-            &provider,
-            &model,
-            reasoning_effort,
-            requested_at,
-        );
+        log_model_switch(&working_dir, &session_id, info, status);
     })
     .await;
 }
 
-fn log_model_switch_queued(
+fn log_model_switch(
     working_dir: &std::path::Path,
     session_id: &str,
-    provider: &str,
-    model: &str,
-    reasoning_effort: Option<String>,
-    requested_at: u64,
+    info: QueuedModelSwitchInfo,
+    status: &str,
 ) {
+    let is_applied = status == "applied";
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
     let record = jeikcode_capabilities::session::ModelSwitchRecord {
         v: jeikcode_capabilities::session::MODEL_SWITCH_VERSION,
-        provider: provider.to_string(),
-        model: model.to_string(),
-        reasoning_effort,
-        status: "queued".to_string(),
-        requested_at,
-        applied_at: None,
+        provider: info.provider_name.clone(),
+        model: info.model.clone(),
+        reasoning_effort: info.reasoning_effort,
+        status: status.to_string(),
+        requested_at: info.requested_at,
+        applied_at: is_applied.then_some(info.requested_at),
         message_id: None,
-        wait_ms: None,
-        context_window: None,
-        max_tokens: None,
-        thinking_budget: None,
+        wait_ms: is_applied.then_some(0),
+        context_window: info.context_window,
+        max_tokens: info.max_tokens,
+        thinking_budget: info.thinking_budget,
     };
     if let Err(error) = manager.append_model_switch(session_id, &record) {
-        tracing::warn!(%error, %session_id, "failed to append queued model-switch log");
+        tracing::warn!(%error, %session_id, status, "failed to append model-switch log");
     } else {
         tracing::info!(
             %session_id,
-            %provider,
-            %model,
-            requested_at,
-            "runtime model switch queued for the next round"
+            provider = %info.provider_name,
+            model = %info.model,
+            status,
+            requested_at = info.requested_at,
+            context_window = ?info.context_window,
+            max_tokens = ?info.max_tokens,
+            thinking_budget = ?info.thinking_budget,
+            "runtime model switch recorded"
         );
     }
 }

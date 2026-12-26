@@ -844,7 +844,6 @@ impl OverflowCompaction {
                 self.session_id.clone(),
                 self.telemetry_sessions_root.clone(),
                 self.archive.clone(),
-                self.summary_provider.clone(),
                 self.compaction_config.clone(),
             )
         })
@@ -1024,6 +1023,7 @@ impl OverflowCompaction {
         &self,
         view: &CompactionView<'_>,
         persist_artifacts: bool,
+        emit_telemetry: bool,
     ) -> Option<CompactionPlan> {
         if !view.allow_tier15_fallback || view.ctx_window == 0 || view.used_tokens == 0 {
             return None;
@@ -1054,43 +1054,51 @@ impl OverflowCompaction {
         let projected_after = view
             .used_tokens
             .saturating_sub(res.estimated_saved_tokens.min(u32::MAX as usize) as u32);
+        let strategy_label = if self.effective_runtime_config(Some(view)).is_precompute() {
+            "precompute"
+        } else {
+            "legacy"
+        };
         if projected_after < target_tokens {
-            tracing::info!(
-                session_id = self.session_id.as_deref().unwrap_or("-"),
-                ts_ms = compaction_now_ms(),
-                lifecycle = "engineering_fold_selected",
-                status = "succeeded",
-                used_tokens = view.used_tokens,
-                ctx_window = view.ctx_window,
-                saved_tokens = res.estimated_saved_tokens,
-                projected_after,
-                target_tokens,
-                rewrites = res.rewrites.len(),
-                cleared_images = res.clear_images.len(),
-                persist_artifacts,
-                "compaction tier1.5 engineering fold selected"
-            );
-            compaction_precompute::emit_lifecycle_event(
-                self.telemetry_sessions_root.as_deref(),
-                self.session_id.as_deref(),
-                "engineering_fold_selected",
-                "succeeded",
-                None,
-                Some("tier15_engineering_fold"),
-                None,
-                None,
-                Some(u64::from(view.used_tokens)),
-                Some(u64::from(view.ctx_window)),
-                None,
-                None,
-                Some(serde_json::json!({
-                    "saved_tokens": res.estimated_saved_tokens,
-                    "projected_after": projected_after,
-                    "target_tokens": target_tokens,
-                    "rewrites": res.rewrites.len(),
-                    "cleared_images": res.clear_images.len(),
-                })),
-            );
+            if emit_telemetry {
+                tracing::info!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "engineering_fold_selected",
+                    status = "succeeded",
+                    strategy = strategy_label,
+                    used_tokens = view.used_tokens,
+                    ctx_window = view.ctx_window,
+                    saved_tokens = res.estimated_saved_tokens,
+                    projected_after,
+                    target_tokens,
+                    rewrites = res.rewrites.len(),
+                    cleared_images = res.clear_images.len(),
+                    persist_artifacts,
+                    "compaction tier1.5 engineering fold selected"
+                );
+                compaction_precompute::emit_lifecycle_event(
+                    self.telemetry_sessions_root.as_deref(),
+                    self.session_id.as_deref(),
+                    "engineering_fold_selected",
+                    "succeeded",
+                    Some(strategy_label),
+                    Some("tier15_engineering_fold"),
+                    None,
+                    None,
+                    Some(u64::from(view.used_tokens)),
+                    Some(u64::from(view.ctx_window)),
+                    None,
+                    None,
+                    Some(serde_json::json!({
+                        "saved_tokens": res.estimated_saved_tokens,
+                        "projected_after": projected_after,
+                        "target_tokens": target_tokens,
+                        "rewrites": res.rewrites.len(),
+                        "cleared_images": res.clear_images.len(),
+                    })),
+                );
+            }
             Some(CompactionPlan {
                 drain_from: 0,
                 drain_to: 0,
@@ -1101,40 +1109,45 @@ impl OverflowCompaction {
                 ..CompactionPlan::default()
             })
         } else {
-            tracing::info!(
-                session_id = self.session_id.as_deref().unwrap_or("-"),
-                ts_ms = compaction_now_ms(),
-                lifecycle = "engineering_fold_insufficient",
-                status = "failed",
-                used_tokens = view.used_tokens,
-                ctx_window = view.ctx_window,
-                saved_tokens = res.estimated_saved_tokens,
-                projected_after,
-                target_tokens,
-                rewrites = res.rewrites.len(),
-                cleared_images = res.clear_images.len(),
-                persist_artifacts,
-                "compaction tier1.5 engineering fold insufficient"
-            );
-            compaction_precompute::emit_lifecycle_event(
-                self.telemetry_sessions_root.as_deref(),
-                self.session_id.as_deref(),
-                "engineering_fold_insufficient",
-                "failed",
-                None,
-                Some("tier15_engineering_fold"),
-                None,
-                None,
-                Some(u64::from(view.used_tokens)),
-                Some(u64::from(view.ctx_window)),
-                Some("insufficient_savings"),
-                None,
-                Some(serde_json::json!({
-                    "saved_tokens": res.estimated_saved_tokens,
-                    "projected_after": projected_after,
-                    "target_tokens": target_tokens,
-                })),
-            );
+            if emit_telemetry {
+                tracing::info!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "engineering_fold_insufficient",
+                    status = "skipped",
+                    strategy = strategy_label,
+                    used_tokens = view.used_tokens,
+                    ctx_window = view.ctx_window,
+                    saved_tokens = res.estimated_saved_tokens,
+                    projected_after,
+                    target_tokens,
+                    rewrites = res.rewrites.len(),
+                    cleared_images = res.clear_images.len(),
+                    persist_artifacts,
+                    "compaction tier1.5 engineering fold insufficient"
+                );
+                compaction_precompute::emit_lifecycle_event(
+                    self.telemetry_sessions_root.as_deref(),
+                    self.session_id.as_deref(),
+                    "engineering_fold_insufficient",
+                    "skipped",
+                    Some(strategy_label),
+                    Some("tier15_engineering_fold"),
+                    None,
+                    None,
+                    Some(u64::from(view.used_tokens)),
+                    Some(u64::from(view.ctx_window)),
+                    Some("insufficient_savings"),
+                    None,
+                    Some(serde_json::json!({
+                        "saved_tokens": res.estimated_saved_tokens,
+                        "projected_after": projected_after,
+                        "target_tokens": target_tokens,
+                        "rewrites": res.rewrites.len(),
+                        "cleared_images": res.clear_images.len(),
+                    })),
+                );
+            }
             None
         }
     }
@@ -1206,13 +1219,20 @@ impl OverflowCompaction {
             "base_overhead": base_overhead,
             "usable_budget": usable_budget,
         });
+        let strategy_label = if self.effective_runtime_config(Some(view)).is_precompute() {
+            "precompute"
+        } else {
+            "legacy"
+        };
         tracing::warn!(
             session_id = self.session_id.as_deref().unwrap_or("-"),
             ts_ms = compaction_now_ms(),
             lifecycle = "window_budget_infeasible",
-            status = "failed",
+            status = "skipped",
+            strategy = strategy_label,
             stage = stage_label,
             raw_ctx = view.raw_ctx_window,
+            ctx_window = view.ctx_window,
             base_overhead,
             usable_budget,
             "target model window is too small for summary overhead; refusing compaction"
@@ -1221,13 +1241,13 @@ impl OverflowCompaction {
             self.telemetry_sessions_root.as_deref(),
             self.session_id.as_deref(),
             "window_budget_infeasible",
-            "failed",
-            None,
+            "skipped",
+            Some(strategy_label),
             Some(stage_label),
             None,
             None,
             Some(u64::from(view.used_tokens)),
-            Some(u64::from(view.raw_ctx_window)),
+            Some(u64::from(view.ctx_window)),
             Some("window_budget_infeasible"),
             Some(format!(
                 "raw_ctx={} base_overhead={} usable_budget={}",
@@ -1236,33 +1256,46 @@ impl OverflowCompaction {
             Some(detail.clone()),
         );
         if record_suppression {
-            self.rt()
-                .slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .suppression
-                .record_failure(
-                    &compaction_summary::SummarizeFailure::WindowBudgetInfeasible {
-                        raw_ctx: view.raw_ctx_window,
-                        base_overhead,
-                        usable_budget,
-                    },
-                );
-            compaction_precompute::emit_lifecycle_event(
-                self.telemetry_sessions_root.as_deref(),
-                self.session_id.as_deref(),
-                "compaction_suppressed",
-                "suppressed",
-                None,
-                Some(stage_label),
-                None,
-                None,
-                Some(u64::from(view.used_tokens)),
-                Some(u64::from(view.raw_ctx_window)),
-                Some("size"),
-                None,
-                Some(detail),
+            let mut g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_tier = g.suppression.tier;
+            g.suppression.record_failure(
+                &compaction_summary::SummarizeFailure::WindowBudgetInfeasible {
+                    raw_ctx: view.raw_ctx_window,
+                    base_overhead,
+                    usable_budget,
+                },
             );
+            let newly_suppressed = prev_tier != g.suppression.tier;
+            drop(g);
+            if newly_suppressed {
+                tracing::warn!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "compaction_suppressed",
+                    status = "suppressed",
+                    strategy = strategy_label,
+                    stage = stage_label,
+                    raw_ctx = view.raw_ctx_window,
+                    ctx_window = view.ctx_window,
+                    reason = "size",
+                    "compaction auto summary suppressed for undersized target window"
+                );
+                compaction_precompute::emit_lifecycle_event(
+                    self.telemetry_sessions_root.as_deref(),
+                    self.session_id.as_deref(),
+                    "compaction_suppressed",
+                    "suppressed",
+                    Some(strategy_label),
+                    Some(stage_label),
+                    None,
+                    None,
+                    Some(u64::from(view.used_tokens)),
+                    Some(u64::from(view.ctx_window)),
+                    Some("size"),
+                    None,
+                    Some(detail),
+                );
+            }
         }
         Some(CompactionPlan {
             blocked_notice: Some(
@@ -1340,18 +1373,13 @@ impl OverflowCompaction {
                     true,
                     self.archive.as_deref(),
                 );
-                let stub_from = if drain_to > floor && span_has_non_anchor(&msgs[floor..drain_to]) {
-                    drain_to
-                } else {
-                    msgs.len()
-                };
-                let res =
-                    self.aggressive_stub_rewrites(msgs, stub_from.min(floor), msgs.len(), true);
-                let tail_res = if drain_to > floor && span_has_non_anchor(&msgs[floor..drain_to]) {
-                    self.aggressive_stub_rewrites(msgs, drain_to, msgs.len(), true)
-                } else {
-                    res
-                };
+                let has_drain = drain_to > floor && span_has_non_anchor(&msgs[floor..drain_to]);
+                let tail_res = self.aggressive_stub_rewrites(
+                    msgs,
+                    if has_drain { drain_to } else { floor },
+                    msgs.len(),
+                    true,
+                );
                 let mut rewrites_map: HashMap<usize, String> = HashMap::new();
                 if let Some(ref gp) = giant_plan {
                     for (idx, txt) in &gp.intra_turn_rewrites {
@@ -1424,47 +1452,7 @@ impl OverflowCompaction {
                             blocked_notice: None,
                         }
                     }
-                    other => {
-                        let (lifecycle, status, reason, err_msg) = match other {
-                            Err(_) => ("sync_summary_timed_out", "timed_out", "timed_out", None),
-                            Ok(Err(err)) => (
-                                "sync_summary_failed",
-                                "failed",
-                                err.log_kind().0,
-                                Some(format!("{err:?}").chars().take(512).collect()),
-                            ),
-                            Ok(Ok(_)) => unreachable!(),
-                        };
-                        tracing::warn!(
-                            session_id = self.session_id.as_deref().unwrap_or("-"),
-                            ts_ms = compaction_now_ms(),
-                            lifecycle,
-                            status,
-                            strategy = strategy_label,
-                            stage = "overflow_emergency",
-                            elapsed_ms = summary_started.elapsed().as_millis() as u64,
-                            timeout_secs = summary_timeout.as_secs(),
-                            used_tokens = view.used_tokens,
-                            ctx_window = view.ctx_window,
-                            messages = msgs.len(),
-                            reason,
-                            "compaction overflow emergency summary timed out or failed; falling back"
-                        );
-                        compaction_precompute::emit_lifecycle_event(
-                            self.telemetry_sessions_root.as_deref(),
-                            self.session_id.as_deref(),
-                            lifecycle,
-                            status,
-                            Some(strategy_label),
-                            Some("overflow_emergency"),
-                            Some(summary_started.elapsed().as_millis() as u64),
-                            Some(summary_timeout.as_secs()),
-                            Some(u64::from(view.used_tokens)),
-                            Some(u64::from(view.ctx_window)),
-                            Some(reason),
-                            err_msg,
-                            None,
-                        );
+                    Ok(Err(compaction_summary::SummarizeFailure::NoProvider)) => {
                         let fallback_summary =
                             self.archive_span(&msgs[floor..drain_to]).map(|ptr| {
                                 compaction_summary::append_runtime_work_sections_with_runtime(
@@ -1473,6 +1461,11 @@ impl OverflowCompaction {
                                     self.bash_runtime.as_deref(),
                                 )
                             });
+                        let mode = if fallback_summary.is_some() {
+                            "pointer_only"
+                        } else {
+                            "plain_drain"
+                        };
                         CompactionPlan {
                             drain_from: floor,
                             drain_to,
@@ -1480,7 +1473,77 @@ impl OverflowCompaction {
                             rewrites: merged_rewrites,
                             clear_images: tail_res.clear_images,
                             resume_note: None,
-                            ..CompactionPlan::default()
+                            metrics: Some(CompactionMetrics {
+                                strategy: strategy_label.to_string(),
+                                stage: "overflow_emergency".to_string(),
+                                summary_mode: mode.to_string(),
+                                ..CompactionMetrics::default()
+                            }),
+                            consumed_precompute: false,
+                            blocked_notice: None,
+                        }
+                    }
+                    other => {
+                        if matches!(other, Err(_)) {
+                            tracing::warn!(
+                                session_id = self.session_id.as_deref().unwrap_or("-"),
+                                ts_ms = compaction_now_ms(),
+                                lifecycle = "sync_summary_timed_out",
+                                status = "timed_out",
+                                strategy = strategy_label,
+                                stage = "overflow_emergency",
+                                elapsed_ms = summary_started.elapsed().as_millis() as u64,
+                                timeout_secs = summary_timeout.as_secs(),
+                                used_tokens = view.used_tokens,
+                                ctx_window = view.ctx_window,
+                                messages = msgs.len(),
+                                reason = "timed_out",
+                                "compaction overflow emergency summary timed out; falling back"
+                            );
+                            compaction_precompute::emit_lifecycle_event(
+                                self.telemetry_sessions_root.as_deref(),
+                                self.session_id.as_deref(),
+                                "sync_summary_timed_out",
+                                "timed_out",
+                                Some(strategy_label),
+                                Some("overflow_emergency"),
+                                Some(summary_started.elapsed().as_millis() as u64),
+                                Some(summary_timeout.as_secs()),
+                                Some(u64::from(view.used_tokens)),
+                                Some(u64::from(view.ctx_window)),
+                                Some("timed_out"),
+                                None,
+                                None,
+                            );
+                        }
+                        let fallback_summary =
+                            self.archive_span(&msgs[floor..drain_to]).map(|ptr| {
+                                compaction_summary::append_runtime_work_sections_with_runtime(
+                                    &pointer_only_summary(&ptr),
+                                    self.session_id.as_deref(),
+                                    self.bash_runtime.as_deref(),
+                                )
+                            });
+                        let mode = if fallback_summary.is_some() {
+                            "pointer_only"
+                        } else {
+                            "plain_drain"
+                        };
+                        CompactionPlan {
+                            drain_from: floor,
+                            drain_to,
+                            summary: fallback_summary,
+                            rewrites: merged_rewrites,
+                            clear_images: tail_res.clear_images,
+                            resume_note: None,
+                            metrics: Some(CompactionMetrics {
+                                strategy: strategy_label.to_string(),
+                                stage: "overflow_emergency_fallback".to_string(),
+                                summary_mode: mode.to_string(),
+                                ..CompactionMetrics::default()
+                            }),
+                            consumed_precompute: false,
+                            blocked_notice: None,
                         }
                     }
                 }
@@ -1558,7 +1621,9 @@ impl OverflowCompaction {
         }
 
         let rt = self.rt();
-        rt.invalidate_if_stale(view.messages);
+        if consume {
+            rt.invalidate_if_stale(view.messages);
+        }
 
         let cache_warm =
             compaction_summary::is_cache_warm(view.messages, view.used_tokens, view.now_ms);
@@ -1566,7 +1631,7 @@ impl OverflowCompaction {
             (view.used_tokens as usize).max(compaction_summary::span_tokens(view.messages));
         let is_cold = !cache_warm;
 
-        // 从内存中取出或检查已加载的 sidecar，若损坏或版本失配则在加载阶段已自动清盘。
+        // 从内存中取出或检查已加载的 sidecar，仅在 `consume = true` 时清理失配项并落遥测。
         let maybe_discard: Option<(Option<String>, &'static str)> = {
             let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
             let Some(sc) = g.saved.as_ref() else {
@@ -1582,8 +1647,10 @@ impl OverflowCompaction {
             ) {
                 compaction_precompute::SidecarCompatibility::Compatible => None,
                 compaction_precompute::SidecarCompatibility::Discard { reason } => {
+                    if !consume {
+                        return None;
+                    }
                     let removed = g.saved.take();
-                    g.held_discard_reason = Some(reason.to_string());
                     Some((removed.and_then(|s| s.artifact_id), reason))
                 }
             }
@@ -1630,11 +1697,7 @@ impl OverflowCompaction {
 
         // 铁律 1：命中换入时机才允许换入（热聊不再因 Tier-1 提前换入），否则继续复用热前缀待命！
         let hit_trigger = match &view.trigger {
-            CompactTrigger::Manual { focus } => focus
-                .as_deref()
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-                .is_none(),
+            CompactTrigger::Manual { .. } => true,
             CompactTrigger::Auto { .. } => {
                 est_tokens >= rt_cfg.watermark(view.ctx_window) as usize
                     || self.should_trigger_tier1(view)
@@ -1643,48 +1706,48 @@ impl OverflowCompaction {
             CompactTrigger::Overflow { .. } => false,
         };
         if !hit_trigger {
-            tracing::debug!(
-                session_id = self.session_id.as_deref().unwrap_or("-"),
-                ts_ms = compaction_now_ms(),
-                lifecycle = "precompute_held",
-                status = "held",
-                est_tokens,
-                used_tokens = view.used_tokens,
-                ctx_window = view.ctx_window,
-                watermark = rt_cfg.watermark(view.ctx_window),
-                max_mark = rt_cfg.max_mark(view.ctx_window),
-                cache_warm,
-                "compaction precompute sidecar held (trigger not met)"
-            );
-            compaction_precompute::emit_lifecycle_event(
-                self.telemetry_sessions_root.as_deref(),
-                self.session_id.as_deref(),
-                "precompute_held",
-                "held",
-                Some("precompute"),
-                None,
-                None,
-                None,
-                Some(u64::from(view.used_tokens)),
-                Some(u64::from(view.ctx_window)),
-                Some("trigger_not_met"),
-                None,
-                Some(serde_json::json!({ "est_tokens": est_tokens, "cache_warm": cache_warm })),
-            );
+            if consume {
+                tracing::debug!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "precompute_held",
+                    status = "held",
+                    est_tokens,
+                    used_tokens = view.used_tokens,
+                    ctx_window = view.ctx_window,
+                    watermark = rt_cfg.watermark(view.ctx_window),
+                    max_mark = rt_cfg.max_mark(view.ctx_window),
+                    cache_warm,
+                    "compaction precompute sidecar held (trigger not met)"
+                );
+                compaction_precompute::emit_lifecycle_event(
+                    self.telemetry_sessions_root.as_deref(),
+                    self.session_id.as_deref(),
+                    "precompute_held",
+                    "held",
+                    Some("precompute"),
+                    None,
+                    None,
+                    None,
+                    Some(u64::from(view.used_tokens)),
+                    Some(u64::from(view.ctx_window)),
+                    Some("trigger_not_met"),
+                    None,
+                    Some(serde_json::json!({ "est_tokens": est_tokens, "cache_warm": cache_warm })),
+                );
+            }
             return None;
         }
 
         let sc = if consume {
             let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
-            g.held_discard_reason = None;
             g.saved.take()?
         } else {
             let g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
             g.saved.clone()?
         };
 
-        // 换入时校验保留尾窗上限：超限时先对旧 step 工具输出存根（不改边界/不重摘要），
-        // 存根后仍超限或超过 swap_safe 才丢弃 sidecar 让常规步骤规划接管。
+        // 换入时校验保留尾窗上限：先 dry-run 评估能否挽救，仅确认可用后再持久化 artifact。
         let tail_limit = rt_cfg.precompute_tail_limit(view.ctx_window) as usize;
         let tail_tokens = compaction_summary::span_tokens(&view.messages[sc.drain_to..]);
         let mut tail_rewrites: Vec<(usize, String)> = Vec::new();
@@ -1693,7 +1756,7 @@ impl OverflowCompaction {
                 view.messages,
                 sc.drain_to,
                 compaction_summary::GIANT_TURN_MIN_STEPS,
-                consume && self.archive.is_some(),
+                false,
             );
             let mut projected_tail = tail_tokens;
             for (idx, text) in &stubs {
@@ -1713,7 +1776,16 @@ impl OverflowCompaction {
                 && projected_tail <= tail_limit
                 && (swap_safe == 0 || projected_tail.saturating_add(summary_est) < swap_safe);
             if can_rescue {
-                tail_rewrites = stubs;
+                tail_rewrites = if consume && self.archive.is_some() {
+                    self.stub_tail_old_steps(
+                        view.messages,
+                        sc.drain_to,
+                        compaction_summary::GIANT_TURN_MIN_STEPS,
+                        true,
+                    )
+                } else {
+                    stubs
+                };
             } else if consume {
                 tracing::warn!(
                     session_id = self.session_id.as_deref().unwrap_or("-"),
@@ -1751,8 +1823,6 @@ impl OverflowCompaction {
                     sc.artifact_id.as_deref(),
                     self.archive.as_deref(),
                 );
-                let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
-                g.held_discard_reason = Some("tail_too_long".to_string());
                 return None;
             } else {
                 return None;
@@ -1793,49 +1863,53 @@ impl OverflowCompaction {
             ..CompactionMetrics::default()
         };
 
-        tracing::info!(
-            session_id = self.session_id.as_deref().unwrap_or("-"),
-            ts_ms = compaction_now_ms(),
-            lifecycle = "precompute_consumed",
-            status = "succeeded",
-            stage = stage_name,
-            takeoff_at_ms = sc.created_ms,
-            elapsed_since_takeoff_ms = compaction_now_ms().saturating_sub(sc.created_ms),
-            est_tokens,
-            used_tokens = view.used_tokens,
-            ctx_window = view.ctx_window,
-            drain_to = sc.drain_to,
-            tail_tokens,
-            tail_limit,
-            tail_stub_rewrites = tail_rewrites.len(),
-            summary_mode = %metrics.summary_mode,
-            cache_warm,
-            summary_ms = sc.summary_ms,
-            summary_tokens_in = sc.usage.prompt,
-            summary_tokens_out = sc.usage.completion,
-            "compaction precompute sidecar consumed"
-        );
-        compaction_precompute::emit_lifecycle_event(
-            self.telemetry_sessions_root.as_deref(),
-            self.session_id.as_deref(),
-            "precompute_consumed",
-            "succeeded",
-            Some("precompute"),
-            Some(stage_name),
-            Some(compaction_now_ms().saturating_sub(sc.created_ms)),
-            None,
-            Some(u64::from(view.used_tokens)),
-            Some(u64::from(view.ctx_window)),
-            None,
-            None,
-            Some(serde_json::json!({
-                "takeoff_at_ms": sc.created_ms,
-                "summary_ms": sc.summary_ms,
-                "summary_mode": metrics.summary_mode,
-                "cache_warm": cache_warm,
-                "drain_to": sc.drain_to,
-            })),
-        );
+        if consume {
+            let now_ms = compaction_now_ms();
+            let elapsed_since_takeoff_ms = now_ms.saturating_sub(sc.created_ms);
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = now_ms,
+                lifecycle = "precompute_consumed",
+                status = "succeeded",
+                stage = stage_name,
+                takeoff_at_ms = sc.created_ms,
+                elapsed_since_takeoff_ms,
+                est_tokens,
+                used_tokens = view.used_tokens,
+                ctx_window = view.ctx_window,
+                drain_to = sc.drain_to,
+                tail_tokens,
+                tail_limit,
+                tail_stub_rewrites = tail_rewrites.len(),
+                summary_mode = %metrics.summary_mode,
+                cache_warm,
+                summary_ms = sc.summary_ms,
+                summary_tokens_in = sc.usage.prompt,
+                summary_tokens_out = sc.usage.completion,
+                "compaction precompute sidecar consumed"
+            );
+            compaction_precompute::emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "precompute_consumed",
+                "succeeded",
+                Some("precompute"),
+                Some(stage_name),
+                Some(elapsed_since_takeoff_ms),
+                None,
+                Some(u64::from(view.used_tokens)),
+                Some(u64::from(view.ctx_window)),
+                None,
+                None,
+                Some(serde_json::json!({
+                    "takeoff_at_ms": sc.created_ms,
+                    "summary_ms": sc.summary_ms,
+                    "summary_mode": metrics.summary_mode,
+                    "cache_warm": cache_warm,
+                    "drain_to": sc.drain_to,
+                })),
+            );
+        }
         Some(CompactionPlan {
             drain_from: view.sacred_floor,
             drain_to: sc.drain_to,
@@ -1844,7 +1918,7 @@ impl OverflowCompaction {
             clear_images: Vec::new(),
             resume_note: None,
             metrics: Some(metrics),
-            consumed_precompute: true,
+            consumed_precompute: consume,
             blocked_notice: None,
         })
     }
@@ -1996,6 +2070,21 @@ impl OverflowCompaction {
                 if view.raw_ctx_window > 0 && prev.context_window > view.raw_ctx_window {
                     let rt_cfg = self.effective_runtime_config(Some(view));
                     let target_wm = rt_cfg.watermark(view.ctx_window) as usize;
+                    tracing::info!(
+                        session_id = self.session_id.as_deref().unwrap_or("-"),
+                        ts_ms = compaction_now_ms(),
+                        lifecycle = "model_downshift_started",
+                        status = "started",
+                        strategy = strategy_label,
+                        stage = stage_label,
+                        prev_model = %prev.model_name,
+                        prev_window = prev.context_window,
+                        new_model = view.model_id,
+                        new_window = view.raw_ctx_window,
+                        ctx_window = view.ctx_window,
+                        target_watermark = target_wm,
+                        "compaction model downshift summary started"
+                    );
                     compaction_precompute::emit_lifecycle_event(
                         self.telemetry_sessions_root.as_deref(),
                         self.session_id.as_deref(),
@@ -2006,7 +2095,7 @@ impl OverflowCompaction {
                         None,
                         None,
                         Some(u64::from(view.used_tokens)),
-                        Some(u64::from(view.raw_ctx_window)),
+                        Some(u64::from(view.ctx_window)),
                         Some("model_downshift"),
                         None,
                         Some(serde_json::json!({
@@ -2055,6 +2144,24 @@ impl OverflowCompaction {
                                         self.session_id.as_deref(),
                                         self.bash_runtime.as_deref(),
                                     );
+                                let elapsed_ms = started.elapsed().as_millis() as u64;
+                                tracing::info!(
+                                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                                    ts_ms = compaction_now_ms(),
+                                    lifecycle = "model_downshift_succeeded",
+                                    status = "succeeded",
+                                    strategy = strategy_label,
+                                    stage = stage_label,
+                                    elapsed_ms,
+                                    prev_model = %prev.model_name,
+                                    prev_window = prev.context_window,
+                                    new_model = view.model_id,
+                                    new_window = view.raw_ctx_window,
+                                    ctx_window = view.ctx_window,
+                                    post_est_tokens = post_est,
+                                    inner_summary_mode = succ.summary_mode,
+                                    "compaction model downshift summary succeeded"
+                                );
                                 compaction_precompute::emit_lifecycle_event(
                                     self.telemetry_sessions_root.as_deref(),
                                     self.session_id.as_deref(),
@@ -2062,10 +2169,10 @@ impl OverflowCompaction {
                                     "succeeded",
                                     Some(strategy_label),
                                     Some(stage_label),
-                                    Some(started.elapsed().as_millis() as u64),
+                                    Some(elapsed_ms),
                                     None,
                                     Some(u64::from(view.used_tokens)),
-                                    Some(u64::from(view.raw_ctx_window)),
+                                    Some(u64::from(view.ctx_window)),
                                     Some("model_downshift"),
                                     None,
                                     Some(serde_json::json!({
@@ -2076,6 +2183,55 @@ impl OverflowCompaction {
                                         "target_budget": view.ctx_window,
                                         "post_est_tokens": post_est,
                                         "inner_summary_mode": succ.summary_mode,
+                                    })),
+                                );
+                                tracing::info!(
+                                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                                    ts_ms = compaction_now_ms(),
+                                    lifecycle = "sync_summary_finished",
+                                    status = "succeeded",
+                                    strategy = strategy_label,
+                                    stage = stage_label,
+                                    takeoff_at_ms,
+                                    elapsed_ms,
+                                    used_tokens = view.used_tokens,
+                                    ctx_window = view.ctx_window,
+                                    messages = span.len(),
+                                    span_tokens,
+                                    summary_mode = "model_downshift",
+                                    inner_summary_mode = succ.summary_mode,
+                                    cache_warm = succ.cache_warm,
+                                    summary_ms = succ.summary_ms,
+                                    summary_tokens_in = succ.usage.prompt,
+                                    summary_tokens_out = succ.usage.completion,
+                                    summary_cache_read = succ.usage.cached,
+                                    nudged = succ.nudged,
+                                    "compaction sync summary succeeded via model downshift"
+                                );
+                                compaction_precompute::emit_lifecycle_event(
+                                    self.telemetry_sessions_root.as_deref(),
+                                    self.session_id.as_deref(),
+                                    "sync_summary_finished",
+                                    "succeeded",
+                                    Some(strategy_label),
+                                    Some(stage_label),
+                                    Some(elapsed_ms),
+                                    None,
+                                    Some(u64::from(view.used_tokens)),
+                                    Some(u64::from(view.ctx_window)),
+                                    Some("model_downshift"),
+                                    None,
+                                    Some(serde_json::json!({
+                                        "summary_mode": "model_downshift",
+                                        "inner_summary_mode": succ.summary_mode,
+                                        "cache_warm": succ.cache_warm,
+                                        "summary_ms": succ.summary_ms,
+                                        "summary_tokens_in": succ.usage.prompt,
+                                        "summary_tokens_out": succ.usage.completion,
+                                        "summary_cache_read": succ.usage.cached,
+                                        "nudged": succ.nudged,
+                                        "messages": span.len(),
+                                        "span_tokens": span_tokens,
                                     })),
                                 );
                                 return Ok((
@@ -2094,6 +2250,20 @@ impl OverflowCompaction {
                                     },
                                 ));
                             }
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            tracing::warn!(
+                                session_id = self.session_id.as_deref().unwrap_or("-"),
+                                ts_ms = compaction_now_ms(),
+                                lifecycle = "model_downshift_fallback",
+                                status = "warning",
+                                strategy = strategy_label,
+                                stage = stage_label,
+                                elapsed_ms,
+                                reason = "no_net_progress",
+                                post_est_tokens = post_est,
+                                target_watermark = target_wm,
+                                "compaction model downshift made no net progress; falling back"
+                            );
                             compaction_precompute::emit_lifecycle_event(
                                 self.telemetry_sessions_root.as_deref(),
                                 self.session_id.as_deref(),
@@ -2101,13 +2271,14 @@ impl OverflowCompaction {
                                 "warning",
                                 Some(strategy_label),
                                 Some(stage_label),
-                                Some(started.elapsed().as_millis() as u64),
+                                Some(elapsed_ms),
                                 None,
                                 Some(u64::from(view.used_tokens)),
-                                Some(u64::from(view.raw_ctx_window)),
+                                Some(u64::from(view.ctx_window)),
                                 Some("no_net_progress"),
                                 None,
                                 Some(serde_json::json!({
+                                    "new_window": view.raw_ctx_window,
                                     "post_est_tokens": post_est,
                                     "target_watermark": target_wm,
                                 })),
@@ -2118,6 +2289,21 @@ impl OverflowCompaction {
                         }
                         Err(err) => {
                             let (kind, detail) = err.log_kind();
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            tracing::warn!(
+                                session_id = self.session_id.as_deref().unwrap_or("-"),
+                                ts_ms = compaction_now_ms(),
+                                lifecycle = "model_downshift_fallback",
+                                status = "warning",
+                                strategy = strategy_label,
+                                stage = stage_label,
+                                elapsed_ms,
+                                reason = kind,
+                                detail = %detail,
+                                prev_model = %prev.model_name,
+                                new_model = view.model_id,
+                                "compaction model downshift failed; falling back to target model"
+                            );
                             compaction_precompute::emit_lifecycle_event(
                                 self.telemetry_sessions_root.as_deref(),
                                 self.session_id.as_deref(),
@@ -2125,15 +2311,16 @@ impl OverflowCompaction {
                                 "warning",
                                 Some(strategy_label),
                                 Some(stage_label),
-                                Some(started.elapsed().as_millis() as u64),
+                                Some(elapsed_ms),
                                 None,
                                 Some(u64::from(view.used_tokens)),
-                                Some(u64::from(view.raw_ctx_window)),
+                                Some(u64::from(view.ctx_window)),
                                 Some(kind),
                                 Some(detail),
                                 Some(serde_json::json!({
                                     "prev_model": prev.model_name,
                                     "new_model": view.model_id,
+                                    "new_window": view.raw_ctx_window,
                                 })),
                             );
                         }
@@ -2214,6 +2401,10 @@ impl OverflowCompaction {
                         "summary_ms": succ.summary_ms,
                         "summary_tokens_in": succ.usage.prompt,
                         "summary_tokens_out": succ.usage.completion,
+                        "summary_cache_read": succ.usage.cached,
+                        "nudged": succ.nudged,
+                        "messages": span.len(),
+                        "span_tokens": span_tokens,
                     })),
                 );
                 let metrics = CompactionMetrics {
@@ -2232,28 +2423,50 @@ impl OverflowCompaction {
             }
             Err(fail) => {
                 let (kind, detail) = fail.log_kind();
-                tracing::warn!(
-                    session_id = self.session_id.as_deref().unwrap_or("-"),
-                    ts_ms = compaction_now_ms(),
-                    lifecycle = "sync_summary_finished",
-                    status = "failed",
-                    strategy = strategy_label,
-                    stage = stage_label,
-                    takeoff_at_ms,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    used_tokens = view.used_tokens,
-                    ctx_window = view.ctx_window,
-                    messages = span.len(),
-                    span_tokens,
-                    kind,
-                    detail = %detail,
-                    "compaction sync summary failed"
-                );
+                let is_cancelled = matches!(fail, compaction_summary::SummarizeFailure::Cancelled);
+                let status = if is_cancelled { "cancelled" } else { "failed" };
+                if is_cancelled {
+                    tracing::info!(
+                        session_id = self.session_id.as_deref().unwrap_or("-"),
+                        ts_ms = compaction_now_ms(),
+                        lifecycle = "sync_summary_finished",
+                        status,
+                        strategy = strategy_label,
+                        stage = stage_label,
+                        takeoff_at_ms,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        used_tokens = view.used_tokens,
+                        ctx_window = view.ctx_window,
+                        messages = span.len(),
+                        span_tokens,
+                        kind,
+                        detail = %detail,
+                        "compaction sync summary cancelled"
+                    );
+                } else {
+                    tracing::warn!(
+                        session_id = self.session_id.as_deref().unwrap_or("-"),
+                        ts_ms = compaction_now_ms(),
+                        lifecycle = "sync_summary_finished",
+                        status,
+                        strategy = strategy_label,
+                        stage = stage_label,
+                        takeoff_at_ms,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        used_tokens = view.used_tokens,
+                        ctx_window = view.ctx_window,
+                        messages = span.len(),
+                        span_tokens,
+                        kind,
+                        detail = %detail,
+                        "compaction sync summary failed"
+                    );
+                }
                 compaction_precompute::emit_lifecycle_event(
                     self.telemetry_sessions_root.as_deref(),
                     self.session_id.as_deref(),
                     "sync_summary_finished",
-                    "failed",
+                    status,
                     Some(strategy_label),
                     Some(stage_label),
                     Some(started.elapsed().as_millis() as u64),
@@ -2336,7 +2549,7 @@ impl OverflowCompaction {
                 .allows_sync_llm_summary()
         {
             let mut plan = self
-                .tier15_engineering_fallback(view, false)
+                .tier15_engineering_fallback(view, true, true)
                 .unwrap_or_else(|| {
                     let b = active_turn_start(msgs, 1).max(floor);
                     let mut stub_plan = CompactionPlan::noop();
@@ -2427,7 +2640,14 @@ impl OverflowCompaction {
                     rewrites: intra_rewrites,
                     clear_images: Vec::new(),
                     resume_note: None,
-                    ..CompactionPlan::default()
+                    metrics: Some(CompactionMetrics {
+                        strategy: strategy_label.to_string(),
+                        stage: stage_label.to_string(),
+                        summary_mode: "plain_drain".to_string(),
+                        ..CompactionMetrics::default()
+                    }),
+                    consumed_precompute: false,
+                    blocked_notice: None,
                 };
                 self.apply_tail_stubs(view, rt_cfg, &mut plan);
                 plan
@@ -2480,7 +2700,7 @@ impl OverflowCompaction {
                             view,
                             &mut plan,
                             CompactFoldReason::SummaryFailed,
-                            "summary_failed_stub_fallback",
+                            "degenerate_or_error_stub_fallback",
                         );
                         return plan;
                     }
@@ -2488,7 +2708,7 @@ impl OverflowCompaction {
                 CompactionPlan::noop()
             }
             Err(_) => {
-                // 超时（> 180s）记录并回退保留当前 Turn 的温和存根 + 超时提示。
+                // 超时（默认 600s，可配置）记录并回退保留当前 Turn 的温和存根 + 超时提示。
                 tracing::warn!(
                     session_id = self.session_id.as_deref().unwrap_or("-"),
                     ts_ms = compaction_now_ms(),
@@ -2520,12 +2740,14 @@ impl OverflowCompaction {
                     None,
                     None,
                 );
-                self.rt()
-                    .slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .suppression
-                    .record_failure(&compaction_summary::SummarizeFailure::TimedOut);
+                if !is_manual {
+                    self.rt()
+                        .slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .suppression
+                        .record_failure(&compaction_summary::SummarizeFailure::TimedOut);
+                }
                 let boundary = active_turn_start(msgs, 1);
                 let mut plan = if boundary > floor {
                     let res = self.inner.plan_in_range(
@@ -2555,10 +2777,7 @@ impl OverflowCompaction {
                     CompactionPlan::noop()
                 };
                 if !plan.rewrites.is_empty() || !plan.clear_images.is_empty() {
-                    plan.resume_note = Some(match plan.resume_note.take() {
-                        Some(n) => format!("{n}\n{SUMMARY_TIMEOUT_NOTE}"),
-                        None => SUMMARY_TIMEOUT_NOTE.to_string(),
-                    });
+                    plan.resume_note = Some(SUMMARY_TIMEOUT_NOTE.to_string());
                 }
                 self.stamp_fold_reason(
                     view,
@@ -2602,12 +2821,21 @@ impl OverflowCompaction {
         match store.put(transcript.as_bytes()) {
             Ok(id) => {
                 if let Err(error) = store.pin(&id) {
-                    eprintln!("[compaction] archive pin failed for {id}: {error}");
+                    tracing::warn!(
+                        session_id = self.session_id.as_deref().unwrap_or("-"),
+                        artifact_id = %id,
+                        error = %error,
+                        "compaction archive pin failed"
+                    );
                 }
                 Some(archive_pointer(&id))
             }
             Err(error) => {
-                eprintln!("[compaction] archive write failed: {error}");
+                tracing::warn!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    error = %error,
+                    "compaction archive write failed"
+                );
                 None
             }
         }
@@ -3074,6 +3302,18 @@ impl CompactionStrategy for OverflowCompaction {
             )
             .is_err()
         {
+            tracing::warn!(
+                session_id = session_id_log,
+                ts_ms = compaction_now_ms(),
+                lifecycle = "window_budget_infeasible",
+                status = "skipped",
+                strategy = "precompute",
+                stage = "bg_preflight",
+                used_tokens = view.used_tokens,
+                ctx_window = view.ctx_window,
+                raw_ctx = view.raw_ctx_window,
+                "compaction precompute skip: target window too small for summary overhead"
+            );
             compaction_precompute::emit_lifecycle_event(
                 self.telemetry_sessions_root.as_deref(),
                 self.session_id.as_deref(),
@@ -3084,10 +3324,10 @@ impl CompactionStrategy for OverflowCompaction {
                 None,
                 None,
                 Some(u64::from(view.used_tokens)),
-                Some(u64::from(view.raw_ctx_window)),
+                Some(u64::from(view.ctx_window)),
                 Some("window_budget_infeasible"),
                 None,
-                None,
+                Some(serde_json::json!({ "raw_ctx": view.raw_ctx_window })),
             );
             return false;
         }
@@ -3111,7 +3351,7 @@ impl CompactionStrategy for OverflowCompaction {
                     session_id = session_id_log,
                     ts_ms = compaction_now_ms(),
                     lifecycle = "precompute_skip",
-                    status = "suppressed",
+                    status = "skipped",
                     used_tokens = view.used_tokens,
                     ctx_window = view.ctx_window,
                     est,
@@ -3149,21 +3389,6 @@ impl CompactionStrategy for OverflowCompaction {
                 tracing::debug!(
                     session_id = session_id_log,
                     "compaction precompute skip: no drain target"
-                );
-                compaction_precompute::emit_lifecycle_event(
-                    self.telemetry_sessions_root.as_deref(),
-                    self.session_id.as_deref(),
-                    "precompute_skip",
-                    "skipped",
-                    Some("precompute"),
-                    None,
-                    None,
-                    None,
-                    Some(u64::from(view.used_tokens)),
-                    Some(u64::from(view.ctx_window)),
-                    Some("no_drain_target"),
-                    None,
-                    None,
                 );
                 return false;
             };
@@ -3233,6 +3458,7 @@ impl CompactionStrategy for OverflowCompaction {
         let cancel_tok = rt.cancel_gate.issue_token();
         let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
         if g.saved.is_some() || g.inflight.is_some() {
+            cancel_tok.cancel();
             tracing::debug!(
                 session_id = session_id_log,
                 has_saved = g.saved.is_some(),
@@ -3242,11 +3468,12 @@ impl CompactionStrategy for OverflowCompaction {
             return false;
         }
         if !g.suppression.allows_background_precompute() {
+            cancel_tok.cancel();
             tracing::info!(
                 session_id = session_id_log,
                 ts_ms = compaction_now_ms(),
                 lifecycle = "precompute_skip",
-                status = "suppressed",
+                status = "skipped",
                 used_tokens = view.used_tokens,
                 ctx_window = view.ctx_window,
                 est,
@@ -3504,8 +3731,8 @@ impl CompactionStrategy for OverflowCompaction {
                             tracing::warn!(
                                 session_id = rt_bg.session_id.as_deref().unwrap_or("-"),
                                 ts_ms = compaction_now_ms(),
-                                lifecycle = "precompute_finished",
-                                status = "failed",
+                                lifecycle = "precompute_sidecar_save",
+                                status = "warning",
                                 generation = my_gen,
                                 takeoff_at_ms,
                                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -3513,13 +3740,13 @@ impl CompactionStrategy for OverflowCompaction {
                                 ctx_window,
                                 messages = total_messages,
                                 error = %error,
-                                "compaction precompute sidecar save failed"
+                                "compaction precompute sidecar persist failed; keeping in-memory copy"
                             );
                             compaction_precompute::emit_lifecycle_event(
                                 rt_bg.telemetry_sessions_root.as_deref(),
                                 rt_bg.session_id.as_deref(),
-                                "precompute_finished",
-                                "failed",
+                                "precompute_sidecar_save",
+                                "warning",
                                 Some("precompute"),
                                 None,
                                 Some(started.elapsed().as_millis() as u64),
@@ -3535,6 +3762,7 @@ impl CompactionStrategy for OverflowCompaction {
 
                     let mut g_fin = rt_bg.slot.lock().unwrap_or_else(|e| e.into_inner());
                     if g_fin.generation == my_gen && !cancel_bg.is_cancelled() {
+                        g_fin.suppression.on_llm_summary_succeeded();
                         tracing::info!(
                             session_id = rt_bg.session_id.as_deref().unwrap_or("-"),
                             ts_ms = compaction_now_ms(),
@@ -3572,16 +3800,18 @@ impl CompactionStrategy for OverflowCompaction {
                             None,
                             Some(serde_json::json!({
                                 "generation": my_gen,
+                                "takeoff_at_ms": takeoff_at_ms,
                                 "drain_to": sidecar.drain_to,
                                 "summary_mode": sidecar.summary_mode,
                                 "summary_ms": sidecar.summary_ms,
                                 "summary_tokens_in": sidecar.usage.prompt,
                                 "summary_tokens_out": sidecar.usage.completion,
+                                "summary_cache_read": sidecar.usage.cached,
+                                "nudged": sidecar.nudged,
+                                "artifact_id": sidecar.artifact_id,
                             })),
                         );
                         g_fin.inflight = None;
-                        g_fin.max_watermark_lock_broken = false;
-                        g_fin.held_discard_reason = None;
                         g_fin.saved = Some(sidecar);
                     } else {
                         tracing::info!(
@@ -3630,7 +3860,6 @@ impl CompactionStrategy for OverflowCompaction {
                     let mut g_fin = rt_bg.slot.lock().unwrap_or_else(|e| e.into_inner());
                     if g_fin.generation == my_gen {
                         g_fin.inflight = None;
-                        g_fin.max_watermark_lock_broken = false;
                         g_fin.suppression.record_failure(&fail);
                         tracing::warn!(
                             session_id = rt_bg.session_id.as_deref().unwrap_or("-"),
@@ -3679,7 +3908,6 @@ impl CompactionStrategy for OverflowCompaction {
                     let mut g_fin = rt_bg.slot.lock().unwrap_or_else(|e| e.into_inner());
                     if g_fin.generation == my_gen {
                         g_fin.inflight = None;
-                        g_fin.max_watermark_lock_broken = false;
                         g_fin
                             .suppression
                             .record_failure(&compaction_summary::SummarizeFailure::TimedOut);
@@ -3687,7 +3915,7 @@ impl CompactionStrategy for OverflowCompaction {
                             session_id = rt_bg.session_id.as_deref().unwrap_or("-"),
                             ts_ms = compaction_now_ms(),
                             lifecycle = "precompute_finished",
-                            status = "failed",
+                            status = "timed_out",
                             kind = "timed_out",
                             generation = my_gen,
                             takeoff_at_ms,
@@ -3737,7 +3965,6 @@ impl CompactionStrategy for OverflowCompaction {
             cancel: cancel_tok,
             join_handle: Some(join_handle),
         });
-        g.max_watermark_lock_broken = false;
         tracing::info!(
             session_id = session_id_log,
             ts_ms = compaction_now_ms(),
@@ -3801,13 +4028,13 @@ impl CompactionStrategy for OverflowCompaction {
                     .saved
                     .is_some();
                 if !has_pending_saved {
-                    let _ = std::fs::remove_file(p);
+                    // 同时清理文件系统与 SQLite `session_docs("precompact")`；传 `None, None` 保留已提交 archive 的 pin。
+                    compaction_precompute::purge_sidecar_and_unpin(Some(p), None, None);
                 }
             }
         }
         let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
         g.suppression.on_compaction_committed();
-        g.max_watermark_lock_broken = false;
     }
 
     fn on_main_turn_succeeded(&self) {
@@ -3821,6 +4048,11 @@ impl CompactionStrategy for OverflowCompaction {
 
     fn on_model_switched(&self, new_ctx_window: u32, messages: &[Message]) {
         let rt = self.rt();
+        let strategy_label = if self.effective_runtime_config(None).is_precompute() {
+            "precompute"
+        } else {
+            "legacy"
+        };
         if messages.is_empty() {
             // `on_applied` 无上下文载荷时的前置清抑制；真实窗口边界/指纹对齐待 Agent 主循环立即补齐。
             let cleared = rt
@@ -3830,12 +4062,23 @@ impl CompactionStrategy for OverflowCompaction {
                 .suppression
                 .on_model_switched();
             if cleared {
+                tracing::info!(
+                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                    ts_ms = compaction_now_ms(),
+                    lifecycle = "compaction_suppression_cleared",
+                    status = "cleared",
+                    strategy = strategy_label,
+                    stage = "model_switch",
+                    ctx_window = new_ctx_window,
+                    reason = "model_switched",
+                    "compaction suppression cleared on model switch"
+                );
                 compaction_precompute::emit_lifecycle_event(
                     self.telemetry_sessions_root.as_deref(),
                     self.session_id.as_deref(),
                     "compaction_suppression_cleared",
                     "cleared",
-                    None,
+                    Some(strategy_label),
                     Some("model_switch"),
                     None,
                     None,
@@ -3850,8 +4093,9 @@ impl CompactionStrategy for OverflowCompaction {
         }
         let rt_cfg = self.effective_runtime_config(None);
         let est = compaction_summary::span_tokens(messages);
+        let est_u32 = est.min(u32::MAX as usize) as u32;
 
-        let (cleared_sup, removed_saved, stale_saved_aid, cancel_tok) = {
+        let (cleared_sup, removed_saved, stale_saved_aid, cancel_tok, cancelled_gen) = {
             let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
             let cleared_sup = g.suppression.on_model_switched();
 
@@ -3862,7 +4106,7 @@ impl CompactionStrategy for OverflowCompaction {
                     compaction_precompute::evaluate_sidecar_compatibility(
                         sc,
                         messages,
-                        est as u32,
+                        est_u32,
                         &rt_cfg,
                         new_ctx_window,
                         true,
@@ -3871,30 +4115,42 @@ impl CompactionStrategy for OverflowCompaction {
                 ) {
                     let removed = g.saved.take();
                     removed_saved = removed.is_some();
-                    g.held_discard_reason = Some("model_switch_incompatible".to_string());
                     aid_to_unpin = removed.and_then(|s| s.artifact_id);
                 }
             }
 
             let mut tok = None;
+            let mut cancelled_gen = None;
             if let Some(ref inf) = g.inflight {
                 if !inf.is_compatible_after_switch(est, &rt_cfg, new_ctx_window) {
                     tok = Some(inf.cancel.clone());
+                    cancelled_gen = Some(inf.generation);
                     g.generation = g.generation.saturating_add(1);
                     g.inflight = None;
-                    g.max_watermark_lock_broken = false;
                 }
             }
-            (cleared_sup, removed_saved, aid_to_unpin, tok)
+            (cleared_sup, removed_saved, aid_to_unpin, tok, cancelled_gen)
         };
 
         if cleared_sup {
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = compaction_now_ms(),
+                lifecycle = "compaction_suppression_cleared",
+                status = "cleared",
+                strategy = strategy_label,
+                stage = "model_switch",
+                used_tokens = est as u64,
+                ctx_window = new_ctx_window,
+                reason = "model_switched",
+                "compaction suppression cleared on model switch"
+            );
             compaction_precompute::emit_lifecycle_event(
                 self.telemetry_sessions_root.as_deref(),
                 self.session_id.as_deref(),
                 "compaction_suppression_cleared",
                 "cleared",
-                None,
+                Some(strategy_label),
                 Some("model_switch"),
                 None,
                 None,
@@ -3908,8 +4164,62 @@ impl CompactionStrategy for OverflowCompaction {
 
         if let Some(tok) = cancel_tok {
             tok.cancel();
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = compaction_now_ms(),
+                lifecycle = "precompute_cancelled",
+                status = "cancelled",
+                strategy = "precompute",
+                stage = "model_switch",
+                generation = cancelled_gen.unwrap_or(0),
+                ctx_window = new_ctx_window,
+                reason = "model_switch_incompatible",
+                "compaction precompute inflight cancelled after model switch"
+            );
+            compaction_precompute::emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "precompute_cancelled",
+                "cancelled",
+                Some("precompute"),
+                Some("model_switch"),
+                None,
+                None,
+                Some(est as u64),
+                Some(u64::from(new_ctx_window)),
+                Some("model_switch_incompatible"),
+                None,
+                Some(serde_json::json!({ "generation": cancelled_gen })),
+            );
         }
         if removed_saved {
+            tracing::warn!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = compaction_now_ms(),
+                lifecycle = "precompute_discarded",
+                status = "discarded",
+                strategy = "precompute",
+                stage = "model_switch",
+                ctx_window = new_ctx_window,
+                reason = "model_switch_incompatible",
+                artifact_id = stale_saved_aid.as_deref().unwrap_or("-"),
+                "compaction precompute sidecar discarded after model switch"
+            );
+            compaction_precompute::emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "precompute_discarded",
+                "discarded",
+                Some("precompute"),
+                Some("model_switch"),
+                None,
+                None,
+                Some(est as u64),
+                Some(u64::from(new_ctx_window)),
+                Some("model_switch_incompatible"),
+                None,
+                None,
+            );
             compaction_precompute::purge_sidecar_and_unpin(
                 self.precompute_path.as_deref(),
                 stale_saved_aid.as_deref(),
@@ -3964,7 +4274,7 @@ impl CompactionStrategy for OverflowCompaction {
                     let tier2_util = self.effective_tier2_utilization(view);
                     if view.utilization >= tier2_util {
                         if let Some(mut fallback_plan) =
-                            self.tier15_engineering_fallback(view, true)
+                            self.tier15_engineering_fallback(view, true, true)
                         {
                             self.stamp_fold_reason(
                                 view,
@@ -4061,14 +4371,41 @@ impl CompactionStrategy for OverflowCompaction {
                             {
                                 (true, false, inf.join_handle.take()) // 短等收尾省冷写费
                             } else {
+                                let cancelled_gen = inf.generation;
                                 inf.cancel.cancel();
                                 g.generation = g.generation.saturating_add(1);
                                 g.inflight = None;
+                                tracing::info!(
+                                    session_id = self.session_id.as_deref().unwrap_or("-"),
+                                    ts_ms = compaction_now_ms(),
+                                    lifecycle = "precompute_cancelled",
+                                    status = "cancelled",
+                                    strategy = "precompute",
+                                    generation = cancelled_gen,
+                                    used_tokens = view.used_tokens,
+                                    ctx_window = view.ctx_window,
+                                    reason = "cold_incompatible",
+                                    "compaction precompute inflight cancelled (cold incompatible)"
+                                );
+                                compaction_precompute::emit_lifecycle_event(
+                                    self.telemetry_sessions_root.as_deref(),
+                                    self.session_id.as_deref(),
+                                    "precompute_cancelled",
+                                    "cancelled",
+                                    Some("precompute"),
+                                    None,
+                                    None,
+                                    None,
+                                    Some(u64::from(view.used_tokens)),
+                                    Some(u64::from(view.ctx_window)),
+                                    Some("cold_incompatible"),
+                                    None,
+                                    Some(serde_json::json!({ "generation": cancelled_gen })),
+                                );
                                 (false, false, None) // 不兼容立即取消，转冷折叠
                             }
                         } else if est_tokens >= max_mark {
-                            g.max_watermark_lock_broken = true;
-                            (false, true, None) // 达 95% 最大水位：先破锁做紧急折叠（暂不杀在飞句柄）
+                            (false, true, None) // 达 95% 最大水位：先做紧急折叠（暂不杀在飞句柄）
                         } else {
                             tracing::debug!(
                                 session_id = self.session_id.as_deref().unwrap_or("-"),
@@ -4153,7 +4490,8 @@ impl CompactionStrategy for OverflowCompaction {
                         Some(serde_json::json!({ "est_tokens": est_tokens, "max_mark": max_mark })),
                     );
                     // 先紧急折叠保命（不强杀在飞句柄）：若折完预估可脱离 max_mark，立刻返回折叠计划。
-                    if let Some(mut fold_plan) = self.tier15_engineering_fallback(view, true) {
+                    if let Some(mut fold_plan) = self.tier15_engineering_fallback(view, true, true)
+                    {
                         {
                             let metrics =
                                 fold_plan.metrics.get_or_insert_with(|| CompactionMetrics {
@@ -4211,7 +4549,7 @@ impl CompactionStrategy for OverflowCompaction {
                 if !cache_warm {
                     // 冷态优先免费冷折叠，折后仍 >= 标准水位才走全量+禁止调工具同步压缩；否则放行养热缓存。
                     if est_tokens >= watermark {
-                        if let Some(mut fold) = self.tier15_engineering_fallback(view, true) {
+                        if let Some(mut fold) = self.tier15_engineering_fallback(view, true, true) {
                             self.stamp_fold_reason(
                                 view,
                                 &mut fold,
@@ -4220,32 +4558,6 @@ impl CompactionStrategy for OverflowCompaction {
                             );
                             return fold;
                         }
-                        tracing::info!(
-                            session_id = self.session_id.as_deref().unwrap_or("-"),
-                            ts_ms = compaction_now_ms(),
-                            lifecycle = "watermark_escalation",
-                            status = "started",
-                            est_tokens,
-                            used_tokens = view.used_tokens,
-                            ctx_window = view.ctx_window,
-                            watermark,
-                            "compaction cold watermark: tier1.5 insufficient; escalating to sync summary"
-                        );
-                        compaction_precompute::emit_lifecycle_event(
-                            self.telemetry_sessions_root.as_deref(),
-                            self.session_id.as_deref(),
-                            "watermark_escalation",
-                            "started",
-                            Some("precompute"),
-                            Some("cold_watermark"),
-                            None,
-                            None,
-                            Some(u64::from(view.used_tokens)),
-                            Some(u64::from(view.ctx_window)),
-                            Some("tier15_insufficient"),
-                            None,
-                            None,
-                        );
                         let (drain_to, _) =
                             self.resolve_sync_drain_target(view, &rt_cfg, false, false, None);
                         if drain_to <= view.sacred_floor
@@ -4282,6 +4594,32 @@ impl CompactionStrategy for OverflowCompaction {
                             );
                             return CompactionPlan::noop();
                         }
+                        tracing::info!(
+                            session_id = self.session_id.as_deref().unwrap_or("-"),
+                            ts_ms = compaction_now_ms(),
+                            lifecycle = "watermark_escalation",
+                            status = "started",
+                            est_tokens,
+                            used_tokens = view.used_tokens,
+                            ctx_window = view.ctx_window,
+                            watermark,
+                            "compaction cold watermark: tier1.5 insufficient; escalating to sync summary"
+                        );
+                        compaction_precompute::emit_lifecycle_event(
+                            self.telemetry_sessions_root.as_deref(),
+                            self.session_id.as_deref(),
+                            "watermark_escalation",
+                            "started",
+                            Some("precompute"),
+                            Some("cold_watermark"),
+                            None,
+                            None,
+                            Some(u64::from(view.used_tokens)),
+                            Some(u64::from(view.ctx_window)),
+                            Some("tier15_insufficient"),
+                            None,
+                            None,
+                        );
                         return self
                             .unified_sync_drain_plan(view, None, &rt_cfg, false, false)
                             .await;
@@ -4325,7 +4663,9 @@ impl CompactionStrategy for OverflowCompaction {
 
                 // 温热态且 >= watermark（错过预压缩窗口）：先试 Tier-1.5 工程降级能否压回标准水位，不行才同步总结。
                 if est_tokens >= watermark {
-                    if let Some(mut fallback_plan) = self.tier15_engineering_fallback(view, true) {
+                    if let Some(mut fallback_plan) =
+                        self.tier15_engineering_fallback(view, true, true)
+                    {
                         self.stamp_fold_reason(
                             view,
                             &mut fallback_plan,
@@ -4334,32 +4674,6 @@ impl CompactionStrategy for OverflowCompaction {
                         );
                         return fallback_plan;
                     }
-                    tracing::info!(
-                        session_id = self.session_id.as_deref().unwrap_or("-"),
-                        ts_ms = compaction_now_ms(),
-                        lifecycle = "watermark_escalation",
-                        status = "started",
-                        est_tokens,
-                        used_tokens = view.used_tokens,
-                        ctx_window = view.ctx_window,
-                        watermark,
-                        "compaction warm watermark: tier1.5 insufficient; escalating to sync summary"
-                    );
-                    compaction_precompute::emit_lifecycle_event(
-                        self.telemetry_sessions_root.as_deref(),
-                        self.session_id.as_deref(),
-                        "watermark_escalation",
-                        "started",
-                        Some("precompute"),
-                        Some("warm_watermark"),
-                        None,
-                        None,
-                        Some(u64::from(view.used_tokens)),
-                        Some(u64::from(view.ctx_window)),
-                        Some("tier15_insufficient"),
-                        None,
-                        None,
-                    );
                     let (drain_to, _) =
                         self.resolve_sync_drain_target(view, &rt_cfg, false, false, None);
                     if drain_to <= view.sacred_floor
@@ -4392,6 +4706,32 @@ impl CompactionStrategy for OverflowCompaction {
                         );
                         return CompactionPlan::noop();
                     }
+                    tracing::info!(
+                        session_id = self.session_id.as_deref().unwrap_or("-"),
+                        ts_ms = compaction_now_ms(),
+                        lifecycle = "watermark_escalation",
+                        status = "started",
+                        est_tokens,
+                        used_tokens = view.used_tokens,
+                        ctx_window = view.ctx_window,
+                        watermark,
+                        "compaction warm watermark: tier1.5 insufficient; escalating to sync summary"
+                    );
+                    compaction_precompute::emit_lifecycle_event(
+                        self.telemetry_sessions_root.as_deref(),
+                        self.session_id.as_deref(),
+                        "watermark_escalation",
+                        "started",
+                        Some("precompute"),
+                        Some("warm_watermark"),
+                        None,
+                        None,
+                        Some(u64::from(view.used_tokens)),
+                        Some(u64::from(view.ctx_window)),
+                        Some("tier15_insufficient"),
+                        None,
+                        None,
+                    );
                     return self
                         .unified_sync_drain_plan(view, None, &rt_cfg, false, false)
                         .await;
@@ -4454,7 +4794,10 @@ impl CompactionStrategy for OverflowCompaction {
                 if !rt_cfg.is_precompute() {
                     let tier2_util = self.effective_tier2_utilization(view);
                     if view.utilization >= tier2_util {
-                        if self.tier15_engineering_fallback(view, false).is_some() {
+                        if self
+                            .tier15_engineering_fallback(view, false, false)
+                            .is_some()
+                        {
                             return CompactionStage::EngineeringFallback;
                         }
                         let (drain_to, _) =
@@ -4493,27 +4836,36 @@ impl CompactionStrategy for OverflowCompaction {
                 let watermark = rt_cfg.watermark(view.ctx_window) as usize;
                 let max_mark = rt_cfg.max_mark(view.ctx_window) as usize;
 
-                {
+                let inflight_compatible = {
                     let g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(ref inf) = g.inflight {
-                        if !cache_warm {
-                            if inf.is_compatible_after_switch(est, &rt_cfg, view.ctx_window) {
-                                return CompactionStage::Summarize;
-                            }
-                        } else if est >= max_mark {
-                            return if self.tier15_engineering_fallback(view, false).is_some() {
-                                CompactionStage::EngineeringFallback
-                            } else {
-                                CompactionStage::Summarize
-                            };
-                        } else {
-                            return CompactionStage::None;
+                    g.inflight
+                        .as_ref()
+                        .map(|inf| inf.is_compatible_after_switch(est, &rt_cfg, view.ctx_window))
+                };
+                if let Some(is_compat) = inflight_compatible {
+                    if !cache_warm {
+                        if is_compat {
+                            return CompactionStage::Summarize;
                         }
+                    } else if est >= max_mark {
+                        return if self
+                            .tier15_engineering_fallback(view, false, false)
+                            .is_some()
+                        {
+                            CompactionStage::EngineeringFallback
+                        } else {
+                            CompactionStage::Summarize
+                        };
+                    } else {
+                        return CompactionStage::None;
                     }
                 }
 
                 if est >= watermark {
-                    if self.tier15_engineering_fallback(view, false).is_some() {
+                    if self
+                        .tier15_engineering_fallback(view, false, false)
+                        .is_some()
+                    {
                         return CompactionStage::EngineeringFallback;
                     }
                     let (drain_to, _) =
@@ -8955,6 +9307,125 @@ Dependencies verified.
         );
         assert!(promo_stub.contains("pid=303"), "{promo_stub}");
         assert!(promo_stub.contains("log=/tmp/promo.log"), "{promo_stub}");
+    }
+
+    #[cfg(all(feature = "session", feature = "codeintel"))]
+    #[test]
+    fn compaction_telemetry_probe_skips_duplicate_and_insufficient_is_not_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_root = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).unwrap();
+        let sid = "s-compaction-telemetry-hygiene";
+        let strat = OverflowCompaction::new(StubCompaction::default(), None)
+            .with_session_id(sid)
+            .with_telemetry_sessions_root(sessions_root.clone());
+
+        let tool_call = Message::assistant(
+            "calling",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "foo.rs"}).to_string(),
+            }],
+        );
+        let msgs = vec![
+            Message::system("sys"),
+            Message::system("rules"),
+            Message::user("old turn"),
+            tool_call,
+            Message::tool_result("c1", "x".repeat(8_000), false),
+            Message::assistant("old done", vec![]),
+            Message::user("active turn"),
+            Message::assistant("working", vec![]),
+        ];
+        let view = CompactionView {
+            messages: &msgs,
+            trigger: CompactTrigger::Auto { utilization: 1.2 },
+            ctx_window: 100_000,
+            used_tokens: 120_000,
+            utilization: 1.2,
+            sacred_floor: 2,
+            at_turn_boundary: true,
+            allow_tier15_fallback: true,
+            now_ms: 2_000_000,
+            ..CompactionView::default()
+        };
+
+        // dry-run 探针不应写 `engineering_fold_insufficient`。
+        assert!(strat
+            .tier15_engineering_fallback(&view, false, false)
+            .is_none());
+        // 正式路径写 1 条，且状态为非错误 `skipped`（`error_kind IS NULL`）。
+        assert!(strat
+            .tier15_engineering_fallback(&view, false, true)
+            .is_none());
+
+        let rt_cfg = ContextCompactionRuntimeConfig::default();
+        let sidecar = compaction_precompute::PrecomputedSidecar {
+            schema_version: compaction_precompute::PRECOMPACT_SCHEMA_VERSION,
+            drain_to: 6,
+            summarized_end: 6,
+            semantic_fingerprint: compaction_precompute::compute_semantic_fingerprint(&msgs, 6),
+            summary: "## 1. Original User Messages\nold turn\n## 2. Task Breakdown, Artifacts & Status\ndone\n## 3. Notes & User Preferences\nnone".into(),
+            artifact_id: None,
+            preserved_turn_prompt: None,
+            preserved_steers: Vec::new(),
+            intra_turn_rewrites: Vec::new(),
+            giant_turn_split: false,
+            usage: jeikcode_kernel::stream::TokenUsage::default(),
+            summary_mode: "warm_full_prefix".into(),
+            summary_ms: 123,
+            nudged: false,
+            created_ms: 1_999_000,
+        };
+        {
+            let mut g = strat.rt().slot.lock().unwrap();
+            g.saved = Some(sidecar);
+        }
+        let manual_view = CompactionView {
+            trigger: CompactTrigger::Manual { focus: None },
+            ..view
+        };
+        // `consume = false` 仅探针，不应上报 `precompute_consumed`。
+        assert!(strat
+            .evaluate_and_take_saved_sidecar(&manual_view, &rt_cfg, false)
+            .is_some());
+        // `consume = true` 真正消费时上报 1 条。
+        assert!(strat
+            .evaluate_and_take_saved_sidecar(&manual_view, &rt_cfg, true)
+            .is_some());
+
+        let db =
+            crate::session::telemetry_db::TelemetryDb::for_sessions_root(&sessions_root).unwrap();
+        db.flush();
+        let conn = rusqlite::Connection::open(db.db_path()).unwrap();
+
+        let insufficient_rows: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT status, error_kind FROM trace_spans WHERE root_session_id = ?1 AND kind = 'compaction_event' AND name = 'engineering_fold_insufficient'",
+            )
+            .unwrap()
+            .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            insufficient_rows,
+            vec![("skipped".to_string(), None)],
+            "expected exactly one skipped non-error engineering_fold_insufficient event"
+        );
+
+        let consumed_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_spans WHERE root_session_id = ?1 AND kind = 'compaction_event' AND name = 'precompute_consumed'",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            consumed_count, 1,
+            "consume=false probes must not emit precompute_consumed"
+        );
     }
 }
 

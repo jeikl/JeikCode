@@ -952,7 +952,7 @@ impl SqliteSessionStore {
                      ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(id) DO UPDATE SET
                          generation = MAX(session_heads.generation, excluded.generation),
-                         cache_epoch = excluded.cache_epoch,
+                         cache_epoch = MAX(session_heads.cache_epoch, excluded.cache_epoch),
                          turn_counter = excluded.turn_counter,
                          request_counter = excluded.request_counter,
                          meta_json = excluded.meta_json,

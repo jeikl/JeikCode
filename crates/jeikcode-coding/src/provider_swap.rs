@@ -31,6 +31,7 @@ struct PendingSwap {
     provider_name: String,
     model: String,
     chat_options: Option<ChatOptions>,
+    thinking_budget: Option<u32>,
     requested_at_ms: u64,
     on_applied: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -131,6 +132,26 @@ impl SwappableProvider {
         chat_options: Option<ChatOptions>,
         on_applied: Option<Box<dyn FnOnce() + Send>>,
     ) -> u64 {
+        self.swap_pending_with_meta_and_hook(
+            provider,
+            provider_name,
+            model,
+            chat_options,
+            None,
+            on_applied,
+        )
+    }
+
+    /// 排队登记下一轮切换的目标 provider、新模型参数与生效回调（含 `thinking_budget` 元数据）。
+    pub fn swap_pending_with_meta_and_hook(
+        &self,
+        provider: Arc<dyn LlmProvider>,
+        provider_name: impl Into<String>,
+        model: impl Into<String>,
+        chat_options: Option<ChatOptions>,
+        thinking_budget: Option<u32>,
+        on_applied: Option<Box<dyn FnOnce() + Send>>,
+    ) -> u64 {
         let requested_at_ms = now_ms();
         *self
             .pending
@@ -140,6 +161,7 @@ impl SwappableProvider {
             provider_name: provider_name.into(),
             model: model.into(),
             chat_options,
+            thinking_budget,
             requested_at_ms,
             on_applied,
         });
@@ -223,6 +245,16 @@ impl SwappableProvider {
         if let Some(sid) = self.session_id.get() {
             swap.provider.bind_session_id(sid);
         }
+        let prev_snap = self.pinned_snapshot();
+        let new_scope = swap.provider.provider_scope();
+        let new_window = swap.provider.context_window();
+        let save_downshift = new_window > 0
+            && prev_snap.context_window > new_window
+            && (prev_snap.provider_scope != new_scope || prev_snap.model_name != swap.model);
+        *self
+            .previous_downshift
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = save_downshift.then_some(prev_snap);
         *self
             .inner
             .write()
@@ -236,12 +268,13 @@ impl SwappableProvider {
             .as_ref()
             .and_then(|opts| opts.reasoning_effort.as_ref())
             .map(|effort| effort.as_str().to_string());
-        if swap.chat_options.is_some() {
-            *self
-                .chat_options
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) = swap.chat_options;
-        }
+        let context_window = (new_window > 0).then_some(new_window);
+        let max_tokens = swap.chat_options.as_ref().and_then(|opts| opts.max_tokens);
+        let thinking_budget = swap.thinking_budget;
+        *self
+            .chat_options
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = swap.chat_options;
         if let Some(on_applied) = swap.on_applied {
             on_applied();
         }
@@ -256,6 +289,9 @@ impl SwappableProvider {
                 provider: swap.provider_name,
                 model: swap.model,
                 reasoning_effort,
+                context_window,
+                max_tokens,
+                thinking_budget,
                 requested_at: swap.requested_at_ms,
                 applied_at,
             });

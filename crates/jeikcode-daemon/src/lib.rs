@@ -18874,6 +18874,12 @@ pub enum ChatEvent {
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_budget: Option<u32>,
         message_id: String,
         requested_at: u64,
         applied_at: u64,
@@ -20020,6 +20026,9 @@ mod chat_event_type_tests {
                 provider: "provider-b".into(),
                 model: "model-b".into(),
                 reasoning_effort: Some("high".into()),
+                context_window: Some(256_000),
+                max_tokens: Some(8_192),
+                thinking_budget: None,
                 requested_at: 10,
                 applied_at: 25,
             },
@@ -20044,6 +20053,7 @@ mod chat_event_type_tests {
             message_id,
             requested_at,
             applied_at,
+            ..
         } = events
             .iter()
             .find(|event| matches!(event, ChatEvent::ModelSwitch { .. }))
@@ -20077,6 +20087,9 @@ mod chat_event_type_tests {
                 provider: "provider-b".into(),
                 model: "model-b".into(),
                 reasoning_effort: None,
+                context_window: None,
+                max_tokens: None,
+                thinking_budget: None,
                 requested_at: 10,
                 applied_at: 20,
             },
@@ -21571,6 +21584,9 @@ struct PendingModelSwitch {
     provider: String,
     model: String,
     reasoning_effort: Option<String>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    thinking_budget: Option<u32>,
     requested_at: u64,
     applied_at: u64,
 }
@@ -21948,6 +21964,9 @@ impl ChatRuntimeProjector {
                 provider,
                 model,
                 reasoning_effort,
+                context_window,
+                max_tokens,
+                thinking_budget,
                 requested_at,
                 applied_at,
             } => {
@@ -21957,6 +21976,9 @@ impl ChatRuntimeProjector {
                     provider,
                     model,
                     reasoning_effort,
+                    context_window,
+                    max_tokens,
+                    thinking_budget,
                     requested_at,
                     applied_at,
                 });
@@ -22369,6 +22391,9 @@ impl ChatRuntimeProjector {
                         provider: switch.provider,
                         model: switch.model,
                         reasoning_effort: switch.reasoning_effort,
+                        context_window: switch.context_window,
+                        max_tokens: switch.max_tokens,
+                        thinking_budget: switch.thinking_budget,
                         message_id,
                         requested_at: switch.requested_at,
                         applied_at: switch.applied_at,
@@ -24246,6 +24271,9 @@ pub(crate) async fn process_chat_request(
                 provider,
                 model,
                 reasoning_effort,
+                context_window,
+                max_tokens,
+                thinking_budget,
                 message_id,
                 requested_at,
                 applied_at,
@@ -24261,15 +24289,17 @@ pub(crate) async fn process_chat_request(
                     applied_at: Some(*applied_at),
                     message_id: Some(message_id.clone()),
                     wait_ms: Some(applied_at.saturating_sub(*requested_at)),
-                    context_window: None,
-                    max_tokens: None,
-                    thinking_budget: None,
+                    context_window: *context_window,
+                    max_tokens: *max_tokens,
+                    thinking_budget: *thinking_budget,
                 };
                 if let Err(error) =
                     switch_metrics_manager.append_model_switch(&perm_session_key, &record)
                 {
-                    eprintln!(
-                        "[model-switch] failed to persist applied switch (session {perm_session_key}): {error}"
+                    tracing::warn!(
+                        session_id = %perm_session_key,
+                        %error,
+                        "failed to persist applied model switch"
                     );
                 } else {
                     tracing::info!(

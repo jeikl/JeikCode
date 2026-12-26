@@ -110,6 +110,9 @@ pub enum CodingRuntimeEvent {
         provider: String,
         model: String,
         reasoning_effort: Option<String>,
+        context_window: Option<u32>,
+        max_tokens: Option<u32>,
+        thinking_budget: Option<u32>,
         requested_at: u64,
         applied_at: u64,
     },
@@ -5355,14 +5358,16 @@ fn spawn_runtime_owner_with_optional_agent(
                         let next_supports_vision = next.supports_vision;
                         let next_chat_options = next.chat_options.clone();
                         let next_window = next.context_window;
+                        let next_thinking_budget = next.thinking_budget;
                         let attr_provider = provider_name.clone();
                         let attr_model = model.clone();
                         let attr_pricing = next.pricing;
-                        let requested_at = swap.swap_pending_with_options_and_hook(
+                        let requested_at = swap.swap_pending_with_meta_and_hook(
                             candidate,
                             provider_name,
                             model,
                             Some(next_chat_options),
+                            next_thinking_budget,
                             Some(Box::new(move || {
                                 supports_vision.store(
                                     next_supports_vision,

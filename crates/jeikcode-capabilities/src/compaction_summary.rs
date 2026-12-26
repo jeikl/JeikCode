@@ -64,7 +64,6 @@ const ACTIVE_EDITED_READS_TOTAL_CHARS: usize = 16_000;
 
 /// P1-1 核心必填章节前缀（3 大章节全部必填）。
 const REQUIRED_CORE_SECTIONS: [&str; 3] = ["## 1.", "## 2.", "## 3."];
-const ALL_TEMPLATE_HEADERS: [&str; 3] = ["## 1.", "## 2.", "## 3."];
 /// P1-2 退化校验门槛：仅当被排水区间达到至少 2_000 tokens 时才判定有效字符 < 200 为退化，
 /// 避免微小单元夹具返回简短测试桩时误杀。
 pub(super) const DEGENERATE_DRAINED_TOKENS_GATE: usize = 2_000;
@@ -287,7 +286,7 @@ pub(super) fn should_activate_giant_turn_track(
 }
 
 /// 对巨型单轮尝试按「新鲜会话保底比例（封顶 40%）」+「安全尾窗上限」规划步骤级切分：
-/// 仅硬保底最后 `1` 个完整配对步，其余纯按 Token 预算倒装；遇中途或末步肥大工具输出拦截时，
+/// 仅硬保底最后 `GIANT_TURN_MIN_STEPS`（2）个完整配对步不断裂，其余纯按 Token 预算倒装；遇中途或末步肥大工具输出拦截时，
 /// 吸收 Grok `FitRung` 先对该步做轮内工程脱脂，能压回预算则保留并继续往前装入近期步骤。
 ///
 /// 当没有任何可安全切分的前置非空步骤或脱脂后尾步仍超尾窗上限时返回 `None`。
@@ -439,7 +438,7 @@ pub(super) fn plan_step_split_in_span(
         tail_budget
     };
 
-    // 硬底线仅保底最后 1 个完整配对步不断裂；若末步自身超 tail_ceiling，先尝试工程脱脂再决策。
+    // 硬底线仅保底最后 `GIANT_TURN_MIN_STEPS`（2）个完整配对步不断裂；若末步自身超 tail_ceiling，先尝试工程脱脂再决策。
     let total_steps = candidates.len();
     let base_pos = total_steps.saturating_sub(GIANT_TURN_MIN_STEPS.min(total_steps));
     let base_split = candidates[base_pos];
@@ -461,7 +460,7 @@ pub(super) fn plan_step_split_in_span(
             false,
             false,
             None,
-            true,
+            archive.is_some(),
             &HashSet::new(),
         );
         let slimmed = base_tokens.saturating_sub(sim.estimated_saved_tokens);
@@ -517,7 +516,7 @@ pub(super) fn plan_step_split_in_span(
                 false,
                 false,
                 None,
-                true,
+                archive.is_some(),
                 &HashSet::new(),
             );
             let slimmed_tokens = step_tokens.saturating_sub(sim.estimated_saved_tokens);
@@ -1010,23 +1009,12 @@ fn shrink_natural_messages_for_pass(
     text_only[start..].to_vec()
 }
 
-/// P1-1 质量校验：核心章节（1、8、10、12）全部存在且 13 章节覆盖率 `>= 80%`（>= 11/13）。
+/// P1-1 质量校验：未误调工具且 3 大必填章节（`## 1.` / `## 2.` / `## 3.`）全部存在。
 pub(super) fn passes_p1_quality_check(body: &str, called_tool: bool) -> bool {
-    if called_tool && body.trim().is_empty() {
-        return false;
-    }
     if called_tool {
         return false;
     }
-    let has_core = REQUIRED_CORE_SECTIONS.iter().all(|h| body.contains(h));
-    if !has_core {
-        return false;
-    }
-    let present = ALL_TEMPLATE_HEADERS
-        .iter()
-        .filter(|h| body.contains(*h))
-        .count();
-    present * 100 >= ALL_TEMPLATE_HEADERS.len() * 80
+    REQUIRED_CORE_SECTIONS.iter().all(|h| body.contains(h))
 }
 
 /// P1-2 退化拦截：仅当排水区间 `>= 2_000` tokens 时，剥离标签/`(none)` 后有效字符 `< 200` 判为退化。
@@ -1183,6 +1171,7 @@ async fn collect_stream_once(
 /// 采集单次摘要流；首趟若因过度思考超时/被截断/正文为空，自动以显式关闭思考兜底重跑一次。
 ///
 /// 首趟与 Off 兜底共享配置的总预算 deadline；流式阶段分别由 provider TimeoutPolicy 约束。
+#[allow(clippy::too_many_arguments)]
 async fn collect_with_thinking_fallback(
     provider: &dyn LlmProvider,
     pinned: Option<&PinnedProviderSnapshot>,
@@ -1191,6 +1180,7 @@ async fn collect_with_thinking_fallback(
     opts: &mut ChatOptions,
     cancel: Option<&CancellationToken>,
     deadline: Instant,
+    attempt_label: &str,
     telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
     let max_body =
@@ -1199,12 +1189,43 @@ async fn collect_with_thinking_fallback(
     let first_off = matches!(first_effort, Some(ReasoningEffort::Off));
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
+        tracing::warn!(
+            attempt = attempt_label,
+            reasoning_effort = ?first_effort,
+            reason = "insufficient_remaining_budget",
+            "compaction summary attempt skipped: remaining budget exhausted"
+        );
+        crate::compaction::compaction_precompute::emit_lifecycle_event(
+            telemetry.0,
+            telemetry.1,
+            "summary_attempt",
+            "timed_out",
+            Some("summary"),
+            Some(attempt_label),
+            Some(0),
+            Some(0),
+            None,
+            None,
+            Some("insufficient_remaining_budget"),
+            None,
+            Some(serde_json::json!({
+                "attempt_label": attempt_label,
+                "budget_ms": 0,
+                "reasoning_effort": format!("{first_effort:?}"),
+            })),
+        );
         return Err(SummarizeFailure::TimedOut);
     }
     let first_budget = if first_off {
         remaining
     } else {
         remaining.mul_f64(FIRST_ATTEMPT_BUDGET_SHARE)
+    };
+    let first_budget_ms = first_budget.as_millis() as u64;
+    let first_timeout_secs = if first_budget_ms > 0 {
+        Some(first_budget_ms.div_ceil(1_000))
+    } else {
+        Some(0)
     };
     let first_started = Instant::now();
     let first_result = match tokio::time::timeout(
@@ -1217,10 +1238,10 @@ async fn collect_with_thinking_fallback(
         Err(_) => {
             let elapsed_ms = first_started.elapsed().as_millis() as u64;
             tracing::warn!(
-                attempt = 1,
+                attempt = attempt_label,
                 reasoning_effort = ?first_effort,
                 elapsed_ms,
-                budget_ms = first_budget.as_millis() as u64,
+                budget_ms = first_budget_ms,
                 outcome = "timed_out",
                 "compaction summary attempt timed out"
             );
@@ -1230,22 +1251,50 @@ async fn collect_with_thinking_fallback(
                 "summary_attempt",
                 "timed_out",
                 Some("summary"),
-                Some("attempt_1"),
+                Some(attempt_label),
                 Some(elapsed_ms),
-                Some(first_budget.as_secs()),
+                first_timeout_secs,
                 None,
                 None,
-                Some("attempt_1_timed_out"),
+                Some("attempt_timed_out"),
                 None,
-                Some(
-                    serde_json::json!({ "attempt": 1, "reasoning_effort": format!("{first_effort:?}") }),
-                ),
+                Some(serde_json::json!({
+                    "attempt_label": attempt_label,
+                    "budget_ms": first_budget_ms,
+                    "reasoning_effort": format!("{first_effort:?}"),
+                })),
             );
             if first_off {
                 return Err(SummarizeFailure::TimedOut);
             }
             let retry_remaining = deadline.saturating_duration_since(Instant::now());
             if retry_remaining < SUMMARY_MIN_RETRY_WINDOW {
+                let retry_ms = retry_remaining.as_millis() as u64;
+                tracing::warn!(
+                    attempt = attempt_label,
+                    remaining_ms = retry_ms,
+                    reason = "insufficient_remaining_budget",
+                    "compaction summary off-thinking retry skipped after timeout"
+                );
+                crate::compaction::compaction_precompute::emit_lifecycle_event(
+                    telemetry.0,
+                    telemetry.1,
+                    "summary_off_thinking_retry",
+                    "timed_out",
+                    Some("summary"),
+                    Some(attempt_label),
+                    Some(0),
+                    Some(retry_ms.div_ceil(1_000)),
+                    None,
+                    None,
+                    Some("insufficient_remaining_budget"),
+                    None,
+                    Some(serde_json::json!({
+                        "attempt_label": attempt_label,
+                        "budget_ms": retry_ms,
+                        "reasoning_effort": "Off",
+                    })),
+                );
                 return Err(SummarizeFailure::TimedOut);
             }
             return run_off_thinking_retry(
@@ -1258,6 +1307,7 @@ async fn collect_with_thinking_fallback(
                 max_body,
                 TokenUsage::default(),
                 deadline,
+                attempt_label,
                 "timeout_fallback",
                 telemetry,
             )
@@ -1268,29 +1318,43 @@ async fn collect_with_thinking_fallback(
         Ok(first) => first,
         Err(error) => {
             let elapsed_ms = first_started.elapsed().as_millis() as u64;
-            tracing::warn!(
-                attempt = 1,
-                reasoning_effort = ?first_effort,
-                elapsed_ms,
-                outcome = error.log_kind().0,
-                "compaction summary attempt failed"
-            );
+            let is_cancelled = matches!(error, SummarizeFailure::Cancelled);
+            let status = if is_cancelled { "cancelled" } else { "failed" };
+            if is_cancelled {
+                tracing::info!(
+                    attempt = attempt_label,
+                    reasoning_effort = ?first_effort,
+                    elapsed_ms,
+                    outcome = error.log_kind().0,
+                    "compaction summary attempt cancelled"
+                );
+            } else {
+                tracing::warn!(
+                    attempt = attempt_label,
+                    reasoning_effort = ?first_effort,
+                    elapsed_ms,
+                    outcome = error.log_kind().0,
+                    "compaction summary attempt failed"
+                );
+            }
             crate::compaction::compaction_precompute::emit_lifecycle_event(
                 telemetry.0,
                 telemetry.1,
                 "summary_attempt",
-                "failed",
+                status,
                 Some("summary"),
-                Some("attempt_1"),
+                Some(attempt_label),
                 Some(elapsed_ms),
-                Some(first_budget.as_secs()),
+                first_timeout_secs,
                 None,
                 None,
                 Some(error.log_kind().0),
                 None,
-                Some(
-                    serde_json::json!({ "attempt": 1, "reasoning_effort": format!("{first_effort:?}") }),
-                ),
+                Some(serde_json::json!({
+                    "attempt_label": attempt_label,
+                    "budget_ms": first_budget_ms,
+                    "reasoning_effort": format!("{first_effort:?}"),
+                })),
             );
             return Err(error);
         }
@@ -1301,7 +1365,7 @@ async fn collect_with_thinking_fallback(
         !first_off && (first.truncated || (first_body.is_empty() && first.saw_reasoning));
     let elapsed_ms = first_started.elapsed().as_millis() as u64;
     tracing::info!(
-        attempt = 1,
+        attempt = attempt_label,
         reasoning_effort = ?first_effort,
         elapsed_ms,
         truncated = first.truncated,
@@ -1317,9 +1381,9 @@ async fn collect_with_thinking_fallback(
         "summary_attempt",
         if thinking_exhausted { "warning" } else { "ok" },
         Some("summary"),
-        Some("attempt_1"),
+        Some(attempt_label),
         Some(elapsed_ms),
-        Some(first_budget.as_secs()),
+        first_timeout_secs,
         None,
         None,
         Some(if thinking_exhausted {
@@ -1329,7 +1393,9 @@ async fn collect_with_thinking_fallback(
         }),
         None,
         Some(serde_json::json!({
-            "attempt": 1,
+            "attempt_label": attempt_label,
+            "budget_ms": first_budget_ms,
+            "reasoning_effort": format!("{first_effort:?}"),
             "truncated": first.truncated,
             "saw_reasoning": first.saw_reasoning,
             "called_tool": first.called_tool,
@@ -1339,6 +1405,32 @@ async fn collect_with_thinking_fallback(
     if thinking_exhausted {
         let retry_remaining = deadline.saturating_duration_since(Instant::now());
         if retry_remaining < SUMMARY_MIN_RETRY_WINDOW {
+            let retry_ms = retry_remaining.as_millis() as u64;
+            tracing::warn!(
+                attempt = attempt_label,
+                remaining_ms = retry_ms,
+                reason = "insufficient_remaining_budget",
+                "compaction summary off-thinking retry skipped after thinking exhaustion"
+            );
+            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                telemetry.0,
+                telemetry.1,
+                "summary_off_thinking_retry",
+                "timed_out",
+                Some("summary"),
+                Some(attempt_label),
+                Some(0),
+                Some(retry_ms.div_ceil(1_000)),
+                None,
+                None,
+                Some("insufficient_remaining_budget"),
+                None,
+                Some(serde_json::json!({
+                    "attempt_label": attempt_label,
+                    "budget_ms": retry_ms,
+                    "reasoning_effort": "Off",
+                })),
+            );
             return Err(SummarizeFailure::TimedOut);
         }
         return run_off_thinking_retry(
@@ -1351,6 +1443,7 @@ async fn collect_with_thinking_fallback(
             max_body,
             total_usage,
             deadline,
+            attempt_label,
             if first.truncated {
                 "truncated_fallback"
             } else {
@@ -1374,19 +1467,50 @@ async fn run_off_thinking_retry(
     max_body: usize,
     mut total_usage: TokenUsage,
     deadline: Instant,
-    reason: &'static str,
+    attempt_label: &str,
+    fallback_reason: &'static str,
     telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
     let mut off_opts = opts.clone();
     off_opts.reasoning_effort = Some(ReasoningEffort::Off);
     let remaining = deadline.saturating_duration_since(Instant::now());
+    let stage_label = format!("{attempt_label}_off_thinking");
     if remaining.is_zero() {
+        tracing::warn!(
+            attempt = attempt_label,
+            fallback_reason,
+            reason = "insufficient_remaining_budget",
+            "compaction summary off-thinking retry skipped: remaining budget exhausted"
+        );
+        crate::compaction::compaction_precompute::emit_lifecycle_event(
+            telemetry.0,
+            telemetry.1,
+            "summary_off_thinking_retry",
+            "timed_out",
+            Some("summary"),
+            Some(&stage_label),
+            Some(0),
+            Some(0),
+            None,
+            None,
+            Some("insufficient_remaining_budget"),
+            None,
+            Some(serde_json::json!({
+                "attempt_label": attempt_label,
+                "fallback_reason": fallback_reason,
+                "budget_ms": 0,
+                "reasoning_effort": "Off",
+            })),
+        );
         return Err(SummarizeFailure::TimedOut);
     }
+    let budget_ms = remaining.as_millis() as u64;
+    let timeout_secs = Some(budget_ms.div_ceil(1_000));
     let started = Instant::now();
     tracing::info!(
-        reason,
-        budget_ms = remaining.as_millis() as u64,
+        attempt = attempt_label,
+        reason = fallback_reason,
+        budget_ms,
         "compaction summary retrying with reasoning disabled"
     );
     crate::compaction::compaction_precompute::emit_lifecycle_event(
@@ -1395,14 +1519,19 @@ async fn run_off_thinking_retry(
         "summary_off_thinking_retry",
         "started",
         Some("summary"),
-        Some("attempt_2_off_thinking"),
+        Some(&stage_label),
         None,
-        Some(remaining.as_secs()),
-        None,
-        None,
-        Some(reason),
+        timeout_secs,
         None,
         None,
+        Some(fallback_reason),
+        None,
+        Some(serde_json::json!({
+            "attempt_label": attempt_label,
+            "fallback_reason": fallback_reason,
+            "budget_ms": budget_ms,
+            "reasoning_effort": "Off",
+        })),
     );
     let second = match tokio::time::timeout(
         remaining,
@@ -1413,37 +1542,54 @@ async fn run_off_thinking_retry(
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            tracing::warn!(
-                attempt = 2,
-                reasoning_effort = "off",
-                elapsed_ms,
-                outcome = error.log_kind().0,
-                "compaction summary off-thinking retry failed"
-            );
+            let is_cancelled = matches!(error, SummarizeFailure::Cancelled);
+            let status = if is_cancelled { "cancelled" } else { "failed" };
+            if is_cancelled {
+                tracing::info!(
+                    attempt = attempt_label,
+                    reasoning_effort = "off",
+                    elapsed_ms,
+                    outcome = error.log_kind().0,
+                    "compaction summary off-thinking retry cancelled"
+                );
+            } else {
+                tracing::warn!(
+                    attempt = attempt_label,
+                    reasoning_effort = "off",
+                    elapsed_ms,
+                    outcome = error.log_kind().0,
+                    "compaction summary off-thinking retry failed"
+                );
+            }
             crate::compaction::compaction_precompute::emit_lifecycle_event(
                 telemetry.0,
                 telemetry.1,
                 "summary_off_thinking_retry",
-                "failed",
+                status,
                 Some("summary"),
-                Some("attempt_2_off_thinking"),
+                Some(&stage_label),
                 Some(elapsed_ms),
-                Some(remaining.as_secs()),
+                timeout_secs,
                 None,
                 None,
                 Some(error.log_kind().0),
                 None,
-                None,
+                Some(serde_json::json!({
+                    "attempt_label": attempt_label,
+                    "fallback_reason": fallback_reason,
+                    "budget_ms": budget_ms,
+                    "reasoning_effort": "Off",
+                })),
             );
             return Err(error);
         }
         Err(_) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             tracing::warn!(
-                attempt = 2,
+                attempt = attempt_label,
                 reasoning_effort = "off",
                 elapsed_ms,
-                budget_ms = remaining.as_millis() as u64,
+                budget_ms,
                 outcome = "timed_out",
                 "compaction summary off-thinking retry timed out"
             );
@@ -1453,14 +1599,19 @@ async fn run_off_thinking_retry(
                 "summary_off_thinking_retry",
                 "timed_out",
                 Some("summary"),
-                Some("attempt_2_off_thinking"),
+                Some(&stage_label),
                 Some(elapsed_ms),
-                Some(remaining.as_secs()),
+                timeout_secs,
                 None,
                 None,
                 Some("timed_out"),
                 None,
-                None,
+                Some(serde_json::json!({
+                    "attempt_label": attempt_label,
+                    "fallback_reason": fallback_reason,
+                    "budget_ms": budget_ms,
+                    "reasoning_effort": "Off",
+                })),
             );
             return Err(SummarizeFailure::TimedOut);
         }
@@ -1469,31 +1620,47 @@ async fn run_off_thinking_retry(
     *opts = off_opts;
     let second_body = normalize_generated_body(&second.text, max_body);
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    let degraded = second.truncated || second.called_tool || second_body.is_empty();
+    let outcome = if second.truncated {
+        "truncated"
+    } else if second.called_tool {
+        "called_tool"
+    } else if second_body.is_empty() {
+        "empty"
+    } else {
+        "ok"
+    };
+    let status = if degraded { "warning" } else { "ok" };
     tracing::info!(
-        attempt = 2,
+        attempt = attempt_label,
         reasoning_effort = "off",
         elapsed_ms,
         truncated = second.truncated,
         saw_reasoning = second.saw_reasoning,
         called_tool = second.called_tool,
         body_chars = second_body.chars().count(),
-        outcome = "ok",
+        fallback_reason,
+        outcome,
         "compaction summary off-thinking retry finished"
     );
     crate::compaction::compaction_precompute::emit_lifecycle_event(
         telemetry.0,
         telemetry.1,
         "summary_off_thinking_retry",
-        "ok",
+        status,
         Some("summary"),
-        Some("attempt_2_off_thinking"),
+        Some(&stage_label),
         Some(elapsed_ms),
-        Some(remaining.as_secs()),
+        timeout_secs,
         None,
         None,
-        Some(reason),
+        Some(outcome),
         None,
         Some(serde_json::json!({
+            "attempt_label": attempt_label,
+            "fallback_reason": fallback_reason,
+            "budget_ms": budget_ms,
+            "reasoning_effort": "Off",
             "truncated": second.truncated,
             "saw_reasoning": second.saw_reasoning,
             "called_tool": second.called_tool,
@@ -1665,16 +1832,27 @@ pub(super) async fn execute_unified_summary(
     } else {
         raw_ctx
     };
-    let (prev_anchor_precheck, _) = sanitize_cold_natural_messages(span);
+    let (prev_anchor_precheck, sanitized_span) = sanitize_cold_natural_messages(span);
     if raw_ctx > 0 {
         if let Err((base_overhead, usable_budget)) =
             check_summary_window_budget(raw_ctx, view.tools, prev_anchor_precheck.as_deref(), focus)
         {
+            tracing::warn!(
+                session_id = telemetry.1.unwrap_or("-"),
+                lifecycle = "window_budget_infeasible",
+                status = "skipped",
+                stage = "budget_gate",
+                raw_ctx,
+                target_raw_ctx = effective_target_ctx,
+                base_overhead,
+                usable_budget,
+                "summary budget gate rejected undersized executor window"
+            );
             crate::compaction::compaction_precompute::emit_lifecycle_event(
                 telemetry.0,
                 telemetry.1,
                 "window_budget_infeasible",
-                "failed",
+                "skipped",
                 Some("summary"),
                 Some("budget_gate"),
                 None,
@@ -1767,6 +1945,15 @@ pub(super) async fn execute_unified_summary(
                     });
                 }
                 Err(SummarizeFailure::PayloadTooLarge { .. }) => {
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "payload_too_large_retry",
+                        status = "warning",
+                        stage = "full_prefix_stripped",
+                        used_tokens = view.used_tokens,
+                        raw_ctx,
+                        "compaction summary full prefix hit 413; retrying stripped transcript"
+                    );
                     crate::compaction::compaction_precompute::emit_lifecycle_event(
                         telemetry.0,
                         telemetry.1,
@@ -1782,9 +1969,12 @@ pub(super) async fn execute_unified_summary(
                         None,
                         None,
                     );
-                    // 413 字节过大：立即剥离旧工具输出与媒体附件转为纯文本转录重试一次。
-                    let stripped =
-                        shrink_natural_messages_for_pass(span, 2, (raw_ctx as usize).max(8_000));
+                    // 413 字节过大：使用已清洗的自然消息（去 system/anchor/图片）转纯文本转录重试一次。
+                    let stripped = shrink_natural_messages_for_pass(
+                        &sanitized_span,
+                        2,
+                        (raw_ctx as usize).max(8_000),
+                    );
                     let transcript = render_transcript(&stripped);
                     let wrapper_est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens()
                         as usize
@@ -1842,6 +2032,36 @@ pub(super) async fn execute_unified_summary(
                                 nudged,
                             });
                         }
+                        Err(
+                            SummarizeFailure::PayloadTooLarge { .. }
+                            | SummarizeFailure::ProviderSuppressed {
+                                tier: CompactionSuppressionTier::Size,
+                                ..
+                            },
+                        ) => {
+                            tracing::warn!(
+                                session_id = telemetry.1.unwrap_or("-"),
+                                lifecycle = "summary_shrink_fallback",
+                                status = "warning",
+                                stage = "payload_stripped_to_shrink_ladder",
+                                "compaction stripped 413 retry still oversized; falling back to shrink ladder"
+                            );
+                            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                                telemetry.0,
+                                telemetry.1,
+                                "summary_shrink_fallback",
+                                "warning",
+                                Some("summary"),
+                                Some("payload_stripped_to_shrink_ladder"),
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some("payload_or_size_after_strip"),
+                                None,
+                                None,
+                            );
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -1849,6 +2069,13 @@ pub(super) async fn execute_unified_summary(
                     tier: CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema,
                     ..
                 }) => {
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "summary_shrink_fallback",
+                        status = "warning",
+                        stage = "full_prefix_to_shrink_ladder",
+                        "compaction full prefix rejected (size/schema); falling back to shrink ladder"
+                    );
                     crate::compaction::compaction_precompute::emit_lifecycle_event(
                         telemetry.0,
                         telemetry.1,
@@ -1872,13 +2099,21 @@ pub(super) async fn execute_unified_summary(
     }
 
     // 第 2/3 档（仅在全量装不下窗口或被上游超窗/格式拒收时出场）：草稿清洗与四阶收缩阶梯 [0.85, 0.70, 0.50, 0.35]。
-    let (prev_anchor, natural_span) = sanitize_cold_natural_messages(span);
+    let (prev_anchor, natural_span) = (prev_anchor_precheck, sanitized_span);
     let cold_prompt =
         build_natural_aligned_instruction(prev_anchor.as_deref(), focus, prev_anchor.is_some());
     let tool_tokens = estimate_tool_defs_tokens(view.tools);
+    let natural_has_tools = natural_span
+        .iter()
+        .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
     let est_cold_in = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
         + span_tokens(&natural_span)
-        + Message::user(&cold_prompt).estimate_tokens() as usize;
+        + Message::user(&cold_prompt).estimate_tokens() as usize
+        + if natural_has_tools && !view.tools.is_empty() {
+            tool_tokens
+        } else {
+            0
+        };
 
     // 若清洗后的局部 span 已经大于 60% 物理窗口，优先直接走第 4 档分块递归；
     // 否则按 [0.85, 0.70, 0.50, 0.35] 逐步收缩摘要草稿。
@@ -1964,6 +2199,15 @@ pub(super) async fn execute_unified_summary(
                     tier: CompactionSuppressionTier::Size,
                     ..
                 }) => {
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "summary_shrink_step",
+                        status = "warning",
+                        pass_idx,
+                        ratio,
+                        reason = "size_suppressed",
+                        "compaction shrink ladder step oversized; trying tighter ratio"
+                    );
                     crate::compaction::compaction_precompute::emit_lifecycle_event(
                         telemetry.0,
                         telemetry.1,
@@ -1985,6 +2229,15 @@ pub(super) async fn execute_unified_summary(
                     tier: CompactionSuppressionTier::Schema,
                     ..
                 }) if sent_tools => {
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "summary_shrink_step",
+                        status = "warning",
+                        pass_idx,
+                        ratio,
+                        reason = "schema_suppressed",
+                        "compaction shrink ladder step schema-rejected; retrying without tools/tighter"
+                    );
                     crate::compaction::compaction_precompute::emit_lifecycle_event(
                         telemetry.0,
                         telemetry.1,
@@ -2003,6 +2256,17 @@ pub(super) async fn execute_unified_summary(
                     continue;
                 }
                 Err(SummarizeFailure::PayloadTooLarge { .. }) => {
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "payload_too_large_retry",
+                        status = "warning",
+                        stage = "shrink_ladder_to_chunk",
+                        pass_idx,
+                        ratio,
+                        used_tokens = view.used_tokens,
+                        raw_ctx,
+                        "compaction shrink ladder hit 413; escalating to chunk recursion"
+                    );
                     crate::compaction::compaction_precompute::emit_lifecycle_event(
                         telemetry.0,
                         telemetry.1,
@@ -2065,7 +2329,15 @@ async fn run_summary_with_optional_nudge(
     telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<(String, TokenUsage, bool), SummarizeFailure> {
     let (first_body, called_tool, mut total_usage) = collect_with_thinking_fallback(
-        provider, pinned, &msgs, &tools, &mut opts, cancel, deadline, telemetry,
+        provider,
+        pinned,
+        &msgs,
+        &tools,
+        &mut opts,
+        cancel,
+        deadline,
+        "attempt_1",
+        telemetry,
     )
     .await?;
     let need_nudge = (called_tool && first_body.is_empty())
@@ -2074,6 +2346,18 @@ async fn run_summary_with_optional_nudge(
                 || is_summary_degenerate(&first_body, drained_tokens)));
 
     if need_nudge {
+        let nudge_reason = if called_tool && first_body.is_empty() {
+            "called_tool_empty"
+        } else {
+            "quality_or_degenerate"
+        };
+        tracing::warn!(
+            session_id = telemetry.1.unwrap_or("-"),
+            lifecycle = "summary_nudge",
+            status = "warning",
+            reason = nudge_reason,
+            "compaction summary failed quality check; issuing nudge retry"
+        );
         crate::compaction::compaction_precompute::emit_lifecycle_event(
             telemetry.0,
             telemetry.1,
@@ -2085,11 +2369,7 @@ async fn run_summary_with_optional_nudge(
             None,
             None,
             None,
-            Some(if called_tool && first_body.is_empty() {
-                "called_tool_empty"
-            } else {
-                "quality_or_degenerate"
-            }),
+            Some(nudge_reason),
             None,
             None,
         );
@@ -2109,6 +2389,7 @@ async fn run_summary_with_optional_nudge(
             &mut opts,
             cancel,
             deadline,
+            "nudge_retry",
             telemetry,
         )
         .await?;
@@ -2118,6 +2399,14 @@ async fn run_summary_with_optional_nudge(
             || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
                 && !passes_p1_quality_check(&second_body, second_called_tool))
         {
+            tracing::warn!(
+                session_id = telemetry.1.unwrap_or("-"),
+                lifecycle = "summary_degenerate",
+                status = "failed",
+                stage = "nudge",
+                reason = "degenerate_after_nudge",
+                "compaction summary remained degenerate after nudge"
+            );
             crate::compaction::compaction_precompute::emit_lifecycle_event(
                 telemetry.0,
                 telemetry.1,
@@ -2142,6 +2431,14 @@ async fn run_summary_with_optional_nudge(
         || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
             && !passes_p1_quality_check(&first_body, called_tool))
     {
+        tracing::warn!(
+            session_id = telemetry.1.unwrap_or("-"),
+            lifecycle = "summary_degenerate",
+            status = "failed",
+            stage = "attempt_1",
+            reason = "degenerate",
+            "compaction summary degenerate"
+        );
         crate::compaction::compaction_precompute::emit_lifecycle_event(
             telemetry.0,
             telemetry.1,
@@ -2205,11 +2502,22 @@ fn chunk_recursive_summarize<'a>(
         };
         let effective_chunk_target = if raw_ctx > 0 {
             if safe_chunk_budget < MIN_USABLE_SUMMARY_BUDGET_TOKENS {
+                tracing::warn!(
+                    session_id = telemetry.1.unwrap_or("-"),
+                    lifecycle = "window_budget_infeasible",
+                    status = "skipped",
+                    stage = "chunk_recursive",
+                    raw_ctx,
+                    target_raw_ctx,
+                    base_overhead = base_prompt_overhead,
+                    usable_budget = safe_chunk_budget,
+                    "chunk recursive budget gate rejected undersized executor window"
+                );
                 crate::compaction::compaction_precompute::emit_lifecycle_event(
                     telemetry.0,
                     telemetry.1,
                     "window_budget_infeasible",
-                    "failed",
+                    "skipped",
                     Some("summary"),
                     Some("chunk_recursive"),
                     None,
@@ -2269,7 +2577,7 @@ fn chunk_recursive_summarize<'a>(
                 msgs.extend(compact);
                 msgs.push(Message::user(prompt_txt));
             }
-            let mut opts = ChatOptions {
+            let opts = ChatOptions {
                 reasoning_effort: Some(ReasoningEffort::Off),
                 max_tokens: Some(fit_summary_output_tokens_for_target(
                     raw_ctx,
@@ -2281,23 +2589,18 @@ fn chunk_recursive_summarize<'a>(
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
                 disable_cache_write: true,
             };
-            let (body, called_tool, usage) = collect_with_thinking_fallback(
+            let (body, usage, nudged) = run_summary_with_optional_nudge(
                 provider,
                 pinned,
-                &msgs,
-                &[],
-                &mut opts,
+                msgs,
+                Vec::new(),
+                opts,
                 cancel,
+                drained_tokens,
                 deadline,
                 telemetry,
             )
             .await?;
-            if is_summary_degenerate(&body, drained_tokens)
-                || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
-                    && !passes_p1_quality_check(&body, called_tool))
-            {
-                return Err(SummarizeFailure::Degenerate);
-            }
             let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
             return Ok(SummarizeSuccess {
                 anchor_summary: summary,
@@ -2306,7 +2609,7 @@ fn chunk_recursive_summarize<'a>(
                 cache_warm,
                 usage,
                 summary_ms: started.elapsed().as_millis() as u64,
-                nudged: false,
+                nudged,
             });
         }
 
@@ -2316,6 +2619,17 @@ fn chunk_recursive_summarize<'a>(
             let chunk_anchor = if chunk_idx == 0 { prev_anchor } else { None };
             let opts = base_chat_opts.clone();
             async move {
+                tracing::info!(
+                    session_id = telemetry.1.unwrap_or("-"),
+                    lifecycle = "chunk_progress",
+                    status = "running",
+                    chunk_index = chunk_idx + 1,
+                    total_chunks,
+                    depth,
+                    effective_chunk_target,
+                    raw_ctx,
+                    "compaction recursive chunk summary started"
+                );
                 crate::compaction::compaction_precompute::emit_lifecycle_event(
                     telemetry.0,
                     telemetry.1,
@@ -2380,7 +2694,8 @@ fn chunk_recursive_summarize<'a>(
                     rate_limit_retry_owner: opts.rate_limit_retry_owner,
                     disable_cache_write: true,
                 };
-                let (raw, _ct, usage) = collect_with_thinking_fallback(
+                let attempt_label = format!("chunk_d{depth}_{}", chunk_idx + 1);
+                let (raw, called_tool, usage) = collect_with_thinking_fallback(
                     provider,
                     pinned,
                     &prompt,
@@ -2388,9 +2703,41 @@ fn chunk_recursive_summarize<'a>(
                     &mut call_opts,
                     cancel,
                     deadline,
+                    &attempt_label,
                     telemetry,
                 )
                 .await?;
+                if raw.trim().is_empty() || called_tool {
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "summary_degenerate",
+                        status = "failed",
+                        stage = %attempt_label,
+                        called_tool,
+                        body_chars = raw.chars().count(),
+                        "compaction intermediate chunk returned empty or tool call"
+                    );
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "summary_degenerate",
+                        "failed",
+                        Some("summary"),
+                        Some(&attempt_label),
+                        None,
+                        None,
+                        None,
+                        Some(u64::from(raw_ctx)),
+                        Some(if called_tool {
+                            "chunk_called_tool"
+                        } else {
+                            "chunk_empty"
+                        }),
+                        None,
+                        None,
+                    );
+                    return Err(SummarizeFailure::Degenerate);
+                }
                 Ok::<_, SummarizeFailure>((chunk_idx, raw, usage))
             }
         });
@@ -2700,7 +3047,7 @@ mod tests {
     }
 }
 
-/// 旧直接调用 `OverflowCompaction::summarize(span, focus)` 兼容性保留（也接入 MergeMax + 180s 外层超时保护）。
+/// 旧直接调用 `OverflowCompaction::summarize(span, focus)` 测试兼容性保留（直接单次流式调用，无外层超时包装）。
 #[cfg(test)]
 pub(super) async fn execute_legacy_direct_summary(
     provider: &dyn LlmProvider,

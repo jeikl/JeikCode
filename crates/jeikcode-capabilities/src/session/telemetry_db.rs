@@ -630,9 +630,9 @@ fn apply_span(tx: &Transaction<'_>, span: &SpanWrite) -> Result<(), rusqlite::Er
              switch_ms = MAX(excluded.switch_ms, trace_spans.switch_ms),
              approval_wait_ms = MAX(excluded.approval_wait_ms, trace_spans.approval_wait_ms),
              status = excluded.status,
-             error_kind = COALESCE(excluded.error_kind, trace_spans.error_kind),
-             error_message = COALESCE(excluded.error_message, trace_spans.error_message),
-             http_status = COALESCE(excluded.http_status, trace_spans.http_status),
+             error_kind = CASE WHEN excluded.status = 'ok' THEN excluded.error_kind ELSE COALESCE(excluded.error_kind, trace_spans.error_kind) END,
+             error_message = CASE WHEN excluded.status = 'ok' THEN excluded.error_message ELSE COALESCE(excluded.error_message, trace_spans.error_message) END,
+             http_status = CASE WHEN excluded.status = 'ok' THEN excluded.http_status ELSE COALESCE(excluded.http_status, trace_spans.http_status) END,
              retry_attempt = MAX(excluded.retry_attempt, trace_spans.retry_attempt),
              backoff_ms = MAX(excluded.backoff_ms, trace_spans.backoff_ms),
              target_resource = COALESCE(excluded.target_resource, trace_spans.target_resource),
@@ -693,7 +693,7 @@ fn apply_span(tx: &Transaction<'_>, span: &SpanWrite) -> Result<(), rusqlite::Er
     if matches!(
         span.status.as_str(),
         "error" | "timeout" | "incomplete" | "cancelled" | "deny" | "timed_out"
-    ) || span.error_message.is_some()
+    ) || (span.error_message.is_some() && span.status != "ok")
     {
         let _ = tx.execute(
             "DELETE FROM trace_errors_fts WHERE span_id = ?1",
@@ -715,6 +715,11 @@ fn apply_span(tx: &Transaction<'_>, span: &SpanWrite) -> Result<(), rusqlite::Er
                 msg,
                 span.detail_json.as_deref().unwrap_or(""),
             ],
+        );
+    } else if span.status == "ok" {
+        let _ = tx.execute(
+            "DELETE FROM trace_errors_fts WHERE span_id = ?1",
+            params![span.span_id],
         );
     }
     Ok(())
@@ -1991,6 +1996,11 @@ impl TelemetryDb {
         let mut http_status: Option<i64> = None;
         let mut retry_attempt: u32 = 0;
         let mut error_kind: Option<String> = None;
+        let pre_seq = matches!(
+            record,
+            TraceRecord::Compaction { .. } | TraceRecord::CompactionEvent { .. }
+        )
+        .then(|| self.next_seq());
         let (span_id, kind, name, ts_ms, turn_id, round, event_id, stop_reason, status, err_msg) =
             match record {
                 TraceRecord::Compaction {
@@ -2000,12 +2010,15 @@ impl TelemetryDb {
                     epoch_after,
                     trigger,
                     stage,
+                    summary_ms,
                     commit_ms,
                     suppressed_reason,
                     committed,
                     ..
                 } => {
-                    duration_ms = commit_ms.unwrap_or(0);
+                    duration_ms = summary_ms
+                        .unwrap_or(0)
+                        .saturating_add(commit_ms.unwrap_or(0));
                     utilization = match trigger {
                         jeikcode_kernel::message::CompactTrigger::Auto { utilization } => {
                             Some(*utilization)
@@ -2025,8 +2038,9 @@ impl TelemetryDb {
                     } else {
                         "ok"
                     };
+                    let seq = pre_seq.unwrap_or(0);
                     (
-                        format!("compact:{session_id}:{epoch_after}:{ts_ms}"),
+                        format!("compact:{session_id}:{epoch_after}:{ts_ms}:{seq}"),
                         "compaction",
                         span_name,
                         *ts_ms,
@@ -2047,6 +2061,7 @@ impl TelemetryDb {
                     duration_ms: ev_dur,
                     used_tokens,
                     ctx_window,
+                    reason,
                     error_message,
                     ..
                 } => {
@@ -2063,11 +2078,17 @@ impl TelemetryDb {
                         other => other,
                     };
                     if norm_status == "error" || norm_status == "timeout" {
-                        error_kind = Some(format!("compaction_{norm_status}"));
+                        error_kind = Some(
+                            reason
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("compaction_{norm_status}")),
+                        );
                     }
-                    let ev_seq = self.next_seq();
+                    let seq = pre_seq.unwrap_or(0);
                     (
-                        format!("compact_ev:{session_id}:{lifecycle}:{ts_ms}:{ev_seq}"),
+                        format!("compact_ev:{session_id}:{lifecycle}:{ts_ms}:{seq}"),
                         "compaction_event",
                         lifecycle.as_str(),
                         *ts_ms,
@@ -2177,45 +2198,49 @@ impl TelemetryDb {
         let (root_sid, agent_sid) = linkage
             .map(|l| l.resolve(session_id))
             .unwrap_or((session_id, session_id));
-        self.record_span(SpanWrite {
-            span_id,
-            parent_span_id: linkage.and_then(|l| l.parent_span_id.clone()),
-            root_session_id: root_sid.to_string(),
-            agent_run_id: agent_sid.to_string(),
-            parent_call_id: linkage.and_then(|l| l.parent_call_id.clone()),
-            turn_id,
-            round_index: round,
-            part_id: None,
-            event_id,
-            call_id: None,
-            kind: kind.to_string(),
-            name: name.to_string(),
-            started_at_ms: ts_ms,
-            first_token_ms: None,
-            reasoning_elapsed_ms: None,
-            ended_at_ms: Some(ts_ms.saturating_add(duration_ms)),
-            duration_ms: Some(duration_ms),
-            switch_ms: 0,
-            approval_wait_ms: 0,
-            status: status.to_string(),
-            error_kind,
-            error_message: err_msg,
-            http_status,
-            retry_attempt,
-            backoff_ms: 0,
-            target_resource: None,
-            args_hash: None,
-            result_hash: None,
-            repaired_args: false,
-            truncated: false,
-            result_bytes: None,
-            is_repeat_failure: false,
-            utilization,
-            stop_reason,
-            tokens_in: 0,
-            tokens_out: 0,
-            tokens_cached: 0,
-            detail_json: Some(detail_json),
+        let seq = pre_seq.unwrap_or_else(|| self.next_seq());
+        self.send_nonblocking(TelemetryWriteCmd::Span {
+            seq,
+            span: Box::new(SpanWrite {
+                span_id,
+                parent_span_id: linkage.and_then(|l| l.parent_span_id.clone()),
+                root_session_id: root_sid.to_string(),
+                agent_run_id: agent_sid.to_string(),
+                parent_call_id: linkage.and_then(|l| l.parent_call_id.clone()),
+                turn_id,
+                round_index: round,
+                part_id: None,
+                event_id,
+                call_id: None,
+                kind: kind.to_string(),
+                name: name.to_string(),
+                started_at_ms: ts_ms,
+                first_token_ms: None,
+                reasoning_elapsed_ms: None,
+                ended_at_ms: Some(ts_ms.saturating_add(duration_ms)),
+                duration_ms: Some(duration_ms),
+                switch_ms: 0,
+                approval_wait_ms: 0,
+                status: status.to_string(),
+                error_kind,
+                error_message: err_msg,
+                http_status,
+                retry_attempt,
+                backoff_ms: 0,
+                target_resource: None,
+                args_hash: None,
+                result_hash: None,
+                repaired_args: false,
+                truncated: false,
+                result_bytes: None,
+                is_repeat_failure: false,
+                utilization,
+                stop_reason,
+                tokens_in: 0,
+                tokens_out: 0,
+                tokens_cached: 0,
+                detail_json: Some(detail_json),
+            }),
         });
     }
 
@@ -2580,7 +2605,7 @@ impl TelemetryDb {
         let Ok(mut stmt) = conn.prepare(
             "SELECT call_id, name, started_at_ms, ended_at_ms, duration_ms, switch_ms,
                     status, approval_wait_ms, repaired_args, target_resource,
-                    result_bytes, truncated, turn_id, round_index, detail_json
+                    result_bytes, truncated, turn_id, round_index, detail_json, error_message
              FROM trace_spans
              WHERE root_session_id = ?1 AND kind = 'tool_call' AND call_id IS NOT NULL
              ORDER BY started_at_ms ASC, span_id ASC",
@@ -2614,7 +2639,7 @@ impl TelemetryDb {
                 round: (round > 0).then_some(round),
                 task_id: meta.as_ref().and_then(|m| m.task_id.clone()),
                 background_kind: meta.as_ref().and_then(|m| m.background_kind),
-                error_message: None,
+                error_message: row.get(15)?,
             })
         }) else {
             return Vec::new();
@@ -3259,6 +3284,8 @@ mod tests {
                 summary_cache_read: None,
                 summary_nudged: None,
                 summary_degenerate: None,
+                lookahead_skipped_fold: None,
+                intra_turn_step_split: None,
                 committed: Some(true),
             },
         );

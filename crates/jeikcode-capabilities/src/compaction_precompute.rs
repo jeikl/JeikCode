@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use jeikcode_kernel::message::{CompactionView, ContextCompactionRuntimeConfig, Message, Role};
-use jeikcode_kernel::provider::{LlmProvider, PinnedProviderSnapshot};
+use jeikcode_kernel::provider::PinnedProviderSnapshot;
 use jeikcode_kernel::stream::{CompactionSuppressionTier, TokenUsage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -122,18 +122,25 @@ pub fn invalidate_active_precompute_for_session(session_id: &str, msgs: &[Messag
 /// 磁盘侧直接校验并作废过期 `<id>.precompact.json` 侧文件（供 Idle 会话改动主快照后复用，不依赖活动 `Agent` 实例）。
 ///
 /// 返回 `true` 表示侧文件存在但因越界、损坏或语义指纹失配而被清理（并顺手 `unpin` 归档）。
+/// 校验侧文件或进行中任务的索引边界是否合法且包含可裁剪前缀。
+pub(super) fn is_sidecar_bounds_valid(
+    drain_to: usize,
+    summarized_end: usize,
+    msg_len: usize,
+) -> bool {
+    drain_to > 0 && drain_to <= summarized_end && summarized_end <= msg_len && drain_to < msg_len
+}
+
 pub fn invalidate_precompute_sidecar_if_stale_at(
     precompact_path: &Path,
     archive_dir: Option<&Path>,
     msgs: &[Message],
 ) -> bool {
     let Some(sidecar) = load_sidecar_tolerant(precompact_path) else {
-        // 若文件存在但损坏，`load_sidecar_tolerant` 已自动删掉；外层不再重复统计。
+        // 若文件存在但损坏或版本失配，`load_sidecar_tolerant` 已静默删除并返回 `None`。
         return false;
     };
-    let still_valid = sidecar.summarized_end <= msgs.len()
-        && sidecar.drain_to < msgs.len()
-        && sidecar.drain_to > 0
+    let still_valid = is_sidecar_bounds_valid(sidecar.drain_to, sidecar.summarized_end, msgs.len())
         && compute_semantic_fingerprint(msgs, sidecar.summarized_end)
             == sidecar.semantic_fingerprint;
     if still_valid {
@@ -148,47 +155,53 @@ pub fn invalidate_precompute_sidecar_if_stale_at(
         ts_ms = super::compaction_now_ms(),
         lifecycle = "precompute_invalidated",
         status = "invalidated",
+        stage = "disk_sidecar",
+        reason = "bounds_or_fingerprint_mismatch",
         precompact_path = %precompact_path.display(),
         messages = msgs.len(),
         summarized_end = sidecar.summarized_end,
         drain_to = sidecar.drain_to,
         "compaction precompute sidecar on disk invalidated (bounds or fingerprint mismatch)"
     );
+    #[cfg(not(all(feature = "session", feature = "codeintel")))]
     let _ = std::fs::remove_file(precompact_path);
     #[cfg(all(feature = "session", feature = "codeintel"))]
-    if let Some((data_dir, sid)) = sqlite_precompact_target(precompact_path) {
-        if let Ok(db) =
-            crate::session::telemetry_db::TelemetryDb::open_shared(data_dir.join("telemetry.db"))
-        {
-            db.record_trace_event(
-                &sid,
-                &crate::session::eval_trace::TraceRecord::CompactionEvent {
-                    v: crate::session::eval_trace::EVAL_TRACE_VERSION,
-                    ts_ms: super::compaction_now_ms(),
-                    turn_id: None,
-                    round: None,
-                    epoch_before: None,
-                    epoch_after: None,
-                    lifecycle: "precompute_invalidated".to_string(),
-                    status: "invalidated".to_string(),
-                    strategy: Some("precompute".to_string()),
-                    stage: None,
-                    duration_ms: None,
-                    timeout_secs: None,
-                    used_tokens: None,
-                    ctx_window: None,
-                    reason: Some("bounds_or_fingerprint_mismatch".to_string()),
-                    error_message: None,
-                    detail: Some(serde_json::json!({
-                        "messages": msgs.len(),
-                        "summarized_end": sidecar.summarized_end,
-                        "drain_to": sidecar.drain_to,
-                    })),
-                },
-            );
-        }
-        if let Ok(store) = crate::session::SqliteSessionStore::open_shared(&data_dir) {
-            let _ = store.delete_session_doc(&sid, "precompact");
+    {
+        let _ = std::fs::remove_file(precompact_path);
+        if let Some((data_dir, sid)) = sqlite_precompact_target(precompact_path) {
+            if let Ok(db) = crate::session::telemetry_db::TelemetryDb::open_shared(
+                data_dir.join("telemetry.db"),
+            ) {
+                db.record_trace_event(
+                    &sid,
+                    &crate::session::eval_trace::TraceRecord::CompactionEvent {
+                        v: crate::session::eval_trace::EVAL_TRACE_VERSION,
+                        ts_ms: super::compaction_now_ms(),
+                        turn_id: None,
+                        round: None,
+                        epoch_before: None,
+                        epoch_after: None,
+                        lifecycle: "precompute_invalidated".to_string(),
+                        status: "invalidated".to_string(),
+                        strategy: Some("precompute".to_string()),
+                        stage: Some("disk_sidecar".to_string()),
+                        duration_ms: None,
+                        timeout_secs: None,
+                        used_tokens: None,
+                        ctx_window: None,
+                        reason: Some("bounds_or_fingerprint_mismatch".to_string()),
+                        error_message: None,
+                        detail: Some(serde_json::json!({
+                            "messages": msgs.len(),
+                            "summarized_end": sidecar.summarized_end,
+                            "drain_to": sidecar.drain_to,
+                        })),
+                    },
+                );
+            }
+            if let Ok(store) = crate::session::SqliteSessionStore::open_shared(&data_dir) {
+                let _ = store.delete_session_doc(&sid, "precompact");
+            }
         }
     }
     if let (Some(dir), Some(aid)) = (archive_dir, sidecar.artifact_id.as_deref()) {
@@ -678,8 +691,6 @@ pub(super) struct PrecomputeSlotState {
     pub(super) generation: u64,
     pub(super) saved: Option<PrecomputedSidecar>,
     pub(super) inflight: Option<InFlightPrecompute>,
-    pub(super) max_watermark_lock_broken: bool,
-    pub(super) held_discard_reason: Option<String>,
     pub(super) suppression: CompactionSuppressionState,
 }
 
@@ -689,8 +700,6 @@ impl Default for PrecomputeSlotState {
             generation: 1,
             saved: None,
             inflight: None,
-            max_watermark_lock_broken: false,
-            held_discard_reason: None,
             suppression: CompactionSuppressionState::default(),
         }
     }
@@ -706,8 +715,6 @@ pub(super) struct PrecomputeRuntimeState {
     pub(super) session_id: Option<String>,
     pub(super) telemetry_sessions_root: Option<PathBuf>,
     pub(super) archive: Option<Arc<ArtifactStore>>,
-    #[allow(dead_code)]
-    pub(super) summary_provider: Option<Arc<dyn LlmProvider>>,
     pub(super) runtime_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     pub(super) shared: Arc<SharedPrecomputeSlot>,
 }
@@ -788,14 +795,14 @@ impl std::ops::Deref for PrecomputeRuntimeState {
 
 fn trace_precompute_restored(
     sessions_root: Option<&Path>,
-    session_id: &str,
+    session_id: Option<&str>,
     saved: Option<&PrecomputedSidecar>,
 ) {
     let Some(sc) = saved else {
         return;
     };
     tracing::info!(
-        session_id,
+        session_id = session_id.unwrap_or("-"),
         ts_ms = super::compaction_now_ms(),
         lifecycle = "precompute_restored",
         status = "ready",
@@ -807,7 +814,7 @@ fn trace_precompute_restored(
     );
     emit_lifecycle_event(
         sessions_root,
-        Some(session_id),
+        session_id,
         "precompute_restored",
         "ready",
         Some("precompute"),
@@ -833,7 +840,6 @@ impl PrecomputeRuntimeState {
         session_id: Option<String>,
         telemetry_sessions_root: Option<PathBuf>,
         archive: Option<Arc<ArtifactStore>>,
-        summary_provider: Option<Arc<dyn LlmProvider>>,
         runtime_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     ) -> Arc<Self> {
         let shared = if let Some(sid) = session_id.as_deref().filter(|sid| !sid.is_empty()) {
@@ -846,7 +852,7 @@ impl PrecomputeRuntimeState {
                 let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
                 trace_precompute_restored(
                     telemetry_sessions_root.as_deref(),
-                    sid,
+                    Some(sid),
                     initial_saved.as_ref(),
                 );
                 let slot = Arc::new(SharedPrecomputeSlot::new(initial_saved));
@@ -857,7 +863,7 @@ impl PrecomputeRuntimeState {
             let initial_saved = precompute_path.as_deref().and_then(load_sidecar_tolerant);
             trace_precompute_restored(
                 telemetry_sessions_root.as_deref(),
-                session_id.as_deref().unwrap_or("-"),
+                None,
                 initial_saved.as_ref(),
             );
             Arc::new(SharedPrecomputeSlot::new(initial_saved))
@@ -868,7 +874,6 @@ impl PrecomputeRuntimeState {
             session_id,
             telemetry_sessions_root,
             archive,
-            summary_provider,
             runtime_config,
             shared,
         });
@@ -900,38 +905,39 @@ impl PrecomputeRuntimeState {
         let (stale_saved, inflight_handle) = {
             let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             g.generation = g.generation.saturating_add(1);
-            g.max_watermark_lock_broken = false;
             let saved = g.saved.take();
             let h = g.inflight.take().and_then(|f| f.join_handle);
             (saved, h)
         };
-        tracing::info!(
-            session_id = self.session_id.as_deref().unwrap_or("-"),
-            ts_ms = super::compaction_now_ms(),
-            lifecycle = "precompute_cancelled",
-            status = "cancelled",
-            had_saved = stale_saved.is_some(),
-            had_inflight = inflight_handle.is_some(),
-            "compaction precompute cancelled and purged"
-        );
-        emit_lifecycle_event(
-            self.telemetry_sessions_root.as_deref(),
-            self.session_id.as_deref(),
-            "precompute_cancelled",
-            "cancelled",
-            Some("precompute"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("purged"),
-            None,
-            Some(serde_json::json!({
-                "had_saved": stale_saved.is_some(),
-                "had_inflight": inflight_handle.is_some(),
-            })),
-        );
+        if stale_saved.is_some() || inflight_handle.is_some() {
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = super::compaction_now_ms(),
+                lifecycle = "precompute_cancelled",
+                status = "cancelled",
+                had_saved = stale_saved.is_some(),
+                had_inflight = inflight_handle.is_some(),
+                "compaction precompute cancelled and purged"
+            );
+            emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "precompute_cancelled",
+                "cancelled",
+                Some("precompute"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("purged"),
+                None,
+                Some(serde_json::json!({
+                    "had_saved": stale_saved.is_some(),
+                    "had_inflight": inflight_handle.is_some(),
+                })),
+            );
+        }
         drop(inflight_handle);
         purge_sidecar_and_unpin(
             self.precompute_path.as_deref(),
@@ -947,7 +953,6 @@ impl PrecomputeRuntimeState {
             let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             let had_inflight = g.inflight.is_some();
             g.generation = g.generation.saturating_add(1);
-            g.max_watermark_lock_broken = false;
             g.inflight = None;
             (had_inflight, g.generation)
         };
@@ -986,9 +991,7 @@ impl PrecomputeRuntimeState {
         {
             let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref sc) = g.saved {
-                let valid = sc.summarized_end <= msgs.len()
-                    && sc.drain_to > 0
-                    && sc.drain_to < msgs.len()
+                let valid = is_sidecar_bounds_valid(sc.drain_to, sc.summarized_end, msgs.len())
                     && compute_semantic_fingerprint(msgs, sc.summarized_end)
                         == sc.semantic_fingerprint;
                 if !valid {
@@ -1025,13 +1028,10 @@ impl PrecomputeRuntimeState {
                     );
                     artifact_to_unpin = sc.artifact_id.clone();
                     g.saved = None;
-                    g.held_discard_reason = Some("edited_or_rewound".to_string());
                 }
             }
             if let Some(ref inf) = g.inflight {
-                let valid = inf.summarized_end <= msgs.len()
-                    && inf.drain_to > 0
-                    && inf.drain_to < msgs.len()
+                let valid = is_sidecar_bounds_valid(inf.drain_to, inf.summarized_end, msgs.len())
                     && compute_semantic_fingerprint(msgs, inf.summarized_end)
                         == inf.semantic_fingerprint;
                 if !valid {
@@ -1068,7 +1068,6 @@ impl PrecomputeRuntimeState {
                     );
                     cancel_tok = Some(inf.cancel.clone());
                     g.generation = g.generation.saturating_add(1);
-                    g.max_watermark_lock_broken = false;
                     g.inflight = None;
                 }
             }
