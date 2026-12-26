@@ -395,6 +395,7 @@ pub const PRESERVE_CONFIG_KEYS: &[&str] = &[
     "default_provider",
     "providers",
     "provider_accounts",
+    "provider_endpoints",
     "provider",
     "model",
     "profiles",

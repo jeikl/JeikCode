@@ -122,9 +122,13 @@ pub struct CodingAgentConfig {
     /// Preferred language for natural-language commit subjects and bodies.
     /// `None` means follow the current conversation language.
     pub preferred_language: Option<Locale>,
-    /// Stable config/provider registry key exposed to drivers. This is distinct
-    /// from `provider_type`, which selects the adapter implementation.
+    /// Stable model-selection id exposed to drivers and persisted in sessions.
     pub provider_name: String,
+    /// Provider definition id used by the provider registry. This is distinct
+    /// from both the selection id and the wire protocol.
+    pub provider_id: String,
+    /// Concrete endpoint id, when the selection uses a named endpoint.
+    pub endpoint_id: Option<String>,
     /// Directory the agent's tools see as their working dir — PINNED (via the kernel
     /// `working_dir` seam), not the process-global cwd, so concurrent agents don't race.
     pub working_dir: PathBuf,
@@ -305,6 +309,8 @@ pub struct CodingRuntimeConfig {
     pub model: String,
     pub preferred_language: Option<Locale>,
     pub provider_name: String,
+    pub provider_id: String,
+    pub endpoint_id: Option<String>,
     pub working_dir: PathBuf,
     pub context_window: u32,
     pub max_tokens: Option<u32>,
@@ -414,8 +420,22 @@ impl CodingRuntimeConfig {
                 config.language,
             )),
             provider_name: r.map(|r| r.selection_id.clone()).unwrap_or_default(),
+            provider_id: r.map(|r| r.provider_id.clone()).unwrap_or_default(),
+            endpoint_id: r.and_then(|r| r.endpoint_id.clone()),
             working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(working_dir),
-            context_window: r.map(|r| r.context_window as u32).unwrap_or(128_000),
+            context_window: r
+                .map(|resolved| {
+                    resolved.context_window_override.unwrap_or_else(|| {
+                        jeikcode_capabilities::provider::resolve_model_capabilities(
+                            &resolved.model,
+                            None,
+                        )
+                        .context_window
+                        .map(|window| window as usize)
+                        .unwrap_or(resolved.context_window)
+                    })
+                })
+                .unwrap_or(128_000) as u32,
             max_tokens: r.and_then(|r| r.max_tokens).map(|value| value as u32),
             mcp: true,
             reasoning_history: r.and_then(|r| r.reasoning_history.clone()),
@@ -489,6 +509,8 @@ impl CodingRuntimeConfig {
         config.context_window = self.context_window;
         config.preferred_language = self.preferred_language;
         config.provider_name = self.provider_name.clone();
+        config.provider_id = self.provider_id.clone();
+        config.endpoint_id = self.endpoint_id.clone();
         config.chat_options.max_tokens = self.max_tokens;
         config.chat_options.reasoning_effort =
             if let Some(effort) = self.reasoning_effort.as_deref() {
@@ -886,6 +908,8 @@ impl CodingAgentConfig {
             api_key: api_key.into(),
             base_url: base_url.into(),
             provider_name: model.clone(),
+            provider_id: "custom".into(),
+            endpoint_id: None,
             model,
             preferred_language: None,
             working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir.into()),
@@ -1316,6 +1340,8 @@ impl std::fmt::Debug for CodingAgentConfig {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("provider_name", &self.provider_name)
+            .field("provider_id", &self.provider_id)
+            .field("endpoint_id", &self.endpoint_id)
             .field("working_dir", &self.working_dir)
             .field("context_window", &self.context_window)
             .field("timeouts", &self.timeouts)

@@ -387,17 +387,25 @@ pub fn default_reasoning_effort_for(model: &str) -> Option<String> {
 /// [`super::provider_preset`]) or a custom-compatible preset. One account can
 /// back many [`ModelProfileConfig`]s, so two models from the same vendor no
 /// longer duplicate `type` / `base_url` / `api_key`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderAccountConfig {
     /// Preset id or custom protocol preset (`openai-compatible` /
     /// `anthropic-compatible` / `responses-compatible` / `gemini-compatible`).
     pub provider: String,
+    /// Optional default protocol override for endpoints that do not specify one.
+    /// Provider identity and wire protocol are deliberately independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Default endpoint used by models that do not select one explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Overrides the preset's default base URL. Required for custom-compatible
-    /// providers (which have no preset default).
+    /// Compatibility default endpoint URL. New configurations should prefer an
+    /// explicit [`ProviderEndpointConfig`] so one account can back several
+    /// protocol/endpoint combinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +424,28 @@ pub struct ProviderAccountConfig {
     pub ephemeral: bool,
 }
 
+/// A concrete protocol endpoint backed by one provider account.
+///
+/// The account owns identity and credentials; the endpoint owns protocol and
+/// connection details. Multiple endpoints may reference the same account, which
+/// lets one API key serve different protocols or base URLs without duplication.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderEndpointConfig {
+    pub account: String,
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_tls_verify: bool,
+    /// Endpoint-level compatibility options. Account values remain the base and
+    /// model-level values still win when a request is resolved.
+    #[serde(flatten, default)]
+    pub compat: ProviderCompatOptions,
+}
+
 /// A model *profile*: a selectable model plus its model-specific behavior (new
 /// schema, design §3.3). `account` references a [`ProviderAccountConfig`]; the
 /// profile owns only per-model limits, so an account can expose several models.
@@ -423,6 +453,10 @@ pub struct ProviderAccountConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelProfileConfig {
     pub account: String,
+    /// Optional explicit endpoint. When absent, the account's compatibility
+    /// default endpoint is resolved from `protocol` + `base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// Wire model name sent to the provider (kept separate from the selection id
     /// so aliases / deployment names are supported).
     pub model: String,
@@ -432,8 +466,10 @@ pub struct ModelProfileConfig {
     /// design §14.5). Projected from a legacy provider's `system_prompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
-    #[serde(default = "default_context_window")]
-    pub context_window: usize,
+    /// Explicit context-window override. `None` keeps the value sparse so
+    /// protocol defaults and model capability recommendations can evolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
     /// Per-model capability rank for the `task` subagent's strong/weak routing
@@ -489,7 +525,9 @@ pub struct ModelProfileConfig {
 pub struct ResolvedModelConfig {
     pub selection_id: String,
     pub account_id: String,
-    /// Preset id (or custom protocol id) the account referenced.
+    /// Explicit endpoint id, when the model selected one.
+    pub endpoint_id: Option<String>,
+    /// Provider definition id (or legacy provider id).
     pub provider_id: String,
     /// Wire protocol string the provider factory dispatches on.
     pub provider_type: String,
@@ -497,6 +535,8 @@ pub struct ResolvedModelConfig {
     pub api_key: Option<String>,
     pub model: String,
     pub context_window: usize,
+    /// Explicit persisted override, when the user pinned one.
+    pub context_window_override: Option<usize>,
     pub max_tokens: Option<usize>,
     pub system_prompt: Option<String>,
     pub user_agent: Option<String>,
@@ -518,11 +558,23 @@ pub struct ResolvedModelConfig {
     pub compat: ProviderCompatOptions,
 }
 
+/// Fully resolved connection facts for one account endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedEndpoint {
+    pub id: Option<String>,
+    pub protocol: String,
+    pub base_url: Option<String>,
+    pub user_agent: Option<String>,
+    pub skip_tls_verify: bool,
+    pub compat: ProviderCompatOptions,
+}
+
 impl std::fmt::Debug for ResolvedModelConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedModelConfig")
             .field("selection_id", &self.selection_id)
             .field("account_id", &self.account_id)
+            .field("endpoint_id", &self.endpoint_id)
             .field("provider_id", &self.provider_id)
             .field("provider_type", &self.provider_type)
             .field("base_url", &self.base_url)

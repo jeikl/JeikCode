@@ -1,7 +1,7 @@
 use axum::{extract::Path, http::StatusCode, response::IntoResponse, Json};
 use jeikcode_config::config::provider::{
     default_context_window_for, ModelProfileConfig, ProviderAccountConfig, ProviderConfig,
-    ProviderPricing,
+    ProviderEndpointConfig, ProviderPricing,
 };
 use jeikcode_config::config::provider_preset::{self, UpstreamModel};
 use serde::Deserialize;
@@ -30,6 +30,9 @@ pub(crate) struct CreateProviderRequest {
     pub model: String,
     #[serde(default)]
     pub account: Option<String>,
+    /// Optional named endpoint. When absent, the account default is used.
+    #[serde(default)]
+    pub endpoint: Option<String>,
     /// True when callers (e.g. WebUI) want cross-account duplicate model names preserved
     /// and same-account duplicates automatically suffixed with `-2`, `-3`, ...
     #[serde(default)]
@@ -71,6 +74,9 @@ pub(crate) struct PatchProviderRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub account: Option<String>,
+    /// Optional named endpoint selection for this model.
+    #[serde(default)]
+    pub endpoint: Option<Option<String>>,
     pub api_key: Option<Option<String>>,
     #[serde(default)]
     pub clear_api_key: bool,
@@ -81,6 +87,8 @@ pub(crate) struct PatchProviderRequest {
     #[serde(default)]
     pub clear_user_agent: bool,
     pub context_window: Option<usize>,
+    #[serde(default)]
+    pub clear_context_window: bool,
     pub max_tokens: Option<Option<usize>>,
     #[serde(default)]
     pub clear_max_tokens: bool,
@@ -142,6 +150,14 @@ pub(crate) struct CreateOrUpdateAccountRequest {
     pub deduplicate: bool,
     #[serde(rename = "type")]
     pub provider_type: Option<String>,
+    /// Provider identity for a new account. Existing accounts keep their id.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Protocol override, independent from provider identity.
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub default_endpoint: Option<String>,
     pub base_url: Option<Option<String>>,
     pub api_key: Option<Option<String>>,
     #[serde(default)]
@@ -167,6 +183,277 @@ pub(crate) struct PatchThinkingRequest {
 // Handlers
 // ============================================================================
 
+#[derive(Debug, serde::Serialize)]
+struct ProviderCatalogResponse {
+    providers: Vec<jeikcode_config::config::provider_catalog::ProviderDescriptor>,
+    protocols: Vec<jeikcode_config::config::provider_catalog::ProtocolDescriptor>,
+}
+
+/// GET /provider-catalog — compiled provider/protocol metadata shared by all UIs.
+pub(crate) async fn get_provider_catalog() -> impl IntoResponse {
+    let factory = crate::runtime_host::coding_provider_factory();
+    Json(ProviderCatalogResponse {
+        providers: factory.provider_catalog(),
+        protocols: jeikcode_config::config::provider_catalog::PROTOCOLS.to_vec(),
+    })
+}
+
+/// POST /provider-setup — atomically create account, endpoints, and models.
+pub(crate) async fn setup_provider(
+    Json(request): Json<jeikcode_coding::provider_setup::ProviderSetupRequest>,
+) -> impl IntoResponse {
+    use jeikcode_coding::provider_setup::apply_provider_setup;
+    let mut setup_result = None;
+    let committed = update_config(|config| {
+        let (next, result) = apply_provider_setup(config, &request).map_err(anyhow::Error::msg)?;
+        *config = next;
+        setup_result = Some(result);
+        Ok(())
+    });
+    match committed {
+        Ok(_) => Json(setup_result.expect("setup result")).into_response(),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct EndpointRequest {
+    pub id: String,
+    pub account: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub set_default: bool,
+}
+
+fn validate_endpoint_request(request: &EndpointRequest) -> Result<ProviderEndpointConfig, String> {
+    if request.id.trim().is_empty() {
+        return Err("endpoint id is required".into());
+    }
+    if request.account.trim().is_empty() {
+        return Err("endpoint account is required".into());
+    }
+    let protocol = jeikcode_config::config::provider_catalog::resolve_protocol(&request.protocol)
+        .ok_or_else(|| format!("unknown protocol `{}`", request.protocol))?;
+    if request.base_url.trim().is_empty() {
+        return Err("endpoint base_url is required".into());
+    }
+    Ok(ProviderEndpointConfig {
+        account: request.account.clone(),
+        protocol: protocol.id.to_string(),
+        base_url: normalize_base_url_for_protocol(protocol.id, Some(request.base_url.clone()))
+            .unwrap_or_default(),
+        display_name: request.display_name.clone(),
+        user_agent: None,
+        skip_tls_verify: false,
+        compat: Default::default(),
+    })
+}
+
+fn validate_account_default_endpoint(
+    config: &jeikcode_config::config::Config,
+    account_id: &str,
+    endpoint_id: &str,
+) -> Result<(), String> {
+    let endpoint = config
+        .provider_endpoints
+        .get(endpoint_id)
+        .ok_or_else(|| format!("unknown endpoint `{endpoint_id}`"))?;
+    if endpoint.account != account_id {
+        return Err(format!(
+            "endpoint `{endpoint_id}` does not belong to account `{account_id}`"
+        ));
+    }
+    Ok(())
+}
+
+fn sync_account_default_endpoint(config: &mut jeikcode_config::config::Config, account_id: &str) {
+    let Some(account) = config.provider_accounts.get(account_id) else {
+        return;
+    };
+    let protocol = account.protocol.clone();
+    let base_url = account.base_url.clone();
+    if let Some(protocol) = protocol {
+        config.set_account_default_protocol(account_id, &protocol);
+    }
+    if let Some(base_url) = base_url {
+        config.set_account_default_base_url(account_id, Some(base_url));
+    }
+}
+
+/// GET /provider-endpoints — sanitized endpoint catalog.
+pub(crate) async fn get_provider_endpoints() -> axum::response::Response {
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+    };
+    let endpoints: Vec<_> = config
+        .provider_endpoints
+        .iter()
+        .map(|(id, endpoint)| {
+            serde_json::json!({
+                "id": id,
+                "account": endpoint.account,
+                "protocol": endpoint.protocol,
+                "base_url": endpoint.base_url,
+                "display_name": endpoint.display_name,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "endpoints": endpoints })).into_response()
+}
+
+/// POST /provider-endpoints — create one concrete endpoint.
+pub(crate) async fn create_provider_endpoint(
+    Json(request): Json<EndpointRequest>,
+) -> axum::response::Response {
+    let endpoint = match validate_endpoint_request(&request) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let mut created_id = None;
+    let committed = update_config(|config| {
+        if !config.logical_accounts().contains_key(&endpoint.account) {
+            anyhow::bail!("unknown account `{}`", endpoint.account);
+        }
+        if !config.provider_accounts.contains_key(&endpoint.account)
+            && config.providers.contains_key(&endpoint.account)
+        {
+            config
+                .upgrade_legacy_provider(&endpoint.account)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        let id = config.unique_endpoint_id(&request.id, None);
+        config.provider_endpoints.insert(id.clone(), endpoint);
+        if let Some(account) = config.provider_accounts.get_mut(&request.account) {
+            if request.set_default || account.default_endpoint.is_none() {
+                account.default_endpoint = Some(id.clone());
+                if let Some(endpoint) = config.provider_endpoints.get(&id) {
+                    let protocol = endpoint.protocol.clone();
+                    let base_url = endpoint.base_url.clone();
+                    config.set_account_default_protocol(&request.account, &protocol);
+                    config.set_account_default_base_url(&request.account, Some(base_url));
+                }
+            }
+        }
+        created_id = Some(id);
+        Ok(())
+    });
+    match committed {
+        Ok(_) => Json(serde_json::json!({ "id": created_id })).into_response(),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+/// PUT /provider-endpoints/:id — update endpoint transport facts.
+pub(crate) async fn update_provider_endpoint(
+    Path(id): Path<String>,
+    Json(request): Json<EndpointRequest>,
+) -> axum::response::Response {
+    let mut endpoint = match validate_endpoint_request(&request) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let committed = update_config(|config| {
+        if !config.provider_endpoints.contains_key(&id) {
+            anyhow::bail!("endpoint `{id}` not found");
+        }
+        if !config.logical_accounts().contains_key(&endpoint.account) {
+            anyhow::bail!("unknown account `{}`", endpoint.account);
+        }
+        if !config.provider_accounts.contains_key(&endpoint.account)
+            && config.providers.contains_key(&endpoint.account)
+        {
+            config
+                .upgrade_legacy_provider(&endpoint.account)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        let previous = config
+            .provider_endpoints
+            .get(&id)
+            .cloned()
+            .expect("checked above");
+        endpoint.user_agent = previous.user_agent;
+        endpoint.skip_tls_verify = previous.skip_tls_verify;
+        endpoint.compat = previous.compat;
+        endpoint.display_name = request.display_name.clone().or(previous.display_name);
+        if previous.account != endpoint.account
+            && config
+                .provider_accounts
+                .get(&previous.account)
+                .is_some_and(|account| account.default_endpoint.as_deref() == Some(&id))
+        {
+            anyhow::bail!(
+                "cannot move the account's default endpoint; choose another default first"
+            );
+        }
+        for model in config.models.values() {
+            if model.endpoint.as_deref() == Some(&id) && model.account != endpoint.account {
+                anyhow::bail!("cannot move endpoint `{id}` while models still reference it");
+            }
+        }
+        config.provider_endpoints.insert(id.clone(), endpoint);
+        if request.set_default {
+            if let Some(account) = config.provider_accounts.get_mut(&request.account) {
+                account.default_endpoint = Some(id.clone());
+            }
+        }
+        if config
+            .provider_accounts
+            .get(&request.account)
+            .is_some_and(|account| account.default_endpoint.as_deref() == Some(&id))
+        {
+            if let Some(endpoint) = config.provider_endpoints.get(&id) {
+                let protocol = endpoint.protocol.clone();
+                let base_url = endpoint.base_url.clone();
+                config.set_account_default_protocol(&request.account, &protocol);
+                config.set_account_default_base_url(&request.account, Some(base_url));
+            }
+        }
+        Ok(())
+    });
+    match committed {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+/// DELETE /provider-endpoints/:id — reject deletion while referenced.
+pub(crate) async fn delete_provider_endpoint(Path(id): Path<String>) -> impl IntoResponse {
+    let committed = update_config(|config| {
+        if !config.provider_endpoints.contains_key(&id) {
+            anyhow::bail!("endpoint `{id}` not found");
+        }
+        if config
+            .models
+            .values()
+            .any(|model| model.endpoint.as_deref() == Some(&id))
+        {
+            anyhow::bail!("endpoint `{id}` is still referenced by a model");
+        }
+        let removed = config
+            .provider_endpoints
+            .remove(&id)
+            .expect("checked above");
+        for account in config.provider_accounts.values_mut() {
+            if account.default_endpoint.as_deref() == Some(&id) {
+                // Models following the account default keep working through the
+                // compatibility account protocol/base_url after the named
+                // endpoint is removed.
+                account.protocol = Some(removed.protocol.clone());
+                account.base_url = Some(removed.base_url.clone());
+                account.default_endpoint = None;
+            }
+        }
+        Ok(())
+    });
+    match committed {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
 /// GET /providers - List all providers with sanitized info.
 pub(crate) async fn get_providers() -> impl IntoResponse {
     let config = match load_config() {
@@ -174,11 +461,23 @@ pub(crate) async fn get_providers() -> impl IntoResponse {
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
     let (default_selection, providers, accounts) = catalog_providers_and_accounts(&config);
+    let endpoints: Vec<crate::EndpointInfo> = config
+        .provider_endpoints
+        .iter()
+        .map(|(id, endpoint)| crate::EndpointInfo {
+            id: id.clone(),
+            account: endpoint.account.clone(),
+            protocol: endpoint.protocol.clone(),
+            base_url: endpoint.base_url.clone(),
+            display_name: endpoint.display_name.clone(),
+        })
+        .collect();
 
     Json(serde_json::json!({
         "default_provider": default_selection,
         "providers": providers,
         "accounts": accounts,
+        "endpoints": endpoints,
     }))
     .into_response()
 }
@@ -200,6 +499,13 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
     }
     if req.model.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Model cannot be empty").into_response();
+    }
+    if req.context_window == Some(0) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "context_window must be greater than zero",
+        )
+        .into_response();
     }
     // Validate thinking budget (0 is allowed to indicate disabled/off)
     if let Some(budget) = req.thinking_budget {
@@ -236,6 +542,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         let mut is_new = false;
         let mut account_created = false;
         let mut claimed_default = false;
+        let mut invalid_request = false;
         let mut final_name = name.clone();
         let config = match update_config(|config| {
             let (selection_id, resolved_display) = if req.allow_duplicate {
@@ -247,6 +554,13 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
             };
             final_name = selection_id.clone();
             is_new = !config.models.contains_key(&selection_id);
+            if !config.provider_accounts.contains_key(&account_name)
+                && config.providers.contains_key(&account_name)
+            {
+                config
+                    .upgrade_legacy_provider(&account_name)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
             if !config.provider_accounts.contains_key(&account_name) {
                 account_created = true;
                 let normalized_url =
@@ -254,7 +568,9 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                 config.provider_accounts.insert(
                     account_name.clone(),
                     ProviderAccountConfig {
-                        provider: persisted_protocol.clone(),
+                        provider: "custom".into(),
+                        protocol: Some(persisted_protocol.clone()),
+                        default_endpoint: None,
                         display_name: None,
                         api_key: req.api_key.clone(),
                         base_url: normalized_url,
@@ -263,6 +579,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                         enterprise_url: None,
                         ephemeral: false,
                         compat: Default::default(),
+                        ..Default::default()
                     },
                 );
             } else if let Some(acc) = config.provider_accounts.get_mut(&account_name) {
@@ -273,20 +590,25 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                     acc.api_key = req.api_key.clone();
                 }
                 if req.base_url.is_some() {
-                    acc.base_url =
-                        normalize_base_url_for_protocol(&acc.provider, req.base_url.clone());
+                    let protocol = acc
+                        .protocol
+                        .clone()
+                        .unwrap_or_else(|| persisted_protocol.clone());
+                    acc.base_url = normalize_base_url_for_protocol(&protocol, req.base_url.clone());
                 }
                 if req.user_agent.is_some() {
                     acc.user_agent = req.user_agent.clone();
                 }
             }
+            sync_account_default_endpoint(config, &account_name);
 
             let profile = ModelProfileConfig {
                 account: account_name.clone(),
+                endpoint: req.endpoint.clone(),
                 model: req.model.clone(),
                 display_name: resolved_display,
                 system_prompt: None,
-                context_window,
+                context_window: req.context_window,
                 max_tokens: req.max_tokens,
                 capable_model: None,
                 thinking_type: req.thinking_type.clone(),
@@ -301,6 +623,18 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                 supports_vision: req.supports_vision,
                 reasoning_model: req.reasoning_model,
             };
+            if let Some(endpoint_id) = &req.endpoint {
+                if !config
+                    .provider_endpoints
+                    .get(endpoint_id)
+                    .is_some_and(|endpoint| endpoint.account == account_name)
+                {
+                    invalid_request = true;
+                    anyhow::bail!(
+                        "endpoint `{endpoint_id}` does not belong to account `{account_name}`"
+                    );
+                }
+            }
             config.models.insert(selection_id.clone(), profile);
 
             let has_valid_default = config
@@ -314,6 +648,9 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
             Ok(())
         }) {
             Ok(config) => config,
+            Err(error) if invalid_request => {
+                return json_error(StatusCode::BAD_REQUEST, error).into_response();
+            }
             Err(error) => {
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
             }
@@ -447,6 +784,12 @@ pub(crate) async fn patch_provider(
     {
         return json_error(StatusCode::BAD_REQUEST, error).into_response();
     }
+    if let Some(error) = req
+        .context_window
+        .and_then(|value| (value == 0).then_some("context_window must be greater than zero"))
+    {
+        return json_error(StatusCode::BAD_REQUEST, error).into_response();
+    }
     if req
         .pricing
         .as_ref()
@@ -505,6 +848,7 @@ pub(crate) async fn patch_provider(
 
     let mut missing = false;
     let mut conflict = false;
+    let mut invalid_request = false;
     let config = match update_config(|config| {
         let legacy_conflict = |cfg: &jeikcode_config::config::Config, candidate: &str| {
             candidate != name
@@ -655,8 +999,10 @@ pub(crate) async fn patch_provider(
             if let Some(value) = req.model {
                 existing_model.model = value;
             }
-            if let Some(value) = req.context_window {
-                existing_model.context_window = value;
+            if req.clear_context_window {
+                existing_model.context_window = None;
+            } else if let Some(value) = req.context_window {
+                existing_model.context_window = Some(value);
             }
             if req.clear_max_tokens {
                 existing_model.max_tokens = None;
@@ -700,7 +1046,30 @@ pub(crate) async fn patch_provider(
                 existing_model.reasoning_model = value;
             }
             if let Some(new_account) = validated_account {
+                if !config.logical_accounts().contains_key(&new_account) {
+                    invalid_request = true;
+                    anyhow::bail!("unknown account `{new_account}`");
+                }
+                if new_account != existing_model.account {
+                    existing_model.endpoint = None;
+                }
                 existing_model.account = new_account;
+            }
+            if let Some(value) = req.endpoint {
+                if let Some(endpoint_id) = &value {
+                    if !config
+                        .provider_endpoints
+                        .get(endpoint_id)
+                        .is_some_and(|endpoint| endpoint.account == existing_model.account)
+                    {
+                        invalid_request = true;
+                        anyhow::bail!(
+                            "endpoint `{endpoint_id}` does not belong to account `{}`",
+                            existing_model.account
+                        );
+                    }
+                }
+                existing_model.endpoint = value;
             }
 
             let account_id = existing_model.account.clone();
@@ -718,6 +1087,15 @@ pub(crate) async fn patch_provider(
                         skip_tls_verify: req.skip_tls_verify,
                     },
                 );
+                let protocol = acc.protocol.clone();
+                let base_url = acc.base_url.clone();
+                config.set_account_default_protocol(
+                    &account_id,
+                    protocol.as_deref().unwrap_or("chat-completions"),
+                );
+                if let Some(base_url) = base_url {
+                    config.set_account_default_base_url(&account_id, Some(base_url));
+                }
             } else if req.provider_type.is_some() || req.base_url.is_some() || req.api_key.is_some()
             {
                 let protocol = req
@@ -730,7 +1108,9 @@ pub(crate) async fn patch_provider(
                 config.provider_accounts.insert(
                     account_id,
                     ProviderAccountConfig {
-                        provider: protocol,
+                        provider: "custom".into(),
+                        protocol: Some(protocol.clone()),
+                        default_endpoint: None,
                         display_name: None,
                         api_key: req.api_key.flatten(),
                         base_url,
@@ -739,6 +1119,7 @@ pub(crate) async fn patch_provider(
                         enterprise_url: None,
                         ephemeral: false,
                         compat: Default::default(),
+                        ..Default::default()
                     },
                 );
             }
@@ -777,12 +1158,26 @@ pub(crate) async fn patch_provider(
                     skip_tls_verify: req.skip_tls_verify,
                 },
             );
+            let protocol = acc.protocol.clone();
+            let base_url = acc.base_url.clone();
+            config.set_account_default_protocol(
+                &name,
+                protocol.as_deref().unwrap_or("chat-completions"),
+            );
+            if let Some(base_url) = base_url {
+                config.set_account_default_base_url(&name, Some(base_url));
+            }
             if final_name != name {
                 let acc = config.provider_accounts.remove(&name).unwrap();
                 config.provider_accounts.insert(final_name.clone(), acc);
                 for m in config.models.values_mut() {
                     if m.account == name {
                         m.account = final_name.clone();
+                    }
+                }
+                for endpoint in config.provider_endpoints.values_mut() {
+                    if endpoint.account == name {
+                        endpoint.account = final_name.clone();
                     }
                 }
             }
@@ -803,9 +1198,12 @@ pub(crate) async fn patch_provider(
         Err(_) if conflict => {
             return json_error(
                 StatusCode::CONFLICT,
-                format!("Provider '{}' already exists", final_name),
+                format!("Provider '{final_name}' already exists"),
             )
             .into_response();
+        }
+        Err(error) if invalid_request => {
+            return json_error(StatusCode::BAD_REQUEST, error).into_response();
         }
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
@@ -846,6 +1244,7 @@ pub(crate) async fn patch_provider(
             requires_login: false,
             is_default: false,
             context_window: 128_000,
+            context_window_override: None,
             max_tokens: None,
             thinking_enabled: None,
             thinking_budget: None,
@@ -860,6 +1259,8 @@ pub(crate) async fn patch_provider(
             supports_vision: None,
             reasoning_model: None,
             account: Some(final_name.clone()),
+            provider_id: Some(acc.provider.clone()),
+            endpoint: acc.default_endpoint.clone(),
             display_name: None,
             last_used_at,
             created_at,
@@ -891,6 +1292,9 @@ pub(crate) async fn delete_provider(Path(name): Path<String>) -> impl IntoRespon
                     .map(|(k, _)| k.clone())
                     .collect();
                 config.models.retain(|_, m| m.account != name);
+                config
+                    .provider_endpoints
+                    .retain(|_, endpoint| endpoint.account != name);
                 true
             } else {
                 false
@@ -1046,7 +1450,7 @@ pub(crate) async fn patch_thinking(
     let Some(p) = config.provider_config_for_selection(&name) else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Provider '{}' vanished after update", name),
+            format!("Provider '{name}' vanished after update"),
         )
         .into_response();
     };
@@ -1095,7 +1499,7 @@ struct AccountPatchFields {
 fn apply_provider_patch_to_account(acc: &mut ProviderAccountConfig, req: AccountPatchFields) {
     let touches_proto_or_url = req.provider_type.is_some() || req.base_url.is_some();
     if let Some(value) = req.provider_type {
-        acc.provider = provider_preset::canonical_protocol_for_persistence(&value);
+        acc.protocol = Some(provider_preset::canonical_protocol_for_persistence(&value));
     }
     if req.clear_api_key {
         acc.api_key = None;
@@ -1108,7 +1512,8 @@ fn apply_provider_patch_to_account(acc: &mut ProviderAccountConfig, req: Account
         acc.base_url = value;
     }
     if touches_proto_or_url && !req.clear_base_url {
-        acc.base_url = normalize_base_url_for_protocol(&acc.provider, acc.base_url.take());
+        let protocol = acc.protocol.clone().unwrap_or_else(|| acc.provider.clone());
+        acc.base_url = normalize_base_url_for_protocol(&protocol, acc.base_url.take());
     }
     if req.clear_user_agent {
         acc.user_agent = None;
@@ -1121,24 +1526,22 @@ fn apply_provider_patch_to_account(acc: &mut ProviderAccountConfig, req: Account
 }
 
 fn apply_account_fields(acc: &mut ProviderAccountConfig, req: &CreateOrUpdateAccountRequest) {
-    let protocol_or_url_touched = req.provider_type.is_some() || req.base_url.is_some();
-    if let Some(provider_type) = req.provider_type.clone() {
-        if !provider_type.trim().is_empty() {
-            let next = provider_preset::canonical_protocol_for_persistence(&provider_type);
-            // 从带有默认端点的内置预设（如 `openai`）切换为无默认端点的通用协议（如 `chat-completions`）时，
-            // 若本次未显式清空或指定 base_url 且账号原先未覆盖 base_url，则保留原预设默认端点，防止旧配置失效。
-            if !req.clear_base_url && req.base_url.is_none() && acc.base_url.is_none() {
-                let old_preset = provider_preset::preset_or_compatible(&acc.provider);
-                let new_preset = provider_preset::preset_or_compatible(&next);
-                if old_preset.provider_type == new_preset.provider_type
-                    && new_preset.default_base_url.is_none()
-                {
-                    if let Some(old_default) = old_preset.default_base_url {
-                        acc.base_url = Some(old_default.to_string());
-                    }
-                }
-            }
-            acc.provider = next;
+    let protocol_or_url_touched =
+        req.protocol.is_some() || req.provider_type.is_some() || req.base_url.is_some();
+    let provider_id = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
+    if let Some(provider) = provider_id {
+        acc.provider = provider.to_string();
+    }
+    let protocol = req.protocol.as_deref().or(req.provider_type.as_deref());
+    if let Some(protocol) = protocol {
+        if !protocol.trim().is_empty() {
+            acc.protocol = Some(provider_preset::canonical_protocol_for_persistence(
+                protocol,
+            ));
         }
     }
     if req.clear_api_key {
@@ -1152,7 +1555,8 @@ fn apply_account_fields(acc: &mut ProviderAccountConfig, req: &CreateOrUpdateAcc
         acc.base_url = url;
     }
     if protocol_or_url_touched && !req.clear_base_url {
-        acc.base_url = normalize_base_url_for_protocol(&acc.provider, acc.base_url.take());
+        let protocol = acc.protocol.clone().unwrap_or_else(|| acc.provider.clone());
+        acc.base_url = normalize_base_url_for_protocol(&protocol, acc.base_url.take());
     }
     if let Some(skip) = req.skip_tls_verify {
         acc.skip_tls_verify = skip;
@@ -1169,12 +1573,27 @@ pub(crate) async fn create_or_update_provider_account(
     path_id: Option<Path<String>>,
     Json(req): Json<CreateOrUpdateAccountRequest>,
 ) -> impl IntoResponse {
-    if let Some(error) = req
-        .provider_type
+    if let Some(provider) = req
+        .provider
         .as_deref()
-        .and_then(|value| provider_preset::validate_supported_protocol(value).err())
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
     {
-        return json_error(StatusCode::BAD_REQUEST, error).into_response();
+        if jeikcode_config::config::provider_catalog::require_provider(provider).is_none() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("unknown provider `{provider}`"),
+            )
+            .into_response();
+        }
+    }
+    for protocol in [req.protocol.as_deref(), req.provider_type.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(error) = provider_preset::validate_supported_protocol(protocol).err() {
+            return json_error(StatusCode::BAD_REQUEST, error).into_response();
+        }
     }
     let is_create = path_id.is_none();
     let raw_path = path_id
@@ -1195,17 +1614,25 @@ pub(crate) async fn create_or_update_provider_account(
 
     let mut conflict = false;
     let mut missing = false;
+    let mut invalid_request = false;
     let mut resolved_id = requested_new_id.clone();
     let config = match update_config(|config| {
         if is_create {
             resolved_id = config.unique_account_id(&requested_new_id, None);
             let mut acc = ProviderAccountConfig {
                 provider: req
-                    .provider_type
+                    .provider
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .map(provider_preset::canonical_protocol_for_persistence)
-                    .unwrap_or_else(|| "chat-completions".into()),
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "custom".into()),
+                protocol: req
+                    .protocol
+                    .as_deref()
+                    .or(req.provider_type.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(provider_preset::canonical_protocol_for_persistence),
+                default_endpoint: None,
                 display_name: None,
                 api_key: None,
                 base_url: None,
@@ -1214,8 +1641,18 @@ pub(crate) async fn create_or_update_provider_account(
                 enterprise_url: None,
                 ephemeral: false,
                 compat: Default::default(),
+                ..Default::default()
             };
             apply_account_fields(&mut acc, &req);
+            if let Some(endpoint_id) = req.default_endpoint.clone() {
+                if let Err(error) =
+                    validate_account_default_endpoint(config, &resolved_id, &endpoint_id)
+                {
+                    invalid_request = true;
+                    anyhow::bail!(error);
+                }
+                acc.default_endpoint = Some(endpoint_id);
+            }
             config.provider_accounts.insert(resolved_id.clone(), acc);
             return Ok(());
         }
@@ -1234,6 +1671,7 @@ pub(crate) async fn create_or_update_provider_account(
             } else if let Some(legacy) = config.providers.remove(&path_id) {
                 ProviderAccountConfig {
                     provider: legacy.provider_type,
+                    protocol: None,
                     display_name: None,
                     api_key: legacy.api_key,
                     base_url: legacy.base_url,
@@ -1242,31 +1680,83 @@ pub(crate) async fn create_or_update_provider_account(
                     enterprise_url: None,
                     ephemeral: false,
                     compat: legacy.compat,
+                    ..Default::default()
                 }
             } else {
                 missing = true;
                 anyhow::bail!("account `{path_id}` not found");
             };
+            let original_provider = acc.provider.clone();
             apply_account_fields(&mut acc, &req);
+            if req
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .is_some_and(|provider| provider != original_provider)
+            {
+                invalid_request = true;
+                anyhow::bail!("cannot change provider identity of account `{path_id}`");
+            }
+            if let Some(endpoint_id) = req.default_endpoint.clone() {
+                if let Err(error) =
+                    validate_account_default_endpoint(config, &path_id, &endpoint_id)
+                {
+                    invalid_request = true;
+                    anyhow::bail!(error);
+                }
+                acc.default_endpoint = Some(endpoint_id);
+            }
             config.provider_accounts.insert(resolved_id.clone(), acc);
             for model in config.models.values_mut() {
                 if model.account == path_id {
                     model.account = resolved_id.clone();
                 }
             }
+            for endpoint in config.provider_endpoints.values_mut() {
+                if endpoint.account == path_id {
+                    endpoint.account = resolved_id.clone();
+                }
+            }
+            sync_account_default_endpoint(config, &resolved_id);
             return Ok(());
         }
 
+        if !config.provider_accounts.contains_key(&path_id)
+            && config.providers.contains_key(&path_id)
+        {
+            config
+                .upgrade_legacy_provider(&path_id)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        let requested_default_endpoint = match req.default_endpoint.as_deref() {
+            Some(endpoint_id) => {
+                if let Err(error) = validate_account_default_endpoint(config, &path_id, endpoint_id)
+                {
+                    invalid_request = true;
+                    anyhow::bail!(error);
+                }
+                Some(endpoint_id.to_string())
+            }
+            None => None,
+        };
         let acc = config
             .provider_accounts
             .entry(path_id.clone())
             .or_insert_with(|| ProviderAccountConfig {
                 provider: req
-                    .provider_type
+                    .provider
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .map(provider_preset::canonical_protocol_for_persistence)
-                    .unwrap_or_else(|| "chat-completions".into()),
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "custom".into()),
+                protocol: req
+                    .protocol
+                    .as_deref()
+                    .or(req.provider_type.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(provider_preset::canonical_protocol_for_persistence),
+                default_endpoint: None,
                 display_name: None,
                 api_key: None,
                 base_url: None,
@@ -1275,8 +1765,24 @@ pub(crate) async fn create_or_update_provider_account(
                 enterprise_url: None,
                 ephemeral: false,
                 compat: Default::default(),
+                ..Default::default()
             });
+        let original_provider = acc.provider.clone();
         apply_account_fields(acc, &req);
+        if req
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .is_some_and(|provider| provider != original_provider)
+        {
+            invalid_request = true;
+            anyhow::bail!("cannot change provider identity of account `{path_id}`");
+        }
+        if let Some(endpoint_id) = requested_default_endpoint {
+            acc.default_endpoint = Some(endpoint_id);
+        }
+        sync_account_default_endpoint(config, &path_id);
         Ok(())
     }) {
         Ok(c) => c,
@@ -1293,6 +1799,9 @@ pub(crate) async fn create_or_update_provider_account(
                 format!("account '{path_id}' not found"),
             )
             .into_response();
+        }
+        Err(error) if invalid_request => {
+            return json_error(StatusCode::BAD_REQUEST, error).into_response();
         }
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
@@ -1328,7 +1837,10 @@ pub(crate) async fn create_or_update_provider_account(
         status,
         Json(crate::AccountInfo {
             id: resolved_id,
-            provider_type: acc.provider.clone(),
+            provider: acc.provider.clone(),
+            provider_type: acc.protocol.clone().unwrap_or_else(|| acc.provider.clone()),
+            protocol: acc.protocol.clone(),
+            default_endpoint: acc.default_endpoint.clone(),
             base_url: acc.base_url.clone(),
             has_api_key: acc.api_key.as_ref().is_some_and(|k| !k.is_empty()),
             skip_tls_verify: acc.skip_tls_verify,
@@ -1357,6 +1869,9 @@ pub(crate) async fn delete_provider_account(Path(id): Path<String>) -> impl Into
             .map(|(k, _)| k.clone())
             .collect();
         config.models.retain(|_, m| m.account != id);
+        config
+            .provider_endpoints
+            .retain(|_, endpoint| endpoint.account != id);
         if config.default_provider == id || config.default_model.as_deref() == Some(&id) {
             config.default_model = None;
             config.default_provider = config
@@ -1424,6 +1939,9 @@ pub(crate) struct UpstreamModelsRequest {
     /// 返回 `{ok, latency_ms}`（探活）。
     #[serde(default)]
     pub probe: bool,
+    /// Optional named endpoint; inherits its account/protocol/base URL.
+    #[serde(default)]
+    pub endpoint: Option<String>,
     /// 探活目标模型 id（`probe=true` 时必填）。
     #[serde(default)]
     pub model: String,
@@ -1439,6 +1957,8 @@ struct UpstreamResolve {
     api_key: String,
     skip_tls_verify: bool,
     custom_base_url: bool,
+    provider_id: String,
+    endpoint_id: Option<String>,
 }
 
 /// Check whether `candidate` shares the exact `(scheme, host, port, userinfo, query)`
@@ -1571,138 +2091,158 @@ fn resolve_upstream_request_with_config(
     req: &UpstreamModelsRequest,
     config: Option<&jeikcode_config::config::Config>,
 ) -> Result<UpstreamResolve, String> {
-    let mut protocol = req.protocol.trim().to_string();
-    if !protocol.is_empty() {
-        provider_preset::validate_supported_protocol(&protocol).map_err(str::to_string)?;
-    }
     let caller_base_url = req.base_url.trim().to_string();
     let caller_supplied_base_url = !caller_base_url.is_empty();
-    let mut base_url = caller_base_url.clone();
-    let caller_supplied_key = req
+    let caller_key = req
         .api_key
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    let mut api_key = req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let mut skip_tls_verify = req.skip_tls_verify;
-    let mut custom_base_url = false;
+        .filter(|key| !key.is_empty())
+        .map(str::to_string);
+    let caller_supplied_key = caller_key.is_some();
 
-    if let Some(account_id) = req
+    let mut saved_endpoint: Option<(String, String, String, bool, String)> = None;
+    if let Some(endpoint_id) = req.endpoint.as_deref() {
+        let config =
+            config.ok_or_else(|| "endpoint resolution requires a loaded config".to_string())?;
+        let endpoint = config
+            .provider_endpoints
+            .get(endpoint_id)
+            .ok_or_else(|| format!("unknown endpoint `{endpoint_id}`"))?;
+        if req
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|account| !account.is_empty())
+            .is_some_and(|account| account != endpoint.account)
+        {
+            return Err(format!(
+                "endpoint `{endpoint_id}` belongs to account `{}`, not `{}`",
+                endpoint.account,
+                req.account.as_deref().unwrap_or_default()
+            ));
+        }
+        let resolved = config
+            .resolve_account_endpoint(&endpoint.account, Some(endpoint_id))
+            .map_err(|error| error.to_string())?;
+        saved_endpoint = Some((
+            endpoint.account.clone(),
+            resolved.protocol,
+            resolved.base_url.unwrap_or_default(),
+            resolved.skip_tls_verify,
+            endpoint_id.to_string(),
+        ));
+    } else if let Some(account_id) = req
         .account
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|account| !account.is_empty())
     {
         if let Some(config) = config {
-            if let Some(acc) = config.logical_accounts().get(account_id) {
-                if protocol.is_empty() {
-                    provider_preset::validate_supported_protocol(&acc.provider)
-                        .map_err(str::to_string)?;
-                }
-                let preset = provider_preset::preset_or_compatible(&acc.provider);
-                let saved_base_url = acc
-                    .base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| preset.default_base_url.map(str::to_string));
-                if base_url.is_empty() {
-                    if let Some(saved) = &saved_base_url {
-                        base_url = saved.clone();
-                    }
-                }
-                // Account owns the wire protocol. Form may still send the preset
-                // id (e.g. `deepseek`); always probe with the resolved wire type.
-                protocol = preset.provider_type.wire().to_string();
-                let mut account_key = acc
-                    .api_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("")
-                    .to_string();
-                if account_key.is_empty() {
-                    if let Some(env) = preset.api_key_env {
-                        account_key = std::env::var(env).unwrap_or_default();
-                    }
-                }
-                let matches_saved = !caller_supplied_base_url
-                    || saved_base_url
-                        .as_deref()
-                        .is_some_and(|saved| urls_match_origin_and_prefix(&caller_base_url, saved));
-                if !matches_saved {
-                    custom_base_url = true;
-                    if !caller_supplied_key && !account_key.is_empty() {
-                        return Err(
-                            "refusing to reuse saved API key for a custom base_url; supply api_key explicitly"
-                                .into(),
-                        );
-                    }
-                } else {
-                    if !caller_supplied_key && !account_key.is_empty() {
-                        api_key = account_key;
-                    }
-                    skip_tls_verify = skip_tls_verify || acc.skip_tls_verify;
-                }
+            if config.logical_accounts().contains_key(account_id) {
+                let resolved = config
+                    .resolve_account_endpoint(account_id, None)
+                    .map_err(|error| error.to_string())?;
+                let provider_id = config
+                    .logical_accounts()
+                    .get(account_id)
+                    .map(|account| account.provider.clone())
+                    .unwrap_or_else(|| "custom".to_string());
+                saved_endpoint = Some((
+                    account_id.to_string(),
+                    resolved.protocol,
+                    resolved.base_url.unwrap_or_default(),
+                    resolved.skip_tls_verify,
+                    resolved.id.unwrap_or_default(),
+                ));
+                let _ = provider_id;
             }
         }
     }
 
-    if let Some(name) = req
+    let selected_provider = req
         .provider_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(config) = config {
-            if let Some(p) = config.provider_config_for_selection(name) {
-                let saved_base_url = p
-                    .base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let matches_saved = !caller_supplied_base_url
-                    || saved_base_url
-                        .as_deref()
-                        .is_some_and(|saved| urls_match_origin_and_prefix(&caller_base_url, saved));
-                if !matches_saved {
-                    custom_base_url = true;
-                    if !caller_supplied_key
-                        && api_key.is_empty()
-                        && p.resolved_api_key().is_some_and(|k| !k.trim().is_empty())
-                    {
-                        return Err(
-                            "refusing to reuse saved API key for a custom base_url; supply api_key explicitly"
-                                .into(),
-                        );
-                    }
-                } else if !custom_base_url {
-                    if api_key.is_empty() {
-                        if let Some(key) = p.resolved_api_key().filter(|k| !k.trim().is_empty()) {
-                            api_key = key;
-                        }
-                    }
-                    skip_tls_verify = skip_tls_verify || p.skip_tls_verify;
-                }
-                if base_url.is_empty() {
-                    if let Some(url) = saved_base_url {
-                        base_url = url;
-                    }
-                }
-                if protocol.is_empty() {
-                    protocol = p.provider_type.clone();
-                }
-            }
+        .filter(|name| !name.is_empty())
+        .and_then(|name| config.and_then(|config| config.provider_config_for_selection(name)));
+
+    let mut protocol = req.protocol.trim().to_string();
+    let mut base_url = caller_base_url.clone();
+    if let Some((_, saved_protocol, saved_base_url, _, _)) = &saved_endpoint {
+        if !saved_protocol.is_empty() {
+            protocol = saved_protocol.clone();
+        }
+        if base_url.is_empty() {
+            base_url = saved_base_url.clone();
+        }
+    } else if let Some(provider) = &selected_provider {
+        if protocol.is_empty() {
+            protocol = provider.provider_type.clone();
+        }
+        if base_url.is_empty() {
+            base_url = provider.base_url.clone().unwrap_or_default();
         }
     }
 
+    let saved_base_url = saved_endpoint
+        .as_ref()
+        .map(|(_, _, base_url, _, _)| base_url.clone())
+        .or_else(|| {
+            selected_provider
+                .as_ref()
+                .and_then(|provider| provider.base_url.clone())
+        });
+    let custom_base_url = caller_supplied_base_url
+        && !saved_base_url
+            .as_deref()
+            .is_some_and(|saved| urls_match_origin_and_prefix(&caller_base_url, saved));
+
+    let mut api_key = caller_key.unwrap_or_default();
+    if api_key.is_empty() && !custom_base_url {
+        if let Some((account_id, _, _, _, _)) = &saved_endpoint {
+            api_key = config
+                .and_then(|config| config.resolve_account_api_key(account_id))
+                .unwrap_or_default();
+        }
+        if api_key.is_empty() {
+            if let Some(provider) = &selected_provider {
+                api_key = provider.resolved_api_key().unwrap_or_default();
+            }
+        }
+    }
+    if custom_base_url && !caller_supplied_key {
+        let has_saved_key = saved_endpoint
+            .as_ref()
+            .is_some_and(|(account_id, _, _, _, _)| {
+                config
+                    .and_then(|config| config.resolve_account_api_key(account_id))
+                    .is_some_and(|key| !key.trim().is_empty())
+            })
+            || selected_provider.as_ref().is_some_and(|provider| {
+                provider
+                    .resolved_api_key()
+                    .is_some_and(|key| !key.trim().is_empty())
+            });
+        if has_saved_key {
+            return Err(
+                "refusing to reuse saved API key for a custom base_url; supply api_key explicitly"
+                    .into(),
+            );
+        }
+    }
+
+    let mut skip_tls_verify = req.skip_tls_verify;
+    if !custom_base_url {
+        skip_tls_verify |= saved_endpoint
+            .as_ref()
+            .map(|(_, _, _, skip_tls_verify, _)| *skip_tls_verify)
+            .unwrap_or_else(|| {
+                selected_provider
+                    .as_ref()
+                    .is_some_and(|provider| provider.skip_tls_verify)
+            });
+    }
     if base_url.trim().is_empty() {
         return Err("base_url is required".into());
     }
@@ -1710,12 +2250,34 @@ fn resolve_upstream_request_with_config(
         protocol = "openai".into();
     }
     provider_preset::validate_supported_protocol(&protocol).map_err(str::to_string)?;
+
+    let (provider_id, endpoint_id) =
+        if let Some((account_id, _, _, _, endpoint_id)) = saved_endpoint {
+            let provider_id = config
+                .and_then(|config| {
+                    config
+                        .logical_accounts()
+                        .get(&account_id)
+                        .map(|account| account.provider.clone())
+                })
+                .unwrap_or_else(|| "custom".to_string());
+            (
+                provider_id,
+                (!endpoint_id.is_empty()).then_some(endpoint_id),
+            )
+        } else if selected_provider.is_some() {
+            ("custom".to_string(), None)
+        } else {
+            ("custom".to_string(), None)
+        };
     Ok(UpstreamResolve {
         protocol,
         base_url,
         api_key,
         skip_tls_verify,
         custom_base_url,
+        provider_id,
+        endpoint_id,
     })
 }
 
@@ -1813,6 +2375,7 @@ pub(crate) struct ModelCapabilitiesRequest {
     pub provider_name: Option<String>,
     #[serde(default)]
     pub skip_tls_verify: bool,
+    pub endpoint: Option<String>,
     pub model: String,
 }
 
@@ -1831,6 +2394,7 @@ pub(crate) async fn model_capabilities(
         provider_name: req.provider_name.clone(),
         skip_tls_verify: req.skip_tls_verify,
         probe: false,
+        endpoint: req.endpoint.clone(),
         model: req.model.clone(),
     };
     let resolved = match resolve_upstream_request(&list_request) {
@@ -1922,6 +2486,8 @@ fn build_probe_runtime_config(
         rt
     };
     runtime.api_key = resolved.api_key.clone();
+    runtime.provider_id = resolved.provider_id.clone();
+    runtime.endpoint_id = resolved.endpoint_id.clone();
     runtime.base_url = resolved.base_url.clone();
     runtime.model = model.to_string();
     runtime.provider_type = resolved.protocol.clone();
@@ -2365,6 +2931,7 @@ mod upstream_tests {
             provider_name: None,
             skip_tls_verify: false,
             probe: true,
+            endpoint: None,
             model: "probe-model".into(),
         };
         let resolved = UpstreamResolve {
@@ -2373,6 +2940,8 @@ mod upstream_tests {
             api_key: "sk-probe".into(),
             skip_tls_verify: false,
             custom_base_url: false,
+            provider_id: "custom".into(),
+            endpoint_id: None,
         };
 
         let outcome =
@@ -2425,6 +2994,7 @@ mod upstream_tests {
                 "my-gemini".into(),
                 ProviderAccountConfig {
                     provider: "gemini".into(),
+                    protocol: None,
                     display_name: None,
                     api_key: Some("sk-account-key".into()),
                     base_url: Some("https://generativelanguage.googleapis.com/v1beta".into()),
@@ -2433,6 +3003,7 @@ mod upstream_tests {
                     enterprise_url: None,
                     ephemeral: false,
                     compat: Default::default(),
+                    ..Default::default()
                 },
             );
             Ok(())
@@ -2447,6 +3018,7 @@ mod upstream_tests {
             provider_name: None,
             skip_tls_verify: false,
             probe: false,
+            endpoint: None,
             model: String::new(),
         })
         .expect("resolve");
@@ -2466,6 +3038,7 @@ mod upstream_tests {
                 "ds".into(),
                 ProviderAccountConfig {
                     provider: "deepseek".into(),
+                    protocol: None,
                     display_name: None,
                     api_key: Some("sk-ds".into()),
                     base_url: None,
@@ -2474,6 +3047,7 @@ mod upstream_tests {
                     enterprise_url: None,
                     ephemeral: false,
                     compat: Default::default(),
+                    ..Default::default()
                 },
             );
             Ok(())
@@ -2488,6 +3062,7 @@ mod upstream_tests {
             provider_name: None,
             skip_tls_verify: false,
             probe: false,
+            endpoint: None,
             model: String::new(),
         })
         .expect("resolve");
@@ -2507,6 +3082,7 @@ mod upstream_tests {
                 "acc".into(),
                 ProviderAccountConfig {
                     provider: "openai".into(),
+                    protocol: None,
                     display_name: None,
                     api_key: Some("sk-from-model".into()),
                     base_url: Some("https://api.openai.com/v1".into()),
@@ -2515,16 +3091,18 @@ mod upstream_tests {
                     enterprise_url: None,
                     ephemeral: false,
                     compat: Default::default(),
+                    ..Default::default()
                 },
             );
             config.models.insert(
                 "chat".into(),
                 ModelProfileConfig {
                     account: "acc".into(),
+                    endpoint: None,
                     model: "gpt-4o".into(),
                     display_name: None,
                     system_prompt: None,
-                    context_window: 128000,
+                    context_window: Some(128000),
                     max_tokens: None,
                     capable_model: None,
                     thinking_type: None,
@@ -2552,6 +3130,7 @@ mod upstream_tests {
             provider_name: Some("chat".into()),
             skip_tls_verify: false,
             probe: false,
+            endpoint: None,
             model: String::new(),
         })
         .expect("resolve");
@@ -2678,6 +3257,8 @@ mod upstream_tests {
             api_key: String::new(),
             skip_tls_verify: false,
             custom_base_url: false,
+            provider_id: "custom".into(),
+            endpoint_id: None,
         };
         let mut request = UpstreamModelsRequest {
             protocol: "openai".into(),
@@ -2687,6 +3268,7 @@ mod upstream_tests {
             provider_name: None,
             skip_tls_verify: false,
             probe: false,
+            endpoint: None,
             model: String::new(),
         };
         let first = super::upstream_cache_key(&request, &resolved);
@@ -2786,6 +3368,52 @@ mod tests {
         }
     }
 
+    fn seed_two_provider_accounts() -> jeikcode_config::config::Config {
+        serde_json::from_value(serde_json::json!({
+            "default_model": "a/model",
+            "default_provider": "a/model",
+            "provider_accounts": {
+                "a": {
+                    "provider": "custom",
+                    "protocol": "chat-completions",
+                    "api_key": "sk-a-secret",
+                    "base_url": "https://a.example/v1",
+                    "default_endpoint": "a-chat"
+                },
+                "b": {
+                    "provider": "custom",
+                    "protocol": "responses",
+                    "api_key": "sk-b-secret",
+                    "base_url": "https://b.example/v1"
+                }
+            },
+            "provider_endpoints": {
+                "a-chat": {
+                    "account": "a",
+                    "protocol": "chat-completions",
+                    "base_url": "https://a.example/v1",
+                    "user_agent": "agent-a",
+                    "skip_tls_verify": true,
+                    "coalesce_system": true
+                },
+                "b-responses": {
+                    "account": "b",
+                    "protocol": "responses",
+                    "base_url": "https://b.example/v1"
+                }
+            },
+            "models": {
+                "a/model": {
+                    "account": "a",
+                    "endpoint": "a-chat",
+                    "model": "model",
+                    "context_window": 32000
+                }
+            }
+        }))
+        .unwrap()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn patch_provider_works_on_new_schema_model() {
@@ -2796,6 +3424,7 @@ mod tests {
                 "gemini".into(),
                 ProviderAccountConfig {
                     provider: "anthropic".into(),
+                    protocol: None,
                     display_name: None,
                     api_key: Some("test-key".into()),
                     base_url: Some("http://127.0.0.1:8046/v1".into()),
@@ -2804,16 +3433,18 @@ mod tests {
                     enterprise_url: None,
                     ephemeral: false,
                     compat: Default::default(),
+                    ..Default::default()
                 },
             );
             config.models.insert(
                 "gemini-3.8.flash-high".into(),
                 ModelProfileConfig {
                     account: "gemini".into(),
+                    endpoint: None,
                     model: "gemini-3.8-flash-high".into(),
                     display_name: None,
                     system_prompt: None,
-                    context_window: 1_000_000,
+                    context_window: Some(1_000_000),
                     max_tokens: None,
                     capable_model: None,
                     thinking_type: None,
@@ -2841,6 +3472,7 @@ mod tests {
             allow_duplicate: false,
             provider_type: Some("anthropic".into()),
             model: Some("gemini-3.8-flash-high-v2".into()),
+            endpoint: None,
             account: None,
             api_key: None,
             clear_api_key: false,
@@ -2849,6 +3481,7 @@ mod tests {
             user_agent: None,
             clear_user_agent: false,
             context_window: Some(2_000_000),
+            clear_context_window: false,
             max_tokens: None,
             clear_max_tokens: false,
             thinking_enabled: Some(Some(true)),
@@ -2878,7 +3511,7 @@ mod tests {
             .get("gemini-3.8.flash-high")
             .expect("model should still exist");
         assert_eq!(model.model, "gemini-3.8-flash-high-v2");
-        assert_eq!(model.context_window, 2_000_000);
+        assert_eq!(model.context_window, Some(2_000_000));
         assert_eq!(model.reasoning_effort.as_deref(), Some("max"));
 
         let acc = loaded
@@ -3013,9 +3646,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         let loaded = load_config().unwrap();
+        assert_eq!(loaded.provider_accounts["org/newapi"].provider, "custom");
         assert_eq!(
-            loaded.provider_accounts["org/newapi"].provider,
-            "chat-completions"
+            loaded.provider_accounts["org/newapi"].protocol.as_deref(),
+            Some("chat-completions")
         );
         assert_eq!(loaded.models[r"org\DeepSeek-V3"].account, "org/newapi");
         assert_eq!(loaded.default_model.as_deref(), Some(r"org\DeepSeek-V3"));
@@ -3419,6 +4053,7 @@ mod tests {
             provider_name: None,
             skip_tls_verify: false,
             probe: false,
+            endpoint: None,
             model: String::new(),
         })
         .unwrap_err();
@@ -3445,6 +4080,180 @@ mod tests {
                 .unwrap();
         assert_eq!(set.thinking_type, Some(Some("disabled".to_string())));
         assert_eq!(set.thinking_enabled, Some(Some(false)));
+
+        let sparse: super::PatchProviderRequest =
+            serde_json::from_str(r#"{"model": "renamed", "clear_context_window": true}"#).unwrap();
+        assert!(sparse.clear_context_window);
+        assert_eq!(sparse.context_window, None);
+        assert_eq!(sparse.endpoint, None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn endpoint_routes_are_sanitized_and_synchronize_defaults() {
+        let _cfg = jeikcode_config::test_util::isolated_config();
+        update_config(|config| {
+            *config = seed_two_provider_accounts();
+            Ok(())
+        })
+        .unwrap();
+
+        let config = load_config().unwrap();
+        assert!(validate_account_default_endpoint(&config, "a", "b-responses").is_err());
+        drop(config);
+
+        let response = get_provider_endpoints().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("sk-a-secret") && !text.contains("sk-b-secret"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("api_key") && !text.contains("user_agent"),
+            "{text}"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["endpoints"].as_array().unwrap().len(), 2);
+
+        let response = create_provider_endpoint(Json(EndpointRequest {
+            id: "a-anthropic".into(),
+            account: "a".into(),
+            protocol: "anthropic".into(),
+            base_url: "https://a.example/anthropic".into(),
+            display_name: None,
+            set_default: true,
+        }))
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("a-anthropic"), "{text}");
+        assert!(
+            !text.contains("sk-a-secret") && !text.contains("provider_accounts"),
+            "{text}"
+        );
+
+        let loaded = load_config().unwrap();
+        assert_eq!(
+            loaded.provider_accounts["a"].default_endpoint.as_deref(),
+            Some("a-anthropic")
+        );
+        assert_eq!(
+            loaded.provider_accounts["a"].protocol.as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            loaded.provider_accounts["a"].base_url.as_deref(),
+            Some("https://a.example/anthropic")
+        );
+
+        let response = update_provider_endpoint(
+            Path("a-chat".into()),
+            Json(EndpointRequest {
+                id: "a-chat".into(),
+                account: "a".into(),
+                protocol: "responses".into(),
+                base_url: "https://a.example/responses".into(),
+                display_name: None,
+                set_default: true,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let loaded = load_config().unwrap();
+        let endpoint = &loaded.provider_endpoints["a-chat"];
+        assert_eq!(endpoint.protocol, "responses");
+        assert_eq!(endpoint.base_url, "https://a.example/responses");
+        assert_eq!(endpoint.user_agent.as_deref(), Some("agent-a"));
+        assert!(endpoint.skip_tls_verify);
+        assert_eq!(endpoint.compat.coalesce_system, Some(true));
+        assert_eq!(
+            loaded.provider_accounts["a"].default_endpoint.as_deref(),
+            Some("a-chat")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn model_patch_validates_endpoint_ownership_and_sparse_windows() {
+        let _cfg = jeikcode_config::test_util::isolated_config();
+        update_config(|config| {
+            *config = seed_two_provider_accounts();
+            Ok(())
+        })
+        .unwrap();
+
+        let response = patch_provider(
+            Path("a/model".into()),
+            Json(
+                serde_json::from_value::<super::PatchProviderRequest>(serde_json::json!({
+                    "endpoint": "b-responses"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let loaded = load_config().unwrap();
+        assert_eq!(loaded.models["a/model"].endpoint.as_deref(), Some("a-chat"));
+        assert_eq!(loaded.models["a/model"].context_window, Some(32000));
+        drop(loaded);
+
+        let response = patch_provider(
+            Path("a/model".into()),
+            Json(
+                serde_json::from_value::<super::PatchProviderRequest>(serde_json::json!({
+                    "clear_context_window": true
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            load_config().unwrap().models["a/model"].context_window,
+            None
+        );
+
+        let response = patch_provider(
+            Path("a/model".into()),
+            Json(
+                serde_json::from_value::<super::PatchProviderRequest>(serde_json::json!({
+                    "model": "renamed"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            load_config().unwrap().models["a/model"].context_window,
+            None
+        );
+
+        let response = patch_provider(
+            Path("a/model".into()),
+            Json(
+                serde_json::from_value::<super::PatchProviderRequest>(serde_json::json!({
+                    "context_window": 0
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -3454,6 +4263,7 @@ mod tests {
             "corp-openai".into(),
             ProviderAccountConfig {
                 provider: "openai".into(),
+                protocol: None,
                 display_name: None,
                 api_key: Some("sk-secret-do-not-leak".into()),
                 base_url: Some("https://gateway.example/v1?tenant=corp".into()),
@@ -3462,6 +4272,7 @@ mod tests {
                 enterprise_url: None,
                 ephemeral: false,
                 compat: Default::default(),
+                ..Default::default()
             },
         );
         config.providers.insert(
@@ -3488,6 +4299,7 @@ mod tests {
                 provider_name: provider_name.map(str::to_string),
                 skip_tls_verify: false,
                 probe: false,
+                endpoint: None,
                 model: String::new(),
             };
 
@@ -3631,6 +4443,7 @@ mod tests {
             "acct-only".into(),
             ProviderAccountConfig {
                 provider: "openai".into(),
+                protocol: None,
                 display_name: None,
                 api_key: Some("sk-acct".into()),
                 base_url: Some("https://api.openai.com/v1".into()),
@@ -3639,6 +4452,7 @@ mod tests {
                 enterprise_url: None,
                 ephemeral: false,
                 compat: Default::default(),
+                ..Default::default()
             },
         );
 
@@ -3652,6 +4466,7 @@ mod tests {
             provider_name: None,
             skip_tls_verify: false,
             probe: true,
+            endpoint: None,
             model: "gpt-4o-mini".into(),
         };
         let acct_resolved = super::UpstreamResolve {
@@ -3660,6 +4475,8 @@ mod tests {
             api_key: "sk-acct".into(),
             skip_tls_verify: false,
             custom_base_url: false,
+            provider_id: "custom".into(),
+            endpoint_id: None,
         };
         let acct_rt = super::build_probe_runtime_config(
             &config,
@@ -3684,6 +4501,7 @@ mod tests {
             provider_name: Some("aaa-first".into()),
             skip_tls_verify: false,
             probe: true,
+            endpoint: None,
             model: "gpt-4o".into(),
         };
         let custom_resolved = super::UpstreamResolve {
@@ -3692,6 +4510,8 @@ mod tests {
             api_key: "sk-dummy".into(),
             skip_tls_verify: false,
             custom_base_url: true,
+            provider_id: "custom".into(),
+            endpoint_id: None,
         };
         let custom_rt = super::build_probe_runtime_config(
             &config,
@@ -3838,6 +4658,7 @@ mod tests {
             provider_name: Some("corp-model".into()),
             skip_tls_verify: false,
             probe: true,
+            endpoint: None,
             model: "gpt-4o".into(),
         };
         let resolved = UpstreamResolve {
@@ -3846,6 +4667,8 @@ mod tests {
             api_key: "sk-dummy".into(),
             skip_tls_verify: false,
             custom_base_url: true,
+            provider_id: "custom".into(),
+            endpoint_id: None,
         };
         let policy = jeikcode_capabilities::http_pool::ProviderHttpPolicy {
             follow_redirects: false,
@@ -3892,6 +4715,7 @@ mod tests {
             provider_name: None,
             skip_tls_verify: false,
             probe: true,
+            endpoint: None,
             model: "gpt-4o".into(),
         };
         let redir_resolved = UpstreamResolve {
@@ -3900,6 +4724,8 @@ mod tests {
             api_key: "sk-dummy".into(),
             skip_tls_verify: false,
             custom_base_url: false,
+            provider_id: "custom".into(),
+            endpoint_id: None,
         };
         let redir_outcome = probe_via_provider(
             &config,

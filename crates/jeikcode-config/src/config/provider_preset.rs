@@ -39,7 +39,8 @@ pub struct UpstreamModel {
 
 /// Wire protocol a preset speaks. Maps 1:1 to the `type = "..."` string that
 /// `provider_factory` dispatches on (`ProviderConfig.provider_type`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ProviderType {
     OpenAi,
     Anthropic,
@@ -849,7 +850,8 @@ pub fn is_empty_model_catalog_json(body: &str) -> bool {
 
 /// How an account authenticates against a preset. `OAuth` is reserved for future
 /// adapters (e.g. GitHub Copilot, deferred); no current preset uses it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AuthKind {
     ApiKey,
     OAuth,
@@ -858,7 +860,8 @@ pub enum AuthKind {
 
 /// Where a preset's selectable model list comes from. This is only a hint for the
 /// wizard/discovery layer; the actual model data is populated elsewhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ModelSource {
     Embedded,
     DiscoveryApi,
@@ -933,11 +936,11 @@ pub const GEMINI_COMPATIBLE: ProviderPreset = ProviderPreset {
     model_source: ModelSource::Manual,
 };
 
-/// The curated preset registry, in display order. Curated, not exhaustive —
-/// every field is overridable by the referencing account, and an unlisted
-/// vendor falls back to [`OPENAI_COMPATIBLE`]. Default base URLs are best-effort
-/// vendor defaults and may be overridden per account.
-pub const PRESETS: &[ProviderPreset] = &[
+/// Hidden compatibility metadata for provider ids written by older releases.
+/// These entries are never exposed by the user-facing provider catalog. They
+/// exist only so existing `[providers.*]` / `[provider_accounts.*]` files keep
+/// their default endpoint, environment variable, and protocol behavior.
+const LEGACY_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "aliyun",
         display_name: "Alibaba Cloud Model Studio (DashScope)",
@@ -1053,9 +1056,18 @@ pub const PRESETS: &[ProviderPreset] = &[
     GEMINI_COMPATIBLE,
 ];
 
-/// Exact lookup of a preset by its `id`.
+/// User-visible provider presets. Vendor integrations are intentionally not
+/// bundled here; only the generic custom provider is offered out of the box.
+pub const PRESETS: &[ProviderPreset] = &[OPENAI_COMPATIBLE];
+
+/// Exact lookup of a user-visible preset by its `id`.
 pub fn preset(id: &str) -> Option<&'static ProviderPreset> {
     PRESETS.iter().find(|p| p.id == id)
+}
+
+/// Resolve hidden metadata for a legacy provider id.
+pub fn legacy_preset(id: &str) -> Option<&'static ProviderPreset> {
+    LEGACY_PRESETS.iter().find(|p| p.id == id)
 }
 
 /// Map UI / wire aliases onto a curated preset id before lookup.
@@ -1103,8 +1115,19 @@ pub fn preset_or_compatible(id: &str) -> &'static ProviderPreset {
         return p;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(p) = PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(&lower)) {
+    if let Some(p) = LEGACY_PRESETS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(&lower))
+    {
         return p;
+    }
+    if let Some(provider_type) = ProviderType::from_alias(trimmed) {
+        return match provider_type {
+            ProviderType::OpenAi => &OPENAI_COMPATIBLE,
+            ProviderType::Responses => &RESPONSES_COMPATIBLE,
+            ProviderType::Anthropic => &ANTHROPIC_COMPATIBLE,
+            ProviderType::Gemini => &GEMINI_COMPATIBLE,
+        };
     }
     &OPENAI_COMPATIBLE
 }
@@ -1114,35 +1137,22 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// The curated vendor set (13 vendors + 4 generic compatible presets) must
-    /// all be present and resolvable by id.
+    /// Only the generic custom provider is user-visible. Historical vendor
+    /// metadata remains available exclusively through `legacy_preset`.
     #[test]
-    fn registry_covers_the_curated_vendors() {
-        assert!(
-            PRESETS.len() >= 17,
-            "expected the curated vendor set (>=17), got {}",
-            PRESETS.len()
-        );
+    fn registry_exposes_only_custom_provider() {
+        assert_eq!(PRESETS.len(), 1);
+        assert_eq!(PRESETS[0].id, "openai-compatible");
         for id in [
             "aliyun",
-            "volcengine",
-            "xiaomi-mimo",
             "deepseek",
-            "zhipu",
-            "moonshot",
-            "minimax",
-            "siliconflow",
             "openrouter",
-            "taotoken",
             "openai",
             "anthropic",
             "gemini",
-            "openai-compatible",
-            "anthropic-compatible",
-            "responses-compatible",
-            "gemini-compatible",
         ] {
-            assert!(preset(id).is_some(), "missing preset: {id}");
+            assert!(preset(id).is_none(), "built-in vendor still visible: {id}");
+            assert!(legacy_preset(id).is_some(), "legacy metadata missing: {id}");
         }
         assert!(preset("ollama").is_none());
     }
@@ -1156,19 +1166,6 @@ mod tests {
     }
 
     #[test]
-    fn taotoken_uses_its_openai_compatible_endpoint() {
-        let taotoken = preset("taotoken").expect("taotoken preset");
-        assert_eq!(taotoken.display_name, "TaoToken");
-        assert_eq!(taotoken.provider_type, ProviderType::OpenAi);
-        assert_eq!(
-            taotoken.default_base_url,
-            Some("https://taotoken.net/api/v1")
-        );
-        assert_eq!(taotoken.auth_kind, AuthKind::ApiKey);
-        assert_eq!(taotoken.model_source, ModelSource::Manual);
-    }
-
-    #[test]
     fn every_preset_has_required_stable_fields() {
         for p in PRESETS {
             assert!(!p.id.is_empty(), "empty id");
@@ -1177,48 +1174,25 @@ mod tests {
                 "empty display_name for {}",
                 p.id
             );
-            // Concrete hosted vendors ship a default base_url. The generic
-            // `*-compatible` presets and open-weights models without a fixed
-            // public endpoint (Xiaomi MiMo) legitimately leave it unset.
-            let endpoint_optional = matches!(
-                p.id,
-                "openai-compatible"
-                    | "anthropic-compatible"
-                    | "responses-compatible"
-                    | "gemini-compatible"
-                    | "xiaomi-mimo"
+            assert!(
+                p.default_base_url.is_none(),
+                "custom provider must not ship an endpoint"
             );
-            if !endpoint_optional {
-                assert!(
-                    p.default_base_url.is_some(),
-                    "{} must ship a default base_url",
-                    p.id
-                );
-            }
-            // Every curated and compatible vendor uses an API key (OAuth presets are deferred).
             assert_eq!(p.auth_kind, AuthKind::ApiKey, "{}", p.id);
         }
     }
 
     #[test]
     fn lookup_by_id_returns_the_matching_preset() {
-        let ds = preset("deepseek").expect("deepseek preset");
+        let custom = preset("openai-compatible").expect("custom preset");
+        assert_eq!(custom.provider_type, ProviderType::OpenAi);
+        assert!(custom.default_base_url.is_none());
+
+        let ds = legacy_preset("deepseek").expect("legacy deepseek metadata");
         assert_eq!(ds.provider_type, ProviderType::OpenAi);
-        assert_eq!(ds.provider_type.wire(), "openai");
-        assert!(
-            ds.default_base_url.unwrap().contains("deepseek"),
-            "deepseek base_url looks wrong: {:?}",
-            ds.default_base_url
-        );
-        let an = preset("anthropic").expect("anthropic preset");
-        assert_eq!(an.provider_type.wire(), "anthropic");
-        let gm = preset("gemini").expect("gemini preset");
+        assert!(ds.default_base_url.unwrap().contains("deepseek"));
+        let gm = legacy_preset("gemini").expect("legacy gemini metadata");
         assert_eq!(gm.provider_type, ProviderType::Gemini);
-        assert_eq!(gm.provider_type.wire(), "gemini");
-        assert_eq!(
-            gm.default_base_url,
-            Some("https://generativelanguage.googleapis.com/v1beta")
-        );
     }
 
     #[test]
@@ -1227,23 +1201,28 @@ mod tests {
         assert_eq!(p.id, "openai-compatible");
         assert_eq!(p.provider_type, ProviderType::OpenAi);
         assert!(p.default_base_url.is_none());
-        // A known id resolves to itself, not the fallback.
+        // Historical ids still resolve through the hidden compatibility table.
         assert_eq!(preset_or_compatible("deepseek").id, "deepseek");
     }
 
     #[test]
-    fn wire_aliases_resolve_to_compatible_presets() {
-        let responses = preset_or_compatible("responses");
-        assert_eq!(responses.id, "responses-compatible");
-        assert_eq!(responses.provider_type, ProviderType::Responses);
-        assert_eq!(responses.provider_type.wire(), "responses");
-
+    fn wire_aliases_resolve_to_shared_protocol_catalog() {
+        for alias in ["responses", "openai-responses", "responses-compatible"] {
+            let protocol = crate::config::provider_catalog::resolve_protocol(alias)
+                .expect("responses alias must resolve");
+            assert_eq!(protocol.id, "responses");
+            assert_eq!(protocol.provider_type, ProviderType::Responses);
+            assert_eq!(protocol.provider_type.wire(), "responses");
+        }
         assert_eq!(
-            preset_or_compatible("openai-responses").id,
-            "responses-compatible"
+            crate::config::provider_catalog::resolve_protocol("claude").map(|protocol| protocol.id),
+            Some("anthropic")
         );
-        assert_eq!(preset_or_compatible("claude").id, "anthropic");
-        assert_eq!(preset_or_compatible("google-gemini").id, "gemini");
+        assert_eq!(
+            crate::config::provider_catalog::resolve_protocol("google-gemini")
+                .map(|protocol| protocol.id),
+            Some("gemini")
+        );
     }
 
     #[test]

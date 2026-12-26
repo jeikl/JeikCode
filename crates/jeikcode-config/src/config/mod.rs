@@ -1,6 +1,7 @@
 pub mod instructions;
 pub mod memory;
 pub mod provider;
+pub mod provider_catalog;
 pub mod provider_preset;
 pub mod runtime_state;
 
@@ -12,7 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::proxy::ProxyConfig;
 use crate::security::SecurityConfig;
-use provider::{ModelProfileConfig, ProviderAccountConfig, ProviderConfig, ResolvedModelConfig};
+use provider::{
+    default_context_window_for, ModelProfileConfig, ProviderAccountConfig, ProviderConfig,
+    ProviderEndpointConfig, ResolvedEndpoint, ResolvedModelConfig,
+};
 
 // DEFAULT_SYSTEM_PROMPT removed — the single source of truth is
 // `crates/jeikcode-coding/assets/prompts/rules.yaml` (bundled seed), with the
@@ -711,6 +715,10 @@ pub struct Config {
     /// (recommended `<account>/<model>`). New schema (design §3.3).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub models: HashMap<String, ModelProfileConfig>,
+    /// Concrete protocol endpoints. Accounts remain credential owners; an
+    /// endpoint binds one account to one protocol/base-url combination.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub provider_endpoints: HashMap<String, ProviderEndpointConfig>,
     /// Canonical model selection (new schema, design §14.1). When set it
     /// supersedes `default_provider` for resolution (wired in Task 4). Optional
     /// so legacy configs (`default_provider` only) keep working unchanged.
@@ -1033,6 +1041,7 @@ impl Default for Config {
             default_workdir: None,
             providers: HashMap::new(),
             provider_accounts: HashMap::new(),
+            provider_endpoints: HashMap::new(),
             models: HashMap::new(),
             default_model: None,
             network: Default::default(),
@@ -1084,14 +1093,60 @@ impl Config {
                 diags.push(format!("provider account `{id}` is missing `provider`"));
                 continue;
             }
+            if let Some(protocol) = account.protocol.as_deref() {
+                if provider_preset::ProviderType::from_alias(protocol).is_none() {
+                    diags.push(format!(
+                        "provider account `{id}` uses unsupported protocol `{protocol}`"
+                    ));
+                }
+            }
             // A preset (or the custom-compatible fallback) without a built-in
-            // base URL needs one supplied on the account.
+            // base URL needs one supplied on the account or an explicit endpoint.
             let preset = provider_preset::preset_or_compatible(&account.provider);
-            if preset.default_base_url.is_none() && account.base_url.is_none() {
+            let descriptor = crate::config::provider_catalog::provider(&account.provider);
+            let default_base_url = descriptor
+                .and_then(|descriptor| descriptor.default_base_url)
+                .or(preset.default_base_url);
+            let has_endpoint = self
+                .provider_endpoints
+                .values()
+                .any(|endpoint| endpoint.account == *id);
+            if default_base_url.is_none() && account.base_url.is_none() && !has_endpoint {
                 diags.push(format!(
-                    "provider account `{id}` uses `{}`, which has no default endpoint; set `base_url`",
+                    "provider account `{id}` uses `{}`, which has no default endpoint; set `base_url` or add an endpoint",
                     account.provider
                 ));
+            }
+            if let Some(endpoint_id) = account.default_endpoint.as_deref() {
+                match self.provider_endpoints.get(endpoint_id) {
+                    None => diags.push(format!(
+                        "provider account `{id}` references unknown default endpoint `{endpoint_id}`"
+                    )),
+                    Some(endpoint) if endpoint.account != *id => diags.push(format!(
+                        "provider account `{id}` default endpoint `{endpoint_id}` belongs to account `{}`",
+                        endpoint.account
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+        for (id, endpoint) in &self.provider_endpoints {
+            if endpoint.account.trim().is_empty() {
+                diags.push(format!("provider endpoint `{id}` is missing `account`"));
+            } else if !self.logical_accounts().contains_key(&endpoint.account) {
+                diags.push(format!(
+                    "provider endpoint `{id}` references unknown account `{}`",
+                    endpoint.account
+                ));
+            }
+            if provider_preset::ProviderType::from_alias(&endpoint.protocol).is_none() {
+                diags.push(format!(
+                    "provider endpoint `{id}` uses unsupported protocol `{}`",
+                    endpoint.protocol
+                ));
+            }
+            if endpoint.base_url.trim().is_empty() {
+                diags.push(format!("provider endpoint `{id}` is missing `base_url`"));
             }
         }
         for (id, model) in &self.models {
@@ -1110,7 +1165,19 @@ impl Config {
                     model.account
                 ));
             }
-            if model.context_window == 0 {
+            if let Some(endpoint_id) = model.endpoint.as_deref() {
+                match self.provider_endpoints.get(endpoint_id) {
+                    None => diags.push(format!(
+                        "model `{id}` references unknown endpoint `{endpoint_id}`"
+                    )),
+                    Some(endpoint) if endpoint.account != model.account => diags.push(format!(
+                        "model `{id}` endpoint `{endpoint_id}` belongs to account `{}`",
+                        endpoint.account
+                    )),
+                    Some(_) => {}
+                }
+            }
+            if model.context_window == Some(0) {
                 diags.push(format!("model `{id}` has context_window = 0"));
             }
             if model.max_tokens == Some(0) {
@@ -1248,25 +1315,35 @@ impl Config {
                 model.account
             )
         })?;
+        let endpoint = self.resolve_model_endpoint(model, account)?;
         let preset = provider_preset::preset_or_compatible(&account.provider);
-        let base_url = account
-            .base_url
-            .clone()
-            .or_else(|| preset.default_base_url.map(str::to_string));
-        let api_key = resolve_account_api_key(account, preset);
-        Ok(ResolvedModelConfig {
+        let descriptor = crate::config::provider_catalog::provider(&account.provider);
+        let api_key = resolve_account_api_key_with_metadata(
+            account,
+            descriptor
+                .and_then(|descriptor| descriptor.api_key_env)
+                .or(preset.api_key_env),
+            descriptor
+                .map(|descriptor| descriptor.default_protocol)
+                .unwrap_or(preset.provider_type),
+        );
+        let mut resolved = ResolvedModelConfig {
             selection_id,
             account_id: model.account.clone(),
+            endpoint_id: endpoint.id,
             provider_id: account.provider.clone(),
-            provider_type: preset.provider_type.wire().to_string(),
-            base_url,
+            provider_type: endpoint.protocol.clone(),
+            base_url: endpoint.base_url,
             api_key,
             model: model.model.clone(),
-            context_window: model.context_window,
+            context_window: model
+                .context_window
+                .unwrap_or_else(|| default_context_window_for(&endpoint.protocol)),
+            context_window_override: model.context_window,
             max_tokens: model.max_tokens,
             system_prompt: model.system_prompt.clone(),
-            user_agent: account.user_agent.clone(),
-            skip_tls_verify: account.skip_tls_verify,
+            user_agent: endpoint.user_agent,
+            skip_tls_verify: endpoint.skip_tls_verify,
             thinking_type: model.thinking_type.clone(),
             thinking_keep: model.thinking_keep.clone(),
             reasoning_history: model.reasoning_history.clone(),
@@ -1278,8 +1355,163 @@ impl Config {
             pricing: model.pricing,
             supports_vision: model.supports_vision,
             reasoning_model: model.reasoning_model,
-            compat: account.compat.merged_with(&model.compat),
+            compat: account
+                .compat
+                .merged_with(&endpoint.compat)
+                .merged_with(&model.compat),
+        };
+        // Legacy selections keep their original wire alias at the runtime
+        // boundary. New-schema endpoint protocols remain canonical.
+        if !self.models.contains_key(&resolved.selection_id) {
+            if let Some(legacy) = self.providers.get(&resolved.selection_id) {
+                resolved.provider_type = legacy.provider_type.clone();
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Resolve the concrete endpoint for a model. Explicit endpoints must belong
+    /// to the same account; otherwise the account's compatibility default
+    /// (`protocol` + `base_url`) is used.
+    pub fn resolve_model_endpoint(
+        &self,
+        model: &ModelProfileConfig,
+        account: &ProviderAccountConfig,
+    ) -> Result<ResolvedEndpoint> {
+        let selected_endpoint = model
+            .endpoint
+            .as_deref()
+            .or(account.default_endpoint.as_deref());
+        if let Some(endpoint_id) = selected_endpoint {
+            let endpoint = self.provider_endpoints.get(endpoint_id).ok_or_else(|| {
+                anyhow::anyhow!("model references unknown endpoint `{endpoint_id}`")
+            })?;
+            if endpoint.account != model.account {
+                anyhow::bail!(
+                    "endpoint `{endpoint_id}` belongs to account `{}`, not `{}`",
+                    endpoint.account,
+                    model.account
+                );
+            }
+            let protocol = provider_preset::canonical_protocol_for_persistence(&endpoint.protocol);
+            return Ok(ResolvedEndpoint {
+                id: Some(endpoint_id.to_string()),
+                protocol,
+                base_url: Some(endpoint.base_url.clone()),
+                user_agent: endpoint
+                    .user_agent
+                    .clone()
+                    .or_else(|| account.user_agent.clone()),
+                skip_tls_verify: endpoint.skip_tls_verify || account.skip_tls_verify,
+                compat: account.compat.merged_with(&endpoint.compat),
+            });
+        }
+
+        let preset = provider_preset::preset_or_compatible(&account.provider);
+        let descriptor = crate::config::provider_catalog::provider(&account.provider);
+        let default_protocol = descriptor
+            .map(|descriptor| descriptor.default_protocol)
+            .unwrap_or(preset.provider_type);
+        let protocol = account
+            .protocol
+            .clone()
+            .unwrap_or_else(|| default_protocol.config_protocol().to_string());
+        let protocol = provider_preset::canonical_protocol_for_persistence(&protocol);
+        let base_url = account.base_url.clone().or_else(|| {
+            descriptor
+                .and_then(|descriptor| descriptor.default_base_url)
+                .or(preset.default_base_url)
+                .map(str::to_string)
+        });
+        Ok(ResolvedEndpoint {
+            id: None,
+            protocol,
+            base_url,
+            user_agent: account.user_agent.clone(),
+            skip_tls_verify: account.skip_tls_verify,
+            compat: account.compat.clone(),
         })
+    }
+
+    /// Resolve an account credential using its registered provider metadata,
+    /// environment fallback, and legacy preset compatibility.
+    pub fn resolve_account_api_key(&self, account_id: &str) -> Option<String> {
+        let accounts = self.logical_accounts();
+        let account = accounts.get(account_id)?;
+        let preset = provider_preset::preset_or_compatible(&account.provider);
+        let descriptor = crate::config::provider_catalog::provider(&account.provider);
+        resolve_account_api_key_with_metadata(
+            account,
+            descriptor
+                .and_then(|descriptor| descriptor.api_key_env)
+                .or(preset.api_key_env),
+            descriptor
+                .map(|descriptor| descriptor.default_protocol)
+                .unwrap_or(preset.provider_type),
+        )
+    }
+
+    /// Resolve one account endpoint by id. `None` selects the account's
+    /// compatibility default endpoint.
+    pub fn resolve_account_endpoint(
+        &self,
+        account_id: &str,
+        endpoint_id: Option<&str>,
+    ) -> Result<ResolvedEndpoint> {
+        let account = self
+            .logical_accounts()
+            .get(account_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("provider account `{account_id}` not found"))?;
+        if let Some(endpoint_id) = endpoint_id {
+            let endpoint = self
+                .provider_endpoints
+                .get(endpoint_id)
+                .ok_or_else(|| anyhow::anyhow!("provider endpoint `{endpoint_id}` not found"))?;
+            if endpoint.account != account_id {
+                anyhow::bail!(
+                    "endpoint `{endpoint_id}` belongs to account `{}`, not `{account_id}`",
+                    endpoint.account
+                );
+            }
+            let protocol = provider_preset::canonical_protocol_for_persistence(&endpoint.protocol);
+            Ok(ResolvedEndpoint {
+                id: Some(endpoint_id.to_string()),
+                protocol,
+                base_url: Some(endpoint.base_url.clone()),
+                user_agent: endpoint
+                    .user_agent
+                    .clone()
+                    .or_else(|| account.user_agent.clone()),
+                skip_tls_verify: endpoint.skip_tls_verify || account.skip_tls_verify,
+                compat: account.compat.merged_with(&endpoint.compat),
+            })
+        } else {
+            self.resolve_model_endpoint(
+                &ModelProfileConfig {
+                    account: account_id.to_string(),
+                    endpoint: None,
+                    model: String::new(),
+                    display_name: None,
+                    system_prompt: None,
+                    context_window: Some(128_000),
+                    max_tokens: None,
+                    capable_model: None,
+                    thinking_type: None,
+                    thinking_keep: None,
+                    reasoning_history: None,
+                    reasoning_effort: None,
+                    reasoning_levels: None,
+                    thinking_enabled: None,
+                    thinking_budget: None,
+                    supports_vision: None,
+                    reasoning_model: None,
+                    compat: Default::default(),
+                    pricing: None,
+                },
+                &account,
+            )
+        }
     }
 
     /// A legacy-shaped [`ProviderConfig`] view of any selection id — a legacy
@@ -1362,8 +1594,39 @@ impl Config {
         id: &str,
         f: impl FnOnce(&mut usize, &mut Option<String>),
     ) -> bool {
+        let model_account = self.models.get(id).map(|model| model.account.clone());
+        let model_endpoint = self.models.get(id).and_then(|model| model.endpoint.clone());
+        let account = self
+            .logical_accounts()
+            .get(model_account.as_deref().unwrap_or(id))
+            .cloned();
         if let Some(m) = self.models.get_mut(id) {
-            f(&mut m.context_window, &mut m.reasoning_history);
+            let protocol = model_endpoint
+                .as_deref()
+                .and_then(|endpoint_id| self.provider_endpoints.get(endpoint_id))
+                .map(|endpoint| endpoint.protocol.as_str())
+                .or_else(|| {
+                    account
+                        .as_ref()
+                        .and_then(|account| account.protocol.as_deref())
+                })
+                .or_else(|| {
+                    account
+                        .as_ref()
+                        .and_then(|account| account.default_endpoint.as_deref())
+                        .and_then(|endpoint_id| self.provider_endpoints.get(endpoint_id))
+                        .map(|endpoint| endpoint.protocol.as_str())
+                })
+                .unwrap_or("chat-completions");
+            let mut effective = m
+                .context_window
+                .unwrap_or_else(|| default_context_window_for(protocol));
+            let previous_effective = effective;
+            let previous_override = m.context_window;
+            f(&mut effective, &mut m.reasoning_history);
+            if effective != previous_effective && previous_override != Some(effective) {
+                m.context_window = Some(effective);
+            }
             true
         } else if let Some(p) = self.providers.get_mut(id) {
             f(&mut p.context_window, &mut p.reasoning_history);
@@ -1384,6 +1647,52 @@ impl Config {
                     .providers
                     .keys()
                     .any(|k| exclude != Some(k.as_str()) && k.eq_ignore_ascii_case(candidate))
+        })
+    }
+
+    /// Update an account's default protocol and synchronize its named default
+    /// endpoint. Models pinned to other endpoints remain untouched.
+    pub fn set_account_default_protocol(&mut self, account_id: &str, protocol: &str) -> bool {
+        let Some(account) = self.provider_accounts.get_mut(account_id) else {
+            return false;
+        };
+        let protocol = provider_preset::canonical_protocol_for_persistence(protocol);
+        account.protocol = Some(protocol.clone());
+        if let Some(endpoint_id) = account.default_endpoint.clone() {
+            if let Some(endpoint) = self.provider_endpoints.get_mut(&endpoint_id) {
+                endpoint.protocol = protocol;
+            }
+        }
+        true
+    }
+
+    /// Update an account's compatibility base URL and synchronize its named
+    /// default endpoint when one exists.
+    pub fn set_account_default_base_url(
+        &mut self,
+        account_id: &str,
+        base_url: Option<String>,
+    ) -> bool {
+        let Some(account) = self.provider_accounts.get_mut(account_id) else {
+            return false;
+        };
+        account.base_url = base_url.clone();
+        if let Some(endpoint_id) = account.default_endpoint.clone() {
+            if let Some(endpoint) = self.provider_endpoints.get_mut(&endpoint_id) {
+                if let Some(base_url) = base_url {
+                    endpoint.base_url = base_url;
+                }
+            }
+        }
+        true
+    }
+
+    /// Derive a globally unique endpoint id without rewriting existing ids.
+    pub fn unique_endpoint_id(&self, base: &str, exclude: Option<&str>) -> String {
+        first_available_with_suffix(base, |candidate| {
+            self.provider_endpoints
+                .keys()
+                .any(|key| exclude != Some(key.as_str()) && key.eq_ignore_ascii_case(candidate))
         })
     }
 
@@ -1475,9 +1784,10 @@ pub struct ReasoningFieldsMut<'a> {
 /// bare env-var name resolves, anything else is a literal; otherwise fall back
 /// to the preset's declared env var, then the wire-type env var, then
 /// `JEIKCODE_API_KEY`.
-fn resolve_account_api_key(
+fn resolve_account_api_key_with_metadata(
     account: &ProviderAccountConfig,
-    preset: &provider_preset::ProviderPreset,
+    api_key_env: Option<&str>,
+    provider_type: provider_preset::ProviderType,
 ) -> Option<String> {
     if let Some(raw) = account.api_key.as_deref() {
         let trimmed = raw.trim();
@@ -1496,14 +1806,14 @@ fn resolve_account_api_key(
             }
         }
     }
-    let wire_env = match preset.provider_type {
+    let wire_env = match provider_type {
         provider_preset::ProviderType::Anthropic => "ANTHROPIC_API_KEY",
         provider_preset::ProviderType::Gemini => "GEMINI_API_KEY",
         provider_preset::ProviderType::OpenAi | provider_preset::ProviderType::Responses => {
             "OPENAI_API_KEY"
         }
     };
-    for env in [preset.api_key_env, Some(wire_env), Some("JEIKCODE_API_KEY")]
+    for env in [api_key_env, Some(wire_env), Some("JEIKCODE_API_KEY")]
         .into_iter()
         .flatten()
     {
@@ -1562,6 +1872,8 @@ mod codingplan_prefix_tests {
 fn project_legacy_account(p: &ProviderConfig) -> ProviderAccountConfig {
     ProviderAccountConfig {
         provider: legacy_provider_to_preset_id(&p.provider_type).to_string(),
+        protocol: None,
+        default_endpoint: None,
         display_name: None,
         api_key: p.api_key.clone(),
         base_url: p.base_url.clone(),
@@ -1580,10 +1892,11 @@ fn project_legacy_account(p: &ProviderConfig) -> ProviderAccountConfig {
 fn project_legacy_model(account_id: &str, p: &ProviderConfig) -> ModelProfileConfig {
     ModelProfileConfig {
         account: account_id.to_string(),
+        endpoint: None,
         model: p.model.clone(),
         display_name: None,
         system_prompt: p.system_prompt.clone(),
-        context_window: p.context_window,
+        context_window: Some(p.context_window),
         max_tokens: p.max_tokens,
         capable_model: p.capable_model,
         thinking_type: p.thinking_type.clone(),
@@ -1984,6 +2297,9 @@ impl Config {
             .map(|(k, _)| k.clone())
             .collect();
         persistent.provider_accounts.retain(|_, a| !a.ephemeral);
+        persistent
+            .provider_endpoints
+            .retain(|_, endpoint| !ephemeral_accounts.contains(&endpoint.account));
         persistent
             .models
             .retain(|_, m| !ephemeral_accounts.contains(&m.account));
@@ -2612,6 +2928,7 @@ model = "missing-type"
             default_workdir: None,
             providers: HashMap::new(),
             provider_accounts: HashMap::new(),
+            provider_endpoints: HashMap::new(),
             models: HashMap::new(),
             default_model: None,
             network: NetworkConfig::default(),
@@ -3236,7 +3553,7 @@ capable_model = 5
         assert_eq!(reparsed.models.len(), 2);
         assert_eq!(
             reparsed.models["aliyun-default/qwen3-max"].context_window,
-            131072
+            Some(131072)
         );
     }
 
@@ -3247,6 +3564,7 @@ capable_model = 5
             "oauth-live".into(),
             provider::ProviderAccountConfig {
                 provider: "openai".into(),
+                protocol: None,
                 display_name: None,
                 api_key: Some("sk-runtime-only".into()),
                 base_url: None,
@@ -3255,16 +3573,18 @@ capable_model = 5
                 enterprise_url: None,
                 compat: Default::default(),
                 ephemeral: true,
+                ..Default::default()
             },
         );
         cfg.models.insert(
             "oauth-live/gpt".into(),
             provider::ModelProfileConfig {
                 account: "oauth-live".into(),
+                endpoint: None,
                 model: "gpt-x".into(),
                 display_name: None,
                 system_prompt: None,
-                context_window: 128_000,
+                context_window: Some(128_000),
                 max_tokens: None,
                 capable_model: None,
                 thinking_type: None,
@@ -3300,6 +3620,7 @@ capable_model = 5
             "corp".into(),
             provider::ProviderAccountConfig {
                 provider: "openai-compatible".into(), // no default endpoint…
+                protocol: None,
                 display_name: None,
                 api_key: None,
                 base_url: None, // …and none supplied → error
@@ -3308,16 +3629,18 @@ capable_model = 5
                 enterprise_url: None,
                 compat: Default::default(),
                 ephemeral: false,
+                ..Default::default()
             },
         );
         cfg.models.insert(
             "corp/bad".into(),
             provider::ModelProfileConfig {
                 account: "does-not-exist".into(), // dangling reference → error
-                model: "".into(),                 // empty model → error
+                endpoint: None,
+                model: "".into(), // empty model → error
                 display_name: None,
                 system_prompt: None,
-                context_window: 0, // zero window → error
+                context_window: Some(0), // zero window → error
                 max_tokens: None,
                 capable_model: None,
                 thinking_type: None,
@@ -3386,6 +3709,64 @@ capable_model = 3
 "#;
 
     #[test]
+    fn one_account_resolves_multiple_protocol_endpoints_and_sparse_window() {
+        let cfg: Config = toml::from_str(
+            r#"
+default_model = "acc/chat"
+
+[provider_accounts.acc]
+provider = "custom"
+api_key = "sk-shared"
+default_endpoint = "acc-chat"
+
+[provider_endpoints.acc-chat]
+account = "acc"
+protocol = "chat-completions"
+base_url = "https://gateway.example/v1"
+
+[provider_endpoints.acc-responses]
+account = "acc"
+protocol = "responses"
+base_url = "https://gateway.example/v1"
+
+[models."acc/chat"]
+account = "acc"
+model = "deepseek-chat"
+
+[models."acc/reason"]
+account = "acc"
+endpoint = "acc-responses"
+model = "deepseek-reasoner"
+context_window = 64000
+"#,
+        )
+        .unwrap();
+        assert!(cfg.validate_provider_accounts_and_models().is_empty());
+        let chat = cfg.resolve_model(Some("acc/chat")).unwrap();
+        assert_eq!(chat.provider_type, "chat-completions");
+        assert_eq!(chat.endpoint_id.as_deref(), Some("acc-chat"));
+        assert_eq!(chat.context_window_override, None);
+        assert_eq!(chat.api_key.as_deref(), Some("sk-shared"));
+        let reason = cfg.resolve_model(Some("acc/reason")).unwrap();
+        assert_eq!(reason.provider_type, "responses");
+        assert_eq!(reason.endpoint_id.as_deref(), Some("acc-responses"));
+        assert_eq!(reason.context_window, 64000);
+        assert_eq!(reason.context_window_override, Some(64000));
+        let rendered = cfg.serialize_for_disk(None).unwrap();
+        let chat_section = rendered
+            .split("[models.\"acc/chat\"]")
+            .nth(1)
+            .unwrap()
+            .split("[models.")
+            .next()
+            .unwrap();
+        assert!(
+            !chat_section.contains("context_window"),
+            "sparse model window was persisted"
+        );
+    }
+
+    #[test]
     fn legacy_provider_projects_to_synthetic_account_and_model() {
         let cfg: Config = toml::from_str(LEGACY).unwrap();
         let accounts = cfg.logical_accounts();
@@ -3398,7 +3779,7 @@ capable_model = 3
         let m = models.get("MyDeepSeek").expect("synthetic model");
         assert_eq!(m.account, "MyDeepSeek");
         assert_eq!(m.model, "deepseek-chat");
-        assert_eq!(m.context_window, 128000);
+        assert_eq!(m.context_window, Some(128000));
         assert_eq!(m.capable_model, Some(3));
 
         assert_eq!(
@@ -3481,6 +3862,7 @@ context_window = 131072
                 enterprise_url: None,
                 compat: Default::default(),
                 ephemeral: false,
+                ..Default::default()
             },
         );
         assert!(legacy2.upgrade_legacy_provider("MyDeepSeek").is_err());

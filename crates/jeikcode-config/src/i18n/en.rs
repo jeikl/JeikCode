@@ -240,6 +240,16 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelTabModels => "Models".into(),
         Msg::ProviderPanelEmptyAccounts =>
             "(No providers yet — press Ctrl+A to add one)".into(),
+        Msg::ProviderPanelTabEndpoints => "Endpoints".into(),
+        Msg::ProviderPanelAddEndpointRow => "+ Add endpoint".into(),
+        Msg::ProviderPanelEndpointsHint => "Filter · ↑↓ select · ↵ set default · Ctrl+A add · Ctrl+E edit · Ctrl+Dx2 delete · Tab switch · Esc close".into(),
+        Msg::ProviderPanelFilteredEndpointsHint { account } =>
+            format!("[{account}] · ↑↓ select · ↵ set default · Ctrl+A add · Ctrl+E edit · Ctrl+Dx2 delete · Tab all · Esc close").into(),
+        Msg::ProviderPanelAddEndpointTitle => "[Add endpoint]".into(),
+        Msg::ProviderPanelEditEndpointTitle { id } =>
+            format!("[Edit endpoint {id}]").into(),
+        Msg::ProviderPanelEndpointFormHint => "Tab/↵ next (↵ on last saves) · ←→ switch account/protocol · Esc back".into(),
+        Msg::ProviderPanelEndpointSaved => "Endpoint saved.".into(),
         Msg::ProviderPanelNoMatchingAccounts => "(No matching providers)".into(),
         Msg::ProviderPanelEmptyModels =>
             "(No models yet — press Ctrl+A to add one; fetches upstream /models)".into(),
@@ -266,7 +276,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelAddModelTitle => "[Add model]".into(),
         Msg::ProviderPanelEditModelTitle => "[Edit model]".into(),
         Msg::ProviderPanelFieldVendor => "Provider".into(),
+        Msg::ProviderPanelFieldProvider => "Provider".into(),
         Msg::ProviderPanelFieldAccount => "Account".into(),
+        Msg::ProviderPanelFieldEndpoint => "Endpoint".into(),
         Msg::ProviderPanelFieldName => "Name".into(),
         Msg::ProviderPanelFieldProtocol => "Protocol".into(),
         Msg::ProviderPanelRequired => "(required)".into(),

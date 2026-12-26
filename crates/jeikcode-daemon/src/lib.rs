@@ -170,6 +170,8 @@ pub(crate) struct ConfigResponse {
     pub providers: Vec<ProviderInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<AccountInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<EndpointInfo>,
     /// Global UI language. `"en"` when the user has not chosen one.
     pub language: String,
     /// Whether to display the GitHub repository logo in the UI.
@@ -182,8 +184,14 @@ pub(crate) struct ConfigResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AccountInfo {
     pub id: String,
+    /// Provider definition id, independent from the wire protocol.
+    pub provider: String,
     #[serde(rename = "type")]
     pub provider_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_endpoint: Option<String>,
     pub base_url: Option<String>,
     pub has_api_key: bool,
     pub skip_tls_verify: bool,
@@ -191,6 +199,16 @@ pub(crate) struct AccountInfo {
     pub last_used_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+}
+
+/// Sanitized endpoint view (no credentials).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct EndpointInfo {
+    pub id: String,
+    pub account: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub display_name: Option<String>,
 }
 
 /// Sanitized provider view (no api_key).
@@ -205,6 +223,8 @@ pub(crate) struct ProviderInfo {
     pub requires_login: bool,
     pub is_default: bool,
     pub context_window: usize,
+    #[serde(default)]
+    pub context_window_override: Option<usize>,
     pub max_tokens: Option<usize>,
     pub thinking_enabled: Option<bool>,
     pub thinking_budget: Option<u32>,
@@ -222,6 +242,10 @@ pub(crate) struct ProviderInfo {
     pub reasoning_model: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34481,6 +34505,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             get(api_config::get_context_settings).post(api_config::post_context_settings),
         )
         // Provider API (P0)
+        .route("/provider-catalog", get(api_provider::get_provider_catalog))
+        .route("/provider-setup", post(api_provider::setup_provider))
         .route(
             "/providers",
             get(api_provider::get_providers).post(api_provider::create_provider),
@@ -34504,6 +34530,15 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/providers/:name/thinking",
             patch(api_provider::patch_thinking),
+        )
+        .route(
+            "/provider-endpoints",
+            get(api_provider::get_provider_endpoints).post(api_provider::create_provider_endpoint),
+        )
+        .route(
+            "/provider-endpoints/:id",
+            axum::routing::put(api_provider::update_provider_endpoint)
+                .delete(api_provider::delete_provider_endpoint),
         )
         .route(
             "/provider-accounts",

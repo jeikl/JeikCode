@@ -236,6 +236,16 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelTabModels => "模型".into(),
         Msg::ProviderPanelEmptyAccounts =>
             "（尚无 Provider — 按 Ctrl+A 添加）".into(),
+        Msg::ProviderPanelTabEndpoints => "端点".into(),
+        Msg::ProviderPanelAddEndpointRow => "+ 添加端点".into(),
+        Msg::ProviderPanelEndpointsHint => "筛选 · ↑↓选择 · ↵设为默认 · Ctrl+A添加 · Ctrl+E编辑 · Ctrl+Dx2删除 · Tab切换 · Esc关闭".into(),
+        Msg::ProviderPanelFilteredEndpointsHint { account } =>
+            format!("〔{account}〕· ↑↓选择 · ↵设为默认 · Ctrl+A添加 · Ctrl+E编辑 · Ctrl+Dx2删除 · Tab全部 · Esc关闭").into(),
+        Msg::ProviderPanelAddEndpointTitle => "【添加端点】".into(),
+        Msg::ProviderPanelEditEndpointTitle { id } =>
+            format!("【编辑端点 {id}】").into(),
+        Msg::ProviderPanelEndpointFormHint => "Tab/↵ 下一项（末项 ↵ 保存）· ←→ 切账号/协议 · Esc 返回".into(),
+        Msg::ProviderPanelEndpointSaved => "端点已保存。".into(),
         Msg::ProviderPanelNoMatchingAccounts => "（无匹配的 Provider）".into(),
         Msg::ProviderPanelEmptyModels =>
             "（尚无模型 — 按 Ctrl+A 添加，将拉取上游 /models）".into(),
@@ -261,7 +271,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelAddModelTitle => "【添加模型】".into(),
         Msg::ProviderPanelEditModelTitle => "【编辑模型】".into(),
         Msg::ProviderPanelFieldVendor => "厂商".into(),
+        Msg::ProviderPanelFieldProvider => "提供商".into(),
         Msg::ProviderPanelFieldAccount => "账号".into(),
+        Msg::ProviderPanelFieldEndpoint => "端点".into(),
         Msg::ProviderPanelFieldName => "名称".into(),
         Msg::ProviderPanelFieldProtocol => "协议".into(),
         Msg::ProviderPanelRequired => "(必填)".into(),

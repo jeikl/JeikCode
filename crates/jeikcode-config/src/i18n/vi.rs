@@ -234,6 +234,16 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelTabModels => "Mô hình".into(),
         Msg::ProviderPanelEmptyAccounts =>
             "(Chưa có nhà cung cấp — nhấn Ctrl+A để thêm)".into(),
+        Msg::ProviderPanelTabEndpoints => "Điểm cuối".into(),
+        Msg::ProviderPanelAddEndpointRow => "+ Thêm điểm cuối".into(),
+        Msg::ProviderPanelEndpointsHint => "Lọc · ↑↓ chọn · ↵ đặt mặc định · Ctrl+A thêm · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab chuyển · Esc đóng".into(),
+        Msg::ProviderPanelFilteredEndpointsHint { account } =>
+            format!("[{account}] · ↑↓ chọn · ↵ đặt mặc định · Ctrl+A thêm · Ctrl+E sửa · Ctrl+Dx2 xóa · Tab tất cả · Esc đóng").into(),
+        Msg::ProviderPanelAddEndpointTitle => "[Thêm điểm cuối]".into(),
+        Msg::ProviderPanelEditEndpointTitle { id } =>
+            format!("[Sửa điểm cuối {id}]").into(),
+        Msg::ProviderPanelEndpointFormHint => "Tab/↵ mục tiếp (↵ ở mục cuối để lưu) · ←→ đổi tài khoản/giao thức · Esc quay lại".into(),
+        Msg::ProviderPanelEndpointSaved => "Đã lưu điểm cuối.".into(),
         Msg::ProviderPanelNoMatchingAccounts => "(Không có nhà cung cấp phù hợp)".into(),
         Msg::ProviderPanelEmptyModels =>
             "(Chưa có mô hình — nhấn Ctrl+A để thêm; lấy danh sách /models từ nhà cung cấp)".into(),
@@ -260,7 +270,9 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelAddModelTitle => "[Thêm mô hình]".into(),
         Msg::ProviderPanelEditModelTitle => "[Sửa mô hình]".into(),
         Msg::ProviderPanelFieldVendor => "Nhà cung cấp".into(),
+        Msg::ProviderPanelFieldProvider => "Nhà cung cấp".into(),
         Msg::ProviderPanelFieldAccount => "Tài khoản".into(),
+        Msg::ProviderPanelFieldEndpoint => "Điểm cuối".into(),
         Msg::ProviderPanelFieldName => "Tên".into(),
         Msg::ProviderPanelFieldProtocol => "Giao thức".into(),
         Msg::ProviderPanelRequired => "(bắt buộc)".into(),

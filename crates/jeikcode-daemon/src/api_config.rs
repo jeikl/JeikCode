@@ -48,13 +48,21 @@ pub(crate) fn catalog_providers_and_accounts(
         .keys()
         .filter_map(|id| {
             config.provider_config_for_selection(id).map(|p| {
-                model_provider_info_from_catalog(
+                let mut info = model_provider_info_from_catalog(
                     &logical_models,
                     &activity,
                     id,
                     &p,
                     &default_selection,
-                )
+                );
+                if let Some(account_id) = &info.account {
+                    info.provider_id = config_account_provider_id(config, account_id);
+                }
+                if let Some(model) = config.models.get(id) {
+                    info.endpoint = model.endpoint.clone();
+                    info.context_window_override = model.context_window;
+                }
+                info
             })
         })
         .collect();
@@ -90,7 +98,10 @@ pub(crate) fn catalog_providers_and_accounts(
                 has_default,
                 crate::AccountInfo {
                     id: id.clone(),
-                    provider_type: a.provider.clone(),
+                    provider: a.provider.clone(),
+                    provider_type: a.protocol.clone().unwrap_or_else(|| a.provider.clone()),
+                    protocol: a.protocol.clone(),
+                    default_endpoint: a.default_endpoint.clone(),
                     base_url: a.base_url.clone(),
                     has_api_key: a.api_key.as_ref().is_some_and(|k| !k.is_empty()),
                     skip_tls_verify: a.skip_tls_verify,
@@ -127,7 +138,16 @@ pub(crate) fn model_provider_info(
 ) -> ProviderInfo {
     let logical_models = config.logical_models();
     let activity = crate::provider_activity::snapshot();
-    model_provider_info_from_catalog(&logical_models, &activity, id, p, default_provider)
+    let mut info =
+        model_provider_info_from_catalog(&logical_models, &activity, id, p, default_provider);
+    if let Some(account_id) = &info.account {
+        info.provider_id = config_account_provider_id(config, account_id);
+    }
+    if let Some(model) = config.models.get(id) {
+        info.endpoint = model.endpoint.clone();
+        info.context_window_override = model.context_window;
+    }
+    info
 }
 
 fn model_provider_info_from_catalog(
@@ -143,6 +163,7 @@ fn model_provider_info_from_catalog(
     let mut info = provider_info(id, p, default_provider);
     if let Some(m) = logical_models.get(id) {
         info.account = Some(m.account.clone());
+        info.endpoint = m.endpoint.clone();
         info.display_name = m.display_name.clone();
     }
     let (last_used_at, created_at) = crate::provider_activity::model_times(activity, id);
@@ -151,8 +172,26 @@ fn model_provider_info_from_catalog(
     info
 }
 
+fn config_account_provider_id(config: &Config, account_id: &str) -> Option<String> {
+    config
+        .logical_accounts()
+        .get(account_id)
+        .map(|account| account.provider.clone())
+}
+
 pub(crate) fn config_response(config: &Config) -> ConfigResponse {
     let (default_selection, providers, accounts) = catalog_providers_and_accounts(config);
+    let endpoints = config
+        .provider_endpoints
+        .iter()
+        .map(|(id, endpoint)| crate::EndpointInfo {
+            id: id.clone(),
+            account: endpoint.account.clone(),
+            protocol: endpoint.protocol.clone(),
+            base_url: endpoint.base_url.clone(),
+            display_name: endpoint.display_name.clone(),
+        })
+        .collect();
 
     let language = config
         .language
@@ -169,6 +208,7 @@ pub(crate) fn config_response(config: &Config) -> ConfigResponse {
             .map(|s| jeikcode_capabilities::pathnorm::strip_verbatim(s).into_owned()),
         providers,
         accounts,
+        endpoints,
         language,
         github_logo: config.github_logo && !update_dead,
         update_dead,
@@ -194,6 +234,7 @@ pub(crate) fn provider_info(
             .is_some_and(jeikcode_auth::gateway_crypto::is_jeikcode_gateway),
         is_default: name == default_provider,
         context_window: p.context_window,
+        context_window_override: Some(p.context_window),
         max_tokens: p.max_tokens,
         thinking_enabled: p.thinking_enabled,
         thinking_budget: p.thinking_budget,
@@ -208,6 +249,8 @@ pub(crate) fn provider_info(
         supports_vision: p.supports_vision,
         reasoning_model: p.reasoning_model,
         account: None,
+        provider_id: None,
+        endpoint: None,
         display_name: None,
         last_used_at: None,
         created_at: None,

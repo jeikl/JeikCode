@@ -466,6 +466,9 @@ function getCacheTtlMs(input: RequestInfo | URL): number {
 const CONFIG_MUTATION_PREFIXES = [
   '/providers',
   '/provider-accounts',
+  '/provider-catalog',
+  '/provider-setup',
+  '/provider-endpoints',
   '/config',
   '/api/config',
   '/chat/provider',
@@ -2552,12 +2555,91 @@ export async function forkSession(
 
 export interface AccountInfo {
   id: string;
+  provider?: string;
   type: string;
+  protocol?: string;
+  default_endpoint?: string;
   base_url?: string;
   has_api_key: boolean;
   skip_tls_verify?: boolean;
   last_used_at?: number | null;
   created_at?: number | null;
+}
+
+export interface EndpointInfo {
+  id: string;
+  account: string;
+  protocol: string;
+  base_url: string;
+  display_name?: string | null;
+}
+
+export interface ProviderDescriptor {
+  id: string;
+  display_name: string;
+  default_protocol: string;
+  default_base_url?: string | null;
+  auth_kind: string;
+  api_key_env?: string | null;
+  model_source: string;
+}
+
+export interface ProtocolDescriptor {
+  id: string;
+  display_name: string;
+  provider_type: string;
+}
+
+export interface ProviderCatalog {
+  providers: ProviderDescriptor[];
+  protocols: ProtocolDescriptor[];
+}
+
+export interface ProviderSetupAccount {
+  id: string;
+  provider?: string;
+  protocol?: string;
+  api_key?: string;
+  base_url?: string;
+}
+
+export interface ProviderSetupEndpoint {
+  id: string;
+  account: string;
+  protocol: string;
+  base_url: string;
+  display_name?: string;
+}
+
+export interface ProviderSetupModel {
+  name: string;
+  model: string;
+  endpoint?: string;
+  account?: string;
+  display_name?: string;
+  context_window?: number;
+  max_tokens?: number;
+  reasoning_effort?: string;
+  reasoning_history?: string;
+  reasoning_levels?: string[];
+  reasoning_model?: boolean;
+  supports_vision?: boolean;
+  thinking_enabled?: boolean;
+  thinking_budget?: number;
+}
+
+export interface ProviderSetupRequest {
+  account: ProviderSetupAccount;
+  endpoints?: ProviderSetupEndpoint[];
+  models?: ProviderSetupModel[];
+  set_default?: boolean;
+}
+
+export interface ProviderSetupResult {
+  account_id: string;
+  endpoint_ids: string[];
+  model_ids: string[];
+  default_model?: string;
 }
 
 export interface ProviderInfo {
@@ -2566,6 +2648,9 @@ export interface ProviderInfo {
   type: string;
   model: string;
   account?: string;
+  provider_id?: string;
+  endpoint?: string;
+  context_window_override?: number | null;
   base_url?: string;
   has_api_key: boolean;
   requires_login?: boolean;
@@ -2592,6 +2677,7 @@ export interface ConfigInfo {
   default_workdir?: string;
   providers: ProviderInfo[];
   accounts?: AccountInfo[];
+  endpoints?: EndpointInfo[];
   /** "en", "vi-VN", or "zh-CN". Missing on older servers. */
   language?: string;
   /** Whether to display the GitHub repository logo in the UI. Defaults to true. */
@@ -3987,6 +4073,7 @@ export interface CreateProviderBody {
   type: string; // chat-completions | responses | anthropic | gemini (plus legacy aliases)
   model: string;
   account?: string;
+  endpoint?: string;
   allow_duplicate?: boolean;
   api_key?: string;
   base_url?: string;
@@ -4013,6 +4100,74 @@ export async function createProvider(body: CreateProviderBody): Promise<Provider
   return r.json();
 }
 
+export async function getProviderCatalog(): Promise<ProviderCatalog> {
+  const r = await apiFetch('/provider-catalog', { headers: authHeaders() });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
+export async function setupProvider(body: ProviderSetupRequest): Promise<ProviderSetupResult> {
+  const r = await apiFetch('/provider-setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
+export async function getProviderEndpoints(): Promise<EndpointInfo[]> {
+  const r = await apiFetch('/provider-endpoints', { headers: authHeaders() });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  const data = await r.json();
+  return Array.isArray(data?.endpoints) ? data.endpoints as EndpointInfo[] : [];
+}
+
+export async function createProviderEndpoint(body: ProviderSetupEndpoint & { set_default?: boolean }): Promise<{ id: string }> {
+  const r = await apiFetch('/provider-endpoints', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
+}
+
+export async function updateProviderEndpoint(id: string, body: ProviderSetupEndpoint & { set_default?: boolean }): Promise<void> {
+  const r = await apiFetch(`/provider-endpoints/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+}
+
+export async function deleteProviderEndpoint(id: string): Promise<void> {
+  const r = await apiFetch(`/provider-endpoints/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+}
+
 export async function deleteProvider(name: string): Promise<void> {
   const r = await apiFetch(`/providers/${encodeURIComponent(name)}`, { method: 'DELETE', headers: authHeaders() });
   if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error((e as any).error || `HTTP ${r.status}`); }
@@ -4024,6 +4179,8 @@ export interface UpdateProviderBody {
   type?: string;
   model?: string;
   account?: string;
+  endpoint?: string | null;
+  clear_context_window?: boolean;
   api_key?: string;
   base_url?: string;
   context_window?: number;
@@ -4054,6 +4211,9 @@ export interface CreateOrUpdateAccountBody {
   id?: string;
   deduplicate?: boolean;
   type?: string;
+  provider?: string;
+  protocol?: string;
+  default_endpoint?: string;
   base_url?: string;
   api_key?: string;
   clear_api_key?: boolean;
@@ -4139,6 +4299,7 @@ export async function fetchUpstreamModels(body: {
   api_key?: string;
   /** 已有提供商账号：表单密钥为空时由服务端继承账号密钥。 */
   account?: string;
+  endpoint?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
 }): Promise<UpstreamModel[]> {
@@ -4163,6 +4324,7 @@ export async function fetchModelCapabilities(body: {
   protocol?: string;
   base_url?: string;
   account?: string;
+  endpoint?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
   model: string;
@@ -4192,6 +4354,7 @@ export async function probeUpstreamModel(body: {
   api_key?: string;
   /** 已有提供商账号：服务端继承其 key / base_url / 协议。 */
   account?: string;
+  endpoint?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
   model: string;

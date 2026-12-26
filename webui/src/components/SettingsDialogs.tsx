@@ -11,7 +11,13 @@ import {
   ConfigInfo,
   ProviderInfo,
   AccountInfo,
-  createAccount,
+  ProviderCatalog,
+  EndpointInfo,
+  getProviderCatalog,
+  setupProvider,
+  createProviderEndpoint,
+  updateProviderEndpoint,
+  deleteProviderEndpoint,
   createOrUpdateAccount,
   deleteAccount,
   createProvider,
@@ -37,10 +43,8 @@ import { loadSettingsUiState, patchSettingsUiState } from '../lib/settingsUiStat
 import { sortModelsByLabel, sortProviderGroupsByAccountId } from '../lib/modelSort';
 import { sortReasoningLevels, STANDARD_REASONING_LEVELS } from '../lib/reasoningLevels';
 import {
-  PROVIDER_TYPE_OPTIONS,
   normalizeGeminiBaseUrl,
   normalizeProviderType,
-  toPresetProviderId,
   protocolTag,
 } from '../lib/providerProtocol';
 
@@ -316,24 +320,58 @@ export function LanguageDialog({ onClose }: { onClose: () => void }) {
 /** 提供商账号编辑弹窗 */
 function AccountFormDialog({
   editing,
+  catalog,
+  endpoints = [],
   onClose,
   onSaved,
 }: {
   editing?: AccountInfo;
+  catalog: ProviderCatalog;
+  endpoints?: EndpointInfo[];
   onClose: () => void;
   onSaved: (accountId?: string) => void;
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
   const originalId = editing?.id ?? '';
+  const initialProvider = catalog.providers.find((entry) => entry.id === editing?.provider)
+    ?? catalog.providers.find((entry) => entry.id === 'custom')
+    ?? catalog.providers[0];
+  const initialProtocol = catalog.protocols.find((entry) => entry.id === editing?.protocol)
+    ?? catalog.protocols.find((entry) => entry.id === editing?.type)
+    ?? catalog.protocols.find((entry) => entry.id === initialProvider?.default_protocol)
+    ?? catalog.protocols[0];
   const [id, setId] = useState(editing?.id ?? '');
-  const [type, setType] = useState(normalizeProviderType(editing?.type));
-  const [baseUrl, setBaseUrl] = useState(editing?.base_url ?? '');
+  const [provider, setProvider] = useState(initialProvider?.id ?? 'custom');
+  const [type, setType] = useState(initialProtocol?.id ?? 'chat-completions');
+  const defaultEndpoint = editing?.default_endpoint
+    ? endpoints.find((endpoint) => endpoint.id === editing.default_endpoint)
+    : endpoints.find((endpoint) => endpoint.account === editing?.id);
+  const [baseUrl, setBaseUrl] = useState(
+    defaultEndpoint?.base_url ?? editing?.base_url ?? initialProvider?.default_base_url ?? '',
+  );
   const [apiKey, setApiKey] = useState('');
   const [skipTls, setSkipTls] = useState(Boolean(editing?.skip_tls_verify));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ctrlSaveActionRef = useRef<() => void>(() => {});
+  const providerOptions = useMemo<SelectOption<string>[]>(() => catalog.providers.map((entry) => ({
+    value: entry.id,
+    label: entry.id === 'custom' ? t('settings.customProvider') : entry.display_name,
+  })), [catalog.providers, t]);
+  const protocolOptions = useMemo<SelectOption<string>[]>(() => catalog.protocols.map((entry) => ({
+    value: entry.id,
+    label: entry.display_name,
+  })), [catalog.protocols]);
+
+  const handleProviderChange = (nextProvider: string) => {
+    setProvider(nextProvider);
+    const descriptor = catalog.providers.find((entry) => entry.id === nextProvider);
+    if (descriptor) {
+      setType(descriptor.default_protocol);
+      if (!isEdit) setBaseUrl(descriptor.default_base_url ?? '');
+    }
+  };
 
   const handleTypeChange = (nextType: string) => {
     setType(nextType);
@@ -365,22 +403,37 @@ function AccountFormDialog({
     setSaving(true);
     setError(null);
     try {
-      const payload = {
-        id: trimmedId,
-        type: toPresetProviderId(type),
-        base_url: resolvedBaseUrl || undefined,
-        clear_base_url: isEdit && !resolvedBaseUrl,
-        api_key: apiKey.trim() || undefined,
-        skip_tls_verify: skipTls,
-      };
       if (isEdit) {
-        // 编辑时 path 用原 id；body.id 可换成新名以触发服务端重命名（重名自动加 `-2`）。
-        const saved = await createOrUpdateAccount(originalId, { ...payload, deduplicate: true });
+        const saved = await createOrUpdateAccount(originalId, {
+          id: trimmedId,
+          deduplicate: true,
+          provider: isEdit && editing?.provider && !catalog.providers.some((entry) => entry.id === editing.provider)
+            ? undefined
+            : provider,
+          protocol: type,
+          base_url: resolvedBaseUrl || undefined,
+          clear_base_url: !resolvedBaseUrl,
+          api_key: apiKey.trim() || undefined,
+          skip_tls_verify: skipTls,
+        });
         onSaved(saved?.id || trimmedId);
       } else {
-        // 新建统一走 POST，重名时由服务端自动生成 `-2`、`-3` 后缀，不覆盖已有账号。
-        const created = await createAccount(payload);
-        onSaved(created?.id || trimmedId);
+        const result = await setupProvider({
+          account: {
+            id: trimmedId,
+            provider,
+            protocol: type,
+            api_key: apiKey.trim() || undefined,
+            base_url: resolvedBaseUrl || undefined,
+          },
+          endpoints: resolvedBaseUrl ? [{
+            id: `${trimmedId}-default`,
+            account: trimmedId,
+            protocol: type,
+            base_url: resolvedBaseUrl,
+          }] : [],
+        });
+        onSaved(result.account_id);
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -446,9 +499,25 @@ function AccountFormDialog({
                   class="menu-input"
                   type="text"
                   aria-label={t('settings.accountName')}
-                  placeholder="openai / deepseek / gemini"
+                  placeholder={t('settings.accountNamePlaceholder')}
                   value={id}
                   onInput={(e) => setId((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.provider')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <Select
+                  portal
+                  ariaLabel={t('settings.provider')}
+                  value={provider}
+                  options={providerOptions}
+                  onChange={handleProviderChange}
+                  disabled={isEdit}
                 />
               </div>
             </div>
@@ -462,7 +531,7 @@ function AccountFormDialog({
                   portal
                   ariaLabel={t('settings.providerType')}
                   value={type}
-                  options={PROVIDER_TYPE_OPTIONS}
+                  options={protocolOptions}
                   onChange={handleTypeChange}
                 />
               </div>
@@ -513,6 +582,123 @@ function AccountFormDialog({
   );
 }
 
+function EndpointFormDialog({
+  editing,
+  defaultAccount,
+  accounts,
+  catalog,
+  onClose,
+  onSaved,
+}: {
+  editing?: EndpointInfo;
+  defaultAccount?: string;
+  accounts: AccountInfo[];
+  catalog: ProviderCatalog;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { t } = useSettings();
+  const [account, setAccount] = useState(editing?.account ?? defaultAccount ?? accounts[0]?.id ?? '');
+  const [protocol, setProtocol] = useState(
+    editing?.protocol ?? catalog.protocols[0]?.id ?? 'chat-completions',
+  );
+  const [baseUrl, setBaseUrl] = useState(editing?.base_url ?? '');
+  const [setDefault, setSetDefault] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const accountOptions = useMemo<SelectOption<string>[]>(() => accounts.map((entry) => ({
+    value: entry.id,
+    label: entry.id,
+  })), [accounts]);
+  const protocolOptions = useMemo<SelectOption<string>[]>(() => catalog.protocols.map((entry) => ({
+    value: entry.id,
+    label: entry.display_name,
+  })), [catalog.protocols]);
+
+  const handleSave = async () => {
+    if (!account || !baseUrl.trim()) {
+      setError(t('settings.allRequired'));
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const body = {
+        id: editing?.id ?? `${account}-endpoint`,
+        account,
+        protocol,
+        base_url: protocol === 'gemini' ? normalizeGeminiBaseUrl(baseUrl) : baseUrl.trim(),
+        set_default: setDefault || undefined,
+      };
+      if (editing) await updateProviderEndpoint(editing.id, body);
+      else await createProviderEndpoint(body);
+      onSaved();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <SettingsModal
+      title={editing ? t('settings.editEndpoint') : t('settings.addEndpoint')}
+      large
+      onClose={onClose}
+      footer={
+        <>
+          <button class="btn" type="button" onClick={onClose} disabled={saving}>{t('settings.close')}</button>
+          <button class="btn btn-primary" type="button" onClick={() => void handleSave()} disabled={saving || accounts.length === 0}>
+            {saving ? t('settings.saving') : t('settings.save')}
+          </button>
+        </>
+      }
+    >
+      <div class="provider-form">
+        <section class="provider-form-section">
+          <div class="ds-settings-list">
+            <div class="ds-setting-row">
+              <div class="ds-setting-info"><span class="ds-setting-title">{t('settings.accountSelect')}</span></div>
+              <div class="ds-setting-control">
+                <Select portal ariaLabel={t('settings.accountSelect')} value={account} options={accountOptions}
+                  onChange={setAccount} disabled={Boolean(editing)} />
+              </div>
+            </div>
+            <div class="ds-setting-row">
+              <div class="ds-setting-info"><span class="ds-setting-title">{t('settings.providerType')}</span></div>
+              <div class="ds-setting-control">
+                <Select portal ariaLabel={t('settings.providerType')} value={protocol} options={protocolOptions}
+                  onChange={(next) => {
+                    setProtocol(next);
+                    if (next === 'gemini') setBaseUrl((prev) => normalizeGeminiBaseUrl(prev));
+                  }} />
+              </div>
+            </div>
+            <div class="ds-setting-row">
+              <div class="ds-setting-info"><span class="ds-setting-title">{t('settings.baseUrl')}</span></div>
+              <div class="ds-setting-control">
+                <input class="menu-input" type="text" aria-label={t('settings.baseUrl')} value={baseUrl}
+                  onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)} />
+              </div>
+            </div>
+            <div class="ds-setting-row">
+              <div class="ds-setting-info"><span class="ds-setting-title">{t('settings.defaultEndpoint')}</span></div>
+              <div class="ds-setting-control">
+                <label class="ds-switch">
+                  <input type="checkbox" class="ds-switch-input" aria-label={t('settings.defaultEndpoint')}
+                    checked={setDefault} onChange={(e) => setSetDefault((e.target as HTMLInputElement).checked)} />
+                  <span class="ds-switch-track" aria-hidden="true"><span class="ds-switch-thumb" /></span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+        {error && <div class="modal-error">{error}</div>}
+      </div>
+    </SettingsModal>
+  );
+}
+
 function notifyConfigChange() {
   invalidateConfigCache();
   if (typeof window !== 'undefined') {
@@ -547,6 +733,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [config, setConfig] = useState<ConfigInfo | null>(() => peekConfigCache());
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloading, setReloading] = useState(false);
+  const [catalog, setCatalog] = useState<ProviderCatalog>({ providers: [], protocols: [] });
 
   // 折叠状态（按 accountId 控制，默认全部展开；持久化至 localStorage 跨打开记忆）
   const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>(
@@ -562,6 +749,9 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [editAccountTarget, setEditAccountTarget] = useState<AccountInfo | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [deleteAccountTarget, setDeleteAccountTarget] = useState<string | null>(null);
+  const [addEndpointAccount, setAddEndpointAccount] = useState<string | undefined>(undefined);
+  const [editEndpointTarget, setEditEndpointTarget] = useState<EndpointInfo | null>(null);
+  const [deleteEndpointTarget, setDeleteEndpointTarget] = useState<EndpointInfo | null>(null);
   const [visionRole, setVisionRole] = useState<string>('');
   const [evaluatorRole, setEvaluatorRole] = useState<string>('');
   const [roleSaving, setRoleSaving] = useState(false);
@@ -607,6 +797,9 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   useEffect(() => {
     void reload();
     loadAuxiliaryRoles();
+    getProviderCatalog()
+      .then((next) => setCatalog(next))
+      .catch((e: unknown) => setLoadError(e instanceof Error ? e.message : String(e)));
   }, []);
 
   // Another instance may change the model catalog / default selection. The
@@ -687,12 +880,21 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       {
         account: AccountInfo;
         models: ProviderInfo[];
+        endpoints: EndpointInfo[];
       }
     >();
 
+    const endpoints: EndpointInfo[] = Array.isArray(config.endpoints)
+      ? config.endpoints
+      : (Object.values(config.endpoints ?? {}) as EndpointInfo[]);
+
     // 先填入所有已知账号
     for (const acc of accounts) {
-      groupMap.set(acc.id, { account: acc, models: [] });
+      groupMap.set(acc.id, {
+        account: acc,
+        models: [],
+        endpoints: endpoints.filter((endpoint) => endpoint.account === acc.id),
+      });
     }
 
     // 归入模型
@@ -710,6 +912,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
             created_at: p.created_at,
           },
           models: [],
+          endpoints: [],
         });
       }
       groupMap.get(accId)!.models.push(p);
@@ -739,7 +942,13 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
         const accMatch =
           group.account.id.toLowerCase().includes(q) ||
           group.account.type.toLowerCase().includes(q) ||
-          (group.account.base_url && group.account.base_url.toLowerCase().includes(q));
+          (group.account.provider && group.account.provider.toLowerCase().includes(q)) ||
+          (group.account.base_url && group.account.base_url.toLowerCase().includes(q)) ||
+          group.endpoints.some((endpoint) =>
+            endpoint.id.toLowerCase().includes(q) ||
+            endpoint.protocol.toLowerCase().includes(q) ||
+            endpoint.base_url.toLowerCase().includes(q)
+          );
         const matchingModels = group.models.filter(
           (m) =>
             providerDisplayName(m).toLowerCase().includes(q) ||
@@ -901,7 +1110,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                 </div>
               )}
 
-              {filteredAccountGroups.map(({ account, models }) => {
+              {filteredAccountGroups.map(({ account, models, endpoints }) => {
                 const isCollapsed = Boolean(collapsedAccounts[account.id]);
                 const tag = protocolTag(account.type);
                 const hasDefault = models.some((m) => m.is_default);
@@ -976,6 +1185,65 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
 
                     {!isCollapsed && (
                       <div class="provider-group-models">
+                        <div class="provider-group-endpoints">
+                          <div class="provider-group-endpoints-title">
+                            <span>{t('settings.endpoints')}</span>
+                            <button
+                              class="provider-group-icon-btn btn-accent"
+                              type="button"
+                              onClick={() => setAddEndpointAccount(account.id)}
+                              title={t('settings.addEndpoint')}
+                              aria-label={t('settings.addEndpoint')}
+                            >
+                              <PlusGlyph />
+                            </button>
+                          </div>
+                          {endpoints.length === 0 ? (
+                            <div class="provider-group-empty"><span>{t('settings.noEndpoints')}</span></div>
+                          ) : endpoints.map((endpoint) => {
+                            const isDefault = account.default_endpoint === endpoint.id;
+                            return (
+                              <div class="model-row endpoint-row" key={endpoint.id}>
+                                <div class="model-row-info">
+                                  <span class="model-row-name">{endpoint.id}</span>
+                                  <span class="model-row-id">{endpoint.protocol} · {endpoint.base_url}</span>
+                                  {isDefault && <span class="model-row-default-tag">{t('settings.default')}</span>}
+                                </div>
+                                <div class="model-row-actions" onClick={(e) => e.stopPropagation()}>
+                                  {!isDefault && (
+                                    <button
+                                      class="model-row-icon-btn btn-accent"
+                                      type="button"
+                                      title={t('settings.defaultEndpoint')}
+                                      aria-label={t('settings.defaultEndpoint')}
+                                      onClick={() => void updateProviderEndpoint(endpoint.id, {
+                                        id: endpoint.id,
+                                        account: endpoint.account,
+                                        protocol: endpoint.protocol,
+                                        base_url: endpoint.base_url,
+                                        set_default: true,
+                                      }).then(() => reload(true)).catch((e: unknown) => {
+                                        setLoadError(e instanceof Error ? e.message : String(e));
+                                      })}
+                                    >
+                                      <StarGlyph />
+                                    </button>
+                                  )}
+                                  <button class="model-row-icon-btn" type="button"
+                                    title={t('settings.edit')} aria-label={t('settings.edit')}
+                                    onClick={() => setEditEndpointTarget(endpoint)}>
+                                    <PencilGlyph />
+                                  </button>
+                                  <button class="model-row-icon-btn danger" type="button"
+                                    title={t('settings.delete')} aria-label={t('settings.delete')}
+                                    onClick={() => setDeleteEndpointTarget(endpoint)}>
+                                    <TrashGlyph />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                         {models.length === 0 ? (
                           <div class="provider-group-empty">
                             <span>{t('settings.noModels')}</span>
@@ -1147,6 +1415,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         defaultAccount={addModelDefaultAccount}
         accounts={config?.accounts ?? []}
+        endpoints={config?.endpoints ?? []}
         onClose={() => {
           setShowAddModel(false);
           setAddModelDefaultAccount(undefined);
@@ -1166,6 +1435,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         editing={editModelTarget}
         accounts={config?.accounts ?? []}
+        endpoints={config?.endpoints ?? []}
         onClose={() => setEditModelTarget(null)}
         onSaved={(savedAccountId) => {
           setEditModelTarget(null);
@@ -1179,6 +1449,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
 
     {showAddAccount && (
       <AccountFormDialog
+        catalog={catalog}
+        endpoints={config?.endpoints ?? []}
         onClose={() => setShowAddAccount(false)}
         onSaved={(savedAccountId) => {
           setShowAddAccount(false);
@@ -1193,6 +1465,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     {editAccountTarget && (
       <AccountFormDialog
         editing={editAccountTarget}
+        catalog={catalog}
+        endpoints={config?.endpoints ?? []}
         onClose={() => setEditAccountTarget(null)}
         onSaved={(savedAccountId) => {
           setEditAccountTarget(null);
@@ -1201,6 +1475,47 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
           }
           void reload(true);
         }}
+      />
+    )}
+
+    {addEndpointAccount && (
+      <EndpointFormDialog
+        defaultAccount={addEndpointAccount}
+        accounts={config?.accounts ?? []}
+        catalog={catalog}
+        onClose={() => setAddEndpointAccount(undefined)}
+        onSaved={() => {
+          setAddEndpointAccount(undefined);
+          void reload(true);
+        }}
+      />
+    )}
+
+    {editEndpointTarget && (
+      <EndpointFormDialog
+        editing={editEndpointTarget}
+        accounts={config?.accounts ?? []}
+        catalog={catalog}
+        onClose={() => setEditEndpointTarget(null)}
+        onSaved={() => {
+          setEditEndpointTarget(null);
+          void reload(true);
+        }}
+      />
+    )}
+
+    {deleteEndpointTarget && (
+      <ConfirmDialog
+        title={t('settings.deleteTitle')}
+        body={t('settings.deleteEndpointConfirm', { name: deleteEndpointTarget.id })}
+        confirmLabel={t('settings.delete')}
+        cancelLabel={t('common.cancel')}
+        onConfirm={async () => {
+          await deleteProviderEndpoint(deleteEndpointTarget.id);
+          setDeleteEndpointTarget(null);
+          reload(true);
+        }}
+        onClose={() => setDeleteEndpointTarget(null)}
       />
     )}
 
@@ -1272,12 +1587,14 @@ function ProviderFormDialog({
   editing,
   defaultAccount,
   accounts = [],
+  endpoints = [],
   onClose,
   onSaved,
 }: {
   editing?: ProviderInfo;
   defaultAccount?: string;
   accounts?: AccountInfo[];
+  endpoints?: EndpointInfo[];
   onClose: () => void;
   onSaved: (accountId?: string) => void;
 }) {
@@ -1293,12 +1610,13 @@ function ProviderFormDialog({
     (accounts.length > 0 ? accounts[0]!.id : '');
   const [account, setAccount] = useState<string>(initialAccount);
   const selectedAccount = accounts.find((a) => a.id === account);
+  const [endpoint, setEndpoint] = useState(editing?.endpoint ?? '');
 
   const [name] = useState(editing?.name ?? '');
   const [nameInput, setNameInput] = useState(editing ? providerDisplayName(editing) : '');
   const [model, setModel] = useState(editing?.model ?? '');
   const [contextWindow, setContextWindow] = useState<number | ''>(
-    editing?.context_window ?? 262144,
+    editing?.context_window_override ?? '',
   );
   const [maxTokens, setMaxTokens] = useState<number | ''>(
     editing?.max_tokens ?? 65536,
@@ -1413,10 +1731,19 @@ function ProviderFormDialog({
     () =>
       accounts.map((a) => ({
         value: a.id,
-        label: a.base_url ? `${a.id} · ${a.type}` : `${a.id} (${a.type})`,
+        label: a.base_url ? `${a.id} · ${a.protocol ?? a.type}` : `${a.id} (${a.protocol ?? a.type})`,
       })),
     [accounts],
   );
+  const endpointOptions = useMemo<SelectOption<string>[]>(() => [
+    { value: '', label: t('settings.accountDefaultEndpoint') },
+    ...endpoints.filter((entry) => entry.account === account).map((entry) => ({
+      value: entry.id,
+      label: `${entry.id} · ${entry.protocol}`,
+      title: entry.base_url,
+    })),
+  ], [account, endpoints, t]);
+  const selectedEndpoint = endpoints.find((entry) => entry.id === endpoint && entry.account === account);
 
   const filtered = useMemo(() => {
     const q = model.trim().toLowerCase();
@@ -1440,9 +1767,8 @@ function ProviderFormDialog({
   }, [modelMenuOpen]);
 
   const applyCapabilities = (next: ModelCapabilities, force = false) => {
-    if (force || !touchedRef.current.contextWindow) {
-      if (next.context_window !== null) setContextWindow(next.context_window);
-    }
+    // 未触碰上下文时保持“自动”，避免把推荐值显示成已显式覆盖。
+    if (force && next.context_window !== null) setContextWindow(next.context_window);
     if (force || !touchedRef.current.maxTokens) {
       if (next.max_output_tokens !== null) setMaxTokens(next.max_output_tokens);
     }
@@ -1456,13 +1782,16 @@ function ProviderFormDialog({
 
   const queryCapabilities = async (
     modelId: string,
-    options: { accountId?: string; force?: boolean } = {},
+    options: { accountId?: string; endpointId?: string; force?: boolean } = {},
   ): Promise<ModelCapabilities | null> => {
     const id = modelId.trim();
     const accountId = options.accountId ?? selectedAccount?.id;
     if (!id || !accountId) return null;
-    const account = accounts.find((entry) => entry.id === accountId);
-    const key = `${accountId}\n${account?.type ?? ''}\n${id}`;
+    const accountInfo = accounts.find((entry) => entry.id === accountId);
+    const endpointId = Object.prototype.hasOwnProperty.call(options, 'endpointId')
+      ? options.endpointId
+      : endpoint;
+    const key = `${accountId}\n${endpointId ?? ''}\n${accountInfo?.protocol ?? accountInfo?.type ?? ''}\n${id}`;
     const requestId = ++capabilityRequestRef.current;
     if (!options.force) {
       const cached = capabilityMemoRef.current.get(key);
@@ -1475,8 +1804,9 @@ function ProviderFormDialog({
     try {
       const next = await fetchModelCapabilities({
         account: accountId,
+        endpoint: endpointId || undefined,
         provider_name: isEdit ? name : undefined,
-        skip_tls_verify: account?.skip_tls_verify,
+        skip_tls_verify: accountInfo?.skip_tls_verify,
         model: id,
       });
       if (requestId !== capabilityRequestRef.current) return null;
@@ -1521,6 +1851,7 @@ function ProviderFormDialog({
     try {
       const models = await fetchUpstreamModels({
         account: selectedAccount.id,
+        endpoint: selectedEndpoint?.id,
         provider_name: isEdit ? name : undefined,
         skip_tls_verify: selectedAccount.skip_tls_verify,
       });
@@ -1562,6 +1893,7 @@ function ProviderFormDialog({
     try {
       const res = await probeUpstreamModel({
         account: selectedAccount.id,
+        endpoint: selectedEndpoint?.id,
         provider_name: isEdit ? name : undefined,
         skip_tls_verify: selectedAccount.skip_tls_verify,
         model: id,
@@ -1682,21 +2014,20 @@ function ProviderFormDialog({
             ? Math.max(1024, Number(effectiveBudget))
             : null),
     };
-    const resolvedContextWindow =
-      !isEdit && !touchedRef.current.contextWindow && recommended?.context_window != null
-        ? recommended.context_window
-        : contextWindow;
+    const resolvedContextWindow = touchedRef.current.contextWindow ? contextWindow : '';
     const resolvedMaxTokens =
       !isEdit && !touchedRef.current.maxTokens && recommended?.max_output_tokens != null
         ? recommended.max_output_tokens
         : maxTokens;
     const cwVal = resolvedContextWindow !== '' && Number(resolvedContextWindow) > 0
       ? Number(resolvedContextWindow)
-      : 262144;
+      : undefined;
     const maxTokensVal = resolvedMaxTokens !== '' && Number(resolvedMaxTokens) > 0
       ? Number(resolvedMaxTokens)
       : null;
-    const accountType = normalizeProviderType(selectedAccount.type);
+    const accountType = normalizeProviderType(
+      selectedEndpoint?.protocol ?? selectedAccount.protocol ?? selectedAccount.type,
+    );
     try {
       if (isEdit) {
         const updated = await updateProvider(name, {
@@ -1704,7 +2035,9 @@ function ProviderFormDialog({
           allow_duplicate: true,
           model: model.trim(),
           account: selectedAccount.id,
+          endpoint: selectedEndpoint?.id ?? null,
           context_window: cwVal,
+          clear_context_window: touchedRef.current.contextWindow && cwVal === undefined,
           max_tokens: maxTokensVal,
           clear_max_tokens: maxTokensVal === null,
           ...advanced,
@@ -1719,6 +2052,7 @@ function ProviderFormDialog({
           type: accountType,
           model: model.trim(),
           account: selectedAccount.id,
+          endpoint: selectedEndpoint?.id,
           context_window: cwVal,
           max_tokens: maxTokensVal,
           set_default: setDefault || undefined,
@@ -1825,17 +2159,43 @@ function ProviderFormDialog({
                     options={accountOptions}
                     onChange={(v) => {
                       setAccount(v);
+                      setEndpoint('');
+                      capabilityRequestRef.current += 1;
                       setCandidates([]);
                       capabilityMemoRef.current.clear();
                       setCapabilities(null);
                       setFetchStatus(null);
                       setProbeResult(null);
                       if (model.trim()) {
-                        void queryCapabilities(model, { accountId: v, force: true });
+                        void queryCapabilities(model, { accountId: v, endpointId: undefined, force: true });
                       }
                     }}
                   />
                 )}
+              </div>
+            </div>
+
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.endpoint')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <Select
+                  portal
+                  ariaLabel={t('settings.endpoint')}
+                  value={endpoint}
+                  options={endpointOptions}
+                  onChange={(value) => {
+                    setEndpoint(value);
+                    capabilityRequestRef.current += 1;
+                    setCandidates([]);
+                    capabilityMemoRef.current.clear();
+                    setCapabilities(null);
+                    if (model.trim()) {
+                      void queryCapabilities(model, { endpointId: value || undefined, force: true });
+                    }
+                  }}
+                />
               </div>
             </div>
 
@@ -1966,6 +2326,7 @@ function ProviderFormDialog({
               <div class="ds-setting-control">
                 <ContextWindowControl
                   value={contextWindow}
+                  allowAuto
                   onChange={(value) => {
                     touchedRef.current.contextWindow = true;
                     setContextWindow(value);

@@ -224,6 +224,18 @@ pub enum Msg<'a> {
     // ── Provider panel ──
     ProviderPanelTabAccounts,
     ProviderPanelTabModels,
+    ProviderPanelTabEndpoints,
+    ProviderPanelAddEndpointRow,
+    ProviderPanelEndpointsHint,
+    ProviderPanelFilteredEndpointsHint {
+        account: &'a str,
+    },
+    ProviderPanelAddEndpointTitle,
+    ProviderPanelEditEndpointTitle {
+        id: &'a str,
+    },
+    ProviderPanelEndpointFormHint,
+    ProviderPanelEndpointSaved,
     ProviderPanelEmptyAccounts,
     ProviderPanelNoMatchingAccounts,
     ProviderPanelEmptyModels,
@@ -253,7 +265,9 @@ pub enum Msg<'a> {
     ProviderPanelAddModelTitle,
     ProviderPanelEditModelTitle,
     ProviderPanelFieldVendor,
+    ProviderPanelFieldProvider,
     ProviderPanelFieldAccount,
+    ProviderPanelFieldEndpoint,
     ProviderPanelFieldName,
     ProviderPanelFieldProtocol,
     ProviderPanelRequired,

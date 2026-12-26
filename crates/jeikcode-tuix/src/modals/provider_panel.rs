@@ -11,6 +11,7 @@ use jeikcode_config::config::provider::{
     default_reasoning_effort_for, default_reasoning_levels_for, ModelProfileConfig,
     ProviderAccountConfig,
 };
+use jeikcode_config::config::provider_catalog::{self, ProtocolDescriptor};
 use jeikcode_config::config::provider_preset::UpstreamModel;
 use jeikcode_config::config::{provider_preset, Config};
 use std::collections::HashMap;
@@ -31,12 +32,109 @@ use crate::state::UiState;
 enum Tab {
     Accounts,
     Models,
+    Endpoints,
+}
+
+/// Which endpoint-form field has focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EndpointField {
+    Account,
+    Protocol,
+    BaseUrl,
+}
+
+#[derive(Clone)]
+struct EndpointForm {
+    id: Option<String>,
+    account_ids: Vec<String>,
+    account_idx: usize,
+    protocol_idx: usize,
+    base_url: String,
+    focus: EndpointField,
+}
+
+impl EndpointForm {
+    fn new(config: &Config, preferred_account: Option<&str>) -> Self {
+        let account_ids = ProviderPanel::account_ids(config);
+        let account_idx = preferred_account
+            .and_then(|account| account_ids.iter().position(|id| id == account))
+            .unwrap_or(0);
+        Self {
+            id: None,
+            account_ids,
+            account_idx,
+            protocol_idx: protocol_idx("chat-completions"),
+            base_url: String::new(),
+            focus: EndpointField::Account,
+        }
+    }
+
+    fn edit(config: &Config, id: &str) -> Option<Self> {
+        let endpoint = config.provider_endpoints.get(id)?;
+        let account_ids = ProviderPanel::account_ids(config);
+        let account_idx = account_ids
+            .iter()
+            .position(|account| account == &endpoint.account)?;
+        Some(Self {
+            id: Some(id.to_string()),
+            account_ids,
+            account_idx,
+            protocol_idx: protocol_idx(&endpoint.protocol),
+            base_url: endpoint.base_url.clone(),
+            focus: EndpointField::Protocol,
+        })
+    }
+
+    fn account_id(&self) -> Option<&str> {
+        self.account_ids.get(self.account_idx).map(String::as_str)
+    }
+
+    fn fields(&self) -> Vec<EndpointField> {
+        vec![
+            EndpointField::Account,
+            EndpointField::Protocol,
+            EndpointField::BaseUrl,
+        ]
+    }
+
+    fn advance_focus(&mut self, forward: bool) {
+        let fields = self.fields();
+        let current = fields
+            .iter()
+            .position(|field| *field == self.focus)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % fields.len()
+        } else {
+            (current + fields.len() - 1) % fields.len()
+        };
+        self.focus = fields[next];
+    }
+
+    fn cycle_account(&mut self, forward: bool) {
+        if self.account_ids.is_empty() {
+            return;
+        }
+        self.account_idx = if forward {
+            (self.account_idx + 1) % self.account_ids.len()
+        } else {
+            (self.account_idx + self.account_ids.len() - 1) % self.account_ids.len()
+        };
+    }
+
+    fn cycle_protocol(&mut self, forward: bool) {
+        self.protocol_idx = protocol_idx(cycle_protocol_id(
+            provider_catalog::PROTOCOLS[self.protocol_idx].id,
+            forward,
+        ));
+    }
 }
 
 /// Which add-form field has focus.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FormField {
     Name,
+    Provider,
     Preset,
     BaseUrl,
     ApiKey,
@@ -47,79 +145,97 @@ enum FormField {
 #[derive(Clone)]
 struct AddForm {
     name: String,
+    providers: Vec<provider_catalog::ProviderDescriptor>,
+    provider_idx: usize,
     preset_idx: usize,
     base_url: String,
     api_key: String,
     focus: FormField,
 }
 
-/// Custom-provider protocol cycle: OpenAI chat/completions → Anthropic Messages →
-/// OpenAI Responses → Gemini generateContent → back.
-const COMPAT_PRESET_IDS: [&str; 4] = [
-    "openai-compatible",
-    "anthropic-compatible",
-    "responses-compatible",
-    "gemini-compatible",
-];
-
-fn compat_preset_idx(id: &str) -> usize {
-    provider_preset::PRESETS
+/// Protocol choices come from the shared catalog, not from vendor presets.
+fn protocol_idx(id: &str) -> usize {
+    provider_catalog::PROTOCOLS
         .iter()
-        .position(|p| p.id == id)
+        .position(|protocol| protocol.id == id)
         .unwrap_or(0)
 }
 
-fn cycle_compat_preset_id(current: &str, forward: bool) -> &'static str {
-    let i = COMPAT_PRESET_IDS
-        .iter()
-        .position(|id| *id == current)
-        .unwrap_or(0);
+fn cycle_protocol_id(current: &str, forward: bool) -> &'static str {
+    let protocols = provider_catalog::PROTOCOLS;
+    let i = protocol_idx(current);
     let next = if forward {
-        (i + 1) % COMPAT_PRESET_IDS.len()
+        (i + 1) % protocols.len()
     } else {
-        (i + COMPAT_PRESET_IDS.len() - 1) % COMPAT_PRESET_IDS.len()
+        (i + protocols.len() - 1) % protocols.len()
     };
-    COMPAT_PRESET_IDS[next]
+    protocols[next].id
 }
 
 fn protocol_label_for(id: &str) -> &'static str {
-    match id {
-        "anthropic-compatible" => "Anthropic",
-        "responses-compatible" => "Responses",
-        "gemini-compatible" => "Gemini",
-        _ => "OpenAI",
-    }
+    provider_catalog::protocol(id)
+        .map(|protocol| protocol.display_name)
+        .unwrap_or("OpenAI Chat Completions")
 }
 
 impl AddForm {
     /// A fully-custom provider, protocol defaulting to OpenAI-compatible.
     fn new() -> Self {
+        let providers = provider_catalog::all_providers();
+        let provider_idx = providers
+            .iter()
+            .position(|provider| provider.id == "custom")
+            .unwrap_or(0);
+        let initial_protocol = providers[provider_idx].default_protocol.config_protocol();
         Self {
             name: String::new(),
-            preset_idx: compat_preset_idx("openai-compatible"),
+            providers,
+            provider_idx,
+            preset_idx: protocol_idx(initial_protocol),
             base_url: String::new(),
             api_key: String::new(),
             focus: FormField::Name,
         }
     }
 
+    fn provider(&self) -> provider_catalog::ProviderDescriptor {
+        self.providers[self.provider_idx]
+    }
+
+    fn cycle_provider(&mut self, forward: bool) {
+        if self.providers.is_empty() {
+            return;
+        }
+        self.provider_idx = if forward {
+            (self.provider_idx + 1) % self.providers.len()
+        } else {
+            (self.provider_idx + self.providers.len() - 1) % self.providers.len()
+        };
+        let provider = self.provider();
+        self.preset_idx = protocol_idx(provider.default_protocol.config_protocol());
+        if self.base_url.trim().is_empty() {
+            self.base_url = provider.default_base_url.unwrap_or_default().to_string();
+        }
+    }
+
     /// Human protocol label for the toggle.
     fn protocol_label(&self) -> &'static str {
-        protocol_label_for(self.preset().id)
+        self.protocol().display_name
     }
 
-    fn preset(&self) -> &'static provider_preset::ProviderPreset {
-        &provider_preset::PRESETS[self.preset_idx]
+    fn protocol(&self) -> &'static ProtocolDescriptor {
+        &provider_catalog::PROTOCOLS[self.preset_idx]
     }
 
-    /// Field sequence: custom name, vendor preset, base_url (always editable),
-    /// api key (only for keyed presets).
+    /// Field sequence: custom name, protocol, base_url, api key.
     fn fields(&self) -> Vec<FormField> {
-        let mut v = vec![FormField::Name, FormField::Preset, FormField::BaseUrl];
-        if !matches!(self.preset().auth_kind, provider_preset::AuthKind::None) {
-            v.push(FormField::ApiKey);
-        }
-        v
+        vec![
+            FormField::Name,
+            FormField::Provider,
+            FormField::Preset,
+            FormField::BaseUrl,
+            FormField::ApiKey,
+        ]
     }
 
     fn advance_focus(&mut self, forward: bool) {
@@ -134,8 +250,8 @@ impl AddForm {
     }
 
     fn cycle_preset(&mut self, forward: bool) {
-        self.preset_idx = compat_preset_idx(cycle_compat_preset_id(self.preset().id, forward));
-        if self.preset().provider_type == provider_preset::ProviderType::Gemini {
+        self.preset_idx = protocol_idx(cycle_protocol_id(self.protocol().id, forward));
+        if self.protocol().provider_type == provider_preset::ProviderType::Gemini {
             self.base_url = provider_preset::normalize_gemini_base_url(&self.base_url);
         }
         if !self.fields().contains(&self.focus) {
@@ -188,12 +304,12 @@ struct EditForm {
 }
 
 impl EditForm {
-    fn preset(&self) -> &'static provider_preset::ProviderPreset {
-        &provider_preset::PRESETS[self.preset_idx]
+    fn protocol(&self) -> &'static ProtocolDescriptor {
+        &provider_catalog::PROTOCOLS[self.preset_idx]
     }
 
     fn protocol_label(&self) -> &'static str {
-        protocol_label_for(self.preset().id)
+        self.protocol().display_name
     }
 
     /// Field sequence. A gateway-locked account only exposes base_url.
@@ -206,9 +322,7 @@ impl EditForm {
             v.push(FormField::Preset);
         }
         v.push(FormField::BaseUrl);
-        if !matches!(self.preset().auth_kind, provider_preset::AuthKind::None) {
-            v.push(FormField::ApiKey);
-        }
+        v.push(FormField::ApiKey);
         v
     }
 
@@ -225,10 +339,10 @@ impl EditForm {
 
     fn cycle_preset(&mut self, forward: bool) {
         if self.vendor_locked || self.protocol_locked {
-            return; // managed/curated vendor — protocol not editable
+            return;
         }
-        self.preset_idx = compat_preset_idx(cycle_compat_preset_id(self.preset().id, forward));
-        if self.preset().provider_type == provider_preset::ProviderType::Gemini {
+        self.preset_idx = protocol_idx(cycle_protocol_id(self.protocol().id, forward));
+        if self.protocol().provider_type == provider_preset::ProviderType::Gemini {
             self.base_url = provider_preset::normalize_gemini_base_url(&self.base_url);
         }
         if !self.fields().contains(&self.focus) {
@@ -241,6 +355,7 @@ impl EditForm {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ModelField {
     Account,
+    Endpoint,
     ApiKey,
     Model,
     Window,
@@ -291,21 +406,18 @@ fn recommended_reasoning_effort(model: &str, levels: Option<&[String]>) -> Strin
 fn recommended_reasoning_history(
     config: &Config,
     account_id: &str,
+    endpoint_id: Option<&str>,
     model: &str,
     reasoning_model: bool,
 ) -> bool {
     use jeikcode_capabilities::provider::ReasoningPolicy;
-    let accounts = config.logical_accounts();
-    let Some(account) = accounts.get(account_id) else {
+    let Ok(endpoint) = config.resolve_account_endpoint(account_id, endpoint_id) else {
         return false;
     };
-    let preset = provider_preset::preset_or_compatible(&account.provider);
-    let protocol = preset.provider_type.wire();
-    let base_url = account
-        .base_url
-        .clone()
-        .or_else(|| preset.default_base_url.map(str::to_string))
-        .unwrap_or_default();
+    let protocol = provider_preset::ProviderType::from_alias(&endpoint.protocol)
+        .map(|protocol| protocol.wire())
+        .unwrap_or("openai");
+    let base_url = endpoint.base_url.unwrap_or_default();
     matches!(
         ReasoningPolicy::resolve_for_protocol(
             protocol,
@@ -397,6 +509,9 @@ struct ModelForm {
     /// Parallel to `account_ids`: whether that account still needs an api_key.
     needs_key: Vec<bool>,
     account_idx: usize,
+    /// Empty string means follow the account default endpoint.
+    endpoint_ids: Vec<String>,
+    endpoint_idx: usize,
     api_key: String,
     model: String,
     window: String,
@@ -449,10 +564,13 @@ impl ModelForm {
             .iter()
             .map(|id| account_needs_key(config, id))
             .collect();
+        let initial_endpoints = endpoint_choices(config, &account_ids[account_idx]);
         let mut form = Self {
             account_ids,
             needs_key,
             account_idx,
+            endpoint_ids: initial_endpoints,
+            endpoint_idx: 0,
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
@@ -502,9 +620,22 @@ impl ModelForm {
             account_ids: vec![m.account.clone()],
             needs_key: vec![false], // account already exists; edit its key via 账号页
             account_idx: 0,
+            endpoint_ids: endpoint_choices(config, &m.account),
+            endpoint_idx: m
+                .endpoint
+                .as_deref()
+                .and_then(|endpoint| {
+                    endpoint_choices(config, &m.account)
+                        .iter()
+                        .position(|id| id == endpoint)
+                })
+                .unwrap_or(0),
             api_key: String::new(),
             model: m.model.clone(),
-            window: m.context_window.to_string(),
+            window: m
+                .context_window
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
             max_tokens: m
                 .max_tokens
                 .map(|value| value.to_string())
@@ -807,7 +938,12 @@ impl ModelForm {
     }
 
     fn start_fetch(&mut self, config: &Config, wake_tx: WakeSender<()>) {
-        let Some(spec) = upstream_spec_for_account(config, self.account_id(), &self.api_key) else {
+        let Some(spec) = upstream_spec_for_account(
+            config,
+            self.account_id(),
+            self.selected_endpoint(),
+            &self.api_key,
+        ) else {
             self.candidates.clear();
             self.candidate_models.clear();
             self.capability_memo.clear();
@@ -869,6 +1005,34 @@ impl ModelForm {
         &self.account_ids[self.account_idx]
     }
 
+    fn selected_endpoint(&self) -> Option<&str> {
+        self.endpoint_ids
+            .get(self.endpoint_idx)
+            .map(String::as_str)
+            .filter(|endpoint| !endpoint.is_empty())
+    }
+
+    fn cycle_endpoint(&mut self, forward: bool) {
+        if self.endpoint_ids.is_empty() {
+            return;
+        }
+        self.endpoint_idx = if forward {
+            (self.endpoint_idx + 1) % self.endpoint_ids.len()
+        } else {
+            (self.endpoint_idx + self.endpoint_ids.len() - 1) % self.endpoint_ids.len()
+        };
+    }
+
+    fn endpoint_label(&self) -> String {
+        self.endpoint_ids
+            .get(self.endpoint_idx)
+            .filter(|endpoint| !endpoint.is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::i18n::t(crate::i18n::Msg::ProviderPanelDefaultValue).into_owned()
+            })
+    }
+
     /// Whether the currently-selected account still needs an api_key.
     fn account_needs_key(&self) -> bool {
         self.needs_key
@@ -881,6 +1045,7 @@ impl ModelForm {
         let mut v = Vec::new();
         if self.edit_id.is_none() {
             v.push(ModelField::Account);
+            v.push(ModelField::Endpoint);
             if self.account_needs_key() {
                 v.push(ModelField::ApiKey);
             }
@@ -919,6 +1084,8 @@ impl ModelForm {
         } else {
             (self.account_idx + n - 1) % n
         };
+        self.endpoint_ids = Vec::new();
+        self.endpoint_idx = 0;
         // The ApiKey field appears/disappears with the account.
         if !self.fields().contains(&self.focus) {
             self.focus = ModelField::Account;
@@ -934,6 +1101,7 @@ enum Mode {
     Add(AddForm),
     EditAccount(EditForm),
     Model(ModelForm),
+    Endpoint(EndpointForm),
 }
 
 pub struct ProviderPanel {
@@ -961,42 +1129,45 @@ const LIST_HEADER_ROWS: usize = 4;
 /// never collides with an account; selecting it opens the add-account form.
 const ADD_PROVIDER_ROW: &str = "\u{1}add-provider";
 const ADD_MODEL_ROW: &str = "\u{1}add-model";
+const ADD_ENDPOINT_ROW: &str = "\u{1}add-endpoint";
+
+fn endpoint_choices(config: &Config, account_id: &str) -> Vec<String> {
+    let mut ids = vec![String::new()];
+    let mut named: Vec<_> = config
+        .provider_endpoints
+        .iter()
+        .filter(|(_, endpoint)| endpoint.account == account_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    named.sort();
+    ids.extend(named);
+    ids
+}
 
 fn upstream_spec_for_account(
     config: &Config,
     account_id: &str,
+    endpoint_id: Option<&str>,
     form_api_key: &str,
 ) -> Option<UpstreamListSpec> {
-    let accounts = config.logical_accounts();
-    let account = accounts.get(account_id)?;
-    let preset = provider_preset::preset_or_compatible(&account.provider);
-    let base_url = account
-        .base_url
-        .clone()
-        .or_else(|| preset.default_base_url.map(str::to_string))?;
+    let endpoint = config
+        .resolve_account_endpoint(account_id, endpoint_id)
+        .ok()?;
+    let base_url = endpoint.base_url?;
     if base_url.trim().is_empty() {
         return None;
     }
     let mut api_key = form_api_key.trim().to_string();
     if api_key.is_empty() {
-        api_key = account
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("")
-            .to_string();
-    }
-    if api_key.is_empty() {
-        if let Some(env) = preset.api_key_env {
-            api_key = std::env::var(env).unwrap_or_default();
-        }
+        api_key = config
+            .resolve_account_api_key(account_id)
+            .unwrap_or_default();
     }
     Some(UpstreamListSpec {
-        protocol: preset.provider_type.wire().to_string(),
+        protocol: endpoint.protocol,
         base_url,
         api_key,
-        skip_tls_verify: account.skip_tls_verify,
+        skip_tls_verify: endpoint.skip_tls_verify,
     })
 }
 
@@ -1017,12 +1188,12 @@ impl ProviderPanel {
                 FormField::ApiKey => form.api_key.push_str(clean),
                 FormField::BaseUrl => form.base_url.push_str(clean),
                 FormField::Name => form.name.push_str(clean),
-                FormField::Preset => {}
+                FormField::Provider | FormField::Preset => {}
             },
             Mode::EditAccount(form) => match form.focus {
                 FormField::ApiKey => form.api_key.push_str(clean),
                 FormField::BaseUrl => form.base_url.push_str(clean),
-                FormField::Name | FormField::Preset => {}
+                FormField::Name | FormField::Provider | FormField::Preset => {}
             },
             Mode::Model(form) => match form.focus {
                 ModelField::ApiKey => form.api_key.push_str(clean),
@@ -1042,11 +1213,16 @@ impl ProviderPanel {
                     form.max_tokens_touched = true;
                 }
                 ModelField::Account
+                | ModelField::Endpoint
                 | ModelField::MakeDefault
                 | ModelField::SupportsVision
                 | ModelField::ReasoningModel
                 | ModelField::ReasoningHistory
                 | ModelField::ReasoningEffort => {}
+            },
+            Mode::Endpoint(form) => match form.focus {
+                EndpointField::BaseUrl => form.base_url.push_str(clean),
+                EndpointField::Account | EndpointField::Protocol => {}
             },
             Mode::List => {
                 self.query.push_str(clean);
@@ -1094,27 +1270,7 @@ impl ProviderPanel {
             })
             .collect();
         with_count.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut ids: Vec<String> = with_count.into_iter().map(|(id, _)| id).collect();
-        // Unconfigured preset vendors as quick-add rows. Compat presets are
-        // reached via the trailing custom row; presets without a default
-        // base_url (e.g. xiaomi-mimo) have nothing to dispatch against.
-        for p in provider_preset::PRESETS {
-            let has_dispatchable_endpoint = p.default_base_url.is_some();
-            if !has_dispatchable_endpoint
-                || matches!(
-                    p.id,
-                    "openai-compatible"
-                        | "anthropic-compatible"
-                        | "responses-compatible"
-                        | "gemini-compatible"
-                )
-                || ids.iter().any(|i| i == p.id)
-            {
-                continue;
-            }
-            ids.push(p.id.to_string());
-        }
-        ids
+        with_count.into_iter().map(|(id, _)| id).collect()
     }
 
     /// Human-facing account label. Stable account ids remain the selection and
@@ -1122,21 +1278,26 @@ impl ProviderPanel {
     /// display name so custom account ids are never relabelled as their wire
     /// provider.
     fn account_label(config: &Config, id: &str) -> String {
-        if let Some(account) = config.provider_accounts.get(id) {
-            if let Some(display_name) = account
-                .display_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                return display_name.to_string();
-            }
-            if account.provider != id {
-                return id.to_string();
-            }
+        let Some(account) = config.provider_accounts.get(id) else {
+            return id.to_string();
+        };
+        if let Some(display_name) = account
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return display_name.to_string();
         }
-        provider_preset::preset(id)
-            .map(|preset| preset.display_name.to_string())
+        if account.provider != id {
+            return id.to_string();
+        }
+        provider_catalog::provider(&account.provider)
+            .map(|provider| provider.display_name.to_string())
+            .or_else(|| {
+                provider_preset::legacy_preset(&account.provider)
+                    .map(|preset| preset.display_name.to_string())
+            })
             .unwrap_or_else(|| id.to_string())
     }
 
@@ -1156,19 +1317,33 @@ impl ProviderPanel {
         ids
     }
 
+    fn endpoint_ids(config: &Config) -> Vec<String> {
+        let mut ids: Vec<_> = config.provider_endpoints.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// Ids for the current tab, filtered by the search query (matched against
     /// the id, vendor/preset, and model name).
     fn filtered_ids(&self, config: &Config) -> Vec<String> {
         let mut all = match self.tab {
             Tab::Accounts => Self::account_ids(config),
             Tab::Models => Self::model_ids(config),
+            Tab::Endpoints => Self::endpoint_ids(config),
         };
         let models = config.logical_models();
         // Drill-in: on the Models tab, restrict to a single account when the
         // user entered via ↵ on an account row (Tab / Esc clears it).
-        if self.tab == Tab::Models {
+        if self.tab == Tab::Models || self.tab == Tab::Endpoints {
             if let Some(acct) = &self.account_filter {
-                all.retain(|id| models.get(id).is_some_and(|m| &m.account == acct));
+                all.retain(|id| match self.tab {
+                    Tab::Models => models.get(id).is_some_and(|m| &m.account == acct),
+                    Tab::Endpoints => config
+                        .provider_endpoints
+                        .get(id)
+                        .is_some_and(|endpoint| &endpoint.account == acct),
+                    Tab::Accounts => true,
+                });
             }
         }
         if self.query.trim().is_empty() {
@@ -1187,6 +1362,11 @@ impl ProviderPanel {
                         .is_some_and(|a| a.provider.to_lowercase().contains(&q)),
                     Tab::Models => models.get(id).is_some_and(|m| {
                         m.model.to_lowercase().contains(&q) || m.account.to_lowercase().contains(&q)
+                    }),
+                    Tab::Endpoints => config.provider_endpoints.get(id).is_some_and(|endpoint| {
+                        endpoint.account.to_lowercase().contains(&q)
+                            || endpoint.protocol.to_lowercase().contains(&q)
+                            || endpoint.base_url.to_lowercase().contains(&q)
                     }),
                 }
             })
@@ -1248,6 +1428,12 @@ impl ProviderPanel {
                 }
                 ids.get(self.selected).cloned()
             }
+            Tab::Endpoints => {
+                if self.selected == ids.len() {
+                    return Some(ADD_ENDPOINT_ROW.to_string());
+                }
+                ids.get(self.selected).cloned()
+            }
         }
     }
 
@@ -1261,70 +1447,62 @@ impl ProviderPanel {
                     Mode::Model(form)
                 })
                 .unwrap_or_else(|| Mode::Add(AddForm::new())),
+            Tab::Endpoints => {
+                Mode::Endpoint(EndpointForm::new(config, self.account_filter.as_deref()))
+            }
         };
     }
 
-    /// Persist the add form as one provider ACCOUNT (no model — models are added
-    /// on the 模型 tab). Returns the new account id when saved so the caller can
-    /// drill into its model list; `None` keeps the add form open.
+    /// Persist a new account and its first endpoint through the shared setup service.
     fn save_add(
         &self,
         form: &AddForm,
         ctx: &mut LoopCtx,
         renderer: &mut dyn Renderer,
     ) -> Option<String> {
-        let preset = form.preset();
-        // A fully-custom provider requires a name (it becomes the account id).
         let base_id = sanitize_account_name(form.name.trim());
-        if base_id.is_empty() {
+        let base_url = if form.base_url.trim().is_empty() {
+            form.provider()
+                .default_base_url
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            form.base_url.trim().to_string()
+        };
+        if base_id.is_empty() || base_url.is_empty() {
             return None;
         }
-        // base_url is pre-filled with the preset default and editable. Persist
-        // only a genuine override; blank + no preset default = missing endpoint.
-        let base_url = {
-            let b = form.base_url.trim();
-            if b.is_empty() {
-                if preset.default_base_url.is_none() {
-                    return None; // custom endpoint requires a URL
-                }
-                None
-            } else {
-                let normalized = if preset.provider_type == provider_preset::ProviderType::Gemini {
-                    provider_preset::normalize_gemini_base_url(b)
-                } else {
-                    b.to_string()
-                };
-                if Some(normalized.as_str()) == preset.default_base_url {
-                    None // equals the preset default — keep config clean
-                } else {
-                    Some(normalized)
-                }
-            }
-        };
-        let account = ProviderAccountConfig {
-            provider: preset.provider_type.config_protocol().to_string(),
-            display_name: None,
-            api_key: {
-                let k = form.api_key.trim();
-                (!k.is_empty()).then(|| k.to_string())
+        let protocol = form.protocol().id.to_string();
+        let endpoint_id = format!("{base_id}-default");
+        let api_key = form.api_key.trim().to_string();
+        let request = jeikcode_coding::provider_setup::ProviderSetupRequest {
+            account: jeikcode_coding::provider_setup::ProviderSetupAccount {
+                id: base_id.clone(),
+                provider: Some(form.provider().id.to_string()),
+                protocol: Some(protocol.clone()),
+                api_key: (!api_key.is_empty()).then(|| api_key.clone()),
+                base_url: None,
             },
-            base_url,
-            user_agent: None,
-            skip_tls_verify: false,
-            enterprise_url: None,
-            ephemeral: false,
-            compat: Default::default(),
+            endpoints: vec![jeikcode_coding::provider_setup::ProviderSetupEndpoint {
+                id: endpoint_id,
+                account: base_id.clone(),
+                protocol,
+                base_url,
+                display_name: None,
+            }],
+            models: Vec::new(),
+            set_default: false,
         };
         update_config_and_reload(
             ctx,
             renderer,
             ConfigReloadSelection::KeepCurrent,
             move |persisted| {
-                let account_id = persisted.unique_account_id(&base_id, None);
-                persisted
-                    .provider_accounts
-                    .insert(account_id.clone(), account);
-                Ok(account_id)
+                let (next, result) =
+                    jeikcode_coding::provider_setup::apply_provider_setup(persisted, &request)
+                        .map_err(anyhow::Error::msg)?;
+                *persisted = next;
+                Ok(result.account_id)
             },
             |account_id| {
                 crate::i18n::t(crate::i18n::Msg::ProviderAdded { name: account_id }).into_owned()
@@ -1332,12 +1510,123 @@ impl ProviderPanel {
         )
     }
 
+    fn save_endpoint(
+        &self,
+        form: &EndpointForm,
+        ctx: &mut LoopCtx,
+        renderer: &mut dyn Renderer,
+    ) -> bool {
+        let Some(account_id) = form.account_id().map(str::to_string) else {
+            return false;
+        };
+        let base_url = form.base_url.trim().to_string();
+        if base_url.is_empty() {
+            return false;
+        }
+        let protocol = provider_catalog::PROTOCOLS[form.protocol_idx]
+            .id
+            .to_string();
+        let endpoint_id = form.id.clone();
+        update_config_and_reload(
+            ctx,
+            renderer,
+            ConfigReloadSelection::KeepCurrent,
+            move |persisted| {
+                if let Some(id) = endpoint_id {
+                    let previous =
+                        persisted
+                            .provider_endpoints
+                            .get(&id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("endpoint `{id}` changed; reopen /provider")
+                            })?;
+                    if previous.account != account_id {
+                        anyhow::bail!("cannot move an endpoint between accounts");
+                    }
+                    let mut updated = previous.clone();
+                    updated.protocol = protocol.clone();
+                    updated.base_url = base_url.clone();
+                    persisted.provider_endpoints.insert(id.clone(), updated);
+                    if persisted
+                        .provider_accounts
+                        .get(&account_id)
+                        .is_some_and(|account| account.default_endpoint.as_deref() == Some(&id))
+                    {
+                        persisted.set_account_default_protocol(&account_id, &protocol);
+                        persisted.set_account_default_base_url(&account_id, Some(base_url));
+                    }
+                } else {
+                    let id = persisted.unique_endpoint_id(&format!("{account_id}-endpoint"), None);
+                    persisted.provider_endpoints.insert(
+                        id.clone(),
+                        jeikcode_config::config::provider::ProviderEndpointConfig {
+                            account: account_id.clone(),
+                            protocol: protocol.clone(),
+                            base_url: base_url.clone(),
+                            display_name: None,
+                            user_agent: None,
+                            skip_tls_verify: false,
+                            compat: Default::default(),
+                        },
+                    );
+                    if persisted
+                        .provider_accounts
+                        .get(&account_id)
+                        .is_some_and(|account| account.default_endpoint.is_none())
+                    {
+                        persisted
+                            .provider_accounts
+                            .get_mut(&account_id)
+                            .expect("checked above")
+                            .default_endpoint = Some(id);
+                        persisted.set_account_default_protocol(&account_id, &protocol);
+                        persisted.set_account_default_base_url(&account_id, Some(base_url));
+                    }
+                }
+                Ok(())
+            },
+            |_| crate::i18n::t(crate::i18n::Msg::ProviderPanelEndpointSaved).into_owned(),
+        )
+        .is_some()
+    }
+
+    fn set_default_endpoint(
+        &self,
+        id: &str,
+        ctx: &mut LoopCtx,
+        renderer: &mut dyn Renderer,
+    ) -> bool {
+        let id = id.to_string();
+        update_config_and_reload(
+            ctx,
+            renderer,
+            ConfigReloadSelection::KeepCurrent,
+            move |persisted| {
+                let endpoint = persisted
+                    .provider_endpoints
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("endpoint `{id}` changed; reopen /provider"))?;
+                let account_id = endpoint.account.clone();
+                if let Some(account) = persisted.provider_accounts.get_mut(&account_id) {
+                    account.default_endpoint = Some(id);
+                }
+                persisted.set_account_default_protocol(&account_id, &endpoint.protocol);
+                persisted.set_account_default_base_url(&account_id, Some(endpoint.base_url));
+                Ok(())
+            },
+            |_| crate::i18n::t(crate::i18n::Msg::ProviderPanelEndpointSaved).into_owned(),
+        )
+        .is_some()
+    }
+
     /// Build an edit form pre-filled from the selected account.
     fn open_edit(config: &Config, id: &str) -> EditForm {
         let is_legacy =
             !config.provider_accounts.contains_key(id) && config.providers.contains_key(id);
         let configured_account = config.provider_accounts.get(id);
-        let virtual_preset = !is_legacy && configured_account.is_none();
+        let virtual_preset = false;
         let (base_url, provider) = if is_legacy {
             let p = config.providers.get(id);
             (
@@ -1352,21 +1641,43 @@ impl ProviderPanel {
                     .unwrap_or_else(|| id.to_string()),
             )
         };
-        let effective_base_url = base_url.or_else(|| {
-            provider_preset::preset(&provider)
-                .and_then(|preset| preset.default_base_url)
-                .map(str::to_string)
-        });
-        // Map the stored provider to a protocol toggle. original == preset so a
-        // no-op edit leaves the real stored provider (e.g. "deepseek"/"openai")
-        // untouched (see save_edit's guard).
-        let protocol_id = match provider_preset::preset_or_compatible(&provider).provider_type {
-            provider_preset::ProviderType::Anthropic => "anthropic-compatible",
-            provider_preset::ProviderType::Responses => "responses-compatible",
-            provider_preset::ProviderType::Gemini => "gemini-compatible",
-            _ => "openai-compatible",
+        let effective_base_url = if is_legacy {
+            base_url.or_else(|| {
+                provider_preset::preset_or_compatible(&provider)
+                    .default_base_url
+                    .map(str::to_string)
+            })
+        } else {
+            config
+                .resolve_account_endpoint(id, None)
+                .ok()
+                .and_then(|endpoint| endpoint.base_url)
+                .or(base_url)
+                .or_else(|| {
+                    provider_preset::preset_or_compatible(&provider)
+                        .default_base_url
+                        .map(str::to_string)
+                })
         };
-        let preset_idx = compat_preset_idx(protocol_id);
+        let protocol_id = if is_legacy {
+            provider_catalog::resolve_protocol(&provider)
+                .map(|protocol| protocol.id)
+                .unwrap_or("chat-completions")
+        } else {
+            config
+                .resolve_account_endpoint(id, None)
+                .ok()
+                .map(|endpoint| endpoint.protocol)
+                .and_then(|protocol| {
+                    provider_catalog::resolve_protocol(&protocol).map(|protocol| protocol.id)
+                })
+                .unwrap_or_else(|| {
+                    provider_catalog::provider(&provider)
+                        .map(|provider| provider.default_protocol.config_protocol())
+                        .unwrap_or("chat-completions")
+                })
+        };
+        let preset_idx = protocol_idx(protocol_id);
         let vendor_locked = false;
         EditForm {
             id: id.to_string(),
@@ -1389,7 +1700,7 @@ impl ProviderPanel {
 
     /// Apply an account edit in place (blank fields keep the current value), save.
     fn save_edit(&self, form: &EditForm, ctx: &mut LoopCtx, renderer: &mut dyn Renderer) -> bool {
-        let form = form.clone();
+        let mut form = form.clone();
         let account_id = form.id.clone();
         update_config_and_reload(
             ctx,
@@ -1401,6 +1712,12 @@ impl ProviderPanel {
                     && !persisted.providers.contains_key(&form.id)
                 {
                     anyhow::bail!("provider account {:?} changed; reopen /provider", form.id);
+                }
+                if form.is_legacy && persisted.providers.contains_key(&form.id) {
+                    persisted
+                        .upgrade_legacy_provider(&form.id)
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    form.is_legacy = false;
                 }
                 Self::apply_account_edit(&form, persisted);
                 Ok(())
@@ -1415,7 +1732,7 @@ impl ProviderPanel {
     fn apply_account_edit(form: &EditForm, desired: &mut Config) {
         let api_key = form.api_key.trim();
         let base_url = form.base_url.trim();
-        let preset = form.preset();
+        let protocol = form.protocol();
         let normalize_for = |protocol: &str, raw: &str| -> String {
             if provider_preset::ProviderType::from_alias(protocol)
                 == Some(provider_preset::ProviderType::Gemini)
@@ -1425,59 +1742,63 @@ impl ProviderPanel {
                 raw.to_string()
             }
         };
-        // Only rewrite the vendor when the user actually changed it (and the
-        // account isn't gateway-locked) — a no-op edit must not normalize a
-        // `deepseek`/custom provider to the fallback preset, and a CodingPlan
-        // account's wire must never change. When the new preset is keyless, drop
-        // any stale api_key.
+        // Protocol changes are applied directly. The provider identity stays
+        // stable and only the account/default endpoint protocol is synchronized.
         let vendor_changed = !form.vendor_locked
             && !form.protocol_locked
             && form.preset_idx != form.original_preset_idx;
-        let clear_key =
-            vendor_changed && matches!(preset.auth_kind, provider_preset::AuthKind::None);
         if form.is_legacy {
             if let Some(p) = desired.providers.get_mut(&form.id) {
                 if vendor_changed {
                     // 新配置统一保存标准协议名（chat-completions / responses / anthropic / gemini）。
-                    p.provider_type = preset.provider_type.config_protocol().to_string();
+                    p.provider_type = protocol.id.to_string();
                 }
-                if clear_key {
-                    p.api_key = None;
-                } else if !api_key.is_empty() {
+                if !api_key.is_empty() {
                     p.api_key = Some(api_key.to_string());
                 }
                 if !base_url.is_empty() {
                     p.base_url = Some(normalize_for(&p.provider_type, base_url));
                 }
             }
-        } else if let Some(a) = desired.provider_accounts.get_mut(&form.id) {
-            if vendor_changed {
-                // 新配置统一保存四大标准协议名（chat-completions / responses / anthropic / gemini）。
-                a.provider = preset.provider_type.config_protocol().to_string();
-            }
-            if clear_key {
-                a.api_key = None;
-            } else if !api_key.is_empty() {
-                a.api_key = Some(api_key.to_string());
+        } else if desired.provider_accounts.contains_key(&form.id) {
+            let provider = desired
+                .provider_accounts
+                .get(&form.id)
+                .map(|account| account.provider.clone())
+                .unwrap_or_default();
+            let previous_base_url = desired
+                .provider_accounts
+                .get(&form.id)
+                .and_then(|account| account.base_url.clone());
+            desired.set_account_default_protocol(&form.id, protocol.id);
+            if !api_key.is_empty() {
+                if let Some(account) = desired.provider_accounts.get_mut(&form.id) {
+                    account.api_key = Some(api_key.to_string());
+                }
             }
             if !base_url.is_empty() {
-                let normalized = normalize_for(&a.provider, base_url);
-                let default = provider_preset::preset(&a.provider).and_then(|p| p.default_base_url);
-                a.base_url = (Some(normalized.as_str()) != default).then_some(normalized);
+                let normalized = normalize_for(protocol.id, base_url);
+                let default = provider_catalog::provider(&provider)
+                    .and_then(|provider| provider.default_base_url)
+                    .or_else(|| {
+                        provider_preset::legacy_preset(&provider).and_then(|p| p.default_base_url)
+                    });
+                let normalized_override =
+                    (Some(normalized.as_str()) != default).then_some(normalized);
+                if normalized_override != previous_base_url {
+                    desired.set_account_default_base_url(&form.id, normalized_override);
+                }
             }
         } else if let Some(original_provider) = &form.materialize_provider {
-            let provider = if vendor_changed {
-                preset.provider_type.config_protocol().to_string()
-            } else {
-                original_provider.clone()
-            };
+            let provider = original_provider.clone();
             let normalized = normalize_for(&provider, base_url);
             let provider_default =
-                provider_preset::preset(&provider).and_then(|p| p.default_base_url);
+                provider_preset::preset_or_compatible(&provider).default_base_url;
             desired.provider_accounts.insert(
                 form.id.clone(),
                 ProviderAccountConfig {
                     provider,
+                    protocol: Some(protocol.id.to_string()),
                     display_name: None,
                     api_key: (!api_key.is_empty()).then(|| api_key.to_string()),
                     base_url: (!normalized.is_empty()
@@ -1488,6 +1809,7 @@ impl ProviderPanel {
                     enterprise_url: None,
                     ephemeral: false,
                     compat: Default::default(),
+                    ..Default::default()
                 },
             );
         }
@@ -1505,12 +1827,15 @@ impl ProviderPanel {
         if model_name.is_empty() {
             return false;
         }
-        let requested_window = form
-            .window
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|window| *window > 0);
+        let requested_window = if form.window_touched {
+            form.window
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|window| *window > 0)
+        } else {
+            None
+        };
         let requested_max_tokens = form
             .max_tokens
             .trim()
@@ -1527,6 +1852,7 @@ impl ProviderPanel {
             .and_then(|capabilities| capabilities.reasoning_levels.clone())
             .filter(|levels| !levels.is_empty());
         let edit_id = form.edit_id.clone();
+        let selected_endpoint = form.selected_endpoint().map(str::to_string);
         let needs_key = form.edit_id.is_none() && form.account_needs_key();
         let api_key = form.api_key.trim().to_string();
         let make_default = form.make_default;
@@ -1565,6 +1891,7 @@ impl ProviderPanel {
                         account_id.clone(),
                         ProviderAccountConfig {
                             provider: account_id.clone(),
+                            protocol: None,
                             display_name: None,
                             api_key: None,
                             base_url: preset.default_base_url.map(str::to_string),
@@ -1573,6 +1900,7 @@ impl ProviderPanel {
                             enterprise_url: None,
                             ephemeral: false,
                             compat: Default::default(),
+                            ..Default::default()
                         },
                     );
                 }
@@ -1592,6 +1920,7 @@ impl ProviderPanel {
                 let recommended_history = recommended_reasoning_history(
                     persisted,
                     &account_id,
+                    selected_endpoint.as_deref(),
                     &model_name,
                     reasoning_model,
                 );
@@ -1613,7 +1942,10 @@ impl ProviderPanel {
                     let signed_thinking = grok || gemini;
                     if let Some(model) = persisted.models.get_mut(id) {
                         model.model = model_name.clone();
-                        model.context_window = context_window;
+                        model.endpoint = selected_endpoint.clone();
+                        if form.window_touched {
+                            model.context_window = requested_window;
+                        }
                         if max_tokens_touched {
                             model.max_tokens = requested_max_tokens;
                         }
@@ -1632,7 +1964,9 @@ impl ProviderPanel {
                         }
                     } else if let Some(provider) = persisted.providers.get_mut(id) {
                         provider.model = model_name.clone();
-                        provider.context_window = context_window;
+                        if form.window_touched {
+                            provider.context_window = context_window;
+                        }
                         if max_tokens_touched {
                             provider.max_tokens = requested_max_tokens;
                         }
@@ -1672,10 +2006,11 @@ impl ProviderPanel {
                         model_id.clone(),
                         ModelProfileConfig {
                             account: account_id.clone(),
+                            endpoint: selected_endpoint.clone(),
                             model: model_name.clone(),
                             display_name: None,
                             system_prompt: None,
-                            context_window,
+                            context_window: requested_window,
                             max_tokens: requested_max_tokens,
                             capable_model: None,
                             thinking_type: None,
@@ -1762,6 +2097,28 @@ impl ProviderPanel {
                     persisted.provider_accounts.remove(&id);
                     persisted.providers.remove(&id);
                     persisted.models.retain(|_, model| model.account != id);
+                    persisted
+                        .provider_endpoints
+                        .retain(|_, endpoint| endpoint.account != id);
+                } else if self.tab == Tab::Endpoints {
+                    if persisted
+                        .models
+                        .values()
+                        .any(|model| model.endpoint.as_deref() == Some(&id))
+                    {
+                        anyhow::bail!("endpoint `{id}` is still referenced by a model");
+                    }
+                    if let Some(endpoint) = persisted.provider_endpoints.remove(&id) {
+                        if let Some(account) =
+                            persisted.provider_accounts.get_mut(&endpoint.account)
+                        {
+                            if account.default_endpoint.as_deref() == Some(&id) {
+                                account.protocol = Some(endpoint.protocol);
+                                account.base_url = Some(endpoint.base_url);
+                                account.default_endpoint = None;
+                            }
+                        }
+                    }
                 } else {
                     persisted.models.remove(&id);
                     persisted.providers.remove(&id);
@@ -1809,6 +2166,8 @@ impl Modal for ProviderPanel {
                 }
                 KeyCode::Tab | KeyCode::Down => form.advance_focus(true),
                 KeyCode::BackTab | KeyCode::Up => form.advance_focus(false),
+                KeyCode::Left if form.focus == FormField::Provider => form.cycle_provider(false),
+                KeyCode::Right if form.focus == FormField::Provider => form.cycle_provider(true),
                 KeyCode::Left if form.focus == FormField::Preset => form.cycle_preset(false),
                 KeyCode::Right if form.focus == FormField::Preset => form.cycle_preset(true),
                 KeyCode::Char(c) => match form.focus {
@@ -1937,18 +2296,34 @@ impl Modal for ProviderPanel {
                 KeyCode::Up => form.advance_focus(false),
                 KeyCode::Left if form.focus == ModelField::Account => {
                     form.cycle_account(false);
+                    form.endpoint_ids = endpoint_choices(&ctx.config, form.account_id());
+                    form.endpoint_idx = 0;
                     form.start_fetch(&ctx.config, ctx.wake_tx.clone());
                 }
                 KeyCode::Right if form.focus == ModelField::Account => {
                     form.cycle_account(true);
+                    form.endpoint_ids = endpoint_choices(&ctx.config, form.account_id());
+                    form.endpoint_idx = 0;
+                    form.start_fetch(&ctx.config, ctx.wake_tx.clone());
+                }
+                KeyCode::Left if form.focus == ModelField::Endpoint => {
+                    form.cycle_endpoint(false);
+                    form.start_fetch(&ctx.config, ctx.wake_tx.clone());
+                }
+                KeyCode::Right if form.focus == ModelField::Endpoint => {
+                    form.cycle_endpoint(true);
                     form.start_fetch(&ctx.config, ctx.wake_tx.clone());
                 }
                 KeyCode::Left if form.can_cycle_account_from_model() => {
                     form.cycle_account(false);
+                    form.endpoint_ids = endpoint_choices(&ctx.config, form.account_id());
+                    form.endpoint_idx = 0;
                     form.start_fetch(&ctx.config, ctx.wake_tx.clone());
                 }
                 KeyCode::Right if form.can_cycle_account_from_model() => {
                     form.cycle_account(true);
+                    form.endpoint_ids = endpoint_choices(&ctx.config, form.account_id());
+                    form.endpoint_idx = 0;
                     form.start_fetch(&ctx.config, ctx.wake_tx.clone());
                 }
                 KeyCode::Char(' ') if form.focus == ModelField::MakeDefault => {
@@ -2050,6 +2425,42 @@ impl Modal for ProviderPanel {
             return Ok(ModalAction::Continue);
         }
 
+        // ── Add / edit endpoint ──
+        if let Mode::Endpoint(form) = &mut self.mode {
+            match code {
+                KeyCode::Esc => self.mode = Mode::List,
+                KeyCode::Tab | KeyCode::Down => form.advance_focus(true),
+                KeyCode::BackTab | KeyCode::Up => form.advance_focus(false),
+                KeyCode::Left if form.focus == EndpointField::Account => form.cycle_account(false),
+                KeyCode::Right if form.focus == EndpointField::Account => form.cycle_account(true),
+                KeyCode::Left if form.focus == EndpointField::Protocol => {
+                    form.cycle_protocol(false)
+                }
+                KeyCode::Right if form.focus == EndpointField::Protocol => {
+                    form.cycle_protocol(true)
+                }
+                KeyCode::Char(c) if form.focus == EndpointField::BaseUrl => form.base_url.push(c),
+                KeyCode::Backspace if form.focus == EndpointField::BaseUrl => {
+                    form.base_url.pop();
+                }
+                KeyCode::Enter => {
+                    let is_last = form.fields().last().copied() == Some(form.focus);
+                    if is_last {
+                        let form = form.clone();
+                        if self.save_endpoint(&form, ctx, renderer) {
+                            return Ok(ModalAction::Close);
+                        }
+                        self.mode = Mode::Endpoint(form);
+                    } else {
+                        form.advance_focus(true);
+                    }
+                }
+                _ => {}
+            }
+            self.draw(buf, state, ctx, renderer);
+            return Ok(ModalAction::Continue);
+        }
+
         // ── List mode (plugin-style: type filters, Ctrl+key acts) ──
         let len = self.current_len(&ctx.config);
         match code {
@@ -2064,7 +2475,8 @@ impl Modal for ProviderPanel {
             KeyCode::Tab | KeyCode::BackTab => {
                 let next = match self.tab {
                     Tab::Accounts => Tab::Models,
-                    Tab::Models => Tab::Accounts,
+                    Tab::Models => Tab::Endpoints,
+                    Tab::Endpoints => Tab::Accounts,
                 };
                 self.switch_tab(next);
             }
@@ -2085,10 +2497,9 @@ impl Modal for ProviderPanel {
             // Ctrl+E: edit the selected row.
             code if crate::input::key_action::is_ctrl_letter(code, mods, 'e') => {
                 self.pending_delete = None;
-                if let Some(id) = self
-                    .selected_id(&ctx.config)
-                    .filter(|i| i != ADD_PROVIDER_ROW && i != ADD_MODEL_ROW)
-                {
+                if let Some(id) = self.selected_id(&ctx.config).filter(|i| {
+                    i != ADD_PROVIDER_ROW && i != ADD_MODEL_ROW && i != ADD_ENDPOINT_ROW
+                }) {
                     self.mode = match self.tab {
                         Tab::Accounts => Mode::EditAccount(Self::open_edit(&ctx.config, &id)),
                         Tab::Models => match ModelForm::new_edit(&ctx.config, &id) {
@@ -2098,6 +2509,9 @@ impl Modal for ProviderPanel {
                             }
                             None => Mode::List,
                         },
+                        Tab::Endpoints => EndpointForm::edit(&ctx.config, &id)
+                            .map(Mode::Endpoint)
+                            .unwrap_or(Mode::List),
                     };
                 }
             }
@@ -2106,10 +2520,9 @@ impl Modal for ProviderPanel {
             // Match Unix-raw `\u{4}` as well as CONTROL+'d' — otherwise Linux
             // arms nothing and the byte falls through into the search filter.
             code if crate::input::key_action::is_ctrl_letter(code, mods, 'd') => {
-                if let Some(id) = self
-                    .selected_id(&ctx.config)
-                    .filter(|i| i != ADD_PROVIDER_ROW && i != ADD_MODEL_ROW)
-                {
+                if let Some(id) = self.selected_id(&ctx.config).filter(|i| {
+                    i != ADD_PROVIDER_ROW && i != ADD_MODEL_ROW && i != ADD_ENDPOINT_ROW
+                }) {
                     let is_account = self.tab == Tab::Accounts;
                     let is_virtual_preset =
                         is_account && Self::is_virtual_account_row(&ctx.config, &id);
@@ -2162,6 +2575,17 @@ impl Modal for ProviderPanel {
                             self.query.clear();
                             self.selected = 0;
                         }
+                        Tab::Endpoints if id == ADD_ENDPOINT_ROW => {
+                            self.mode = Mode::Endpoint(EndpointForm::new(
+                                &ctx.config,
+                                self.account_filter.as_deref(),
+                            ));
+                        }
+                        Tab::Endpoints => {
+                            if self.set_default_endpoint(&id, ctx, renderer) {
+                                return Ok(ModalAction::Close);
+                            }
+                        }
                     }
                 }
             }
@@ -2181,7 +2605,11 @@ impl Modal for ProviderPanel {
             &crate::i18n::t(crate::i18n::Msg::ProviderPanelTabModels),
             self.tab == Tab::Models,
         );
-        items.push((format!("{t0}   {t1}"), String::new()));
+        let t2 = tab_chip(
+            &crate::i18n::t(crate::i18n::Msg::ProviderPanelTabEndpoints),
+            self.tab == Tab::Endpoints,
+        );
+        items.push((format!("{t0}   {t1}   {t2}"), String::new()));
         items.push((String::new(), String::new()));
 
         let mut selected = items.len(); // nothing highlighted by default
@@ -2295,6 +2723,50 @@ impl Modal for ProviderPanel {
                             crate::i18n::t(crate::i18n::Msg::ProviderPanelModelsHint).into_owned()
                         };
                     }
+                    Tab::Endpoints => {
+                        let ids = self.filtered_ids(&ctx.config);
+                        for id in &ids {
+                            let Some(endpoint) = ctx.config.provider_endpoints.get(id) else {
+                                continue;
+                            };
+                            let is_default = ctx
+                                .config
+                                .provider_accounts
+                                .get(&endpoint.account)
+                                .is_some_and(|account| {
+                                    account.default_endpoint.as_deref() == Some(id)
+                                });
+                            let mark = if is_default {
+                                format!(
+                                    "  ● [{}]",
+                                    crate::i18n::t(crate::i18n::Msg::ProviderPanelDefaultBadge)
+                                )
+                            } else {
+                                String::new()
+                            };
+                            items.push((
+                                id.clone(),
+                                format!(
+                                    "{} · {} · {}{}",
+                                    endpoint.account, endpoint.protocol, endpoint.base_url, mark
+                                ),
+                            ));
+                        }
+                        items.push((
+                            crate::i18n::t(crate::i18n::Msg::ProviderPanelAddEndpointRow)
+                                .into_owned(),
+                            String::new(),
+                        ));
+                        hint = if let Some(account) = &self.account_filter {
+                            crate::i18n::t(crate::i18n::Msg::ProviderPanelFilteredEndpointsHint {
+                                account,
+                            })
+                            .into_owned()
+                        } else {
+                            crate::i18n::t(crate::i18n::Msg::ProviderPanelEndpointsHint)
+                                .into_owned()
+                        };
+                    }
                 }
                 // List rows begin at LIST_HEADER_ROWS (tab bar, blank, search
                 // box, blank).
@@ -2303,8 +2775,41 @@ impl Modal for ProviderPanel {
                         (self.selected + LIST_HEADER_ROWS).min(items.len().saturating_sub(1));
                 }
             }
+            Mode::Endpoint(form) => {
+                let field_row = |label: &str, value: String, focused: bool| {
+                    let marker = if focused { "▸ " } else { "  " };
+                    (format!("{marker}{label}: {value}"), String::new())
+                };
+                let title = if form.id.is_some() {
+                    crate::i18n::t(crate::i18n::Msg::ProviderPanelEditEndpointTitle {
+                        id: form.id.as_deref().unwrap_or_default(),
+                    })
+                    .into_owned()
+                } else {
+                    crate::i18n::t(crate::i18n::Msg::ProviderPanelAddEndpointTitle).into_owned()
+                };
+                items.push((title, String::new()));
+                items.push((String::new(), String::new()));
+                items.push(field_row(
+                    &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldAccount),
+                    form.account_id().unwrap_or("").to_string(),
+                    form.focus == EndpointField::Account,
+                ));
+                items.push(field_row(
+                    &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldProtocol),
+                    provider_catalog::PROTOCOLS[form.protocol_idx]
+                        .display_name
+                        .to_string(),
+                    form.focus == EndpointField::Protocol,
+                ));
+                items.push(field_row(
+                    &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldBaseUrl),
+                    form.base_url.clone(),
+                    form.focus == EndpointField::BaseUrl,
+                ));
+                hint = crate::i18n::t(crate::i18n::Msg::ProviderPanelEndpointFormHint).into_owned();
+            }
             Mode::Add(form) => {
-                let p = form.preset();
                 let field_row = |label: &str, value: String, focused: bool| {
                     let marker = if focused { "▸ " } else { "  " };
                     (format!("{marker}{label}: {value}"), String::new())
@@ -2325,6 +2830,15 @@ impl Modal for ProviderPanel {
                     form.focus == FormField::Name,
                 ));
                 items.push(field_row(
+                    &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldProvider),
+                    format!(
+                        "‹ {} ›   ({})",
+                        form.provider().display_name,
+                        crate::i18n::t(crate::i18n::Msg::ProviderPanelSwitchHint)
+                    ),
+                    form.focus == FormField::Provider,
+                ));
+                items.push(field_row(
                     &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldProtocol),
                     format!(
                         "‹ {} ›   ({})",
@@ -2338,23 +2852,12 @@ impl Modal for ProviderPanel {
                     form.base_url.clone(),
                     form.focus == FormField::BaseUrl,
                 ));
-                if !matches!(p.auth_kind, provider_preset::AuthKind::None) {
-                    let masked = "•".repeat(form.api_key.chars().count());
-                    let env_hint = p
-                        .api_key_env
-                        .map(|e| {
-                            format!(
-                                "   ({})",
-                                crate::i18n::t(crate::i18n::Msg::ProviderPanelEnvHint { env: e })
-                            )
-                        })
-                        .unwrap_or_default();
-                    items.push(field_row(
-                        &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldApiKey),
-                        format!("{masked}{env_hint}"),
-                        form.focus == FormField::ApiKey,
-                    ));
-                }
+                let masked = "•".repeat(form.api_key.chars().count());
+                items.push(field_row(
+                    &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldApiKey),
+                    masked,
+                    form.focus == FormField::ApiKey,
+                ));
                 // Account-only form — model/window/default moved to the 模型 tab.
                 hint = crate::i18n::t(crate::i18n::Msg::ProviderPanelAddAccountHint).into_owned();
             }
@@ -2371,7 +2874,6 @@ impl Modal for ProviderPanel {
                     String::new(),
                 ));
                 items.push((String::new(), String::new()));
-                let p = form.preset();
                 let protocol_label = crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldProtocol);
                 if form.vendor_locked || form.protocol_locked {
                     // Gateway-managed accounts lock protocol + key; curated
@@ -2400,7 +2902,7 @@ impl Modal for ProviderPanel {
                     form.base_url.clone(),
                     form.focus == FormField::BaseUrl,
                 ));
-                if !form.vendor_locked && !matches!(p.auth_kind, provider_preset::AuthKind::None) {
+                if !form.vendor_locked {
                     let masked = "•".repeat(form.api_key.chars().count());
                     items.push(field_row(
                         &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldApiKey),
@@ -2462,6 +2964,15 @@ impl Modal for ProviderPanel {
                         ));
                     }
                 }
+                items.push(field_row(
+                    &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldEndpoint),
+                    format!(
+                        "‹ {} ›   ({})",
+                        form.endpoint_label(),
+                        crate::i18n::t(crate::i18n::Msg::ProviderPanelSwitchHint)
+                    ),
+                    form.focus == ModelField::Endpoint,
+                ));
                 let model_display = if form.model.is_empty() {
                     crate::i18n::t(crate::i18n::Msg::ProviderPanelModelPlaceholder).into_owned()
                 } else {
@@ -2614,6 +3125,7 @@ impl Modal for ProviderPanel {
                         recommended_reasoning_history(
                             &ctx.config,
                             form.account_id(),
+                            form.selected_endpoint(),
                             &form.model,
                             form.reasoning_model,
                         )
@@ -2802,6 +3314,8 @@ mod tests {
             account_ids: vec!["acc".into()],
             needs_key: vec![false],
             account_idx: 0,
+            endpoint_ids: vec![String::new()],
+            endpoint_idx: 0,
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
@@ -2866,6 +3380,8 @@ mod tests {
             account_ids: vec!["acc".into()],
             needs_key: vec![false],
             account_idx: 0,
+            endpoint_ids: vec![String::new()],
+            endpoint_idx: 0,
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
@@ -2907,6 +3423,8 @@ mod tests {
             account_ids: vec!["acc".into()],
             needs_key: vec![false],
             account_idx: 0,
+            endpoint_ids: vec![String::new()],
+            endpoint_idx: 0,
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
@@ -2952,6 +3470,8 @@ mod tests {
             account_ids: vec!["acc".into()],
             needs_key: vec![false],
             account_idx: 0,
+            endpoint_ids: vec![String::new()],
+            endpoint_idx: 0,
             api_key: String::new(),
             model: "grok-4".into(),
             window: String::new(),
@@ -2995,29 +3515,30 @@ mod tests {
             f.fields(),
             vec![
                 FormField::Name,
+                FormField::Provider,
                 FormField::Preset,
                 FormField::BaseUrl,
                 FormField::ApiKey,
             ]
         );
         assert!(f.base_url.is_empty());
-        assert_eq!(f.protocol_label(), "OpenAI");
+        assert_eq!(f.protocol().id, "chat-completions");
         f.cycle_preset(true);
-        assert_eq!(f.protocol_label(), "Anthropic");
-        assert_eq!(f.preset().id, "anthropic-compatible");
+        assert_eq!(f.protocol_label(), "OpenAI Responses");
+        assert_eq!(f.protocol().id, "responses");
         f.cycle_preset(true);
-        assert_eq!(f.protocol_label(), "Responses");
-        assert_eq!(f.preset().id, "responses-compatible");
+        assert_eq!(f.protocol_label(), "Anthropic Messages");
+        assert_eq!(f.protocol().id, "anthropic");
         f.cycle_preset(true);
-        assert_eq!(f.protocol_label(), "Gemini");
-        assert_eq!(f.preset().id, "gemini-compatible");
+        assert_eq!(f.protocol_label(), "Gemini generateContent");
+        assert_eq!(f.protocol().id, "gemini");
         f.cycle_preset(true);
-        assert_eq!(f.protocol_label(), "OpenAI");
+        assert_eq!(f.protocol_label(), "OpenAI Chat Completions");
 
         // 切换为 Gemini 时，`/v1` 自动替换为 `/v1beta`，纯主机名自动补齐 `/v1beta`。
         f.base_url = "http://127.0.0.1:3425/v1".into();
         f.cycle_preset(false);
-        assert_eq!(f.protocol_label(), "Gemini");
+        assert_eq!(f.protocol_label(), "Gemini generateContent");
         assert_eq!(f.base_url, "http://127.0.0.1:3425/v1beta");
 
         let mut cfg: Config = serde_json::from_value(serde_json::json!({
@@ -3028,7 +3549,7 @@ mod tests {
         .unwrap();
         let mut edit = ProviderPanel::open_edit(&cfg, "local");
         edit.cycle_preset(false);
-        assert_eq!(edit.protocol_label(), "Gemini");
+        assert_eq!(edit.protocol_label(), "Gemini generateContent");
         assert_eq!(edit.base_url, "http://127.0.0.1:3425/v1beta");
         ProviderPanel::apply_account_edit(&edit, &mut cfg);
         assert_eq!(
@@ -3038,10 +3559,10 @@ mod tests {
 
         // 自定义版本后缀（如 `/v3`）切换为 Gemini 时保持原样，不追加 `/v1beta`
         f.cycle_preset(true);
-        assert_eq!(f.protocol_label(), "OpenAI");
+        assert_eq!(f.protocol_label(), "OpenAI Chat Completions");
         f.base_url = "http://127.0.0.1:3425/v3".into();
         f.cycle_preset(false);
-        assert_eq!(f.protocol_label(), "Gemini");
+        assert_eq!(f.protocol_label(), "Gemini generateContent");
         assert_eq!(f.base_url, "http://127.0.0.1:3425/v3");
     }
 
@@ -3066,45 +3587,23 @@ mod tests {
         assert_eq!(leg.base_url, "https://legacy/v1");
         // Protocol toggle pre-filled from the wire (openai → OpenAI-compatible),
         // and original == preset so a no-op edit won't rewrite the real provider.
-        assert_eq!(leg.protocol_label(), "OpenAI");
+        assert_eq!(leg.protocol_label(), "OpenAI Chat Completions");
         assert_eq!(leg.preset_idx, leg.original_preset_idx);
         let acc = ProviderPanel::open_edit(&cfg, "acc");
         assert!(!acc.is_legacy);
         assert_eq!(acc.base_url, "https://mirror/v1");
         assert!(acc.api_key.is_empty()); // blank = keep existing
                                          // deepseek is openai-wire → OpenAI-compatible toggle.
-        assert_eq!(acc.protocol_label(), "OpenAI");
+        assert_eq!(acc.protocol_label(), "OpenAI Chat Completions");
     }
 
     #[test]
-    fn open_edit_prefills_and_materializes_virtual_preset_account() {
-        let mut cfg = Config::default();
-        let mut edit = ProviderPanel::open_edit(&cfg, "deepseek");
-
-        assert_eq!(edit.base_url, "https://api.deepseek.com/v1");
-        assert_eq!(edit.materialize_provider.as_deref(), Some("deepseek"));
-        assert!(edit.protocol_locked);
-        assert!(!edit.fields().contains(&FormField::Preset));
-        assert!(edit.fields().contains(&FormField::ApiKey));
-        let original_preset = edit.preset_idx;
-        edit.cycle_preset(true);
-        assert_eq!(
-            edit.preset_idx, original_preset,
-            "curated vendor protocol must stay locked"
-        );
-        edit.api_key = "sk-test".into();
-        ProviderPanel::apply_account_edit(&edit, &mut cfg);
-
-        let account = cfg
-            .provider_accounts
-            .get("deepseek")
-            .expect("editing a virtual preset must create its account");
-        assert_eq!(account.provider, "deepseek");
-        assert_eq!(account.api_key.as_deref(), Some("sk-test"));
-        assert!(
-            account.base_url.is_none(),
-            "the preset default need not be duplicated in persisted config"
-        );
+    fn unconfigured_vendor_ids_are_not_account_rows() {
+        let cfg = Config::default();
+        let edit = ProviderPanel::open_edit(&cfg, "deepseek");
+        assert!(edit.materialize_provider.is_none());
+        assert!(!edit.protocol_locked);
+        assert!(ProviderPanel::account_ids(&cfg).is_empty());
     }
 
     #[test]
@@ -3242,10 +3741,13 @@ mod tests {
         assert!(recommended_reasoning_history(
             &cfg,
             "g",
+            None,
             "gemini-2.5-pro",
             true
         ));
-        assert!(!recommended_reasoning_history(&cfg, "o", "gpt-4o", true));
+        assert!(!recommended_reasoning_history(
+            &cfg, "o", None, "gpt-4o", true
+        ));
     }
 
     #[test]
@@ -3344,8 +3846,8 @@ mod tests {
             id: "account".into(),
             is_legacy: false,
             materialize_provider: None,
-            preset_idx: compat_preset_idx("openai-compatible"),
-            original_preset_idx: compat_preset_idx("openai-compatible"),
+            preset_idx: protocol_idx("chat-completions"),
+            original_preset_idx: protocol_idx("chat-completions"),
             vendor_locked: false,
             protocol_locked: false,
             api_key: String::new(),
@@ -3411,14 +3913,14 @@ mod tests {
         }))
         .unwrap();
         let mut p = ProviderPanel::open();
-        // Empty query → configured accounts + all unconfigured preset vendors.
+        // Empty query → only configured accounts.
         let all = p.filtered_ids(&cfg);
         assert!(all.contains(&"openai-main".to_string()) && all.contains(&"deep".to_string()));
-        assert!(all.len() > 2, "preset vendors are also listed");
-        // Match by id substring: the "deep" account AND the "deepseek" preset.
+        assert_eq!(all.len(), 2);
+        // Match by id substring.
         p.query = "deep".into();
         let d = p.filtered_ids(&cfg);
-        assert!(d.contains(&"deep".to_string()) && d.contains(&"deepseek".to_string()));
+        assert_eq!(d, vec!["deep".to_string()]);
         // Match by vendor: "openai-main" (provider openai) surfaces for "openai".
         p.query = "openai".into();
         assert!(p.filtered_ids(&cfg).contains(&"openai-main".to_string()));
@@ -3428,36 +3930,15 @@ mod tests {
     }
 
     #[test]
-    fn account_ids_lists_unconfigured_preset_vendors() {
+    fn account_ids_lists_only_configured_accounts() {
         let cfg: Config = serde_json::from_value(serde_json::json!({
             "provider_accounts": { "JeikCode": { "provider": "openai", "base_url": "" } }
         }))
         .unwrap();
         let ids = ProviderPanel::account_ids(&cfg);
-        assert!(
-            ids.first() == Some(&"JeikCode".to_string()),
-            "configured first"
-        );
-        assert!(ids.contains(&"taotoken".to_string()), "TaoToken is listed");
-        assert!(
-            ids.contains(&"deepseek".to_string()),
-            "unconfigured vendor listed"
-        );
-        // Custom-endpoint presets are reached via the add-custom row, not listed.
-        assert!(!ids.contains(&"openai-compatible".to_string()));
-        assert!(!ids.contains(&"anthropic-compatible".to_string()));
-        assert!(!ids.contains(&"gemini-compatible".to_string()));
-        assert!(
-            ids.contains(&"gemini".to_string()),
-            "official Gemini listed"
-        );
-        // JeikCode-named DIY accounts are editable like any other account.
-        assert!(ids.contains(&"jeikcode".to_string()) || !ids.is_empty());
-        // A preset without a default endpoint (nothing to dispatch against) is
-        // not listed either.
-        assert!(!ids.contains(&"xiaomi-mimo".to_string()));
-        // A keyed preset vendor prompts for a key when you add its first model.
-        assert!(account_needs_key(&cfg, "deepseek"));
+        assert_eq!(ids, vec!["JeikCode".to_string()]);
+        assert!(!ids.contains(&"deepseek".to_string()));
+        assert!(!ids.contains(&"taotoken".to_string()));
     }
 
     #[test]
@@ -3474,7 +3955,7 @@ mod tests {
         assert_eq!(ProviderPanel::account_label(&cfg, "taotoken"), "TaoToken");
         assert_eq!(
             ProviderPanel::account_label(&Config::default(), "taotoken"),
-            "TaoToken"
+            "taotoken"
         );
         assert_eq!(
             ProviderPanel::account_label(&cfg, "custom-openai"),

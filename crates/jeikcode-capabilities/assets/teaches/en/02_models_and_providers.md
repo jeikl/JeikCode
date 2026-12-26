@@ -2,36 +2,52 @@
 
 Config file: `~/.jeikcode/config.toml` or `$JEIKCODE_HOME/config.toml`. Call `jeikcode_config(action="reload")` or run `/reload` after edits.
 
+## Providers, Protocols, Accounts, and Endpoints
+
+- **Provider**: vendor identity. Only `custom` is built in; other providers are registered explicitly by a distribution or host.
+- **Protocol**: `chat-completions`, `responses`, `anthropic`, or `gemini`, independent from provider identity.
+- **Account**: stores the API key, TLS settings, and compatibility options; multiple endpoints can share it.
+- **Endpoint**: `account + protocol + base_url`. One account/key can serve several protocols or addresses.
+- **Model**: references an account and optionally a concrete endpoint; otherwise it follows the account default.
+
+TUI, WebUI, and VS Code use the same backend catalog and setup service instead of maintaining separate vendor lists. Protocol or URL changes are saved directly without an automatic probe; users verify availability through model probing or an actual message.
+
 ## Example
 
 ```toml
-default_model = "deepseek/v4-pro"
+default_model = "gateway/responses-model"
 language = "en"
 
-[provider_accounts.deepseek]
-provider = "deepseek"
+[provider_accounts.gateway]
+provider = "custom"
+protocol = "chat-completions"
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 
-[provider_accounts.custom-proxy]
-provider = "chat-completions"
-api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
-base_url = "https://api.your-proxy.com/v1"
+[provider_endpoints.gateway-chat]
+account = "gateway"
+protocol = "chat-completions"
+base_url = "https://gateway.example/v1"
 
-[models."deepseek/v4-pro"]
-account = "deepseek"
-model = "deepseek-v4-pro"
-context_window = 1000000
-max_tokens = 384000
+[provider_endpoints.gateway-responses]
+account = "gateway"
+protocol = "responses"
+base_url = "https://gateway.example/v1"
+
+[models."gateway/chat-model"]
+account = "gateway"
+endpoint = "gateway-chat"
+model = "chat-model"
+context_window = 128000
+max_tokens = 65536
+
+[models."gateway/responses-model"]
+account = "gateway"
+endpoint = "gateway-responses"
+model = "responses-model"
+# Omitting context_window uses model capability recommendations, then the protocol default.
 reasoning_model = true
 reasoning_history = "include"
-reasoning_effort = "max"
-reasoning_levels = ["low", "medium", "high", "max"]
-
-[models."custom/gpt4o"]
-account = "custom-proxy"
-model = "gpt-4o"
-context_window = 128000
-reasoning_history = "exclude"
+reasoning_effort = "high"
 image_input = true
 extra_headers = { "X-Title" = "JeikCode" }
 extra_body = { provider = { order = ["openai"] } }
@@ -41,8 +57,17 @@ extra_body = { provider = { order = ["openai"] } }
 
 | Parameter | Purpose |
 | :--- | :--- |
-| `language` | Global UI language: `en`, `vi-VN`, `zh_CN`, `zh_TW`, `ja`, `ko`, `ru`, `fr`, `es`, `de`, `ar` |
-| `context_window` | Total context window token count |
+| `default_model` | Current default model selection ID |
+| `provider_accounts.*.provider` | Provider identity; normally `custom` for new configuration |
+| `provider_accounts.*.protocol` | Account default protocol, overridable per endpoint |
+| `provider_accounts.*.default_endpoint` | Account default endpoint ID |
+| `provider_accounts.*.api_key` | Account API key, shared by multiple endpoints |
+| `provider_endpoints.*.account` | Account that owns the endpoint |
+| `provider_endpoints.*.protocol` | Endpoint protocol |
+| `provider_endpoints.*.base_url` | Endpoint URL |
+| `models.*.account` | Account that owns the model |
+| `models.*.endpoint` | Optional concrete endpoint; empty follows the account default |
+| `context_window` | Explicit context window; omitted values resolve from model capabilities |
 | `max_tokens` | Maximum output tokens, default `65536` |
 | `reasoning_model` | Marks a reasoning model |
 | `reasoning_history` | Sends prior thinking blocks across turns |
@@ -55,9 +80,13 @@ extra_body = { provider = { order = ["openai"] } }
 | `vision_preprocessor_provider` | Top-level key specifying an OCR model for text-only primary models |
 | `evaluator_provider` | Top-level key specifying the `/goal` evaluation model |
 
+## Legacy Configuration Compatibility
+
+Legacy `[providers.*]` entries remain supported without automatic migration or changes to existing selection IDs. Reads use temporary account/model projections; new-schema configuration is materialized only when the user explicitly edits the entry or adds an endpoint.
+
 ## Gateway Compatibility
 
-Place under `[provider_accounts.*]` or `[models.*]`; model values override account values:
+Place these fields under `[provider_accounts.*]`, `[provider_endpoints.*]`, or `[models.*]`. Model values override endpoint values, and endpoint values override account values:
 
 | Parameter | Purpose |
 | :--- | :--- |

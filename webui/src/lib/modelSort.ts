@@ -91,7 +91,8 @@ export function sortModelsByLabel<T>(
 export function sortProviderGroupsByAccountId<
   A extends ActivitySortable & { id: string },
   M extends ActivitySortable,
->(groups: readonly ProviderAccountGroup<A, M>[]): ProviderAccountGroup<A, M>[] {
+  G extends ProviderAccountGroup<A, M>,
+>(groups: readonly G[]): G[] {
   return [...groups].sort((a, b) => compareLabelOrder(a.account.id, b.account.id));
 }
 

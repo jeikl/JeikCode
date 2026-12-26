@@ -9,6 +9,9 @@ import {
   ConfigResponse,
   CreateProviderRequest,
   ModelInfo,
+  ProviderCatalog,
+  ProviderSetupRequest,
+  ProviderSetupEndpoint,
   MessageInfo,
   PatchThinkingRequest,
   ProvidersResponse,
@@ -657,6 +660,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'providerCreate':
           await this._createProvider(msg.provider);
+          break;
+        case 'providerSetup':
+          await this._setupProvider(msg.request);
+          break;
+        case 'providerEndpointSave':
+          await this._saveProviderEndpoint(msg.id, msg.endpoint);
+          break;
+        case 'providerEndpointDelete':
+          await this._deleteProviderEndpoint(msg.id);
           break;
         case 'providerDelete':
           await this._deleteProvider(msg.name);
@@ -1818,6 +1830,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let providers: ProvidersResponse | undefined;
     let config: ConfigResponse | undefined;
     let models: ModelInfo[] | undefined;
+    let catalog: ProviderCatalog | undefined;
+    let endpoints: import('../daemon/types').EndpointInfo[] = [];
     const post = (msg: unknown) => {
       if (!isCurrent()) return;
       // Setup state is process-global. Broadcasting the newest snapshot keeps
@@ -1849,6 +1863,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch {
       if (!isCurrent()) return;
       // Older daemons may not have P0 APIs; provider fetch error already surfaces enough.
+    }
+
+    try {
+      catalog = await this._client.getProviderCatalog();
+      endpoints = (await this._client.listProviderEndpoints()).endpoints;
+      if (!isCurrent()) return;
+      post({
+        type: 'providerConfig',
+        catalog,
+        accounts: config?.accounts ?? [],
+        endpoints,
+      });
+    } catch {
+      if (!isCurrent()) return;
+      post({ type: 'providerConfig', catalog, accounts: config?.accounts ?? [], endpoints });
     }
 
     try {
@@ -1894,6 +1923,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async _createProvider(provider: CreateProviderRequest) {
     try {
       await this._client.createProvider(provider);
+      await this._sendSetupState();
+    } catch (e) {
+      this._broadcastMessage({ type: 'setupError', message: this._messageFromError(e) });
+      await this._sendSetupState();
+    }
+  }
+
+  private async _setupProvider(request: ProviderSetupRequest) {
+    try {
+      await this._client.setupProvider(request);
+      await this._sendSetupState();
+    } catch (e) {
+      this._broadcastMessage({ type: 'setupError', message: this._messageFromError(e) });
+      await this._sendSetupState();
+    }
+  }
+
+  private async _saveProviderEndpoint(
+    id: string | undefined,
+    request: ProviderSetupEndpoint & { set_default?: boolean },
+  ) {
+    try {
+      if (id) await this._client.updateProviderEndpoint(id, request);
+      else await this._client.createProviderEndpoint(request);
+      await this._sendSetupState();
+    } catch (e) {
+      this._broadcastMessage({ type: 'setupError', message: this._messageFromError(e) });
+      await this._sendSetupState();
+    }
+  }
+
+  private async _deleteProviderEndpoint(id: string) {
+    try {
+      await this._client.deleteProviderEndpoint(id);
       await this._sendSetupState();
     } catch (e) {
       this._broadcastMessage({ type: 'setupError', message: this._messageFromError(e) });

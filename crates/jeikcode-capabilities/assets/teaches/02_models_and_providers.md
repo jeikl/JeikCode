@@ -2,36 +2,52 @@
 
 配置文件：`~/.jeikcode/config.toml` 或 `$JEIKCODE_HOME/config.toml`。修改后调用 `jeikcode_config(action="reload")` 或输入 `/reload` 生效。
 
+## 提供商、协议、账号与端点
+
+- **提供商（Provider）**：厂商身份。当前仅内置 `custom`；其他提供商由发行版或宿主显式注册。
+- **协议（Protocol）**：`chat-completions`、`responses`、`anthropic`、`gemini`，与提供商身份解耦。
+- **账号（Account）**：保存 API Key、TLS 与兼容参数，可被多个端点共享。
+- **端点（Endpoint）**：`account + protocol + base_url`。同一账号/Key 可同时用于多个协议或地址。
+- **模型（Model）**：引用账号，可选具体端点；未选端点时跟随账号默认端点。
+
+TUI、WebUI 与 VS Code 使用同一份后端目录和 Setup 服务，不各自维护厂商列表。切换协议或地址会直接保存，不自动探活；是否可用由用户通过模型探测或实际发消息验证。
+
 ## 配置示例
 
 ```toml
-default_model = "deepseek/v4-pro"
+default_model = "gateway/responses-model"
 language = "en"
 
-[provider_accounts.deepseek]
-provider = "deepseek"
+[provider_accounts.gateway]
+provider = "custom"
+protocol = "chat-completions"
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 
-[provider_accounts.custom-proxy]
-provider = "chat-completions"
-api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
-base_url = "https://api.your-proxy.com/v1"
+[provider_endpoints.gateway-chat]
+account = "gateway"
+protocol = "chat-completions"
+base_url = "https://gateway.example/v1"
 
-[models."deepseek/v4-pro"]
-account = "deepseek"
-model = "deepseek-v4-pro"
-context_window = 1000000
-max_tokens = 384000
+[provider_endpoints.gateway-responses]
+account = "gateway"
+protocol = "responses"
+base_url = "https://gateway.example/v1"
+
+[models."gateway/chat-model"]
+account = "gateway"
+endpoint = "gateway-chat"
+model = "chat-model"
+context_window = 128000
+max_tokens = 65536
+
+[models."gateway/responses-model"]
+account = "gateway"
+endpoint = "gateway-responses"
+model = "responses-model"
+# 不写 context_window 时使用模型能力推荐，再回退协议默认值。
 reasoning_model = true
 reasoning_history = "include"
-reasoning_effort = "max"
-reasoning_levels = ["low", "medium", "high", "max"]
-
-[models."custom/gpt4o"]
-account = "custom-proxy"
-model = "gpt-4o"
-context_window = 128000
-reasoning_history = "exclude"
+reasoning_effort = "high"
 image_input = true
 extra_headers = { "X-Title" = "JeikCode" }
 extra_body = { provider = { order = ["openai"] } }
@@ -41,8 +57,17 @@ extra_body = { provider = { order = ["openai"] } }
 
 | 参数 | 作用 |
 | :--- | :--- |
-| `language` | 全局界面语言；支持 `en`、`vi-VN`、`zh_CN`、`zh_TW`、`ja`、`ko`、`ru`、`fr`、`es`、`de`、`ar` |
-| `context_window` | 上下文总窗口 Token 数 |
+| `default_model` | 当前默认模型的选择 ID |
+| `provider_accounts.*.provider` | 提供商身份；新配置通常为 `custom` |
+| `provider_accounts.*.protocol` | 账号默认协议，可被端点覆盖 |
+| `provider_accounts.*.default_endpoint` | 账号默认端点 ID |
+| `provider_accounts.*.api_key` | 账号 API Key，可被多个端点共享 |
+| `provider_endpoints.*.account` | 端点所属账号 |
+| `provider_endpoints.*.protocol` | 端点协议 |
+| `provider_endpoints.*.base_url` | 端点地址 |
+| `models.*.account` | 模型所属账号 |
+| `models.*.endpoint` | 可选的具体端点；留空跟随账号默认端点 |
+| `context_window` | 显式上下文窗口；省略时按模型能力推荐解析 |
 | `max_tokens` | 最大输出 Token 数，默认 `65536` |
 | `reasoning_model` | 标记为推理模型 |
 | `reasoning_history` | 多轮是否回传前序思考 |
@@ -55,9 +80,13 @@ extra_body = { provider = { order = ["openai"] } }
 | `vision_preprocessor_provider` | 顶层键，指定纯文本主模型的视觉 OCR 模型 |
 | `evaluator_provider` | 顶层键，指定 `/goal` 评估模型 |
 
+## 旧版配置兼容
+
+旧版 `[providers.*]` 配置继续可用，不会自动迁移，也不会改变旧模型选择 ID。读取时通过临时账号/模型投影接入新解析链；只有用户显式编辑或新增端点时才物化为新配置。
+
 ## 网关兼容参数
 
-以下字段可放在 `[provider_accounts.*]` 或 `[models.*]` 下，模型级覆盖账号级：
+以下字段可放在 `[provider_accounts.*]`、`[provider_endpoints.*]` 或 `[models.*]` 下；模型级覆盖端点级，端点级覆盖账号级：
 
 | 参数 | 作用 |
 | :--- | :--- |

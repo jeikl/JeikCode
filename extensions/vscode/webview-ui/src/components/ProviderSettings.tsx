@@ -1,38 +1,14 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { useChatContext } from '../state/ChatProvider';
 import { postMessage } from '../vscode';
 import { useT } from '../i18n';
+import { ProviderSetupForm } from './ProviderSetupForm';
+import { ProviderEndpointManager } from './ProviderEndpointManager';
 
 export function ProviderSettings() {
   const { state, dispatch, setDefaultProvider, refreshSetupState } = useChatContext();
   const t = useT();
-  const [providerName, setProviderName] = useState('');
-  const [providerType, setProviderType] = useState('openai');
-  const [model, setModel] = useState('');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [apiKey, setApiKey] = useState('');
   const authUsable = state.auth?.logged_in === true && state.auth.expired !== true;
-
-  function submitProvider(e: React.FormEvent) {
-    e.preventDefault();
-    postMessage({
-      type: 'providerCreate',
-      provider: {
-        name: providerName,
-        type: providerType,
-        model,
-        base_url: baseUrl || undefined,
-        api_key: apiKey || undefined,
-        set_default: true,
-      },
-    });
-    // Reset all form fields
-    setProviderName('');
-    setProviderType('openai');
-    setModel('');
-    setBaseUrl('');
-    setApiKey('');
-  }
 
   return (
     <div className="settings-overlay" onClick={() => dispatch({ type: 'TOGGLE_SETTINGS' })}>
@@ -52,7 +28,7 @@ export function ProviderSettings() {
             <div className="provider-row" key={p.name}>
               <div className="provider-row-main">
                 <span>{p.model}</span>
-                <small>{p.name} · {p.type}{p.has_api_key ? ` · ${t('provider.keySet')}` : ''}</small>
+                <small>{p.name} · {p.account ?? p.type}{p.has_api_key ? ` · ${t('provider.keySet')}` : ''}</small>
               </div>
               {p.is_default ? (
                 <span className="model-default-badge">{t('model.defaultBadge')}</span>
@@ -80,16 +56,13 @@ export function ProviderSettings() {
           <button className="setup-secondary setup-wide" onClick={refreshSetupState}>{t('provider.refresh')}</button>
         </section>
 
+        <ProviderEndpointManager />
+
         <section className="settings-section">
           <div className="settings-section-title">{t('provider.addProvider')}</div>
-          <form className="provider-form" onSubmit={submitProvider}>
-            <input value={providerName} onChange={(e) => setProviderName(e.target.value)} placeholder={t('setup.providerName')} required />
-            <input value={providerType} onChange={(e) => setProviderType(e.target.value)} placeholder={t('provider.typePlaceholder')} required />
-            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder={t('setup.model')} required />
-            <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={t('setup.baseUrl')} />
-            <input value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={t('setup.apiKey')} type="password" />
-            <button className="setup-primary" type="submit">{t('provider.saveProvider')}</button>
-          </form>
+          {state.catalog ? <ProviderSetupForm /> : (
+            <button className="setup-secondary setup-wide" onClick={refreshSetupState}>{t('provider.refresh')}</button>
+          )}
         </section>
 
         {state.setupError && <div className="setup-error">{state.setupError}</div>}

@@ -243,6 +243,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         case 'providers':
           dispatch({ type: 'SET_PROVIDERS', providers: msg.providers, defaultProvider: msg.defaultProvider });
           break;
+        case 'providerConfig':
+          dispatch({ type: 'SET_PROVIDER_CONFIG', catalog: msg.catalog, accounts: msg.accounts, endpoints: msg.endpoints });
+          break;
         case 'runtimeInfo':
           dispatch({ type: 'SET_CURRENT_PROVIDER', provider: msg.provider, model: msg.model });
           break;

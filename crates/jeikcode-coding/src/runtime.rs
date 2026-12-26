@@ -5405,6 +5405,8 @@ fn spawn_runtime_owner_with_optional_agent(
                         // status/telemetry pass without rebuilding the agent or the
                         // active turn's tool/persona graph.
                         runtime.config.provider_name = next.provider_name;
+                        runtime.config.provider_id = next.provider_id;
+                        runtime.config.endpoint_id = next.endpoint_id;
                         runtime.config.provider_type = next.provider_type;
                         runtime.config.model = next.model;
                         runtime.config.base_url = next.base_url;

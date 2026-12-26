@@ -487,6 +487,9 @@ export const initialState: ChatState = {
   currentProvider: '',
   models: [],
   providers: [],
+  catalog: undefined,
+  accounts: [],
+  endpoints: [],
   auth: undefined,
   setupRequired: false,
   setupStatus: undefined,
@@ -959,6 +962,14 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         ),
       };
     }
+
+    case 'SET_PROVIDER_CONFIG':
+      return {
+        ...state,
+        catalog: action.catalog ?? state.catalog,
+        accounts: action.accounts ?? state.accounts,
+        endpoints: action.endpoints ?? state.endpoints,
+      };
 
     case 'SET_AUTH':
       return {

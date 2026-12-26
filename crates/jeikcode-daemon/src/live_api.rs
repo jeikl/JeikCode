@@ -1061,7 +1061,7 @@ pub(crate) fn chat_runtime_config(
 ) -> jeikcode_coding::CodingRuntimeConfig {
     // Resolve through the boundary so a new-schema / folded-CodingPlan selection
     // (which no longer lives in `config.providers`) still builds a runtime.
-    let resolved = config.provider_config_for_selection(provider_name);
+    let resolved = config.resolve_model(Some(provider_name)).ok();
     let p = resolved.as_ref();
     jeikcode_coding::CodingRuntimeConfig {
         api_key: p.and_then(|p| p.api_key.clone()).unwrap_or_default(),
@@ -1072,6 +1072,11 @@ pub(crate) fn chat_runtime_config(
             config.language,
         )),
         provider_name: provider_name.to_string(),
+        provider_id: resolved
+            .as_ref()
+            .map(|r| r.provider_id.clone())
+            .unwrap_or_default(),
+        endpoint_id: resolved.as_ref().and_then(|r| r.endpoint_id.clone()),
         working_dir: working_dir.to_path_buf(),
         context_window: p.map(|p| p.context_window as u32).unwrap_or(128_000),
         max_tokens: p.and_then(|p| p.max_tokens).map(|m| m as u32),
@@ -1131,9 +1136,9 @@ pub(crate) fn chat_runtime_config(
         compat: p
             .map(|provider| provider.compat.clone())
             .unwrap_or_default(),
-        pricing: p.and_then(|provider| {
-            jeikcode_coding::resolve_provider_pricing(provider_name, provider)
-        }),
+        pricing: resolved
+            .as_ref()
+            .and_then(jeikcode_coding::resolve_resolved_pricing),
         supports_vision: p.map(|provider| provider.accepts_images()).unwrap_or(false),
         extra_system_append: None,
         session_display_name: None,

@@ -21,8 +21,9 @@ export function fmtContextWindow(v: number): string {
   return String(v);
 }
 
-function contextOptions(t: (key: any) => string) {
+function contextOptions(t: (key: any) => string, allowAuto = false) {
   return [
+    ...(allowAuto ? [{ value: 'auto', label: t('settings.contextWindowAuto') }] : []),
     ...CONTEXT_WINDOW_PRESETS.map((preset) => ({
       value: String(preset),
       label: `${fmtContextWindow(preset)} (${preset.toLocaleString()})`,
@@ -42,12 +43,14 @@ export function ContextWindowControl({
   compact = false,
   disabled = false,
   onCommit,
+  allowAuto = false,
 }: {
   value: number | '';
   onChange: (value: number | '') => void;
   compact?: boolean;
   disabled?: boolean;
   onCommit?: (value: number) => void | Promise<boolean>;
+  allowAuto?: boolean;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -58,9 +61,11 @@ export function ContextWindowControl({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const customInputRef = useRef<HTMLInputElement>(null);
   const commitInFlightRef = useRef(false);
-  const selected = value === '' || !CONTEXT_WINDOW_PRESETS.includes(Number(value))
-    ? 'custom'
-    : String(value);
+  const selected = allowAuto && value === ''
+    ? 'auto'
+    : value === '' || !CONTEXT_WINDOW_PRESETS.includes(Number(value))
+      ? 'custom'
+      : String(value);
 
   useEffect(() => setDraft(value), [value]);
 
@@ -262,9 +267,12 @@ export function ContextWindowControl({
         <Select
           value={selected}
           disabled={disabled || saving}
-          options={contextOptions(t)}
+          options={contextOptions(t, allowAuto)}
           onChange={(next) => {
-            if (next === 'custom') {
+            if (next === 'auto') {
+              setCustomOpen(false);
+              onChange('');
+            } else if (next === 'custom') {
               setCustomOpen(true);
             } else {
               setCustomOpen(false);

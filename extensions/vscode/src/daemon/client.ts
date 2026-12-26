@@ -15,6 +15,11 @@ import {
   ModelInfo,
   PatchProviderRequest,
   PatchThinkingRequest,
+  ProviderCatalog,
+  ProviderSetupRequest,
+  ProviderSetupResult,
+  ProviderSetupEndpoint,
+  EndpointInfo,
   PermissionDecision,
   PermissionDecisionResponse,
   ProjectState,
@@ -185,6 +190,10 @@ export class DaemonClient {
     return this.request<T>('PATCH', path, body);
   }
 
+  private put<T>(path: string, body?: unknown): Promise<T> {
+    return this.request<T>('PUT', path, body);
+  }
+
   private delete<T>(path: string): Promise<T> {
     return this.request<T>('DELETE', path);
   }
@@ -269,6 +278,30 @@ export class DaemonClient {
 
   getConfig(): Promise<ConfigResponse> {
     return this.get<ConfigResponse>('/config');
+  }
+
+  getProviderCatalog(): Promise<ProviderCatalog> {
+    return this.get<ProviderCatalog>('/provider-catalog');
+  }
+
+  setupProvider(req: ProviderSetupRequest): Promise<ProviderSetupResult> {
+    return this.post<ProviderSetupResult>('/provider-setup', req);
+  }
+
+  listProviderEndpoints(): Promise<{ endpoints: EndpointInfo[] }> {
+    return this.get<{ endpoints: EndpointInfo[] }>('/provider-endpoints');
+  }
+
+  createProviderEndpoint(req: ProviderSetupEndpoint & { set_default?: boolean }): Promise<{ id: string }> {
+    return this.post<{ id: string }>('/provider-endpoints', req);
+  }
+
+  updateProviderEndpoint(id: string, req: ProviderSetupEndpoint & { set_default?: boolean }): Promise<{ ok: boolean }> {
+    return this.put<{ ok: boolean }>(`/provider-endpoints/${encodeURIComponent(id)}`, req);
+  }
+
+  deleteProviderEndpoint(id: string): Promise<{ ok: boolean }> {
+    return this.delete<{ ok: boolean }>(`/provider-endpoints/${encodeURIComponent(id)}`);
   }
 
   reloadConfig(): Promise<ConfigResponse> {

@@ -5,6 +5,7 @@ use jeikcode_capabilities::provider::{
     OpenAiCompatConfig, OpenAiCompatProvider, ReasoningPolicy, RequestSigner, ResponsesConfig,
     ResponsesProvider,
 };
+use jeikcode_config::config::provider_catalog::{ProviderDescriptor, CUSTOM_PROVIDER};
 use jeikcode_kernel::provider::LlmProvider;
 
 use crate::CodingAgentConfig;
@@ -53,6 +54,96 @@ pub trait CodingProviderFactory: Send + Sync {
         config: &CodingAgentConfig,
         session_id: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError>;
+
+    /// Compiled provider metadata shared by TUI, WebUI, and IDE clients.
+    fn provider_catalog(&self) -> Vec<ProviderDescriptor> {
+        Vec::new()
+    }
+}
+
+/// Construction inputs passed to a provider module. Protocol adapters remain
+/// shared infrastructure; a module only adds provider-specific policy/auth.
+pub struct ProviderBuildContext<'a> {
+    pub config: &'a CodingAgentConfig,
+    pub session_id: Option<&'a str>,
+    pub default_user_agent: &'a str,
+    pub authenticator: Option<&'a Arc<dyn ProviderAuthenticator>>,
+}
+
+/// One compiled provider integration. New providers register an implementation
+/// without changing the kernel, configuration schema, or any UI.
+pub trait ProviderModule: Send + Sync {
+    fn descriptor(&self) -> ProviderDescriptor;
+
+    fn build(
+        &self,
+        context: &ProviderBuildContext<'_>,
+    ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError>;
+}
+
+/// Compile-time provider registry with explicit runtime registration for host
+/// composition. No dynamic plugins or network-loaded code are involved.
+#[derive(Default)]
+pub struct ProviderRegistry {
+    modules: std::collections::HashMap<&'static str, Box<dyn ProviderModule>>,
+}
+
+impl ProviderRegistry {
+    pub fn register(&mut self, module: Box<dyn ProviderModule>) -> Result<(), ProviderBuildError> {
+        let id = module.descriptor().id;
+        if self.modules.contains_key(id) {
+            return Err(ProviderBuildError::Adapter(format!(
+                "provider module `{id}` is already registered"
+            )));
+        }
+        self.modules.insert(id, module);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&dyn ProviderModule> {
+        self.modules.get(id).map(|module| module.as_ref())
+    }
+
+    pub fn catalog(&self) -> Vec<ProviderDescriptor> {
+        let mut descriptors: Vec<_> = self
+            .modules
+            .values()
+            .map(|module| module.descriptor())
+            .collect();
+        descriptors.sort_by(|a, b| a.display_name.cmp(b.display_name));
+        descriptors
+    }
+}
+
+fn shared_registry() -> &'static std::sync::RwLock<ProviderRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::RwLock<ProviderRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = ProviderRegistry::default();
+        registry
+            .register(Box::new(CustomProviderModule))
+            .expect("built-in provider ids are unique");
+        std::sync::RwLock::new(registry)
+    })
+}
+
+/// Register a compiled provider module in the process-wide registry shared by
+/// TUI, daemon, ACP, and IDE hosts. Duplicate ids are rejected.
+pub fn register_provider_module(module: Box<dyn ProviderModule>) -> Result<(), ProviderBuildError> {
+    let descriptor = module.descriptor();
+    let mut registry = shared_registry()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    if registry.get(descriptor.id).is_some() {
+        return Err(ProviderBuildError::Adapter(format!(
+            "provider module `{}` is already registered",
+            descriptor.id
+        )));
+    }
+    jeikcode_config::config::provider_catalog::register_provider(descriptor)
+        .map_err(ProviderBuildError::Adapter)?;
+    registry.modules.insert(descriptor.id, module);
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -73,6 +164,15 @@ impl DefaultCodingProviderFactory {
         self.authenticator = Some(authenticator);
         self
     }
+
+    /// Register a compiled provider module. Duplicate ids are rejected instead
+    /// of silently replacing an existing integration.
+    pub fn register_provider(
+        &mut self,
+        module: Box<dyn ProviderModule>,
+    ) -> Result<(), ProviderBuildError> {
+        register_provider_module(module)
+    }
 }
 
 impl CodingProviderFactory for DefaultCodingProviderFactory {
@@ -81,191 +181,243 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
         cfg: &CodingAgentConfig,
         session_id: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
-        let ua = cfg
-            .user_agent
-            .clone()
-            .unwrap_or_else(|| self.default_user_agent.clone());
-        let provider_identity =
-            (!cfg.provider_name.trim().is_empty()).then(|| cfg.provider_name.trim().to_string());
-        use jeikcode_config::config::provider_preset::{validate_supported_protocol, ProviderType};
-        if let Err(msg) = validate_supported_protocol(&cfg.provider_type) {
-            return Err(ProviderBuildError::Adapter(msg.to_string()));
+        if !cfg.provider_id.trim().is_empty() {
+            let registry = shared_registry()
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(module) = registry.get(cfg.provider_id.trim()) {
+                return module.build(&ProviderBuildContext {
+                    config: cfg,
+                    session_id,
+                    default_user_agent: &self.default_user_agent,
+                    authenticator: self.authenticator.as_ref(),
+                });
+            }
         }
-        let register_compat = |protocol: &str| {
-            jeikcode_capabilities::provider::register_reasoning_compat_config_override(
-                protocol,
-                provider_identity.as_deref(),
-                &cfg.base_url,
-                &cfg.model,
-                cfg.compat.reasoning_off_wire.clone(),
-                cfg.compat.reasoning_replay_policy.clone(),
-                cfg.compat.reasoning_tool_signature_bypass.clone(),
-                cfg.reasoning_history.clone(),
-                cfg.compat.reasoning_require_assistant_field,
-            );
-        };
-        let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {
-            Some(ProviderType::Responses) => {
-                register_compat("responses");
-                let mut rc = ResponsesConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
-                rc.context_window = cfg.context_window;
-                rc.apply_timeouts(&cfg.timeouts);
-                rc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
-                rc.supports_vision = cfg.supports_vision;
-                rc.reasoning_model = cfg.reasoning_model;
-                rc.reasoning_policy =
-                    ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
-                        .map_err(ProviderBuildError::Adapter)?;
-                rc.thinking_budget = cfg.thinking_budget;
-                rc.thinking_type = cfg.thinking_type.clone();
-                rc.thinking_enabled = cfg.thinking_enabled;
-                if cfg.chat_options.reasoning_effort.as_ref().is_some_and(|e| {
-                    matches!(e, jeikcode_kernel::provider::ReasoningEffort::Off)
-                        || e.as_str().eq_ignore_ascii_case("off")
-                        || e.as_str().eq_ignore_ascii_case("none")
-                }) {
-                    rc.thinking_enabled = Some(false);
-                    rc.thinking_type = Some("disabled".to_string());
-                }
-                rc.user_agent = Some(ua.clone());
-                rc.skip_tls_verify = cfg.skip_tls_verify;
-                rc.provider_identity = provider_identity.clone();
-                if let Some(strict) = cfg.compat.supports_strict_mode {
-                    rc.supports_strict_mode = strict;
-                }
-                rc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
-                rc.extra_headers = cfg.compat.extra_headers.clone();
-                rc.extra_body = cfg.compat.extra_body.clone();
-                rc.http_policy = cfg.http_policy.clone();
-                if let Some(authenticator) = &self.authenticator {
-                    rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
-                }
-                Arc::new(
-                    ResponsesProvider::new(rc)
-                        .map_err(|e| ProviderBuildError::Adapter(e.message))?,
-                )
-            }
-            Some(ProviderType::Anthropic) => {
-                register_compat("anthropic");
-                let mut ac = AnthropicConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
-                ac.context_window = cfg.context_window;
-                ac.apply_timeouts(&cfg.timeouts);
-                ac.max_tokens = cfg.chat_options.max_tokens.unwrap_or(65536);
-                ac.thinking_enabled = cfg.thinking_enabled;
-                ac.thinking = cfg
-                    .thinking_enabled
-                    .unwrap_or_else(|| cfg.reasoning_model.unwrap_or(false));
-                ac.thinking_budget = cfg.thinking_budget;
-                ac.thinking_type = cfg.thinking_type.clone();
-                if cfg.chat_options.reasoning_effort.as_ref().is_some_and(|e| {
-                    matches!(e, jeikcode_kernel::provider::ReasoningEffort::Off)
-                        || e.as_str().eq_ignore_ascii_case("off")
-                        || e.as_str().eq_ignore_ascii_case("none")
-                }) {
-                    ac.thinking_enabled = Some(false);
-                    ac.thinking = false;
-                    ac.thinking_type = Some("disabled".to_string());
-                }
-                ac.reasoning_model = cfg.reasoning_model;
-                ac.reasoning_policy =
-                    ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
-                        .map_err(ProviderBuildError::Adapter)?;
-                ac.supports_vision = cfg.supports_vision;
-                ac.user_agent = Some(ua.clone());
-                ac.skip_tls_verify = cfg.skip_tls_verify;
-                ac.provider_identity = provider_identity.clone();
-                if let Some(send_sampling) = cfg.compat.send_sampling_params {
-                    ac.send_sampling_params = send_sampling;
-                }
-                ac.auth_mode = cfg.compat.auth_mode.clone();
-                ac.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
-                ac.extra_headers = cfg.compat.extra_headers.clone();
-                ac.extra_body = cfg.compat.extra_body.clone();
-                ac.http_policy = cfg.http_policy.clone();
-                Arc::new(
-                    AnthropicProvider::new(ac)
-                        .map_err(|e| ProviderBuildError::Adapter(e.message))?,
-                )
-            }
-            Some(ProviderType::Gemini) => {
-                register_compat("gemini");
-                let mut gc = GeminiConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
-                gc.context_window = cfg.context_window;
-                gc.apply_timeouts(&cfg.timeouts);
-                gc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
-                gc.thinking_enabled = cfg.thinking_enabled;
-                if cfg.chat_options.reasoning_effort.as_ref().is_some_and(|e| {
-                    matches!(e, jeikcode_kernel::provider::ReasoningEffort::Off)
-                        || e.as_str().eq_ignore_ascii_case("off")
-                        || e.as_str().eq_ignore_ascii_case("none")
-                }) {
-                    gc.thinking_enabled = Some(false);
-                }
-                gc.thinking_budget = cfg.thinking_budget;
-                gc.reasoning_model = cfg.reasoning_model;
-                gc.reasoning_policy =
-                    ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
-                        .map_err(ProviderBuildError::Adapter)?;
-                gc.supports_vision = cfg.supports_vision;
-                gc.user_agent = Some(ua.clone());
-                gc.skip_tls_verify = cfg.skip_tls_verify;
-                gc.provider_identity = provider_identity.clone();
-                gc.send_sampling_params = cfg.compat.send_sampling_params;
-                gc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
-                gc.extra_headers = cfg.compat.extra_headers.clone();
-                gc.extra_body = cfg.compat.extra_body.clone();
-                gc.http_policy = cfg.http_policy.clone();
-                Arc::new(
-                    GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
-                )
-            }
-            Some(ProviderType::OpenAi) | None => {
-                register_compat("chat");
-                let mut pc = OpenAiCompatConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
-                pc.context_window = cfg.context_window;
-                pc.apply_timeouts(&cfg.timeouts);
-                // Config/protocol flag — not a model-name whitelist. OpenAI
-                // and Anthropic wire formats accept base64 when this is true.
-                pc.supports_vision = cfg.supports_vision;
-                pc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
-                pc.reasoning_model = cfg.reasoning_model;
-                pc.reasoning_policy =
-                    ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
-                        .map_err(ProviderBuildError::Adapter)?;
-                pc.thinking_type = cfg.thinking_type.clone();
-                pc.thinking_keep = cfg.thinking_keep.clone();
-                pc.thinking_budget = cfg.thinking_budget;
-                pc.user_agent = Some(ua);
-                pc.skip_tls_verify = cfg.skip_tls_verify;
-                pc.provider_identity = provider_identity;
-                if let Some(coalesce) = cfg.compat.coalesce_system {
-                    pc.coalesce_system = coalesce;
-                }
-                if let Some(strict) = cfg.compat.supports_strict_mode {
-                    pc.supports_strict_mode = Some(strict);
-                }
-                if let Some(stream_usage) = cfg.compat.stream_usage {
-                    pc.stream_usage = stream_usage;
-                }
-                pc.max_tokens_field = cfg.compat.max_tokens_field.clone();
-                pc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
-                pc.extra_headers = cfg.compat.extra_headers.clone();
-                pc.extra_body = cfg.compat.extra_body.clone();
-                pc.http_policy = cfg.http_policy.clone();
-                if let Some(authenticator) = &self.authenticator {
-                    pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
-                }
-                Arc::new(
-                    OpenAiCompatProvider::new(pc)
-                        .map_err(|e| ProviderBuildError::Adapter(e.message))?,
-                )
-            }
-        };
-        if let Some(session_id) = session_id {
-            provider.bind_session_id(session_id);
-        }
-        Ok(provider)
+        // Legacy provider ids are resolved by their stored protocol. New writes
+        // are validated against the catalog and never take this fallback.
+        build_protocol_provider(
+            cfg,
+            session_id,
+            &self.default_user_agent,
+            self.authenticator.as_ref(),
+        )
     }
+
+    fn provider_catalog(&self) -> Vec<ProviderDescriptor> {
+        jeikcode_config::config::provider_catalog::all_providers()
+    }
+}
+
+struct CustomProviderModule;
+
+impl ProviderModule for CustomProviderModule {
+    fn descriptor(&self) -> ProviderDescriptor {
+        CUSTOM_PROVIDER
+    }
+
+    fn build(
+        &self,
+        context: &ProviderBuildContext<'_>,
+    ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
+        build_protocol_provider(
+            context.config,
+            context.session_id,
+            context.default_user_agent,
+            context.authenticator,
+        )
+    }
+}
+
+/// Build a provider through the shared protocol engines. Provider modules call
+/// this after applying their own descriptor/auth/policy overrides.
+pub fn build_protocol_provider(
+    cfg: &CodingAgentConfig,
+    session_id: Option<&str>,
+    default_user_agent: &str,
+    authenticator: Option<&Arc<dyn ProviderAuthenticator>>,
+) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
+    let ua = cfg
+        .user_agent
+        .clone()
+        .unwrap_or_else(|| default_user_agent.to_string());
+    let provider_identity =
+        (!cfg.provider_name.trim().is_empty()).then(|| cfg.provider_name.trim().to_string());
+    use jeikcode_config::config::provider_preset::{validate_supported_protocol, ProviderType};
+    if let Err(msg) = validate_supported_protocol(&cfg.provider_type) {
+        return Err(ProviderBuildError::Adapter(msg.to_string()));
+    }
+    let register_compat = |protocol: &str| {
+        jeikcode_capabilities::provider::register_reasoning_compat_config_override(
+            protocol,
+            provider_identity.as_deref(),
+            &cfg.base_url,
+            &cfg.model,
+            cfg.compat.reasoning_off_wire.clone(),
+            cfg.compat.reasoning_replay_policy.clone(),
+            cfg.compat.reasoning_tool_signature_bypass.clone(),
+            cfg.reasoning_history.clone(),
+            cfg.compat.reasoning_require_assistant_field,
+        );
+    };
+    let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {
+        Some(ProviderType::Responses) => {
+            register_compat("responses");
+            let mut rc = ResponsesConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
+            rc.context_window = cfg.context_window;
+            rc.apply_timeouts(&cfg.timeouts);
+            rc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
+            rc.supports_vision = cfg.supports_vision;
+            rc.reasoning_model = cfg.reasoning_model;
+            rc.reasoning_policy = ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
+                .map_err(ProviderBuildError::Adapter)?;
+            rc.thinking_budget = cfg.thinking_budget;
+            rc.thinking_type = cfg.thinking_type.clone();
+            rc.thinking_enabled = cfg.thinking_enabled;
+            if cfg.chat_options.reasoning_effort.as_ref().is_some_and(|e| {
+                matches!(e, jeikcode_kernel::provider::ReasoningEffort::Off)
+                    || e.as_str().eq_ignore_ascii_case("off")
+                    || e.as_str().eq_ignore_ascii_case("none")
+            }) {
+                rc.thinking_enabled = Some(false);
+                rc.thinking_type = Some("disabled".to_string());
+            }
+            rc.user_agent = Some(ua.clone());
+            rc.skip_tls_verify = cfg.skip_tls_verify;
+            rc.provider_identity = provider_identity.clone();
+            if let Some(strict) = cfg.compat.supports_strict_mode {
+                rc.supports_strict_mode = strict;
+            }
+            rc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+            rc.extra_headers = cfg.compat.extra_headers.clone();
+            rc.extra_body = cfg.compat.extra_body.clone();
+            rc.http_policy = cfg.http_policy.clone();
+            if let Some(authenticator) = authenticator {
+                rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
+            }
+            Arc::new(
+                ResponsesProvider::new(rc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
+            )
+        }
+        Some(ProviderType::Anthropic) => {
+            register_compat("anthropic");
+            let mut ac = AnthropicConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
+            ac.context_window = cfg.context_window;
+            ac.apply_timeouts(&cfg.timeouts);
+            ac.max_tokens = cfg.chat_options.max_tokens.unwrap_or(65536);
+            ac.thinking_enabled = cfg.thinking_enabled;
+            ac.thinking = cfg
+                .thinking_enabled
+                .unwrap_or_else(|| cfg.reasoning_model.unwrap_or(false));
+            ac.thinking_budget = cfg.thinking_budget;
+            ac.thinking_type = cfg.thinking_type.clone();
+            if cfg.chat_options.reasoning_effort.as_ref().is_some_and(|e| {
+                matches!(e, jeikcode_kernel::provider::ReasoningEffort::Off)
+                    || e.as_str().eq_ignore_ascii_case("off")
+                    || e.as_str().eq_ignore_ascii_case("none")
+            }) {
+                ac.thinking_enabled = Some(false);
+                ac.thinking = false;
+                ac.thinking_type = Some("disabled".to_string());
+            }
+            ac.reasoning_model = cfg.reasoning_model;
+            ac.reasoning_policy = ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
+                .map_err(ProviderBuildError::Adapter)?;
+            ac.supports_vision = cfg.supports_vision;
+            ac.user_agent = Some(ua.clone());
+            ac.skip_tls_verify = cfg.skip_tls_verify;
+            ac.provider_identity = provider_identity.clone();
+            if let Some(send_sampling) = cfg.compat.send_sampling_params {
+                ac.send_sampling_params = send_sampling;
+            }
+            ac.auth_mode = cfg.compat.auth_mode.clone();
+            ac.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+            ac.extra_headers = cfg.compat.extra_headers.clone();
+            ac.extra_body = cfg.compat.extra_body.clone();
+            ac.http_policy = cfg.http_policy.clone();
+            Arc::new(
+                AnthropicProvider::new(ac).map_err(|e| ProviderBuildError::Adapter(e.message))?,
+            )
+        }
+        Some(ProviderType::Gemini) => {
+            register_compat("gemini");
+            let mut gc = GeminiConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
+            gc.context_window = cfg.context_window;
+            gc.apply_timeouts(&cfg.timeouts);
+            gc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
+            gc.thinking_enabled = cfg.thinking_enabled;
+            if cfg.chat_options.reasoning_effort.as_ref().is_some_and(|e| {
+                matches!(e, jeikcode_kernel::provider::ReasoningEffort::Off)
+                    || e.as_str().eq_ignore_ascii_case("off")
+                    || e.as_str().eq_ignore_ascii_case("none")
+            }) {
+                gc.thinking_enabled = Some(false);
+            }
+            gc.thinking_budget = cfg.thinking_budget;
+            gc.reasoning_model = cfg.reasoning_model;
+            gc.reasoning_policy = ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
+                .map_err(ProviderBuildError::Adapter)?;
+            gc.supports_vision = cfg.supports_vision;
+            gc.user_agent = Some(ua.clone());
+            gc.skip_tls_verify = cfg.skip_tls_verify;
+            gc.provider_identity = provider_identity.clone();
+            gc.send_sampling_params = cfg.compat.send_sampling_params;
+            gc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+            gc.extra_headers = cfg.compat.extra_headers.clone();
+            gc.extra_body = cfg.compat.extra_body.clone();
+            gc.http_policy = cfg.http_policy.clone();
+            Arc::new(GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?)
+        }
+        Some(ProviderType::OpenAi) | None => {
+            register_compat("chat");
+            let mut pc = OpenAiCompatConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
+            pc.context_window = cfg.context_window;
+            pc.apply_timeouts(&cfg.timeouts);
+            // Config/protocol flag — not a model-name whitelist. OpenAI
+            // and Anthropic wire formats accept base64 when this is true.
+            pc.supports_vision = cfg.supports_vision;
+            pc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
+            pc.reasoning_model = cfg.reasoning_model;
+            pc.reasoning_policy = ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
+                .map_err(ProviderBuildError::Adapter)?;
+            pc.thinking_type = cfg.thinking_type.clone();
+            pc.thinking_keep = cfg.thinking_keep.clone();
+            pc.thinking_budget = cfg.thinking_budget;
+            pc.user_agent = Some(ua);
+            pc.skip_tls_verify = cfg.skip_tls_verify;
+            pc.provider_identity = provider_identity;
+            if let Some(coalesce) = cfg.compat.coalesce_system {
+                pc.coalesce_system = coalesce;
+            }
+            if let Some(strict) = cfg.compat.supports_strict_mode {
+                pc.supports_strict_mode = Some(strict);
+            }
+            if let Some(stream_usage) = cfg.compat.stream_usage {
+                pc.stream_usage = stream_usage;
+            }
+            pc.max_tokens_field = cfg.compat.max_tokens_field.clone();
+            pc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+            pc.extra_headers = cfg.compat.extra_headers.clone();
+            pc.extra_body = cfg.compat.extra_body.clone();
+            pc.http_policy = cfg.http_policy.clone();
+            if let Some(authenticator) = authenticator {
+                pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
+            }
+            Arc::new(
+                OpenAiCompatProvider::new(pc)
+                    .map_err(|e| ProviderBuildError::Adapter(e.message))?,
+            )
+        }
+    };
+    if let Some(session_id) = session_id {
+        provider.bind_session_id(session_id);
+    }
+    Ok(provider)
+}
+
+/// Metadata entry point for non-daemon consumers such as the TUI.
+pub fn builtin_provider_catalog() -> Vec<ProviderDescriptor> {
+    jeikcode_config::config::provider_catalog::all_providers()
 }
 
 /// Default per-call output budget (the 64K tier) for a model that declares no
@@ -284,6 +436,8 @@ pub fn derive_tier_config(
     let mut tier = base.clone();
     tier.model = provider.model.clone();
     tier.provider_name = provider_name.to_string();
+    tier.provider_id = provider.provider_type.clone();
+    tier.endpoint_id = None;
     tier.pricing = crate::resolve_provider_pricing(provider_name, provider);
     if let Some(base_url) = &provider.base_url {
         tier.base_url = base_url.clone();
@@ -334,6 +488,8 @@ pub fn derive_tier_config_from_resolved(
     let mut tier = base.clone();
     tier.model = resolved.model.clone();
     tier.provider_name = resolved.selection_id.clone();
+    tier.provider_id = resolved.provider_id.clone();
+    tier.endpoint_id = resolved.endpoint_id.clone();
     tier.pricing = crate::resolve_resolved_pricing(resolved);
     if let Some(base_url) = &resolved.base_url {
         tier.base_url = base_url.clone();
@@ -342,7 +498,12 @@ pub fn derive_tier_config_from_resolved(
         tier.api_key = api_key.clone();
     }
     tier.provider_type = resolved.provider_type.clone();
-    tier.context_window = resolved.context_window as u32;
+    tier.context_window = resolved.context_window_override.unwrap_or_else(|| {
+        jeikcode_capabilities::provider::resolve_model_capabilities(&resolved.model, None)
+            .context_window
+            .map(|window| window as usize)
+            .unwrap_or(resolved.context_window)
+    }) as u32;
     tier.chat_options.max_tokens = resolved.max_tokens.map(|value| value as u32);
     tier.thinking_type = resolved.thinking_type.clone();
     tier.thinking_keep = resolved.thinking_keep.clone();
@@ -454,6 +615,14 @@ mod tests {
         }
         assert!(factory.build(&config("ollama"), None).is_err());
         assert!(factory.build(&config("OLLAMA"), None).is_err());
+    }
+
+    #[test]
+    fn duplicate_provider_modules_are_rejected() {
+        let mut registry = ProviderRegistry::default();
+        registry.register(Box::new(CustomProviderModule)).unwrap();
+        assert!(registry.register(Box::new(CustomProviderModule)).is_err());
+        assert_eq!(registry.catalog().len(), 1);
     }
 
     #[test]

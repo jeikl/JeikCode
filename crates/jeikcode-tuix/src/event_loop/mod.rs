@@ -10119,7 +10119,7 @@ mod external_config_tests {
             .models
             .get_mut("account/old")
             .unwrap()
-            .context_window = 64_000;
+            .context_window = Some(64_000);
 
         let merged = merge_persisted_config_preserving_active(&current, persisted, true);
 
@@ -10222,7 +10222,7 @@ mod external_config_tests {
             .models
             .get_mut("account/old")
             .unwrap()
-            .context_window = 64_000;
+            .context_window = Some(64_000);
 
         let merged = merge_persisted_config_preserving_active(&current, persisted, false);
 
@@ -10313,7 +10313,7 @@ mod external_config_tests {
             .models
             .get_mut("account/old")
             .unwrap()
-            .context_window = 64_000;
+            .context_window = Some(64_000);
         desired.language = Some(jeikcode_config::locale::Locale::ZhCn);
 
         let saved = config_for_persistence(&desired, &persisted, false);
@@ -10322,7 +10322,7 @@ mod external_config_tests {
         let resolved = saved.resolve_model(None).unwrap();
         assert_eq!(resolved.selection_id, "account/new");
         assert_eq!(resolved.model, "new-wire");
-        assert_eq!(saved.models["account/old"].context_window, 64_000);
+        assert_eq!(saved.models["account/old"].context_window, Some(64_000));
         assert_eq!(saved.language, Some(jeikcode_config::locale::Locale::ZhCn));
     }
 
@@ -10387,6 +10387,7 @@ mod external_config_tests {
                 "new-account".into(),
                 jeikcode_config::config::provider::ProviderAccountConfig {
                     provider: "openai".into(),
+                    protocol: None,
                     display_name: None,
                     api_key: None,
                     base_url: None,
@@ -10395,6 +10396,7 @@ mod external_config_tests {
                     enterprise_url: None,
                     ephemeral: false,
                     compat: Default::default(),
+                    ..Default::default()
                 },
             );
             Ok("new-account".to_string())

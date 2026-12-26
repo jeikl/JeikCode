@@ -3,6 +3,53 @@
    ------------------------------------------------------------------ */
 
 /** Model info returned by the daemon */
+export interface ProviderDescriptor {
+  id: string;
+  display_name: string;
+  default_protocol: string;
+  default_base_url?: string | null;
+  auth_kind: string;
+  api_key_env?: string | null;
+  model_source: string;
+}
+
+export interface ProtocolDescriptor {
+  id: string;
+  display_name: string;
+  provider_type: string;
+}
+
+export interface ProviderCatalog {
+  providers: ProviderDescriptor[];
+  protocols: ProtocolDescriptor[];
+}
+
+export interface AccountInfo {
+  id: string;
+  provider?: string;
+  type: string;
+  protocol?: string;
+  default_endpoint?: string;
+  base_url?: string;
+  has_api_key: boolean;
+  skip_tls_verify?: boolean;
+}
+
+export interface EndpointInfo {
+  id: string;
+  account: string;
+  protocol: string;
+  base_url: string;
+  display_name?: string | null;
+}
+
+export interface ProviderSetupRequest {
+  account: { id: string; provider?: string; protocol?: string; api_key?: string; base_url?: string };
+  endpoints?: Array<{ id: string; account: string; protocol: string; base_url: string }>;
+  models?: Array<{ name: string; model: string; endpoint?: string; context_window?: number }>;
+  set_default?: boolean;
+}
+
 export interface ModelInfo {
   provider: string;
   model: string;
@@ -189,6 +236,9 @@ export interface ChatState {
   currentProvider: string;
   models: ModelInfo[];
   providers: ProviderInfo[];
+  catalog?: ProviderCatalog;
+  accounts?: AccountInfo[];
+  endpoints?: EndpointInfo[];
   auth?: AuthStatus;
   setupRequired: boolean;
   setupStatus?: string;
@@ -247,6 +297,7 @@ export type ChatAction =
   | { type: 'CLEAR_CHAT' }
   | { type: 'SET_MODELS'; models: ModelInfo[] }
   | { type: 'SET_PROVIDERS'; providers: ProviderInfo[]; defaultProvider?: string }
+  | { type: 'SET_PROVIDER_CONFIG'; catalog?: ProviderCatalog; accounts?: AccountInfo[]; endpoints?: EndpointInfo[] }
   | { type: 'SET_AUTH'; auth: AuthStatus }
   | { type: 'SET_SETUP_STATE'; auth?: AuthStatus; providers: ProviderInfo[]; defaultProvider?: string; currentModel?: string; setupRequired: boolean }
   | { type: 'SET_SETUP_STATUS'; status?: string; error?: string; loginUrl?: string }
@@ -308,6 +359,7 @@ export type ExtensionMessage =
   | { type: 'providers'; providers: ProviderInfo[]; defaultProvider?: string }
   | { type: 'authStatus'; auth: AuthStatus }
   | { type: 'setupState'; auth?: AuthStatus; providers: ProviderInfo[]; defaultProvider?: string; currentModel?: string; setupRequired: boolean }
+  | { type: 'providerConfig'; catalog?: ProviderCatalog; accounts?: AccountInfo[]; endpoints?: EndpointInfo[] }
   | { type: 'loginStarted'; loginId: string; url: string }
   | { type: 'loginPending' }
   | { type: 'loginAuthorized'; user: UserInfo | null }
