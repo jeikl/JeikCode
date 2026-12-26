@@ -1657,6 +1657,46 @@ fn retained_menu_toggle_byte_cost() {
 }
 
 #[test]
+fn provider_endpoints_footer_height_tracks_visible_row_count() {
+    let (mut r, _buf) = new_counting(80, 40);
+    let status = status_basic();
+    let render = |r: &mut RetainedRenderer<CountingSink>, endpoint_count: usize| {
+        let mut items = vec![
+            ("Accounts   Models   Endpoints".into(), String::new()),
+            (String::new(), String::new()),
+        ];
+        items.extend((0..endpoint_count).map(|index| {
+            (
+                format!("https://relay-{index}.example.test/v1"),
+                "acc · chat-completions".into(),
+            )
+        }));
+        items.push(("+ Add endpoint".into(), String::new()));
+        items.push(("— Enter set default · Ctrl+E edit —".into(), String::new()));
+        r.render(UiLine::InputPrompt {
+            buf: String::new(),
+            cursor_byte: 0,
+            menu: Some(MenuPayload {
+                items,
+                selected: 1,
+                kind: crate::render::MenuKind::ProviderEndpoints,
+            }),
+            status: status.clone(),
+            attachments: Vec::new(),
+        });
+        r.flush_deferred();
+        r.current_footer_rows()
+    };
+
+    let empty_height = render(&mut r, 0);
+    let one_height = render(&mut r, 1);
+    let four_height = render(&mut r, 4);
+    assert_eq!(one_height, empty_height + 1);
+    assert_eq!(four_height, one_height + 3);
+    assert_eq!(r.current_footer_rows(), r.last_painted_footer_rows);
+}
+
+#[test]
 fn directory_picker_uses_resume_chrome_with_half_screen_pagination() {
     let (mut r, buf) = new_capturing(80, 24);
     let mut vterm = crate::test_term::VirtualTerminal::new(80, 24);

@@ -197,6 +197,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             crate::render::MenuKind::Plugin
                 | crate::render::MenuKind::Marketplace
                 | crate::render::MenuKind::PluginInfo
+                | crate::render::MenuKind::ProviderEndpoints
                 | crate::render::MenuKind::SessionList
                 | crate::render::MenuKind::DirectoryList
         );

@@ -1205,8 +1205,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                             return (
                               <div class="model-row endpoint-row" key={endpoint.id}>
                                 <div class="model-row-info">
-                                  <span class="model-row-name">{endpoint.id}</span>
-                                  <span class="model-row-id">{endpoint.protocol} · {endpoint.base_url}</span>
+                                  <span class="model-row-name" title={endpoint.base_url}>{endpoint.base_url}</span>
+                                  <span class="model-row-id">{endpoint.protocol}</span>
                                   {isDefault && <span class="model-row-default-tag">{t('settings.default')}</span>}
                                 </div>
                                 <div class="model-row-actions" onClick={(e) => e.stopPropagation()}>
@@ -1739,8 +1739,9 @@ function ProviderFormDialog({
     { value: '', label: t('settings.accountDefaultEndpoint') },
     ...endpoints.filter((entry) => entry.account === account).map((entry) => ({
       value: entry.id,
-      label: `${entry.id} · ${entry.protocol}`,
-      title: entry.base_url,
+      label: entry.base_url,
+      selectedLabel: entry.base_url,
+      title: `${entry.protocol} · ${entry.account}`,
     })),
   ], [account, endpoints, t]);
   const selectedEndpoint = endpoints.find((entry) => entry.id === endpoint && entry.account === account);

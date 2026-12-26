@@ -14728,12 +14728,7 @@ where
     } = match commit_config_delta(&ctx.config_store, mutate) {
         Ok(committed) => committed,
         Err(error) => {
-            renderer.render(UiLine::Error(
-                crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                    error: &error.to_string(),
-                })
-                .into_owned(),
-            ));
+            renderer.render(UiLine::Error(error.to_string()));
             renderer.flush();
             return None;
         }
@@ -14825,12 +14820,7 @@ fn save_and_reload_with_notice(
             language_change_notice,
         ),
         Err(e) => {
-            renderer.render(UiLine::Error(
-                crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                    error: &format!("{}", e),
-                })
-                .into_owned(),
-            ));
+            renderer.render(UiLine::Error(e.to_string()));
             renderer.flush();
             false
         }
@@ -14916,12 +14906,7 @@ pub(crate) fn save_proxy_and_reload(
         match commit_proxy_config(&ctx.config_store, &proxy) {
             Ok(committed) => committed,
             Err(error) => {
-                renderer.render(UiLine::Error(
-                    crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                        error: &error.to_string(),
-                    })
-                    .into_owned(),
-                ));
+                renderer.render(UiLine::Error(error.to_string()));
                 renderer.flush();
                 return false;
             }
@@ -14974,12 +14959,7 @@ pub(crate) fn save_language_and_reload(
         ) {
             Ok(committed) => committed.commit,
             Err(error) => {
-                renderer.render(UiLine::Error(
-                    crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                        error: &error.to_string(),
-                    })
-                    .into_owned(),
-                ));
+                renderer.render(UiLine::Error(error.to_string()));
                 renderer.flush();
                 return false;
             }
@@ -15190,12 +15170,7 @@ pub(crate) fn set_default_provider_and_reload(
     }) {
         Ok(commit) => commit,
         Err(error) => {
-            renderer.render(UiLine::Error(
-                crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                    error: &error.to_string(),
-                })
-                .into_owned(),
-            ));
+            renderer.render(UiLine::Error(error.to_string()));
             renderer.flush();
             return false;
         }

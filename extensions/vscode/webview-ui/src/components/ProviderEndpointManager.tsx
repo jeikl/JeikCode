@@ -36,10 +36,10 @@ export function ProviderEndpointManager() {
       <div className="settings-section-title">{t('provider.endpoints')}</div>
       {endpoints.length === 0 && <div className="settings-empty">{t('provider.noEndpoints')}</div>}
       {endpoints.map((endpoint) => (
-        <div className="provider-row" key={endpoint.id}>
+        <div className="provider-row provider-endpoint-row" key={endpoint.id}>
           <div className="provider-row-main">
-            <span>{endpoint.id}</span>
-            <small>{endpoint.account} · {endpoint.protocol} · {endpoint.base_url}</small>
+            <span title={endpoint.base_url}>{endpoint.base_url}</span>
+            <small>{endpoint.account} · {endpoint.protocol}</small>
           </div>
           {state.accounts?.find((entry) => entry.id === endpoint.account)?.default_endpoint !== endpoint.id && (
             <button className="setup-secondary" onClick={() => postMessage({

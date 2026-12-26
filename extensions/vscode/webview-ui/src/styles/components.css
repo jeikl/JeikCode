@@ -773,6 +773,11 @@
   padding: 6px 0;
 }
 
+.provider-endpoint-row {
+  min-height: 28px;
+  padding: 2px 0;
+}
+
 .provider-row-main {
   min-width: 0;
   display: flex;

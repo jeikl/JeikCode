@@ -1,8 +1,8 @@
 // crates/jeikcode-tuix/src/modals/provider_panel.rs
 //
 // `/provider` full-panel manager, in the style of `/plugin` (PluginManager).
-// Two tabs — Accounts and Models — with in-panel forms; the main input box is
-// hidden (MenuKind::Plugin). See docs/plans/2026-07-28-provider-panel-ui-design.md.
+// Three tabs — Accounts, Models, and Endpoints — with in-panel forms; the
+// main input box is hidden. See docs/plans/2026-07-28-provider-panel-ui-design.md.
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -1023,11 +1023,11 @@ impl ModelForm {
         };
     }
 
-    fn endpoint_label(&self) -> String {
+    fn endpoint_label(&self, config: &Config) -> String {
         self.endpoint_ids
             .get(self.endpoint_idx)
             .filter(|endpoint| !endpoint.is_empty())
-            .cloned()
+            .map(|endpoint| endpoint_label(config, endpoint))
             .unwrap_or_else(|| {
                 crate::i18n::t(crate::i18n::Msg::ProviderPanelDefaultValue).into_owned()
             })
@@ -1142,6 +1142,15 @@ fn endpoint_choices(config: &Config, account_id: &str) -> Vec<String> {
     named.sort();
     ids.extend(named);
     ids
+}
+
+fn endpoint_label(config: &Config, endpoint_id: &str) -> String {
+    config
+        .provider_endpoints
+        .get(endpoint_id)
+        .map(|endpoint| endpoint.base_url.clone())
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| endpoint_id.to_string())
 }
 
 fn upstream_spec_for_account(
@@ -2610,25 +2619,38 @@ impl Modal for ProviderPanel {
             self.tab == Tab::Endpoints,
         );
         items.push((format!("{t0}   {t1}   {t2}"), String::new()));
-        items.push((String::new(), String::new()));
+        if self.tab != Tab::Endpoints || !matches!(self.mode, Mode::List) {
+            items.push((String::new(), String::new()));
+        }
 
         let mut selected = items.len(); // nothing highlighted by default
-        let hint: String; // assigned once per match arm below
-                          // Forms use the box-less `PluginInfo` layout; the list uses the `Plugin`
-                          // layout whose reserved index-2 slot is rendered as the search box.
+        let hint: String; // Assigned once per match arm below.
+                          // Forms use the box-less `PluginInfo` layout; account/model lists use
+                          // the bordered search box, while endpoints use compact single-line rows.
         let mut kind = MenuKind::PluginInfo;
+        let list_header_rows = if self.tab == Tab::Endpoints {
+            2
+        } else {
+            LIST_HEADER_ROWS
+        };
         let mut buf = String::new();
 
         match &self.mode {
             Mode::List => {
-                kind = MenuKind::Plugin;
+                kind = if self.tab == Tab::Endpoints {
+                    MenuKind::ProviderEndpoints
+                } else {
+                    MenuKind::Plugin
+                };
                 buf = self.query.clone();
-                // Reserved search box (index 2) + blank separator (index 3): the
-                // plugin menu renders index 2 as the bordered input field. With
-                // the tab bar + blank already pushed, list rows start at
-                // LIST_HEADER_ROWS.
-                items.push((self.query.clone(), String::new()));
-                items.push((String::new(), String::new()));
+                // Accounts/models keep a blank separator around the search box.
+                // Endpoints use a compact header so the list grows with its rows.
+                if self.tab == Tab::Endpoints {
+                    items.push((self.query.clone(), String::new()));
+                } else {
+                    items.push((self.query.clone(), String::new()));
+                    items.push((String::new(), String::new()));
+                }
                 let cur = ctx.config.effective_model_selection().unwrap_or_default();
                 let accounts = ctx.config.logical_accounts();
                 let models = ctx.config.logical_models();
@@ -2745,11 +2767,12 @@ impl Modal for ProviderPanel {
                                 String::new()
                             };
                             items.push((
-                                id.clone(),
-                                format!(
-                                    "{} · {} · {}{}",
-                                    endpoint.account, endpoint.protocol, endpoint.base_url, mark
-                                ),
+                                if endpoint.base_url.trim().is_empty() {
+                                    id.clone()
+                                } else {
+                                    endpoint.base_url.clone()
+                                },
+                                format!("{} · {}{}", endpoint.account, endpoint.protocol, mark),
                             ));
                         }
                         items.push((
@@ -2772,7 +2795,7 @@ impl Modal for ProviderPanel {
                 // box, blank).
                 if self.current_len(&ctx.config) > 0 {
                     selected =
-                        (self.selected + LIST_HEADER_ROWS).min(items.len().saturating_sub(1));
+                        (self.selected + list_header_rows).min(items.len().saturating_sub(1));
                 }
             }
             Mode::Endpoint(form) => {
@@ -2782,7 +2805,7 @@ impl Modal for ProviderPanel {
                 };
                 let title = if form.id.is_some() {
                     crate::i18n::t(crate::i18n::Msg::ProviderPanelEditEndpointTitle {
-                        id: form.id.as_deref().unwrap_or_default(),
+                        id: &form.base_url,
                     })
                     .into_owned()
                 } else {
@@ -2968,7 +2991,7 @@ impl Modal for ProviderPanel {
                     &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldEndpoint),
                     format!(
                         "‹ {} ›   ({})",
-                        form.endpoint_label(),
+                        form.endpoint_label(&ctx.config),
                         crate::i18n::t(crate::i18n::Msg::ProviderPanelSwitchHint)
                     ),
                     form.focus == ModelField::Endpoint,
@@ -3218,6 +3241,25 @@ impl Modal for ProviderPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_labels_use_the_custom_base_url() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": { "acc": { "provider": "custom" } },
+            "provider_endpoints": {
+                "internal-id": {
+                    "account": "acc",
+                    "protocol": "chat-completions",
+                    "base_url": "https://relay.example.test/v1"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            endpoint_label(&cfg, "internal-id"),
+            "https://relay.example.test/v1"
+        );
+    }
 
     #[test]
     fn add_shortcut_accepts_terminal_ctrl_a_variants() {

@@ -952,10 +952,7 @@ impl crate::modals::Modal for OnboardingWizard {
             }
             PureOutcome::ApplyLanguageThenAdvance => {
                 if let Err(e) = self.apply_language(&mut ctx.config, &ctx.config_store) {
-                    let msg = crate::i18n::t(crate::i18n::Msg::ConfigSaveFailed {
-                        error: &e.to_string(),
-                    });
-                    renderer.render(crate::render::UiLine::CommandOutput(format!("{}\n", msg)));
+                    renderer.render(crate::render::UiLine::Error(e.to_string()));
                 }
                 if let Some(rx) = self.pending_path_check.take() {
                     if let Ok(on_path) = rx.recv_timeout(std::time::Duration::from_secs(2)) {

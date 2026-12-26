@@ -13711,7 +13711,7 @@ html[data-keyboard-open] .chat-landing {
 }
 
 .provider-group-endpoints {
-  padding: 8px;
+  padding: 4px 8px 6px;
   border-bottom: 1px solid var(--app-input-border);
 }
 
@@ -13720,13 +13720,22 @@ html[data-keyboard-open] .chat-landing {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
   font-size: 12px;
   color: var(--app-secondary-foreground);
 }
 
 .provider-group-endpoints .model-row-id {
   overflow-wrap: anywhere;
+}
+
+.provider-group-endpoints .endpoint-row {
+  min-height: 28px;
+  padding: 2px 8px;
+}
+
+.provider-group-endpoints .provider-group-empty {
+  padding: 4px 0;
 }
 
 .provider-group-empty {
@@ -26649,6 +26658,8 @@ select option {
   .provider-group-meta-actions { gap: 6px !important; }
   .provider-group-icon-btn, .model-row-icon-btn { width: 30px !important; height: 30px !important; }
   .provider-group-models { padding: 4px 6px !important; }
+  .provider-group-endpoints { padding: 4px 6px 6px !important; }
+  .provider-group-endpoints .endpoint-row { min-height: 28px !important; padding: 2px 8px !important; }
   .model-row { flex-wrap: wrap; }
   .model-row-side { margin-inline-start: auto; }
   .model-row-meta { gap: 4px 10px !important; }
