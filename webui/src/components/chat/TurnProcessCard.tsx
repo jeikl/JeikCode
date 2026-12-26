@@ -678,6 +678,7 @@ interface ProcessGroupCardProps {
   group: ProcessGroupBlock;
   sessionId?: string;
   search: string;
+  allowLiveAnimation?: boolean;
   registerRef: (origIdx: number, el: HTMLElement | null) => void;
 }
 
@@ -709,6 +710,7 @@ function processGroupPropsEqual(prev: ProcessGroupCardProps, next: ProcessGroupC
   return (
     prev.sessionId === next.sessionId &&
     prev.search === next.search &&
+    (prev.allowLiveAnimation ?? true) === (next.allowLiveAnimation ?? true) &&
     processGroupEqual(prev.group, next.group)
   );
 }
@@ -745,6 +747,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   group,
   sessionId,
   search,
+  allowLiveAnimation,
   registerRef,
 }: ProcessGroupCardProps) {
   const { t, lang } = useSettings();
@@ -770,6 +773,9 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   }, [autoOpenTrigger]);
 
   const { summary } = group;
+  // Gate running chrome/shimmer to the live trailing process group so settled turns
+  // and closed earlier groups inside a long turn never spin 19+ animations at once.
+  const isActiveRunning = summary.isRunning && (allowLiveAnimation ?? true);
   const latestItem = latestActiveProcessItem(group.items);
   const liveScrollStamp = `${group.items.length}:${summary.runningCount}:${
     latestItem
@@ -801,12 +807,12 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   }, [open, liveScrollStamp]);
 
   const liveTool =
-    summary.isRunning && latestItem?.kind === 'tool' ? latestItem.tool : null;
+    isActiveRunning && latestItem?.kind === 'tool' ? latestItem.tool : null;
   const liveReasoning =
     latestItem?.kind === 'reasoning' &&
     summary.systemEventCount === 0 &&
     summary.progressPulseCount === 0 &&
-    (summary.isRunning || summary.toolCount === 0)
+    (isActiveRunning || summary.toolCount === 0)
       ? latestItem
       : null;
 
@@ -815,7 +821,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
     primaryCat = classifyToolProcessCategory(liveTool.name);
   } else if (liveReasoning) {
     primaryCat = 'thinking';
-  } else if (summary.isRunning) {
+  } else if (isActiveRunning) {
     primaryCat = summary.liveCategory;
   } else {
     primaryCat = summary.rankedCategories[0] ?? 'thinking';
@@ -893,11 +899,11 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
     const singleLine = latestReasoningSingleLine(liveReasoning.text);
     const reasoningOnly = summary.toolCount === 0;
     const label = reasoningOnly
-      ? t(summary.isRunning ? 'process.reasoningOnlyRunning' : 'process.reasoningOnlyClosed')
+      ? t(isActiveRunning ? 'process.reasoningOnlyRunning' : 'process.reasoningOnlyClosed')
       : t('chat.thinking');
     headerMain = (
       <>
-        <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
+        <span class={'process-group-label' + (isActiveRunning ? ' codex-shimmer-status' : '')}>
           {label}
         </span>
         {!open && singleLine && (
@@ -908,13 +914,13 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       </>
     );
   } else {
-    const titleText = summary.isRunning
+    const titleText = isActiveRunning
       ? t(processRunningLabelKey(summary.liveCategory))
       : formatCategorySummary(summary, lang, t);
-    const detailText = summary.isRunning ? summary.liveDetail : '';
+    const detailText = isActiveRunning ? summary.liveDetail : '';
     headerMain = (
       <>
-        <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
+        <span class={'process-group-label' + (isActiveRunning ? ' codex-shimmer-status' : '')}>
           {titleText}
         </span>
         {detailText && (
@@ -934,7 +940,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       class={
         'process-group-card' +
         (open ? ' is-open' : '') +
-        (summary.isRunning ? ' is-running' : '') +
+        (isActiveRunning ? ' is-running' : '') +
         (summary.hasAttention ? ' has-attention' : '')
       }
       data-process-group={group.key}
@@ -1068,9 +1074,14 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
     }
   };
 
+  const lastProcessIdx = segment.blocks.reduce(
+    (last, b, idx) => (b.kind === 'process_group' ? idx : last),
+    -1,
+  );
+
   return (
     <div class={cls} ref={bindContainerRef}>
-      {segment.blocks.map((block) => {
+      {segment.blocks.map((block, blockIdx) => {
         if (block.kind === 'process_group') {
           return (
             <ProcessGroupCard
@@ -1078,6 +1089,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
               group={block}
               sessionId={sessionId}
               search={search}
+              allowLiveAnimation={streaming && blockIdx === lastProcessIdx}
               registerRef={registerItemRef}
             />
           );

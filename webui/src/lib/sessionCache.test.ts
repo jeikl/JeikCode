@@ -117,6 +117,23 @@ test('writeSessionCache rejects a stale revision and keeps the newer canvas', as
   await clearAllSessionCache();
 });
 
+test('sessionCache L1 evicts old sessions once byte budget is exceeded while keeping newest', async () => {
+  await clearAllSessionCache();
+  // Each message text is ~10M chars -> ~20 MB in estimateCachedBytes; 3 entries exceed 48 MiB.
+  const bigText = 'a'.repeat(10 * 1024 * 1024);
+  writeSessionCache('proj-mem', 's1', { messages: [{ role: 'assistant', parts: [{ kind: 'text', text: bigText }] }] });
+  writeSessionCache('proj-mem', 's2', { messages: [{ role: 'assistant', parts: [{ kind: 'text', text: bigText }] }] });
+  assert.equal(hasMemorySession('proj-mem', 's1'), true);
+  assert.equal(hasMemorySession('proj-mem', 's2'), true);
+
+  writeSessionCache('proj-mem', 's3', { messages: [{ role: 'assistant', parts: [{ kind: 'text', text: bigText }] }] });
+  assert.equal(hasMemorySession('proj-mem', 's1'), false, 'oldest multi-MB session should evict from L1');
+  assert.equal(hasMemorySession('proj-mem', 's2'), true);
+  assert.equal(hasMemorySession('proj-mem', 's3'), true);
+
+  await clearAllSessionCache();
+});
+
 // ============================================================================
 // 字段合并：undefined = 保留，null = 清空
 // ============================================================================

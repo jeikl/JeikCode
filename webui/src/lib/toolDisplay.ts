@@ -235,6 +235,9 @@ export function normalizeToolOutputText(raw: string): string {
 
 const DIFF_CACHE_MAX_ENTRIES = 512;
 const DIFF_CACHE_MAX_INPUT_CHARS = 256_000;
+const DIFF_CACHE_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
+const SHELL_AUDIT_CACHE_MAX_ENTRIES = 256;
+const SHELL_AUDIT_CACHE_MAX_TOTAL_CHARS = 512 * 1024;
 
 type ResolvedToolDiff = {
   lines: DiffPreviewLine[];
@@ -242,26 +245,53 @@ type ResolvedToolDiff = {
   source: 'output' | 'args' | 'diagnostic';
 };
 
-const parseDiffPreviewCache = new Map<string, DiffPreviewLine[]>();
-const resolveToolDiffCache = new Map<string, ResolvedToolDiff | null>();
+type LruCharCache<V> = {
+  map: Map<string, { value: V; chars: number }>;
+  totalChars: number;
+  maxEntries: number;
+  maxChars: number;
+};
 
-function getLru<V>(map: Map<string, V>, key: string): V | undefined {
-  const hit = map.get(key);
-  if (hit !== undefined) {
-    map.delete(key);
-    map.set(key, hit);
-  }
-  return hit;
+function createLruCharCache<V>(maxEntries: number, maxChars: number): LruCharCache<V> {
+  return { map: new Map(), totalChars: 0, maxEntries, maxChars };
 }
 
-function setLru<V>(map: Map<string, V>, key: string, value: V): void {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= DIFF_CACHE_MAX_ENTRIES) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
+const parseDiffPreviewCache = createLruCharCache<DiffPreviewLine[]>(
+  DIFF_CACHE_MAX_ENTRIES,
+  DIFF_CACHE_MAX_TOTAL_CHARS,
+);
+const resolveToolDiffCache = createLruCharCache<ResolvedToolDiff | null>(
+  DIFF_CACHE_MAX_ENTRIES,
+  DIFF_CACHE_MAX_TOTAL_CHARS,
+);
+
+function getLru<V>(cache: LruCharCache<V>, key: string): V | undefined {
+  const entry = cache.map.get(key);
+  if (entry === undefined) return undefined;
+  cache.map.delete(key);
+  cache.map.set(key, entry);
+  return entry.value;
+}
+
+function setLru<V>(cache: LruCharCache<V>, key: string, value: V, weightChars = key.length): void {
+  const existing = cache.map.get(key);
+  if (existing !== undefined) {
+    cache.map.delete(key);
+    cache.totalChars -= existing.chars;
   }
-  map.set(key, value);
+  const chars = Math.max(1, weightChars);
+  cache.map.set(key, { value, chars });
+  cache.totalChars += chars;
+  while (
+    cache.map.size > cache.maxEntries ||
+    (cache.map.size > 1 && cache.totalChars > cache.maxChars)
+  ) {
+    const oldest = cache.map.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = cache.map.get(oldest);
+    cache.map.delete(oldest);
+    if (evicted) cache.totalChars = Math.max(0, cache.totalChars - evicted.chars);
+  }
 }
 
 /** Resolve diff lines: prefer real unified diff in output, else old/new args. */
@@ -277,11 +307,11 @@ export function resolveToolDiffPreview(
     cacheableLen <= DIFF_CACHE_MAX_INPUT_CHARS
       ? `${name}\0${status ?? ''}\0${output ?? ''}\0${args ?? ''}`
       : null;
-  if (cacheKey !== null && resolveToolDiffCache.has(cacheKey)) {
+  if (cacheKey !== null && resolveToolDiffCache.map.has(cacheKey)) {
     return getLru(resolveToolDiffCache, cacheKey) ?? null;
   }
   const result = computeResolvedToolDiffPreview(output, args, status);
-  if (cacheKey !== null) setLru(resolveToolDiffCache, cacheKey, result);
+  if (cacheKey !== null) setLru(resolveToolDiffCache, cacheKey, result, cacheKey.length + (result?.raw.length ?? 0));
   return result;
 }
 
@@ -448,8 +478,14 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
  * `Co-Authored-By: ... <...>` 或 commit message 中的 `patch/rm/cp` 误判为写文件。
  */
 const SHELL_AUDIT_CACHE_MAX_CHARS = 32_000;
-const shellAuditCache = new Map<string, ShellAuditSegment[]>();
-const writingToolCache = new Map<string, boolean>();
+const shellAuditCache = createLruCharCache<ShellAuditSegment[]>(
+  SHELL_AUDIT_CACHE_MAX_ENTRIES,
+  SHELL_AUDIT_CACHE_MAX_TOTAL_CHARS,
+);
+const writingToolCache = createLruCharCache<boolean>(
+  SHELL_AUDIT_CACHE_MAX_ENTRIES,
+  SHELL_AUDIT_CACHE_MAX_TOTAL_CHARS,
+);
 
 function parseShellAuditSegments(cmd: string): ShellAuditSegment[] {
   const canCache = cmd.length <= SHELL_AUDIT_CACHE_MAX_CHARS;
@@ -844,7 +880,7 @@ export function isWritingTool(name: string, args?: string): boolean {
       if (!args) return false;
       const canCache = args.length <= SHELL_AUDIT_CACHE_MAX_CHARS;
       const cacheKey = canCache ? `${name}\0${args}` : null;
-      if (cacheKey !== null && writingToolCache.has(cacheKey)) {
+      if (cacheKey !== null && writingToolCache.map.has(cacheKey)) {
         return getLru(writingToolCache, cacheKey) ?? false;
       }
       const cmd = jsonShellCommand(args).trim();

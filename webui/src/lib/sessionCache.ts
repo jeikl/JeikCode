@@ -142,6 +142,8 @@ const STORE_SESSIONS = 'sessions';
 const STORE_FILES = 'files';
 const STORE_TREES = 'trees';
 const MAX_MEMORY_ENTRIES = 30;
+/** L1 memory budget so multi-MB long sessions evict back to IndexedDB instead of bloating renderer RAM. */
+const MAX_MEMORY_BYTES = 48 * 1024 * 1024;
 /** L2 IndexedDB budget. Keep it well below typical browser quotas. */
 const MAX_DB_BYTES = 64 * 1024 * 1024;
 const MAX_DB_ENTRIES = 200;
@@ -150,6 +152,7 @@ let evictionScheduled = false;
 
 // L1 内存 LRU 缓存 (0.00ms 极速响应)
 const memoryCache = new Map<string, CachedSessionData>();
+let memoryCacheBytes = 0;
 /** 已见过的最大 revision（按 key）。即使 L1 尚未水合，也能拦住旧快照回写。 */
 const knownRevisions = new Map<string, number>();
 const fileMemoryCache = new Map<string, string>();
@@ -387,7 +390,7 @@ async function runSessionCacheEviction(): Promise<void> {
     total -= entry.size;
   }
   for (const key of deleted) {
-    memoryCache.delete(key);
+    deleteMemoryEntry(key);
     knownRevisions.delete(key);
   }
 }
@@ -562,16 +565,37 @@ export async function getSessionCache(
   });
 }
 
+function entrySizeBytes(data: CachedSessionData): number {
+  return typeof data.size === 'number' && Number.isFinite(data.size) && data.size >= 0
+    ? data.size
+    : estimateCachedBytes(data);
+}
+
+function deleteMemoryEntry(key: string): void {
+  const existing = memoryCache.get(key);
+  if (!existing) return;
+  memoryCache.delete(key);
+  memoryCacheBytes = Math.max(0, memoryCacheBytes - entrySizeBytes(existing));
+}
+
 function setMemorySession(projectHash: string, sessionId: string, data: CachedSessionData): void {
   const key = makeKey(projectHash, sessionId);
+  const size = entrySizeBytes(data);
+  if (typeof data.size !== 'number') data.size = size;
   if (memoryCache.has(key)) {
-    memoryCache.delete(key);
-  } else if (memoryCache.size >= MAX_MEMORY_ENTRIES) {
-    // 淘汰最久未访问的首个 entry
-    const oldestKey = memoryCache.keys().next().value;
-    if (oldestKey) memoryCache.delete(oldestKey);
+    deleteMemoryEntry(key);
   }
   memoryCache.set(key, data);
+  memoryCacheBytes += size;
+  // Always keep at least the newest entry warm even if one giant session exceeds MAX_MEMORY_BYTES.
+  while (
+    memoryCache.size > MAX_MEMORY_ENTRIES ||
+    (memoryCache.size > 1 && memoryCacheBytes > MAX_MEMORY_BYTES)
+  ) {
+    const oldestKey = memoryCache.keys().next().value;
+    if (!oldestKey) break;
+    deleteMemoryEntry(oldestKey);
+  }
 }
 
 // ============================================================================
@@ -602,27 +626,58 @@ async function persistEntry(entry: CachedSessionData): Promise<void> {
  * - 同一 key 只保留最后一次（画布是快照，旧版本无意义）；
  * - 页面隐藏/卸载前强制冲刷（flushPendingPersist），绝不丢最后状态。
  */
+const PERSIST_MIN_INTERVAL_MS = 4_000;
 const pendingPersist = new Map<string, CachedSessionData>();
 let persistScheduled = false;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let lastPersistAt = 0;
+
+function clearScheduledPersist(): void {
+  if (persistTimer !== null) {
+    const clear = typeof window !== 'undefined' ? window.clearTimeout : globalThis.clearTimeout;
+    clear(persistTimer);
+    persistTimer = null;
+  }
+  persistScheduled = false;
+}
 
 function scheduleFlush(): void {
   if (persistScheduled) return;
   persistScheduled = true;
-  const run = () => {
+  const runIdle = () => {
+    persistTimer = null;
     persistScheduled = false;
     void flushPendingPersist();
   };
-  const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
-    .requestIdleCallback;
-  if (typeof ric === 'function') ric(run, { timeout: 1200 });
-  else setTimeout(run, 60);
+  const enqueueIdle = () => {
+    const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+      .requestIdleCallback;
+    if (typeof ric === 'function') {
+      persistTimer = null;
+      ric(runIdle, { timeout: 1200 });
+    } else {
+      const setT = typeof window !== 'undefined' ? window.setTimeout : globalThis.setTimeout;
+      persistTimer = setT(runIdle, 60);
+    }
+  };
+  const elapsed = Date.now() - lastPersistAt;
+  if (lastPersistAt === 0 || elapsed >= PERSIST_MIN_INTERVAL_MS) {
+    enqueueIdle();
+    return;
+  }
+  // Throttle multi-MB streaming snapshots so IndexedDB structured clones run at
+  // most once every few seconds; switch/hide/unload still flushes immediately.
+  const setT = typeof window !== 'undefined' ? window.setTimeout : globalThis.setTimeout;
+  persistTimer = setT(enqueueIdle, PERSIST_MIN_INTERVAL_MS - elapsed);
 }
 
 /** 立即把所有待落盘条目写入 L2（页面隐藏/切会话/卸载前调用）。 */
 export async function flushPendingPersist(): Promise<void> {
+  clearScheduledPersist();
   if (pendingPersist.size === 0) return;
   const entries = [...pendingPersist.values()];
   pendingPersist.clear();
+  lastPersistAt = Date.now();
   for (const entry of entries) {
     await persistEntry(entry);
   }
@@ -719,7 +774,8 @@ export async function deleteSessionCache(
   sessionId: string,
 ): Promise<void> {
   const key = makeKey(projectHash, sessionId);
-  memoryCache.delete(key);
+  deleteMemoryEntry(key);
+  pendingPersist.delete(key);
   knownRevisions.delete(key);
   const db = await getDB();
   if (!db) return;
@@ -735,7 +791,11 @@ export async function deleteSessionCache(
  * Ctrl + F5 强制清理：一网打尽清空所有 L1 内存与 L2 IndexedDB 缓存
  */
 export async function clearAllSessionCache(): Promise<void> {
+  clearScheduledPersist();
+  pendingPersist.clear();
+  lastPersistAt = 0;
   memoryCache.clear();
+  memoryCacheBytes = 0;
   knownRevisions.clear();
   fileMemoryCache.clear();
   treeMemoryCache.clear();

@@ -3764,8 +3764,6 @@ body {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.05);
   border-radius: 12px;
   padding: 3px;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   transition: box-shadow 0.15s ease, border-color 0.15s ease;
   user-select: none;
 }
@@ -5126,30 +5124,20 @@ body {
   animation: blink 1s step-end infinite;
 }
 
-/* Codex 风格极简文字流光等待提示（无气泡/无边框，仅在 IO 等待阶段显示，生成阶段自动隐去让出空间） */
+/* Codex 风格极简文字呼吸等待提示（使用仅 GPU 合成的 opacity 动画，避免 background-clip: text 每帧触发主线程重绘与重分层） */
 .codex-shimmer-status {
   display: inline-block;
   font-size: 13px;
   font-weight: 500;
   padding: 2px 0;
   margin-top: 2px;
-  color: var(--app-secondary-foreground);
-  background: linear-gradient(
-    90deg,
-    var(--app-secondary-foreground) 0%,
-    var(--app-primary-foreground) 45%,
-    var(--app-secondary-foreground) 90%
-  );
-  background-size: 200% auto;
-  color: transparent;
-  -webkit-background-clip: text;
-  background-clip: text;
-  animation: codexShimmer 2.2s linear infinite;
+  color: var(--app-primary-foreground);
+  animation: codexShimmer 1.6s ease-in-out infinite;
   user-select: none;
 }
 @keyframes codexShimmer {
-  0% { background-position: 200% center; }
-  100% { background-position: -200% center; }
+  0%, 100% { opacity: 0.48; }
+  50% { opacity: 1; }
 }
 
 /* === Tool Call === */
@@ -13705,34 +13693,6 @@ html[data-keyboard-open] .chat-landing {
   border-top: 1px solid var(--app-input-border);
 }
 
-.provider-group-endpoints {
-  padding: 4px 8px 6px;
-  border-bottom: 1px solid var(--app-input-border);
-}
-
-.provider-group-endpoints-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 2px;
-  font-size: 12px;
-  color: var(--app-secondary-foreground);
-}
-
-.provider-group-endpoints .model-row-id {
-  overflow-wrap: anywhere;
-}
-
-.provider-group-endpoints .endpoint-row {
-  min-height: 28px;
-  padding: 2px 8px;
-}
-
-.provider-group-endpoints .provider-group-empty {
-  padding: 4px 0;
-}
-
 .provider-group-empty {
   font-size: 12px;
   color: var(--app-secondary-foreground);
@@ -14275,6 +14235,18 @@ html[data-keyboard-open] .chat-landing {
 
 .provider-form-model-input {
   width: 100%;
+}
+
+.provider-form-base-url-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 32px 32px;
+  align-items: center;
+  gap: 8px;
+}
+
+.provider-form-base-url-row .menu-input {
+  width: 100%;
+  min-width: 0;
 }
 
 .provider-form-icon-btn {
@@ -19544,9 +19516,7 @@ html[data-keyboard-open] .chat-landing {
   gap: 6px;
   padding: 4px 10px;
   border-radius: 20px;
-  background: rgba(19, 19, 20, 0.65);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(19, 19, 20, 0.9);
   border: 1px solid rgba(255, 255, 255, 0.1);
   font-size: 11px;
   font-weight: 500;
@@ -19577,9 +19547,7 @@ html[data-keyboard-open] .chat-landing {
   gap: 3px;
   padding: 3px 6px;
   border-radius: 20px;
-  background: rgba(19, 19, 20, 0.75);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: rgba(19, 19, 20, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   pointer-events: auto;
@@ -26653,8 +26621,6 @@ select option {
   .provider-group-meta-actions { gap: 6px !important; }
   .provider-group-icon-btn, .model-row-icon-btn { width: 30px !important; height: 30px !important; }
   .provider-group-models { padding: 4px 6px !important; }
-  .provider-group-endpoints { padding: 4px 6px 6px !important; }
-  .provider-group-endpoints .endpoint-row { min-height: 28px !important; padding: 2px 8px !important; }
   .model-row { flex-wrap: wrap; }
   .model-row-side { margin-inline-start: auto; }
   .model-row-meta { gap: 4px 10px !important; }
