@@ -1846,6 +1846,8 @@ export function Chat({
   const lastUserTokensRef = useRef(0);
   const [showTokenDetails, setShowTokenDetails] = useState(false);
   const tokenPopoverRef = useRef<HTMLDivElement>(null);
+  const tokenTriggerRef = useRef<HTMLButtonElement>(null);
+  const [tokenPopoverPos, setTokenPopoverPos] = useState<Record<string, string> | null>(null);
   const [contextBreakdown, setContextBreakdown] = useState<ContextBreakdown | null>(null);
   const contextBreakdownCacheRef = useRef<Map<string, ContextBreakdown>>(new Map());
 
@@ -2525,7 +2527,11 @@ export function Chat({
   useEffect(() => {
     if (!showTokenDetails) return;
     const handleClickOutside = (e: MouseEvent) => {
-      if (tokenPopoverRef.current && !tokenPopoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        tokenPopoverRef.current && !tokenPopoverRef.current.contains(target) &&
+        !(tokenTriggerRef.current && tokenTriggerRef.current.contains(target))
+      ) {
         setShowTokenDetails(false);
       }
     };
@@ -2537,6 +2543,57 @@ export function Chat({
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showTokenDetails]);
+
+  // 智能视口避让定位：渲染到 body portal 并按触发按钮与 zoom 归一化，防止被左侧栏/右侧栏或窗口边缘裁切。
+  useLayoutEffect(() => {
+    if (!showTokenDetails || typeof window === 'undefined') {
+      setTokenPopoverPos(null);
+      return;
+    }
+    const updatePosition = () => {
+      const trigger = tokenTriggerRef.current;
+      if (!trigger) return;
+      const zoom = getPageZoom() || 1.0;
+      const rect = trigger.getBoundingClientRect();
+      const vw = window.innerWidth / zoom;
+      const vh = window.innerHeight / zoom;
+      const margin = 10;
+      const gap = 10;
+      const width = Math.min(316, vw - margin * 2);
+      const triggerCenterX = (rect.left + rect.right) / (2 * zoom);
+      const left = Math.max(margin, Math.min(triggerCenterX - width / 2, vw - margin - width));
+      const spaceAbove = rect.top / zoom - margin - gap;
+      const spaceBelow = vh - rect.bottom / zoom - margin - gap;
+      if (spaceAbove >= 220 || spaceAbove >= spaceBelow) {
+        setTokenPopoverPos({
+          position: 'fixed',
+          left: `${Math.round(left)}px`,
+          right: 'auto',
+          top: 'auto',
+          bottom: `${Math.round(vh - rect.top / zoom + gap)}px`,
+          width: `${Math.round(width)}px`,
+          maxHeight: `${Math.max(160, Math.min(480, Math.floor(spaceAbove)))}px`,
+        });
+      } else {
+        setTokenPopoverPos({
+          position: 'fixed',
+          left: `${Math.round(left)}px`,
+          right: 'auto',
+          bottom: 'auto',
+          top: `${Math.round(rect.bottom / zoom + gap)}px`,
+          width: `${Math.round(width)}px`,
+          maxHeight: `${Math.max(160, Math.min(480, Math.floor(spaceBelow)))}px`,
+        });
+      }
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
     };
   }, [showTokenDetails]);
 
@@ -17753,6 +17810,7 @@ export function Chat({
                 return (
                   <div class="composer-tokens-anchor">
                     <button
+                      ref={tokenTriggerRef}
                       type="button"
                       class={'footer-tokens composer-compact-tokens' + (showTokenDetails ? ' is-active' : '')}
                       disabled={!hasData}
@@ -17801,12 +17859,13 @@ export function Chat({
                       </span>
                     </button>
 
-                    {showTokenDetails && hasData && (
+                    {showTokenDetails && hasData && typeof document !== 'undefined' && createPortal(
                       <div
                         class="token-details-popover"
                         ref={tokenPopoverRef}
                         role="dialog"
                         aria-label={t('tokens.popoverTitle')}
+                        style={tokenPopoverPos ?? { position: 'fixed', visibility: 'hidden' }}
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div class="token-popover-header">
@@ -17975,7 +18034,8 @@ export function Chat({
                             <span>{t('tokens.compactAction')}</span>
                           </button>
                         )}
-                      </div>
+                      </div>,
+                      document.body,
                     )}
                   </div>
                 );
