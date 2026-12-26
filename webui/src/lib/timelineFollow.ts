@@ -135,14 +135,24 @@ export function createTimelineFollow(
     if (isReading()) return;
     if (!instant && now() < suppressWritesUntil) return;
     const prevHeight = lastHeight;
-    // Scroll delivery can lag behind RAF/ResizeObserver: inspect the visible
-    // position before overwriting a scrollbar move that has not fired yet.
-    if (!instant) scroll();
-    if (isReading()) return;
-    const height = element.scrollHeight;
-    const viewport = element.clientHeight;
-    const top = element.scrollTop;
-    lastClientHeight = viewport;
+    let height: number;
+    let viewport: number;
+    let top: number;
+    if (!instant) {
+      // Scroll delivery can lag behind RAF/ResizeObserver: inspect the visible
+      // position once before writing, then reuse the measured geometry instead
+      // of forcing extra read->write->read reflows in the same frame.
+      scroll();
+      if (isReading() || !visible) return;
+      height = lastHeight;
+      viewport = lastClientHeight;
+      top = lastTop;
+    } else {
+      height = element.scrollHeight;
+      viewport = element.clientHeight;
+      top = element.scrollTop;
+      lastClientHeight = viewport;
+    }
     const target = Math.max(0, height - viewport);
     if (target - top <= 0.5) {
       lastTop = top;
@@ -158,19 +168,18 @@ export function createTimelineFollow(
     const step = capped ? Math.min(target - top, Math.max(viewport, 1)) : target - top;
     snapNext = false;
     element.scrollTop = top + step;
-    writtenTop = element.scrollTop;
-    lastTop = element.scrollTop;
-    lastHeight = element.scrollHeight;
-    lastClientHeight = element.clientHeight;
-    if (!instant && element.scrollTop < element.scrollHeight - viewport - 0.5) schedule();
+    const landed = element.scrollTop;
+    writtenTop = landed;
+    lastTop = landed;
+    lastHeight = height;
+    lastClientHeight = viewport;
+    if (!instant && landed < height - viewport - 0.5) schedule();
   };
 
   const changed = () => {
-    if (!element) return;
-    if (!hasBox()) {
-      visible = false;
-      return;
-    }
+    if (!element || state === 'reading') return;
+    // Defer geometry reads (`clientHeight`) until the rAF write step so
+    // MutationObserver callbacks never force synchronous reflow per token.
     schedule();
   };
 

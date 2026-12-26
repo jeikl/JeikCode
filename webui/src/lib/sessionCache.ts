@@ -313,17 +313,36 @@ function persistSessionCacheAccess(projectHash: string, sessionId: string, data:
   })();
 }
 
+const EVICTION_MIN_INTERVAL_MS = 60_000;
+let lastEvictionAt = 0;
+let evictionInFlight = false;
+
 function scheduleSessionCacheEviction(): void {
-  if (evictionScheduled) return;
+  if (evictionScheduled || evictionInFlight) return;
   evictionScheduled = true;
+  // Throttle full-store IndexedDB cursor scans so streaming saves do not walk
+  // every cached session once per second on the main thread.
+  const elapsed = Date.now() - lastEvictionAt;
+  const delayMs = lastEvictionAt === 0 ? 10_000 : Math.max(10_000, EVICTION_MIN_INTERVAL_MS - elapsed);
   const timer = typeof window !== 'undefined' ? window.setTimeout : globalThis.setTimeout;
   timer(() => {
     evictionScheduled = false;
     void evictSessionCacheBudget();
-  }, 1000);
+  }, delayMs);
 }
 
 async function evictSessionCacheBudget(): Promise<void> {
+  if (evictionInFlight) return;
+  evictionInFlight = true;
+  try {
+    await runSessionCacheEviction();
+  } finally {
+    lastEvictionAt = Date.now();
+    evictionInFlight = false;
+  }
+}
+
+async function runSessionCacheEviction(): Promise<void> {
   const db = await getDB();
   if (!db) return;
   const entries: Array<{ key: string; size: number; lastAccess: number }> = [];

@@ -1001,6 +1001,37 @@ export function shouldAutoOpenProcessGroup(
   return group.summary.waitingApprovalCount > 0 || group.hasSearchHit;
 }
 
+type CachedTurnSegment = {
+  entries: CanvasRecord[];
+  origIdxs: number[];
+  searchTrim: string;
+  settledKey: string;
+  segment: AssistantTurnSegment;
+};
+
+// Weakly keyed by the first message object so completed historical turns skip
+// full re-grouping/summarization on every streaming tick and GC automatically.
+const completedTurnSegmentCache = new WeakMap<CanvasRecord, CachedTurnSegment>();
+
+function cloneMutableTurnSegment(segment: AssistantTurnSegment): AssistantTurnSegment {
+  // Clone each process_group block once and reuse the same object in both
+  // `blocks` and `processGroups` so cross-turn counter reconciliation updates both.
+  const blocks = segment.blocks.map((block) =>
+    block.kind === 'process_group'
+      ? { ...block, summary: { ...block.summary } }
+      : block,
+  );
+  const processGroups = blocks.filter(
+    (block): block is ProcessGroupBlock => block.kind === 'process_group',
+  );
+  return {
+    ...segment,
+    blocks,
+    processGroups,
+    turnSummary: segment.turnSummary ? { ...segment.turnSummary } : null,
+  };
+}
+
 /**
  * Project visible canvas messages into timeline items for "Key Details" mode.
  * Breaks segments at every user message, system row, or standalone error row.
@@ -1016,6 +1047,8 @@ export function projectTimelineForKeyDetails(
   for (const entry of visibleMessages) {
     collectSettledTaskIds(visibleSettledTaskIds, entry.msg.systemEvent);
   }
+  const settledKey =
+    visibleSettledTaskIds.size > 0 ? [...visibleSettledTaskIds].sort().join('\0') : '';
 
   const flushAssistants = () => {
     if (pendingAssistants.length === 0) return;
@@ -1024,6 +1057,40 @@ export function projectTimelineForKeyDetails(
       [...pendingAssistants].reverse().find((entry) => entry.msg.role === 'assistant') ??
       lastEntry;
     const isLive = opts.busy && lastAssistant.origIdx === opts.lastNonSystemIdx;
+    if (!isLive) {
+      const firstMsg = pendingAssistants[0]!.msg;
+      const cached = completedTurnSegmentCache.get(firstMsg);
+      if (
+        cached &&
+        cached.searchTrim === searchTrim &&
+        cached.settledKey === settledKey &&
+        cached.entries.length === pendingAssistants.length &&
+        cached.entries.every(
+          (m, idx) =>
+            m === pendingAssistants[idx]!.msg &&
+            cached.origIdxs[idx] === pendingAssistants[idx]!.origIdx,
+        )
+      ) {
+        out.push(cloneMutableTurnSegment(cached.segment));
+        pendingAssistants = [];
+        return;
+      }
+      const built = buildAssistantTurnSegment(pendingAssistants, {
+        isLive: false,
+        searchTrim,
+        settledTaskIds: visibleSettledTaskIds,
+      });
+      completedTurnSegmentCache.set(firstMsg, {
+        entries: pendingAssistants.map((entry) => entry.msg),
+        origIdxs: pendingAssistants.map((entry) => entry.origIdx),
+        searchTrim,
+        settledKey,
+        segment: cloneMutableTurnSegment(built),
+      });
+      out.push(built);
+      pendingAssistants = [];
+      return;
+    }
     out.push(
       buildAssistantTurnSegment(pendingAssistants, {
         isLive,

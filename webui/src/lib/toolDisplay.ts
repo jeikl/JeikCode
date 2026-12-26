@@ -233,14 +233,63 @@ export function normalizeToolOutputText(raw: string): string {
     .replace(/\\"/g, '"');
 }
 
+const DIFF_CACHE_MAX_ENTRIES = 512;
+const DIFF_CACHE_MAX_INPUT_CHARS = 256_000;
+
+type ResolvedToolDiff = {
+  lines: DiffPreviewLine[];
+  raw: string;
+  source: 'output' | 'args' | 'diagnostic';
+};
+
+const parseDiffPreviewCache = new Map<string, DiffPreviewLine[]>();
+const resolveToolDiffCache = new Map<string, ResolvedToolDiff | null>();
+
+function getLru<V>(map: Map<string, V>, key: string): V | undefined {
+  const hit = map.get(key);
+  if (hit !== undefined) {
+    map.delete(key);
+    map.set(key, hit);
+  }
+  return hit;
+}
+
+function setLru<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= DIFF_CACHE_MAX_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 /** Resolve diff lines: prefer real unified diff in output, else old/new args. */
 export function resolveToolDiffPreview(
   name: string,
   output: string | undefined,
   args: string | undefined,
   status?: string,
-): { lines: DiffPreviewLine[]; raw: string; source: 'output' | 'args' | 'diagnostic' } | null {
+): ResolvedToolDiff | null {
   if (!toolRendersAsDiff(name)) return null;
+  const cacheableLen = (output?.length ?? 0) + (args?.length ?? 0);
+  const cacheKey =
+    cacheableLen <= DIFF_CACHE_MAX_INPUT_CHARS
+      ? `${name}\0${status ?? ''}\0${output ?? ''}\0${args ?? ''}`
+      : null;
+  if (cacheKey !== null && resolveToolDiffCache.has(cacheKey)) {
+    return getLru(resolveToolDiffCache, cacheKey) ?? null;
+  }
+  const result = computeResolvedToolDiffPreview(output, args, status);
+  if (cacheKey !== null) setLru(resolveToolDiffCache, cacheKey, result);
+  return result;
+}
+
+function computeResolvedToolDiffPreview(
+  output: string | undefined,
+  args: string | undefined,
+  status?: string,
+): ResolvedToolDiff | null {
   const normalized = output ? normalizeToolOutputText(output) : '';
   // 关键防御：当工具执行成功（status === 'done' 或输出包含明确成功标记 "Edited ... replacements"）时，
   // 哪怕编辑的文件源码中恰好包含字面量字符串 "[Content Mismatch]"（如正在编辑 edit 工具本身），
@@ -398,7 +447,16 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
  * 关键点：尊重单/双引号与 heredoc 正文，避免把 `git commit -F - <<'EOF'` 里的
  * `Co-Authored-By: ... <...>` 或 commit message 中的 `patch/rm/cp` 误判为写文件。
  */
+const SHELL_AUDIT_CACHE_MAX_CHARS = 32_000;
+const shellAuditCache = new Map<string, ShellAuditSegment[]>();
+const writingToolCache = new Map<string, boolean>();
+
 function parseShellAuditSegments(cmd: string): ShellAuditSegment[] {
+  const canCache = cmd.length <= SHELL_AUDIT_CACHE_MAX_CHARS;
+  if (canCache) {
+    const cached = getLru(shellAuditCache, cmd);
+    if (cached !== undefined) return cached;
+  }
   const segments: ShellAuditSegment[] = [];
   let words: string[] = [];
   let current = '';
@@ -600,6 +658,7 @@ function parseShellAuditSegments(cmd: string): ShellAuditSegment[] {
     i += 1;
   }
   pushSegment();
+  if (canCache) setLru(shellAuditCache, cmd, segments);
   return segments;
 }
 
@@ -783,9 +842,15 @@ export function isWritingTool(name: string, args?: string): boolean {
     case 'bash':
     case 'run_command': {
       if (!args) return false;
+      const canCache = args.length <= SHELL_AUDIT_CACHE_MAX_CHARS;
+      const cacheKey = canCache ? `${name}\0${args}` : null;
+      if (cacheKey !== null && writingToolCache.has(cacheKey)) {
+        return getLru(writingToolCache, cacheKey) ?? false;
+      }
       const cmd = jsonShellCommand(args).trim();
-      if (!cmd) return false;
-      return parseShellAuditSegments(cmd).some(shellSegmentWritesFiles);
+      const writes = cmd ? parseShellAuditSegments(cmd).some(shellSegmentWritesFiles) : false;
+      if (cacheKey !== null) setLru(writingToolCache, cacheKey, writes);
+      return writes;
     }
     default:
       return false;
@@ -845,6 +910,12 @@ export function collectTurnDiffSummary(
 /** Best-effort unified-diff preview with per-line numbers from `@@` hunks.
  *  `+/-` lines are only colored after a real diff header — never on first sight. */
 export function parseDiffPreview(output: string, maxLines = 2000): DiffPreviewLine[] {
+  const cacheKey =
+    output.length <= DIFF_CACHE_MAX_INPUT_CHARS ? `${maxLines}\0${output}` : null;
+  if (cacheKey !== null) {
+    const cached = getLru(parseDiffPreviewCache, cacheKey);
+    if (cached !== undefined) return cached;
+  }
   const raw = output.replace(/\r\n/g, '\n').split('\n');
   const out: DiffPreviewLine[] = [];
   let sawDiff = false;
@@ -905,7 +976,9 @@ export function parseDiffPreview(output: string, maxLines = 2000): DiffPreviewLi
       newLn += 1;
     }
   }
-  return sawDiff ? out : [];
+  const result = sawDiff ? out : [];
+  if (cacheKey !== null) setLru(parseDiffPreviewCache, cacheKey, result);
+  return result;
 }
 
 export type StructuredField = {
