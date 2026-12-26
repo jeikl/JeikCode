@@ -1355,6 +1355,24 @@ impl Config {
         }
     }
 
+    /// Update a selection's `context_window` and `reasoning_history` regardless of
+    /// whether it lives in new-schema `[models.*]` or legacy `[providers.*]`.
+    pub fn update_selection_request_params(
+        &mut self,
+        id: &str,
+        f: impl FnOnce(&mut usize, &mut Option<String>),
+    ) -> bool {
+        if let Some(m) = self.models.get_mut(id) {
+            f(&mut m.context_window, &mut m.reasoning_history);
+            true
+        } else if let Some(p) = self.providers.get_mut(id) {
+            f(&mut p.context_window, &mut p.reasoning_history);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Derive a globally unique account id (`base`, `base-2`, `base-3`, ...) by
     /// checking `provider_accounts` and legacy `providers` case-insensitively.
     pub fn unique_account_id(&self, base: &str, exclude: Option<&str>) -> String {

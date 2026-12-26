@@ -6449,6 +6449,10 @@ export function Chat({
       );
       compactingRef.current = nextCompacting;
       isCompactingRef.current = nextCompacting;
+      // 进入新建空白会话时清掉临时草稿模型缓存，确保每次新建都从最新全局默认起步。
+      if (sessionId === null && prevId !== null) {
+        providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+      }
       restoreProviderForSession(
         sessionId,
         activeSession?.id === sessionId ? activeSession.preferred_model : null,
@@ -12121,9 +12125,18 @@ export function Chat({
     }
     noteRunningProofFrame(event, opts);
     switch (event.type) {
-      case 'runtime_info':
-        setProvider(event.provider);
+      case 'runtime_info': {
+        const rtSid = eventSessionId ?? activeIdRef.current ?? sessionId;
+        const rtKey = providerCacheKey(rtSid);
+        if (event.provider && (!replayFrame || !providerCacheRef.current.has(rtKey))) {
+          providerCacheRef.current.set(rtKey, event.provider);
+          if (!rtSid || activeIdRef.current === rtSid) {
+            setProvider(event.provider);
+            providerPinnedRef.current = true;
+          }
+        }
         break;
+      }
       case 'session_assigned':
         // Bind a brand-new `/chat` conversation before model/provider work can
         // fail or the SSE transport can disappear. Mark the current canvas as
@@ -14136,6 +14149,16 @@ export function Chat({
 
       const ack = await postChatPrompt(body, controller.signal);
       const effectiveSid = ack.session_id || boundSessionId || turnOwnerSid;
+      if (!turnOwnerSid && effectiveSid) {
+        // 首条消息已受理：清掉落地页临时模型草稿，并把实际提交的模型绑定到新会话缓存。
+        providerCacheRef.current.delete(NEW_SESSION_PROVIDER_KEY);
+        if (targetProvider) {
+          providerCacheRef.current.set(effectiveSid, targetProvider);
+          if (activeIdRef.current == null || activeIdRef.current === effectiveSid) {
+            providerPinnedRef.current = true;
+          }
+        }
+      }
       if (!turnOwnerSid && effectiveSid && rawDraftRequestOverrides) {
         const seededParams = buildDraftSessionRequestParamsMap(
           rawDraftRequestOverrides,

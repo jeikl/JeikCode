@@ -23960,17 +23960,96 @@ mod admission_identity_tests {
 /// Promote the model selected for a new/empty session to the global default once its
 /// first message has been admitted. Success and failure both apply — this replaces the
 /// old first-TTFT-only promotion, which skipped providers that errored before streaming.
+#[cfg(test)]
 fn promote_first_turn_default_model(provider_name: &str) {
+    promote_first_turn_defaults(provider_name, None, None);
+}
+
+/// Promote a new/empty session's model and any explicitly selected reasoning/request
+/// parameters into global defaults on first send, regardless of turn outcome.
+fn promote_first_turn_defaults(
+    provider_name: &str,
+    effort_override: Option<(Option<String>, Option<u32>)>,
+    request_override: Option<&SessionRequestParamSeed>,
+) {
+    let mut promoted_valid = false;
+    let mut effort_wire: Option<ModelEffortWire> = None;
     let updated = jeikcode_config::ConfigStore::default_store()
         .update(|cfg| {
-            if cfg.selection_exists(provider_name) {
-                cfg.default_model = Some(provider_name.to_string());
-                cfg.default_provider = provider_name.to_string();
+            if !cfg.selection_exists(provider_name) {
+                return Ok(());
+            }
+            promoted_valid = true;
+            cfg.default_model = Some(provider_name.to_string());
+            cfg.default_provider = provider_name.to_string();
+            if let Some((effort_opt, budget_opt)) = effort_override.as_ref() {
+                let raw = effort_opt.as_deref().map(str::trim);
+                let mut next_effort: Option<String> = None;
+                let mut next_budget: Option<u32> = None;
+                let updated_reasoning = cfg.update_selection_reasoning(provider_name, |r| {
+                    match raw {
+                        Some(v) if !v.is_empty() => {
+                            let lower = v.to_ascii_lowercase();
+                            if lower == "none" || lower == "off" {
+                                *r.reasoning_effort = Some("off".to_string());
+                                *r.thinking_enabled = Some(false);
+                                *r.thinking_type = Some("disabled".to_string());
+                                *r.thinking_budget = Some(0);
+                            } else if lower == "default" {
+                                *r.reasoning_effort = None;
+                                *r.thinking_enabled = None;
+                                *r.thinking_type = None;
+                                *r.thinking_budget = None;
+                            } else {
+                                *r.reasoning_effort = Some(v.to_string());
+                                *r.thinking_enabled = Some(true);
+                                *r.thinking_type = Some("enabled".to_string());
+                                if let Some(b) = *budget_opt {
+                                    *r.thinking_budget = Some(b);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(b) = *budget_opt {
+                                *r.thinking_budget = Some(b);
+                            }
+                        }
+                    }
+                    next_effort = r.reasoning_effort.clone();
+                    next_budget = *r.thinking_budget;
+                });
+                if updated_reasoning {
+                    effort_wire = Some(ModelEffortWire {
+                        reasoning_effort: next_effort,
+                        thinking_budget: next_budget,
+                    });
+                }
+            }
+            if let Some(seed) = request_override {
+                let context_window = seed.context_window.filter(|w| *w > 0);
+                let reasoning_history = seed
+                    .reasoning_history
+                    .as_deref()
+                    .filter(|v| matches!(*v, "include" | "exclude"))
+                    .map(str::to_string);
+                if context_window.is_some() || reasoning_history.is_some() {
+                    cfg.update_selection_request_params(provider_name, |cw, rh| {
+                        if let Some(w) = context_window {
+                            *cw = w as usize;
+                        }
+                        if let Some(h) = reasoning_history.clone() {
+                            *rh = Some(h);
+                        }
+                    });
+                }
             }
             Ok(())
         })
         .is_ok();
-    if updated {
+    if updated && promoted_valid {
+        if effort_wire.is_some() {
+            publish_model_config(None, Some(provider_name), effort_wire, false);
+        }
         publish_global(GlobalWireEvent::ConfigReloaded);
     }
 }
@@ -24108,6 +24187,32 @@ pub(crate) async fn process_chat_request(
     active_chats
         .bind_session(&operation_id, &session_id)
         .await?;
+    let promoted_effort = if is_first_turn_for_default && !req.is_scheduled {
+        if req.reasoning_effort.is_some() || req.thinking_budget.is_some() {
+            Some((req.reasoning_effort.clone(), req.thinking_budget))
+        } else {
+            crate::native_live::get_session_draft_effort(&session_id)
+        }
+    } else {
+        None
+    };
+    let promoted_request = if is_first_turn_for_default && !req.is_scheduled {
+        req.session_request_params
+            .get(&provider_name)
+            .cloned()
+            .or_else(|| {
+                NativeSessionManager::for_project(&working_dir)
+                    .read_session_request_params(&session_id)
+                    .ok()
+                    .and_then(|mut map| map.remove(&provider_name))
+                    .map(|ov| SessionRequestParamSeed {
+                        context_window: ov.context_window,
+                        reasoning_history: ov.reasoning_history,
+                    })
+            })
+    } else {
+        None
+    };
     if is_new_session && (req.reasoning_effort.is_some() || req.thinking_budget.is_some()) {
         // 落地页尚无 session id：首轮提交把选中的思考强度写入草稿槽，
         // 随 `publish_chat_session_assignment` 落盘为新会话 meta，避免发完消息后回退默认。
@@ -24118,8 +24223,9 @@ pub(crate) async fn process_chat_request(
         crate::native_live::set_session_draft_effort(session_id.clone(), effort, budget);
     }
     let initial_preferred = if is_new_session {
-        crate::native_live::take_session_draft_provider(&session_id)
-            .or_else(|| Some(provider_name.clone()))
+        // 以本轮实际解析出的 `provider_name` 为唯一真值，避免遗留草稿覆盖导致落盘与运行模型分叉。
+        let _ = crate::native_live::take_session_draft_provider(&session_id);
+        Some(provider_name.clone())
     } else {
         live_api::persist_session_preferred_model(&working_dir, &session_id, &provider_name);
         None
@@ -24136,10 +24242,9 @@ pub(crate) async fn process_chat_request(
         req.is_scheduled,
     )?;
     if is_first_turn_for_default && !req.is_scheduled {
-        // First message admitted: promote the selected model to the global default
-        // immediately — the promotion must not depend on the turn succeeding
-        // (provider/model errors and other early failures still count as sent).
-        promote_first_turn_default_model(&provider_name);
+        // 首条消息一旦受理即把模型与本次显式调整的思考强度/预算/上下文窗口/思考历史写入全局默认，
+        // 无论该轮最终成功或失败；仅新建不发送时不会触发此路径。
+        promote_first_turn_defaults(&provider_name, promoted_effort, promoted_request.as_ref());
     }
     if !is_new_session {
         if req.is_scheduled {
@@ -35800,6 +35905,36 @@ mod tests {
             .unwrap()
             .config;
         assert_eq!(saved.default_model.as_deref(), Some("other"));
+
+        // Explicit effort/budget and request params promote into the selected model's global config.
+        promote_first_turn_defaults(
+            "other",
+            Some((Some("max".into()), Some(16_000))),
+            Some(&SessionRequestParamSeed {
+                context_window: Some(256_000),
+                reasoning_history: Some("include".into()),
+            }),
+        );
+        let saved = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        let other = saved.provider_config_for_selection("other").unwrap();
+        assert_eq!(other.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(other.thinking_enabled, Some(true));
+        assert_eq!(other.thinking_budget, Some(16_000));
+        assert_eq!(other.context_window, 256_000);
+        assert_eq!(other.reasoning_history.as_deref(), Some("include"));
+        // "off" disables thinking cleanly.
+        promote_first_turn_defaults("other", Some((Some("off".into()), None)), None);
+        let saved = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .unwrap()
+            .config;
+        let other = saved.provider_config_for_selection("other").unwrap();
+        assert_eq!(other.reasoning_effort.as_deref(), Some("off"));
+        assert_eq!(other.thinking_enabled, Some(false));
+        assert_eq!(other.thinking_budget, Some(0));
         let _ = home;
     }
 
