@@ -3578,6 +3578,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
 }
 
 #[cfg(unix)]
+#[cfg(windows)]
 fn build_command_with_temp(
     command: &str,
     shell_mode: ShellMode,
@@ -4505,6 +4506,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
     build_command_with_temp(command, shell_mode, false).map(|(cmd, _)| cmd)
 }
 
+#[cfg(windows)]
 fn build_command_with_temp(
     command: &str,
     shell_mode: ShellMode,
