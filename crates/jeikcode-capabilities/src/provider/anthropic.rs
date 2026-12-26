@@ -1211,6 +1211,8 @@ struct BlockState {
     input_json: String,
     /// `content_block_start` 中已预填充非空 `input` 时置 true；若后续来了 delta 则切换为流式拼接。
     has_prefilled_input: bool,
+    /// 是否已在首条 `ToolCallDelta` 上附带过 `id`/`name`。
+    announced_tool_meta: bool,
     // thinking / redacted_thinking:
     thinking_text: String,
     signature: String,
@@ -1521,8 +1523,8 @@ impl AnthropicSseDecoder {
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string();
+                        let b = self.block_mut(index);
                         if !frag.is_empty() {
-                            let b = self.block_mut(index);
                             if b.has_prefilled_input {
                                 // 若服务端先在 start 发了初始对象后又补流式 delta，切回以流式为准防双拼接。
                                 b.input_json.clear();
@@ -1530,10 +1532,20 @@ impl AnthropicSseDecoder {
                             }
                             b.input_json.push_str(&frag);
                         }
+                        let (delta_id, delta_name) =
+                            if !b.announced_tool_meta && (!b.id.is_empty() || !b.name.is_empty()) {
+                                b.announced_tool_meta = true;
+                                (
+                                    (!b.id.is_empty()).then(|| b.id.clone()),
+                                    (!b.name.is_empty()).then(|| b.name.clone()),
+                                )
+                            } else {
+                                (None, None)
+                            };
                         out.push(StreamEvent::ToolCallDelta {
                             index: index as u32,
-                            id: None,
-                            name: None,
+                            id: delta_id,
+                            name: delta_name,
                             arguments: frag,
                         });
                     }

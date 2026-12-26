@@ -3745,6 +3745,8 @@ pub struct LoopCtx {
     /// Cache of "Always Allow" tool/command decisions for the active TUI session.
     pub allowed_always: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub native_tools: std::collections::HashMap<String, (String, std::time::Instant)>,
+    /// 流式工具调用参数阶段按 `index` 缓存工具名，避免续片缺省 `name` 时回退为 `"tool"`。
+    pub streaming_tool_names: std::collections::HashMap<u32, String>,
     /// Force-exit watchdog deadline. Armed by [`arm_shutdown_watchdog`] when the
     /// user genuinely asks to leave (`/quit`, `/exit`, a confirmed Ctrl+C). The
     /// normal exit is the graceful break (Idle + `cmd_tx` closed); this is the
@@ -19293,20 +19295,42 @@ fn project_kernel_event(
 ) -> Option<AgentEvent> {
     use jeikcode_kernel::event::AgentEvent as Kernel;
     match event {
-        Kernel::TurnStarted => Some(AgentEvent::PhaseChange(AgentPhase::Thinking)),
+        Kernel::TurnStarted => {
+            ctx.streaming_tool_names.clear();
+            Some(AgentEvent::PhaseChange(AgentPhase::Thinking))
+        }
+        Kernel::AssistantMessage { .. } => {
+            ctx.streaming_tool_names.clear();
+            None
+        }
         Kernel::TextDelta(text) => Some(AgentEvent::TextDelta(text)),
         Kernel::Reasoning(text) => Some(AgentEvent::ReasoningDelta(text)),
         Kernel::ToolCallStreaming {
-            name, arguments, ..
+            index,
+            name,
+            arguments,
+            ..
         } => {
+            let resolved_name = match name.filter(|n| !n.is_empty()) {
+                Some(n) => {
+                    ctx.streaming_tool_names.insert(index, n.clone());
+                    n
+                }
+                None => ctx
+                    .streaming_tool_names
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or_else(|| "tool".into()),
+            };
             let arg_chars = arguments.chars().count();
             Some(AgentEvent::ToolCallStreaming {
-                name: name.unwrap_or_else(|| "tool".into()),
+                name: resolved_name,
                 hint: arguments.chars().take(80).collect(),
                 arg_chars,
             })
         }
         Kernel::ToolBatchStarted { batch_id, calls } => {
+            ctx.streaming_tool_names.clear();
             Some(AgentEvent::ToolBatchStarted { batch_id, calls })
         }
         Kernel::ToolBatchCompleted {
@@ -19369,10 +19393,13 @@ fn project_kernel_event(
             system_event,
         }),
         Kernel::Usage(meta) => Some(project_token_usage(meta)),
-        Kernel::Error { message, .. } => Some(AgentEvent::Error {
-            error: message,
-            snapshot: jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
-        }),
+        Kernel::Error { message, .. } => {
+            ctx.streaming_tool_names.clear();
+            Some(AgentEvent::Error {
+                error: message,
+                snapshot: jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
+            })
+        }
         Kernel::Warning(message) => Some(AgentEvent::Warning(message)),
         Kernel::SystemNotice(notice) => {
             if notice.kind == jeikcode_kernel::event::NoticeKind::RateLimit
@@ -19401,10 +19428,11 @@ fn project_kernel_event(
         Kernel::UserMessage { message_id, .. } => {
             Some(AgentEvent::UserMessageIdentified { message_id })
         }
-        Kernel::Cancelled
-        | Kernel::Request { .. }
-        | Kernel::Snapshot { .. }
-        | Kernel::TurnComplete { .. }
+        Kernel::Cancelled | Kernel::Request { .. } | Kernel::TurnComplete { .. } => {
+            ctx.streaming_tool_names.clear();
+            None
+        }
+        Kernel::Snapshot { .. }
         | Kernel::CompactionStarted { .. }
         | Kernel::Compacted { .. }
         | Kernel::CompactionFailed { .. } => None,

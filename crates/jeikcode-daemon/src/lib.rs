@@ -7471,6 +7471,30 @@ impl ReplayLog {
             _ => false,
         };
         if !coalesced {
+            match &event {
+                ChatEvent::ToolBatchStarted { .. }
+                | ChatEvent::ModelRequestStarted { .. }
+                | ChatEvent::Done { .. }
+                | ChatEvent::Stopped
+                | ChatEvent::Error { .. } => {
+                    self.events
+                        .retain(|(_, ev)| !matches!(ev, ChatEvent::ToolCallStreaming { .. }));
+                }
+                ChatEvent::ToolCallStarted { id, name, .. } => {
+                    self.events.retain(|(_, ev)| match ev {
+                        ChatEvent::ToolCallStreaming {
+                            id: prev_id,
+                            name: prev_name,
+                            ..
+                        } => {
+                            prev_id.as_deref() != Some(id.as_str())
+                                && prev_name.as_deref() != Some(name.as_str())
+                        }
+                        _ => true,
+                    });
+                }
+                _ => {}
+            }
             self.events.push((seq, event));
         }
         seq
@@ -22651,6 +22675,11 @@ impl ChatRuntimeProjector {
                             .iter()
                             .find(|(_, st)| st.name.as_deref() == Some(call.name.as_str()))
                             .map(|(&idx, _)| idx)
+                    })
+                    .or_else(|| {
+                        (self.streaming_tools.len() == 1)
+                            .then(|| self.streaming_tools.keys().next().copied())
+                            .flatten()
                     })
                 {
                     self.streaming_tools.remove(&matched_idx);

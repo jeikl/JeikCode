@@ -1707,7 +1707,12 @@ export function Chat({
     },
   ) {
     if (!sid) return;
-    const prev = preparingToolsBySessionRef.current.get(sid) ?? [];
+    const rawPrev = preparingToolsBySessionRef.current.get(sid) ?? [];
+    // 若进入新的 assistant 消息轮次，丢弃上一轮残留的 preparing 项。
+    const prev =
+      frame.message_id && rawPrev.some((item) => item.messageId && item.messageId !== frame.message_id)
+        ? []
+        : rawPrev;
     const entry: PreparingToolCall = {
       index: frame.index,
       id: frame.id,
@@ -1732,13 +1737,31 @@ export function Chat({
     const prev = preparingToolsBySessionRef.current.get(sid);
     if (!prev || prev.length === 0) return;
     const matchById = prev.findIndex((item) => item.id && item.id === id);
+    const matchByName =
+      matchById >= 0 ? matchById : prev.findIndex((item) => item.name && item.name === name);
     const dropIdx =
-      matchById >= 0 ? matchById : prev.findIndex((item) => item.name === name);
+      matchByName >= 0
+        ? matchByName
+        : prev.length === 1 && !prev[0]!.id && !prev[0]!.name
+          ? 0
+          : -1;
     if (dropIdx < 0) return;
     setPreparingToolsForSession(
       sid,
       prev.filter((_, i) => i !== dropIdx),
     );
+  }
+  function prunePreparingToolsForMessage(
+    sid: string | null | undefined,
+    messageId: string | undefined,
+  ) {
+    if (!sid || !messageId) return;
+    const prev = preparingToolsBySessionRef.current.get(sid);
+    if (!prev || prev.length === 0) return;
+    if (prev.some((item) => item.messageId && item.messageId !== messageId)) {
+      const kept = prev.filter((item) => !item.messageId || item.messageId === messageId);
+      setPreparingToolsForSession(sid, kept);
+    }
   }
   function clearPreparingTools(sid: string | null | undefined) {
     if (!sid) {
@@ -11712,6 +11735,12 @@ export function Chat({
     let next: Message[] = msgs;
 
     switch (event.type) {
+      case 'tool_batch':
+        clearPreparingTools(targetSid);
+        break;
+      case 'model_request_started':
+        clearPreparingTools(targetSid);
+        break;
       case 'tool_call_streaming':
         if ((event as { replay?: boolean }).replay !== true) {
           upsertPreparingTool(targetSid, event);
@@ -12380,6 +12409,10 @@ export function Chat({
       }
 
       case 'text': {
+        prunePreparingToolsForMessage(
+          eventSessionId ?? activeIdRef.current ?? sessionId,
+          event.message_id,
+        );
         appendToLastAssistant(
           event.content,
           { requireReplayDedup },
@@ -12411,6 +12444,10 @@ export function Chat({
       }
 
       case 'reasoning': {
+        prunePreparingToolsForMessage(
+          eventSessionId ?? activeIdRef.current ?? sessionId,
+          event.message_id,
+        );
         // Thinking / chain-of-thought stream — collapsible block in the UI.
         setMessages({
           type: 'reasoning',
@@ -12439,6 +12476,10 @@ export function Chat({
         }
         break;
       }
+
+      case 'tool_batch':
+        clearPreparingTools(eventSessionId ?? activeIdRef.current ?? sessionId);
+        break;
 
       case 'tool_call_streaming':
         if (!replayFrame) {
@@ -12585,6 +12626,7 @@ export function Chat({
       }
 
       case 'model_request_started': {
+        clearPreparingTools(eventSessionId ?? activeIdRef.current ?? sessionId);
         // 新一轮模型请求开始：只重置「当前小轮」的流式输出估算，避免上一轮流式桶
         // 与当前轮 authoritative completion 错位；本轮累积输出/计费保持不变。
         if (!replayFrame) {
@@ -12790,10 +12832,10 @@ export function Chat({
 
       case 'done': {
         const doneSid = event.session_id || activeIdRef.current || sessionId;
-        clearPreparingTools(doneSid);
         // A terminal stamped for a displaced turn must never settle the turn
         // that replaced it. Legacy daemons send no id; their behaviour is kept.
         if (isTerminalFromOtherTurn(event, doneSid)) break;
+        clearPreparingTools(doneSid);
         const isProgrammaticDone = isStaleProgrammaticStopFrame(
           programmaticStopMarkRef.current,
           {
@@ -13257,8 +13299,8 @@ export function Chat({
 
       case 'stopped': {
         const stoppedSid = event.session_id ?? activeIdRef.current ?? sessionId;
-        clearPreparingTools(stoppedSid);
         if (isTerminalFromOtherTurn(event, stoppedSid)) break;
+        clearPreparingTools(stoppedSid);
         const isProgrammaticStopped = consumesProgrammaticStopMark(
           programmaticStopMarkRef.current,
           stoppedSid,
@@ -18543,7 +18585,7 @@ export function Chat({
                         {item.hint}
                       </span>
                     )}
-                    {item.argChars > 0 && (
+                    {(item.argChars > 1 || Boolean(item.hint)) && (
                       <span class="tool-preparing-size">
                         {t('chat.preparingToolChars', {
                           count: formatPreparingChars(item.argChars),

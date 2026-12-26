@@ -1160,6 +1160,8 @@ struct PendingCallState {
     call_id: String,
     name: String,
     arguments: String,
+    /// 是否已在 `StreamEvent::ToolCallDelta` 上首次附带过 `call_id`/`name`。
+    announced_meta: bool,
 }
 
 struct ResponsesSseDecoder {
@@ -1771,12 +1773,24 @@ impl ResponsesSseDecoder {
                         call_id: String::new(),
                         name: String::new(),
                         arguments: String::new(),
+                        announced_meta: false,
                     });
                 entry.arguments.push_str(delta);
+                let (delta_id, delta_name) = if !entry.announced_meta
+                    && (!entry.call_id.is_empty() || !entry.name.is_empty())
+                {
+                    entry.announced_meta = true;
+                    (
+                        (!entry.call_id.is_empty()).then(|| entry.call_id.clone()),
+                        (!entry.name.is_empty()).then(|| entry.name.clone()),
+                    )
+                } else {
+                    (None, None)
+                };
                 Some(vec![StreamEvent::ToolCallDelta {
                     index: entry.tool_index,
-                    id: None,
-                    name: None,
+                    id: delta_id,
+                    name: delta_name,
                     arguments: delta.to_string(),
                 }])
             }
@@ -1796,6 +1810,7 @@ impl ResponsesSseDecoder {
                             call_id: String::new(),
                             name: String::new(),
                             arguments: String::new(),
+                            announced_meta: false,
                         });
                     if !args.is_empty() {
                         entry.arguments = args.to_string();
@@ -1836,6 +1851,7 @@ impl ResponsesSseDecoder {
                                 call_id: String::new(),
                                 name: String::new(),
                                 arguments: String::new(),
+                                announced_meta: false,
                             }
                         });
                         if !id.is_empty() {

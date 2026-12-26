@@ -832,6 +832,8 @@ export type SSEEvent =
   | { type: 'tool_start'; id: string; name: string; arguments: unknown; message_id?: string }
   | { type: 'tool_output'; id?: string; chunk: string }
   | { type: 'tool_progress'; id: string; progress: string }
+  /** Tool batch started (all complete calls in this assistant round are about to execute). */
+  | { type: 'tool_batch'; calls: Array<{ id: string; name: string }> }
   /** Display-only throttled progress while a model streams tool-call arguments. Never persisted. */
   | {
       type: 'tool_call_streaming';

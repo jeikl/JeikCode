@@ -802,6 +802,7 @@ pub async fn run(
             std::sync::Mutex::new(std::collections::HashSet::new()),
         ),
         native_tools: std::collections::HashMap::new(),
+        streaming_tool_names: std::collections::HashMap::new(),
         shutdown_deadline: None,
         runtime_spawn_override,
         bg_manager,
