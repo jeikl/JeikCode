@@ -158,6 +158,21 @@ pub(super) fn span_tokens(msgs: &[Message]) -> usize {
         .sum()
 }
 
+/// 锚定到 provider 实测 `used_tokens`，仅对最后一条真实 assistant 之后尚未计费的
+/// 尾部消息做增量估算；`used_tokens == 0` 时回退到全量 `span_tokens`。
+/// 避免在 CJK / 代码 / JSON 上用偏高 ~30% 的启发式值覆盖真实 token 计数。
+pub(super) fn calibrated_context_tokens(used_tokens: u32, msgs: &[Message]) -> usize {
+    if used_tokens == 0 {
+        return span_tokens(msgs);
+    }
+    let tail_start = msgs
+        .iter()
+        .rposition(|m| m.role == Role::Assistant && !m.synthetic && !m.is_display_only())
+        .map(|idx| idx + 1)
+        .unwrap_or(msgs.len());
+    (used_tokens as usize).saturating_add(span_tokens(&msgs[tail_start..]))
+}
+
 /// 最后一条真实助手消息的完成时间戳。
 ///
 /// 排除 synthetic 与 display-only 诊断消息（限流/报错/超时提示等），只有模型真正完成一轮
@@ -3049,6 +3064,23 @@ mod tests {
         );
         let normal = fit_summary_output_tokens_for_target(1_000_000, 100_000, 262_000);
         assert_eq!(normal, MAX_SUMMARY_TOKENS);
+    }
+
+    #[test]
+    fn calibrated_context_tokens_anchors_to_used_tokens_plus_tail_delta() {
+        let mut msgs = vec![
+            Message::user("x".repeat(40_000)),
+            Message::assistant("ok", vec![]),
+        ];
+        // When provider usage is absent, fall back to full local span estimate.
+        let full = span_tokens(&msgs);
+        assert_eq!(calibrated_context_tokens(0, &msgs), full);
+        // When provider usage is present, do not let the inflated full heuristic overwrite it.
+        assert_eq!(calibrated_context_tokens(6_000, &msgs), 6_000);
+        // Messages added after the last real assistant contribute their incremental estimate.
+        msgs.push(Message::tool_result("call-1", "y".repeat(400), false));
+        let tail = span_tokens(&msgs[2..]);
+        assert_eq!(calibrated_context_tokens(6_000, &msgs), 6_000 + tail);
     }
 
     #[test]

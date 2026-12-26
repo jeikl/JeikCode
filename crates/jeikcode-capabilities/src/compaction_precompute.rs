@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 use crate::tools::output_artifact::ArtifactStore;
 
 use super::compaction_summary::{
-    resolve_drain_target, span_tokens, GiantTurnSplitPlan, SummarizeFailure,
+    calibrated_context_tokens, resolve_drain_target, span_tokens, GiantTurnSplitPlan,
+    SummarizeFailure,
 };
 use super::span_has_non_anchor;
 
@@ -494,7 +495,7 @@ pub(super) fn evaluate_sidecar_compatibility(
         };
     }
 
-    let est_pre = (used_tokens as usize).max(span_tokens(msgs));
+    let est_pre = calibrated_context_tokens(used_tokens, msgs);
     if require_above_prefire && est_pre < rt.prefire(budget) as usize {
         return SidecarCompatibility::Discard {
             reason: "below_prefire_after_switch",

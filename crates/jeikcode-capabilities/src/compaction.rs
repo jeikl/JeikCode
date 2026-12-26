@@ -1628,7 +1628,7 @@ impl OverflowCompaction {
         let cache_warm =
             compaction_summary::is_cache_warm(view.messages, view.used_tokens, view.now_ms);
         let est_tokens =
-            (view.used_tokens as usize).max(compaction_summary::span_tokens(view.messages));
+            compaction_summary::calibrated_context_tokens(view.used_tokens, view.messages);
         let is_cold = !cache_warm;
 
         // 从内存中取出或检查已加载的 sidecar，仅在 `consume = true` 时清理失配项并落遥测。
@@ -3281,7 +3281,7 @@ impl CompactionStrategy for OverflowCompaction {
             );
             return false;
         }
-        let est = (view.used_tokens as usize).max(compaction_summary::span_tokens(view.messages));
+        let est = compaction_summary::calibrated_context_tokens(view.used_tokens, view.messages);
         let prefire = rt_cfg.prefire(view.ctx_window) as usize;
         if est < prefire {
             tracing::debug!(
@@ -4358,7 +4358,7 @@ impl CompactionStrategy for OverflowCompaction {
                 let cache_warm =
                     compaction_summary::is_cache_warm(view.messages, view.used_tokens, view.now_ms);
                 let est_tokens =
-                    (view.used_tokens as usize).max(compaction_summary::span_tokens(view.messages));
+                    compaction_summary::calibrated_context_tokens(view.used_tokens, view.messages);
                 let watermark = rt_cfg.watermark(view.ctx_window) as usize;
                 let max_mark = rt_cfg.max_mark(view.ctx_window) as usize;
 
@@ -4832,7 +4832,7 @@ impl CompactionStrategy for OverflowCompaction {
                 let cache_warm =
                     compaction_summary::is_cache_warm(view.messages, view.used_tokens, view.now_ms);
                 let est =
-                    (view.used_tokens as usize).max(compaction_summary::span_tokens(view.messages));
+                    compaction_summary::calibrated_context_tokens(view.used_tokens, view.messages);
                 let watermark = rt_cfg.watermark(view.ctx_window) as usize;
                 let max_mark = rt_cfg.max_mark(view.ctx_window) as usize;
 
