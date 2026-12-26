@@ -5,7 +5,9 @@ use jeikcode_capabilities::provider::{
     OpenAiCompatConfig, OpenAiCompatProvider, ReasoningPolicy, RequestSigner, ResponsesConfig,
     ResponsesProvider,
 };
-use jeikcode_config::config::provider_catalog::{ProviderDescriptor, CUSTOM_PROVIDER};
+use jeikcode_config::config::provider_catalog::{
+    ProviderDescriptor, CATALOG_PROVIDERS, CUSTOM_PROVIDER,
+};
 use jeikcode_kernel::provider::LlmProvider;
 
 use crate::CodingAgentConfig;
@@ -110,7 +112,12 @@ impl ProviderRegistry {
             .values()
             .map(|module| module.descriptor())
             .collect();
-        descriptors.sort_by(|a, b| a.display_name.cmp(b.display_name));
+        descriptors.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.id.cmp(b.id))
+        });
         descriptors
     }
 }
@@ -123,6 +130,11 @@ fn shared_registry() -> &'static std::sync::RwLock<ProviderRegistry> {
         registry
             .register(Box::new(CustomProviderModule))
             .expect("built-in provider ids are unique");
+        for descriptor in CATALOG_PROVIDERS {
+            registry
+                .register(Box::new(SharedProtocolProviderModule(*descriptor)))
+                .expect("built-in provider ids are unique");
+        }
         std::sync::RwLock::new(registry)
     })
 }
@@ -222,6 +234,42 @@ impl ProviderModule for CustomProviderModule {
     ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
         build_protocol_provider(
             context.config,
+            context.session_id,
+            context.default_user_agent,
+            context.authenticator,
+        )
+    }
+}
+
+struct SharedProtocolProviderModule(ProviderDescriptor);
+
+impl SharedProtocolProviderModule {
+    fn build_config(&self, config: &CodingAgentConfig) -> CodingAgentConfig {
+        let mut config = config.clone();
+        if jeikcode_config::config::provider_preset::ProviderType::from_alias(&config.provider_type)
+            == Some(jeikcode_config::config::provider_preset::ProviderType::Anthropic)
+            && config.compat.auth_mode.is_none()
+        {
+            config.compat.auth_mode = self.0.default_anthropic_auth_mode.map(str::to_string);
+        }
+        config
+    }
+}
+
+impl ProviderModule for SharedProtocolProviderModule {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.0
+    }
+
+    fn build(
+        &self,
+        context: &ProviderBuildContext<'_>,
+    ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
+        // These gateways expose standard wire protocols. Shared transports own
+        // endpoint construction, authentication, streaming, and session affinity.
+        let config = self.build_config(context.config);
+        build_protocol_provider(
+            &config,
             context.session_id,
             context.default_user_agent,
             context.authenticator,
@@ -619,6 +667,46 @@ mod tests {
         }
         assert!(factory.build(&config("ollama"), None).is_err());
         assert!(factory.build(&config("OLLAMA"), None).is_err());
+    }
+
+    #[test]
+    fn builtin_providers_build_every_advertised_protocol() {
+        let factory = DefaultCodingProviderFactory::new("fallback-agent");
+        for provider in CATALOG_PROVIDERS {
+            assert!(factory
+                .provider_catalog()
+                .iter()
+                .any(|entry| entry.id == provider.id));
+            for endpoint in provider.default_endpoints {
+                let mut cfg = config(endpoint.protocol.config_protocol());
+                cfg.provider_id = provider.id.into();
+                cfg.base_url = endpoint.base_url.into();
+                assert!(
+                    factory.build(&cfg, Some("session-provider")).is_ok(),
+                    "{} {}",
+                    provider.id,
+                    endpoint.protocol.config_protocol()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_anthropic_auth_defaults_match_documented_bearer_auth() {
+        for descriptor in CATALOG_PROVIDERS {
+            let module = SharedProtocolProviderModule(*descriptor);
+            let mut cfg = config("anthropic");
+            let resolved = module.build_config(&cfg);
+            assert_eq!(
+                resolved.compat.auth_mode.as_deref(),
+                descriptor.default_anthropic_auth_mode
+            );
+            cfg.compat.auth_mode = Some("both".into());
+            assert_eq!(
+                module.build_config(&cfg).compat.auth_mode.as_deref(),
+                Some("both")
+            );
+        }
     }
 
     #[test]

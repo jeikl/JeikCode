@@ -118,9 +118,16 @@ export interface MergedUpstreamModel extends UpstreamModel {
   endpoint: string;
   protocol: string;
   base_url: string;
+  /** Alternate routes advertised by upstream or models.dev. */
+  endpoint_candidates: Array<{
+    endpoint: string;
+    protocol: string;
+    base_url: string;
+    recommended: boolean;
+  }>;
 }
 
-/** Merge all endpoint catalogs by exact model id, keeping the first match. */
+/** Merge endpoint catalogs by exact model id, preferring the recommended route. */
 export function mergeUpstreamModelCandidates(
   results: UpstreamEndpointResult[],
 ): MergedUpstreamModel[] {
@@ -128,14 +135,37 @@ export function mergeUpstreamModelCandidates(
   for (const result of results) {
     for (const model of result.models) {
       const id = model.id.trim();
-      if (!id || merged.has(id)) continue;
-      merged.set(id, {
-        ...model,
-        id,
+      if (!id) continue;
+      const existing = merged.get(id);
+      const candidate = {
         endpoint: result.endpoint.id,
         protocol: result.endpoint.protocol,
         base_url: result.endpoint.base_url,
-      });
+        recommended: model.recommended_endpoint === true,
+      };
+      if (!existing) {
+        merged.set(id, {
+          ...model,
+          id,
+          endpoint: candidate.endpoint,
+          protocol: candidate.protocol,
+          base_url: candidate.base_url,
+          recommended_endpoint: candidate.recommended,
+          endpoint_candidates: [candidate],
+        });
+        continue;
+      }
+      if (!existing.endpoint_candidates.some((entry) => (
+        entry.endpoint === candidate.endpoint
+        && entry.protocol === candidate.protocol
+        && entry.base_url === candidate.base_url
+      ))) existing.endpoint_candidates.push(candidate);
+      if (candidate.recommended && existing.recommended_endpoint !== true) {
+        existing.endpoint = candidate.endpoint;
+        existing.protocol = candidate.protocol;
+        existing.base_url = candidate.base_url;
+        existing.recommended_endpoint = true;
+      }
     }
   }
   return Array.from(merged.values());

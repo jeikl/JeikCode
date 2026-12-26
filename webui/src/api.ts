@@ -2590,6 +2590,7 @@ export interface ProviderDescriptor {
   default_protocol: string;
   default_base_url?: string | null;
   default_endpoints?: ProviderDefaultEndpoint[];
+  default_anthropic_auth_mode?: string | null;
   auth_kind: string;
   api_key_env?: string | null;
   model_source: string;
@@ -4336,6 +4337,9 @@ export interface UpstreamModel {
   output_modalities?: string[];
   reasoning_levels?: string[];
   reasoning_model?: boolean;
+  supported_endpoints?: string[];
+  /** Whether this endpoint is the recommended route for the model. */
+  recommended_endpoint?: boolean;
 }
 
 export interface ModelCapabilities {
@@ -5291,10 +5295,11 @@ export interface GitReposResponse {
   repos: GitRepoInfo[];
 }
 
-export async function fetchGitRepos(cwd?: string): Promise<GitReposResponse> {
+export async function fetchGitRepos(cwd?: string, signal?: AbortSignal): Promise<GitReposResponse> {
   const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
   const resp = await apiFetch(`/git/repos${query}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5339,10 +5344,11 @@ export interface GitCheckoutResponse {
   message: string;
 }
 
-export async function fetchGitBranches(cwd?: string): Promise<GitBranchesResponse> {
+export async function fetchGitBranches(cwd?: string, signal?: AbortSignal): Promise<GitBranchesResponse> {
   const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
   const resp = await apiFetch(`/git/branches${query}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5355,6 +5361,7 @@ export async function fetchGitGraph(options?: {
   cwd?: string;
   branch?: string;
   limit?: number;
+  signal?: AbortSignal;
 }): Promise<GitGraphResponse> {
   const params = new URLSearchParams();
   if (options?.cwd) params.set('cwd', options.cwd);
@@ -5363,6 +5370,7 @@ export async function fetchGitGraph(options?: {
   const query = params.toString() ? `?${params.toString()}` : '';
   const resp = await apiFetch(`/git/graph${query}`, {
     headers: authHeaders(),
+    signal: options?.signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5448,10 +5456,11 @@ export interface GitStatusResponse {
   untracked: GitStatusItem[];
 }
 
-export async function fetchGitStatus(cwd?: string): Promise<GitStatusResponse> {
+export async function fetchGitStatus(cwd?: string, signal?: AbortSignal): Promise<GitStatusResponse> {
   const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
   const resp = await apiFetch(`/git/status${query}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -5551,11 +5560,13 @@ export async function gitPull(options?: { branch?: string; remote?: string; cwd?
   return resp.json();
 }
 
-export async function gitFetch(options?: { remote?: string; prune?: boolean; cwd?: string }): Promise<{ success: boolean; message: string; has_remote?: boolean }> {
+export async function gitFetch(options?: { remote?: string; prune?: boolean; cwd?: string; signal?: AbortSignal }): Promise<{ success: boolean; message: string; has_remote?: boolean }> {
+  const { signal, ...body } = options || {};
   const resp = await apiFetch('/git/fetch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(options || {}),
+    body: JSON.stringify(body),
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));

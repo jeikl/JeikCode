@@ -247,6 +247,8 @@ pub enum Msg<'a> {
     },
     ProviderPanelAddModelRow,
     ProviderPanelAddProviderRow,
+    /// Localized label for the first-party custom provider entry.
+    ProviderPanelCustomProvider,
     ProviderPanelAccountsHint,
     ProviderPanelModelsHint,
     ProviderPanelFilteredModelsHint {
@@ -288,6 +290,10 @@ pub enum Msg<'a> {
     ProviderPanelVisionYes,
     /// Toggle label when supports_vision is false.
     ProviderPanelVisionNo,
+    /// Read-only modality rows; these capabilities are not selectable yet.
+    ProviderPanelFieldSupportsVideo,
+    ProviderPanelFieldSupportsAudio,
+    ProviderPanelFieldSupportsRichMedia,
     /// "Is this a reasoning / thinking model?"
     ProviderPanelFieldReasoningModel,
     /// "Include reasoning history?" toggle label (shown for reasoning models).
@@ -300,6 +306,12 @@ pub enum Msg<'a> {
     ProviderPanelReasoningNo,
     ProviderPanelFieldMakeDefault,
     ProviderPanelSwitchHint,
+    ProviderPanelSearchHint,
+    ProviderPanelPickProviderTitle,
+    ProviderPanelPickAccountTitle,
+    ProviderPanelPickEndpointTitle,
+    ProviderPanelSelectHint,
+    ProviderPanelNoMatches,
     ProviderPanelEnvHint {
         env: &'a str,
     },

@@ -28,6 +28,9 @@ pub struct ProviderDescriptor {
     pub default_endpoints: &'static [ProviderDefaultEndpoint],
     pub auth_kind: AuthKind,
     pub api_key_env: Option<&'static str>,
+    /// Default Anthropic auth when the user has not set one explicitly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_anthropic_auth_mode: Option<&'static str>,
     pub model_source: ModelSource,
 }
 
@@ -51,20 +54,25 @@ pub struct ProtocolDescriptor {
     pub provider_type: ProviderType,
 }
 
+/// First-party custom provider. UIs localize this label; imported catalogs
+/// never define it.
 pub const CUSTOM_PROVIDER: ProviderDescriptor = ProviderDescriptor {
     id: "custom",
-    display_name: "Custom provider",
+    display_name: "custom",
     default_protocol: ProviderType::OpenAi,
     default_base_url: None,
     default_endpoints: &[],
     auth_kind: AuthKind::ApiKey,
     api_key_env: None,
+    default_anthropic_auth_mode: None,
     model_source: ModelSource::Manual,
 };
 
-/// The only built-in provider. Vendor integrations are added explicitly as
-/// provider modules; user-defined endpoints remain available through `custom`.
-pub const PROVIDERS: &[ProviderDescriptor] = &[CUSTOM_PROVIDER];
+mod generated {
+    include!("provider_catalog.generated.rs");
+}
+
+pub use generated::CATALOG_PROVIDERS;
 
 pub const PROTOCOLS: &[ProtocolDescriptor] = &[
     ProtocolDescriptor {
@@ -98,15 +106,20 @@ fn registered_providers() -> &'static RwLock<Vec<ProviderDescriptor>> {
 /// The coding runtime calls this when a `ProviderModule` is registered, so a
 /// new integration never needs a parallel hardcoded catalog entry.
 pub fn register_provider(descriptor: ProviderDescriptor) -> Result<(), String> {
+    // Check compiled entries before taking the write lock: `provider()` reads
+    // the same registry lock for dynamically registered modules.
+    if provider(descriptor.id).is_some() {
+        return Err(format!(
+            "provider `{}` is already registered",
+            descriptor.id
+        ));
+    }
     let mut providers = registered_providers()
         .write()
         .map_err(|_| "provider catalog lock poisoned".to_string())?;
     if providers
         .iter()
         .any(|provider| provider.id == descriptor.id)
-        || PROVIDERS
-            .iter()
-            .any(|provider| provider.id == descriptor.id)
     {
         return Err(format!(
             "provider `{}` is already registered",
@@ -118,7 +131,10 @@ pub fn register_provider(descriptor: ProviderDescriptor) -> Result<(), String> {
 }
 
 pub fn provider(id: &str) -> Option<ProviderDescriptor> {
-    if let Some(provider) = PROVIDERS.iter().find(|provider| provider.id == id) {
+    if id == CUSTOM_PROVIDER.id {
+        return Some(CUSTOM_PROVIDER);
+    }
+    if let Some(provider) = CATALOG_PROVIDERS.iter().find(|provider| provider.id == id) {
         return Some(*provider);
     }
     registered_providers()
@@ -131,11 +147,32 @@ pub fn provider(id: &str) -> Option<ProviderDescriptor> {
 
 /// All compiled provider descriptors, including explicitly registered modules.
 pub fn all_providers() -> Vec<ProviderDescriptor> {
-    let mut providers = PROVIDERS.to_vec();
+    let mut providers = vec![CUSTOM_PROVIDER];
+    providers.extend(CATALOG_PROVIDERS.iter().copied());
     if let Ok(registered) = registered_providers().read() {
         providers.extend(registered.iter().copied());
     }
-    providers.sort_by(|a, b| a.display_name.cmp(b.display_name));
+    providers.sort_by(|a, b| {
+        let custom_rank = |provider: &ProviderDescriptor| usize::from(provider.id != "custom");
+        custom_rank(a)
+            .cmp(&custom_rank(b))
+            .then_with(|| {
+                let numeric = |provider: &ProviderDescriptor| {
+                    provider
+                        .display_name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                };
+                numeric(b).cmp(&numeric(a))
+            })
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+            .then_with(|| a.id.cmp(b.id))
+    });
     providers
 }
 
@@ -162,6 +199,73 @@ pub fn resolve_protocol(id: &str) -> Option<&'static ProtocolDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_code_exposes_three_shared_protocol_endpoints() {
+        let value = serde_json::to_value(provider("command-code").unwrap()).unwrap();
+        assert_eq!(value["id"], "command-code");
+        assert_eq!(value["default_protocol"], "chat-completions");
+        assert_eq!(value["default_anthropic_auth_mode"], "bearer");
+        assert_eq!(
+            value["default_endpoints"],
+            serde_json::json!([
+                { "protocol": "chat-completions", "base_url": "https://api.commandcode.ai/provider/v1" },
+                { "protocol": "responses", "base_url": "https://api.commandcode.ai/provider/v1" },
+                { "protocol": "anthropic", "base_url": "https://api.commandcode.ai/provider/v1" }
+            ])
+        );
+        assert!(provider("command-code").is_some());
+        assert_eq!(all_providers().len(), 337);
+        assert_eq!(all_providers()[0].id, "custom");
+        assert_ne!(all_providers()[0].display_name, "Custom provider");
+        let numeric: Vec<_> = all_providers()
+            .iter()
+            .filter(|entry| {
+                entry
+                    .display_name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+            })
+            .map(|entry| entry.id)
+            .collect();
+        assert!(!numeric.is_empty());
+        assert!(all_providers()
+            .iter()
+            .skip(all_providers().len() - numeric.len())
+            .all(|entry| entry
+                .display_name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)));
+        let names: Vec<_> = all_providers()
+            .iter()
+            .filter(|entry| {
+                !entry
+                    .display_name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+            })
+            .map(|entry| entry.display_name.to_lowercase())
+            .collect();
+        assert!(names.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(
+            provider("opencode").unwrap().default_anthropic_auth_mode,
+            Some("bearer")
+        );
+        assert_eq!(
+            provider("stepfun-step-plan")
+                .unwrap()
+                .default_endpoints
+                .len(),
+            2
+        );
+        assert_eq!(
+            provider("stepfun-step-plan").unwrap().default_base_url,
+            Some("https://api.stepfun.com/step_plan/v1")
+        );
+    }
 
     #[test]
     fn catalog_serializes_standard_protocol_ids() {
@@ -195,6 +299,7 @@ mod tests {
             default_endpoints: ENDPOINTS,
             auth_kind: AuthKind::ApiKey,
             api_key_env: None,
+            default_anthropic_auth_mode: None,
             model_source: ModelSource::Manual,
         };
         let value = serde_json::to_value(descriptor).unwrap();

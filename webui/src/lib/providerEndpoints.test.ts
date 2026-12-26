@@ -68,14 +68,16 @@ test('legacy accounts without explicit endpoints use their account Base URL', ()
   assert.equal(resolveProviderEndpointValue(choices, ''), '');
 });
 
-test('all-endpoint refresh merges duplicate model ids and keeps the first endpoint', () => {
+test('all-endpoint refresh prefers the recommended route and keeps alternates', () => {
   const merged = mergeUpstreamModelCandidates([
     { endpoint: endpoints[0]!, models: [{ id: 'shared' }, { id: 'chat-only' }] },
-    { endpoint: endpoints[1]!, models: [{ id: 'shared' }, { id: 'responses-only' }] },
+    { endpoint: endpoints[1]!, models: [{ id: 'shared', recommended_endpoint: true }, { id: 'responses-only' }] },
   ]);
   assert.deepEqual(merged.map((model) => model.id), ['shared', 'chat-only', 'responses-only']);
-  assert.equal(merged[0]!.endpoint, 'relay-a');
-  assert.equal(merged[0]!.protocol, 'chat-completions');
+  assert.equal(merged[0]!.endpoint, 'relay-b');
+  assert.equal(merged[0]!.protocol, 'responses');
+  assert.equal(merged[0]!.recommended_endpoint, true);
+  assert.deepEqual(merged[0]!.endpoint_candidates.map((entry) => entry.endpoint), ['relay-a', 'relay-b']);
 });
 
 test('accounts without any URL expose no endpoint choices', () => {

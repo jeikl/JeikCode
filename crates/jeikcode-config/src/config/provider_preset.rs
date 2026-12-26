@@ -18,7 +18,7 @@ use serde::Serialize;
 ///
 /// Capability fields stay optional: an absent field means the vendor did not
 /// say, which is different from an explicit `false` or empty modality list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct UpstreamModel {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,6 +35,12 @@ pub struct UpstreamModel {
     pub reasoning_levels: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_model: Option<bool>,
+    /// Upstream-declared routes such as `/v1/messages` or `/v1/responses`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_endpoints: Option<Vec<String>>,
+    /// Whether this endpoint is the recommended route for the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_endpoint: Option<bool>,
 }
 
 /// Wire protocol a preset speaks. Maps 1:1 to the `type = "..."` string that
@@ -626,6 +632,16 @@ fn upstream_model_from_value(item: &serde_json::Value) -> Option<UpstreamModel> 
     let (input_modalities, output_modalities) = modalities_from_row(item);
     let reasoning_levels = reasoning_levels_from_row(item);
     let reasoning_model = reasoning_from_row(item, &reasoning_levels);
+    let supported_endpoints = item
+        .get("supported_endpoints")
+        .and_then(|value| value.as_array())
+        .map(|routes| {
+            routes
+                .iter()
+                .filter_map(|route| route.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .filter(|routes| !routes.is_empty());
     Some(UpstreamModel {
         id,
         name,
@@ -635,6 +651,8 @@ fn upstream_model_from_value(item: &serde_json::Value) -> Option<UpstreamModel> 
         output_modalities,
         reasoning_levels,
         reasoning_model,
+        supported_endpoints,
+        recommended_endpoint: None,
     })
 }
 
@@ -690,6 +708,9 @@ pub fn parse_upstream_models(body: &str) -> Vec<UpstreamModel> {
             }
             if existing.reasoning_model.is_none() {
                 existing.reasoning_model = model.reasoning_model;
+            }
+            if existing.supported_endpoints.is_none() {
+                existing.supported_endpoints = model.supported_endpoints;
             }
         } else {
             merged.push(model);

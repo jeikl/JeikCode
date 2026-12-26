@@ -241,6 +241,8 @@ pub struct CodingAgentConfig {
     /// (OpenAI `image_url` / Anthropic base64). Resolved from config
     /// `supports_vision` + protocol defaults (see
     /// [`jeikcode_config::config::provider::resolve_supports_vision`]).
+    /// Video/audio/rich-media keys are reserved metadata and intentionally not
+    /// forwarded until their input pipelines exist.
     pub supports_vision: bool,
     /// Optional client-supplied system text (OpenAI/Anthropic compat API).
     /// Appended after AGENTS.md / glossary / db packs in the SESSION CONTEXT block.

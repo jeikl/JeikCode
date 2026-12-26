@@ -13,6 +13,7 @@ import type {
   UpstreamModel,
 } from './src/api';
 import { normalizeGeminiBaseUrl, normalizeProviderType } from './src/lib/providerProtocol.ts';
+import { generatedProviderCatalog } from './src/lib/providerCatalog.generated.ts';
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
@@ -103,18 +104,7 @@ export class MockProviderStore {
   private defaultProvider = 'gemini-2.5-pro';
 
   catalog(): ProviderCatalog {
-    return {
-      providers: [{
-        id: 'custom', display_name: 'Custom provider', default_protocol: 'chat-completions',
-        default_base_url: null, auth_kind: 'api_key', model_source: 'manual',
-      }],
-      protocols: [
-        { id: 'chat-completions', display_name: 'OpenAI Chat Completions', provider_type: 'openai' },
-        { id: 'responses', display_name: 'OpenAI Responses', provider_type: 'responses' },
-        { id: 'anthropic', display_name: 'Anthropic Messages', provider_type: 'anthropic' },
-        { id: 'gemini', display_name: 'Gemini', provider_type: 'gemini' },
-      ],
-    };
+    return generatedProviderCatalog();
   }
 
   config(): ConfigInfo {

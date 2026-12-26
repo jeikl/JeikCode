@@ -2687,6 +2687,20 @@ pub(crate) async fn list_upstream_models(
     .await
     {
         Ok(models) => {
+            let models: Vec<UpstreamModel> = models
+                .into_iter()
+                .map(|mut model| {
+                    model.recommended_endpoint =
+                        jeikcode_capabilities::provider::is_recommended_model_endpoint(
+                            &resolved.provider_id,
+                            &resolved.base_url,
+                            &resolved.protocol,
+                            &model.id,
+                            Some(&model),
+                        );
+                    model
+                })
+                .collect();
             let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
             remember_upstream_models(upstream_cache_key(&req, &resolved), models.clone());
             Json(serde_json::json!({ "models": ids, "entries": models })).into_response()
@@ -2736,10 +2750,14 @@ pub(crate) async fn model_capabilities(
     };
     let vendor = cached_upstream_models(&upstream_cache_key(&list_request, &resolved))
         .and_then(|models| models.into_iter().find(|entry| entry.id == model));
-    Json(jeikcode_capabilities::provider::resolve_model_capabilities(
-        model,
-        vendor.as_ref(),
-    ))
+    Json(
+        jeikcode_capabilities::provider::resolve_model_capabilities_for_provider(
+            &resolved.provider_id,
+            &resolved.base_url,
+            model,
+            vendor.as_ref(),
+        ),
+    )
     .into_response()
 }
 
@@ -3641,6 +3659,8 @@ mod upstream_tests {
                 output_modalities: None,
                 reasoning_levels: None,
                 reasoning_model: Some(true),
+                supported_endpoints: None,
+                recommended_endpoint: None,
             }],
         );
         let vendor = super::cached_upstream_models(&key)

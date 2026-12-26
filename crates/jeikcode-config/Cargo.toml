@@ -20,6 +20,7 @@ fs2 = "0.4"
 sha2 = "0.10"
 # Same-directory temporary file + platform-correct atomic replacement.
 tempfile = "3"
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 # `getpwnam_r` for the sudo-aware home lookup in util::real_home_dir.

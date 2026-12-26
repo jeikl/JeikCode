@@ -50,6 +50,7 @@ import {
 } from './ModelCapabilityIcons';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { providerDisplayName } from '../lib/modelLabel';
+import { defaultReasoningHistory } from '../lib/reasoningHistory';
 import { getPageZoom } from '../lib/pageZoom';
 import {
   buildProviderEndpointChoices,
@@ -428,6 +429,7 @@ function AccountFormDialog({
   const providerOptions = useMemo<SelectOption<string>[]>(() => catalog.providers.map((entry) => ({
     value: entry.id,
     label: entry.id === 'custom' ? t('settings.customProvider') : entry.display_name,
+    searchText: entry.id === 'custom' ? t('settings.customProvider') : `${entry.display_name} ${entry.id}`,
   })), [catalog.providers, t]);
   const protocolOptions = useMemo<SelectOption<string>[]>(() => catalog.protocols.map((entry) => {
     const tone = protocolTag(entry.id)?.tone ?? 'neutral';
@@ -673,6 +675,8 @@ function AccountFormDialog({
               <span class="provider-field-label">{t('settings.provider')}</span>
               <Select
                 portal
+                searchable
+                menuMaxHeight={240}
                 ariaLabel={t('settings.provider')}
                 value={provider}
                 options={providerOptions}
@@ -1818,7 +1822,10 @@ function ProviderFormDialog({
     useFullReasoningLevels: false,
     budgetEnabled: Boolean(source?.thinking_budget && source.thinking_budget > 0),
     thinkingBudget: source?.thinking_budget ?? '',
-    reasoningHistory: source?.reasoning_history ?? 'exclude',
+    reasoningHistory: defaultReasoningHistory(
+      Boolean(source ? source.reasoning_model : candidate?.reasoning_model),
+      source?.reasoning_history,
+    ),
     setDefault: source?.is_default ?? false,
     configuredReasoningLevels: cleanReasoningLevels(source?.reasoning_levels ?? candidate?.reasoning_levels),
     touched: {
@@ -1894,7 +1901,10 @@ function ProviderFormDialog({
   const setSupportsVideo = (value: boolean) => updateDraft({ supportsVideo: value });
   const setSupportsAudio = (value: boolean) => updateDraft({ supportsAudio: value });
   const setSupportsRichMedia = (value: boolean) => updateDraft({ supportsRichMedia: value });
-  const setReasoningModel = (value: boolean) => updateDraft({ reasoningModel: value });
+  const setReasoningModel = (value: boolean) => updateDraft({
+    reasoningModel: value,
+    ...(draft.touched.reasoningHistory ? {} : { reasoningHistory: value ? 'include' : 'exclude' }),
+  });
   const setReasoningEffort = (value: string) => updateDraft({ reasoningEffort: value });
   const setUseFullReasoningLevels = (value: boolean) => updateDraft({ useFullReasoningLevels: value });
   const setBudgetEnabled = (value: boolean) => updateDraft({ budgetEnabled: value });
@@ -2102,7 +2112,12 @@ function ProviderFormDialog({
         if (next.supports_rich_media !== null) patch.supportsRichMedia = next.supports_rich_media;
       }
       if (force || !current.touched.reasoningModel) {
-        if (next.reasoning_model !== null) patch.reasoningModel = next.reasoning_model;
+        if (next.reasoning_model !== null) {
+          patch.reasoningModel = next.reasoning_model;
+          if (!current.touched.reasoningHistory) {
+            patch.reasoningHistory = next.reasoning_model ? 'include' : 'exclude';
+          }
+        }
       }
       const nextLevels = cleanReasoningLevels(next.reasoning_levels);
       if (nextLevels) {
@@ -2356,9 +2371,9 @@ function ProviderFormDialog({
               : tagDraft.configuredReasoningLevels
             : null,
           reasoning_history: finalReasoningModel
-            ? (tag.selectionName && !tagDraft.touched.reasoningHistory && !editing?.reasoning_history
-                ? null
-                : tagDraft.reasoningHistory)
+            ? (tagDraft.touched.reasoningHistory || editing?.reasoning_history
+                ? tagDraft.reasoningHistory
+                : 'include')
             : null,
           thinking_enabled: finalReasoningModel ? !isOff : (tag.selectionName ? null : undefined),
           thinking_type: isOff ? 'disabled' : (tag.selectionName ? null : undefined),
@@ -2931,10 +2946,8 @@ function ProviderFormDialog({
                   type="button"
                   class={`provider-form-modality-chip${draft.supportsVideo ? ' is-active' : ''}`}
                   aria-pressed={draft.supportsVideo}
-                  onClick={() => {
-                    markTouched('supportsVideo');
-                    setSupportsVideo(!draft.supportsVideo);
-                  }}
+                  disabled
+                  title={t('settings.supportsVideo')}
                 >
                   <VideoCapabilityIcon size={14} />
                   <span>{t('settings.supportsVideo')}</span>
@@ -2943,10 +2956,8 @@ function ProviderFormDialog({
                   type="button"
                   class={`provider-form-modality-chip${draft.supportsAudio ? ' is-active' : ''}`}
                   aria-pressed={draft.supportsAudio}
-                  onClick={() => {
-                    markTouched('supportsAudio');
-                    setSupportsAudio(!draft.supportsAudio);
-                  }}
+                  disabled
+                  title={t('settings.supportsAudio')}
                 >
                   <AudioCapabilityIcon size={14} />
                   <span>{t('settings.supportsAudio')}</span>
@@ -2955,10 +2966,8 @@ function ProviderFormDialog({
                   type="button"
                   class={`provider-form-modality-chip${draft.supportsRichMedia ? ' is-active' : ''}`}
                   aria-pressed={draft.supportsRichMedia}
-                  onClick={() => {
-                    markTouched('supportsRichMedia');
-                    setSupportsRichMedia(!draft.supportsRichMedia);
-                  }}
+                  disabled
+                  title={t('settings.supportsRichMedia')}
                 >
                   <RichMediaCapabilityIcon size={14} />
                   <span>{t('settings.supportsRichMedia')}</span>
@@ -2977,7 +2986,6 @@ function ProviderFormDialog({
                       markTouched('reasoningModel');
                       const next = (event.target as HTMLInputElement).checked;
                       setReasoningModel(next);
-                      if (next && !draft.touched.reasoningHistory) setReasoningHistory('exclude');
                     }}
                   />
                   <span class="ds-switch-track" aria-hidden="true"><span class="ds-switch-thumb" /></span>

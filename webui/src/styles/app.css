@@ -5343,6 +5343,7 @@ body pre {
   border: none;
   border-radius: 6px;
   padding: 0;
+  contain: layout style;
 }
 
 .process-group-card.is-open {
@@ -5622,6 +5623,7 @@ body pre {
   max-height: min(400px, 50vh);
   overflow-y: auto;
   overscroll-behavior: contain;
+  contain: layout style paint;
 }
 
 .process-entry-anchor {
@@ -14430,6 +14432,43 @@ html[data-keyboard-open] .chat-landing {
   text-align: center;
 }
 
+.custom-select-trigger--searchable {
+  cursor: text;
+  padding: 0 8px;
+}
+
+.custom-select-trigger--searchable input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.custom-select-trigger--searchable input:disabled {
+  cursor: not-allowed;
+}
+
+.custom-select-trigger--searchable .custom-select-arrow {
+  pointer-events: none;
+}
+
+.custom-select-option.active {
+  background: var(--app-list-hover-background);
+}
+
+.custom-select-empty {
+  padding: 8px 10px;
+  color: var(--app-secondary-foreground);
+  font-size: 12px;
+  text-align: center;
+}
+
 .custom-select-option:has(.provider-proto-select-item) {
   position: relative;
   justify-content: center;
@@ -15189,7 +15228,7 @@ html[data-keyboard-open] .chat-landing {
   transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
 
-.provider-form-modality-chip:hover {
+.provider-form-modality-chip:not(:disabled):hover {
   border-color: color-mix(in srgb, var(--app-primary-foreground) 24%, transparent);
   color: var(--app-primary-foreground);
 }
@@ -15209,6 +15248,11 @@ html[data-keyboard-open] .chat-landing {
   background: #eff6ff;
   border-color: #60a5fa;
   color: #0f172a;
+}
+
+.provider-form-modality-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .provider-form-modality-chip span {

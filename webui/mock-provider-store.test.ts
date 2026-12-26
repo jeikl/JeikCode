@@ -2,6 +2,33 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MockProviderStore } from './mock-provider-store.ts';
 
+test('builtin provider catalog imports every opencode entry and sorts digits last', () => {
+  const catalog = new MockProviderStore().catalog();
+  assert.ok(catalog.providers.length >= 337);
+  assert.equal(new Set(catalog.providers.map((provider) => provider.id)).size, catalog.providers.length);
+  assert.equal(catalog.providers[0]?.id, 'custom');
+  assert.equal(catalog.providers[0]?.display_name, 'custom');
+  assert.ok(!catalog.providers.some((provider) => provider.id !== 'custom' && provider.display_name === 'Custom provider'));
+  const imported = catalog.providers.filter((provider) => provider.id !== 'custom');
+  const firstDigit = imported.findIndex((provider) => /^\d/.test(provider.display_name));
+  assert.ok(firstDigit > 0);
+  assert.ok(imported.slice(firstDigit).every((provider) => /^\d/.test(provider.display_name)));
+  const alphabeticNames = imported.slice(0, firstDigit).map((provider) => provider.display_name.toLowerCase());
+  assert.deepEqual(alphabeticNames, [...alphabeticNames].sort((a, b) => a < b ? -1 : a > b ? 1 : 0));
+  assert.ok(catalog.providers.some((provider) => provider.id === 'github-copilot'));
+  assert.ok(catalog.providers.some((provider) => provider.id === 'minimax-cn' && provider.display_name === 'MiniMax (CN)'));
+  assert.ok(catalog.providers.some((provider) => provider.id === 'minimax' && provider.display_name === 'MiniMax'));
+  assert.ok(catalog.providers.some((provider) => provider.id === 'stepfun' && provider.display_name === 'StepFun (CN)'));
+  assert.ok(catalog.providers.some((provider) => provider.id === 'stepfun-ai' && provider.display_name === 'StepFun'));
+  const openkodo = catalog.providers.find((provider) => provider.id === 'openkodo');
+  assert.deepEqual(openkodo?.default_endpoints?.map((endpoint) => endpoint.protocol), [
+    'chat-completions', 'responses', 'anthropic',
+  ]);
+  const mimo = catalog.providers.find((provider) => provider.id === 'xiaomi');
+  assert.equal(mimo?.display_name, 'MiMo');
+  assert.equal(mimo?.default_anthropic_auth_mode, 'bearer');
+});
+
 test('setup creates one account with multiple Base URL endpoints', () => {
   const store = new MockProviderStore();
   const initialEndpoints = store.config().endpoints?.length ?? 0;

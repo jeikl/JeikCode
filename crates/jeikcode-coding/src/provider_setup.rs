@@ -397,6 +397,58 @@ mod tests {
     }
 
     #[test]
+    fn builtin_provider_setup_persists_every_default_endpoint() {
+        use jeikcode_config::config::provider_catalog::CATALOG_PROVIDERS;
+
+        for descriptor in CATALOG_PROVIDERS {
+            if descriptor.default_endpoints.is_empty() {
+                continue;
+            }
+            let request = ProviderSetupRequest {
+                account: ProviderSetupAccount {
+                    id: descriptor.id.into(),
+                    provider: Some(descriptor.id.into()),
+                    protocol: Some(descriptor.default_protocol.config_protocol().into()),
+                    api_key: Some("sk-provider".into()),
+                    base_url: None,
+                    skip_tls_verify: None,
+                },
+                endpoints: descriptor
+                    .default_endpoints
+                    .iter()
+                    .map(|endpoint| ProviderSetupEndpoint {
+                        id: format!("{}-{}", descriptor.id, endpoint.protocol.config_protocol()),
+                        account: descriptor.id.into(),
+                        protocol: endpoint.protocol.config_protocol().into(),
+                        base_url: endpoint.base_url.into(),
+                        display_name: None,
+                        full_url: false,
+                    })
+                    .collect(),
+                models: Vec::new(),
+                set_default: false,
+            };
+            let (config, result) = apply_provider_setup(&Config::default(), &request).unwrap();
+            assert_eq!(
+                result.endpoint_ids.len(),
+                descriptor.default_endpoints.len()
+            );
+            assert_eq!(
+                config.provider_accounts[descriptor.id].provider,
+                descriptor.id
+            );
+            for (endpoint_id, expected) in
+                result.endpoint_ids.iter().zip(descriptor.default_endpoints)
+            {
+                let endpoint = &config.provider_endpoints[endpoint_id];
+                assert_eq!(endpoint.account, descriptor.id);
+                assert_eq!(endpoint.protocol, expected.protocol.config_protocol());
+                assert_eq!(endpoint.base_url, expected.base_url);
+            }
+        }
+    }
+
+    #[test]
     fn setup_rejects_unknown_provider_without_mutating_input() {
         let original = Config::default();
         let request = ProviderSetupRequest {

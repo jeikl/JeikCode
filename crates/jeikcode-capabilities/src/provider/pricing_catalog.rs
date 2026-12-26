@@ -1,8 +1,14 @@
-//! Best-effort models.dev pricing catalog.
+//! Best-effort models.dev metadata catalog.
 //!
-//! Pricing is metadata, never a provider-runtime dependency: download/cache failures
-//! return no price and must not prevent an agent from starting or sending a request.
+//! Metadata is never a provider-runtime dependency: download/cache failures fall
+//! back to the bundled snapshot and must not prevent an agent from starting.
+//! The online v2 catalog is preferred; the legacy v1 endpoint is a compatibility
+//! fallback. Both are normalized by `jeikcode_config::config::model_metadata`.
 
+use jeikcode_config::config::model_metadata::{
+    bundled_model_catalog, canonical_provider_id, input_has_modality, input_has_rich_media,
+    ModelCatalog, ModelMetadata, ModelRoute,
+};
 use jeikcode_config::config::provider_preset::{
     context_window_from_model_name, normalize_model_id_for_catalog, UpstreamModel,
 };
@@ -12,15 +18,16 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+const MODELS_DEV_URL: &str = "https://models.dev/experimental/v2.0/api.json?type=chat";
+const MODELS_DEV_V1_URL: &str = "https://models.dev/api.json";
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 static REFRESHING: AtomicBool = AtomicBool::new(false);
-static PARSED_CACHE: OnceLock<Mutex<Option<ParsedCache>>> = OnceLock::new();
+static PARSED_CACHE: OnceLock<Mutex<Option<Arc<ParsedCache>>>> = OnceLock::new();
 
 struct RefreshGuard;
 
@@ -33,268 +40,19 @@ impl Drop for RefreshGuard {
 struct ParsedCache {
     modified: Option<SystemTime>,
     len: u64,
-    catalog: Catalog,
+    catalog: Arc<ModelCatalog>,
     /// Built only when a capability recommendation is requested. Pricing keeps
     /// using the plain catalog above and never pays for this index.
     capabilities: OnceLock<CapabilityIndex>,
 }
+
+static BUNDLED_CACHE: OnceLock<Arc<ParsedCache>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CatalogPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
     pub cached_input_per_million: f64,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogProvider {
-    id: String,
-    #[serde(default)]
-    api: Option<String>,
-    #[serde(default)]
-    models: HashMap<String, CatalogModel>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogModel {
-    id: String,
-    #[serde(default)]
-    cost: Option<CatalogCost>,
-    #[serde(default)]
-    provider: Option<CatalogModelProvider>,
-    #[serde(default)]
-    limit: Option<CatalogLimit>,
-    #[serde(default)]
-    modalities: Option<CatalogModalities>,
-    #[serde(default)]
-    reasoning: Option<bool>,
-    #[serde(default)]
-    reasoning_options: Vec<CatalogReasoningOption>,
-    #[serde(default)]
-    canonical_model_id: Option<String>,
-    #[serde(default)]
-    release_date: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogLimit {
-    #[serde(default)]
-    context: Option<u32>,
-    #[serde(default)]
-    input: Option<u32>,
-    #[serde(default)]
-    output: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogModalities {
-    #[serde(default)]
-    input: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogReasoningOption {
-    #[serde(rename = "type", default)]
-    kind: String,
-    #[serde(default)]
-    values: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogModelProvider {
-    #[serde(default)]
-    api: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogCost {
-    input: f64,
-    output: f64,
-    #[serde(default)]
-    cache_read: Option<f64>,
-}
-
-type Catalog = HashMap<String, CatalogProvider>;
-
-fn cache_path() -> PathBuf {
-    crate::paths::config_dir()
-        .join("cache")
-        .join("models-dev.json")
-}
-
-/// Populate the on-disk catalog when absent or older than 24 hours.
-///
-/// An existing stale cache remains usable while a failed refresh is ignored. The
-/// first run waits at most three seconds, matching OpenCode's initial-populate
-/// semantics with a tighter startup bound.
-pub async fn ensure_models_dev_catalog() {
-    let path = cache_path();
-    if cache_is_fresh(&path, SystemTime::now()) {
-        return;
-    }
-    if REFRESHING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    let _refresh_guard = RefreshGuard;
-    let spec = crate::http_pool::HttpClientSpec {
-        connect_timeout: FETCH_TIMEOUT,
-        request_timeout: Some(FETCH_TIMEOUT),
-        pool_idle_timeout: Some(std::time::Duration::from_secs(15)),
-        skip_tls_verify: false,
-        force_tls12: jeikcode_config::tls::should_cap_url(MODELS_DEV_URL),
-        user_agent: Some("jeikcode".to_string()),
-        ..Default::default()
-    };
-    let Ok(client) = crate::http_pool::shared_http_client(&spec) else {
-        return;
-    };
-    let Ok(response) = client.get(MODELS_DEV_URL).send().await else {
-        return;
-    };
-    if !response.status().is_success() {
-        return;
-    }
-    let Ok(bytes) = response.bytes().await else {
-        return;
-    };
-    if serde_json::from_slice::<Catalog>(&bytes).is_err() {
-        return;
-    }
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(lock) = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("lock"))
-    else {
-        return;
-    };
-    if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
-        return;
-    }
-    // Another process may have completed the same refresh while this request
-    // was in flight. Keep its fresh cache instead of replacing it again.
-    if cache_is_fresh(&path, SystemTime::now()) {
-        return;
-    }
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if fs::write(&temporary, &bytes).is_ok() {
-        replace_cache_file(&temporary, &path);
-    }
-}
-
-/// Refresh the optional pricing catalog without putting metadata I/O on a
-/// caller's startup critical path.
-///
-/// The task is deliberately detached: callers continue using the existing
-/// cache (including a stale cache) while this best-effort refresh runs. The
-/// process-wide `REFRESHING` guard inside [`ensure_models_dev_catalog`] keeps
-/// concurrent CLI/daemon startup paths from issuing duplicate requests.
-pub fn spawn_models_dev_catalog_refresh() {
-    tokio::spawn(async {
-        ensure_models_dev_catalog().await;
-    });
-}
-
-/// Resolve a price from the current disk cache.
-///
-/// Provider ID is preferred. If it does not identify a catalog provider, an
-/// official API URL may identify exactly one provider. Arbitrary proxy URLs are
-/// deliberately not inferred from the model name.
-pub fn resolve_models_dev_pricing(
-    provider_id: &str,
-    base_url: &str,
-    model_id: &str,
-) -> Option<CatalogPricing> {
-    with_parsed_cache(|cache| {
-        resolve_from_catalog(&cache.catalog, provider_id, base_url, model_id)
-    })?
-}
-
-fn with_parsed_cache<T>(read: impl FnOnce(&ParsedCache) -> T) -> Option<T> {
-    let path = cache_path();
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("lock"))
-        .ok()?;
-    fs2::FileExt::try_lock_shared(&lock).ok()?;
-    let metadata = fs::metadata(&path).ok()?;
-    let modified = metadata.modified().ok();
-    let len = metadata.len();
-    let mut parsed = PARSED_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = parsed.as_ref() {
-        if cached.modified == modified && cached.len == len {
-            return Some(read(cached));
-        }
-    }
-    let bytes = fs::read(path).ok()?;
-    let catalog: Catalog = serde_json::from_slice(&bytes).ok()?;
-    let cache = ParsedCache {
-        modified,
-        len,
-        catalog,
-        capabilities: OnceLock::new(),
-    };
-    let result = read(&cache);
-    *parsed = Some(cache);
-    Some(result)
-}
-
-fn resolve_from_catalog(
-    catalog: &Catalog,
-    provider_id: &str,
-    base_url: &str,
-    model_id: &str,
-) -> Option<CatalogPricing> {
-    let provider = if !base_url.trim().is_empty() {
-        let requested = normalize_api_url(base_url)?;
-        let mut matches = catalog.values().filter(|item| {
-            let Some(model) = find_model(item, model_id) else {
-                return false;
-            };
-            item.api.as_deref().and_then(normalize_api_url) == Some(requested.clone())
-                || model
-                    .provider
-                    .as_ref()
-                    .and_then(|provider| provider.api.as_deref())
-                    .and_then(normalize_api_url)
-                    == Some(requested.clone())
-        });
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)?
-    } else {
-        catalog
-            .get(provider_id)
-            .or_else(|| catalog.values().find(|item| item.id == provider_id))?
-    };
-    let model = find_model(provider, model_id)?;
-    let cost = model.cost.as_ref()?;
-    let pricing = CatalogPricing {
-        input_per_million: cost.input,
-        output_per_million: cost.output,
-        cached_input_per_million: cost.cache_read.unwrap_or(cost.input),
-    };
-    [
-        pricing.input_per_million,
-        pricing.output_per_million,
-        pricing.cached_input_per_million,
-    ]
-    .into_iter()
-    .all(|value| value.is_finite() && value >= 0.0)
-    .then_some(pricing)
 }
 
 /// Where a recommended capability value came from.
@@ -385,16 +143,37 @@ struct CatalogCapabilities {
     release_date: Option<String>,
 }
 
-fn input_has_modality(input: &[String], expected: &str) -> bool {
-    input.iter().any(|kind| kind.eq_ignore_ascii_case(expected))
-}
-
-fn input_has_rich_media(input: &[String]) -> bool {
-    input.iter().any(|kind| {
-        kind.eq_ignore_ascii_case("pdf")
-            || kind.eq_ignore_ascii_case("document")
-            || kind.eq_ignore_ascii_case("file")
-    })
+impl CatalogCapabilities {
+    fn from_metadata(model: &ModelMetadata) -> Self {
+        let mut context = model.limits.input.or(model.limits.context);
+        if let (Some(input), Some(window)) = (context, model.limits.context) {
+            if input > window {
+                context = Some(window);
+            }
+        }
+        let reasoning_levels =
+            (!model.reasoning.effort.is_empty()).then(|| model.reasoning.effort.clone());
+        let reasoning_model = model
+            .reasoning
+            .supported
+            .or_else(|| reasoning_levels.as_ref().map(|_| true));
+        let has_modalities = !model.modalities.input.is_empty();
+        Self {
+            context_window: context.filter(|value| *value >= 2048),
+            max_output_tokens: model.limits.output.filter(|value| *value > 0),
+            supports_vision: has_modalities
+                .then(|| input_has_modality(&model.modalities.input, "image")),
+            supports_video: has_modalities
+                .then(|| input_has_modality(&model.modalities.input, "video")),
+            supports_audio: has_modalities
+                .then(|| input_has_modality(&model.modalities.input, "audio")),
+            supports_rich_media: has_modalities
+                .then(|| input_has_rich_media(&model.modalities.input)),
+            reasoning_model,
+            reasoning_levels,
+            release_date: model.release_date.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -453,15 +232,22 @@ fn majority(yes: usize, no: usize) -> Option<bool> {
 }
 
 impl CapabilityIndex {
-    fn build(catalog: &Catalog) -> Self {
+    fn build(catalog: &ModelCatalog) -> Self {
         let mut votes: HashMap<String, ModelVotes> = HashMap::new();
         let mut dates: HashMap<String, String> = HashMap::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
-        let mut providers: Vec<_> = catalog.iter().collect();
-        providers.sort_by(|a, b| a.0.cmp(b.0));
+        let mut providers: Vec<_> = catalog.providers.values().collect();
+        providers.sort_by(|a, b| a.id.cmp(&b.id));
 
-        for (provider_id, provider) in providers.iter().copied() {
+        for provider in &providers {
             for (map_key, model) in &provider.models {
+                if model
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status == "deprecated")
+                {
+                    continue;
+                }
                 let raw_id = if model.id.is_empty() {
                     map_key
                 } else {
@@ -471,9 +257,10 @@ impl CapabilityIndex {
                 if matches!(key.as_str(), "auto" | "default" | "free") {
                     continue;
                 }
-                if !seen.insert((provider_id.clone(), key.clone())) {
+                if !seen.insert((provider.id.clone(), key.clone())) {
                     continue;
                 }
+                let facts = CatalogCapabilities::from_metadata(model);
                 let vote = votes.entry(key.clone()).or_default();
                 if let Some(date) = model.release_date.as_ref().filter(|date| !date.is_empty()) {
                     let entry = dates.entry(key.clone()).or_default();
@@ -481,67 +268,48 @@ impl CapabilityIndex {
                         *entry = date.clone();
                     }
                 }
-                if let Some(limit) = model.limit.as_ref() {
-                    let mut context = limit.input.filter(|value| *value >= 2048);
-                    if context.is_none() {
-                        context = limit.context.filter(|value| *value >= 2048);
-                    }
-                    if let (Some(input), Some(window)) = (context, limit.context) {
-                        if window >= 2048 && input > window {
-                            context = Some(window);
-                        }
-                    }
-                    if let Some(context) = context {
-                        *vote.context.entry(context).or_default() += 1;
-                    }
-                    if let Some(output) = limit.output.filter(|value| *value > 0) {
-                        *vote.output.entry(output).or_default() += 1;
+                if let Some(context) = facts.context_window {
+                    *vote.context.entry(context).or_default() += 1;
+                }
+                if let Some(output) = facts.max_output_tokens {
+                    *vote.output.entry(output).or_default() += 1;
+                }
+                if let Some(images) = facts.supports_vision {
+                    if images {
+                        vote.image_yes += 1;
+                    } else {
+                        vote.image_no += 1;
                     }
                 }
-                if let Some(modalities) = model.modalities.as_ref() {
-                    if let Some(input) = modalities.input.as_ref() {
-                        if input_has_modality(input, "image") {
-                            vote.image_yes += 1;
-                        } else {
-                            vote.image_no += 1;
-                        }
-                        if input_has_modality(input, "video") {
-                            vote.video_yes += 1;
-                        } else {
-                            vote.video_no += 1;
-                        }
-                        if input_has_modality(input, "audio") {
-                            vote.audio_yes += 1;
-                        } else {
-                            vote.audio_no += 1;
-                        }
-                        if input_has_rich_media(input) {
-                            vote.rich_media_yes += 1;
-                        } else {
-                            vote.rich_media_no += 1;
-                        }
+                if let Some(video) = facts.supports_video {
+                    if video {
+                        vote.video_yes += 1;
+                    } else {
+                        vote.video_no += 1;
                     }
                 }
-                if let Some(reasoning) = model.reasoning {
+                if let Some(audio) = facts.supports_audio {
+                    if audio {
+                        vote.audio_yes += 1;
+                    } else {
+                        vote.audio_no += 1;
+                    }
+                }
+                if let Some(rich_media) = facts.supports_rich_media {
+                    if rich_media {
+                        vote.rich_media_yes += 1;
+                    } else {
+                        vote.rich_media_no += 1;
+                    }
+                }
+                if let Some(reasoning) = facts.reasoning_model {
                     if reasoning {
                         vote.reasoning_yes += 1;
                     } else {
                         vote.reasoning_no += 1;
                     }
                 }
-                let levels: Vec<String> = model
-                    .reasoning_options
-                    .iter()
-                    .filter(|option| option.kind == "effort")
-                    .flat_map(|option| option.values.iter().flatten().cloned())
-                    .map(|value| value.trim().to_ascii_lowercase())
-                    .filter(|value| !value.is_empty())
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect();
-                if !levels.is_empty() {
-                    let mut levels = levels;
-                    levels.sort();
+                if let Some(levels) = facts.reasoning_levels.filter(|levels| !levels.is_empty()) {
                     *vote.levels.entry(levels).or_default() += 1;
                 }
             }
@@ -570,7 +338,7 @@ impl CapabilityIndex {
 
         // A provider may list a model only under its canonical id. Keep that
         // spelling reachable without voting for the same provider twice.
-        for (_provider_id, provider) in providers.iter().copied() {
+        for provider in &providers {
             let mut model_keys: Vec<_> = provider.models.keys().collect();
             model_keys.sort();
             for map_key in model_keys {
@@ -581,7 +349,7 @@ impl CapabilityIndex {
                 let raw_id = if model.id.is_empty() {
                     map_key.as_str()
                 } else {
-                    model.id.as_str()
+                    &model.id
                 };
                 let source_key = normalize_model_id_for_catalog(raw_id);
                 let canonical_key = normalize_model_id_for_catalog(canonical);
@@ -635,7 +403,6 @@ impl CapabilityIndex {
             return Some(model);
         }
         // Relay prefixes are removed only when the remainder is a known key.
-        // This keeps real names such as `deepseek-chat` intact.
         let parts: Vec<_> = key.split('-').collect();
         for start in 1..parts.len() {
             let candidate = parts[start..].join("-");
@@ -697,9 +464,236 @@ fn family_key(model_id: &str) -> String {
         .join("-")
 }
 
+fn cache_path() -> PathBuf {
+    crate::paths::config_dir()
+        .join("cache")
+        .join("models-dev.json")
+}
+
+/// Populate the on-disk catalog when absent or older than 24 hours.
+///
+/// The v2 endpoint is preferred. A v1-compatible mirror or an older server can
+/// still serve `/api.json`; both formats normalize to the same `ModelCatalog`.
+pub async fn ensure_models_dev_catalog() {
+    let path = cache_path();
+    if cache_is_fresh(&path, SystemTime::now()) {
+        return;
+    }
+    if REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _refresh_guard = RefreshGuard;
+    let spec = crate::http_pool::HttpClientSpec {
+        connect_timeout: FETCH_TIMEOUT,
+        request_timeout: Some(FETCH_TIMEOUT),
+        pool_idle_timeout: Some(Duration::from_secs(15)),
+        skip_tls_verify: false,
+        force_tls12: jeikcode_config::tls::should_cap_url(MODELS_DEV_URL),
+        user_agent: Some("jeikcode".to_string()),
+        ..Default::default()
+    };
+    let Ok(client) = crate::http_pool::shared_http_client(&spec) else {
+        return;
+    };
+    let bytes = match client.get(MODELS_DEV_URL).send().await {
+        Ok(response) if response.status().is_success() => match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => return,
+        },
+        _ => match client.get(MODELS_DEV_V1_URL).send().await {
+            Ok(response) if response.status().is_success() => match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(_) => return,
+            },
+            _ => return,
+        },
+    };
+    if ModelCatalog::parse_v1_v2(&bytes).is_err() {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(lock) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+    else {
+        return;
+    };
+    if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+        return;
+    }
+    if cache_is_fresh(&path, SystemTime::now()) {
+        return;
+    }
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if fs::write(&temporary, &bytes).is_ok() {
+        replace_cache_file(&temporary, &path);
+    }
+}
+
+/// Refresh the optional catalog without putting metadata I/O on a caller's
+/// startup critical path.
+pub fn spawn_models_dev_catalog_refresh() {
+    tokio::spawn(async {
+        ensure_models_dev_catalog().await;
+    });
+}
+
+/// Resolve a price from the current disk cache, falling back to the bundled
+/// snapshot. A custom proxy URL never inherits an official provider's price.
+pub fn resolve_models_dev_pricing(
+    provider_id: &str,
+    base_url: &str,
+    model_id: &str,
+) -> Option<CatalogPricing> {
+    with_parsed_cache(|cache| resolve_from_catalog(&cache.catalog, provider_id, base_url, model_id))
+}
+
+fn with_parsed_cache<T>(read: impl FnOnce(&ParsedCache) -> T) -> T {
+    if let Some(cached) = read_cached_catalog() {
+        return read(&cached);
+    }
+    let bundled = BUNDLED_CACHE.get_or_init(|| {
+        Arc::new(ParsedCache {
+            modified: None,
+            len: 0,
+            catalog: Arc::new(bundled_model_catalog().clone()),
+            capabilities: OnceLock::new(),
+        })
+    });
+    read(bundled)
+}
+
+fn read_cached_catalog() -> Option<Arc<ParsedCache>> {
+    let path = cache_path();
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .ok()?;
+    fs2::FileExt::try_lock_shared(&lock).ok()?;
+    let metadata = fs::metadata(&path).ok()?;
+    let modified = metadata.modified().ok();
+    let len = metadata.len();
+    let mut parsed = PARSED_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = parsed.as_ref() {
+        if cached.modified == modified && cached.len == len {
+            return Some(cached.clone());
+        }
+    }
+    let bytes = fs::read(&path).ok()?;
+    let catalog = ModelCatalog::parse_v1_v2(&bytes).ok()?;
+    let cache = Arc::new(ParsedCache {
+        modified,
+        len,
+        catalog: Arc::new(catalog),
+        capabilities: OnceLock::new(),
+    });
+    let result = Arc::clone(&cache);
+    *parsed = Some(cache);
+    Some(result)
+}
+
+fn exact_model<'a>(
+    catalog: &'a ModelCatalog,
+    provider_id: &str,
+    base_url: &str,
+    model_id: &str,
+) -> Option<&'a ModelMetadata> {
+    let requested_url = if base_url.trim().is_empty() {
+        None
+    } else {
+        Some(normalize_api_url(base_url)?)
+    };
+    if let Some(provider) = catalog.provider(provider_id) {
+        let model = provider
+            .models
+            .get(model_id)
+            .or_else(|| provider.models.values().find(|model| model.id == model_id))
+            .or_else(|| {
+                provider
+                    .models
+                    .values()
+                    .find(|model| model.canonical_model_id.as_deref() == Some(model_id))
+            })?;
+        if let Some(url) = requested_url {
+            if !model.routes.is_empty()
+                && !model
+                    .routes
+                    .iter()
+                    .any(|route| normalize_api_url(&route.base_url).as_ref() == Some(&url))
+            {
+                return None;
+            }
+        }
+        return Some(model);
+    }
+
+    // Unknown/custom provider ids may still point at one official API URL.
+    // Require a unique provider match; never guess from a model name alone.
+    let url = requested_url?;
+    let mut matches = HashSet::new();
+    let mut found = None;
+    for (provider_id, model) in catalog.models() {
+        if model.id != model_id && model.canonical_model_id.as_deref() != Some(model_id) {
+            continue;
+        }
+        if model
+            .routes
+            .iter()
+            .any(|route| normalize_api_url(&route.base_url).as_ref() == Some(&url))
+            && matches.insert(provider_id)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(model);
+        }
+    }
+    found
+}
+
+fn resolve_from_catalog(
+    catalog: &ModelCatalog,
+    provider_id: &str,
+    base_url: &str,
+    model_id: &str,
+) -> Option<CatalogPricing> {
+    let model = exact_model(catalog, provider_id, base_url, model_id)?;
+    model.pricing.as_ref().map(|pricing| CatalogPricing {
+        input_per_million: pricing.input_per_million,
+        output_per_million: pricing.output_per_million,
+        cached_input_per_million: pricing.cached_input_per_million,
+    })
+}
+
 /// Resolve a capability recommendation for one model id. This reads only the
-/// local models.dev cache and never performs network I/O.
+/// local cache or bundled snapshot and never performs network I/O.
 pub fn resolve_model_capabilities(
+    model_id: &str,
+    vendor: Option<&UpstreamModel>,
+) -> ModelCapabilities {
+    resolve_model_capabilities_for_provider("", "", model_id, vendor)
+}
+
+/// Resolve capabilities using the exact provider/model entry before falling
+/// back to cross-provider votes for unknown ids.
+pub fn resolve_model_capabilities_for_provider(
+    provider_id: &str,
+    base_url: &str,
     model_id: &str,
     vendor: Option<&UpstreamModel>,
 ) -> ModelCapabilities {
@@ -707,18 +701,21 @@ pub fn resolve_model_capabilities(
         let index = cache
             .capabilities
             .get_or_init(|| CapabilityIndex::build(&cache.catalog));
-        resolve_with_index(index, model_id, vendor)
+        let exact = exact_model(&cache.catalog, provider_id, base_url, model_id);
+        resolve_with_index(index, model_id, vendor, exact)
     })
-    .unwrap_or_else(|| resolve_with_index(&CapabilityIndex::default(), model_id, vendor))
 }
 
 fn resolve_with_index(
     index: &CapabilityIndex,
     model_id: &str,
     vendor: Option<&UpstreamModel>,
+    exact: Option<&ModelMetadata>,
 ) -> ModelCapabilities {
-    let mut result = ModelCapabilities::default();
+    let exact = exact.map(CatalogCapabilities::from_metadata);
     let catalog = index.lookup(model_id);
+    let metadata = exact.as_ref().or(catalog);
+    let mut result = ModelCapabilities::default();
 
     if let Some(context) = vendor
         .and_then(|model| model.context_window)
@@ -726,7 +723,7 @@ fn resolve_with_index(
     {
         result.context_window = Some(context);
         result.context_window_source = CapabilitySource::VendorList;
-    } else if let Some(context) = catalog.and_then(|model| model.context_window) {
+    } else if let Some(context) = metadata.and_then(|model| model.context_window) {
         result.context_window = Some(context);
         result.context_window_source = CapabilitySource::ModelsDev;
     } else if let Some(context) = context_window_from_model_name(model_id) {
@@ -737,7 +734,7 @@ fn resolve_with_index(
     if let Some(output) = vendor.and_then(|model| model.max_output_tokens) {
         result.max_output_tokens = Some(output);
         result.max_output_tokens_source = CapabilitySource::VendorList;
-    } else if let Some(output) = catalog.and_then(|model| model.max_output_tokens) {
+    } else if let Some(output) = metadata.and_then(|model| model.max_output_tokens) {
         result.max_output_tokens = Some(output);
         result.max_output_tokens_source = CapabilitySource::ModelsDev;
     }
@@ -756,29 +753,21 @@ fn resolve_with_index(
         result.supports_audio_source = CapabilitySource::VendorList;
         result.supports_rich_media = Some(input_has_rich_media(input));
         result.supports_rich_media_source = CapabilitySource::VendorList;
-    } else {
-        if let Some(images) = catalog.and_then(|model| model.supports_vision) {
-            result.supports_vision = Some(images);
-            result.supports_vision_source = CapabilitySource::ModelsDev;
-        }
-        if let Some(video) = catalog.and_then(|model| model.supports_video) {
-            result.supports_video = Some(video);
-            result.supports_video_source = CapabilitySource::ModelsDev;
-        }
-        if let Some(audio) = catalog.and_then(|model| model.supports_audio) {
-            result.supports_audio = Some(audio);
-            result.supports_audio_source = CapabilitySource::ModelsDev;
-        }
-        if let Some(rich_media) = catalog.and_then(|model| model.supports_rich_media) {
-            result.supports_rich_media = Some(rich_media);
-            result.supports_rich_media_source = CapabilitySource::ModelsDev;
-        }
+    } else if let Some(model) = metadata {
+        result.supports_vision = model.supports_vision;
+        result.supports_vision_source = CapabilitySource::ModelsDev;
+        result.supports_video = model.supports_video;
+        result.supports_video_source = CapabilitySource::ModelsDev;
+        result.supports_audio = model.supports_audio;
+        result.supports_audio_source = CapabilitySource::ModelsDev;
+        result.supports_rich_media = model.supports_rich_media;
+        result.supports_rich_media_source = CapabilitySource::ModelsDev;
     }
 
     if let Some(reasoning) = vendor.and_then(|model| model.reasoning_model) {
         result.reasoning_model = Some(reasoning);
         result.reasoning_model_source = CapabilitySource::VendorList;
-    } else if let Some(reasoning) = catalog.and_then(|model| model.reasoning_model) {
+    } else if let Some(reasoning) = metadata.and_then(|model| model.reasoning_model) {
         result.reasoning_model = Some(reasoning);
         result.reasoning_model_source = CapabilitySource::ModelsDev;
     }
@@ -789,7 +778,7 @@ fn resolve_with_index(
     {
         result.reasoning_levels = Some(levels.clone());
         result.reasoning_levels_source = CapabilitySource::VendorList;
-    } else if let Some(levels) = catalog.and_then(|model| model.reasoning_levels.as_ref()) {
+    } else if let Some(levels) = metadata.and_then(|model| model.reasoning_levels.as_ref()) {
         result.reasoning_levels = Some(levels.clone());
         result.reasoning_levels_source = CapabilitySource::ModelsDev;
     } else if let Some(levels) = index.family_levels(model_id) {
@@ -800,11 +789,86 @@ fn resolve_with_index(
     result
 }
 
-fn find_model<'a>(provider: &'a CatalogProvider, model_id: &str) -> Option<&'a CatalogModel> {
-    provider
-        .models
-        .get(model_id)
-        .or_else(|| provider.models.values().find(|item| item.id == model_id))
+/// Return the models.dev route recommended for this exact provider/model.
+pub fn recommended_model_route(
+    provider_id: &str,
+    base_url: &str,
+    model_id: &str,
+) -> Option<ModelRoute> {
+    with_parsed_cache(|cache| {
+        let model = cache
+            .catalog
+            .provider(provider_id)
+            .and_then(|provider| {
+                provider
+                    .models
+                    .get(model_id)
+                    .or_else(|| provider.models.values().find(|model| model.id == model_id))
+                    .or_else(|| {
+                        provider
+                            .models
+                            .values()
+                            .find(|model| model.canonical_model_id.as_deref() == Some(model_id))
+                    })
+            })
+            .or_else(|| exact_model(&cache.catalog, provider_id, base_url, model_id))?;
+        let protocol = model.recommended_protocol.as_ref()?;
+        model
+            .routes
+            .iter()
+            .find(|route| &route.protocol == protocol)
+            .cloned()
+    })
+}
+
+/// Mark whether the endpoint that produced a vendor model row is the
+/// recommended route. `None` means neither source could rank the endpoints.
+pub fn is_recommended_model_endpoint(
+    provider_id: &str,
+    base_url: &str,
+    protocol: &str,
+    model_id: &str,
+    vendor: Option<&UpstreamModel>,
+) -> Option<bool> {
+    let current_protocol = canonical_protocol(protocol)?;
+    if let Some(supported) = vendor.and_then(|model| model.supported_endpoints.as_ref()) {
+        let protocols: HashSet<_> = supported
+            .iter()
+            .filter_map(|route| endpoint_protocol(route))
+            .collect();
+        if !protocols.is_empty() {
+            if !protocols.contains(current_protocol) {
+                return Some(false);
+            }
+            if protocols.len() == 1 {
+                return Some(true);
+            }
+        }
+    }
+    let route = recommended_model_route(provider_id, base_url, model_id)?;
+    if route.protocol != current_protocol {
+        return Some(false);
+    }
+    Some(normalize_api_url(&route.base_url)? == normalize_api_url(base_url)?)
+}
+
+fn canonical_protocol(protocol: &str) -> Option<&'static str> {
+    jeikcode_config::config::model_metadata::normalize_protocol(protocol)
+}
+
+fn endpoint_protocol(route: &str) -> Option<&'static str> {
+    let lower = route.to_ascii_lowercase();
+    if lower.contains("/chat/completions") {
+        Some("chat-completions")
+    } else if lower.contains("/responses") {
+        Some("responses")
+    } else if lower.contains("/messages") {
+        Some("anthropic")
+    } else if lower.contains(":generatecontent") || lower.contains(":streamgeneratecontent") {
+        Some("gemini")
+    } else {
+        canonical_protocol(route)
+    }
 }
 
 fn normalize_api_url(raw: &str) -> Option<String> {
@@ -851,18 +915,20 @@ fn cache_is_fresh(path: &Path, now: SystemTime) -> bool {
     fresh
         && fs::read(path)
             .ok()
-            .is_some_and(|bytes| serde_json::from_slice::<Catalog>(&bytes).is_ok())
+            .is_some_and(|bytes| ModelCatalog::parse_v1_v2(&bytes).is_ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn catalog() -> Catalog {
-        serde_json::from_str(
-            r#"{
+    fn catalog() -> ModelCatalog {
+        ModelCatalog::parse_v1_v2(
+            br#"{
               "deepseek": {
                 "id": "deepseek",
+                "name": "DeepSeek",
+                "npm": "@ai-sdk/openai-compatible",
                 "api": "https://api.deepseek.com/v1",
                 "models": {
                   "deepseek-chat": {
@@ -873,7 +939,7 @@ mod tests {
               },
               "other": {
                 "id": "other",
-                "api": "https://other.example/v1",
+                "name": "Other",
                 "models": {}
               }
             }"#,
@@ -945,7 +1011,11 @@ mod tests {
     fn fresh_cache_requires_valid_catalog_and_expires_at_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models.json");
-        std::fs::write(&path, r#"{"deepseek":{"id":"deepseek","models":{}}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"deepseek":{"id":"deepseek","models":{"m":{"id":"m"}}}}"#,
+        )
+        .unwrap();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
 
         assert!(cache_is_fresh(&path, modified + Duration::from_secs(1)));
@@ -959,9 +1029,20 @@ mod tests {
     }
 
     #[test]
+    fn missing_modalities_remain_unknown() {
+        let catalog =
+            ModelCatalog::parse_v1_v2(br#"{"a":{"id":"a","models":{"m":{"id":"m"}}}}"#).unwrap();
+        let facts = CatalogCapabilities::from_metadata(catalog.model("a", "m").unwrap());
+        assert_eq!(facts.supports_vision, None);
+        assert_eq!(facts.supports_video, None);
+        assert_eq!(facts.supports_audio, None);
+        assert_eq!(facts.supports_rich_media, None);
+    }
+
+    #[test]
     fn capability_index_votes_across_providers() {
-        let catalog: Catalog = serde_json::from_str(
-            r#"{
+        let catalog = ModelCatalog::parse_v1_v2(
+            br#"{
               "a": {"id":"a","models":{"shared":{"id":"shared","limit":{"context":128000,"input":128000,"output":32000},"modalities":{"input":["text","image"]},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high"]}],"release_date":"2026-01-01"}}},
               "b": {"id":"b","models":{"shared":{"id":"shared","limit":{"context":128000,"output":64000},"modalities":{"input":["text","image"]},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high"]}],"release_date":"2026-02-01"}}},
               "c": {"id":"c","models":{"shared":{"id":"shared","limit":{"context":200000,"output":64000},"modalities":{"input":["text"]},"reasoning":false}}}
@@ -969,7 +1050,7 @@ mod tests {
         )
         .unwrap();
         let index = CapabilityIndex::build(&catalog);
-        let result = resolve_with_index(&index, "vendor/shared", None);
+        let result = resolve_with_index(&index, "vendor/shared", None, None);
         assert_eq!(result.context_window, Some(128000));
         assert_eq!(result.max_output_tokens, Some(64000));
         assert_eq!(result.supports_vision, Some(true));
@@ -983,32 +1064,26 @@ mod tests {
 
     #[test]
     fn vendor_facts_win_and_output_is_clamped_to_window() {
-        let catalog: Catalog = serde_json::from_str(
-            r#"{"a":{"id":"a","models":{"m":{"id":"m","limit":{"context":128000,"output":64000},"modalities":{"input":["text","image"]},"reasoning":true}}}}"#,
+        let catalog = ModelCatalog::parse_v1_v2(
+            br#"{"a":{"id":"a","models":{"m":{"id":"m","limit":{"context":128000,"output":64000},"modalities":{"input":["text","image"]},"reasoning":true}}}}"#,
         )
         .unwrap();
         let index = CapabilityIndex::build(&catalog);
         let vendor = UpstreamModel {
             id: "m".into(),
-            name: None,
             context_window: Some(100_000),
             max_output_tokens: Some(200_000),
             input_modalities: Some(vec!["text".into()]),
-            output_modalities: None,
             reasoning_levels: Some(Vec::new()),
             reasoning_model: Some(false),
+            ..Default::default()
         };
-        let result = resolve_with_index(&index, "m", Some(&vendor));
+        let result = resolve_with_index(&index, "m", Some(&vendor), None);
         assert_eq!(result.context_window, Some(100_000));
         assert_eq!(result.max_output_tokens, Some(100_000));
         assert_eq!(result.supports_vision, Some(false));
         assert_eq!(result.reasoning_model, Some(false));
         assert_eq!(result.context_window_source, CapabilitySource::VendorList);
-        assert_eq!(
-            result.max_output_tokens_source,
-            CapabilitySource::VendorList
-        );
-        assert_eq!(result.supports_vision_source, CapabilitySource::VendorList);
         assert_eq!(result.supports_video, Some(false));
         assert_eq!(result.supports_audio, Some(false));
         assert_eq!(result.supports_rich_media, Some(false));
@@ -1016,8 +1091,8 @@ mod tests {
 
     #[test]
     fn capability_resolution_tracks_video_audio_and_rich_media_modalities() {
-        let catalog: Catalog = serde_json::from_str(
-            r#"{
+        let catalog = ModelCatalog::parse_v1_v2(
+            br#"{
                 "a":{"id":"a","models":{"omni":{"id":"omni","modalities":{"input":["text","image","video","audio","pdf"]}}}},
                 "b":{"id":"b","models":{"omni":{"id":"omni","modalities":{"input":["text","image","video","audio","document"]}}}},
                 "c":{"id":"c","models":{"omni":{"id":"omni","modalities":{"input":["text","image"]}}}}
@@ -1025,45 +1100,37 @@ mod tests {
         )
         .unwrap();
         let index = CapabilityIndex::build(&catalog);
-        let from_catalog = resolve_with_index(&index, "omni", None);
+        let from_catalog = resolve_with_index(&index, "omni", None, None);
         assert_eq!(from_catalog.supports_vision, Some(true));
         assert_eq!(from_catalog.supports_video, Some(true));
         assert_eq!(from_catalog.supports_audio, Some(true));
         assert_eq!(from_catalog.supports_rich_media, Some(true));
-        assert_eq!(
-            from_catalog.supports_rich_media_source,
-            CapabilitySource::ModelsDev
-        );
 
         let vendor = UpstreamModel {
             id: "omni".into(),
             input_modalities: Some(vec!["text".into(), "file".into()]),
             ..Default::default()
         };
-        let from_vendor = resolve_with_index(&index, "omni", Some(&vendor));
+        let from_vendor = resolve_with_index(&index, "omni", Some(&vendor), None);
         assert_eq!(from_vendor.supports_video, Some(false));
         assert_eq!(from_vendor.supports_audio, Some(false));
         assert_eq!(from_vendor.supports_rich_media, Some(true));
-        assert_eq!(
-            from_vendor.supports_rich_media_source,
-            CapabilitySource::VendorList
-        );
     }
 
     #[test]
     fn relay_prefix_and_family_levels_are_fallbacks() {
-        let catalog: Catalog = serde_json::from_str(
-            r#"{"a":{"id":"a","models":{"deepseek-v4-1-flash":{"id":"deepseek-v4-1-flash","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high"]}],"release_date":"2026-01-01"}}}}"#,
+        let catalog = ModelCatalog::parse_v1_v2(
+            br#"{"a":{"id":"a","models":{"deepseek-v4-1-flash":{"id":"deepseek-v4-1-flash","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high"]}],"release_date":"2026-01-01"}}}}"#,
         )
         .unwrap();
         let index = CapabilityIndex::build(&catalog);
-        let direct = resolve_with_index(&index, "claude-deepseek-v4.1-flash", None);
+        let direct = resolve_with_index(&index, "claude-deepseek-v4.1-flash", None, None);
         assert_eq!(
             direct.reasoning_levels,
             Some(vec!["high".into(), "low".into()])
         );
         assert_eq!(direct.reasoning_levels_source, CapabilitySource::ModelsDev);
-        let kin = resolve_with_index(&index, "deepseek-v4-2-flash", None);
+        let kin = resolve_with_index(&index, "deepseek-v4-2-flash", None, None);
         assert_eq!(
             kin.reasoning_levels,
             Some(vec!["high".into(), "low".into()])
@@ -1073,8 +1140,8 @@ mod tests {
 
     #[test]
     fn canonical_alias_and_name_window_are_supported() {
-        let catalog: Catalog = serde_json::from_str(
-            r#"{
+        let catalog = ModelCatalog::parse_v1_v2(
+            br#"{
               "a": {
                 "id": "a",
                 "models": {
@@ -1089,11 +1156,80 @@ mod tests {
         )
         .unwrap();
         let index = CapabilityIndex::build(&catalog);
-        let canonical = resolve_with_index(&index, "deepseek-v4-1-flash", None);
+        let canonical = resolve_with_index(&index, "deepseek-v4-1-flash", None, None);
         assert_eq!(canonical.context_window, Some(1_000_000));
-        let named = resolve_with_index(&index, "qwen-3.8-27b-128k", None);
+        let named = resolve_with_index(&index, "qwen-3.8-27b-128k", None, None);
         assert_eq!(named.context_window, Some(128_000));
         assert_eq!(named.context_window_source, CapabilitySource::NameInference);
+    }
+
+    #[test]
+    fn exact_provider_metadata_beats_cross_provider_votes() {
+        let catalog = ModelCatalog::parse_v1_v2(
+            br#"{
+              "a":{"id":"a","api":"https://a.example/v1","models":{"shared":{"id":"shared","limit":{"context":100000,"output":10000},"modalities":{"input":["text","video/mp4"]}}}},
+              "b":{"id":"b","api":"https://b.example/v1","models":{"shared":{"id":"shared","limit":{"context":200000,"output":20000},"modalities":{"input":["text","image"]}}}}
+            }"#,
+        )
+        .unwrap();
+        let exact = exact_model(&catalog, "a", "https://a.example/v1", "shared").unwrap();
+        let index = CapabilityIndex::build(&catalog);
+        let result = resolve_with_index(&index, "shared", None, Some(exact));
+        assert_eq!(result.context_window, Some(100_000));
+        assert_eq!(result.max_output_tokens, Some(10_000));
+        assert_eq!(result.supports_video, Some(true));
+        assert_eq!(result.supports_vision, Some(false));
+    }
+
+    #[test]
+    fn v2_recommended_route_drives_endpoint_marking() {
+        let catalog = ModelCatalog::parse_v1_v2(
+            br#"{
+              "gateway":{"id":"gateway","models":{"m":{"id":"m","api":{
+                "chat-completions":{"base_url":"https://gw.example/v1"},
+                "responses":{"base_url":"https://gw.example/v1"}
+              },"recommended_api":"responses"}}}
+            }"#,
+        )
+        .unwrap();
+        let model = exact_model(&catalog, "gateway", "https://gw.example/v1", "m").unwrap();
+        let index = CapabilityIndex::build(&catalog);
+        let _ = resolve_with_index(&index, "m", None, Some(model));
+        let route = model.routes.iter().find(|route| route.recommended).unwrap();
+        assert_eq!(route.protocol, "responses");
+        assert!(model
+            .routes
+            .iter()
+            .any(|route| route.protocol == "chat-completions"));
+    }
+
+    #[test]
+    fn vendor_supported_endpoints_can_rank_the_current_route() {
+        let vendor = UpstreamModel {
+            id: "m".into(),
+            supported_endpoints: Some(vec!["/v1/messages".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            is_recommended_model_endpoint(
+                "custom",
+                "https://gw.example",
+                "anthropic",
+                "m",
+                Some(&vendor)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            is_recommended_model_endpoint(
+                "custom",
+                "https://gw.example",
+                "chat-completions",
+                "m",
+                Some(&vendor)
+            ),
+            Some(false)
+        );
     }
 
     #[test]

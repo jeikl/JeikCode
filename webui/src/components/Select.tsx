@@ -8,6 +8,8 @@ export interface SelectOption<T extends string> {
   label: ComponentChildren;
   selectedLabel?: ComponentChildren;
   title?: string;
+  /** Plain text used by searchable selects; defaults to string labels or title. */
+  searchText?: string;
 }
 
 interface PortalMenuPos {
@@ -34,6 +36,8 @@ export function Select<T extends string>({
   portal = false,
   placement = 'bottom',
   menuWidth,
+  searchable = false,
+  menuMaxHeight,
 }: {
   value: T;
   options: SelectOption<T>[];
@@ -47,13 +51,66 @@ export function Select<T extends string>({
   placement?: 'bottom' | 'top' | 'left' | 'right';
   /** 侧向浮层的 preferred 宽度（layout px）。 */
   menuWidth?: number;
+  /** Render an inline search field in the trigger and filter options as the user types. */
+  searchable?: boolean;
+  /** Cap the dropdown height in CSS pixels; the menu scrolls internally. */
+  menuMaxHeight?: number;
 }) {
   const [open, setOpen] = useState(false);
   const [dropUp, setDropUp] = useState(false);
   const [menuPos, setMenuPos] = useState<PortalMenuPos | null>(null);
+  const [query, setQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [highlight, setHighlight] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const listboxId = useRef(`select-${Math.random().toString(36).slice(2)}`).current;
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const filteredOptions = searchable && normalizedQuery
+    ? options.filter((option) => (
+      option.searchText
+        ?? (typeof option.label === 'string' ? option.label : option.title)
+        ?? option.value
+    ).toLowerCase().includes(normalizedQuery))
+    : options;
+
+  useEffect(() => {
+    setHighlight(0);
+  }, [normalizedQuery]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('');
+      setSearching(false);
+      return;
+    }
+    setQuery('');
+    setSearching(false);
+    setHighlight(Math.max(0, options.findIndex((option) => option.value === value)));
+    if (searchable) {
+      const raf = window.requestAnimationFrame(() => {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [open, searchable]);
+
+  useEffect(() => {
+    if (!open || !menuRef.current) return;
+    const menu = menuRef.current;
+    const option = menu.querySelector<HTMLElement>('.custom-select-option.active');
+    if (!option) return;
+    const top = option.offsetTop;
+    const bottom = top + option.offsetHeight;
+    if (top < menu.scrollTop) menu.scrollTop = top;
+    else if (bottom > menu.scrollTop + menu.clientHeight) {
+      menu.scrollTop = bottom - menu.clientHeight;
+    }
+  }, [highlight, open, normalizedQuery]);
 
   // Click outside or Escape to close without dismissing outer settings modal.
   useEffect(() => {
@@ -86,7 +143,7 @@ export function Select<T extends string>({
       return;
     }
     const place = () => {
-      const trigger = triggerRef.current;
+      const trigger = searchable ? inputRef.current : triggerRef.current;
       const menu = menuRef.current;
       if (!trigger || !menu) return;
       const zoom = getPageZoom() || 1.0;
@@ -114,10 +171,18 @@ export function Select<T extends string>({
       const naturalWidth = menu.offsetWidth / zoom;
       let top = anchorBottom + gap;
       let left = anchorLeft;
-      let maxHeight = Math.max(48, Math.min(naturalHeight, viewTop + viewHeight - anchorBottom - gap - margin));
+      let maxHeight = Math.max(48, Math.min(
+        menuMaxHeight ?? Number.POSITIVE_INFINITY,
+        naturalHeight,
+        viewTop + viewHeight - anchorBottom - gap - margin,
+      ));
 
       if (placement === 'top') {
-        maxHeight = Math.max(48, Math.min(naturalHeight, anchorTop - viewTop - gap - margin));
+        maxHeight = Math.max(48, Math.min(
+          menuMaxHeight ?? Number.POSITIVE_INFINITY,
+          naturalHeight,
+          anchorTop - viewTop - gap - margin,
+        ));
         top = anchorTop - gap - maxHeight;
       } else if (placement === 'left' || placement === 'right') {
         const spaceRight = viewLeft + viewWidth - rect.right / zoom - gap - margin;
@@ -127,13 +192,21 @@ export function Select<T extends string>({
           : spaceLeft < width && spaceRight >= width;
         left = openRight ? rect.right / zoom + gap : anchorLeft - width - gap;
         left = Math.max(viewLeft + margin, Math.min(left, viewLeft + viewWidth - width - margin));
-        maxHeight = Math.max(48, Math.min(naturalHeight, viewTop + viewHeight - anchorTop - margin));
+        maxHeight = Math.max(48, Math.min(
+          menuMaxHeight ?? Number.POSITIVE_INFINITY,
+          naturalHeight,
+          viewTop + viewHeight - anchorTop - margin,
+        ));
         top = Math.max(viewTop + margin, Math.min(anchorTop, viewTop + viewHeight - maxHeight - margin));
       } else {
         const spaceBelow = viewTop + viewHeight - anchorBottom - gap - margin;
         const spaceAbove = anchorTop - viewTop - gap - margin;
         const openBelow = spaceBelow >= naturalHeight || spaceBelow >= spaceAbove;
-        maxHeight = Math.max(48, Math.min(naturalHeight, openBelow ? spaceBelow : spaceAbove));
+        maxHeight = Math.max(48, Math.min(
+          menuMaxHeight ?? Number.POSITIVE_INFINITY,
+          naturalHeight,
+          openBelow ? spaceBelow : spaceAbove,
+        ));
         top = openBelow
           ? anchorBottom + gap
           : Math.max(viewTop + margin, anchorTop - gap - maxHeight);
@@ -171,7 +244,7 @@ export function Select<T extends string>({
       window.visualViewport?.removeEventListener('resize', place);
       window.visualViewport?.removeEventListener('scroll', place);
     };
-  }, [open, portal, placement, menuWidth, options.length]);
+  }, [open, portal, placement, menuWidth, menuMaxHeight, filteredOptions.length]);
 
   const toggleOpen = () => {
     if (disabled) return;
@@ -195,12 +268,16 @@ export function Select<T extends string>({
   };
 
   const selected = options.find((o) => o.value === value);
+  const selectedText = (typeof selected?.selectedLabel === 'string' ? selected.selectedLabel : undefined)
+    ?? (typeof selected?.label === 'string' ? selected.label : selected?.title)
+    ?? value;
 
   const menu = open ? (
     <div
       ref={menuRef}
       class={'custom-select-dropdown' + (!portal && dropUp ? ' is-up' : '')}
       role="listbox"
+      id={`select-listbox-${listboxId}`}
       aria-label={ariaLabel}
       style={portal
         ? (menuPos ? {
@@ -225,15 +302,21 @@ export function Select<T extends string>({
           })
         : undefined}
     >
-      {options.map((o) => (
+      {filteredOptions.length === 0 && (
+        <div class="custom-select-empty" role="presentation">—</div>
+      )}
+      {filteredOptions.map((o) => (
         <div
           key={o.value}
+          id={`select-option-${listboxId}-${o.value}`}
           role="option"
           aria-selected={o.value === value}
           title={o.title}
-          class={'custom-select-option' + (o.value === value ? ' selected' : '')}
+          class={'custom-select-option' + (o.value === value ? ' selected' : '') + (filteredOptions[highlight]?.value === o.value ? ' active' : '')}
+          onMouseEnter={() => setHighlight(filteredOptions.indexOf(o))}
           onClick={() => {
             onChange(o.value);
+            setSearching(false);
             setOpen(false);
           }}
         >
@@ -249,25 +332,81 @@ export function Select<T extends string>({
     </div>
   ) : null;
 
+  const trigger = searchable ? (
+    <div
+      class={'custom-select-trigger custom-select-trigger--searchable' + (open ? ' open' : '')}
+      onClick={() => { if (!open) toggleOpen(); }}
+    >
+      <input
+        ref={inputRef}
+        type="text"
+        role="combobox"
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        aria-controls={`select-listbox-${listboxId}`}
+        aria-autocomplete="list"
+        aria-activedescendant={open && filteredOptions[highlight]
+          ? `select-option-${listboxId}-${filteredOptions[highlight]!.value}`
+          : undefined}
+        autoComplete="off"
+        spellcheck={false}
+        disabled={disabled}
+        value={searching ? query : selectedText}
+        onFocus={() => { if (!open) toggleOpen(); }}
+        onInput={(event) => {
+          setSearching(true);
+          setQuery((event.target as HTMLInputElement).value);
+          if (!open) toggleOpen();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            if (!open) {
+              setHighlight(event.key === 'ArrowUp' ? Math.max(0, filteredOptions.length - 1) : 0);
+              toggleOpen();
+            } else if (filteredOptions.length > 0) {
+              const direction = event.key === 'ArrowDown' ? 1 : -1;
+              setHighlight((current) => (current + direction + filteredOptions.length) % filteredOptions.length);
+            }
+          } else if (event.key === 'Enter') {
+            event.preventDefault();
+            const option = open ? filteredOptions[highlight] : selected;
+            if (option) {
+              onChange(option.value);
+              setSearching(false);
+              setOpen(false);
+            }
+          }
+        }}
+      />
+      <svg class="custom-select-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none"
+        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="6 9 12 15 18 9" />
+      </svg>
+    </div>
+  ) : (
+    <button
+      ref={triggerRef}
+      type="button"
+      class={'custom-select-trigger' + (open ? ' open' : '')}
+      aria-label={ariaLabel}
+      aria-haspopup="listbox"
+      aria-expanded={open}
+      title={selected?.title}
+      disabled={disabled}
+      onClick={toggleOpen}
+    >
+      <span class="custom-select-value">{selected?.selectedLabel ?? selected?.label ?? value}</span>
+      <svg class="custom-select-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none"
+        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="6 9 12 15 18 9" />
+      </svg>
+    </button>
+  );
+
   return (
     <div ref={ref} class={'custom-select' + (className ? ' ' + className : '')}>
-      <button
-        ref={triggerRef}
-        type="button"
-        class={'custom-select-trigger' + (open ? ' open' : '')}
-        aria-label={ariaLabel}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        title={selected?.title}
-        disabled={disabled}
-        onClick={toggleOpen}
-      >
-        <span class="custom-select-value">{selected?.selectedLabel ?? selected?.label ?? value}</span>
-        <svg class="custom-select-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none"
-          stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="6 9 12 15 18 9" />
-        </svg>
-      </button>
+      {trigger}
       {menu && (portal && typeof document !== 'undefined' ? createPortal(menu, document.body) : menu)}
     </div>
   );

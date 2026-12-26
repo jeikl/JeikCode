@@ -1,5 +1,6 @@
 pub mod instructions;
 pub mod memory;
+pub mod model_metadata;
 pub mod provider;
 pub mod provider_catalog;
 pub mod provider_preset;
