@@ -8477,6 +8477,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn single_giant_turn_emergency_overflow_recovers() {
         let provider = Arc::new(ScriptedStructuredProvider::new(vec![], 262_000));
         let strat = OverflowCompaction::new(StubCompaction::default(), Some(provider.clone()));
@@ -8505,6 +8506,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn over_window_skips_full_payload_and_retries_thinking_off() {
         // 1. 超过物理窗口 (used=272K > raw=262K)：跳过全量直接走 shrink_ladder（且保留完整文本不发裸工具块）。
         let msgs = build_large_multi_turn_history(12, 8_000);
@@ -8596,6 +8598,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn suppression_blocks_only_auto_and_manual_compact_stays_exempt_and_unlocks() {
         let msgs = build_large_multi_turn_history(12, 20_000);
         // 第 1 次自动触发遇到 400 schema 错误，打上抑制；第 2 次手动 /compact 绕过抑制并成功后立刻清零抑制。
