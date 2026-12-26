@@ -77,6 +77,7 @@ function TurnNavList({
   useEffect(() => {
     const root = listRef.current;
     if (!root || typeof ResizeObserver === 'undefined') return;
+    let rafId: number | null = null;
     const tryScroll = () => {
       if (initializedRef.current) return;
       if (root.scrollHeight <= root.clientHeight) return;
@@ -84,9 +85,19 @@ function TurnNavList({
       root.scrollTop = root.scrollHeight;
     };
     tryScroll();
-    const ro = new ResizeObserver(tryScroll);
+    // 延后到下一帧改写 scrollTop，避免在 ResizeObserver 回调内同步触发布局回流。
+    const ro = new ResizeObserver(() => {
+      if (initializedRef.current || rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        tryScroll();
+      });
+    });
     ro.observe(root);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, []);
 
   // 列表内容变化（首次加载/翻页）时再补一次：尺寸已就绪但当时还没有内容。

@@ -642,23 +642,32 @@ export function App() {
 
   useEffect(() => {
     if (!headerMenuRef.current) return;
+    let rafId: number | null = null;
+    const applyWidth = (w: number) => {
+      setHeaderWidth((prev) => (Math.abs(prev - w) < 1 ? prev : w));
+    };
     const updateWidth = () => {
       if (headerMenuRef.current) {
-        setHeaderWidth(headerMenuRef.current.clientWidth);
+        applyWidth(headerMenuRef.current.clientWidth);
       }
     };
     updateWidth();
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver((entries) => {
-        for (const entry of entries) {
-          setHeaderWidth(entry.contentRect.width);
-        }
+        const nextWidth = entries[entries.length - 1]?.contentRect.width;
+        if (nextWidth == null) return;
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          applyWidth(nextWidth);
+        });
       });
       ro.observe(headerMenuRef.current);
     }
     window.addEventListener('resize', updateWidth);
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', updateWidth);
     };

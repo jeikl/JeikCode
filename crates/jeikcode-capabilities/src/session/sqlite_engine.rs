@@ -29,7 +29,7 @@ use super::now_ms;
 /// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
 pub const DEFAULT_SHARD_COUNT: usize = 8;
 pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
-pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 6;
+pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 7;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 8_192;
@@ -405,11 +405,27 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
         tx.execute_batch("PRAGMA user_version = 6;")
             .map_err(io_err)?;
     }
+    if version < 7 {
+        tx.execute_batch("PRAGMA user_version = 7;")
+            .map_err(io_err)?;
+    }
     tx.commit().map_err(io_err)?;
     if version > 0 {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     Ok(())
+}
+
+fn table_uses_without_rowid(tx: &Transaction<'_>, table: &str) -> io::Result<bool> {
+    let sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io_err)?;
+    Ok(sql.is_some_and(|s| s.to_ascii_uppercase().contains("WITHOUT ROWID")))
 }
 
 fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
@@ -568,7 +584,7 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              raw_len       INTEGER NOT NULL DEFAULT 0,
              updated_at_ms INTEGER NOT NULL,
              PRIMARY KEY (session_id, doc_kind)
-         ) STRICT, WITHOUT ROWID;
+         ) STRICT;
 
          CREATE TABLE IF NOT EXISTS session_doc_chunks (
              session_id  TEXT NOT NULL,
@@ -577,7 +593,7 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              byte_offset INTEGER NOT NULL,
              payload     BLOB NOT NULL,
              PRIMARY KEY (session_id, doc_kind, chunk_idx)
-         ) STRICT, WITHOUT ROWID;
+         ) STRICT;
          CREATE INDEX IF NOT EXISTS idx_doc_chunks_offset
              ON session_doc_chunks(session_id, doc_kind, byte_offset);",
     )
@@ -787,6 +803,64 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
     if version < 6 {
         tx.execute_batch("PRAGMA user_version = 6;")
             .map_err(io_err)?;
+    }
+    if version < 7 {
+        let started = Instant::now();
+        let rebuilt_docs = table_uses_without_rowid(&tx, "session_docs")?;
+        if rebuilt_docs {
+            tx.execute_batch(
+                "CREATE TABLE session_docs_v7 (
+                     session_id    TEXT NOT NULL,
+                     doc_kind      TEXT NOT NULL,
+                     payload_blob  BLOB NOT NULL,
+                     raw_len       INTEGER NOT NULL DEFAULT 0,
+                     updated_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (session_id, doc_kind)
+                 ) STRICT;
+                 INSERT INTO session_docs_v7 (
+                     session_id, doc_kind, payload_blob, raw_len, updated_at_ms
+                 )
+                 SELECT session_id, doc_kind, payload_blob, raw_len, updated_at_ms
+                 FROM session_docs;
+                 DROP TABLE session_docs;
+                 ALTER TABLE session_docs_v7 RENAME TO session_docs;",
+            )
+            .map_err(io_err)?;
+        }
+        let rebuilt_chunks = table_uses_without_rowid(&tx, "session_doc_chunks")?;
+        if rebuilt_chunks {
+            tx.execute_batch(
+                "CREATE TABLE session_doc_chunks_v7 (
+                     session_id  TEXT NOT NULL,
+                     doc_kind    TEXT NOT NULL,
+                     chunk_idx   INTEGER NOT NULL,
+                     byte_offset INTEGER NOT NULL,
+                     payload     BLOB NOT NULL,
+                     PRIMARY KEY (session_id, doc_kind, chunk_idx)
+                 ) STRICT;
+                 INSERT INTO session_doc_chunks_v7 (
+                     session_id, doc_kind, chunk_idx, byte_offset, payload
+                 )
+                 SELECT session_id, doc_kind, chunk_idx, byte_offset, payload
+                 FROM session_doc_chunks;
+                 DROP TABLE session_doc_chunks;
+                 ALTER TABLE session_doc_chunks_v7 RENAME TO session_doc_chunks;
+                 CREATE INDEX IF NOT EXISTS idx_doc_chunks_offset
+                     ON session_doc_chunks(session_id, doc_kind, byte_offset);",
+            )
+            .map_err(io_err)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 7;")
+            .map_err(io_err)?;
+        if rebuilt_docs || rebuilt_chunks {
+            tracing::info!(
+                target: "jeikcode::sqlite_engine",
+                rebuilt_docs,
+                rebuilt_chunks,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "migrated shard session doc tables off WITHOUT ROWID (schema v7)"
+            );
+        }
     }
     tx.commit().map_err(io_err)?;
     // Truncate large migration WALs right after commit instead of waiting for the next 500-page write burst.
@@ -1733,5 +1807,122 @@ mod tests {
         if wal_path.exists() {
             assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
         }
+    }
+
+    #[test]
+    fn migrate_shard_v7_rebuilds_without_rowid_session_docs_preserving_data() {
+        use super::migrate_shard;
+        use rusqlite::{params, Connection};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_heads (
+                 id TEXT PRIMARY KEY,
+                 generation INTEGER NOT NULL DEFAULT 1,
+                 next_seq INTEGER NOT NULL DEFAULT 1,
+                 cache_epoch INTEGER NOT NULL DEFAULT 0,
+                 turn_counter INTEGER NOT NULL DEFAULT 0,
+                 request_counter INTEGER NOT NULL DEFAULT 0,
+                 meta_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE session_docs (
+                 session_id TEXT NOT NULL,
+                 doc_kind TEXT NOT NULL,
+                 payload_blob BLOB NOT NULL,
+                 raw_len INTEGER NOT NULL DEFAULT 0,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, doc_kind)
+             ) STRICT, WITHOUT ROWID;
+             CREATE TABLE session_doc_chunks (
+                 session_id TEXT NOT NULL,
+                 doc_kind TEXT NOT NULL,
+                 chunk_idx INTEGER NOT NULL,
+                 byte_offset INTEGER NOT NULL,
+                 payload BLOB NOT NULL,
+                 PRIMARY KEY (session_id, doc_kind, chunk_idx)
+             ) STRICT, WITHOUT ROWID;
+             CREATE INDEX idx_doc_chunks_offset
+                 ON session_doc_chunks(session_id, doc_kind, byte_offset);
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        let big = vec![b'x'; 8192];
+        conn.execute(
+            "INSERT INTO session_docs VALUES ('s1', 'display_meta', ?1, ?2, 11)",
+            params![big, big.len() as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_docs VALUES ('s1', 'display_log', X'', 5, 22)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_doc_chunks VALUES ('s1', 'display_log', 0, 0, ?1)",
+            params![b"hello".as_slice()],
+        )
+        .unwrap();
+
+        migrate_shard(&mut conn).unwrap();
+
+        let ver: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, super::SQLITE_ENGINE_SCHEMA_VERSION);
+        for table in ["session_docs", "session_doc_chunks"] {
+            let ddl: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                !ddl.to_ascii_uppercase().contains("WITHOUT ROWID"),
+                "{table} still uses WITHOUT ROWID: {ddl}"
+            );
+        }
+        let idx_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_doc_chunks_offset'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
+
+        let (meta_blob, meta_len, meta_ts): (Vec<u8>, i64, i64) = conn
+            .query_row(
+                "SELECT payload_blob, raw_len, updated_at_ms FROM session_docs WHERE session_id='s1' AND doc_kind='display_meta'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(meta_blob, big);
+        assert_eq!(meta_len, big.len() as i64);
+        assert_eq!(meta_ts, 11);
+
+        let (hdr_blob, hdr_len): (Vec<u8>, i64) = conn
+            .query_row(
+                "SELECT payload_blob, raw_len FROM session_docs WHERE session_id='s1' AND doc_kind='display_log'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(hdr_blob.is_empty());
+        assert_eq!(hdr_len, 5);
+
+        let chunk: Vec<u8> = conn
+            .query_row(
+                "SELECT payload FROM session_doc_chunks WHERE session_id='s1' AND doc_kind='display_log' AND chunk_idx=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunk, b"hello");
+
+        // Re-running migration at v7 is a no-op.
+        migrate_shard(&mut conn).unwrap();
     }
 }

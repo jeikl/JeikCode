@@ -1061,18 +1061,27 @@ export function CodeEditorTab({
     const root = editorRootRef.current;
     const ta = textareaRef.current;
     if (!root || !ta) return;
+    let rafId: number | null = null;
     const measure = () => {
       const width = Math.max(0, ta.offsetWidth - ta.clientWidth);
       root.style.setProperty('--editor-scrollbar-w', `${width}px`);
       syncEditorScrollExtent(ta, preRef.current);
     };
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    };
     measure();
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(scheduleMeasure);
     observer.observe(ta);
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', scheduleMeasure);
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       observer.disconnect();
-      window.removeEventListener('resize', measure);
+      window.removeEventListener('resize', scheduleMeasure);
     };
   }, [viewMode, isMarkdown, loading]);
 

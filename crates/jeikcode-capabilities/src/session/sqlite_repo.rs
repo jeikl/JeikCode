@@ -43,6 +43,32 @@ fn io_err(err: impl ToString) -> io::Error {
     io::Error::other(err.to_string())
 }
 
+#[inline]
+fn record_doc_trace(
+    op: &str,
+    doc_kind: &str,
+    session_id: &str,
+    bytes: u64,
+    start: Option<std::time::Instant>,
+) {
+    if let Some(start) = start {
+        super::perf_trace::record_op(
+            &format!("{op}:{doc_kind}"),
+            Some(session_id),
+            bytes,
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+}
+
+fn invalidate_doc_caches(data_dir: &std::path::Path, session_id: &str, doc_kind: &str) {
+    match doc_kind {
+        "inputs" => super::inputs::invalidate_sqlite_cache(data_dir, session_id),
+        "snapshot_inflight" => super::manager::invalidate_inflight_cache_for_session(session_id),
+        _ => {}
+    }
+}
+
 fn load_session_doc_in_conn(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -712,10 +738,12 @@ impl SqliteSessionStore {
         session_id: &str,
         snap: &SessionSnapshot,
     ) -> io::Result<()> {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let prepared = self.prepare_snapshot_blob(session_id, snap)?;
+        let blob_bytes = prepared.payload_blob.len() as u64;
         let sid = session_id.to_string();
         let ts = now_ms().max(0);
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id).write_immediate(move |tx| {
             let updated = tx
                 .execute(
                     "UPDATE session_heads
@@ -750,10 +778,20 @@ impl SqliteSessionStore {
             )
             .map_err(io_err)?;
             Ok(())
-        })
+        });
+        if let Some(start) = trace_start {
+            super::perf_trace::record_op(
+                "snapshot_write",
+                Some(session_id),
+                if res.is_ok() { blob_bytes } else { 0 },
+                start.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        res
     }
 
     pub fn load_context_snapshot(&self, session_id: &str) -> io::Result<Option<SessionSnapshot>> {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
             conn.query_row(
                 "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
@@ -764,11 +802,28 @@ impl SqliteSessionStore {
             .map_err(io_err)
         })?;
         let Some(blob) = blob else {
+            if let Some(start) = trace_start {
+                super::perf_trace::record_op(
+                    "snapshot_read",
+                    Some(session_id),
+                    0,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
             return Ok(None);
         };
+        let blob_bytes = blob.len() as u64;
         let json = decompress_zstd_bytes(&blob)?;
         let mut snap: SessionSnapshot = serde_json::from_slice(&json).map_err(io_err)?;
         self.blobs.hydrate_messages_images(&mut snap.messages);
+        if let Some(start) = trace_start {
+            super::perf_trace::record_op(
+                "snapshot_read",
+                Some(session_id),
+                blob_bytes,
+                start.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         Ok(Some(snap))
     }
 
@@ -780,12 +835,13 @@ impl SqliteSessionStore {
         doc_kind: &str,
         bytes: &[u8],
     ) -> io::Result<()> {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let sid = session_id.to_string();
         let kind = doc_kind.to_string();
         let blob = compress_zstd_bytes(bytes);
         let raw_len = bytes.len() as i64;
         let ts = now_ms().max(0);
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id).write_immediate(move |tx| {
             tx.execute(
                 "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
                 params![sid, kind],
@@ -802,7 +858,18 @@ impl SqliteSessionStore {
             )
             .map_err(io_err)?;
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            invalidate_doc_caches(self.engine.data_dir(), session_id, doc_kind);
+        }
+        record_doc_trace(
+            "doc_write",
+            doc_kind,
+            session_id,
+            if res.is_ok() { bytes.len() as u64 } else { 0 },
+            trace_start,
+        );
+        res
     }
 
     pub fn load_session_doc(
@@ -864,7 +931,8 @@ impl SqliteSessionStore {
         session_id: &str,
         doc_kind: &str,
     ) -> io::Result<Option<(u64, u64)>> {
-        self.engine.shard(session_id).with_reader(|conn| {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+        let res = self.engine.shard(session_id).with_reader(|conn| {
             conn.query_row(
                 "SELECT raw_len, updated_at_ms FROM session_docs
                  WHERE session_id = ?1 AND doc_kind = ?2",
@@ -878,13 +946,16 @@ impl SqliteSessionStore {
             )
             .optional()
             .map_err(io_err)
-        })
+        });
+        record_doc_trace("doc_stat", doc_kind, session_id, 0, trace_start);
+        res
     }
 
     pub fn delete_session_doc(&self, session_id: &str, doc_kind: &str) -> io::Result<()> {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let sid = session_id.to_string();
         let kind = doc_kind.to_string();
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id).write_immediate(move |tx| {
             tx.execute(
                 "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
                 params![sid, kind],
@@ -896,7 +967,12 @@ impl SqliteSessionStore {
             )
             .map_err(io_err)?;
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            invalidate_doc_caches(self.engine.data_dir(), session_id, doc_kind);
+        }
+        record_doc_trace("doc_delete", doc_kind, session_id, 0, trace_start);
+        res
     }
 
     /// Atomically read-modify-write a `session_docs` entry inside a single `BEGIN IMMEDIATE`
@@ -911,15 +987,21 @@ impl SqliteSessionStore {
         T: Send + 'static,
         F: FnOnce(Option<Vec<u8>>) -> io::Result<(SessionDocMutation, T)> + Send + 'static,
     {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let sid = session_id.to_string();
         let kind = doc_kind.to_string();
         let ts = now_ms().max(0);
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        let mutated = Arc::new(AtomicBool::new(false));
+        let written_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mutated_w = Arc::clone(&mutated);
+        let written_w = Arc::clone(&written_bytes);
+        let res = self.engine.shard(session_id).write_immediate(move |tx| {
             let decoded = load_session_doc_in_conn(tx, &sid, &kind)?;
             let (mutation, value) = f(decoded)?;
             match mutation {
                 SessionDocMutation::Keep => {}
                 SessionDocMutation::Set(bytes) => {
+                    let raw_len = bytes.len();
                     let blob = compress_zstd_bytes(&bytes);
                     tx.execute(
                         "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
@@ -934,9 +1016,11 @@ impl SqliteSessionStore {
                              payload_blob = excluded.payload_blob,
                              raw_len = excluded.raw_len,
                              updated_at_ms = excluded.updated_at_ms",
-                        params![sid, kind, blob, bytes.len() as i64, ts],
+                        params![sid, kind, blob, raw_len as i64, ts],
                     )
                     .map_err(io_err)?;
+                    mutated_w.store(true, Ordering::Release);
+                    written_w.store(raw_len as u64, Ordering::Relaxed);
                 }
                 SessionDocMutation::Delete => {
                     tx.execute(
@@ -949,10 +1033,26 @@ impl SqliteSessionStore {
                         params![sid, kind],
                     )
                     .map_err(io_err)?;
+                    mutated_w.store(true, Ordering::Release);
                 }
             }
             Ok(value)
-        })
+        });
+        if res.is_ok() && mutated.load(Ordering::Acquire) {
+            invalidate_doc_caches(self.engine.data_dir(), session_id, doc_kind);
+        }
+        record_doc_trace(
+            "doc_update",
+            doc_kind,
+            session_id,
+            if res.is_ok() {
+                written_bytes.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            trace_start,
+        );
+        res
     }
 
     /// Atomically append bytes to a session document using `session_doc_chunks` in O(len(append)).
@@ -965,11 +1065,13 @@ impl SqliteSessionStore {
         append: &[u8],
         max_bytes: usize,
     ) -> io::Result<()> {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
         let sid = session_id.to_string();
         let kind = doc_kind.to_string();
         let extra = append.to_vec();
+        let extra_len = extra.len() as u64;
         let ts = now_ms().max(0);
-        self.engine.shard(session_id).write_immediate(move |tx| {
+        let res = self.engine.shard(session_id).write_immediate(move |tx| {
             let existing: Option<(Vec<u8>, i64)> = tx
                 .query_row(
                     "SELECT payload_blob, raw_len FROM session_docs
@@ -1109,7 +1211,18 @@ impl SqliteSessionStore {
                 }
             }
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            invalidate_doc_caches(self.engine.data_dir(), session_id, doc_kind);
+        }
+        record_doc_trace(
+            "doc_append",
+            doc_kind,
+            session_id,
+            if res.is_ok() { extra_len } else { 0 },
+            trace_start,
+        );
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1747,6 +1860,8 @@ impl SqliteSessionStore {
                 .map_err(io_err)?;
             Ok(())
         })?;
+        super::inputs::invalidate_sqlite_cache(self.engine.data_dir(), session_id);
+        super::manager::invalidate_inflight_cache_for_session(session_id);
         let sid_cat = session_id.to_string();
         let ts = now_ms().max(0);
         self.engine.catalog.write_immediate(move |tx| {

@@ -223,6 +223,89 @@ pub fn global_root() -> PathBuf {
 }
 
 #[cfg(feature = "codeintel")]
+const INPUTS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(feature = "codeintel")]
+const INPUTS_CACHE_MAX_ENTRIES: usize = 64;
+#[cfg(feature = "codeintel")]
+const INPUTS_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(feature = "codeintel")]
+struct CachedInputs {
+    rows: Vec<SessionInput>,
+    approx_bytes: usize,
+    cached_at: std::time::Instant,
+}
+
+#[cfg(feature = "codeintel")]
+struct InputsCacheState {
+    entries: HashMap<(PathBuf, String), CachedInputs>,
+    total_bytes: usize,
+}
+
+#[cfg(feature = "codeintel")]
+fn inputs_cache_epoch() -> &'static std::sync::atomic::AtomicU64 {
+    static EPOCH: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+    EPOCH.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+}
+
+#[cfg(feature = "codeintel")]
+fn inputs_cache() -> &'static Mutex<InputsCacheState> {
+    static CACHE: OnceLock<Mutex<InputsCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(InputsCacheState {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+#[cfg(feature = "codeintel")]
+pub(crate) fn invalidate_sqlite_cache(data_dir: &Path, session_id: &str) {
+    inputs_cache_epoch().fetch_add(1, std::sync::atomic::Ordering::Release);
+    let mut state = inputs_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (data_dir.to_path_buf(), session_id.to_string());
+    if let Some(removed) = state.entries.remove(&key) {
+        state.total_bytes = state.total_bytes.saturating_sub(removed.approx_bytes);
+    }
+}
+
+#[cfg(feature = "codeintel")]
+fn store_inputs_cache(
+    data_dir: &Path,
+    session_id: &str,
+    rows: Vec<SessionInput>,
+    approx_bytes: usize,
+) {
+    if approx_bytes > INPUTS_CACHE_MAX_BYTES {
+        return;
+    }
+    let mut state = inputs_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (data_dir.to_path_buf(), session_id.to_string());
+    if let Some(old) = state.entries.remove(&key) {
+        state.total_bytes = state.total_bytes.saturating_sub(old.approx_bytes);
+    }
+    if state.entries.len() >= INPUTS_CACHE_MAX_ENTRIES
+        || state.total_bytes.saturating_add(approx_bytes) > INPUTS_CACHE_MAX_BYTES
+    {
+        state.entries.clear();
+        state.total_bytes = 0;
+    }
+    state.total_bytes = state.total_bytes.saturating_add(approx_bytes);
+    state.entries.insert(
+        key,
+        CachedInputs {
+            rows,
+            approx_bytes,
+            cached_at: std::time::Instant::now(),
+        },
+    );
+}
+
+#[cfg(feature = "codeintel")]
 fn sqlite_data_dir_for_inputs_root(root: &Path) -> Option<PathBuf> {
     if root.file_name()?.to_str()? != "session-inputs" {
         return None;
@@ -387,15 +470,45 @@ pub fn list(root: &Path, session_id: &str) -> Vec<SessionInput> {
     }
     #[cfg(feature = "codeintel")]
     if let Some(data_dir) = sqlite_data_dir_for_inputs_root(root) {
+        let key = (data_dir.clone(), session_id.to_string());
+        let now = std::time::Instant::now();
+        if let Some(cached) = inputs_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .get(&key)
+        {
+            if now.duration_since(cached.cached_at) < INPUTS_CACHE_TTL {
+                return cached.rows.clone();
+            }
+        }
+        let epoch = inputs_cache_epoch().load(std::sync::atomic::Ordering::Acquire);
         let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) else {
             return Vec::new();
         };
-        let Ok(Some(bytes)) = store.load_session_doc(session_id, "inputs") else {
-            return Vec::new();
+        let (rows, approx_bytes) = match store.load_session_doc(session_id, "inputs") {
+            Ok(Some(bytes)) => {
+                let len = bytes.len();
+                let (mut rows, _) = parse_raw_input_rows(&bytes);
+                for row in &mut rows {
+                    hydrate_input_from_disk(root, row);
+                }
+                let approx = len.max(
+                    rows.iter()
+                        .map(|r| {
+                            r.text.len()
+                                + r.images.iter().map(|img| img.data.len()).sum::<usize>()
+                                + 128
+                        })
+                        .sum(),
+                );
+                (rows, approx)
+            }
+            Ok(None) => (Vec::new(), 0),
+            Err(_) => return Vec::new(),
         };
-        let (mut rows, _) = parse_raw_input_rows(&bytes);
-        for row in &mut rows {
-            hydrate_input_from_disk(root, row);
+        if inputs_cache_epoch().load(std::sync::atomic::Ordering::Acquire) == epoch {
+            store_inputs_cache(&data_dir, session_id, rows.clone(), approx_bytes);
         }
         return rows;
     }

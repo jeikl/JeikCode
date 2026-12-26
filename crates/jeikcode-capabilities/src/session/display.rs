@@ -1935,25 +1935,44 @@ impl SessionManager {
         #[cfg(feature = "codeintel")]
         if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(self.root()) {
             let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir).ok()?;
-            let buf = store.load_session_doc(id, "display_log").ok()??;
-            let decoded = String::from_utf8_lossy(&buf);
-            for line in decoded.lines().rev() {
-                let Ok(record) = serde_json::from_str::<DisplayRecord>(line) else {
-                    continue;
-                };
-                if record.synthetic
-                    || record.internal_origin.as_deref() == Some("turn_diagnostic")
-                    || record.internal_origin.as_deref() == Some("verify_cadence")
-                {
-                    continue;
-                }
-                if record.role.eq_ignore_ascii_case("user")
-                    || record.role.eq_ignore_ascii_case("assistant")
-                {
-                    return record.id;
-                }
+            let (len, _) = store.stat_session_doc(id, "display_log").ok()??;
+            if len == 0 {
+                return None;
             }
-            return None;
+            // 与旧文件分支一致，按 64 KiB → 512 KiB → 4 MiB → 全量逐步扩大尾部窗口，
+            // 避免每回合仅为读取最后一条锚点而全量解码整个 display_log。
+            let mut window: u64 = 64 * 1024;
+            loop {
+                let start = len.saturating_sub(window);
+                let buf = store
+                    .load_session_doc_from_offset(id, "display_log", start)
+                    .ok()??;
+                let decoded = String::from_utf8_lossy(&buf);
+                let mut lines: Vec<&str> = decoded.lines().collect();
+                if start > 0 && !lines.is_empty() {
+                    lines.remove(0);
+                }
+                for line in lines.iter().rev() {
+                    let Ok(record) = serde_json::from_str::<DisplayRecord>(line) else {
+                        continue;
+                    };
+                    if record.synthetic
+                        || record.internal_origin.as_deref() == Some("turn_diagnostic")
+                        || record.internal_origin.as_deref() == Some("verify_cadence")
+                    {
+                        continue;
+                    }
+                    if record.role.eq_ignore_ascii_case("user")
+                        || record.role.eq_ignore_ascii_case("assistant")
+                    {
+                        return record.id;
+                    }
+                }
+                if start == 0 {
+                    return None;
+                }
+                window = (window.saturating_mul(8)).min(len);
+            }
         }
         let path = self.display_path(id).ok()?;
         let mut file = std::fs::File::open(&path).ok()?;

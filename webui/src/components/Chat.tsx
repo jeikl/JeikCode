@@ -4643,7 +4643,13 @@ export function Chat({
     // 而是工具每次执行同步提交的实时真值。
     if (effectiveProjectHash) {
       const todoEpochAtPull = todoLiveEpoch(loadId);
-      pullSession({ projectHash: effectiveProjectHash, sessionId: loadId, mode: 'snapshot', limit: HISTORY_PAGE }).then((detail) => {
+      pullSession({
+        projectHash: effectiveProjectHash,
+        sessionId: loadId,
+        mode: 'snapshot',
+        limit: HISTORY_PAGE,
+        signal: watchAbort.signal,
+      }).then((detail) => {
         if (
           activeIdRef.current === loadId &&
           sessionGenerationRef.current === loadGeneration &&
@@ -7136,14 +7142,22 @@ export function Chat({
       }
     }
     const todoEpochAtLoad = todoLiveEpoch(loadId);
+    const loadAbort = typeof AbortController === 'function' ? new AbortController() : null;
     Promise.allSettled([
-      pullSession({ projectHash, sessionId: loadId, mode: 'snapshot', limit: HISTORY_PAGE }),
+      pullSession({
+        projectHash,
+        sessionId: loadId,
+        mode: 'snapshot',
+        limit: HISTORY_PAGE,
+        signal: loadAbort?.signal,
+      }),
       getActiveChatSessions(),
       getChatRuntime(loadId),
     ])
       .then(([sessionResult, activeResult, runtimeResult]) => {
         // Generation also covers A -> B -> A; id equality alone is insufficient.
         if (
+          loadAbort?.signal.aborted ||
           activeIdRef.current !== loadId ||
           sessionGenerationRef.current !== loadGeneration
         ) return;
@@ -7615,6 +7629,9 @@ export function Chat({
           startIdleWatch(projectHash, loadId, loadGeneration, { replayIfLive: true });
         }
       });
+    return () => {
+      loadAbort?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, activeSession?.project_hash]);
 
