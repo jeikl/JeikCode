@@ -24,6 +24,13 @@ use super::sqlite_engine::ShardedSqliteEngine;
 
 const MAX_FTS_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
+struct PreparedSnapshotBlob {
+    cache_epoch: i64,
+    turn_counter: i64,
+    request_counter: i64,
+    payload_blob: Vec<u8>,
+}
+
 /// Outcome returned by [`SqliteSessionStore::update_session_doc_atomic`].
 #[derive(Clone, Debug)]
 pub enum SessionDocMutation {
@@ -562,7 +569,7 @@ impl SqliteSessionStore {
         &self,
         session_id: &str,
         snap: &SessionSnapshot,
-    ) -> io::Result<(i64, Vec<u8>)> {
+    ) -> io::Result<PreparedSnapshotBlob> {
         let dehydrated = self.blobs.dehydrate_messages_images(&snap.messages);
         let slice = dehydrated.as_ref();
         self.blobs
@@ -574,7 +581,12 @@ impl SqliteSessionStore {
         } else {
             serde_json::to_vec(snap).map_err(io_err)?
         };
-        Ok((snap.cache_epoch as i64, compress_zstd_bytes(&payload_json)))
+        Ok(PreparedSnapshotBlob {
+            cache_epoch: snap.cache_epoch as i64,
+            turn_counter: snap.turn_counter as i64,
+            request_counter: snap.request_counter as i64,
+            payload_blob: compress_zstd_bytes(&payload_json),
+        })
     }
 
     pub fn save_context_snapshot(
@@ -582,20 +594,28 @@ impl SqliteSessionStore {
         session_id: &str,
         snap: &SessionSnapshot,
     ) -> io::Result<()> {
-        let (epoch, payload_blob) = self.prepare_snapshot_blob(session_id, snap)?;
+        let prepared = self.prepare_snapshot_blob(session_id, snap)?;
         let sid = session_id.to_string();
         let ts = now_ms().max(0);
         self.engine.shard(session_id).write_immediate(move |tx| {
-            let has_head = tx
-                .query_row(
-                    "SELECT 1 FROM session_heads WHERE id = ?1",
-                    params![sid],
-                    |_| Ok(()),
+            let updated = tx
+                .execute(
+                    "UPDATE session_heads
+                     SET cache_epoch = ?2,
+                         turn_counter = ?3,
+                         request_counter = ?4,
+                         updated_at_ms = ?5
+                     WHERE id = ?1",
+                    params![
+                        sid,
+                        prepared.cache_epoch,
+                        prepared.turn_counter,
+                        prepared.request_counter,
+                        ts,
+                    ],
                 )
-                .optional()
-                .map_err(io_err)?
-                .is_some();
-            if !has_head {
+                .map_err(io_err)?;
+            if updated == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("session head missing for snapshot save: {sid}"),
@@ -608,7 +628,7 @@ impl SqliteSessionStore {
                      cache_epoch = excluded.cache_epoch,
                      payload_blob = excluded.payload_blob,
                      updated_at_ms = excluded.updated_at_ms",
-                params![sid, epoch, payload_blob, ts],
+                params![sid, prepared.cache_epoch, prepared.payload_blob, ts],
             )
             .map_err(io_err)?;
             Ok(())
@@ -924,17 +944,30 @@ impl SqliteSessionStore {
         let ts = summary.updated_at_ms as i64;
         let json_owned = meta_json.to_string();
         self.engine.shards[shard_idx].write_immediate(move |tx| {
-            tx.execute(
-                "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
-                 VALUES (?1, ?2, 1, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET
-                     generation = MAX(session_heads.generation, excluded.generation),
-                     meta_json = excluded.meta_json,
-                     updated_at_ms = excluded.updated_at_ms",
-                params![sid, gen, json_owned, ts],
-            )
-            .map_err(io_err)?;
-            if let Some((epoch, payload_blob)) = snap_entry {
+            if let Some(ref prepared) = snap_entry {
+                tx.execute(
+                    "INSERT INTO session_heads (
+                         id, generation, next_seq, cache_epoch, turn_counter, request_counter,
+                         meta_json, updated_at_ms
+                     ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                         generation = MAX(session_heads.generation, excluded.generation),
+                         cache_epoch = excluded.cache_epoch,
+                         turn_counter = excluded.turn_counter,
+                         request_counter = excluded.request_counter,
+                         meta_json = excluded.meta_json,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        sid,
+                        gen,
+                        prepared.cache_epoch,
+                        prepared.turn_counter,
+                        prepared.request_counter,
+                        json_owned,
+                        ts,
+                    ],
+                )
+                .map_err(io_err)?;
                 tx.execute(
                     "INSERT INTO context_snapshots (
                          session_id, cache_epoch, payload_blob, updated_at_ms
@@ -943,7 +976,18 @@ impl SqliteSessionStore {
                          cache_epoch = excluded.cache_epoch,
                          payload_blob = excluded.payload_blob,
                          updated_at_ms = excluded.updated_at_ms",
-                    params![sid, epoch, payload_blob, ts],
+                    params![sid, prepared.cache_epoch, &prepared.payload_blob, ts],
+                )
+                .map_err(io_err)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO session_heads (id, generation, next_seq, meta_json, updated_at_ms)
+                     VALUES (?1, ?2, 1, ?3, ?4)
+                     ON CONFLICT(id) DO UPDATE SET
+                         generation = MAX(session_heads.generation, excluded.generation),
+                         meta_json = excluded.meta_json,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![sid, gen, json_owned, ts],
                 )
                 .map_err(io_err)?;
             }
@@ -1795,10 +1839,26 @@ mod tests {
 
                     let mut msg = Message::user("snap");
                     msg.images.push(ImageContent::new("image/png", &b64_c));
-                    st.save_context_snapshot(&sid, &SessionSnapshot::new(vec![msg]))
-                        .unwrap();
+                    let mut snap = SessionSnapshot::new(vec![msg]);
+                    snap.cache_epoch = 3;
+                    snap.turn_counter = 2;
+                    snap.request_counter = 9;
+                    st.save_context_snapshot(&sid, &snap).unwrap();
                     let loaded = st.load_context_snapshot(&sid).unwrap().unwrap();
                     assert_eq!(loaded.messages[0].images[0].data, b64_c);
+                    let head_counters: (i64, i64, i64) = st
+                        .engine
+                        .shard(&sid)
+                        .with_reader(|conn| {
+                            conn.query_row(
+                                "SELECT cache_epoch, turn_counter, request_counter FROM session_heads WHERE id = ?1",
+                                params![sid],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .map_err(io_err)
+                        })
+                        .unwrap();
+                    assert_eq!(head_counters, (3, 2, 9));
 
                     let page = st.read_timeline_page(&sid, None, 20).unwrap();
                     assert_eq!(page.len(), 6);

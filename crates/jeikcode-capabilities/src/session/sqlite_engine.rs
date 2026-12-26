@@ -29,7 +29,7 @@ use super::now_ms;
 /// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
 pub const DEFAULT_SHARD_COUNT: usize = 8;
 pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
-pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 4;
+pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 5;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 8_192;
@@ -397,7 +397,15 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
         tx.execute_batch("PRAGMA user_version = 4;")
             .map_err(io_err)?;
     }
-    tx.commit().map_err(io_err)
+    if version < 5 {
+        tx.execute_batch("PRAGMA user_version = 5;")
+            .map_err(io_err)?;
+    }
+    tx.commit().map_err(io_err)?;
+    if version > 0 {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    Ok(())
 }
 
 fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
@@ -697,7 +705,76 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
         tx.execute_batch("PRAGMA user_version = 4;")
             .map_err(io_err)?;
     }
-    tx.commit().map_err(io_err)
+    if version < 5 {
+        #[derive(serde::Deserialize)]
+        struct SnapshotCounters {
+            #[serde(default)]
+            cache_epoch: u64,
+            #[serde(default)]
+            turn_counter: u64,
+            #[serde(default)]
+            request_counter: u64,
+        }
+        let snap_rows: Vec<(String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT session_id, cache_epoch FROM context_snapshots")
+                .map_err(io_err)?;
+            let out = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(io_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io_err)?;
+            out
+        };
+        for (sid, col_epoch) in snap_rows {
+            let blob: Vec<u8> = match tx.query_row(
+                "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
+                params![sid],
+                |row| row.get(0),
+            ) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let (epoch, turn_counter, request_counter) =
+                match super::blob_store::decompress_zstd_bytes(&blob).and_then(|plain| {
+                    serde_json::from_slice::<SnapshotCounters>(&plain).map_err(io_err)
+                }) {
+                    Ok(c) => (
+                        c.cache_epoch as i64,
+                        c.turn_counter as i64,
+                        c.request_counter as i64,
+                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "jeikcode::sqlite_engine",
+                            session_id = %sid,
+                            %error,
+                            "failed to parse snapshot counters during v5 backfill; falling back to cache_epoch column"
+                        );
+                        (col_epoch, 0, 0)
+                    }
+                };
+            tx.execute(
+                "UPDATE session_heads
+                 SET cache_epoch = ?1,
+                     turn_counter = ?2,
+                     request_counter = ?3
+                 WHERE id = ?4",
+                params![epoch, turn_counter, request_counter, sid],
+            )
+            .map_err(io_err)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 5;")
+            .map_err(io_err)?;
+    }
+    tx.commit().map_err(io_err)?;
+    // Truncate large migration WALs right after commit instead of waiting for the next 500-page write burst.
+    if version > 0 {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    Ok(())
 }
 
 type WriteTask = Box<dyn FnOnce(&Transaction<'_>) -> io::Result<()> + Send + 'static>;
@@ -1517,7 +1594,7 @@ mod tests {
         let ver: u32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 4);
+        assert_eq!(ver, 5);
         let inputs_exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_inputs'",
@@ -1547,5 +1624,87 @@ mod tests {
             .unwrap();
         assert!(!snap_blob.starts_with(BLOB_ZSTD_MAGIC));
         assert_eq!(snap_blob, snap_plain);
+    }
+
+    #[test]
+    fn migrate_shard_v5_backfills_session_heads_counters_and_checkpoints_wal() {
+        use super::migrate_shard;
+        use rusqlite::{params, Connection};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sessions-00.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE session_heads (
+                 id TEXT PRIMARY KEY,
+                 generation INTEGER NOT NULL DEFAULT 1,
+                 next_seq INTEGER NOT NULL DEFAULT 1,
+                 cache_epoch INTEGER NOT NULL DEFAULT 0,
+                 turn_counter INTEGER NOT NULL DEFAULT 0,
+                 request_counter INTEGER NOT NULL DEFAULT 0,
+                 meta_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE context_snapshots (
+                 session_id TEXT PRIMARY KEY REFERENCES session_heads(id) ON DELETE CASCADE,
+                 cache_epoch INTEGER NOT NULL DEFAULT 0,
+                 payload_blob BLOB NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_heads (id, meta_json, updated_at_ms) VALUES ('s-ok', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_heads (id, meta_json, updated_at_ms) VALUES ('s-bad', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        let ok_json = br#"{"version":1,"cache_epoch":16,"turn_counter":54,"request_counter":921,"messages":[]}"#;
+        conn.execute(
+            "INSERT INTO context_snapshots (session_id, cache_epoch, payload_blob, updated_at_ms)
+             VALUES ('s-ok', 16, ?1, 10)",
+            params![ok_json.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO context_snapshots (session_id, cache_epoch, payload_blob, updated_at_ms)
+             VALUES ('s-bad', 7, X'7b626164', 10)",
+            [],
+        )
+        .unwrap();
+
+        migrate_shard(&mut conn).unwrap();
+
+        let ver: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+        let ok_head: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT cache_epoch, turn_counter, request_counter FROM session_heads WHERE id = 's-ok'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ok_head, (16, 54, 921));
+        let bad_head: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT cache_epoch, turn_counter, request_counter FROM session_heads WHERE id = 's-bad'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(bad_head, (7, 0, 0));
+
+        let wal_path = dir.path().join("sessions-00.db-wal");
+        if wal_path.exists() {
+            assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+        }
     }
 }
