@@ -18133,52 +18133,33 @@ export function Chat({
   });
 
   // 按轮次一次性缓存复制正文映射与最后助手位置索引（O(N) 一次扫描），避免流式分片或状态变化时重复全量拼接
+  const messageFullTextCacheRef = useRef(new WeakMap<Message, string>());
   const { turnLastTexts, turnAllTexts, lastInTurnSet, lastNonSystemIdx } = useMemo(() => {
     const lastTexts = new Map<number, string>();
     const allTexts = new Map<number, string>();
-
-    let start = -1;
-    let textParts: string[] = [];
-    let fallbackParts: string[] = [];
-    let lastToolName: string | null = null;
-    for (let i = 0; i < messages.length; i++) {
-      if (messages[i].role === 'assistant') {
-        if (start < 0) start = i;
-        for (const p of messages[i].parts) {
-          if (p.kind === 'text' && p.text.trim()) {
-            textParts.push(p.text);
-          } else if (p.kind === 'tool' && p.tool?.name) {
-            lastToolName = p.tool.name;
-          }
-        }
-        const raw = messageFullText(messages[i]);
-        if (raw) fallbackParts.push(raw);
-      } else if (messages[i].role === 'user' && !messages[i].systemEvent) {
-        if (start >= 0) {
-          const targetList = textParts.length > 0 ? textParts : fallbackParts;
-          let lastText = targetList.length > 0 ? targetList[targetList.length - 1] : '';
-          if (targetList.length >= 2 && lastToolName && isTodoTool(lastToolName)) {
-            const post = targetList[targetList.length - 1];
-            const pre = targetList[targetList.length - 2];
-            const isAsymmetric =
-              pre.trim().length > post.trim().length &&
-              (pre.trim().length >= 150 || pre.trim().length >= post.trim().length * 2);
-            if (isAsymmetric) lastText = pre;
-          }
-          const allText = targetList.join('\n\n');
-          for (let j = start; j < i; j++) {
-            lastTexts.set(j, lastText);
-            allTexts.set(j, allText);
-          }
-          start = -1;
-          textParts = [];
-          fallbackParts = [];
-          lastToolName = null;
-        }
+    const fullTextCache = messageFullTextCacheRef.current;
+    const getCachedFullText = (m: Message): string => {
+      let cached = fullTextCache.get(m);
+      if (cached === undefined) {
+        cached = messageFullText(m);
+        fullTextCache.set(m, cached);
       }
-    }
-    if (start >= 0) {
-      const targetList = textParts.length > 0 ? textParts : fallbackParts;
+      return cached;
+    };
+
+    const flushTurn = (
+      from: number,
+      to: number,
+      textParts: string[],
+      turnMsgs: Message[],
+      lastToolName: string | null,
+    ) => {
+      // 只有整轮完全没有正文 text 时才回退到 messageFullText（且按不可变 Message 对象 WeakMap 缓存），
+      // 避免每个流式字符都对所有历史工具调用做双遍 JSON.parse/stringify 导致主线程卡死。
+      const targetList =
+        textParts.length > 0
+          ? textParts
+          : turnMsgs.map(getCachedFullText).filter(Boolean);
       let lastText = targetList.length > 0 ? targetList[targetList.length - 1] : '';
       if (targetList.length >= 2 && lastToolName && isTodoTool(lastToolName)) {
         const post = targetList[targetList.length - 1];
@@ -18189,10 +18170,39 @@ export function Chat({
         if (isAsymmetric) lastText = pre;
       }
       const allText = targetList.join('\n\n');
-      for (let j = start; j < messages.length; j++) {
+      for (let j = from; j < to; j++) {
         lastTexts.set(j, lastText);
         allTexts.set(j, allText);
       }
+    };
+
+    let start = -1;
+    let textParts: string[] = [];
+    let turnMsgs: Message[] = [];
+    let lastToolName: string | null = null;
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i].role === 'assistant') {
+        if (start < 0) start = i;
+        turnMsgs.push(messages[i]);
+        for (const p of messages[i].parts) {
+          if (p.kind === 'text' && p.text.trim()) {
+            textParts.push(p.text);
+          } else if (p.kind === 'tool' && p.tool?.name) {
+            lastToolName = p.tool.name;
+          }
+        }
+      } else if (messages[i].role === 'user' && !messages[i].systemEvent) {
+        if (start >= 0) {
+          flushTurn(start, i, textParts, turnMsgs, lastToolName);
+          start = -1;
+          textParts = [];
+          turnMsgs = [];
+          lastToolName = null;
+        }
+      }
+    }
+    if (start >= 0) {
+      flushTurn(start, messages.length, textParts, turnMsgs, lastToolName);
     }
 
     const { lastInTurnSet: lastInTurn, lastNonSystemIdx } = collectTurnAssistantEnds(messages);

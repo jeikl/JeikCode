@@ -37,6 +37,7 @@ import {
   type ProcessGroupBlock,
   type ProcessGroupSummary,
   type ProcessItem,
+  type TurnAssistantBlock,
   type WaitGroupBlock,
 } from '../../lib/processDisplay';
 import { resolveInlineStatusMode } from '../../lib/compactionPhase';
@@ -607,17 +608,145 @@ function computeLiveToolDiffStats(tool: ToolRow) {
 
 const PROCESS_BODY_BOTTOM_SLACK = 48;
 
+function processItemEqual(a: ProcessItem, b: ProcessItem): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key || a.origIdx !== b.origIdx) return false;
+  if (a.kind === 'tool' && b.kind === 'tool') return a.tool === b.tool;
+  if (a.kind === 'reasoning' && b.kind === 'reasoning') return a.text === b.text;
+  if (a.kind === 'rate_limited' && b.kind === 'rate_limited') return a.text === b.text;
+  if (a.kind === 'notice' && b.kind === 'notice') return a.part === b.part;
+  if (a.kind === 'model_switch' && b.kind === 'model_switch') {
+    return a.model === b.model && a.effort === b.effort;
+  }
+  return false;
+}
+
+function processGroupEqual(a: ProcessGroupBlock, b: ProcessGroupBlock): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.hasSearchHit !== b.hasSearchHit ||
+    a.items.length !== b.items.length ||
+    a.summary.runningCount !== b.summary.runningCount ||
+    a.summary.errorCount !== b.summary.errorCount ||
+    a.summary.toolCount !== b.summary.toolCount
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i++) {
+    if (!processItemEqual(a.items[i], b.items[i])) return false;
+  }
+  return true;
+}
+
+function turnBlockEqual(a: TurnAssistantBlock, b: TurnAssistantBlock): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key) return false;
+  if (a.kind === 'process_group' && b.kind === 'process_group') return processGroupEqual(a, b);
+  if (a.kind === 'reply' && b.kind === 'reply') return a.text === b.text && a.origIdx === b.origIdx;
+  if (a.kind === 'notice' && b.kind === 'notice') return a.part === b.part && a.origIdx === b.origIdx;
+  if (a.kind === 'rate_limited' && b.kind === 'rate_limited') {
+    return a.text === b.text && a.origIdx === b.origIdx;
+  }
+  if (a.kind === 'model_switch' && b.kind === 'model_switch') {
+    return a.model === b.model && a.effort === b.effort && a.origIdx === b.origIdx;
+  }
+  return false;
+}
+
+function turnSegmentEqual(a: AssistantTurnSegment, b: AssistantTurnSegment): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.isLive !== b.isLive ||
+    a.hasEmptyLivePlaceholder !== b.hasEmptyLivePlaceholder ||
+    a.hasSearchHitInProcess !== b.hasSearchHitInProcess ||
+    a.trailingTodos !== b.trailingTodos ||
+    a.footerEntry.origIdx !== b.footerEntry.origIdx ||
+    a.footerEntry.msg !== b.footerEntry.msg ||
+    a.blocks.length !== b.blocks.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.blocks.length; i++) {
+    if (!turnBlockEqual(a.blocks[i], b.blocks[i])) return false;
+  }
+  return true;
+}
+
+interface ProcessGroupCardProps {
+  group: ProcessGroupBlock;
+  sessionId?: string;
+  search: string;
+  registerRef: (origIdx: number, el: HTMLElement | null) => void;
+}
+
+interface TurnKeyDetailsViewProps {
+  segment: AssistantTurnSegment;
+  isLastVisibleTurn: boolean;
+  isLastInTurn: boolean;
+  busy: boolean;
+  timeLabel?: string;
+  timeFull?: string;
+  liveAnchorMs?: number;
+  livePausedAtMs?: number | null;
+  livePausedOffsetMs?: number;
+  turnTotalMs?: number;
+  turnLastText: string;
+  turnAllText: string;
+  isCompacting?: boolean;
+  isSleeping?: boolean;
+  search: string;
+  sessionId?: string;
+  onRegisterMatchRef: (origIdx: number, el: HTMLElement | null) => void;
+  onRegenerate?: () => void;
+  onFork?: (anchorEl: HTMLElement) => void;
+  onDelete?: () => void;
+  cwd?: string;
+}
+
+function processGroupPropsEqual(prev: ProcessGroupCardProps, next: ProcessGroupCardProps): boolean {
+  return (
+    prev.sessionId === next.sessionId &&
+    prev.search === next.search &&
+    processGroupEqual(prev.group, next.group)
+  );
+}
+
+function turnKeyDetailsPropsEqual(
+  prev: TurnKeyDetailsViewProps,
+  next: TurnKeyDetailsViewProps,
+): boolean {
+  return (
+    prev.isLastVisibleTurn === next.isLastVisibleTurn &&
+    prev.isLastInTurn === next.isLastInTurn &&
+    prev.busy === next.busy &&
+    prev.timeLabel === next.timeLabel &&
+    prev.timeFull === next.timeFull &&
+    prev.liveAnchorMs === next.liveAnchorMs &&
+    prev.livePausedAtMs === next.livePausedAtMs &&
+    prev.livePausedOffsetMs === next.livePausedOffsetMs &&
+    prev.turnTotalMs === next.turnTotalMs &&
+    prev.turnLastText === next.turnLastText &&
+    prev.turnAllText === next.turnAllText &&
+    prev.isCompacting === next.isCompacting &&
+    prev.isSleeping === next.isSleeping &&
+    prev.search === next.search &&
+    prev.sessionId === next.sessionId &&
+    prev.cwd === next.cwd &&
+    Boolean(prev.onRegenerate) === Boolean(next.onRegenerate) &&
+    Boolean(prev.onFork) === Boolean(next.onFork) &&
+    Boolean(prev.onDelete) === Boolean(next.onDelete) &&
+    turnSegmentEqual(prev.segment, next.segment)
+  );
+}
+
 export const ProcessGroupCard = memo(function ProcessGroupCard({
   group,
   sessionId,
   search,
   registerRef,
-}: {
-  group: ProcessGroupBlock;
-  sessionId?: string;
-  search: string;
-  registerRef: (origIdx: number, el: HTMLElement | null) => void;
-}) {
+}: ProcessGroupCardProps) {
   const { t, lang } = useSettings();
   const autoOpenTrigger = shouldAutoOpenProcessGroup(group);
   const [open, setOpen] = useState<boolean>(() => autoOpenTrigger);
@@ -870,7 +999,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
       )}
     </div>
   );
-});
+}, processGroupPropsEqual);
 
 /**
  * Renders one Turn segment of consecutive assistant messages in Key Details mode:
@@ -899,29 +1028,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   onFork,
   onDelete,
   cwd,
-}: {
-  segment: AssistantTurnSegment;
-  isLastVisibleTurn: boolean;
-  isLastInTurn: boolean;
-  busy: boolean;
-  timeLabel?: string;
-  timeFull?: string;
-  liveAnchorMs?: number;
-  livePausedAtMs?: number | null;
-  livePausedOffsetMs?: number;
-  turnTotalMs?: number;
-  turnLastText: string;
-  turnAllText: string;
-  isCompacting?: boolean;
-  isSleeping?: boolean;
-  search: string;
-  sessionId?: string;
-  onRegisterMatchRef: (origIdx: number, el: HTMLElement | null) => void;
-  onRegenerate?: () => void;
-  onFork?: (anchorEl: HTMLElement) => void;
-  onDelete?: () => void;
-  cwd?: string;
-}) {
+}: TurnKeyDetailsViewProps) {
   const { t } = useSettings();
   const { footerEntry } = segment;
   const streaming = segment.isLive && busy;
@@ -1071,4 +1178,4 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
       />
     </div>
   );
-});
+}, turnKeyDetailsPropsEqual);
