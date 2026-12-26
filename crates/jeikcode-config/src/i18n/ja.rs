@@ -5,6 +5,12 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "現在のセッションを共有しました（ブラウザとリアルタイム同期）".into(),
         Msg::SessionModelRequired => "モデルが設定されていません: 対話を開始する前に /model または /provider でモデルを設定してください。".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 既定設定の変更が検出されました（カスタムモデル、既定モデル選択、ティアは保護されます）:\n   MCP / skills 項目は既定で未選択です（通常はカスタム接続）。Space で選択すると上書きします。\n   対象ファイル/ディレクトリ（↑/↓ 移動、[Space] 選択/解除、[d] 差分表示、[a] 全選択、[Enter] 更新、[ESC] スキップ）:\n".into(),
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("元: {source} → 先（新規作成）: {target}").into(),
+            super::ConfigSyncChange::Modified => format!("元: {source} → 先（上書き）: {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("対象（削除/移行）: {target}").into(),
+        },
         Msg::ServerNoServices => "インストールされている JeikCode サービスはありません。".into(),
         Msg::WelcomeBannerLine1 => "JeikCode へようこそ — ターミナル AI コーディングアシスタント".into(),
         Msg::WelcomeBannerLine2 => "質問やタスクを入力して対話を開始できます。/ でコマンド一覧を表示します。".into(),
@@ -114,6 +120,10 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactNothingShort => "（圧縮不要 — 会話が短い）\n".into(),
         Msg::CompactStarting => "（LLM 要約で圧縮中...）\n".into(),
         Msg::CompactInterrupted => "（圧縮は中断されました — coding runtime が変更または停止）\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("対象モデルのコンテキストウィンドウ（{window}）は、システム指示・ツール定義・要約のオーバーヘッド（約 {overhead}）を収めるには小さすぎます。自動圧縮を一時停止しました。ウィンドウを拡大するか、より大きなモデルに切り替えるか、新しいセッションを開始してください。").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("前のモデルで圧縮を完了しました（{from_window} → {to_window}）").into(),
         Msg::CompactUnavailableDuringSync => "ライブ同期中は圧縮できません。/sync off を先に実行してください".into(),
         Msg::CompactUnavailableDuringResync => "ローカル runtime が最新の同期会話を復元するまで圧縮できません".into(),
         Msg::LocalRuntimeRestorePending => "ローカル runtime が同期会話を復元中です。しばらくお待ちください".into(),

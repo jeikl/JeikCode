@@ -21517,6 +21517,15 @@ fn publish_registry_runtime_event(
         _ => return,
     };
 
+    let is_observer = if runtime_id == ctx.foreground_runtime_id {
+        ctx.runtime.is_shared_observer()
+    } else {
+        ctx.bg_manager.is_shared_observer_for_runtime(runtime_id)
+    };
+    if is_observer {
+        return;
+    }
+
     let host = InProcessSessionHost::new();
     let session_id = if runtime_id == ctx.foreground_runtime_id {
         ctx.current_session.id.clone()

@@ -703,6 +703,23 @@ impl BgRuntimeManager {
             })
     }
 
+    /// 判定挂起的后台槽位是否为共享观察者（观察者只消费广播，禁止向 registry 回写事件形成回声）。
+    pub fn is_shared_observer_for_runtime(&self, runtime_id: RuntimeId) -> bool {
+        if self.foreground.runtime_id == runtime_id {
+            return self
+                .foreground
+                .endpoint
+                .as_ref()
+                .is_some_and(|ep| ep.native.is_shared_observer());
+        }
+        self.backgrounds
+            .slots
+            .iter()
+            .find(|slot| slot.runtime_id == runtime_id)
+            .and_then(|slot| slot.endpoint.as_ref())
+            .is_some_and(|ep| ep.native.is_shared_observer())
+    }
+
     pub fn session_id_for_runtime(&self, runtime_id: RuntimeId) -> Option<String> {
         if self.foreground.runtime_id == runtime_id {
             return Some(self.foreground.session.id.clone());

@@ -133,6 +133,7 @@ export function ForkSessionPopover({
   const popoverRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const pickerOpenRef = useRef(false);
+  const titleDirtyRef = useRef(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -152,6 +153,8 @@ export function ForkSessionPopover({
       } catch {
         /* ignore */
       }
+      // WebView2 / Chromium 下程序化 setSelectionRange 不保证横向滚动至末尾，显式滚到最右侧。
+      el.scrollLeft = el.scrollWidth;
     });
   };
 
@@ -205,15 +208,28 @@ export function ForkSessionPopover({
         pad,
         Math.min(vh - popH - pad, preferredTop),
       );
-      setCoords({ top, left });
+      setCoords((prev) =>
+        prev && prev.top === top && prev.left === left ? prev : { top, left },
+      );
+    };
+    let scrollRaf: number | null = null;
+    const onScroll = (e: Event) => {
+      // 忽略弹层内部滚动（输入框横向滚动、工作区下拉滚动），避免打断输入与无效重渲染。
+      if (e.target instanceof Node && popoverRef.current?.contains(e.target)) return;
+      if (scrollRaf !== null) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = null;
+        updatePos();
+      });
     };
     updatePos();
     window.addEventListener('resize', updatePos);
-    window.addEventListener('scroll', updatePos, true);
+    window.addEventListener('scroll', onScroll, true);
     window.addEventListener('jeikcode:zoom_change', updatePos);
     return () => {
+      if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
       window.removeEventListener('resize', updatePos);
-      window.removeEventListener('scroll', updatePos, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('jeikcode:zoom_change', updatePos);
     };
   }, [anchorEl, direction, isMobile]);
@@ -244,7 +260,10 @@ export function ForkSessionPopover({
 
   const handleWorkspaceChange = (nextCwd: string) => {
     setWorkingDir(stripExtendedPathPrefix(nextCwd));
-    setTitle(makeForkTitleWithSuffix(defaultTitle));
+    // 用户尚未手动修改标题时才随工作区刷新随机后缀，避免覆盖用户输入。
+    if (!titleDirtyRef.current) {
+      setTitle(makeForkTitleWithSuffix(defaultTitle));
+    }
     focusTitleEnd();
   };
 
@@ -328,7 +347,10 @@ export function ForkSessionPopover({
             disabled={submitting}
             placeholder={t('chat.forkTitlePlaceholder')}
             aria-label={t('chat.forkTitlePlaceholder')}
-            onInput={(e) => setTitle((e.target as HTMLInputElement).value)}
+            onInput={(e) => {
+              titleDirtyRef.current = true;
+              setTitle((e.target as HTMLInputElement).value);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !(e as unknown as { isComposing?: boolean }).isComposing) {
                 e.preventDefault();

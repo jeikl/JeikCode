@@ -33,6 +33,8 @@ interface ModelPerfState {
   turnActive: boolean;
   /** 本地已取消：忽略终态前迟到的半成品性能帧，直到新回合。 */
   cancelled: boolean;
+  /** 当前会话是否处于压缩阶段（压缩耗时绝不能计入模型首字延迟 TTFT）。 */
+  compacting: boolean;
   /** 每次输入事件递增（不含本地 ticker）；投递失败只回滚未被新帧推进的状态。 */
   inputRevision: number;
 }
@@ -300,6 +302,27 @@ export class ModelPerfStore {
     state.cancelled = false;
   }
 
+  /**
+   * 同步压缩阶段：进入压缩时暂停并清掉等待态 TTFT 计时，避免把压缩耗时算进模型首字延迟；
+   * 退出压缩后等待下一条 `model_request_started` 再从 0 开始计时。
+   */
+  setCompacting(sessionId: string | null | undefined, compacting: boolean): void {
+    if (!sessionId) return;
+    const state = this.states.get(sessionId) ?? (compacting ? this.ensureState(sessionId) : null);
+    if (!state) return;
+    if (state.compacting === compacting) return;
+    state.compacting = compacting;
+    if (compacting && state.snapshot.phase === 'waiting') {
+      state.startedAt = null;
+      state.waitingMs = null;
+      state.waitingStartedAtEpoch = null;
+      state.snapshot.ttftMs = null;
+      this.maybeStopTicker();
+      this.notify(sessionId, state);
+      this.persist(sessionId, state);
+    }
+  }
+
   /** 权威空基线（例如首轮取消、回溯到空会话）：清除旧性能值。 */
   clear(sessionId: string | null | undefined): void {
     if (!sessionId) return;
@@ -314,6 +337,7 @@ export class ModelPerfStore {
     state.waitingStartedAtEpoch = null;
     state.turnActive = false;
     state.cancelled = false;
+    state.compacting = false;
     this.maybeStopTicker();
     this.notify(sessionId, state);
     this.removePersisted(sessionId);
@@ -359,6 +383,7 @@ export class ModelPerfStore {
         waitingStartedAtEpoch: null,
         turnActive: false,
         cancelled: false,
+        compacting: false,
         inputRevision: 0,
       };
       // 仿照总耗时 turn clock：刷新后从本地持久化快照恢复 TTFT/TPS/等待起点，
@@ -413,6 +438,7 @@ export class ModelPerfStore {
       state.turnActive = true;
     }
     state.cancelled = false;
+    state.compacting = false;
     state.snapshot = {
       // 等待态立即置为 0 从零顺滑计时，避免首个 100ms 周期前先闪出 “—”。
       ttftMs: phase === 'waiting' ? 0 : null,
@@ -500,6 +526,7 @@ export class ModelPerfStore {
       if (measured) state.completed = measured;
     }
     state.cancelled = cancelled;
+    state.compacting = false;
     state.turnActive = false;
     state.fallback = null;
     state.startedAt = null;
@@ -568,7 +595,7 @@ export class ModelPerfStore {
   private tick = (): void => {
     const now = this.now();
     for (const [sessionId, state] of this.states) {
-      if (state.snapshot.phase === 'waiting' && state.startedAt != null) {
+      if (state.snapshot.phase === 'waiting' && !state.compacting && state.startedAt != null) {
         state.waitingMs = Math.max(0, now - state.startedAt);
         state.snapshot.ttftMs = state.waitingMs;
         this.notify(sessionId, state);
@@ -590,7 +617,9 @@ export class ModelPerfStore {
 
   private maybeStopTicker(): void {
     if (this.silent) return;
-    const active = [...this.states.values()].some((state) => state.snapshot.phase === 'waiting');
+    const active = [...this.states.values()].some(
+      (state) => state.snapshot.phase === 'waiting' && !state.compacting && state.startedAt != null,
+    );
     if (!active && this.ticker) {
       clearInterval(this.ticker);
       this.ticker = null;

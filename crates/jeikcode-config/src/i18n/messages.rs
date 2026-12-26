@@ -46,6 +46,11 @@ pub enum Msg<'a> {
         change: ConfigSyncChange,
         description: &'a str,
     },
+    ConfigSyncSourceTarget {
+        change: ConfigSyncChange,
+        source: &'a str,
+        target: &'a str,
+    },
     ConfigSyncUnchanged {
         skipped: bool,
     },
@@ -1378,6 +1383,14 @@ pub enum Msg<'a> {
     CompactNothingShort,
     CompactStarting,
     CompactInterrupted,
+    CompactWindowTooSmall {
+        window: &'a str,
+        overhead: &'a str,
+    },
+    CompactModelDownshiftNote {
+        from_window: &'a str,
+        to_window: &'a str,
+    },
     CompactUnavailableDuringSync,
     CompactUnavailableDuringResync,
     LocalRuntimeRestorePending,

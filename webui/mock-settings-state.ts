@@ -1268,6 +1268,8 @@ export class MockSettingsStore {
         {
           relative_path: 'prompts/System Rules.md',
           description: '系统执行规范 (prompts/System Rules.md)',
+          source_kind: 'builtin_asset' as const,
+          source_path: 'builtin://v7.5.6-beta.7/prompts/System Rules.md',
           target_path: '~/.jeikcode/prompts/System Rules.md',
           kind: 'modified' as const,
           selected: true,
@@ -1277,6 +1279,8 @@ export class MockSettingsStore {
         {
           relative_path: 'prompts/Command Execution.md',
           description: '命令执行纪律 (prompts/Command Execution.md)',
+          source_kind: 'builtin_asset' as const,
+          source_path: 'builtin://v7.5.6-beta.7/prompts/Command Execution.md',
           target_path: '~/.jeikcode/prompts/Command Execution.md',
           kind: 'new' as const,
           selected: true,
@@ -1286,6 +1290,8 @@ export class MockSettingsStore {
         {
           relative_path: 'prompts/init.yaml',
           description: '废弃/旧版本遗留项 (prompts/init.yaml)',
+          source_kind: 'local_obsolete' as const,
+          source_path: '~/.jeikcode/prompts/init.yaml',
           target_path: '~/.jeikcode/prompts/init.yaml',
           kind: 'obsolete' as const,
           selected: true,

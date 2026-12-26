@@ -531,6 +531,7 @@ export function App() {
   const [showOnboarding, setShowOnboarding] = useState(false);
   const onboardingHandledRef = useRef(false);
   const [configDiffs, setConfigDiffs] = useState<ConfigDiffItem[] | null>(null);
+  const [configDiffsVersion, setConfigDiffsVersion] = useState<string>('');
   // 通知中心：公告未读状态 / 弹窗开关 / 自动弹出一次性 claim 去重
   const [notificationState, setNotificationState] = useState<NotificationStateResponse | null>(null);
   const [notificationDialogOpen, setNotificationDialogOpen] = useState(false);
@@ -1161,6 +1162,7 @@ export function App() {
           if (cancelled) return;
           const hasUpgradeModal = Boolean(res.should_prompt && res.diffs.length > 0);
           if (hasUpgradeModal) {
+            setConfigDiffsVersion(res.current_version || '');
             setConfigDiffs(res.diffs);
           }
           if (res.bootstrapped || (!hasUpgradeModal && !onboardingDone())) {
@@ -2569,6 +2571,7 @@ export function App() {
         <LazyBoundary>
           <ConfigSyncModal
             diffs={configDiffs}
+            currentVersion={configDiffsVersion}
             onDone={(count) => {
               setConfigDiffs(null);
               // 选中大于 0 个文件才弹出成功提示；若选中 0 个文件点击确定直接静默完成，不跳提示

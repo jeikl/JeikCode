@@ -33,6 +33,8 @@ use super::{
 
 /// 摘要生成输出 Token 底线（避免极大窗口剩得太少截断必填章节）。
 pub(super) const MIN_SUMMARY_OUTPUT_TOKENS: u32 = 4_000;
+/// 摘要可用的最小有效输入预算底线（低于此值判定为预算无解，拒绝盲发压缩请求）。
+pub(super) const MIN_USABLE_SUMMARY_BUDGET_TOKENS: usize = 4_000;
 /// 单次摘要任务总预算的兜底默认值（真实值由系统配置 `compaction_summary_timeout_secs` 提供）。
 pub(super) const DEFAULT_SUMMARY_TOTAL_TIMEOUT_SECS: u64 = 600;
 /// Share of the configured total budget reserved for the first thinking attempt;
@@ -86,6 +88,16 @@ pub(super) enum SummarizeFailure {
     ProviderTransient {
         message: String,
     },
+    /// 网关返回 413 / 请求体字节过大（剥离旧工具输出与媒体后仍失败则升级为 Size 抑制）。
+    PayloadTooLarge {
+        message: String,
+    },
+    /// 目标窗口扣除系统提示词、安全余量与最小摘要输出后仍低于可用底线（数学无解，直接拒绝并粘性抑制）。
+    WindowBudgetInfeasible {
+        raw_ctx: u32,
+        base_overhead: usize,
+        usable_budget: usize,
+    },
     NoProvider,
 }
 
@@ -100,6 +112,17 @@ impl SummarizeFailure {
                 ("provider_suppressed", format!("{tier:?}: {message}"))
             }
             Self::ProviderTransient { message } => ("provider_transient", message.clone()),
+            Self::PayloadTooLarge { message } => ("payload_too_large", message.clone()),
+            Self::WindowBudgetInfeasible {
+                raw_ctx,
+                base_overhead,
+                usable_budget,
+            } => (
+                "window_budget_infeasible",
+                format!(
+                    "raw_ctx={raw_ctx} base_overhead={base_overhead} usable_budget={usable_budget}"
+                ),
+            ),
             Self::NoProvider => ("no_provider", String::new()),
         }
     }
@@ -777,6 +800,81 @@ pub(super) fn fit_summary_output_tokens(raw_ctx_window: u32, est_input_tokens: u
     }
 }
 
+/// 跨模型降窗时同时受「执行模型窗口」与「目标模型窗口」约束的摘要输出上限：
+/// 避免 1M 执行模型吐出 16K 摘要塞满 32K/64K 的小目标窗口。
+pub(super) fn fit_summary_output_tokens_for_target(
+    exec_raw_ctx: u32,
+    est_input_tokens: usize,
+    target_raw_ctx: u32,
+) -> u32 {
+    let exec_cap = fit_summary_output_tokens(exec_raw_ctx, est_input_tokens);
+    if target_raw_ctx == 0 {
+        return exec_cap;
+    }
+    let target_share =
+        (target_raw_ctx / 4).max(MIN_SUMMARY_OUTPUT_TOKENS.min(target_raw_ctx / 2).max(512));
+    exec_cap.min(MAX_SUMMARY_TOKENS).min(target_share)
+}
+
+/// 目标窗口摘要可行性评估结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WindowBudgetCheck {
+    pub(super) usable_summary_budget: usize,
+    pub(super) base_overhead: usize,
+    pub(super) raw_ctx: u32,
+}
+
+/// 检查给定原始窗口扣除系统提示词、工具开销/提示词包装、安全余量与最小摘要输出后，
+/// 是否仍有足够空间完成压缩（低于 `MIN_USABLE_SUMMARY_BUDGET_TOKENS` 返回 `Err((base_overhead, usable))`）。
+pub(super) fn check_summary_window_budget(
+    raw_ctx: u32,
+    tools: &[ToolDef],
+    prev_anchor: Option<&str>,
+    focus: Option<&str>,
+) -> Result<WindowBudgetCheck, (usize, usize)> {
+    let sys_est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize;
+    let wrapper_est =
+        Message::user(build_summary_prompt(prev_anchor, "", focus)).estimate_tokens() as usize;
+    let summary_overhead = sys_est.saturating_add(wrapper_est);
+    let tool_overhead = estimate_tool_defs_tokens(tools);
+    let base_overhead = summary_overhead.saturating_add(tool_overhead);
+    if raw_ctx == 0 {
+        return Ok(WindowBudgetCheck {
+            usable_summary_budget: MAX_SUMMARY_TOKENS as usize * 8,
+            base_overhead,
+            raw_ctx,
+        });
+    }
+    let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
+    let reserve_out = MIN_SUMMARY_OUTPUT_TOKENS as usize;
+    // 纯文本分块路径不含工具定义，但主对话回归新窗口时必须容纳 `tool_overhead + summary + margin`；
+    // 因此同时约束 `raw_ctx - reserve_out - margin - summary_overhead >= MIN_USABLE_SUMMARY_BUDGET_TOKENS`
+    // 且 `base_overhead + reserve_out + margin < raw_ctx`。
+    let summary_usable = (raw_ctx as usize)
+        .saturating_sub(reserve_out)
+        .saturating_sub(margin)
+        .saturating_sub(summary_overhead);
+    let target_headroom = (raw_ctx as usize)
+        .saturating_sub(reserve_out)
+        .saturating_sub(margin)
+        .saturating_sub(base_overhead);
+    if summary_usable < MIN_USABLE_SUMMARY_BUDGET_TOKENS
+        || target_headroom < (MIN_USABLE_SUMMARY_BUDGET_TOKENS / 2)
+    {
+        return Err((
+            base_overhead
+                .saturating_add(reserve_out)
+                .saturating_add(margin),
+            summary_usable.min(target_headroom),
+        ));
+    }
+    Ok(WindowBudgetCheck {
+        usable_summary_budget: summary_usable,
+        base_overhead,
+        raw_ctx,
+    })
+}
+
 /// 生成热/冷共用的结构化自然对话摘要末条指令（热态与冷态共用完全一致的规则与输出格式）。
 fn build_natural_aligned_instruction(
     previous_anchor: Option<&str>,
@@ -1405,9 +1503,13 @@ async fn run_off_thinking_retry(
     Ok((second_body, second.called_tool, total_usage))
 }
 
-/// 将 `ProviderError` 归类为抑制分级或瞬态失败。
+/// 将 `ProviderError` 归类为 413 载荷过大、抑制分级或瞬态失败。
 pub(super) fn classify_provider_failure(err: ProviderError) -> SummarizeFailure {
-    if let Some(tier) = err.classify_compaction_suppression() {
+    if err.is_payload_too_large() {
+        SummarizeFailure::PayloadTooLarge {
+            message: err.message,
+        }
+    } else if let Some(tier) = err.classify_compaction_suppression() {
         SummarizeFailure::ProviderSuppressed {
             tier,
             message: err.message,
@@ -1531,6 +1633,9 @@ pub(super) fn assemble_anchored_summary(
 }
 
 /// 统一执行主全量摘要（热/冷同构 + 禁止调用工具）、思考跑空重跑、与超窗草稿瘦身/分块递归兜底。
+///
+/// `target_raw_ctx` 表示摘要结果最终要住进的目标窗口（跨模型降窗时可小于执行模型 `pinned.context_window`）。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_unified_summary(
     provider: &dyn LlmProvider,
     pinned: Option<&PinnedProviderSnapshot>,
@@ -1539,6 +1644,7 @@ pub(super) async fn execute_unified_summary(
     focus: Option<&str>,
     giant_prefix: Option<&str>,
     pointer: Option<&str>,
+    target_raw_ctx: u32,
     cancel: Option<&CancellationToken>,
     telemetry: (Option<&std::path::Path>, Option<&str>),
 ) -> Result<SummarizeSuccess, SummarizeFailure> {
@@ -1554,6 +1660,45 @@ pub(super) async fn execute_unified_summary(
         .map(|p| p.context_window)
         .filter(|&w| w > 0)
         .unwrap_or(view.raw_ctx_window);
+    let effective_target_ctx = if target_raw_ctx > 0 {
+        target_raw_ctx
+    } else {
+        raw_ctx
+    };
+    let (prev_anchor_precheck, _) = sanitize_cold_natural_messages(span);
+    if raw_ctx > 0 {
+        if let Err((base_overhead, usable_budget)) =
+            check_summary_window_budget(raw_ctx, view.tools, prev_anchor_precheck.as_deref(), focus)
+        {
+            crate::compaction::compaction_precompute::emit_lifecycle_event(
+                telemetry.0,
+                telemetry.1,
+                "window_budget_infeasible",
+                "failed",
+                Some("summary"),
+                Some("budget_gate"),
+                None,
+                None,
+                Some(u64::from(view.used_tokens)),
+                Some(u64::from(raw_ctx)),
+                Some("window_budget_infeasible"),
+                Some(format!(
+                    "raw_ctx={raw_ctx} base_overhead={base_overhead} usable_budget={usable_budget}"
+                )),
+                Some(serde_json::json!({
+                    "raw_ctx": raw_ctx,
+                    "target_raw_ctx": effective_target_ctx,
+                    "base_overhead": base_overhead,
+                    "usable_budget": usable_budget,
+                })),
+            );
+            return Err(SummarizeFailure::WindowBudgetInfeasible {
+                raw_ctx,
+                base_overhead,
+                usable_budget,
+            });
+        }
+    }
     let cache_warm = is_cache_warm(view.messages, view.used_tokens, view.now_ms);
     let base_chat_opts = pinned
         .and_then(|p| p.chat_options.clone())
@@ -1594,7 +1739,11 @@ pub(super) async fn execute_unified_summary(
             full_msgs.push(Message::user(aligned_prompt));
             let full_opts = ChatOptions {
                 reasoning_effort: base_chat_opts.reasoning_effort.clone(),
-                max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
+                max_tokens: Some(fit_summary_output_tokens_for_target(
+                    raw_ctx,
+                    est_in,
+                    effective_target_ctx,
+                )),
                 temperature: base_chat_opts.temperature,
                 tool_choice: ToolChoice::None,
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
@@ -1616,6 +1765,85 @@ pub(super) async fn execute_unified_summary(
                         summary_ms: started.elapsed().as_millis() as u64,
                         nudged,
                     });
+                }
+                Err(SummarizeFailure::PayloadTooLarge { .. }) => {
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "payload_too_large_retry",
+                        "warning",
+                        Some("summary"),
+                        Some("full_prefix_stripped"),
+                        None,
+                        None,
+                        Some(u64::from(view.used_tokens)),
+                        Some(u64::from(raw_ctx)),
+                        Some("payload_too_large"),
+                        None,
+                        None,
+                    );
+                    // 413 字节过大：立即剥离旧工具输出与媒体附件转为纯文本转录重试一次。
+                    let stripped =
+                        shrink_natural_messages_for_pass(span, 2, (raw_ctx as usize).max(8_000));
+                    let transcript = render_transcript(&stripped);
+                    let wrapper_est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens()
+                        as usize
+                        + Message::user(build_summary_prompt(
+                            prev_anchor_precheck.as_deref(),
+                            "",
+                            focus,
+                        ))
+                        .estimate_tokens() as usize;
+                    let clipped = if raw_ctx > 0 {
+                        let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
+                        let avail = (raw_ctx as usize)
+                            .saturating_sub(MIN_SUMMARY_OUTPUT_TOKENS as usize)
+                            .saturating_sub(margin)
+                            .saturating_sub(wrapper_est);
+                        clip_transcript_to_token_budget(&transcript, avail)
+                    } else {
+                        transcript
+                    };
+                    let user_msg = Message::user(build_summary_prompt(
+                        prev_anchor_precheck.as_deref(),
+                        &clipped,
+                        focus,
+                    ));
+                    let est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
+                        + user_msg.estimate_tokens() as usize;
+                    let retry_opts = ChatOptions {
+                        reasoning_effort: Some(ReasoningEffort::Off),
+                        max_tokens: Some(fit_summary_output_tokens_for_target(
+                            raw_ctx,
+                            est,
+                            effective_target_ctx,
+                        )),
+                        temperature: None,
+                        tool_choice: ToolChoice::None,
+                        rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
+                        disable_cache_write: true,
+                    };
+                    match run_once_with_nudge(
+                        vec![Message::system(SUMMARY_SYSTEM_PROMPT), user_msg],
+                        Vec::new(),
+                        retry_opts,
+                    )
+                    .await
+                    {
+                        Ok((body, usage, nudged)) => {
+                            let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
+                            return Ok(SummarizeSuccess {
+                                anchor_summary: summary,
+                                raw_body: body,
+                                summary_mode: "payload_stripped_retry",
+                                cache_warm: false,
+                                usage,
+                                summary_ms: started.elapsed().as_millis() as u64,
+                                nudged,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Err(SummarizeFailure::ProviderSuppressed {
                     tier: CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema,
@@ -1708,7 +1936,11 @@ pub(super) async fn execute_unified_summary(
             }
             let opts = ChatOptions {
                 reasoning_effort: Some(ReasoningEffort::Off),
-                max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
+                max_tokens: Some(fit_summary_output_tokens_for_target(
+                    raw_ctx,
+                    est_in,
+                    effective_target_ctx,
+                )),
                 temperature: None,
                 tool_choice: ToolChoice::None,
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
@@ -1770,6 +2002,24 @@ pub(super) async fn execute_unified_summary(
                     );
                     continue;
                 }
+                Err(SummarizeFailure::PayloadTooLarge { .. }) => {
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "payload_too_large_retry",
+                        "warning",
+                        Some("summary"),
+                        Some("shrink_ladder_to_chunk"),
+                        None,
+                        None,
+                        Some(u64::from(view.used_tokens)),
+                        Some(u64::from(raw_ctx)),
+                        Some("payload_too_large"),
+                        Some(format!("pass_idx={pass_idx} ratio={ratio}")),
+                        None,
+                    );
+                    break;
+                }
                 // 若 `pass_tools` 已为空且图片/思考均已剥离，继续缩小草稿无法消除 400 Schema 拒收，立即返回避免无效重试。
                 Err(e) => return Err(e),
             }
@@ -1787,6 +2037,7 @@ pub(super) async fn execute_unified_summary(
         giant_prefix,
         pointer,
         raw_ctx,
+        effective_target_ctx,
         chunk_target,
         cache_warm,
         base_chat_opts,
@@ -1922,6 +2173,7 @@ fn chunk_recursive_summarize<'a>(
     giant_prefix: Option<&'a str>,
     pointer: Option<&'a str>,
     raw_ctx: u32,
+    target_raw_ctx: u32,
     chunk_target: usize,
     cache_warm: bool,
     base_chat_opts: ChatOptions,
@@ -1937,23 +2189,93 @@ fn chunk_recursive_summarize<'a>(
         if natural_span.is_empty() {
             return Err(SummarizeFailure::Degenerate);
         }
-        // 按完整轮次 / 安全步骤边界 / 半切划分块。
-        let chunks = partition_into_chunks(natural_span, chunk_target);
+        // 按有效窗口与提示词开销进一步收紧单块上限，防止任意单块越过 raw_ctx 触发整批失败。
+        let sys_est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize;
+        let base_prompt_overhead = sys_est.saturating_add(
+            Message::user(build_summary_prompt(prev_anchor, "", focus)).estimate_tokens() as usize,
+        );
+        let safe_chunk_budget = if raw_ctx > 0 {
+            let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
+            (raw_ctx as usize)
+                .saturating_sub(MIN_SUMMARY_OUTPUT_TOKENS as usize)
+                .saturating_sub(margin)
+                .saturating_sub(base_prompt_overhead)
+        } else {
+            chunk_target
+        };
+        let effective_chunk_target = if raw_ctx > 0 {
+            if safe_chunk_budget < MIN_USABLE_SUMMARY_BUDGET_TOKENS {
+                crate::compaction::compaction_precompute::emit_lifecycle_event(
+                    telemetry.0,
+                    telemetry.1,
+                    "window_budget_infeasible",
+                    "failed",
+                    Some("summary"),
+                    Some("chunk_recursive"),
+                    None,
+                    None,
+                    None,
+                    Some(u64::from(raw_ctx)),
+                    Some("window_budget_infeasible"),
+                    Some(format!(
+                        "raw_ctx={raw_ctx} base_overhead={base_prompt_overhead} usable_budget={safe_chunk_budget}"
+                    )),
+                    Some(serde_json::json!({
+                        "raw_ctx": raw_ctx,
+                        "target_raw_ctx": target_raw_ctx,
+                        "base_overhead": base_prompt_overhead,
+                        "usable_budget": safe_chunk_budget,
+                    })),
+                );
+                return Err(SummarizeFailure::WindowBudgetInfeasible {
+                    raw_ctx,
+                    base_overhead: base_prompt_overhead,
+                    usable_budget: safe_chunk_budget,
+                });
+            }
+            chunk_target.min(safe_chunk_budget)
+        } else {
+            chunk_target
+        };
+        // 按完整轮次 / 安全步骤边界 / 二分法分块，保证每块在进入模型前不超过预算。
+        let chunks = partition_into_chunks(natural_span, effective_chunk_target);
         if chunks.len() <= 1 || depth >= CHUNK_MAX_DEPTH {
-            // 单块末尾：折叠工具并用文本形式最终汇总。
-            let compact = shrink_natural_messages_for_pass(natural_span, 2, chunk_target);
+            // 单块末尾：折叠工具并用文本形式最终汇总；若单条巨消息仍超窗则安全截断首尾。
+            let compact = shrink_natural_messages_for_pass(natural_span, 2, effective_chunk_target);
             let prompt_txt =
                 build_natural_aligned_instruction(prev_anchor, focus, prev_anchor.is_some());
-            let est_in = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
+            let mut est_in = sys_est
                 + span_tokens(&compact)
                 + Message::user(&prompt_txt).estimate_tokens() as usize;
             let mut msgs = Vec::with_capacity(compact.len() + 2);
-            msgs.push(Message::system(SUMMARY_SYSTEM_PROMPT));
-            msgs.extend(compact);
-            msgs.push(Message::user(prompt_txt));
+            if raw_ctx > 0 && est_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) > raw_ctx as usize {
+                let raw_text = render_transcript(&compact);
+                let wrapper_est = sys_est.saturating_add(
+                    Message::user(build_summary_prompt(prev_anchor, "", focus)).estimate_tokens()
+                        as usize,
+                );
+                let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
+                let avail_tokens = (raw_ctx as usize)
+                    .saturating_sub(MIN_SUMMARY_OUTPUT_TOKENS as usize)
+                    .saturating_sub(margin)
+                    .saturating_sub(wrapper_est);
+                let clipped = clip_transcript_to_token_budget(&raw_text, avail_tokens);
+                let user_msg = Message::user(build_summary_prompt(prev_anchor, &clipped, focus));
+                est_in = sys_est.saturating_add(user_msg.estimate_tokens() as usize);
+                msgs.push(Message::system(SUMMARY_SYSTEM_PROMPT));
+                msgs.push(user_msg);
+            } else {
+                msgs.push(Message::system(SUMMARY_SYSTEM_PROMPT));
+                msgs.extend(compact);
+                msgs.push(Message::user(prompt_txt));
+            }
             let mut opts = ChatOptions {
                 reasoning_effort: Some(ReasoningEffort::Off),
-                max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
+                max_tokens: Some(fit_summary_output_tokens_for_target(
+                    raw_ctx,
+                    est_in,
+                    target_raw_ctx,
+                )),
                 temperature: None,
                 tool_choice: ToolChoice::None,
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
@@ -1989,14 +2311,58 @@ fn chunk_recursive_summarize<'a>(
         }
 
         // 并发最多 3 路总结各块，保持顺序拼接后二次归并。
+        let total_chunks = chunks.len();
         let futs = chunks.into_iter().enumerate().map(|(chunk_idx, slice)| {
             let chunk_anchor = if chunk_idx == 0 { prev_anchor } else { None };
             let opts = base_chat_opts.clone();
             async move {
-                let text = render_transcript(&slice);
+                crate::compaction::compaction_precompute::emit_lifecycle_event(
+                    telemetry.0,
+                    telemetry.1,
+                    "chunk_progress",
+                    "running",
+                    Some("summary"),
+                    Some("chunk_recursive"),
+                    None,
+                    None,
+                    None,
+                    Some(u64::from(raw_ctx)),
+                    None,
+                    None,
+                    Some(serde_json::json!({
+                        "chunk_index": chunk_idx + 1,
+                        "total_chunks": total_chunks,
+                        "depth": depth,
+                        "effective_chunk_target": effective_chunk_target,
+                    })),
+                );
+                let mut text = render_transcript(&slice);
+                let mut user_prompt = build_summary_prompt(chunk_anchor, &text, focus);
+                if raw_ctx > 0 {
+                    let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
+                    let sys_tokens =
+                        Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize;
+                    let user_tokens = Message::user(&user_prompt).estimate_tokens() as usize;
+                    if sys_tokens
+                        .saturating_add(user_tokens)
+                        .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS as usize)
+                        > raw_ctx as usize
+                    {
+                        let wrapper_tokens =
+                            Message::user(build_summary_prompt(chunk_anchor, "", focus))
+                                .estimate_tokens() as usize;
+                        let avail_tokens = (raw_ctx as usize)
+                            .saturating_sub(MIN_SUMMARY_OUTPUT_TOKENS as usize)
+                            .saturating_sub(margin)
+                            .saturating_sub(sys_tokens)
+                            .saturating_sub(wrapper_tokens);
+                        text = clip_transcript_to_token_budget(&text, avail_tokens);
+                        user_prompt = build_summary_prompt(chunk_anchor, &text, focus);
+                    }
+                }
                 let prompt = vec![
                     Message::system(SUMMARY_SYSTEM_PROMPT),
-                    Message::user(build_summary_prompt(chunk_anchor, &text, focus)),
+                    Message::user(user_prompt),
                 ];
                 let est = prompt
                     .iter()
@@ -2004,7 +2370,11 @@ fn chunk_recursive_summarize<'a>(
                     .sum::<usize>();
                 let mut call_opts = ChatOptions {
                     reasoning_effort: Some(ReasoningEffort::Off),
-                    max_tokens: Some(fit_summary_output_tokens(raw_ctx, est)),
+                    max_tokens: Some(fit_summary_output_tokens_for_target(
+                        raw_ctx,
+                        est,
+                        target_raw_ctx,
+                    )),
                     temperature: None,
                     tool_choice: ToolChoice::None,
                     rate_limit_retry_owner: opts.rate_limit_retry_owner,
@@ -2053,6 +2423,7 @@ fn chunk_recursive_summarize<'a>(
             giant_prefix,
             pointer,
             raw_ctx,
+            target_raw_ctx,
             chunk_target,
             cache_warm,
             base_chat_opts,
@@ -2072,52 +2443,261 @@ fn chunk_recursive_summarize<'a>(
     })
 }
 
-/// 按轮次 / 安全步骤边界把自然消息切片按 `chunk_target` 分块，保证每块首尾工具配对闭环。
-fn partition_into_chunks(msgs: &[Message], chunk_target: usize) -> Vec<Vec<Message>> {
-    if span_tokens(msgs) <= chunk_target || msgs.len() <= 2 {
-        return vec![msgs.to_vec()];
+/// 将超预算的纯文本转录按 token 预算做 UTF-8 安全首尾截断（仅用于单条巨消息兜底）。
+fn clip_transcript_to_token_budget(text: &str, max_tokens: usize) -> String {
+    let target = max_tokens.max(64);
+    if (Message::user(text).estimate_tokens() as usize) <= target {
+        return text.to_string();
     }
-    let mut split_points = complete_turn_starts(msgs);
-    if split_points.len() <= 2 {
-        let step_pts = safe_step_split_points(msgs, 1, msgs.len());
-        if step_pts.len() > split_points.len() {
-            split_points = step_pts;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    // 使用保守比例（含 CJK 1 char/token 最坏情况）并二分收敛，确保最终 estimate_tokens <= target。
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let marker_reserve = 64usize;
+    let build = |keep: usize| -> String {
+        let head_n = (keep * 3) / 5;
+        let tail_n = keep.saturating_sub(head_n);
+        let head: String = chars[..head_n].iter().collect();
+        let tail: String = chars[chars.len().saturating_sub(tail_n)..].iter().collect();
+        let omitted = chars.len().saturating_sub(head_n + tail_n);
+        format!("{head}\n[... {omitted} chars omitted to fit summary context window ...]\n{tail}")
+    };
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if mid + marker_reserve >= chars.len() {
+            hi = mid - 1;
+            continue;
+        }
+        let candidate = build(mid);
+        if (Message::user(&candidate).estimate_tokens() as usize) <= target {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
+    if lo == 0 {
+        return String::new();
+    }
+    build(lo)
+}
+
+/// 按给定切点贪心打包消息：先判断再封包，保证在超过 `chunk_target` 之前就切出上一块。
+fn pack_segments_within_budget(
+    msgs: &[Message],
+    split_points: &[usize],
+    chunk_target: usize,
+) -> Vec<Vec<Message>> {
+    let mut boundaries: Vec<usize> = split_points
+        .iter()
+        .copied()
+        .filter(|&sp| sp > 0 && sp < msgs.len())
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries.push(msgs.len());
+
     let mut chunks = Vec::new();
     let mut cursor = 0usize;
-    for &sp in &split_points {
+    let mut last_fit = 0usize;
+
+    for sp in boundaries {
         if sp <= cursor {
             continue;
         }
-        if span_tokens(&msgs[cursor..sp]) >= chunk_target && sp > cursor {
-            let chunk = truncate_trailing_incomplete_tool_call(&msgs[cursor..sp]);
-            if !chunk.is_empty() {
-                chunks.push(chunk);
+        let seg_tokens = span_tokens(&msgs[cursor..sp]);
+        if seg_tokens <= chunk_target {
+            last_fit = sp;
+            continue;
+        }
+        if last_fit > cursor {
+            chunks.push(msgs[cursor..last_fit].to_vec());
+            cursor = last_fit;
+            if span_tokens(&msgs[cursor..sp]) <= chunk_target {
+                last_fit = sp;
+                continue;
             }
-            cursor = sp;
         }
+        chunks.push(msgs[cursor..sp].to_vec());
+        cursor = sp;
+        last_fit = sp;
     }
+
     if cursor < msgs.len() {
-        let tail = truncate_trailing_incomplete_tool_call(&msgs[cursor..]);
-        if !tail.is_empty() {
-            chunks.push(tail);
-        }
-    }
-    // 若无法沿轮次/步骤分割成 >= 2 块（如单一巨大消息列表），强行二分兜底。
-    if chunks.len() <= 1 && msgs.len() >= 2 {
-        let mid = msgs.len() / 2;
-        chunks.clear();
-        let left = truncate_trailing_incomplete_tool_call(&msgs[..mid]);
-        let right = truncate_trailing_incomplete_tool_call(&msgs[mid..]);
-        if !left.is_empty() {
-            chunks.push(left);
-        }
-        if !right.is_empty() {
-            chunks.push(right);
-        }
+        chunks.push(msgs[cursor..].to_vec());
     }
     chunks
+}
+
+/// 将仍然超过 `chunk_target` 的大块递归细分：优先按轮次/安全步骤切分，不可分时二分兜底。
+fn partition_into_chunks_inner(
+    msgs: &[Message],
+    chunk_target: usize,
+    use_turns_first: bool,
+) -> Vec<Vec<Message>> {
+    if msgs.is_empty() {
+        return Vec::new();
+    }
+    if span_tokens(msgs) <= chunk_target || msgs.len() <= 1 {
+        return vec![msgs.to_vec()];
+    }
+
+    let split_points = if use_turns_first {
+        let turns = complete_turn_starts(msgs);
+        let usable_turns: Vec<usize> = turns
+            .into_iter()
+            .filter(|&sp| sp > 0 && sp < msgs.len())
+            .collect();
+        if !usable_turns.is_empty() {
+            usable_turns
+        } else {
+            safe_step_split_points(msgs, 1, msgs.len())
+        }
+    } else {
+        safe_step_split_points(msgs, 1, msgs.len())
+    };
+
+    let packed = pack_segments_within_budget(msgs, &split_points, chunk_target);
+    let mut out = Vec::new();
+    for chunk in packed {
+        if span_tokens(&chunk) <= chunk_target || chunk.len() <= 1 {
+            out.push(chunk);
+            continue;
+        }
+        // 整轮仍超预算时，先退到安全步骤切分（不破坏工具配对）；仍无法切分再按中点二分。
+        let step_pts: Vec<usize> = safe_step_split_points(&chunk, 1, chunk.len())
+            .into_iter()
+            .filter(|&sp| sp > 0 && sp < chunk.len())
+            .collect();
+        if !step_pts.is_empty() {
+            let sub = pack_segments_within_budget(&chunk, &step_pts, chunk_target);
+            if sub.len() > 1 {
+                for item in sub {
+                    out.extend(partition_into_chunks_inner(&item, chunk_target, false));
+                }
+                continue;
+            }
+        }
+        // 不可按轮次/步骤拆分的超长多消息块按中点二分（保留全部消息文本交由 render_transcript）。
+        let mid = chunk.len() / 2;
+        out.extend(partition_into_chunks_inner(
+            &chunk[..mid],
+            chunk_target,
+            false,
+        ));
+        out.extend(partition_into_chunks_inner(
+            &chunk[mid..],
+            chunk_target,
+            false,
+        ));
+    }
+    out
+}
+
+/// 按轮次 / 安全步骤边界 / 二分法把自然消息切片切入 `chunk_target` 预算内（先判超再切）。
+fn partition_into_chunks(msgs: &[Message], chunk_target: usize) -> Vec<Vec<Message>> {
+    partition_into_chunks_inner(msgs, chunk_target.max(1), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeikcode_kernel::tool::ToolCall;
+
+    #[test]
+    fn partition_into_chunks_flushes_before_exceeding_target() {
+        // 第一轮约 1,000 tokens，第二轮约 1,500 tokens，目标 1,800 tokens：
+        // 必须在超过目标之前就把第一轮单独切出，不能合并成 2,500 tokens 的超窗块。
+        let msgs = vec![
+            Message::user("a".repeat(2_000)),
+            Message::assistant("b".repeat(2_000), vec![]),
+            Message::user("c".repeat(3_000)),
+            Message::assistant("d".repeat(3_000), vec![]),
+        ];
+        let target = 1_800usize;
+        let chunks = partition_into_chunks(&msgs, target);
+        assert_eq!(
+            chunks.len(),
+            2,
+            "must split into two chunks before exceeding target"
+        );
+        assert!(
+            span_tokens(&chunks[0]) <= target,
+            "first chunk {} must fit <= {target}",
+            span_tokens(&chunks[0])
+        );
+        assert!(
+            span_tokens(&chunks[1]) <= target,
+            "second chunk {} must fit <= {target}",
+            span_tokens(&chunks[1])
+        );
+    }
+
+    #[test]
+    fn partition_into_chunks_splits_oversized_single_turn_by_safe_steps() {
+        let mut msgs = vec![Message::user("start task")];
+        for i in 0..4 {
+            msgs.push(Message::assistant(
+                format!("step {i}"),
+                vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            msgs.push(Message::tool_result(
+                &format!("c{i}"),
+                &"x".repeat(4_000),
+                false,
+            ));
+        }
+        let target = 1_500usize;
+        let chunks = partition_into_chunks(&msgs, target);
+        assert!(
+            chunks.len() >= 3,
+            "oversized turn must split across safe steps"
+        );
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert!(
+                span_tokens(chunk) <= target,
+                "chunk {idx} tokens {} exceeded target {target}",
+                span_tokens(chunk)
+            );
+        }
+    }
+
+    #[test]
+    fn clip_transcript_to_token_budget_is_utf8_safe_for_cjk() {
+        let big = "中文测试内容！".repeat(2_000);
+        let clipped = clip_transcript_to_token_budget(&big, 500);
+        assert!(clipped.contains("chars omitted to fit summary context window"));
+        assert!(
+            (Message::user(&clipped).estimate_tokens() as usize) <= 500,
+            "clipped estimate {} must fit budget 500",
+            Message::user(&clipped).estimate_tokens()
+        );
+    }
+
+    #[test]
+    fn check_summary_window_budget_rejects_infeasible_tiny_window_and_allows_262k() {
+        let tiny = check_summary_window_budget(8_000, &[], None, None);
+        assert!(tiny.is_err(), "8K window must be rejected as infeasible");
+        let solvable = check_summary_window_budget(262_000, &[], None, None);
+        assert!(solvable.is_ok(), "262K window must remain feasible");
+    }
+
+    #[test]
+    fn fit_summary_output_tokens_for_target_caps_downshift_output() {
+        let capped = fit_summary_output_tokens_for_target(1_000_000, 100_000, 32_000);
+        assert!(
+            capped <= 8_000,
+            "1M -> 32K downshift summary cap should be <= 8000, got {capped}"
+        );
+        let normal = fit_summary_output_tokens_for_target(1_000_000, 100_000, 262_000);
+        assert_eq!(normal, MAX_SUMMARY_TOKENS);
+    }
 }
 
 /// 旧直接调用 `OverflowCompaction::summarize(span, focus)` 兼容性保留（也接入 MergeMax + 180s 外层超时保护）。

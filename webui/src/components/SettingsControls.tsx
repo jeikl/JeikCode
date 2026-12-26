@@ -1,22 +1,113 @@
-import { useEffect, useId, useState } from 'preact/hooks';
+import { createPortal } from 'preact/compat';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { RefObject } from 'preact';
 import { Info } from 'lucide-react';
+import { getPageZoom } from '../lib/pageZoom';
 
+/** 设置页 `(i)` 信息提示：使用 body Portal + fixed 坐标与缩放归一化，自动避开顶部滚动裁切与视口边缘。 */
 export function SettingsInfoTip({ text, ariaLabel }: { text: string; ariaLabel?: string }) {
   const tipId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLSpanElement>(null);
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState<{ top: number; left: number; placement: 'top' | 'bottom' } | null>(null);
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger || typeof window === 'undefined') return;
+    const zoom = getPageZoom() || 1.0;
+    const rect = trigger.getBoundingClientRect();
+    const popRect = popoverRef.current?.getBoundingClientRect();
+    const popW = popRect ? popRect.width / zoom : 320;
+    const popH = popRect ? popRect.height / zoom : 96;
+    const vw = window.innerWidth / zoom;
+    const vh = window.innerHeight / zoom;
+    const pad = 10;
+    const gap = 8;
+
+    // 优先判断相对最近滚动容器（如 .system-settings-content）及视口的上下空间，顶部不足时自动翻转向下展开。
+    const scrollParent = trigger.closest('.system-settings-content, .modal-body');
+    const containerTop = scrollParent ? scrollParent.getBoundingClientRect().top / zoom : 0;
+    const containerBottom = scrollParent ? scrollParent.getBoundingClientRect().bottom / zoom : vh;
+    const triggerTop = rect.top / zoom;
+    const triggerBottom = rect.bottom / zoom;
+    const spaceAbove = triggerTop - Math.max(containerTop, pad);
+    const spaceBelow = Math.min(containerBottom, vh - pad) - triggerBottom;
+
+    const placement: 'top' | 'bottom' =
+      spaceAbove >= popH + gap || spaceAbove >= spaceBelow ? 'top' : 'bottom';
+    const rawTop = placement === 'top' ? triggerTop - popH - gap : triggerBottom + gap;
+    const top = Math.max(pad, Math.min(vh - popH - pad, rawTop));
+    const left = Math.max(pad, Math.min(vw - popW - pad, rect.left / zoom));
+    setCoords({ top, left, placement });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+    updatePosition();
+    const frame = requestAnimationFrame(updatePosition);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('jeikcode:zoom_change', updatePosition);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('jeikcode:zoom_change', updatePosition);
+    };
+  }, [open, text, updatePosition]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
   return (
-    <span class="ds-info-tip">
+    <span
+      class="ds-info-tip"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
       <button
+        ref={triggerRef}
         type="button"
         class="ds-info-tip-trigger"
         aria-label={ariaLabel || text}
-        aria-describedby={tipId}
+        aria-describedby={open ? tipId : undefined}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
       >
         <Info size={13} strokeWidth={2} aria-hidden="true" />
       </button>
-      <span id={tipId} class="ds-info-tip-popover" role="tooltip">
-        {text}
-      </span>
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <span
+            ref={popoverRef}
+            id={tipId}
+            class={`ds-info-tip-popover is-portal is-${coords?.placement ?? 'bottom'}`}
+            role="tooltip"
+            style={
+              coords
+                ? { top: `${coords.top}px`, left: `${coords.left}px`, visibility: 'visible' }
+                : { top: '-9999px', left: '-9999px', visibility: 'hidden' }
+            }
+          >
+            {text}
+          </span>,
+          document.body,
+        )}
     </span>
   );
 }

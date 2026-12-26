@@ -45,7 +45,7 @@ import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
 import { NetworkSettingsPane } from './NetworkSettingsPane';
 import { ProcessesSettingsPane } from './ProcessesSettingsPane';
 import { PromptsSettingsPane } from './PromptsSettingsPane';
-import { SettingsNumberInput, SettingsToggleSwitch } from './SettingsControls';
+import { SettingsInfoTip, SettingsNumberInput, SettingsToggleSwitch } from './SettingsControls';
 import { ShortcutRecorder } from './ShortcutRecorder';
 import { StorageEngineCard } from './StorageEngineCard';
 import { TerminalCheckCard } from './TerminalCheckCard';
@@ -967,19 +967,10 @@ export function SystemSettingsDialog({
                     <div class="ds-setting-info">
                       <span class="ds-setting-title-row">
                         <span class="ds-setting-title">{t('settings.githubCoauthorTitle')}</span>
-                        <span class="ds-info-tip">
-                          <button
-                            type="button"
-                            class="ds-info-tip-trigger"
-                            aria-label={t('settings.githubCoauthorNoteAria')}
-                            aria-describedby="github-coauthor-tip"
-                          >
-                            <Info size={13} strokeWidth={2} aria-hidden="true" />
-                          </button>
-                          <span id="github-coauthor-tip" class="ds-info-tip-popover" role="tooltip">
-                            {t('settings.githubCoauthorNote')}
-                          </span>
-                        </span>
+                        <SettingsInfoTip
+                          text={t('settings.githubCoauthorNote')}
+                          ariaLabel={t('settings.githubCoauthorNoteAria')}
+                        />
                       </span>
                       <span class="ds-setting-desc">{t('settings.githubCoauthorDesc')}</span>
                     </div>

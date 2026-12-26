@@ -5,6 +5,12 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "تمت مشاركة الجلسة الحالية (مزامنة مباشرة مع المتصفح)".into(),
         Msg::SessionModelRequired => "لم يتم تكوين أي نموذج: استخدم /model أو /provider لإضافة نموذج قبل بدء المحادثة.".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 تم اكتشاف تغييرات في الإعدادات الافتراضية (تبقى النماذج المخصصة والاختيار الافتراضي والمستويات محمية):\n   عناصر MCP / skills غير محددة افتراضيًا. استخدم مفتاح المسافة لتحديدها واستبدالها.\n   الملفات أو المجلدات المراد تحديثها (↑/↓ للتنقل، [Space] تحديد/إلغاء، [d] عرض الفرق، [a] تحديد الكل، [Enter] تحديث، [ESC] تخطي):\n".into(),
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("المصدر: {source} ← الهدف (إنشاء): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("المصدر: {source} ← الهدف (استبدال): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("الهدف (تنظيف/ترحيل): {target}").into(),
+        },
         Msg::ServerNoServices => "لا توجد خدمات JeikCode مثبتة.".into(),
         Msg::WelcomeBannerLine1 => "مرحبًا بك في JeikCode — مساعد البرمجة بالذكاء الاصطناعي في الطرفية".into(),
         Msg::WelcomeBannerLine2 => "اكتب سؤالاً أو مهمة للبدء. اكتب / لعرض قائمة الأوامر.".into(),
@@ -114,6 +120,10 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactNothingShort => "(لا شيء لضغطه — المحادثة قصيرة)\n".into(),
         Msg::CompactStarting => "(جارٍ الضغط بملخص LLM...)\n".into(),
         Msg::CompactInterrupted => "(تمت مقاطعة الضغط — تغيّر coding runtime أو توقف)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("نافذة سياق النموذج المستهدف ({window}) صغيرة جداً مقارنةً بتعليمات النظام وتعريفات الأدوات وعبء التلخيص (نحو {overhead}). تم إيقاف الضغط التلقائي مؤقتاً؛ وسّع النافذة أو انتقل إلى نموذج أكبر أو ابدأ جلسة جديدة.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("تم الضغط باستخدام النموذج السابق ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync => "لا يمكن الضغط أثناء المزامنة الحية؛ نفّذ /sync off أولاً".into(),
         Msg::CompactUnavailableDuringResync => "لا يمكن الضغط حتى يستعيد runtime المحلي آخر محادثة متزامنة".into(),
         Msg::LocalRuntimeRestorePending => "يقوم runtime المحلي باستعادة المحادثة المتزامنة؛ يُرجى الانتظار".into(),

@@ -25,7 +25,6 @@ import {
   stampAssistantRowSeq,
   stampUserClientInputId,
   stampUserSourceIndex,
-  visibleToolChunk,
   withAssistantIdentity,
   type ProjectionMessage,
 } from '../sessionProjection.ts';
@@ -156,8 +155,6 @@ export type CanvasEventAction =
       id: string;
       chunk: string;
       replay?: boolean;
-      /** Legacy daemon replay: extract the visible suffix from the chunk. */
-      legacyReplay?: boolean;
     }
   | { type: 'tool_progress'; id: string; progress: string }
   | {
@@ -356,22 +353,18 @@ function updateToolOutputRow<T extends CanvasRowLike & ProjectionMessage>(
   id: string,
   chunk: string,
   replay: boolean,
-  legacyReplay: boolean,
 ): T[] {
   const applyTo = (message: T): T | undefined => {
     if (message.role !== 'assistant') return undefined;
     const owns = (message.parts ?? []).some((part) => part.kind === 'tool' && part.tool?.id === id);
     if (!owns) return undefined;
-    const visible = legacyReplay
-      ? visibleToolChunk(message.parts ?? [], id, chunk, true)
-      : chunk;
-    if (!visible) return message;
+    if (!chunk) return message;
     let parts = replay
-      ? replaceToolOutput(message.parts ?? [], id, visible)
-      : appendToolOutput(message.parts ?? [], id, visible);
+      ? replaceToolOutput(message.parts ?? [], id, chunk)
+      : appendToolOutput(message.parts ?? [], id, chunk);
     parts = parts.map((part) => {
       if (part.kind === 'tool' && part.tool.id === id && part.tool.subtasks) {
-        const next = applySubtaskProgress(part.tool.subtasks, visible);
+        const next = applySubtaskProgress(part.tool.subtasks, chunk);
         if (next !== part.tool.subtasks) {
           return { kind: 'tool' as const, tool: { ...part.tool, subtasks: next } };
         }
@@ -875,7 +868,6 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
         action.id,
         action.chunk,
         action.replay === true,
-        action.legacyReplay === true,
       );
       break;
     case 'tool_progress':

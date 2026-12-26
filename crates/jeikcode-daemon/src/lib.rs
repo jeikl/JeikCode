@@ -22001,17 +22001,7 @@ impl ChatRuntimeProjector {
                     outcome.estimated_tokens_after,
                     outcome.summary_would_grow(),
                 );
-                let mut events = if self.keep_raw_markdown {
-                    vec![ChatEvent::TextDelta {
-                        content: text,
-                        message_id: None,
-                        part_id: None,
-                        part_seq: None,
-                        part_rev: None,
-                    }]
-                } else {
-                    self.artifacts.process(&text)
-                };
+                let mut events = self.project_stamped_text(text, false);
                 events.push(ChatEvent::SessionStatus {
                     session_id: permission_session_id.to_string(),
                     status: crate::running_status_for_session(permission_session_id).to_string(),
@@ -22294,6 +22284,62 @@ impl ChatRuntimeProjector {
         }
     }
 
+    /// 将文本统一按 `(message_id, part_id, part_seq, part_rev)` 盖戳并经过 `ArtifactDetector` 切分；
+    /// 仅在模型流式输出时记录 partial 检查点，避免手动提示文本污染恢复快照。
+    fn project_stamped_text(&mut self, text: String, record_partial: bool) -> Vec<ChatEvent> {
+        let (message_id, part_id, part_seq, part_rev) = self.next_part_stamp("text");
+        if record_partial {
+            self.note_partial_delta("text", &message_id, &part_id, &text);
+        }
+        let mut events = if self.keep_raw_markdown {
+            vec![ChatEvent::TextDelta {
+                content: text,
+                message_id: message_id.clone(),
+                part_id: part_id.clone(),
+                part_seq,
+                part_rev,
+            }]
+        } else {
+            self.artifacts.process(&text)
+        };
+        // ArtifactDetector 可能把单条增量拆成多个 TextDelta（如代码块围栏前后）；
+        // 每个发出的事件都必须拥有独立且递增的 part_rev，避免客户端丢弃后续片段。
+        let mut next_rev = part_rev;
+        for ev in events.iter_mut() {
+            if let ChatEvent::TextDelta {
+                message_id: m,
+                part_id: p,
+                part_seq: s,
+                part_rev: r,
+                ..
+            } = ev
+            {
+                if m.is_none() {
+                    *m = message_id.clone();
+                }
+                if p.is_none() {
+                    *p = part_id.clone();
+                }
+                if s.is_none() {
+                    *s = part_seq;
+                }
+                if let Some(rev) = next_rev {
+                    *r = Some(rev);
+                    next_rev = Some(rev.saturating_add(1));
+                }
+            }
+        }
+        if let Some(last) = next_rev {
+            if part_rev.is_some() {
+                self.part_rev = last.saturating_sub(1);
+            }
+        }
+        if Self::events_materialize_assistant_row(&events) {
+            self.mark_current_assistant_materialized();
+        }
+        events
+    }
+
     /// Project an agent event and, when a provider switch just applied, append
     /// the display-only `ModelSwitch` marker after the first visible part of the
     /// new round. The marker is bound to that round's stable assistant message id,
@@ -22385,57 +22431,7 @@ impl ChatRuntimeProjector {
             }
             Agent::TextDelta(text) => {
                 self.note_activity();
-                let (message_id, part_id, part_seq, part_rev) = self.next_part_stamp("text");
-                self.note_partial_delta("text", &message_id, &part_id, &text);
-                let mut events = if self.keep_raw_markdown {
-                    vec![ChatEvent::TextDelta {
-                        content: text,
-                        message_id: message_id.clone(),
-                        part_id: part_id.clone(),
-                        part_seq,
-                        part_rev,
-                    }]
-                } else {
-                    self.artifacts.process(&text)
-                };
-                // ArtifactDetector may split ONE model delta into several
-                // TextDelta events (prose before/after a code fence). Every
-                // emitted event must get its OWN part_rev; reusing the model
-                // delta's revision would make the client drop all but the first.
-                let mut next_rev = part_rev;
-                for ev in events.iter_mut() {
-                    if let ChatEvent::TextDelta {
-                        message_id: m,
-                        part_id: p,
-                        part_seq: s,
-                        part_rev: r,
-                        ..
-                    } = ev
-                    {
-                        if m.is_none() {
-                            *m = message_id.clone();
-                        }
-                        if p.is_none() {
-                            *p = part_id.clone();
-                        }
-                        if s.is_none() {
-                            *s = part_seq;
-                        }
-                        if let Some(rev) = next_rev {
-                            *r = Some(rev);
-                            next_rev = Some(rev.saturating_add(1));
-                        }
-                    }
-                }
-                if let Some(last) = next_rev {
-                    if part_rev.is_some() {
-                        self.part_rev = last.saturating_sub(1);
-                    }
-                }
-                if Self::events_materialize_assistant_row(&events) {
-                    self.mark_current_assistant_materialized();
-                }
-                events
+                self.project_stamped_text(text, true)
             }
             Agent::Reasoning(content) => {
                 self.note_activity();
@@ -24779,6 +24775,60 @@ mod chat_part_identity_tests {
         // indistinguishable on replay: the browser then re-appends instead of
         // converging the part in place.
         assert_eq!(after, "m-1:2:text");
+    }
+
+    #[test]
+    fn manual_compaction_noop_uses_part_stamp_when_round_is_active() {
+        use jeikcode_coding::runtime::{CompactionCompletion, CompactionOutcome};
+        use jeikcode_coding::CodingRuntimeEvent;
+        use jeikcode_kernel::event::AgentEvent as Agent;
+        use jeikcode_kernel::message::CompactTrigger;
+
+        let sid = "manual-compaction-noop-stamp-test";
+        let _ = finish_compaction_phase(sid, crate::COMPACTION_OWNER_TURN, false);
+        let mut projector = ChatRuntimeProjector::default();
+        projector.project_agent(
+            Agent::AssistantMessage {
+                message_id: "m-compact".into(),
+            },
+            sid,
+        );
+        let events = projector.project_runtime(
+            CodingRuntimeEvent::CompactionFinished {
+                completion: CompactionCompletion::Completed(CompactionOutcome {
+                    trigger: CompactTrigger::Manual { focus: None },
+                    epoch: 1,
+                    removed_messages: 0,
+                    bytes_before: 100,
+                    bytes_after: 100,
+                    committed: false,
+                    estimated_tokens_before: 30,
+                    estimated_tokens_after: 30,
+                    fold_reason: None,
+                    committed_snapshot: None,
+                }),
+            },
+            sid,
+        );
+        let text_event = events
+            .iter()
+            .find(|event| matches!(event, ChatEvent::TextDelta { .. }))
+            .expect("manual compaction noop should emit a stamped text delta");
+        match text_event {
+            ChatEvent::TextDelta {
+                message_id,
+                part_id,
+                part_seq,
+                part_rev,
+                ..
+            } => {
+                assert_eq!(message_id.as_deref(), Some("m-compact"));
+                assert_eq!(part_id.as_deref(), Some("m-compact:1:text"));
+                assert_eq!(*part_seq, Some(1));
+                assert_eq!(*part_rev, Some(1));
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

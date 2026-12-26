@@ -5,6 +5,12 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "Session partagée (synchronisation en temps réel avec le navigateur)".into(),
         Msg::SessionModelRequired => "Aucun modèle configuré: utilisez /model ou /provider pour ajouter un modèle avant de discuter.".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 Modifications de la configuration par défaut détectées (les modèles personnalisés, la sélection par défaut et les niveaux sont protégés) :\n   Les éléments MCP / skills sont décochés par défaut. Utilisez Espace pour les sélectionner et les écraser.\n   Fichiers ou dossiers à écraser (↑/↓ naviguer, [Espace] sélectionner/désélectionner, [d] voir le diff, [a] tout sélectionner, [Entrée] mettre à jour, [Échap] ignorer) :\n".into(),
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("Source : {source} → Cible (créer) : {target}").into(),
+            super::ConfigSyncChange::Modified => format!("Source : {source} → Cible (écraser) : {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("Cible (supprimer/migrer) : {target}").into(),
+        },
         Msg::ServerNoServices => "Aucun service hôte JeikCode n'est installé.".into(),
         Msg::WelcomeBannerLine1 => "Bienvenue sur JeikCode — votre assistant de code IA en terminal".into(),
         Msg::WelcomeBannerLine2 => "Posez une question ou donnez une consigne. Tapez / pour voir les commandes.".into(),
@@ -114,6 +120,10 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactNothingShort => "(rien à compacter — la conversation est courte)\n".into(),
         Msg::CompactStarting => "(compactage par résumé LLM...)\n".into(),
         Msg::CompactInterrupted => "(compactage interrompu — le coding runtime a changé ou s'est arrêté)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("La fenêtre de contexte du modèle cible ({window}) est trop petite pour les instructions système, les définitions d'outils et le résumé (~{overhead}). Le compactage automatique est suspendu ; agrandissez la fenêtre, choisissez un modèle plus grand ou démarrez une nouvelle session.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("Compactage effectué avec le modèle précédent ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync => "Impossible de compacter pendant la synchronisation live ; lancez d'abord /sync off".into(),
         Msg::CompactUnavailableDuringResync => "Impossible de compacter tant que le runtime local n'a pas restauré la dernière conversation synchronisée".into(),
         Msg::LocalRuntimeRestorePending => "Le runtime local restaure la conversation synchronisée ; veuillez patienter".into(),

@@ -5,6 +5,12 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "已共用目前工作階段（與瀏覽器即時互通）".into(),
         Msg::SessionModelRequired => "未設定模型：請先使用 /model 或 /provider 新增提供商和模型後再開始對話。".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 偵測到預設設定（已自動保護使用者模型、預設模型與檔位等自訂項目）發生變更：\n   MCP / skills 相關項目預設不勾選（多為自訂連線），可用空格勾選後覆蓋。\n   覆蓋檔案或目錄項目如下（使用 ↑/↓ 導覽，[空格] 選擇/取消，[d] 檢視差異，[a] 全選，[Enter] 確認更新，[ESC] 跳過）：\n".into(),
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("來源：{source} → 目標（新增）：{target}").into(),
+            super::ConfigSyncChange::Modified => format!("來源：{source} → 目標（覆蓋）：{target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("目標（清理/遷移）：{target}").into(),
+        },
         Msg::ServerNoServices => "沒有已安裝的 JeikCode 服務。".into(),
         Msg::WelcomeBannerLine1 => "歡迎使用 JeikCode — 你的終端 AI 程式助手".into(),
         Msg::WelcomeBannerLine2 => "直接輸入問題或任務即可開始對話；輸入 / 可開啟指令清單。".into(),
@@ -114,6 +120,10 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactNothingShort => "（無需壓縮 — 對話較短）\n".into(),
         Msg::CompactStarting => "（正在使用 LLM 摘要進行壓縮...）\n".into(),
         Msg::CompactInterrupted => "（壓縮已中斷 — coding runtime 已變更或停止）\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("目標模型上下文視窗（{window}）不足以容納系統提示詞、工具定義與摘要開銷（約 {overhead}），已暫停自動壓縮；請調大視窗、切換更大模型或新開工作階段。").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("已由原模型完成降窗壓縮（{from_window} → {to_window}）").into(),
         Msg::CompactUnavailableDuringSync => "同步模式下 /compact 暫不可用；請先執行 /sync off".into(),
         Msg::CompactUnavailableDuringResync => "本地 runtime 尚未恢復最新同步會話，暫不能執行 /compact".into(),
         Msg::LocalRuntimeRestorePending => "本地 runtime 正在恢復同步會話，請稍候".into(),

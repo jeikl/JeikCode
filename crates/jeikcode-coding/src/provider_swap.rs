@@ -43,6 +43,8 @@ pub struct SwappableProvider {
     model_name: RwLock<&'static str>,
     /// 与当前生效或已入队切换保持同步的请求参数，确保运行中热切换时新轮次同时取得新参数。
     chat_options: RwLock<Option<ChatOptions>>,
+    /// 空闲 `/model` 重装时留存的旧大窗口跨模型快照（同一模型调小窗口不写入）。
+    previous_downshift: RwLock<Option<PinnedProviderSnapshot>>,
     pending: Mutex<Option<PendingSwap>>,
     session_id: OnceLock<String>,
     event_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<CodingRuntimeEvent>>>,
@@ -66,6 +68,7 @@ impl SwappableProvider {
             inner: RwLock::new(provider),
             model_name: RwLock::new(leak_model(model)),
             chat_options: RwLock::new(None),
+            previous_downshift: RwLock::new(None),
             pending: Mutex::new(None),
             session_id: OnceLock::new(),
             event_tx: Mutex::new(None),
@@ -82,6 +85,7 @@ impl SwappableProvider {
             inner: RwLock::new(provider),
             model_name: RwLock::new(leak_model(model)),
             chat_options: RwLock::new(options),
+            previous_downshift: RwLock::new(None),
             pending: Mutex::new(None),
             session_id: OnceLock::new(),
             event_tx: Mutex::new(None),
@@ -158,6 +162,16 @@ impl SwappableProvider {
         if let Some(sid) = self.session_id.get() {
             provider.bind_session_id(sid);
         }
+        let prev_snap = self.pinned_snapshot();
+        let new_scope = provider.provider_scope();
+        let new_window = provider.context_window();
+        let save_downshift = new_window > 0
+            && prev_snap.context_window > new_window
+            && (prev_snap.provider_scope != new_scope || prev_snap.model_name != model);
+        *self
+            .previous_downshift
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = save_downshift.then_some(prev_snap);
         *self
             .inner
             .write()
@@ -338,6 +352,55 @@ impl LlmProvider for SwappableProvider {
         provider.chat_stream_pinned(messages, tools, options).await
     }
 
+    fn effective_model_name(&self) -> String {
+        if let Some(swap) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            return swap.model.clone();
+        }
+        self.model_name().to_string()
+    }
+
+    fn downshift_snapshot(&self, target_window: u32) -> Option<PinnedProviderSnapshot> {
+        if target_window == 0 {
+            return None;
+        }
+        // 热切换尚未应用时，直接比较当前 `current()` 与排队中的 `pending`。
+        let pending_info = {
+            self.pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(|swap| (swap.provider.provider_scope(), swap.model.clone()))
+        };
+        if let Some((next_scope, next_model)) = pending_info {
+            let current_snap = self.pinned_snapshot();
+            if current_snap.context_window > target_window
+                && (current_snap.provider_scope != next_scope
+                    || current_snap.model_name != next_model)
+            {
+                return Some(current_snap);
+            }
+            return None;
+        }
+        // 空闲 `/model` 重装场景：返回 `replace_now_with_options` 保存的旧跨模型快照。
+        self.previous_downshift
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .filter(|snap| snap.context_window > target_window)
+    }
+
+    fn clear_downshift_snapshot(&self) {
+        *self
+            .previous_downshift
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
     fn pinned_snapshot(&self) -> PinnedProviderSnapshot {
         // 一次性读取当前生效模型、窗口、请求选项与作用域，绝不触碰 `self.pending`。
         let current = self.current();
@@ -503,5 +566,92 @@ mod tests {
             wrapper.effective_chat_options().and_then(|o| o.max_tokens),
             Some(32768)
         );
+    }
+
+    struct WindowedProvider {
+        name: &'static str,
+        scope: &'static str,
+        window: u32,
+    }
+
+    #[async_trait]
+    impl LlmProvider for WindowedProvider {
+        fn model_name(&self) -> &str {
+            self.name
+        }
+
+        fn provider_scope(&self) -> String {
+            self.scope.to_string()
+        }
+
+        fn context_window(&self) -> u32 {
+            self.window
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            Ok(futures::stream::empty().boxed())
+        }
+    }
+
+    #[test]
+    fn downshift_snapshot_only_activates_for_cross_model_shrink() {
+        let wrapper = SwappableProvider::new(
+            Arc::new(WindowedProvider {
+                name: "big-model",
+                scope: "scope-a",
+                window: 1_000_000,
+            }),
+            "big-model",
+        );
+
+        // 1. 同一模型手动把窗口从 1M 改成 256K：严禁越界走旧 1M，返回 None。
+        let _ = wrapper.swap_pending(
+            Arc::new(WindowedProvider {
+                name: "big-model",
+                scope: "scope-a",
+                window: 256_000,
+            }),
+            "provider-a",
+            "big-model",
+        );
+        assert!(wrapper.downshift_snapshot(256_000).is_none());
+
+        // 2. 热切到另一款 256K 模型：保留旧 1M 快照，effective_model_name 指向新模型。
+        let _ = wrapper.swap_pending(
+            Arc::new(WindowedProvider {
+                name: "small-model",
+                scope: "scope-b",
+                window: 256_000,
+            }),
+            "provider-b",
+            "small-model",
+        );
+        let snap = wrapper
+            .downshift_snapshot(256_000)
+            .expect("cross-model downshift snapshot");
+        assert_eq!(snap.model_name, "big-model");
+        assert_eq!(snap.context_window, 1_000_000);
+        assert_eq!(wrapper.effective_model_name(), "small-model");
+
+        // 3. 空闲重装 replace_now 跨模型降窗同样留存旧快照，clear 后清除。
+        wrapper.replace_now(
+            Arc::new(WindowedProvider {
+                name: "tiny-model",
+                scope: "scope-c",
+                window: 128_000,
+            }),
+            "tiny-model",
+        );
+        let idle_snap = wrapper
+            .downshift_snapshot(128_000)
+            .expect("idle cross-model downshift snapshot");
+        assert_eq!(idle_snap.model_name, "big-model");
+        wrapper.clear_downshift_snapshot();
+        assert!(wrapper.downshift_snapshot(128_000).is_none());
     }
 }

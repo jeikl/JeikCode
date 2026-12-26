@@ -460,7 +460,6 @@ import {
   stampUserClientInputId,
   stampUserSourceIndex,
   steerInsertAfterAnchor,
-  visibleToolChunk,
   withAssistantIdentity,
   type TurnUserAnchor,
 } from '../lib/sessionProjection';
@@ -2480,6 +2479,7 @@ export function Chat({
     startedAt?: number | null,
   ) {
     if (!targetSid) return;
+    modelPerfStore.setCompacting(targetSid, compacting);
     let phaseStartedAt: number | null = null;
     if (compacting) {
       // 同一 pass 的重复事件（activity / session_status / runtime 恢复）保留最早起点。
@@ -10752,6 +10752,37 @@ export function Chat({
     }
   }
 
+  /** 切换模型/提供商时清空上一个模型的缓存命中估算基线，防止给新模型画出假缓存命中率。 */
+  const resetProviderCacheTelemetry = (targetSid: string | null) => {
+    const freshCache = createTokenCacheState();
+    tokenCacheRef.current = freshCache;
+    if (tokensRef.current) {
+      const cleared: TokenUsage = {
+        ...tokensRef.current,
+        cached: 0,
+        cached_estimated: false,
+      };
+      commitTokenUsage(cleared, freshCache, tokensAuthoritativeRef.current);
+      if (targetSid) {
+        const prevSnap = tokenUsageCacheRef.current.get(targetSid);
+        tokenUsageCacheRef.current.set(targetSid, {
+          tokens: { ...cleared },
+          cacheState: { ...freshCache },
+          authoritative: prevSnap?.authoritative ?? tokensAuthoritativeRef.current,
+          ...(prevSnap?.compacted ? { compacted: true } : {}),
+        });
+        const prevBase = tokenBaselineCacheRef.current.get(targetSid);
+        if (prevBase) {
+          tokenBaselineCacheRef.current.set(targetSid, {
+            ...prevBase,
+            tokens: { ...prevBase.tokens, cached: 0, cached_estimated: false },
+            cacheState: { ...freshCache },
+          });
+        }
+      }
+    }
+  };
+
   /** Switch the active provider and notify the backend immediately so default model persists and syncs. */
   function switchProvider(name: string) {
     providerPinnedRef.current = true;
@@ -10762,7 +10793,23 @@ export function Chat({
       if (hash) updateSessionCacheMeta(hash, targetSid, { preferredModel: name });
     }
     const previous = provider;
+    const prevCacheState = { ...tokenCacheRef.current };
+    const prevTokens = tokensRef.current ? { ...tokensRef.current } : null;
+    const prevAuth = tokensAuthoritativeRef.current;
+    const prevSnap = targetSid ? tokenUsageCacheRef.current.get(targetSid) : undefined;
+    const prevBase = targetSid ? tokenBaselineCacheRef.current.get(targetSid) : undefined;
+    const switchedProvider = Boolean(name && name !== previous);
+    const restoreProviderTelemetry = () => {
+      if (!switchedProvider) return;
+      tokenCacheRef.current = prevCacheState;
+      if (prevTokens) commitTokenUsage(prevTokens, prevCacheState, prevAuth);
+      if (targetSid) {
+        if (prevSnap) tokenUsageCacheRef.current.set(targetSid, prevSnap);
+        if (prevBase) tokenBaselineCacheRef.current.set(targetSid, prevBase);
+      }
+    };
     setProvider(name);
+    if (switchedProvider) resetProviderCacheTelemetry(targetSid);
     void postLiveProvider(name, sessionId).then((res) => {
       if (res.ok) {
         if (res.queued) {
@@ -10778,6 +10825,7 @@ export function Chat({
         return;
       }
       setProvider(previous);
+      restoreProviderTelemetry();
       providerPinnedRef.current = false;
       if (previous) {
         providerCacheRef.current.set(providerCacheKey(sessionId), previous);
@@ -10787,6 +10835,7 @@ export function Chat({
       showToast(res.error ?? t('cmd.model.syncBusy'), 'error');
     }).catch((error) => {
       setProvider(previous);
+      restoreProviderTelemetry();
       providerPinnedRef.current = false;
       if (previous) {
         providerCacheRef.current.set(providerCacheKey(sessionId), previous);
@@ -12372,15 +12421,11 @@ export function Chat({
       case 'tool_output': {
         if (!event.id) break;
         const structuredReplay = (event as { replay?: boolean }).replay === true;
-        const legacyReplay = !structuredReplay
-          && (event as { replay?: boolean }).replay === undefined
-          && requireReplayDedup;
         setMessages({
           type: 'tool_output',
           id: event.id,
           chunk: event.chunk ?? '',
           replay: structuredReplay,
-          legacyReplay,
         });
         break;
       }
@@ -12461,6 +12506,9 @@ export function Chat({
       }
 
       case 'model_switch': {
+        if (!replayFrame) {
+          resetProviderCacheTelemetry(eventSessionId ?? activeIdRef.current ?? sessionId ?? null);
+        }
         setMessages({
           type: 'model_switch',
           messageId: event.message_id,
@@ -17390,10 +17438,14 @@ export function Chat({
                   total,
                   limit: effectiveLimit,
                   pctOfLimit,
+                  rawPctOfLimit,
+                  overLimit,
                   pillLabel,
                   ring,
                   ringCenterLabel,
                 } = meter;
+                const displayPct = rawPctOfLimit ?? pctOfLimit ?? 0;
+                const displayedRingLabel = overLimit && cached <= 0 ? '!' : ringCenterLabel;
                 const stepPct = formatCacheHitRate(cached, prompt, isEstimated);
                 const ringCircumference = 2 * Math.PI * 9;
                 const ringUsedDash = ring.usedRatio != null ? ring.usedRatio * ringCircumference : 0;
@@ -17451,7 +17503,7 @@ export function Chat({
                     t('tokens.totalLimitTooltip', {
                       total: totalStr,
                       limit: limitStr ?? '',
-                      pct: pctOfLimit ?? 0,
+                      pct: displayPct,
                     }),
                   );
                 }
@@ -17472,7 +17524,14 @@ export function Chat({
                         setShowTokenDetails((v) => !v);
                       }}
                     >
-                      <span class={'context-ring' + (isEstimated && cached > 0 ? ' is-estimated' : '')} aria-hidden="true">
+                      <span
+                        class={
+                          'context-ring' +
+                          (overLimit ? ' is-over-limit' : '') +
+                          (isEstimated && cached > 0 ? ' is-estimated' : '')
+                        }
+                        aria-hidden="true"
+                      >
                         <svg class="context-ring-svg" viewBox="0 0 24 24" width="24" height="24">
                           <circle class="context-ring-track" cx="12" cy="12" r="9" />
                           {ring.usedRatio != null && ringUsedDash > 0 ? (
@@ -17494,9 +17553,9 @@ export function Chat({
                             />
                           ) : null}
                         </svg>
-                        <span class={'context-ring-center' + (ringCenterLabel.length >= 3 ? ' is-compact' : '')}>{ringCenterLabel}</span>
+                        <span class={'context-ring-center' + (displayedRingLabel.length >= 3 ? ' is-compact' : '')}>{displayedRingLabel}</span>
                       </span>
-                      <span class="token-pill token-total">
+                      <span class={'token-pill token-total' + (overLimit ? ' is-over-limit' : '')}>
                         <span>{pillLabel}</span>
                       </span>
                     </button>
@@ -17551,7 +17610,7 @@ export function Chat({
                         </div>
 
                         {effectiveLimit && (
-                          <div class="token-popover-progress-box">
+                          <div class={'token-popover-progress-box' + (overLimit ? ' is-over-limit' : '')}>
                             <div class="token-popover-progress-labels">
                               <span class="token-popover-progress-title">
                                 {t('tokens.contextProgressTitle')}
@@ -17568,14 +17627,14 @@ export function Chat({
                                     ? `${Math.min(100, Math.max(2, pctOfLimit))}%`
                                     : '0%',
                                   backgroundColor:
-                                    (pctOfLimit ?? 0) > 85
+                                    overLimit || (pctOfLimit ?? 0) > 85
                                       ? '#ef4444'
                                       : (pctOfLimit ?? 0) > 65
                                       ? '#f59e0b'
                                       : 'var(--app-brand-accent, #10a37f)',
                                 }}
                               />
-                              <span class="token-popover-progress-pct">{pctOfLimit}%</span>
+                              <span class="token-popover-progress-pct">{displayPct}%</span>
                             </div>
                           </div>
                         )}

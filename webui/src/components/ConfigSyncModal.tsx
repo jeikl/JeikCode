@@ -1,16 +1,30 @@
 import { useEffect, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { applyUpgradeDiffs, dismissUpgradeDiffs, ConfigDiffItem } from '../api';
+import { stripExtendedPathPrefix } from '../lib/displayPath';
 import { DiffViewer } from './DiffViewer';
 import { useT } from '../settings';
 
 interface ConfigSyncModalProps {
   diffs: ConfigDiffItem[];
+  currentVersion?: string;
   onDone: (appliedCount: number) => void;
   onSkip: () => void;
 }
 
-export function ConfigSyncModal({ diffs, onDone, onSkip }: ConfigSyncModalProps) {
+function resolveSourceDisplay(item: ConfigDiffItem, currentVersion?: string): string {
+  if (item.source_path) {
+    return item.source_path.replace(/\\\\\?\\/g, '');
+  }
+  const ver = currentVersion ? `${currentVersion}/` : '';
+  return `builtin://${ver}${item.relative_path}`;
+}
+
+function resolveTargetDisplay(item: ConfigDiffItem): string {
+  return stripExtendedPathPrefix(item.target_path || item.relative_path);
+}
+
+export function ConfigSyncModal({ diffs, currentVersion, onDone, onSkip }: ConfigSyncModalProps) {
   const t = useT();
   const [selectedMap, setSelectedMap] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
@@ -163,6 +177,35 @@ export function ConfigSyncModal({ diffs, onDone, onSkip }: ConfigSyncModalProps)
                     <div class="config-sync-item-desc">
                       {item.description}
                     </div>
+                    <div class="config-sync-item-paths">
+                      {item.kind !== 'obsolete' ? (
+                        <>
+                          <div class="config-sync-path-row">
+                            <span class="config-sync-path-label">{t('configSync.sourceLabel')}</span>
+                            <code class="config-sync-path-value" title={resolveSourceDisplay(item, currentVersion)}>
+                              {resolveSourceDisplay(item, currentVersion)}
+                            </code>
+                          </div>
+                          <div class="config-sync-path-row">
+                            <span class="config-sync-path-label">
+                              {item.kind === 'new'
+                                ? t('configSync.targetCreateLabel')
+                                : t('configSync.targetOverwriteLabel')}
+                            </span>
+                            <code class="config-sync-path-value" title={resolveTargetDisplay(item)}>
+                              {resolveTargetDisplay(item)}
+                            </code>
+                          </div>
+                        </>
+                      ) : (
+                        <div class="config-sync-path-row">
+                          <span class="config-sync-path-label">{t('configSync.targetRemoveLabel')}</span>
+                          <code class="config-sync-path-value" title={resolveTargetDisplay(item)}>
+                            {resolveTargetDisplay(item)}
+                          </code>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -217,10 +260,51 @@ export function ConfigSyncModal({ diffs, onDone, onSkip }: ConfigSyncModalProps)
                 </button>
               </div>
               <div class="config-sync-diff-body">
+                <div class="config-sync-diff-direction">
+                  <div class="config-sync-path-row">
+                    <span class="config-sync-path-label">{t('configSync.sourceLabel')}</span>
+                    <code
+                      class="config-sync-path-value is-source"
+                      title={resolveSourceDisplay(previewDiffItem, currentVersion)}
+                    >
+                      {resolveSourceDisplay(previewDiffItem, currentVersion)}
+                    </code>
+                  </div>
+                  <span class="config-sync-direction-arrow" aria-hidden="true">→</span>
+                  <div class="config-sync-path-row">
+                    <span class="config-sync-path-label">
+                      {previewDiffItem.kind === 'new'
+                        ? t('configSync.targetCreateLabel')
+                        : t('configSync.targetOverwriteLabel')}
+                    </span>
+                    <code
+                      class="config-sync-path-value is-target"
+                      title={resolveTargetDisplay(previewDiffItem)}
+                    >
+                      {resolveTargetDisplay(previewDiffItem)}
+                    </code>
+                  </div>
+                </div>
                 <DiffViewer
                   diffText={previewDiffItem.unified_diff || ''}
                   filePath={previewDiffItem.relative_path}
                   commitMessage={previewDiffItem.description}
+                  oldHeaderLabel={
+                    previewDiffItem.kind === 'new'
+                      ? t('configSync.diffTargetEmpty')
+                      : t('configSync.diffTargetCurrent')
+                  }
+                  oldHeaderPath={
+                    previewDiffItem.kind === 'new'
+                      ? '/dev/null'
+                      : resolveTargetDisplay(previewDiffItem)
+                  }
+                  newHeaderLabel={
+                    previewDiffItem.source_kind === 'merged_with_local'
+                      ? t('configSync.diffSourceMerged')
+                      : t('configSync.diffSourceIncoming')
+                  }
+                  newHeaderPath={resolveSourceDisplay(previewDiffItem, currentVersion)}
                 />
               </div>
             </div>

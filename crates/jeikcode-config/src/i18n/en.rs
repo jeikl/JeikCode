@@ -5,7 +5,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "Current session shared (live sync with the browser)".into(),
         Msg::SessionModelRequired => "No model configured: use /model or /provider to add a provider and model before chatting.".into(),
-        Msg::ConfigSyncIntroduction => "\n🔍 Default configuration changes detected (custom models, default model selections and tiers are protected):\n   MCP / skills items are unchecked by default (usually custom connections); select them with Space to overwrite.\n   Files or directories to overwrite (↑/↓ navigate, [Space] select/deselect, [a] select all, [Enter] update, [ESC] skip):\n".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 Default configuration changes detected (custom models, default model selections and tiers are protected):\n   MCP / skills items are unchecked by default (usually custom connections); select them with Space to overwrite.\n   Files or directories to overwrite (↑/↓ navigate, [Space] select/deselect, [d] view diff, [a] select all, [Enter] update, [ESC] skip):\n".into(),
         Msg::ConfigSyncStatus { change, description } => {
             let status = match change {
                 super::ConfigSyncChange::New => " (new file)",
@@ -13,6 +13,11 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
                 super::ConfigSyncChange::Obsolete => " (obsolete/cleanup recommended)",
             };
             format!("{description}{status}").into()
+        },
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("Source: {source} -> Target (create): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("Source: {source} -> Target (overwrite): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("Target (remove/migrate): {target}").into(),
         },
         Msg::ConfigSyncUnchanged { skipped } => if skipped {
             "⏩ Skipped default configuration updates with [ESC]; local configuration is unchanged.".into()
@@ -1083,6 +1088,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CompactStarting => "(compacting with LLM summary...)\n".into(),
         Msg::CompactInterrupted =>
             "(compaction interrupted — the coding runtime changed or stopped)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("Target model context window ({window}) is too small for system instructions, tool definitions, and summary overhead (~{overhead}). Auto-compaction is paused; increase the context window, switch to a larger model, or start a new session.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("Compacted with the previous model ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync =>
             "Cannot compact while live sync is active; run /sync off first".into(),
         Msg::CompactUnavailableDuringResync =>

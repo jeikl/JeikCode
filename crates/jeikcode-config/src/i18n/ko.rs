@@ -5,6 +5,12 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "현재 세션이 공유되었습니다 (브라우저와 실시간 동기화)".into(),
         Msg::SessionModelRequired => "모델이 설정되지 않았습니다: 대화를 시작하기 전에 /model 또는 /provider 명령어로 모델을 추가해 주세요.".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 기본 구성 변경이 감지되었습니다(사용자 지정 모델, 기본 모델 선택 및 티어는 보호됩니다):\n   MCP / skills 항목은 기본적으로 선택 해제되어 있습니다. 덮어쓰려면 스페이스바로 선택하세요.\n   대상 파일/디렉터리(↑/↓ 이동, [Space] 선택/해제, [d] 차이 보기, [a] 전체 선택, [Enter] 업데이트, [ESC] 건너뛰기):\n".into(),
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("원본: {source} → 대상(새로 만들기): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("원본: {source} → 대상(덮어쓰기): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("대상(정리/이전): {target}").into(),
+        },
         Msg::ServerNoServices => "설치된 JeikCode 서비스가 없습니다.".into(),
         Msg::WelcomeBannerLine1 => "JeikCode에 오신 것을 환영합니다 — 터미널 AI 코딩 어시스턴트".into(),
         Msg::WelcomeBannerLine2 => "질문이나 작업을 입력하여 대화를 시작하세요. / 를 입력하면 명령어 목록이 표시됩니다.".into(),
@@ -114,6 +120,10 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactNothingShort => "（압축할 필요 없음 — 대화가 짧음）\n".into(),
         Msg::CompactStarting => "（LLM 요약으로 압축 중...）\n".into(),
         Msg::CompactInterrupted => "（압축이 중단됨 — coding runtime 이 변경되었거나 중지됨）\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("대상 모델의 컨텍스트 창({window})이 시스템 지침, 도구 정의 및 요약 오버헤드(약 {overhead})를 담기에 너무 작습니다. 자동 압축이 일시 중지되었습니다. 창 크기를 늘리거나 더 큰 모델로 전환하거나 새 세션을 시작하세요.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("이전 모델로 축소 압축 완료 ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync => "라이브 동기화 중에는 압축할 수 없습니다. 먼저 /sync off 를 실행하세요".into(),
         Msg::CompactUnavailableDuringResync => "로컬 runtime 이 최신 동기화 대화를 복원할 때까지 압축할 수 없습니다".into(),
         Msg::LocalRuntimeRestorePending => "로컬 runtime 이 동기화 대화를 복원 중입니다. 잠시 기다려 주세요".into(),

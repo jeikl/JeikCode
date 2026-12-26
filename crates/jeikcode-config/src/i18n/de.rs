@@ -5,6 +5,12 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "Aktuelle Sitzung freigegeben (Echtzeit-Synchronisierung mit dem Browser)".into(),
         Msg::SessionModelRequired => "Kein Modell konfiguriert: Verwenden Sie /model oder /provider, um vor dem Chat ein Modell hinzuzufügen.".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 Änderungen an der Standardkonfiguration erkannt (eigene Modelle, Standardauswahl und Stufen bleiben geschützt):\n   MCP- / skills-Einträge sind standardmäßig abgewählt. Mit Leertaste zum Überschreiben auswählen.\n   Dateien oder Verzeichnisse (↑/↓ navigieren, [Leertaste] auswählen/abwählen, [d] Diff anzeigen, [a] alle auswählen, [Enter] aktualisieren, [ESC] überspringen):\n".into(),
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("Quelle: {source} → Ziel (erstellen): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("Quelle: {source} → Ziel (überschreiben): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("Ziel (entfernen/migrieren): {target}").into(),
+        },
         Msg::ServerNoServices => "Keine JeikCode-Hostdienste installiert.".into(),
         Msg::WelcomeBannerLine1 => "Willkommen bei JeikCode — Ihrem Terminal-KI-Programmierassistenten".into(),
         Msg::WelcomeBannerLine2 => "Geben Sie eine Frage oder Aufgabe ein, um zu beginnen. Geben Sie / für Befehle ein.".into(),
@@ -114,6 +120,10 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactNothingShort => "(nichts zu komprimieren — Unterhaltung ist kurz)\n".into(),
         Msg::CompactStarting => "(Komprimierung mit LLM-Zusammenfassung...)\n".into(),
         Msg::CompactInterrupted => "(Komprimierung unterbrochen — die coding runtime wurde geändert oder gestoppt)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("Das Kontextfenster des Zielmodells ({window}) ist zu klein für Systemanweisungen, Werkzeugdefinitionen und Zusammenfassungs-Overhead (~{overhead}). Die automatische Komprimierung ist pausiert; vergrößere das Fenster, wechsle zu einem größeren Modell oder starte eine neue Sitzung.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("Mit dem vorherigen Modell komprimiert ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync => "Während der Live-Synchronisierung kann nicht komprimiert werden; führe zuerst /sync off aus".into(),
         Msg::CompactUnavailableDuringResync => "Komprimieren ist erst möglich, wenn die lokale Runtime die zuletzt synchronisierte Unterhaltung wiederhergestellt hat".into(),
         Msg::LocalRuntimeRestorePending => "Die lokale Runtime stellt die synchronisierte Unterhaltung wieder her; bitte warten".into(),

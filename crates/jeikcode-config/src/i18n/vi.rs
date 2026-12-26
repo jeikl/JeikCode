@@ -5,7 +5,7 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "Đã chia sẻ phiên hiện tại (đồng bộ trực tiếp với trình duyệt)".into(),
         Msg::SessionModelRequired => "Chưa cấu hình mô hình: dùng /model hoặc /provider để thêm nhà cung cấp và mô hình trước khi trò chuyện.".into(),
-        Msg::ConfigSyncIntroduction => "\n🔍 Phát hiện thay đổi cấu hình mặc định (đã bảo vệ mô hình tùy chỉnh, lựa chọn mô hình mặc định và cấp độ):\n   Các mục MCP / skills mặc định không được chọn (thường là kết nối tùy chỉnh); nhấn Space để chọn ghi đè.\n   Tệp hoặc thư mục sẽ ghi đè (↑/↓ di chuyển, [Space] chọn/bỏ chọn, [a] chọn tất cả, [Enter] cập nhật, [ESC] bỏ qua):\n".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 Phát hiện thay đổi cấu hình mặc định (đã bảo vệ mô hình tùy chỉnh, lựa chọn mô hình mặc định và cấp độ):\n   Các mục MCP / skills mặc định không được chọn (thường là kết nối tùy chỉnh); nhấn Space để chọn ghi đè.\n   Tệp hoặc thư mục sẽ ghi đè (↑/↓ di chuyển, [Space] chọn/bỏ chọn, [d] xem diff, [a] chọn tất cả, [Enter] cập nhật, [ESC] bỏ qua):\n".into(),
         Msg::ConfigSyncStatus { change, description } => {
             let status = match change {
                 super::ConfigSyncChange::New => " (tệp mới)",
@@ -13,6 +13,11 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
                 super::ConfigSyncChange::Obsolete => " (đã lỗi thời/nên dọn dẹp)",
             };
             format!("{description}{status}").into()
+        },
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("Nguồn: {source} -> Đích (tạo mới): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("Nguồn: {source} -> Đích (ghi đè): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("Đích (dọn dẹp/di chuyển): {target}").into(),
         },
         Msg::ConfigSyncUnchanged { skipped } => if skipped {
             "⏩ Đã bỏ qua cập nhật cấu hình mặc định bằng [ESC]; giữ nguyên cấu hình cục bộ.".into()
@@ -1041,6 +1046,10 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CompactStarting => "(đang thu gọn bằng tóm tắt LLM...)\n".into(),
         Msg::CompactInterrupted =>
             "(thu gọn bị gián đoạn — môi trường lập trình đã thay đổi hoặc dừng)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("Cửa sổ ngữ cảnh của mô hình đích ({window}) quá nhỏ cho chỉ dẫn hệ thống, định nghĩa công cụ và phần tóm tắt (~{overhead}). Đã tạm dừng tự động thu gọn; hãy tăng cửa sổ, chuyển sang mô hình lớn hơn hoặc tạo phiên mới.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("Đã thu gọn bằng mô hình trước đó ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync =>
             "Không thể thu gọn khi đồng bộ trực tiếp đang bật; chạy /sync off trước".into(),
         Msg::CompactUnavailableDuringResync =>

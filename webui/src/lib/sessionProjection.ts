@@ -25,7 +25,6 @@ import { isSteerUserMessage } from './turnTimer.ts';
 import {
   DISPLAY_TRUNCATION_MARK,
   transcriptHasOpenUserTurn,
-  unpaintedReplaySuffix,
   visibleUserText,
   withoutDisplayTruncation,
 } from './chatTerminal.ts';
@@ -281,27 +280,6 @@ function partMatchesPartId(part: MsgPart, partId: string): boolean {
   return partKnownIds(part).includes(partId);
 }
 
-/**
- * Merge two same-kind chunks. A replay/reconnect can deliver the SAME long
- * blob under a second part id; blind concatenation painted it twice in the
- * live bubble (disk reload was fine). Exact duplicates and full containment
- * collapse to the richer copy; short token-level repeats are left alone.
- */
-function mergePartText(previous: string, incoming: string): string {
-  if (!previous) return incoming;
-  if (!incoming) return previous;
-  if (previous === incoming) return previous;
-  // A part split at a token boundary can deliver only the tail of the body as
-  // a second part (e.g. "长会话刷新。" / "3 条，还是..."). If that exact tail is
-  // already present, appending it again is a replay, not new prose. Short
-  // tokens (<= 3 chars) still append so legitimate repeats are preserved.
-  if (incoming.length >= 4 && previous.endsWith(incoming)) return previous;
-  if (previous.length >= 4 && incoming.endsWith(previous)) return incoming;
-  if (incoming.length >= 40 && previous.includes(incoming)) return previous;
-  if (previous.length >= 40 && incoming.includes(previous)) return incoming;
-  return previous + incoming;
-}
-
 /** Merge two identities without losing the primary id or any absorbed alias. */
 function mergePartIdentity(
   target: { id?: string; ids?: string[] },
@@ -379,15 +357,11 @@ export function coalesceRoundParts(parts: MsgPart[]): MsgPart[] {
               partSegments(incoming as RevPart, incoming.id),
             )
           : undefined;
-        // New wire parts have already been applied exactly once by part_rev.
-        // A same-kind run between hard barriers is ONE display block: concatenate
-        // in arrival order, do not inspect/guess at the text. Content overlap
-        // dedupe remains only for legacy parts (no revision).
+        // 已全面要求 7.7+ 线协议携带 part_id + part_rev；同种连续部件直接按到达顺序拼接，
+        // 不再做基于文本内容的启发式重叠去重。
         const text = segments
           ? joinSegments(segments)
-          : (previous.rev != null && incoming.rev != null
-              ? (previous.text || '') + (incoming.text || '')
-              : mergePartText(previous.text || '', incoming.text || ''));
+          : (previous.text || '') + (incoming.text || '');
         out[target] = {
           ...previous,
           ...mergePartIdentity(previous, incoming),
@@ -1128,9 +1102,7 @@ function mergeAccumulatedReplay(existing: string, incoming: string): string {
   // 旧账本已经合并过多个 wire part 时，重放帧的前缀可能已经画在段尾。
   // 只能补“未画过的尾部”，否则会把重叠前缀重复追加一遍。
   const overlap = suffixPrefixOverlap(existing, incoming);
-  if (overlap > 0) return existing + incoming.slice(overlap);
-  const suffix = unpaintedReplaySuffix(existing, incoming);
-  return suffix ? existing + suffix : existing;
+  return overlap > 0 ? existing + incoming.slice(overlap) : existing;
 }
 
 /** `existing` 的后缀与 `incoming` 的前缀的最长重叠长度。 */
@@ -1332,21 +1304,12 @@ function mergeTextIntoParts(parts: MsgPart[], content: string, replay: boolean, 
         } as MsgPart;
         return next;
       }
-      const existing = (p.text || '').trim();
-      const incoming = content.trim();
-      // 关键防线：即使 replay 为 false（网络重连/未打序号），若该段已经是
-      // 画布尾部，就不再追加。这里不能要求 >20：body 在 token 边界被切成
-      // "长会话刷新。" / "3 条，还是..." 这类短后缀时，>20 的守卫会漏掉，
-      // 结果就是正文尾部又叠一份。<=3 字的正常 token 重复仍然追加。
-      if (incoming.length >= 4 && (existing === incoming || existing.endsWith(incoming))) {
-        return parts;
-      }
-      const text = mergePartText(p.text || '', content);
-      if (text === (p.text || '')) return parts;
+      // 无 part_rev 的实时增量（如 ArtifactDetector 拆出的代码块围栏/正文）
+      // 由 SSE 游标保序，直接按到达顺序追加，不做任何内容启发式去重。
       next[index] = {
         ...p,
         ...mergePartIdentity(p, { id: partId }),
-        text,
+        text: (p.text || '') + content,
       };
       return next;
     }
@@ -1374,30 +1337,16 @@ function mergeTextIntoParts(parts: MsgPart[], content: string, replay: boolean, 
       };
       return next;
     }
-    const suffix = unpaintedReplaySuffix(existing, content);
-    if (!suffix) return null;
     const next = parts.slice();
     next[index] = {
       ...previous,
       ...mergePartIdentity(previous, { id: partId }),
-      text: body + suffix,
+      text: body + content,
     };
     return next;
   }
 
-  // 画布上还没有这一段：它就是一整段新内容，原样落笔（不做跨部件后缀推算）。
-  // 唯一的例外是“已经完整画过的旧段迟到重放”——此时拿整条消息的已绘内容做
-  // 包含判定只是幂等去重，不会产生任何新字符。
-  if (!partId) {
-    const paintedTail = parts
-      .map((part) => (part.kind === 'text' ? part.text || '' : ''))
-      .join('')
-      .trimEnd();
-    const incoming = content.trim();
-    if (incoming && (paintedTail.endsWith(incoming) || paintedTail.includes(incoming))) {
-      return null;
-    }
-  }
+  // 画布上还没有这一段：它就是一整段新内容，原样落笔（不做跨部件或无 partId 的启发式去重）。
   return [...parts, { kind: 'text', text: content, ...(partId ? { id: partId } : {}) }];
 }
 
@@ -1471,12 +1420,10 @@ function mergeReasoningIntoParts(parts: MsgPart[], content: string, replay: bool
     if (existingIdx >= 0) {
       const next = parts.slice();
       const p = next[existingIdx] as { kind: 'reasoning'; text: string; id?: string; ids?: string[] };
-      const text = mergePartText(p.text || '', content);
-      if (text === (p.text || '')) return parts;
       next[existingIdx] = {
         ...p,
         ...mergePartIdentity(p, { id: partId }),
-        text,
+        text: (p.text || '') + content,
       };
       return next;
     }
@@ -1506,14 +1453,12 @@ function mergeReasoningIntoParts(parts: MsgPart[], content: string, replay: bool
       };
       return nextParts;
     }
-    // 未画过的增量后缀 → 原地追加到该思考部件尾部！
-    const suffix = unpaintedReplaySuffix(p.text || '', content);
-    if (!suffix) return null;
+    // 同一部件内非前缀/非包含增量直接追加，不再调用旧版空白折叠启发式。
     const nextParts = parts.slice();
     nextParts[existingIdx] = {
       ...p,
       ...mergePartIdentity(p, { id: partId }),
-      text: (p.text || '') + suffix,
+      text: (p.text || '') + content,
     };
     return nextParts;
   }
@@ -1549,21 +1494,6 @@ function replaceTruncatedParts(
   const next = parts.slice();
   next[index] = { ...part, ...identity, text: incoming };
   return next;
-}
-
-/** Chunk still worth appending. Empty means the replay is already on the row. */
-export function visibleToolChunk(
-  parts: MsgPart[],
-  callId: string | undefined,
-  chunk: string,
-  replay: boolean,
-): string {
-  if (!replay) return chunk;
-  const row = callId
-    ? parts.find((part) => part.kind === 'tool' && part.tool.id === callId)
-    : [...parts].reverse().find((part) => part.kind === 'tool');
-  const painted = row && row.kind === 'tool' ? row.tool.output ?? '' : '';
-  return unpaintedReplaySuffix(painted, chunk);
 }
 
 export function foldLiveTodo(input: {

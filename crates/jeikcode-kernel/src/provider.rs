@@ -252,6 +252,20 @@ pub trait LlmProvider: Send + Sync {
         self.chat_stream(messages, tools, options).await
     }
 
+    /// 返回当前已排队生效（若无排队则为当前）的模型名，供热切降窗前的预算与日志对齐。
+    fn effective_model_name(&self) -> String {
+        self.model_name().to_string()
+    }
+
+    /// 若正在从更大的上下文窗口跨模型切换至 `target_window`，返回旧模型的只读快照
+    /// 供 `ModelDownshift` 先以旧模型执行压缩；同一模型手动调小窗口返回 `None`。
+    fn downshift_snapshot(&self, _target_window: u32) -> Option<PinnedProviderSnapshot> {
+        None
+    }
+
+    /// 清除空闲切模阶段暂存的旧模型降窗快照（通常在新模型首轮请求成功后调用）。
+    fn clear_downshift_snapshot(&self) {}
+
     /// 原子捕获当前已生效模型的只读快照（模型名、窗口、请求选项、作用域及可选独立连接），
     /// 供后台预压缩在起飞瞬间与主会话的切模型队列完全解耦。
     fn pinned_snapshot(&self) -> PinnedProviderSnapshot {

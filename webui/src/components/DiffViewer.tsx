@@ -6,10 +6,24 @@ interface DiffViewerProps {
   filePath: string;
   commitHash?: string;
   commitMessage?: string;
+  oldHeaderLabel?: string;
+  oldHeaderPath?: string;
+  newHeaderLabel?: string;
+  newHeaderPath?: string;
 }
 
-export function DiffViewer({ diffText, filePath, commitHash, commitMessage }: DiffViewerProps) {
+export function DiffViewer({
+  diffText,
+  filePath,
+  commitHash,
+  commitMessage,
+  oldHeaderLabel,
+  oldHeaderPath,
+  newHeaderLabel,
+  newHeaderPath,
+}: DiffViewerProps) {
   const rows = useMemo(() => pairDiffLines(parseUnifiedDiff(diffText)), [diffText]);
+  const hasColumnHeaders = Boolean(oldHeaderLabel || newHeaderLabel);
 
   // 清理可能包含旧格式冗余文件名的 commitMessage (如 "Working Tree: xxx")
   const displayMsg = useMemo(() => {
@@ -42,6 +56,24 @@ export function DiffViewer({ diffText, filePath, commitHash, commitMessage }: Di
             <col style="width: 48px" /><col style="width: 16px" /><col style="width: calc(50% - 64px)" />
             <col style="width: 48px" /><col style="width: 16px" /><col style="width: calc(50% - 64px)" />
           </colgroup>
+          {hasColumnHeaders && (
+            <thead class="diff-col-head">
+              <tr>
+                <th colspan={3} class="diff-col-head-cell is-old">
+                  <div class="diff-col-head-inner">
+                    {oldHeaderLabel ? <span class="diff-col-role is-old">{oldHeaderLabel}</span> : null}
+                    {oldHeaderPath ? <span class="diff-col-path" title={oldHeaderPath}>{oldHeaderPath}</span> : null}
+                  </div>
+                </th>
+                <th colspan={3} class="diff-col-head-cell is-new">
+                  <div class="diff-col-head-inner">
+                    {newHeaderLabel ? <span class="diff-col-role is-new">{newHeaderLabel}</span> : null}
+                    {newHeaderPath ? <span class="diff-col-path" title={newHeaderPath}>{newHeaderPath}</span> : null}
+                  </div>
+                </th>
+              </tr>
+            </thead>
+          )}
           <tbody>
             {rows.map((row, idx) => {
               if (row.full) {

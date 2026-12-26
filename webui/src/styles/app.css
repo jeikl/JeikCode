@@ -1905,6 +1905,64 @@ body {
   color: var(--app-secondary-foreground);
   line-height: 1.4;
 }
+.config-sync-item-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 2px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--app-primary-foreground) 4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--app-primary-border-color) 70%, transparent);
+}
+.config-sync-diff-direction {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--app-primary-foreground) 4%, transparent);
+  border: 1px solid var(--app-primary-border-color);
+}
+.config-sync-path-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.config-sync-path-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--app-secondary-foreground);
+}
+.config-sync-path-value {
+  font-family: var(--app-monospace-font-family);
+  font-size: 11px;
+  color: var(--app-primary-foreground);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.config-sync-path-value.is-source {
+  color: var(--app-diff-addition-foreground, #34d399);
+}
+.config-sync-path-value.is-target {
+  color: var(--app-diff-deletion-foreground, #f87171);
+}
+.config-sync-direction-arrow {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--app-brand, #3b82f6);
+  flex-shrink: 0;
+}
+:root[data-theme='light'] .config-sync-item-paths,
+:root[data-theme='light'] .config-sync-diff-direction {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
 .config-sync-footer {
   display: flex;
   justify-content: flex-end;
@@ -3344,6 +3402,48 @@ body {
   font-family: var(--app-mono-font-family, monospace);
   font-size: 12px;
   line-height: 20px;
+}
+.diff-col-head-cell {
+  text-align: left;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--app-border, rgba(255, 255, 255, 0.1));
+  background: rgba(255, 255, 255, 0.04);
+  vertical-align: top;
+}
+.diff-col-head-cell.is-old {
+  border-right: 1px solid var(--app-border, rgba(255, 255, 255, 0.1));
+}
+.diff-col-head-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.diff-col-role {
+  font-family: var(--app-sans-font-family);
+  font-size: 11px;
+  font-weight: 600;
+}
+.diff-col-role.is-old {
+  color: var(--app-diff-deletion-foreground, #f87171);
+}
+.diff-col-role.is-new {
+  color: var(--app-diff-addition-foreground, #34d399);
+}
+.diff-col-path {
+  font-family: var(--app-mono-font-family, monospace);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--app-secondary-foreground);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+:root[data-theme='light'] .diff-col-head-cell {
+  background: #f1f5f9;
+  border-bottom-color: #cbd5e1;
+}
+:root[data-theme='light'] .diff-col-head-cell.is-old {
+  border-right-color: #cbd5e1;
 }
 .diff-row {
   transition: background-color 0.08s ease;
@@ -7149,6 +7249,31 @@ html[data-keyboard-open] .chat-landing {
 }
 :root[data-theme='dark'] .context-ring.is-estimated .context-ring-center {
   color: #facc15;
+}
+/* 超出模型窗口上限时统一切为红色强提醒（优先于缓存绿/黄配色）。 */
+.context-ring.is-over-limit .context-ring-used,
+.context-ring.is-over-limit .context-ring-cachedArc,
+:root[data-theme='dark'] .context-ring.is-over-limit .context-ring-cachedArc {
+  stroke: #ef4444;
+}
+.context-ring.is-over-limit .context-ring-center,
+:root[data-theme='dark'] .context-ring.is-over-limit .context-ring-center {
+  color: #f87171;
+}
+:root[data-theme='light'] .context-ring.is-over-limit .context-ring-center {
+  color: #dc2626;
+}
+.token-pill.token-total.is-over-limit {
+  color: #ef4444;
+  font-weight: 600;
+}
+:root[data-theme='light'] .token-pill.token-total.is-over-limit {
+  color: #dc2626;
+}
+.token-popover-progress-box.is-over-limit .token-popover-progress-val,
+.token-popover-progress-box.is-over-limit .token-popover-progress-pct {
+  color: #ef4444;
+  font-weight: 600;
 }
 
 .input-turn-controls {
@@ -11862,6 +11987,17 @@ html[data-keyboard-open] .chat-landing {
   transform: translateY(0);
   pointer-events: auto;
 }
+.ds-info-tip-popover.is-portal {
+  position: fixed;
+  bottom: auto;
+  inset-inline-start: auto;
+  z-index: 100200;
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  pointer-events: none;
+  transition: none;
+}
 .ds-setting-desc {
   font-size: 12px;
   line-height: 17px;
@@ -15350,8 +15486,8 @@ html[data-keyboard-open] .chat-landing {
 .fork-popover {
   position: fixed;
   z-index: 8000;
-  width: min(610px, calc(100vw - 24px));
-  padding: 8px 10px;
+  width: min(460px, calc(100vw - 24px));
+  padding: 10px;
   border-radius: 12px;
   border: 1px solid var(--app-menu-border, rgba(255, 255, 255, 0.14));
   background: var(--app-menu-background, #181a20);
@@ -15414,21 +15550,23 @@ html[data-keyboard-open] .chat-landing {
   order: 1;
   flex: 1 1 auto;
   min-width: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
 }
 .fork-popover-workspace {
-  order: 1;
-  flex: 1 1 200px;
+  grid-column: 1 / -1;
+  grid-row: 1;
   min-width: 0;
 }
 .fork-popover-workspace .custom-select-dropdown {
   max-height: 210px;
 }
 .fork-popover-title-input {
-  order: 2;
-  flex: 1 1 170px;
+  grid-column: 1;
+  grid-row: 2;
+  width: 100%;
   min-width: 0;
   height: 32px;
   padding: 0 10px;
@@ -15449,7 +15587,8 @@ html[data-keyboard-open] .chat-landing {
   color: #0f172a;
 }
 .fork-popover-confirm-btn {
-  order: 3;
+  grid-column: 2;
+  grid-row: 2;
   flex-shrink: 0;
   width: 32px;
   height: 32px;
@@ -15465,21 +15604,12 @@ html[data-keyboard-open] .chat-landing {
   cursor: pointer;
   transition: filter 0.14s ease, opacity 0.14s ease;
 }
-/* 用户气泡向左展开：[会话名] [工作区+资源管理器] [✓] | [复制到/移动到] */
+/* 用户气泡向左展开：右侧菜单栏贴近按钮，左侧保持上行工作区、下行标题 + 确认双行布局。 */
 .fork-popover.dir-left .fork-popover-controls {
   order: 0;
 }
 .fork-popover.dir-left .fork-popover-menu {
   order: 1;
-}
-.fork-popover.dir-left .fork-popover-title-input {
-  order: 1;
-}
-.fork-popover.dir-left .fork-popover-workspace {
-  order: 2;
-}
-.fork-popover.dir-left .fork-popover-confirm-btn {
-  order: 3;
 }
 .fork-popover-confirm-btn:hover:not(:disabled) {
   filter: brightness(1.08);

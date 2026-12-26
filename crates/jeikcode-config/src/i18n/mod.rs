@@ -133,6 +133,26 @@ pub fn format_compaction_interrupted() -> String {
     t(Msg::CompactInterrupted).into_owned()
 }
 
+pub fn format_compaction_window_too_small(window: u32, overhead: usize) -> String {
+    let window_str = fmt_compaction_tokens(window as usize);
+    let overhead_str = fmt_compaction_tokens(overhead);
+    t(Msg::CompactWindowTooSmall {
+        window: &window_str,
+        overhead: &overhead_str,
+    })
+    .into_owned()
+}
+
+pub fn format_compaction_model_downshift_note(from_window: u32, to_window: u32) -> String {
+    let from_str = fmt_compaction_tokens(from_window as usize);
+    let to_str = fmt_compaction_tokens(to_window as usize);
+    t(Msg::CompactModelDownshiftNote {
+        from_window: &from_str,
+        to_window: &to_str,
+    })
+    .into_owned()
+}
+
 pub fn format_agent_retry_empty(attempt: u32, max: u32, wait: u64) -> String {
     t(Msg::AgentRetryEmpty { attempt, max, wait }).into_owned()
 }

@@ -564,6 +564,14 @@ impl CompactionSuppressionState {
                     self.consecutive_transient_failures.saturating_add(1);
                 self.last_reason = Some("summary_degenerate".to_string());
             }
+            SummarizeFailure::PayloadTooLarge { .. }
+            | SummarizeFailure::WindowBudgetInfeasible { .. } => {
+                self.tier = Some(CompactionSuppressionTier::Size);
+                self.last_reason = Some(match fail {
+                    SummarizeFailure::PayloadTooLarge { message } => message.clone(),
+                    other => other.log_kind().1,
+                });
+            }
             SummarizeFailure::NoProvider => {}
         }
     }
@@ -595,10 +603,12 @@ impl CompactionSuppressionState {
         }
     }
 
-    pub(super) fn on_model_switched(&mut self) {
+    pub(super) fn on_model_switched(&mut self) -> bool {
+        let had_suppression = self.tier.is_some() || self.consecutive_transient_failures > 0;
         self.tier = None;
         self.last_reason = None;
         self.consecutive_transient_failures = 0;
+        had_suppression
     }
 
     pub(super) fn suppression_label(&self) -> Option<String> {

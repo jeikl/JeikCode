@@ -27,7 +27,6 @@ import {
   queueCardAlreadyDelivered,
   queueCardAlreadyOnCanvas,
   queueCardPresentInOutline,
-  unpaintedReplaySuffix,
   mergeDiskWithUnpersistedTail,
   mergeAuthoritativeTail,
   reconcileUnpersistedLocalTail,
@@ -911,7 +910,20 @@ test('composer context meter falls back to 0/limit before first turn', () => {
   assert.equal(active.hasData, true);
   assert.equal(active.pillLabel, '12k/1.0M');
   assert.equal(active.pctOfLimit, 1);
+  assert.equal(active.rawPctOfLimit, 1);
+  assert.equal(active.overLimit, false);
   assert.equal(active.ringCenterLabel, '50');
+
+  // 超出小模型窗口（如 725k/262k）：pctOfLimit 仍钳 100 供进度条宽度使用，rawPctOfLimit 与 overLimit 如实暴露。
+  const over = buildComposerContextMeter(
+    { prompt: 725_000, completion: 0, total: 725_000, cached: 0 },
+    262_144,
+    fmt,
+  );
+  assert.equal(over.pctOfLimit, 100);
+  assert.equal(over.rawPctOfLimit, 277);
+  assert.equal(over.overLimit, true);
+  assert.equal(over.ringCenterLabel, '—');
 });
 
 test('composer context meter separates context occupancy from turn-cumulative output', () => {
@@ -1129,52 +1141,6 @@ test('new/draft sessions stay on the landing page instead of continue-session ch
       activeSession: { id: 'abc', project_hash: 'h', message_count: 4 },
     }),
     false,
-  );
-});
-
-test('coalesced replay appends only the unpainted suffix', () => {
-  assert.equal(unpaintedReplaySuffix('hello', 'hello world'), ' world');
-  assert.equal(unpaintedReplaySuffix('hello world', 'hello'), '');
-  assert.equal(unpaintedReplaySuffix('hello world', 'hello world'), '');
-  assert.equal(unpaintedReplaySuffix('', 'fresh'), 'fresh');
-  assert.equal(unpaintedReplaySuffix('上一轮', '这一轮才开始'), '这一轮才开始');
-
-  // 弱网重连的真实形态：磁盘里是换行，重放帧里是空格（空白几何不同，正文相同）。
-  // 旧实现按 painted.length（折叠后仍含空格）去数 incoming 的非空白字符，
-  // 多吃了空格数那么多个字，重放尾巴被切成残缺半句。
-  assert.equal(
-    unpaintedReplaySuffix('第一段\n第二段 第三段 第四段', '第一段 第二段 第三段 第四段 第五段 第六段 第七段'),
-    ' 第五段 第六段 第七段',
-  );
-  assert.equal(
-    unpaintedReplaySuffix('A B C D E F', 'A B C D E F GH IJKLMN'),
-    ' GH IJKLMN',
-  );
-});
-
-test('a whitespace-only live delta keeps its newlines (never swallowed by replay dedup)', () => {
-  // provider 常把 "\n\n" 作为独立 delta 发出：画布末尾已有正文，但这段空白尚未画过。
-  // 旧实现 collapseWs 后 chunk 为空 → 被当成“已画过”丢弃 → 行/列表粘连（刷新才恢复）。
-  assert.equal(unpaintedReplaySuffix('不是死字段', '\n\n'), '\n\n');
-  assert.equal(unpaintedReplaySuffix('2. 但底层 Args', '\n'), '\n');
-  // 确已画过的同一段空白仍要去重（重放/重复帧不得叠空行）。
-  assert.equal(unpaintedReplaySuffix('第一点\n\n', '\n\n'), '');
-  assert.equal(unpaintedReplaySuffix('第一点\n', '\n'), '');
-  // 空白 + 正文：换行必须保留，不能折叠成 "2. 但底层"。
-  assert.equal(unpaintedReplaySuffix('第一点', '\n\n2. 但底层 Args'), '\n\n2. 但底层 Args');
-});
-
-test('a replayed chunk repairs a glued canvas by restoring only its layout whitespace', () => {
-  // 旧版本丢过换行导致的粘连画布：非空白内容已画过，重放帧只应补回换行，
-  // 不得重复正文，也不得永远粘着。
-  assert.equal(
-    unpaintedReplaySuffix('一、不是死字段2. 但底层也接受顶层开关', '\n\n2. 但底层也接受顶层开关'),
-    '\n\n',
-  );
-  // 同形重放（骨架一致）仍去重，不叠空行。
-  assert.equal(
-    unpaintedReplaySuffix('一、不是死字段\n\n2. 但底层也接受顶层开关', '\n\n2. 但底层也接受顶层开关'),
-    '',
   );
 });
 

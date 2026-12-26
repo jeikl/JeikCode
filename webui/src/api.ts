@@ -5423,6 +5423,8 @@ export interface ConfigDiffItem {
   relative_path: string;
   description: string;
   target_path: string;
+  source_kind?: 'builtin_asset' | 'merged_with_local' | 'local_obsolete';
+  source_path?: string;
   kind: 'new' | 'modified' | 'obsolete';
   selected: boolean;
   unified_diff?: string;

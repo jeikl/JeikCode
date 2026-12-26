@@ -5,7 +5,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "已共享当前会话（与浏览器实时互通）".into(),
         Msg::SessionModelRequired => "未配置模型：请先使用 /model 或 /provider 添加提供商和模型后再开始对话。".into(),
-        Msg::ConfigSyncIntroduction => "\n🔍 检测到默认配置（已自动保护用户模型、默认选择模型与档位等自定义项）发生更改：\n   MCP / skills 相关项默认不勾选（多为用户自定义接线），可用空格勾选后覆盖。\n   覆盖文件或目录项如下（使用 ↑/↓ 导航，[空格] 选择/取消，[a] 全选，[Enter] 确认更新，[ESC] 跳过）：\n".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 检测到默认配置（已自动保护用户模型、默认选择模型与档位等自定义项）发生更改：\n   MCP / skills 相关项默认不勾选（多为用户自定义接线），可用空格勾选后覆盖。\n   覆盖文件或目录项如下（使用 ↑/↓ 导航，[空格] 选择/取消，[d] 查看差异，[a] 全选，[Enter] 确认更新，[ESC] 跳过）：\n".into(),
         Msg::ConfigSyncStatus { change, description } => {
             let status = match change {
                 super::ConfigSyncChange::New => " (新增文件)",
@@ -13,6 +13,11 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
                 super::ConfigSyncChange::Obsolete => " (已废弃/建议清理)",
             };
             format!("{description}{status}").into()
+        },
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("源：{source} → 目标（新建）：{target}").into(),
+            super::ConfigSyncChange::Modified => format!("源：{source} → 目标（覆盖）：{target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("目标（清理/迁移）：{target}").into(),
         },
         Msg::ConfigSyncUnchanged { skipped } => if skipped {
             "⏩ 已按 [ESC] 跳过默认配置文件更新，保持当前本地配置不变。".into()
@@ -1069,6 +1074,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CompactNothingShort => "（无需压缩 — 当前对话较短）\n".into(),
         Msg::CompactStarting => "（正在使用 LLM 摘要进行压缩...）\n".into(),
         Msg::CompactInterrupted => "（压缩已中断 — coding runtime 已变更或停止）\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("目标模型上下文窗口（{window}）不足以容纳系统提示词、工具定义与摘要开销（约 {overhead}），已暂停自动压缩；请调大窗口、切换更大模型或新开会话。").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("已由原模型完成降窗压缩（{from_window} → {to_window}）").into(),
         Msg::CompactUnavailableDuringSync =>
             "同步模式下 /compact 暂不可用；请先执行 /sync off".into(),
         Msg::CompactUnavailableDuringResync =>

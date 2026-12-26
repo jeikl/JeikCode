@@ -5,6 +5,12 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
     match msg {
         Msg::SessionShared => "Текущая сессия открыта для общего доступа (синхронизация с браузером)".into(),
         Msg::SessionModelRequired => "Модель не настроена: используйте /model или /provider для добавления перед началом диалога.".into(),
+        Msg::ConfigSyncIntroduction => "\n🔍 Обнаружены изменения конфигурации по умолчанию (пользовательские модели, выбор модели и уровни защищены):\n   Элементы MCP / skills по умолчанию не отмечены. Нажмите Space, чтобы выбрать их для перезаписи.\n   Файлы или каталоги для обновления (↑/↓ выбор, [Space] отметить/снять, [d] показать diff, [a] выбрать все, [Enter] применить, [ESC] пропустить):\n".into(),
+        Msg::ConfigSyncSourceTarget { change, source, target } => match change {
+            super::ConfigSyncChange::New => format!("Источник: {source} → Цель (создать): {target}").into(),
+            super::ConfigSyncChange::Modified => format!("Источник: {source} → Цель (перезаписать): {target}").into(),
+            super::ConfigSyncChange::Obsolete => format!("Цель (удалить/перенести): {target}").into(),
+        },
         Msg::ServerNoServices => "Службы JeikCode не установлены.".into(),
         Msg::WelcomeBannerLine1 => "Добро пожаловать в JeikCode — ваш ИИ-ассистент в терминале".into(),
         Msg::WelcomeBannerLine2 => "Введите вопрос или задачу для начала диалога. Введите / для списка команд.".into(),
@@ -114,6 +120,10 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CompactNothingShort => "(нечего сжимать — разговор короткий)\n".into(),
         Msg::CompactStarting => "(сжатие с помощью LLM-сводки...)\n".into(),
         Msg::CompactInterrupted => "(сжатие прервано — coding runtime изменился или остановлен)\n".into(),
+        Msg::CompactWindowTooSmall { window, overhead } =>
+            format!("Окно контекста целевой модели ({window}) слишком мало для системных инструкций, определений инструментов и накладных расходов сводки (~{overhead}). Автосжатие приостановлено; увеличьте окно, выберите более крупную модель или начните новый сеанс.").into(),
+        Msg::CompactModelDownshiftNote { from_window, to_window } =>
+            format!("Сжатие выполнено предыдущей моделью ({from_window} → {to_window})").into(),
         Msg::CompactUnavailableDuringSync => "Нельзя сжимать при активной live-синхронизации; сначала выполните /sync off".into(),
         Msg::CompactUnavailableDuringResync => "Нельзя сжимать, пока локальный runtime не восстановит последний синхронизированный диалог".into(),
         Msg::LocalRuntimeRestorePending => "Локальный runtime восстанавливает синхронизированный диалог; подождите".into(),

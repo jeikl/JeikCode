@@ -2444,6 +2444,7 @@ impl RunningAgent {
             raw_ctx_window: raw_window,
             anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
             runtime_config: Some(rt_cfg),
+            downshift_provider: None,
         };
         let _ = self.compaction.maybe_start_precompute(&view);
     }
@@ -2665,7 +2666,12 @@ impl RunningAgent {
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, &trigger);
         let pinned = self.provider.pinned_snapshot();
-        let raw_window = if pinned.context_window > 0 {
+        // 热切排队尚未 apply_pending() 时，`context_window()` / `effective_model_name()` 已指向新目标模型，
+        // 而 `downshift_snapshot(raw_window)` 会保留旧大窗口模型供 ModelDownshift 先执行压缩。
+        let live_window = self.provider.context_window();
+        let raw_window = if live_window > 0 {
+            live_window
+        } else if pinned.context_window > 0 {
             pinned.context_window
         } else {
             convo
@@ -2673,6 +2679,9 @@ impl RunningAgent {
                 .map(|m| m.ctx_window)
                 .unwrap_or(ctx_window)
         };
+        let target_model_name = self.provider.effective_model_name();
+        let target_provider_scope = self.provider.provider_scope();
+        let downshift_provider = self.provider.downshift_snapshot(raw_window);
         let wire_messages = convo.model_history();
         let history_before_est = crate::message::estimate_history_tokens(&convo.messages) as usize;
         let tool_defs = self.tools.defs();
@@ -2703,11 +2712,12 @@ impl RunningAgent {
                 wire_messages: Some(&wire_messages),
                 tools: &tool_defs,
                 chat_options: Some(&effective_options),
-                model_id: &pinned.model_name,
-                provider_scope: &pinned.provider_scope,
+                model_id: &target_model_name,
+                provider_scope: &target_provider_scope,
                 raw_ctx_window: raw_window,
                 anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
                 runtime_config: runtime_cfg,
+                downshift_provider,
             };
             // 仅在前端配置为 `precompute`（预压缩）模式且命中已就绪暂存（0ms 瞬换）时
             // 跳过 `CompactionStarted` 避免前端闪烁；`legacy` 模式完全保持原生广播。
@@ -2721,6 +2731,7 @@ impl RunningAgent {
             self.compaction.plan(&view).await
         };
         let mut plan_metrics = plan.metrics.take();
+        let blocked_notice = plan.blocked_notice.take();
         let consumed_precompute = plan.consumed_precompute;
         let commit_started_at = std::time::Instant::now();
         // Prepare the complete next conversation without changing the live state.
@@ -2842,12 +2853,31 @@ impl RunningAgent {
                 severity: NoticeSeverity::Info,
                 status: NoticeStatus::Settled,
                 revision: 1,
-                text: i18n::format_compaction_mark(
-                    report.removed,
-                    est_before,
-                    est_after,
-                    fold_reason,
-                ),
+                text: {
+                    let base = i18n::format_compaction_mark(
+                        report.removed,
+                        est_before,
+                        est_after,
+                        fold_reason,
+                    );
+                    if let (Some(ref m), Some(ref prev)) =
+                        (&plan_metrics, self.provider.downshift_snapshot(raw_window))
+                    {
+                        if m.summary_mode == "model_downshift" {
+                            format!(
+                                "{base} · {}",
+                                i18n::format_compaction_model_downshift_note(
+                                    prev.context_window,
+                                    raw_window,
+                                )
+                            )
+                        } else {
+                            base
+                        }
+                    } else {
+                        base
+                    }
+                },
                 anchor_message_id: pre_compact_anchor,
                 anchor_part_id: None,
                 turn_id: ctx.map(|c| c.turn_id),
@@ -2889,6 +2919,8 @@ impl RunningAgent {
             metrics: plan_metrics,
         });
         if let Some(notice) = post_compact_notice {
+            self.rt.emit(AgentEvent::SystemNotice(notice));
+        } else if let Some(notice) = blocked_notice {
             self.rt.emit(AgentEvent::SystemNotice(notice));
         }
         Some(report)
@@ -4799,24 +4831,91 @@ impl RunningAgent {
                 );
             }
             let round_pinned = self.provider.pinned_snapshot();
-            if round_pinned.model_name != observed_model_window.0
-                || round_pinned.context_window != observed_model_window.1
-            {
-                self.compaction.on_model_switched(
-                    input_watermark_budget(round_pinned.context_window),
-                    &convo.messages,
-                );
-                observed_model_window =
-                    (round_pinned.model_name.clone(), round_pinned.context_window);
+            let live_model = self.provider.effective_model_name();
+            let live_win = self.provider.context_window();
+            if live_model != observed_model_window.0 || live_win != observed_model_window.1 {
+                self.compaction
+                    .on_model_switched(input_watermark_budget(live_win), &convo.messages);
+                observed_model_window = (live_model.clone(), live_win);
             }
             {
-                let win = round_pinned.context_window;
+                let win = live_win;
                 last_appended_only = appended_only;
                 last_wire_est =
                     self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
             }
+            // 跨模型降窗前置压制：在 chat_stream() 真正应用 pending 切换前，若旧模型窗口更大且当前占用已超新水位，
+            // 且没有兼容的就绪预压缩侧车，立即以旧模型为执行端、新窗口为目标端完成一次 ModelDownshift 压缩。
+            if self.compaction.is_enabled()
+                && self.provider.downshift_snapshot(live_win).is_some()
+                && convo
+                    .messages
+                    .iter()
+                    .any(|m| m.role == crate::message::Role::Assistant)
+            {
+                let budget = input_watermark_budget(live_win);
+                let rt_cfg_opt = self.effective_compaction_config();
+                let eff_thresh = self.effective_compact_threshold().unwrap_or(0.88);
+                let target_wm = rt_cfg_opt
+                    .as_ref()
+                    .map(|c| c.watermark(budget))
+                    .unwrap_or_else(|| ((budget as f64) * (eff_thresh as f64)).floor() as u32);
+                if budget > 0 && last_wire_est >= target_wm {
+                    let util = last_wire_est as f32 / budget as f32;
+                    let pre_view = CompactionView {
+                        messages: &convo.messages,
+                        trigger: CompactTrigger::Auto { utilization: util },
+                        ctx_window: budget,
+                        used_tokens: last_wire_est,
+                        utilization: util,
+                        sacred_floor: convo.sacred_floor(),
+                        at_turn_boundary: false,
+                        now_ms: now_epoch_ms(),
+                        compact_threshold: self.effective_compact_threshold(),
+                        allow_tier15_fallback: false,
+                        compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                        wire_messages: Some(&messages),
+                        tools: &defs,
+                        chat_options: round_pinned.chat_options.as_ref(),
+                        model_id: &live_model,
+                        provider_scope: &self.provider.provider_scope(),
+                        raw_ctx_window: live_win,
+                        anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                        runtime_config: rt_cfg_opt,
+                        downshift_provider: self.provider.downshift_snapshot(live_win),
+                    };
+                    if !self.is_precompute_mode()
+                        || !self.compaction.has_ready_precompute(&pre_view)
+                    {
+                        let report = self
+                            .run_compaction(
+                                convo,
+                                CompactTrigger::Auto { utilization: util },
+                                Some(&turn_ctx),
+                                false,
+                                false,
+                            )
+                            .await;
+                        if report.is_some_and(|r| r.committed) {
+                            messages = convo.model_history();
+                            self.hooks.pre_request(&mut messages, &turn_ctx).await;
+                            let stored_wire = convo.model_history();
+                            appended_only &= messages.len() >= stored_wire.len()
+                                && messages[..stored_wire.len()] == stored_wire[..];
+                            Conversation::repair_pairing(&mut messages);
+                            last_appended_only = appended_only;
+                            last_wire_est = self.estimate_wire_prompt_tokens(
+                                convo,
+                                &messages,
+                                tool_defs_est,
+                                live_win,
+                            );
+                        }
+                    }
+                }
+            }
             if self.compaction.is_enabled() && self.is_precompute_mode() {
-                let win = round_pinned.context_window;
+                let win = live_win;
                 let budget = input_watermark_budget(win);
                 let util = if budget > 0 {
                     last_wire_est as f32 / budget as f32
@@ -4839,11 +4938,12 @@ impl RunningAgent {
                     wire_messages: Some(&messages),
                     tools: &defs,
                     chat_options: round_pinned.chat_options.as_ref(),
-                    model_id: &round_pinned.model_name,
-                    provider_scope: &round_pinned.provider_scope,
+                    model_id: &live_model,
+                    provider_scope: &self.provider.provider_scope(),
                     raw_ctx_window: win,
                     anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
                     runtime_config: rt_cfg_opt.clone(),
+                    downshift_provider: None,
                 };
                 let hit_max_takeover = self.compaction.has_inflight_precompute()
                     && rt_cfg_opt
@@ -5240,6 +5340,7 @@ impl RunningAgent {
                     }
                     overflow_attempt = 0; // a successful open resets the per-round counter
                     media_budget_scale_shift = 0;
+                    self.provider.clear_downshift_snapshot();
                     s
                 }
                 Err(e) if soft_landing_active => {

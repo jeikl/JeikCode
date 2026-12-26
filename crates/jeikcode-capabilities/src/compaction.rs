@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use jeikcode_kernel::event::{NoticeKind, NoticeSeverity, NoticeStatus, SystemNotice};
 use jeikcode_kernel::message::{
     complete_turn_starts, CompactFoldReason, CompactTrigger, CompactionMetrics, CompactionPlan,
     CompactionStage, CompactionStrategy, CompactionView, ContextCompactionRuntimeConfig, Message,
@@ -1163,6 +1164,114 @@ impl OverflowCompaction {
         out
     }
 
+    /// 为预算无解的目标窗口构造一次性的结构化警告卡片（11 语种本地化）。
+    fn make_window_too_small_notice(&self, raw_ctx: u32, base_overhead: usize) -> SystemNotice {
+        let event_id = format!("compact-window-too-small:{raw_ctx}:{base_overhead}");
+        SystemNotice {
+            part_id: format!("{event_id}:1:notice"),
+            event_id,
+            kind: NoticeKind::Warning,
+            severity: NoticeSeverity::Warning,
+            status: NoticeStatus::Settled,
+            revision: 1,
+            text: jeikcode_config::i18n::format_compaction_window_too_small(raw_ctx, base_overhead),
+            anchor_message_id: None,
+            anchor_part_id: None,
+            turn_id: None,
+            persist: false,
+        }
+    }
+
+    /// 检查目标窗口是否足以容纳摘要与基础系统/工具开销；无解时落库 SQLite 并按需记录粘性 `Size` 抑制。
+    fn reject_if_target_window_infeasible(
+        &self,
+        view: &CompactionView<'_>,
+        stage_label: &str,
+        record_suppression: bool,
+    ) -> Option<CompactionPlan> {
+        if view.raw_ctx_window == 0 {
+            return None;
+        }
+        let Err((base_overhead, usable_budget)) = compaction_summary::check_summary_window_budget(
+            view.raw_ctx_window,
+            view.tools,
+            None,
+            None,
+        ) else {
+            return None;
+        };
+        let detail = serde_json::json!({
+            "raw_ctx": view.raw_ctx_window,
+            "target_budget": view.ctx_window,
+            "base_overhead": base_overhead,
+            "usable_budget": usable_budget,
+        });
+        tracing::warn!(
+            session_id = self.session_id.as_deref().unwrap_or("-"),
+            ts_ms = compaction_now_ms(),
+            lifecycle = "window_budget_infeasible",
+            status = "failed",
+            stage = stage_label,
+            raw_ctx = view.raw_ctx_window,
+            base_overhead,
+            usable_budget,
+            "target model window is too small for summary overhead; refusing compaction"
+        );
+        compaction_precompute::emit_lifecycle_event(
+            self.telemetry_sessions_root.as_deref(),
+            self.session_id.as_deref(),
+            "window_budget_infeasible",
+            "failed",
+            None,
+            Some(stage_label),
+            None,
+            None,
+            Some(u64::from(view.used_tokens)),
+            Some(u64::from(view.raw_ctx_window)),
+            Some("window_budget_infeasible"),
+            Some(format!(
+                "raw_ctx={} base_overhead={} usable_budget={}",
+                view.raw_ctx_window, base_overhead, usable_budget
+            )),
+            Some(detail.clone()),
+        );
+        if record_suppression {
+            self.rt()
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .suppression
+                .record_failure(
+                    &compaction_summary::SummarizeFailure::WindowBudgetInfeasible {
+                        raw_ctx: view.raw_ctx_window,
+                        base_overhead,
+                        usable_budget,
+                    },
+                );
+            compaction_precompute::emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "compaction_suppressed",
+                "suppressed",
+                None,
+                Some(stage_label),
+                None,
+                None,
+                Some(u64::from(view.used_tokens)),
+                Some(u64::from(view.raw_ctx_window)),
+                Some("size"),
+                None,
+                Some(detail),
+            );
+        }
+        Some(CompactionPlan {
+            blocked_notice: Some(
+                self.make_window_too_small_notice(view.raw_ctx_window, base_overhead),
+            ),
+            ..CompactionPlan::noop()
+        })
+    }
+
     async fn overflow_plan(&self, view: &CompactionView<'_>, attempt: u8) -> CompactionPlan {
         let msgs = view.messages;
         let floor = view.sacred_floor;
@@ -1276,6 +1385,11 @@ impl OverflowCompaction {
                     );
                     return plan;
                 }
+                if let Some(blocked) =
+                    self.reject_if_target_window_infeasible(view, "overflow_emergency", true)
+                {
+                    return blocked;
+                }
                 let giant_prefix = giant_plan
                     .as_ref()
                     .map(compaction_summary::format_giant_turn_preserved_prefix);
@@ -1307,6 +1421,7 @@ impl OverflowCompaction {
                             resume_note: None,
                             metrics: Some(metrics),
                             consumed_precompute: false,
+                            blocked_notice: None,
                         }
                     }
                     other => {
@@ -1730,6 +1845,7 @@ impl OverflowCompaction {
             resume_note: None,
             metrics: Some(metrics),
             consumed_precompute: true,
+            blocked_notice: None,
         })
     }
 
@@ -1872,6 +1988,160 @@ impl OverflowCompaction {
 
         let rt = self.rt();
         let cancel_tok = rt.cancel_gate.issue_token();
+
+        // Codex 式 ModelDownshift：跨模型降窗时优先让旧大窗口模型按「目标新窗口」切点直压；
+        // 旧模型失败或压后无净缩减，无缝回退下方的新模型四档引擎。
+        if let Some(prev) = view.downshift_provider.as_ref() {
+            if let Some(prev_provider) = prev.provider.as_ref() {
+                if view.raw_ctx_window > 0 && prev.context_window > view.raw_ctx_window {
+                    let rt_cfg = self.effective_runtime_config(Some(view));
+                    let target_wm = rt_cfg.watermark(view.ctx_window) as usize;
+                    compaction_precompute::emit_lifecycle_event(
+                        self.telemetry_sessions_root.as_deref(),
+                        self.session_id.as_deref(),
+                        "model_downshift_started",
+                        "started",
+                        Some(strategy_label),
+                        Some(stage_label),
+                        None,
+                        None,
+                        Some(u64::from(view.used_tokens)),
+                        Some(u64::from(view.raw_ctx_window)),
+                        Some("model_downshift"),
+                        None,
+                        Some(serde_json::json!({
+                            "prev_model": prev.model_name,
+                            "prev_window": prev.context_window,
+                            "new_model": view.model_id,
+                            "new_window": view.raw_ctx_window,
+                            "target_budget": view.ctx_window,
+                            "target_watermark": target_wm,
+                        })),
+                    );
+                    let downshift_res = compaction_summary::execute_unified_summary(
+                        prev_provider.as_ref(),
+                        Some(prev),
+                        view,
+                        span,
+                        focus,
+                        giant_prefix,
+                        pointer.as_deref(),
+                        view.raw_ctx_window,
+                        Some(&cancel_tok),
+                        (
+                            self.telemetry_sessions_root.as_deref(),
+                            self.session_id.as_deref(),
+                        ),
+                    )
+                    .await;
+                    match downshift_res {
+                        Ok(succ) => {
+                            let summary_tokens =
+                                Message::user(&succ.anchor_summary).estimate_tokens() as usize;
+                            let kept_tokens = compaction_summary::span_tokens(view.messages)
+                                .saturating_sub(span_tokens);
+                            let post_est = kept_tokens.saturating_add(summary_tokens);
+                            let made_progress =
+                                post_est < (view.used_tokens as usize) || post_est <= target_wm;
+                            if made_progress {
+                                rt.slot
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .suppression
+                                    .on_llm_summary_succeeded();
+                                let with_live_work =
+                                    compaction_summary::append_runtime_work_sections_with_runtime(
+                                        &succ.anchor_summary,
+                                        self.session_id.as_deref(),
+                                        self.bash_runtime.as_deref(),
+                                    );
+                                compaction_precompute::emit_lifecycle_event(
+                                    self.telemetry_sessions_root.as_deref(),
+                                    self.session_id.as_deref(),
+                                    "model_downshift_succeeded",
+                                    "succeeded",
+                                    Some(strategy_label),
+                                    Some(stage_label),
+                                    Some(started.elapsed().as_millis() as u64),
+                                    None,
+                                    Some(u64::from(view.used_tokens)),
+                                    Some(u64::from(view.raw_ctx_window)),
+                                    Some("model_downshift"),
+                                    None,
+                                    Some(serde_json::json!({
+                                        "prev_model": prev.model_name,
+                                        "prev_window": prev.context_window,
+                                        "new_model": view.model_id,
+                                        "new_window": view.raw_ctx_window,
+                                        "target_budget": view.ctx_window,
+                                        "post_est_tokens": post_est,
+                                        "inner_summary_mode": succ.summary_mode,
+                                    })),
+                                );
+                                return Ok((
+                                    with_live_work,
+                                    CompactionMetrics {
+                                        strategy: strategy_label.to_string(),
+                                        stage: stage_label.to_string(),
+                                        summary_mode: "model_downshift".to_string(),
+                                        cache_warm: succ.cache_warm,
+                                        summary_ms: succ.summary_ms,
+                                        summary_tokens_in: succ.usage.prompt,
+                                        summary_tokens_out: succ.usage.completion,
+                                        summary_cache_read: succ.usage.cached,
+                                        summary_nudged: succ.nudged,
+                                        ..CompactionMetrics::default()
+                                    },
+                                ));
+                            }
+                            compaction_precompute::emit_lifecycle_event(
+                                self.telemetry_sessions_root.as_deref(),
+                                self.session_id.as_deref(),
+                                "model_downshift_fallback",
+                                "warning",
+                                Some(strategy_label),
+                                Some(stage_label),
+                                Some(started.elapsed().as_millis() as u64),
+                                None,
+                                Some(u64::from(view.used_tokens)),
+                                Some(u64::from(view.raw_ctx_window)),
+                                Some("no_net_progress"),
+                                None,
+                                Some(serde_json::json!({
+                                    "post_est_tokens": post_est,
+                                    "target_watermark": target_wm,
+                                })),
+                            );
+                        }
+                        Err(compaction_summary::SummarizeFailure::Cancelled) => {
+                            return Err(compaction_summary::SummarizeFailure::Cancelled);
+                        }
+                        Err(err) => {
+                            let (kind, detail) = err.log_kind();
+                            compaction_precompute::emit_lifecycle_event(
+                                self.telemetry_sessions_root.as_deref(),
+                                self.session_id.as_deref(),
+                                "model_downshift_fallback",
+                                "warning",
+                                Some(strategy_label),
+                                Some(stage_label),
+                                Some(started.elapsed().as_millis() as u64),
+                                None,
+                                Some(u64::from(view.used_tokens)),
+                                Some(u64::from(view.raw_ctx_window)),
+                                Some(kind),
+                                Some(detail),
+                                Some(serde_json::json!({
+                                    "prev_model": prev.model_name,
+                                    "new_model": view.model_id,
+                                })),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let pinned = provider.pinned_snapshot();
         let res = compaction_summary::execute_unified_summary(
             provider.as_ref(),
@@ -1881,6 +2151,7 @@ impl OverflowCompaction {
             focus,
             giant_prefix,
             pointer.as_deref(),
+            view.raw_ctx_window,
             Some(&cancel_tok),
             (
                 self.telemetry_sessions_root.as_deref(),
@@ -2094,6 +2365,13 @@ impl OverflowCompaction {
             return plan;
         }
 
+        // 目标窗口预算可行性门禁：先算扣除提示词/工具/安全余量/最小摘要输出后的可用预算，无解直接拒绝。
+        if let Some(blocked) =
+            self.reject_if_target_window_infeasible(view, stage_label, !is_manual)
+        {
+            return blocked;
+        }
+
         let giant_prefix = giant_plan
             .as_ref()
             .map(compaction_summary::format_giant_turn_preserved_prefix);
@@ -2136,6 +2414,7 @@ impl OverflowCompaction {
                     resume_note: None,
                     metrics: Some(metrics),
                     consumed_precompute: false,
+                    blocked_notice: None,
                 };
                 self.apply_tail_stubs(view, rt_cfg, &mut plan);
                 plan
@@ -2195,6 +2474,7 @@ impl OverflowCompaction {
                                 ..CompactionMetrics::default()
                             }),
                             consumed_precompute: false,
+                            blocked_notice: None,
                         };
                         self.stamp_fold_reason(
                             view,
@@ -2784,6 +3064,33 @@ impl CompactionStrategy for OverflowCompaction {
             );
             return false;
         }
+        // 目标窗口连最小摘要预算都无法满足时，禁止启动后台预压缩以免静默空转烧 Token。
+        if view.raw_ctx_window > 0
+            && compaction_summary::check_summary_window_budget(
+                view.raw_ctx_window,
+                view.tools,
+                None,
+                None,
+            )
+            .is_err()
+        {
+            compaction_precompute::emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "window_budget_infeasible",
+                "skipped",
+                Some("precompute"),
+                Some("bg_preflight"),
+                None,
+                None,
+                Some(u64::from(view.used_tokens)),
+                Some(u64::from(view.raw_ctx_window)),
+                Some("window_budget_infeasible"),
+                None,
+                None,
+            );
+            return false;
+        }
 
         let rt = self.rt();
         rt.invalidate_if_stale(view.messages);
@@ -3090,6 +3397,7 @@ impl CompactionStrategy for OverflowCompaction {
                 },
                 anchor_stale: false,
                 runtime_config: Some(rt_bg.effective_config(None)),
+                downshift_provider: None,
             };
 
             let giant_prefix = target_bg
@@ -3107,6 +3415,7 @@ impl CompactionStrategy for OverflowCompaction {
                     None,
                     giant_prefix.as_deref(),
                     pointer.as_deref(),
+                    bg_view.raw_ctx_window,
                     Some(&cancel_bg),
                     (
                         rt_bg.telemetry_sessions_root.as_deref(),
@@ -3514,19 +3823,37 @@ impl CompactionStrategy for OverflowCompaction {
         let rt = self.rt();
         if messages.is_empty() {
             // `on_applied` 无上下文载荷时的前置清抑制；真实窗口边界/指纹对齐待 Agent 主循环立即补齐。
-            rt.slot
+            let cleared = rt
+                .slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .suppression
                 .on_model_switched();
+            if cleared {
+                compaction_precompute::emit_lifecycle_event(
+                    self.telemetry_sessions_root.as_deref(),
+                    self.session_id.as_deref(),
+                    "compaction_suppression_cleared",
+                    "cleared",
+                    None,
+                    Some("model_switch"),
+                    None,
+                    None,
+                    None,
+                    Some(u64::from(new_ctx_window)),
+                    Some("model_switched"),
+                    None,
+                    None,
+                );
+            }
             return;
         }
         let rt_cfg = self.effective_runtime_config(None);
         let est = compaction_summary::span_tokens(messages);
 
-        let (removed_saved, stale_saved_aid, cancel_tok) = {
+        let (cleared_sup, removed_saved, stale_saved_aid, cancel_tok) = {
             let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
-            g.suppression.on_model_switched();
+            let cleared_sup = g.suppression.on_model_switched();
 
             let mut removed_saved = false;
             let mut aid_to_unpin = None;
@@ -3558,8 +3885,26 @@ impl CompactionStrategy for OverflowCompaction {
                     g.max_watermark_lock_broken = false;
                 }
             }
-            (removed_saved, aid_to_unpin, tok)
+            (cleared_sup, removed_saved, aid_to_unpin, tok)
         };
+
+        if cleared_sup {
+            compaction_precompute::emit_lifecycle_event(
+                self.telemetry_sessions_root.as_deref(),
+                self.session_id.as_deref(),
+                "compaction_suppression_cleared",
+                "cleared",
+                None,
+                Some("model_switch"),
+                None,
+                None,
+                Some(est as u64),
+                Some(u64::from(new_ctx_window)),
+                Some("model_switched"),
+                None,
+                None,
+            );
+        }
 
         if let Some(tok) = cancel_tok {
             tok.cancel();

@@ -28,9 +28,22 @@ pub fn prompt_interactive_config_sync(mut items: Vec<ConfigDiffItem>) -> Result<
         let _ = event::read();
     }
 
+    let display_target = |path: &std::path::Path| -> String {
+        let raw = path.display().to_string();
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    };
+
+    let display_source = |item: &ConfigDiffItem| -> String {
+        if !item.source_path.is_empty() {
+            item.source_path.replace(r"\\?\", "")
+        } else {
+            format!("builtin://{}", item.relative_path)
+        }
+    };
+
     let render = |stdout: &mut io::Stdout, items: &[ConfigDiffItem], cursor: usize| -> Result<()> {
         crossterm::execute!(stdout, crossterm::cursor::Hide)?;
-        // 清除行并重绘选项
+        // 清除行并重绘选项（每项占 2 行：主描述 + 源 -> 目标路径）
         for (i, item) in items.iter().enumerate() {
             let pointer = if i == cursor { "👉 " } else { "   " };
             let checkbox = if item.selected { "[✔] " } else { "[ ] " };
@@ -43,11 +56,21 @@ pub fn prompt_interactive_config_sync(mut items: Vec<ConfigDiffItem>) -> Result<
                 change,
                 description: &item.description,
             });
+            let src = display_source(item);
+            let dst = display_target(&item.target_path);
+            let direction = t(Msg::ConfigSyncSourceTarget {
+                change,
+                source: &src,
+                target: &dst,
+            });
             println!("\r{}{}{}\x1b[K", pointer, checkbox, status);
+            println!("\r       {}\x1b[K", direction);
         }
         stdout.flush()?;
         Ok(())
     };
+
+    let rendered_lines = items.len() * 2;
 
     let clear_lines = |stdout: &mut io::Stdout, count: usize| -> Result<()> {
         for _ in 0..count {
@@ -74,20 +97,20 @@ pub fn prompt_interactive_config_sync(mut items: Vec<ConfigDiffItem>) -> Result<
                 KeyCode::Up | KeyCode::Char('k') => {
                     if cursor > 0 {
                         cursor -= 1;
-                        clear_lines(&mut stdout, items.len())?;
+                        clear_lines(&mut stdout, rendered_lines)?;
                         render(&mut stdout, &items, cursor)?;
                     }
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     if cursor + 1 < items.len() {
                         cursor += 1;
-                        clear_lines(&mut stdout, items.len())?;
+                        clear_lines(&mut stdout, rendered_lines)?;
                         render(&mut stdout, &items, cursor)?;
                     }
                 }
                 KeyCode::Char(' ') => {
                     items[cursor].selected = !items[cursor].selected;
-                    clear_lines(&mut stdout, items.len())?;
+                    clear_lines(&mut stdout, rendered_lines)?;
                     render(&mut stdout, &items, cursor)?;
                 }
                 KeyCode::Char('a') | KeyCode::Char('A') => {
@@ -95,7 +118,7 @@ pub fn prompt_interactive_config_sync(mut items: Vec<ConfigDiffItem>) -> Result<
                     for it in &mut items {
                         it.selected = any_unselected;
                     }
-                    clear_lines(&mut stdout, items.len())?;
+                    clear_lines(&mut stdout, rendered_lines)?;
                     render(&mut stdout, &items, cursor)?;
                 }
                 KeyCode::Enter => {
@@ -105,10 +128,26 @@ pub fn prompt_interactive_config_sync(mut items: Vec<ConfigDiffItem>) -> Result<
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     disable_raw_mode()?;
                     crossterm::execute!(stdout, crossterm::cursor::Show)?;
-                    println!("\n--- {} ---", items[cursor].relative_path);
-                    match items[cursor].unified_diff.as_deref() {
+                    let cur = &items[cursor];
+                    let change = match cur.kind {
+                        DiffKind::New => ConfigSyncChange::New,
+                        DiffKind::Modified => ConfigSyncChange::Modified,
+                        DiffKind::Obsolete => ConfigSyncChange::Obsolete,
+                    };
+                    let src = display_source(cur);
+                    let dst = display_target(&cur.target_path);
+                    println!("\n--- {} ---", cur.relative_path);
+                    println!(
+                        "{}",
+                        t(Msg::ConfigSyncSourceTarget {
+                            change,
+                            source: &src,
+                            target: &dst,
+                        })
+                    );
+                    match cur.unified_diff.as_deref() {
                         Some(diff) if !diff.is_empty() => println!("{diff}"),
-                        _ => println!("{}", items[cursor].description),
+                        _ => println!("{}", cur.description),
                     }
                     println!("---");
                     enable_raw_mode()?;

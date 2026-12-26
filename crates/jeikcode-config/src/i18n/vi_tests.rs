@@ -758,6 +758,14 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
         Msg::CompactNothingShort,
         Msg::CompactStarting,
         Msg::CompactInterrupted,
+        Msg::CompactWindowTooSmall {
+            window: "THAM_SO",
+            overhead: "THAM_SO",
+        },
+        Msg::CompactModelDownshiftNote {
+            from_window: "THAM_SO",
+            to_window: "THAM_SO",
+        },
         Msg::CompactUnavailableDuringSync,
         Msg::CompactUnavailableDuringResync,
         Msg::LocalRuntimeRestorePending,

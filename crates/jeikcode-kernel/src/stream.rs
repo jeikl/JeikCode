@@ -206,6 +206,29 @@ impl ProviderError {
         false
     }
 
+    /// 识别上游网关的 413 / 请求体字节过大错误，供摘要链路自动剥离旧工具输出与媒体后重试一次。
+    pub fn is_payload_too_large(&self) -> bool {
+        if self.http_status == Some(413) {
+            return true;
+        }
+        let c = self
+            .code
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if matches!(
+            c.as_str(),
+            "payload_too_large" | "request_entity_too_large" | "function_payload_too_large"
+        ) {
+            return true;
+        }
+        let m = self.message.to_ascii_lowercase();
+        m.contains("payload too large")
+            || m.contains("request entity too large")
+            || m.contains("function_payload_too_large")
+            || m.contains("request body too large")
+    }
+
     /// 将确定性上游错误归类为自动压缩抑制分级；瞬态错误（网络抖动、超时、429、5xx）返回 `None`。
     pub fn classify_compaction_suppression(&self) -> Option<CompactionSuppressionTier> {
         if self.retryable || self.resumable || self.http_status == Some(429) {

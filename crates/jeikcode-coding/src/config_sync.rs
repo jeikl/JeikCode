@@ -352,11 +352,34 @@ pub enum DiffKind {
     Obsolete,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSourceKind {
+    /// 内置默认模板（随当前可执行文件版本打包）
+    BuiltinAsset,
+    /// 由本地配置文件与内置默认模板合并生成（保留模型/账号/语言等自定义项）
+    MergedWithLocal,
+    /// 仅本地存在且已废弃的旧版本文件
+    LocalObsolete,
+}
+
+fn default_source_kind() -> DiffSourceKind {
+    DiffSourceKind::BuiltinAsset
+}
+
+fn builtin_asset_source_path(relative_path: &str) -> String {
+    format!("builtin://v{}/{relative_path}", env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfigDiffItem {
     pub relative_path: String,
     pub description: String,
     pub target_path: PathBuf,
+    #[serde(default = "default_source_kind")]
+    pub source_kind: DiffSourceKind,
+    #[serde(default)]
+    pub source_path: String,
     #[serde(skip_serializing, default)]
     pub new_content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1131,6 +1154,8 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             diffs.push(ConfigDiffItem {
                 relative_path: entry.relative_path.to_string(),
                 description: localized_asset_description(entry.relative_path, entry.description),
+                source_kind: DiffSourceKind::BuiltinAsset,
+                source_path: builtin_asset_source_path(entry.relative_path),
                 target_path: target,
                 new_content: bundled_content.to_string(),
                 unified_diff: Some(compute_new_file_unified_diff(
@@ -1152,12 +1177,19 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             {
                 let unified_diff =
                     compute_modified_unified_diff(entry.relative_path, &existing_content, &merged);
+                let source_path = format!(
+                    "{} + {}",
+                    builtin_asset_source_path(entry.relative_path),
+                    target.display()
+                );
                 diffs.push(ConfigDiffItem {
                     relative_path: entry.relative_path.to_string(),
                     description: localized_asset_description(
                         entry.relative_path,
                         entry.description,
                     ),
+                    source_kind: DiffSourceKind::MergedWithLocal,
+                    source_path,
                     target_path: target,
                     new_content: merged,
                     unified_diff: Some(unified_diff),
@@ -1169,6 +1201,8 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             diffs.push(ConfigDiffItem {
                 relative_path: entry.relative_path.to_string(),
                 description: localized_asset_description(entry.relative_path, entry.description),
+                source_kind: DiffSourceKind::BuiltinAsset,
+                source_path: builtin_asset_source_path(entry.relative_path),
                 target_path: target,
                 new_content: bundled_content.to_string(),
                 unified_diff: Some(compute_modified_unified_diff(
@@ -1191,9 +1225,12 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
             } else {
                 format!("废弃/旧版本遗留项 ({stale_rel})")
             };
+            let source_path = stale_path.display().to_string();
             diffs.push(ConfigDiffItem {
                 relative_path: stale_rel.to_string(),
                 description,
+                source_kind: DiffSourceKind::LocalObsolete,
+                source_path,
                 target_path: stale_path,
                 new_content: String::new(),
                 unified_diff: None,

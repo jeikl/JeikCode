@@ -153,9 +153,11 @@ function useUserInputKeyboard(opts: {
         return;
       }
 
+      const inTextInput = isTextEditingTarget(e.target);
       const action = resolveUserInputActionShortcut(e, {
         canGoBack: cur.canGoBack,
         isLastStep: cur.isLastStep,
+        inTextInput,
       });
       if (action === 'next' || action === 'submit') {
         e.preventDefault();
@@ -256,7 +258,13 @@ function QuestionBody({
   const singleOtherActive = q.mode === 'single' && state.singleSelected === OTHER_OPTION_SENTINEL;
   const multiOtherActive = q.mode === 'multiple' && state.otherChecked;
   useEffect(() => {
-    if ((singleOtherActive || multiOtherActive) && freeTextRef.current) freeTextRef.current.focus();
+    if ((singleOtherActive || multiOtherActive) && freeTextRef.current) {
+      const el = freeTextRef.current;
+      el.focus();
+      requestAnimationFrame(() => {
+        el.scrollIntoView?.({ block: 'nearest' });
+      });
+    }
   }, [singleOtherActive, multiOtherActive]);
 
   const set = (patch: Partial<AnswerState>) => setState((prev) => ({ ...prev, ...patch }));
@@ -891,20 +899,21 @@ function BatchCard({
   stepRef.current = step;
   const stepsRef = useRef(steps);
   stepsRef.current = steps;
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   const setState: Dispatch<StateUpdater<AnswerState>> = (updater) => {
-    setStateRaw((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      const curStep = stepRef.current;
-      const nextSteps = stepsRef.current.slice();
-      nextSteps[curStep] = answerStateToStepDraft(next, false);
-      stepsRef.current = nextSteps;
-      setSteps(nextSteps);
-      if (!doneRef.current) {
-        saveUserInputDraft(sessionId, req, curStep, nextSteps);
-      }
-      return next;
-    });
+    const next = typeof updater === 'function' ? updater(stateRef.current) : updater;
+    stateRef.current = next;
+    const curStep = stepRef.current;
+    const nextSteps = stepsRef.current.slice();
+    nextSteps[curStep] = answerStateToStepDraft(next, false);
+    stepsRef.current = nextSteps;
+    setStateRaw(next);
+    setSteps(nextSteps);
+    if (!doneRef.current) {
+      saveUserInputDraft(sessionId, req, curStep, nextSteps);
+    }
   };
 
   const q = qs[step];
@@ -921,9 +930,11 @@ function BatchCard({
     }
     stepRef.current = target;
     stepsRef.current = nextSteps;
+    const targetState = stepDraftToAnswerState(nextSteps[target]);
+    stateRef.current = targetState;
     setSteps(nextSteps);
     setStep(target);
-    setStateRaw(stepDraftToAnswerState(nextSteps[target]));
+    setStateRaw(targetState);
     if (!doneRef.current) {
       saveUserInputDraft(sessionId, req, target, nextSteps);
     }

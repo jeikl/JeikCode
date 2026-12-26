@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Info, RotateCcw } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
+import { SettingsInfoTip } from './SettingsControls';
 import {
   DEFAULT_CONTEXT_COMPACTION_SETTINGS,
   getContextCompactionSettings,
@@ -926,19 +927,10 @@ export function ContextCompactionSettingsPane({
           <div class="ds-setting-info">
             <span class="ds-setting-title-row">
               <span class="ds-setting-title">{t('settings.contextStrategyTitle')}</span>
-              <span class="ds-info-tip">
-                <button
-                  type="button"
-                  class="ds-info-tip-trigger"
-                  aria-label={t('settings.contextStrategyTipAria')}
-                  aria-describedby="context-strategy-tip"
-                >
-                  <Info size={13} strokeWidth={2} aria-hidden="true" />
-                </button>
-                <span id="context-strategy-tip" class="ds-info-tip-popover" role="tooltip">
-                  {t('settings.contextStrategyTip')}
-                </span>
-              </span>
+              <SettingsInfoTip
+                text={t('settings.contextStrategyTip')}
+                ariaLabel={t('settings.contextStrategyTipAria')}
+              />
             </span>
           </div>
           <div class="ds-setting-control">
