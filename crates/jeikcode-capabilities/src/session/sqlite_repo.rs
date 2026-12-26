@@ -810,9 +810,25 @@ impl SqliteSessionStore {
         session_id: &str,
         doc_kind: &str,
     ) -> io::Result<Option<Vec<u8>>> {
-        self.engine
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+        let res = self
+            .engine
             .shard(session_id)
-            .with_reader(|conn| load_session_doc_in_conn(conn, session_id, doc_kind))
+            .with_reader(|conn| load_session_doc_in_conn(conn, session_id, doc_kind));
+        if let Some(start) = trace_start {
+            let bytes = res
+                .as_ref()
+                .ok()
+                .and_then(|o| o.as_ref())
+                .map_or(0, |b| b.len() as u64);
+            super::perf_trace::record_op(
+                &format!("doc_read:{doc_kind}"),
+                Some(session_id),
+                bytes,
+                start.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        res
     }
 
     /// Read a suffix of a session document starting at `byte_offset`, seeking via
@@ -823,9 +839,24 @@ impl SqliteSessionStore {
         doc_kind: &str,
         byte_offset: u64,
     ) -> io::Result<Option<Vec<u8>>> {
-        self.engine.shard(session_id).with_reader(|conn| {
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+        let res = self.engine.shard(session_id).with_reader(|conn| {
             load_session_doc_from_offset_in_conn(conn, session_id, doc_kind, byte_offset)
-        })
+        });
+        if let Some(start) = trace_start {
+            let bytes = res
+                .as_ref()
+                .ok()
+                .and_then(|o| o.as_ref())
+                .map_or(0, |b| b.len() as u64);
+            super::perf_trace::record_op(
+                &format!("doc_read_offset:{doc_kind}"),
+                Some(session_id),
+                bytes,
+                start.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        res
     }
 
     pub fn stat_session_doc(

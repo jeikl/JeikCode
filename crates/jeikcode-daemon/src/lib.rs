@@ -10436,6 +10436,41 @@ fn executable_sha256() -> &'static str {
     })
 }
 
+/// Build live perf snapshot combining `perf_trace` read counters and cache occupancy.
+fn build_perf_trace_snapshot() -> serde_json::Value {
+    let mut entries: usize = 0;
+    for shard in display_log_cache_shards() {
+        if let Ok(guard) = shard.try_lock() {
+            entries = entries.saturating_add(guard.entries.len());
+        }
+    }
+    let display_cache_bytes = GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut snap = jeikcode_capabilities::session::perf_trace::snapshot_json();
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert(
+            "display_cache_bytes".into(),
+            serde_json::json!(display_cache_bytes),
+        );
+        obj.insert("display_cache_entries".into(), serde_json::json!(entries));
+        obj.insert(
+            "ts_ms".into(),
+            serde_json::json!(jeikcode_capabilities::session::now_ms()),
+        );
+    }
+    snap
+}
+
+/// GET /debug/perf — opt-in read/cache telemetry, 404 unless `JEIKCODE_PERF_TRACE=1`.
+async fn debug_perf_handler() -> impl IntoResponse {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "JEIKCODE_PERF_TRACE is not enabled" })),
+        );
+    }
+    (StatusCode::OK, Json(build_perf_trace_snapshot()))
+}
+
 /// GET /health - Health check endpoint
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     Json(HealthResponse {
@@ -13174,9 +13209,9 @@ fn attach_image_sets(messages: &mut [MessageInfo], sets: Vec<Vec<ImageData>>) {
 /// The display log is also read on every history page. Keep a small LRU across
 /// sessions so warm-switching does not re-read + re-parse a multi-megabyte JSONL
 /// per page. Both the per-entry and total budgets are bounded.
-const MAX_CACHED_DISPLAY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CACHED_DISPLAY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CACHED_DISPLAY_ENTRIES: usize = 8;
-const MAX_CACHED_DISPLAY_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CACHED_DISPLAY_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
 
 static GLOBAL_DISPLAY_CACHE_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -13200,12 +13235,14 @@ fn estimate_display_cache_bytes(
     let mut mem = rev.meta.size_bytes;
     for rec in records {
         mem = mem
+            .saturating_add(rec.role.len() as u64)
+            .saturating_add(rec.id.as_deref().map_or(0, str::len) as u64)
             .saturating_add(rec.content.len() as u64)
             .saturating_add(rec.reasoning.as_deref().map_or(0, str::len) as u64)
             .saturating_add(
                 rec.tool_calls
                     .iter()
-                    .map(|tc| tc.name.len() + tc.arguments.len())
+                    .map(|tc| tc.id.len() + tc.name.len() + tc.arguments.len())
                     .sum::<usize>() as u64,
             )
             .saturating_add(
@@ -13214,7 +13251,7 @@ fn estimate_display_cache_bytes(
                     .map(|img| img.data.len() + img.media_type.len())
                     .sum::<usize>() as u64,
             )
-            .saturating_add(128);
+            .saturating_add(256);
     }
     mem.max(rev.total_bytes())
 }
@@ -13389,7 +13426,7 @@ fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCach
 }
 
 /// Evict globally oldest entries across all shards after releasing the inserting shard lock
-/// so one heavy shard never monopolizes the 128 MiB budget and no two shard locks overlap.
+/// so one heavy shard never monopolizes the 48 MiB budget and no two shard locks overlap.
 fn evict_global_display_cache_overflow(exclude_idx: usize) {
     let shards = display_log_cache_shards();
     for _ in 0..(DISPLAY_CACHE_SHARDS * MAX_CACHED_DISPLAY_ENTRIES) {
@@ -13475,6 +13512,12 @@ fn read_display_with_cache(
 
     // Do not cache an oversized log: the read itself is the memory risk.
     if rev.log.size_bytes > MAX_CACHED_DISPLAY_BYTES {
+        jeikcode_capabilities::session::perf_trace::record_op(
+            "display_cache:oversized",
+            Some(id),
+            rev.log.size_bytes,
+            0.0,
+        );
         return manager
             .read_display_all(id)
             .ok()
@@ -13484,10 +13527,22 @@ fn read_display_with_cache(
 
     if let Ok(mut guard) = cache.lock() {
         if let Some(hit) = guard.get(&key, rev) {
+            jeikcode_capabilities::session::perf_trace::record_op(
+                "display_cache:hit",
+                Some(id),
+                rev.log.size_bytes,
+                0.0,
+            );
             return Some(hit);
         }
     }
 
+    jeikcode_capabilities::session::perf_trace::record_op(
+        "display_cache:miss",
+        Some(id),
+        rev.log.size_bytes,
+        0.0,
+    );
     let (meta, records) = manager.read_display_all(id).ok().flatten()?;
     let records = Arc::new(records);
     let mem_bytes = estimate_display_cache_bytes(rev, &records);
@@ -34200,6 +34255,35 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // never as a side effect of GET /chat/queue.
     reconcile_all_stale_steer_queues().await;
 
+    if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        let log_path = NativeSessionManager::sessions_root()
+            .parent()
+            .map(|h| h.join("data").join("perf-trace.jsonl"));
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let line = build_perf_trace_snapshot().to_string();
+                tracing::info!(target: "jeikcode_perf", "{line}");
+                if let Some(ref path) = log_path {
+                    if path.parent().is_some_and(|p| p.is_dir()) {
+                        if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                            .await
+                        {
+                            use tokio::io::AsyncWriteExt;
+                            let payload = format!("{line}\n");
+                            let _ = f.write_all(payload.as_bytes()).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查 + 外部 Git Webhook 回调（由 HMAC 专有验签保护）。
     let public = Router::new()
         // Health check
@@ -34231,6 +34315,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let protected = Router::new()
         // Shutdown endpoint (R7.1)
         .route("/shutdown", post(shutdown_handler))
+        // Opt-in perf trace snapshot (returns 404 unless JEIKCODE_PERF_TRACE=1)
+        .route("/debug/perf", get(debug_perf_handler))
         // Session APIs
         .route("/sessions", get(get_all_sessions).post(create_session))
         .route("/sessions/by-working-dir", get(get_sessions_by_working_dir))

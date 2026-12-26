@@ -39,6 +39,7 @@ pub mod manager;
 mod model_switch_log;
 mod mtime_file;
 pub mod partial;
+pub mod perf_trace;
 pub mod presentation;
 pub mod recall;
 pub mod repo;
