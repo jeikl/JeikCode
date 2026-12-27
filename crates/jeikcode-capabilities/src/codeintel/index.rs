@@ -7496,13 +7496,10 @@ public class OrderController
         let _ = idx.get_idf_stats(d.path());
         assert!(idx.get_idf_stats(d.path()).is_some());
 
-        // 模拟超过 3 分钟但未到 10 分钟：仅卸载派生索引，图谱仍在内存。
-        {
-            let mut g = idx.inner.lock().unwrap();
-            g.last_access_instant = Some(Instant::now() - Duration::from_secs(4 * 60));
-        }
-        let (t1, t2) =
-            idx.evict_idle_tiers(Duration::from_secs(3 * 60), Duration::from_secs(10 * 60));
+        // 模拟超过第一档 TTL 但未到第二档 TTL：仅卸载派生索引，图谱仍在内存。
+        // 避免使用 `Instant::now() - Duration`（刚开机的 Windows CI VM 运行时间不足 11 分钟会下溢 panic）。
+        std::thread::sleep(Duration::from_millis(50));
+        let (t1, t2) = idx.evict_idle_tiers(Duration::from_millis(10), Duration::from_secs(60));
         assert!(t1 && !t2);
         {
             let g = idx.inner.lock().unwrap();
@@ -7513,13 +7510,8 @@ public class OrderController
             assert!(!g.units.is_empty());
         }
 
-        // 模拟超过 10 分钟：卸载图谱与 units，保留 root 与 walk_fp。
-        {
-            let mut g = idx.inner.lock().unwrap();
-            g.last_access_instant = Some(Instant::now() - Duration::from_secs(11 * 60));
-        }
-        let (_t1, t2) =
-            idx.evict_idle_tiers(Duration::from_secs(3 * 60), Duration::from_secs(10 * 60));
+        // 模拟超过第二档 TTL：卸载图谱与 units，保留 root 与 walk_fp。
+        let (_t1, t2) = idx.evict_idle_tiers(Duration::from_millis(10), Duration::from_millis(10));
         assert!(t2);
         let root_after;
         let fp_after;
