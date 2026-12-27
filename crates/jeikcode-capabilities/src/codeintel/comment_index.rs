@@ -201,7 +201,7 @@ pub fn bind_comments_to_symbols_with_source(
                     _ => CommentScope::Docstring,
                 };
                 structured_comments.push(StructuredComment {
-                    text: cb.text.clone(),
+                    text: cb.text.clone().into_boxed_str(),
                     scope,
                     line: cb.start_line,
                 });
@@ -242,7 +242,7 @@ pub fn bind_comments_to_symbols_with_source(
                 };
 
                 structured_comments.push(StructuredComment {
-                    text: cb.text.clone(),
+                    text: cb.text.clone().into_boxed_str(),
                     scope,
                     line: cb.start_line,
                 });
@@ -250,10 +250,10 @@ pub fn bind_comments_to_symbols_with_source(
         }
 
         if !leading_docs.is_empty() {
-            sym.docstring = Some(leading_docs.join("\n"));
+            sym.docstring = Some(leading_docs.join("\n").into_boxed_str());
         }
-        sym.inline_comments.clear();
-        sym.comments = structured_comments;
+        sym.inline_comments = Box::new([]);
+        sym.comments = structured_comments.into_boxed_slice();
     }
 }
 

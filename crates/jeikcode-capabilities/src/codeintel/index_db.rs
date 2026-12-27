@@ -722,13 +722,13 @@ mod tests {
         let test_file = PathBuf::from("src/test.rs");
         let node = SymbolNode {
             id: 1,
-            name: "test_symbol".to_string(),
+            name: Arc::from("test_symbol"),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: test_file.clone(),
+            file: Arc::from(test_file.as_path()),
             start_line: 10,
             end_line: 20,
-            signature: Some("fn test_symbol()".to_string()),
+            signature: Some("fn test_symbol()".into()),
             ..Default::default()
         };
         graph.add_symbol(node.clone());
@@ -782,10 +782,10 @@ mod tests {
         let test_file = PathBuf::from("src/test.rs");
         let node = SymbolNode {
             id: 1,
-            name: "test_symbol".to_string(),
+            name: Arc::from("test_symbol"),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: test_file.clone(),
+            file: Arc::from(test_file.as_path()),
             start_line: 1,
             end_line: 2,
             signature: None,

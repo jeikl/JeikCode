@@ -275,13 +275,13 @@ fn parse_yaml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
                 };
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, key, line_num),
-                    name: key.to_string(),
+                    name: Arc::from(key),
                     kind,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: (line_num + 3).min(lines.len()),
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -290,13 +290,13 @@ fn parse_yaml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
             if !val.is_empty() && val.len() >= 3 && !val.contains(' ') {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, val, line_num),
-                    name: val.to_string(),
+                    name: Arc::from(val),
                     kind: SymbolKind::PluginDeclaration,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -326,13 +326,13 @@ fn parse_toml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
             if !section.is_empty() {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, section, line_num),
-                    name: section.to_string(),
+                    name: Arc::from(section),
                     kind: SymbolKind::ConfigProperty,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -344,13 +344,13 @@ fn parse_toml_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
             if !key.is_empty() && key.len() >= 2 && !key.contains(' ') {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, key, line_num),
-                    name: key.to_string(),
+                    name: Arc::from(key),
                     kind: SymbolKind::ConfigProperty,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -376,14 +376,14 @@ fn parse_markdown_doc(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec
             if !title.is_empty() && title.len() >= 2 {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, title, line_num),
-                    name: title.to_string(),
+                    name: Arc::from(title),
                     kind: SymbolKind::Module,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: (line_num + 5).min(lines.len()),
-                    signature: Some(trimmed.to_string()),
-                    docstring: Some(title.to_string()),
+                    signature: Some(trimmed.into()),
+                    docstring: Some(title.into()),
                     ..Default::default()
                 });
             }
@@ -429,13 +429,13 @@ fn parse_json_config(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<
                 };
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, &sym_name, line_num),
-                    name: sym_name.clone(),
+                    name: Arc::from(sym_name.as_str()),
                     kind: SymbolKind::PluginDeclaration,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: line_num,
                     end_line: line_num,
-                    signature: Some(trimmed.to_string()),
+                    signature: Some(trimmed.into()),
                     ..Default::default()
                 });
             }
@@ -505,10 +505,10 @@ fn parse_file(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<RawCall
         .iter()
         .map(|s| SymbolNode {
             id: CodeGraph::make_id(path, &s.name, s.start_line),
-            name: s.name.clone(),
+            name: Arc::from(s.name.as_str()),
             kind: classify_symbol_kind(&s.kind),
             visibility: Visibility::Unknown,
-            file: path.to_path_buf(),
+            file: Arc::from(path),
             start_line: s.start_line,
             end_line: s.end_line,
             ..Default::default()
@@ -570,10 +570,10 @@ fn parse_sfc(path: &Path, source: &str, _ext: &str) -> Option<(Vec<SymbolNode>, 
             for s in shifted_syms {
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, &s.name, s.start_line),
-                    name: s.name.clone(),
+                    name: Arc::from(s.name.as_str()),
                     kind: classify_symbol_kind(&s.kind),
                     visibility: Visibility::Unknown,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: s.start_line,
                     end_line: s.end_line,
                     ..Default::default()
@@ -589,10 +589,10 @@ fn parse_sfc(path: &Path, source: &str, _ext: &str) -> Option<(Vec<SymbolNode>, 
                 let l = s.start_line + start_line - 1;
                 nodes.push(SymbolNode {
                     id: CodeGraph::make_id(path, &s.name, l),
-                    name: s.name.clone(),
+                    name: Arc::from(s.name.as_str()),
                     kind: SymbolKind::UiElement,
                     visibility: Visibility::Public,
-                    file: path.to_path_buf(),
+                    file: Arc::from(path),
                     start_line: l,
                     end_line: s.end_line + start_line - 1,
                     ..Default::default()
@@ -665,9 +665,14 @@ fn enrich_symbol_microstructure(nodes: &mut [SymbolNode], source: &str) {
 
             // SQL / QS predicate detection
             if is_sql_or_qs_clause(trimmed) {
-                let fields = extract_sql_fields(trimmed);
+                let mut raw_clause = trimmed.to_string();
+                truncate_to_char_boundary(&mut raw_clause, MAX_LITERAL_CHARS);
+                let fields: Box<[Box<str>]> = extract_sql_fields(trimmed)
+                    .into_iter()
+                    .map(String::into_boxed_str)
+                    .collect();
                 sqls.push(super::graph::SqlPredicate {
-                    raw_clause: trimmed.to_string(),
+                    raw_clause: raw_clause.into_boxed_str(),
                     target_fields: fields,
                     line: line_num,
                 });
@@ -681,9 +686,6 @@ fn enrich_symbol_microstructure(nodes: &mut [SymbolNode], source: &str) {
             truncate_to_char_boundary(lit, MAX_LITERAL_CHARS);
         }
         keep_priority_sqls(&mut sqls, MAX_SQL_PREDICATES_PER_SYMBOL);
-        for pred in &mut sqls {
-            truncate_to_char_boundary(&mut pred.raw_clause, MAX_LITERAL_CHARS);
-        }
 
         let has_sql = !sqls.is_empty();
         let is_dto = matches!(
@@ -711,8 +713,8 @@ fn enrich_symbol_microstructure(nodes: &mut [SymbolNode], source: &str) {
             is_pure_dto: is_dto,
             is_active_logic: is_active,
         };
-        sym.string_literals = literals;
-        sym.sql_predicates = sqls;
+        sym.string_literals = literals.into_iter().map(String::into_boxed_str).collect();
+        sym.sql_predicates = sqls.into_boxed_slice();
     }
 }
 
@@ -995,10 +997,10 @@ fn parse_css_styles(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<R
                     if seen.insert(key) {
                         nodes.push(SymbolNode {
                             id: CodeGraph::make_id(path, &name, line_num),
-                            name,
+                            name: Arc::from(name.as_str()),
                             kind: SymbolKind::UiElement,
                             visibility: Visibility::Public,
-                            file: path.to_path_buf(),
+                            file: Arc::from(path),
                             start_line: line_num,
                             end_line: line_num,
                             ..Default::default()
@@ -1028,10 +1030,10 @@ fn parse_css_styles(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<R
                         if seen.insert(key) {
                             nodes.push(SymbolNode {
                                 id: CodeGraph::make_id(path, &name, line_num),
-                                name,
+                                name: Arc::from(name.as_str()),
                                 kind: SymbolKind::UiElement,
                                 visibility: Visibility::Public,
-                                file: path.to_path_buf(),
+                                file: Arc::from(path),
                                 start_line: line_num,
                                 end_line: line_num,
                                 ..Default::default()
@@ -1100,13 +1102,13 @@ fn parse_xml_mapper(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<R
                                 };
                                 nodes.push(SymbolNode {
                                     id: CodeGraph::make_id(path, &sym_name, line_num),
-                                    name: sym_name.clone(),
+                                    name: Arc::from(sym_name.as_str()),
                                     kind: SymbolKind::SqlStatement,
                                     visibility: Visibility::Public,
-                                    file: path.to_path_buf(),
+                                    file: Arc::from(path),
                                     start_line: line_num,
                                     end_line: (line_num + 5).min(lines.len()),
-                                    signature: Some(trimmed.to_string()),
+                                    signature: Some(trimmed.into()),
                                     ..Default::default()
                                 });
                             }
@@ -1683,7 +1685,7 @@ impl<'a> ResolveContext<'a> {
 
     #[inline(always)]
     fn score(&self, n: &SymbolNode) -> i32 {
-        if n.file == self.caller_file {
+        if n.file.as_ref() == self.caller_file {
             4
         } else if self.caller_parent.is_some() && n.file.parent() == self.caller_parent {
             2
@@ -1726,7 +1728,7 @@ fn resolve_callee_with_ctx(g: &CodeGraph, callee: &str, ctx: &ResolveContext) ->
     // Prioritize same-file or same-directory candidates first without scanning full 1000+ candidates.
     if candidates.len() > 64 {
         for n in &candidates {
-            if n.file == ctx.caller_file {
+            if n.file.as_ref() == ctx.caller_file {
                 return Some(n.id);
             }
         }
@@ -1748,7 +1750,7 @@ fn resolve_callee_with_ctx(g: &CodeGraph, callee: &str, ctx: &ResolveContext) ->
             Some(b) => {
                 s > best_score
                     || (s == best_score
-                        && (n.file.as_path(), n.start_line) < (b.file.as_path(), b.start_line))
+                        && (n.file.as_ref(), n.start_line) < (b.file.as_ref(), b.start_line))
             }
         };
         if better {
@@ -3686,20 +3688,18 @@ impl SymbolMemBreakdown {
     fn add(&mut self, sym: &SymbolNode) {
         self.name_sig_doc_bytes = self
             .name_sig_doc_bytes
-            .saturating_add(sym.name.capacity() as u64)
-            .saturating_add(sym.signature.as_ref().map_or(0, String::capacity) as u64)
-            .saturating_add(sym.docstring.as_ref().map_or(0, String::capacity) as u64);
+            .saturating_add(sym.name.len() as u64)
+            .saturating_add(sym.signature.as_ref().map_or(0, |s| s.len()) as u64)
+            .saturating_add(sym.docstring.as_ref().map_or(0, |s| s.len()) as u64);
         self.path_bytes = self
             .path_bytes
             .saturating_add(sym.file.as_os_str().len() as u64);
-        for s in &sym.inline_comments {
-            self.inline_comments_bytes = self
-                .inline_comments_bytes
-                .saturating_add(s.capacity() as u64);
+        for s in sym.inline_comments.iter() {
+            self.inline_comments_bytes = self.inline_comments_bytes.saturating_add(s.len() as u64);
         }
         self.comments_count = self.comments_count.saturating_add(sym.comments.len());
-        for c in &sym.comments {
-            self.comments_bytes = self.comments_bytes.saturating_add(c.text.capacity() as u64);
+        for c in sym.comments.iter() {
+            self.comments_bytes = self.comments_bytes.saturating_add(c.text.len() as u64);
             if let super::graph::CommentScope::BranchInline { ref branch_kind } = c.scope {
                 self.comments_bytes = self
                     .comments_bytes
@@ -3709,34 +3709,31 @@ impl SymbolMemBreakdown {
         self.string_literals_count = self
             .string_literals_count
             .saturating_add(sym.string_literals.len());
-        for s in &sym.string_literals {
-            self.string_literals_bytes = self
-                .string_literals_bytes
-                .saturating_add(s.capacity() as u64);
+        for s in sym.string_literals.iter() {
+            self.string_literals_bytes = self.string_literals_bytes.saturating_add(s.len() as u64);
         }
         self.sql_predicates_count = self
             .sql_predicates_count
             .saturating_add(sym.sql_predicates.len());
-        for p in &sym.sql_predicates {
+        for p in sym.sql_predicates.iter() {
             self.sql_predicates_bytes = self
                 .sql_predicates_bytes
-                .saturating_add(p.raw_clause.capacity() as u64);
-            for f in &p.target_fields {
-                self.sql_predicates_bytes = self
-                    .sql_predicates_bytes
-                    .saturating_add(f.capacity() as u64);
+                .saturating_add(p.raw_clause.len() as u64);
+            for f in p.target_fields.iter() {
+                self.sql_predicates_bytes =
+                    self.sql_predicates_bytes.saturating_add(f.len() as u64);
             }
         }
         self.vec_cap_bytes = self
             .vec_cap_bytes
-            .saturating_add((sym.inline_comments.capacity() * std::mem::size_of::<String>()) as u64)
+            .saturating_add((sym.inline_comments.len() * std::mem::size_of::<Box<str>>()) as u64)
             .saturating_add(
-                (sym.comments.capacity() * std::mem::size_of::<super::graph::StructuredComment>())
+                (sym.comments.len() * std::mem::size_of::<super::graph::StructuredComment>())
                     as u64,
             )
-            .saturating_add((sym.string_literals.capacity() * std::mem::size_of::<String>()) as u64)
+            .saturating_add((sym.string_literals.len() * std::mem::size_of::<Box<str>>()) as u64)
             .saturating_add(
-                (sym.sql_predicates.capacity() * std::mem::size_of::<super::graph::SqlPredicate>())
+                (sym.sql_predicates.len() * std::mem::size_of::<super::graph::SqlPredicate>())
                     as u64,
             );
     }
@@ -3806,7 +3803,8 @@ impl CodeIndex {
             for n in g.nodes.values() {
                 node_breakdown.add(n);
             }
-            let by_name_key_bytes: u64 = g.by_name.keys().map(|k| k.capacity() as u64).sum();
+            // `by_name` 的键与 `node.name` 共享同一份 `Arc<str>` 堆分配，无额外字符串拷贝开销。
+            let by_name_key_bytes: u64 = 0;
             let by_name_vec_bytes: u64 = g
                 .by_name
                 .values()
@@ -5537,11 +5535,11 @@ function claimCoupon() {
         let button = g
             .nodes
             .values()
-            .find(|n| n.name == "el-button")
+            .find(|n| n.name.as_ref() == "el-button")
             .expect("el-button must be extracted from <template>");
         assert_eq!(button.kind, SymbolKind::UiElement);
         assert!(
-            g.nodes.values().any(|n| n.name == "el-dialog"),
+            g.nodes.values().any(|n| n.name.as_ref() == "el-dialog"),
             "el-dialog must also be extracted"
         );
         // No double-count from re-parse: exactly one claimCoupon.
@@ -5573,7 +5571,7 @@ export function CouponPanel() {
             .nodes
             .values()
             .filter(|n| n.kind == SymbolKind::UiElement)
-            .map(|n| n.name.clone())
+            .map(|n| n.name.as_ref().to_string())
             .collect();
         assert!(
             names.contains(&"el-button".to_string()),
@@ -5606,7 +5604,7 @@ export function CouponPanel() {
             .nodes
             .values()
             .filter(|n| n.kind == SymbolKind::UiElement)
-            .map(|n| n.name.clone())
+            .map(|n| n.name.as_ref().to_string())
             .collect();
         assert!(
             names.contains(&"coupon-panel".to_string()),
@@ -5649,7 +5647,7 @@ export function CouponPanel() {
             .nodes
             .values()
             .filter(|n| n.kind == SymbolKind::UiElement)
-            .map(|n| n.name.clone())
+            .map(|n| n.name.as_ref().to_string())
             .collect();
         assert!(
             names.contains(&"fadeIn".to_string()),
@@ -7182,7 +7180,7 @@ public class OrderController
         let joined: String = n
             .sql_predicates
             .iter()
-            .map(|p| p.raw_clause.as_str())
+            .map(|p| p.raw_clause.as_ref())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -7350,7 +7348,7 @@ public class OrderController
                 name: "stale_external_sym".into(),
                 kind: SymbolKind::Function,
                 visibility: Visibility::Public,
-                file: ext_file.clone(),
+                file: Arc::from(ext_file.as_path()),
                 start_line: 1,
                 end_line: 1,
                 ..Default::default()

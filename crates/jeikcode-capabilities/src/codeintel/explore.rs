@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 const DEFAULT_MAX_FILES: usize = 12;
@@ -111,12 +111,95 @@ fn query_cache_insert(key: QueryCacheKey, output: String) {
     guard.insert(key, strip_diagnostic_headers(&output));
 }
 
-/// 清空进程级 `code_explore` 结果缓存并归还哈希表容量（供图谱二档休眠调用）。
+/// 清空进程级 `code_explore` 结果缓存与证据文件缓存并归还容量（供图谱二档休眠调用）。
 pub(crate) fn clear_query_cache() {
     if let Ok(mut guard) = QUERY_RESULT_CACHE.try_write() {
         guard.clear();
         guard.shrink_to_fit();
     }
+    clear_evidence_file_cache();
+}
+
+const EVIDENCE_CACHE_MAX_ENTRIES: usize = 64;
+const EVIDENCE_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const EVIDENCE_CACHE_MAX_FILE_BYTES: usize = 512 * 1024;
+
+#[derive(Default)]
+struct EvidenceFileCache {
+    entries: HashMap<PathBuf, (u128, u64, Arc<str>)>,
+    total_bytes: usize,
+}
+
+static EVIDENCE_FILE_CACHE: std::sync::LazyLock<Mutex<EvidenceFileCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(EvidenceFileCache::default()));
+
+fn clear_evidence_file_cache() {
+    if let Ok(mut guard) = EVIDENCE_FILE_CACHE.try_lock() {
+        guard.entries.clear();
+        guard.entries.shrink_to_fit();
+        guard.total_bytes = 0;
+    }
+}
+
+fn read_evidence_file_cached(path: &Path) -> Option<Arc<str>> {
+    let md = std::fs::metadata(path).ok()?;
+    let len = md.len();
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    if let Ok(guard) = EVIDENCE_FILE_CACHE.lock() {
+        if let Some((cached_mtime, cached_len, cached_text)) = guard.entries.get(path) {
+            if *cached_mtime == mtime_ns && *cached_len == len {
+                return Some(Arc::clone(cached_text));
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let text: Arc<str> = Arc::from(super::strip_utf8_bom(&raw));
+    let bytes = text.len();
+    if bytes <= EVIDENCE_CACHE_MAX_FILE_BYTES {
+        if let Ok(mut guard) = EVIDENCE_FILE_CACHE.lock() {
+            if let Some((_, _, old)) = guard.entries.remove(path) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.len());
+            }
+            while guard.entries.len() >= EVIDENCE_CACHE_MAX_ENTRIES
+                || guard.total_bytes.saturating_add(bytes) > EVIDENCE_CACHE_MAX_BYTES
+            {
+                let Some(evict_key) = guard.entries.keys().next().cloned() else {
+                    break;
+                };
+                if let Some((_, _, old)) = guard.entries.remove(&evict_key) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(old.len());
+                }
+            }
+            guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+            guard
+                .entries
+                .insert(path.to_path_buf(), (mtime_ns, len, Arc::clone(&text)));
+        }
+    }
+    Some(text)
+}
+
+/// 进程级共享打分线程池，避免每次 `code_explore` 反复创建/销毁 2–8 个 OS 线程。
+fn shared_score_pool() -> Option<&'static rayon::ThreadPool> {
+    static SCORE_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    SCORE_POOL
+        .get_or_init(|| {
+            let score_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(score_threads)
+                .thread_name(|i| format!("codegraph-score-{i}"))
+                .build()
+                .ok()
+        })
+        .as_ref()
 }
 
 /// Non-blocking occupancy summary of process-wide `code_explore` caches.
@@ -1401,7 +1484,7 @@ fn apply_intent_rrf(
                         intent_index,
                         intent: intent.raw_query.clone(),
                         rank: rank + 1,
-                        symbol: scored[*idx].1.node.name.clone(),
+                        symbol: scored[*idx].1.node.name.as_ref().to_string(),
                         score: *evidence,
                     });
             }
@@ -1487,17 +1570,24 @@ fn score_workspace_symbols_multi(
             .collect(),
         None => graph.file_symbols.iter().collect(),
     };
-    // Ranking formula is unchanged; this only caps/binds the existing rayon
-    // scan so a 31万-symbol ERP uses the same 2–8 worker band as indexing.
-    let score_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 8);
-    let score_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(score_threads)
-        .thread_name(|i| format!("codegraph-score-{i}"))
-        .build()
-        .ok();
+    // 复用进程级有界打分池，杜绝 6 并发查询瞬间拉起/销毁 48 个 OS 线程。
+    let score_pool = shared_score_pool();
+    let has_cjk_query = tokens
+        .raw_query
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    let is_exact_code_query = !has_cjk_query
+        && tokens.code_identifiers.len() == 1
+        && !tokens.raw_query.contains(' ')
+        && tokens
+            .code_identifiers
+            .first()
+            .is_some_and(|id| tokens.raw_query.eq_ignore_ascii_case(id));
+    let code_id_lowers: Vec<(&str, String)> = tokens
+        .code_identifiers
+        .iter()
+        .map(|id| (id.as_str(), id.to_ascii_lowercase()))
+        .collect();
     let path_sims: HashMap<PathBuf, f64> = {
         let job = || {
             scoped_files
@@ -1510,7 +1600,7 @@ fn score_workspace_symbols_multi(
                 })
                 .collect()
         };
-        match score_pool.as_ref() {
+        match score_pool {
             Some(p) => p.install(job),
             None => job(),
         }
@@ -1536,11 +1626,13 @@ fn score_workspace_symbols_multi(
                             return None;
                         }
                     }
-                    if !name_filters_lower.is_empty() {
-                        let name_lower = node.name.to_ascii_lowercase();
-                        if !name_filters_lower.iter().any(|n| name_lower.contains(n)) {
-                            return None;
-                        }
+                    let node_name_lower = node.name.to_ascii_lowercase();
+                    if !name_filters_lower.is_empty()
+                        && !name_filters_lower
+                            .iter()
+                            .any(|n| node_name_lower.contains(n))
+                    {
+                        return None;
                     }
                     if !path_filters_lower.is_empty() {
                         let f_lower = node.file.to_string_lossy().to_ascii_lowercase();
@@ -1558,7 +1650,6 @@ fn score_workspace_symbols_multi(
                         0.0
                     };
                     let mut name_bonus = 0.0;
-                    let node_name_lower = node.name.to_ascii_lowercase();
                     // A hard dictionary term that equals the physical symbol is the
                     // strongest possible business-language bridge. Generic/soft
                     // suffix matches stay candidate-only and never get this boost.
@@ -1571,11 +1662,10 @@ fn score_workspace_symbols_multi(
                     if tokens.raw_query.eq_ignore_ascii_case(&node.name) {
                         name_bonus += 100.0;
                     }
-                    for id in &tokens.code_identifiers {
-                        if id.eq_ignore_ascii_case(&node.name)
-                            || node_name_lower.contains(&id.to_ascii_lowercase())
-                        {
-                            name_bonus += if id.eq_ignore_ascii_case(&node.name) {
+                    for (id, id_lower) in &code_id_lowers {
+                        let eq = id.eq_ignore_ascii_case(&node.name);
+                        if eq || node_name_lower.contains(id_lower) {
+                            name_bonus += if eq {
                                 70.0
                             } else if id.len() >= 8 {
                                 50.0
@@ -1648,29 +1738,13 @@ fn score_workspace_symbols_multi(
                         }
                     }
 
-                    let path_sim = path_sims.get(&node.file).copied().unwrap_or(0.0);
+                    let path_sim = path_sims.get(node.file.as_ref()).copied().unwrap_or(0.0);
 
                     // Dual-mode adaptive scoring:
                     // Mode A (Exact Code Identifier): Query targets a precise code symbol/struct/method.
                     // Prioritize symbol name (70%), suppress comment noise from huge installer/pipeline functions.
                     // Mode B (Domain Slang / Bilingual Natural Language): 100% preserve high comment & docstring weight
                     // (35% branch comments, 20% docstrings, 30% SQL) to empower domain terms ("风控降级", "冲正对账").
-                    let has_cjk = tokens
-                        .raw_query
-                        .chars()
-                        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-                    // Exact-lookup mode is a property of the query shape, not of
-                    // whether the thesaurus fired. An expanded identifier is a
-                    // recall aid; it must not silently switch a precise symbol
-                    // lookup into comment-weighted natural-language mode.
-                    let is_exact_code_query = !has_cjk
-                        && tokens.code_identifiers.len() == 1
-                        && !tokens.raw_query.contains(' ')
-                        && tokens
-                            .code_identifiers
-                            .first()
-                            .is_some_and(|id| tokens.raw_query.eq_ignore_ascii_case(id));
-
                     let text_match = if is_exact_code_query || hard_expansion_exact {
                         (name_sim + name_bonus) * 0.70
                             + doc_sim * 0.15
@@ -1747,10 +1821,10 @@ fn score_workspace_symbols_multi(
                             | SymbolKind::Constant
                             | SymbolKind::ConfigProperty
                     ) {
-                        if tokens.code_identifiers.iter().any(|id| {
-                            let id_l = id.to_ascii_lowercase();
-                            id_l.len() >= 4 && node_name_lower.contains(&id_l)
-                        }) {
+                        if code_id_lowers
+                            .iter()
+                            .any(|(_, id_l)| id_l.len() >= 4 && node_name_lower.contains(id_l))
+                        {
                             kind_weight = kind_weight.max(1.25);
                         }
                     }
@@ -1817,7 +1891,7 @@ fn score_workspace_symbols_multi(
                             Vec::new()
                         };
                         Some((
-                            node.file.clone(),
+                            node.file.to_path_buf(),
                             ScoredSymbol {
                                 node: node.clone(),
                                 total_score: raw_score,
@@ -1834,7 +1908,7 @@ fn score_workspace_symbols_multi(
                 })
                 .collect()
         };
-        match score_pool.as_ref() {
+        match score_pool {
             Some(p) => p.install(job),
             None => job(),
         }
@@ -1979,7 +2053,7 @@ fn score_workspace_symbols_multi(
 fn is_workspace_symbol(graph: &CodeGraph, id: SymbolId) -> bool {
     graph
         .node(id)
-        .map(|n| graph.file_symbols.contains_key(&n.file))
+        .map(|n| graph.file_symbols.contains_key(n.file.as_ref()))
         .unwrap_or(false)
 }
 
@@ -2320,8 +2394,11 @@ fn collect_directory_panorama(
                     let related = query_terms.iter().any(|t| {
                         t.len() >= 3 && (name_lower.contains(t) || t.contains(&name_lower))
                     });
-                    if related && n.name.len() >= 3 && !grep_terms.contains(&n.name) {
-                        grep_terms.push(n.name.clone());
+                    if related
+                        && n.name.len() >= 3
+                        && !grep_terms.iter().any(|t| t == n.name.as_ref())
+                    {
+                        grep_terms.push(n.name.as_ref().to_string());
                         if grep_terms.len() >= 6 {
                             break;
                         }
@@ -2930,8 +3007,8 @@ fn collect_identifier_hits(
                 hits.push(IdentHit {
                     ident: ident.clone(),
                     role: ident_role(name, ident),
-                    file: node.file.clone(),
-                    name: node.name.clone(),
+                    file: node.file.to_path_buf(),
+                    name: node.name.as_ref().to_string(),
                     kind: node.kind.clone(),
                     line: node.start_line,
                 });
@@ -3062,11 +3139,11 @@ fn render_explore_output(
     let workspace_syms = graph.nodes.len();
     let (scope_files, scope_syms) = match scope {
         Some(sc) => {
-            let mut scope_file_set: HashSet<&PathBuf> = HashSet::new();
+            let mut scope_file_set: HashSet<&Path> = HashSet::new();
             let mut syms = 0usize;
             for node in graph.nodes.values() {
                 if path_matches_scope(&node.file, sc) {
-                    scope_file_set.insert(&node.file);
+                    scope_file_set.insert(node.file.as_ref());
                     syms += 1;
                 }
             }
@@ -3089,11 +3166,11 @@ fn render_explore_output(
         let Some(target) = to else { continue };
         let from_name = graph
             .node(*from)
-            .map(|n| n.name.as_str())
+            .map(|n| n.name.as_ref())
             .unwrap_or("unknown");
         let to_name = graph
             .node(*target)
-            .map(|n| n.name.as_str())
+            .map(|n| n.name.as_ref())
             .unwrap_or("unknown");
         if is_spine_noise(from_name) || is_spine_noise(to_name) {
             continue;
@@ -3230,15 +3307,11 @@ fn render_explore_output(
             })
             .collect()
     };
-    let evidence_text: HashMap<PathBuf, String> = evidence_files
-        .into_par_iter()
-        .filter_map(|p| {
-            std::fs::read_to_string(&p)
-                .ok()
-                .map(|c| (p, super::strip_utf8_bom(&c).to_string()))
-        })
+    // 顺序读取 + 进程级 `(mtime_ns, len)` 短缓存，不再占全局 Rayon 池与并发 BM25 争抢线程。
+    let evidence_text: HashMap<PathBuf, Arc<str>> = evidence_files
+        .into_iter()
+        .filter_map(|p| read_evidence_file_cached(&p).map(|c| (p, c)))
         .collect();
-    let mut session_spans = SESSION_SENT_SPANS.write().unwrap();
 
     out.push("### EVIDENCE (budgeted, layer-diverse)".to_string());
     for e in &evidence {
@@ -3269,17 +3342,24 @@ fn render_explore_output(
             let lines: Vec<&str> = content.lines().collect();
             let start = e.sym.node.start_line.saturating_sub(2).max(1);
             let end = (e.sym.node.end_line + 3).min(lines.len());
-            let sent_list = session_spans
-                .entry(format!("{}|{rel_path}", root.display()))
-                .or_default();
-            let already_sent = sent_list.iter().any(|(s, en)| *s <= start && end <= *en);
+            let already_sent = {
+                let mut session_spans = SESSION_SENT_SPANS.write().unwrap();
+                let sent_list = session_spans
+                    .entry(format!("{}|{rel_path}", root.display()))
+                    .or_default();
+                if sent_list.iter().any(|(s, en)| *s <= start && end <= *en) {
+                    true
+                } else {
+                    sent_list.push((start, end));
+                    false
+                }
+            };
             if already_sent {
                 out.push(format!(
                     "> `[Same range already returned earlier this session (dedup): {rel_path} L{start}-L{end} (`{}`)]`\n",
                     e.sym.node.name
                 ));
             } else {
-                sent_list.push((start, end));
                 let (snippet, folded, folded_count) = fold_snippet(&lines, start, end, &rel_path);
                 if folded {
                     folded_spans += 1;
@@ -3491,10 +3571,10 @@ mod tests {
 
         let node1 = SymbolNode {
             id: 1,
-            name: "Agent".to_string(),
+            name: Arc::from("Agent"),
             kind: SymbolKind::Struct,
             visibility: super::super::graph::Visibility::Public,
-            file: file.clone(),
+            file: Arc::from(file.as_path()),
             start_line: 10,
             end_line: 50,
             signature: None,
@@ -3502,10 +3582,10 @@ mod tests {
         };
         let node2 = SymbolNode {
             id: 2,
-            name: "ToolMiddleware".to_string(),
+            name: Arc::from("ToolMiddleware"),
             kind: SymbolKind::Trait,
             visibility: super::super::graph::Visibility::Public,
-            file: file.clone(),
+            file: Arc::from(file.as_path()),
             start_line: 60,
             end_line: 80,
             signature: None,
@@ -3513,10 +3593,10 @@ mod tests {
         };
         let node3 = SymbolNode {
             id: 3,
-            name: "run_turn".to_string(),
+            name: Arc::from("run_turn"),
             kind: SymbolKind::Function,
             visibility: super::super::graph::Visibility::Public,
-            file: file.clone(),
+            file: Arc::from(file.as_path()),
             start_line: 100,
             end_line: 200,
             signature: None,
@@ -3544,10 +3624,10 @@ mod tests {
         for i in 0..6u64 {
             let node = SymbolNode {
                 id: i + 1,
-                name: format!("sym_{i}"),
+                name: Arc::from(format!("sym_{i}").as_str()),
                 kind: super::super::graph::SymbolKind::Function,
                 visibility: super::super::graph::Visibility::Public,
-                file: file.clone(),
+                file: Arc::from(file.as_path()),
                 start_line: (10 + i * 10) as usize,
                 end_line: (20 + i * 10) as usize,
                 signature: None,
@@ -3628,10 +3708,12 @@ mod tests {
             // replicate that invariant so the table's `symbols[0]` lookup is valid.
             let node = SymbolNode {
                 id: (f + 100) as u64,
-                name: format!("hidden_sym_{f}"),
+                name: Arc::from(format!("hidden_sym_{f}").as_str()),
                 kind: super::super::graph::SymbolKind::Function,
                 visibility: super::super::graph::Visibility::Public,
-                file: PathBuf::from(format!("crates/kernel/src/hidden_{f}.rs")),
+                file: Arc::from(
+                    PathBuf::from(format!("crates/kernel/src/hidden_{f}.rs")).as_path(),
+                ),
                 start_line: 1,
                 end_line: 10,
                 signature: None,
@@ -3639,7 +3721,7 @@ mod tests {
             };
             candidates.push(FileCandidate {
                 intent_hits: Vec::new(),
-                file: node.file.clone(),
+                file: node.file.to_path_buf(),
                 top_score: 50.0,
                 symbols: vec![ScoredSymbol {
                     node,
@@ -3712,7 +3794,7 @@ mod tests {
             name: "turn_cached_tokens".into(),
             kind: SymbolKind::Property,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/coding/src/commands.rs"),
+            file: Arc::from(Path::new("crates/coding/src/commands.rs")),
             start_line: 5378,
             end_line: 5378,
             signature: None,
@@ -3723,7 +3805,7 @@ mod tests {
             name: "set_turn_cached_tokens".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/coding/src/commands.rs"),
+            file: Arc::from(Path::new("crates/coding/src/commands.rs")),
             start_line: 5401,
             end_line: 5410,
             signature: None,
@@ -3734,7 +3816,7 @@ mod tests {
             name: "format_messages".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/coding/src/format.rs"),
+            file: Arc::from(Path::new("crates/coding/src/format.rs")),
             start_line: 12,
             end_line: 80,
             signature: None,
@@ -3796,7 +3878,7 @@ mod tests {
             name: "repair_tool_args".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: target_file.clone(),
+            file: Arc::from(target_file.as_path()),
             start_line: 18,
             end_line: 70,
             signature: None,
@@ -3809,10 +3891,10 @@ mod tests {
         for i in 0..6u64 {
             let node = SymbolNode {
                 id: 100 + i,
-                name: format!("caller_{i}"),
+                name: Arc::from(format!("caller_{i}").as_str()),
                 kind: SymbolKind::Function,
                 visibility: Visibility::Public,
-                file: PathBuf::from(format!("crates/tools/src/caller_{i}.rs")),
+                file: Arc::from(PathBuf::from(format!("crates/tools/src/caller_{i}.rs")).as_path()),
                 start_line: 1,
                 end_line: 5,
                 signature: None,
@@ -3834,10 +3916,10 @@ mod tests {
         for i in 0..2u64 {
             let node = SymbolNode {
                 id: 200 + i,
-                name: format!("callee_{i}"),
+                name: Arc::from(format!("callee_{i}").as_str()),
                 kind: SymbolKind::Function,
                 visibility: Visibility::Public,
-                file: target_file.clone(),
+                file: Arc::from(target_file.as_path()),
                 start_line: 80 + i as usize * 10,
                 end_line: 90 + i as usize * 10,
                 signature: None,
@@ -3906,7 +3988,7 @@ mod tests {
             name: "Tool".into(),
             kind: SymbolKind::Trait,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/kernel/src/tool.rs"),
+            file: Arc::from(Path::new("crates/kernel/src/tool.rs")),
             start_line: 182,
             end_line: 210,
             signature: None,
@@ -3915,7 +3997,7 @@ mod tests {
         graph.add_symbol(node.clone());
         let candidates = vec![FileCandidate {
             intent_hits: Vec::new(),
-            file: node.file.clone(),
+            file: node.file.to_path_buf(),
             top_score: 240.0,
             symbols: vec![ScoredSymbol {
                 node,
@@ -3977,7 +4059,7 @@ mod tests {
             name: "run_turn".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/kernel/src/agent.rs"),
+            file: Arc::from(Path::new("crates/kernel/src/agent.rs")),
             start_line: 10,
             end_line: 40,
             signature: None,
@@ -3985,7 +4067,7 @@ mod tests {
         };
         let func_candidates = vec![FileCandidate {
             intent_hits: Vec::new(),
-            file: func_node.file.clone(),
+            file: func_node.file.to_path_buf(),
             top_score: 240.0,
             symbols: vec![ScoredSymbol {
                 node: func_node,
@@ -4032,7 +4114,7 @@ mod tests {
             name: "repair_tool_args".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/capabilities/src/tools/repair.rs"),
+            file: Arc::from(Path::new("crates/capabilities/src/tools/repair.rs")),
             start_line: 18,
             end_line: 70,
             signature: None,
@@ -4047,7 +4129,7 @@ mod tests {
             name: "parse_tool_args".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/capabilities/src/tools/tool_feedback.rs"),
+            file: Arc::from(Path::new("crates/capabilities/src/tools/tool_feedback.rs")),
             start_line: 98,
             end_line: 130,
             signature: None,
@@ -4060,7 +4142,7 @@ mod tests {
             name: "unrelated".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/kernel/src/agent.rs"),
+            file: Arc::from(Path::new("crates/kernel/src/agent.rs")),
             start_line: 10,
             end_line: 40,
             signature: None,
@@ -4070,7 +4152,7 @@ mod tests {
 
         let candidates = vec![FileCandidate {
             intent_hits: Vec::new(),
-            file: hit_node.file.clone(),
+            file: hit_node.file.to_path_buf(),
             top_score: 240.0,
             symbols: vec![ScoredSymbol {
                 node: hit_node,
@@ -4124,7 +4206,7 @@ mod tests {
             name: "Tool".into(),
             kind: SymbolKind::Trait,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/kernel/src/tool.rs"),
+            file: Arc::from(Path::new("crates/kernel/src/tool.rs")),
             start_line: 182,
             end_line: 210,
             signature: None,
@@ -4138,7 +4220,7 @@ mod tests {
             name: "repair_tool_args".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("crates/capabilities/src/tools/repair.rs"),
+            file: Arc::from(Path::new("crates/capabilities/src/tools/repair.rs")),
             start_line: 18,
             end_line: 70,
             signature: None,
@@ -4148,7 +4230,7 @@ mod tests {
 
         let candidates = vec![FileCandidate {
             intent_hits: Vec::new(),
-            file: in_scope_node.file.clone(),
+            file: in_scope_node.file.to_path_buf(),
             top_score: 240.0,
             symbols: vec![ScoredSymbol {
                 node: in_scope_node,
@@ -4524,7 +4606,7 @@ mod tests {
             name: name.into(),
             kind,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from(file),
+            file: Arc::from(Path::new(file)),
             start_line: line,
             end_line: line + 4,
             signature: None,
@@ -4687,7 +4769,7 @@ mod tests {
             );
             cands.push(FileCandidate {
                 intent_hits: Vec::new(),
-                file: n.file.clone(),
+                file: n.file.to_path_buf(),
                 top_score: 150.0,
                 symbols: vec![scored(n, 150.0)],
             });
@@ -4701,7 +4783,7 @@ mod tests {
         );
         cands.push(FileCandidate {
             intent_hits: Vec::new(),
-            file: ctl.file.clone(),
+            file: ctl.file.to_path_buf(),
             top_score: 80.0,
             symbols: vec![scored(ctl, 80.0)],
         });
@@ -4714,7 +4796,7 @@ mod tests {
         );
         cands.push(FileCandidate {
             intent_hits: Vec::new(),
-            file: xml.file.clone(),
+            file: xml.file.to_path_buf(),
             top_score: 55.0,
             symbols: vec![scored(xml, 55.0)],
         });
@@ -4766,7 +4848,7 @@ mod tests {
         );
         let candidates = vec![FileCandidate {
             intent_hits: Vec::new(),
-            file: hit.file.clone(),
+            file: hit.file.to_path_buf(),
             top_score: 200.0,
             symbols: vec![scored(hit, 200.0)],
         }];
@@ -4807,28 +4889,28 @@ mod tests {
         // 1. Core SQL class with branch inline comment and SQL predicate
         let core_sql_node = SymbolNode {
             id: 1,
-            name: "RelationOrderNo".to_string(),
+            name: Arc::from("RelationOrderNo"),
             kind: SymbolKind::Method,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from("sources/ERP.API/Apis/Ailai.Order/Models/Data/WhereModel/DailyPerformanceStatSqlStr.cs"),
+            file: Arc::from(Path::new("sources/ERP.API/Apis/Ailai.Order/Models/Data/WhereModel/DailyPerformanceStatSqlStr.cs")),
             start_line: 45,
             end_line: 85,
-            signature: Some("private string RelationOrderNo(DailyPerformanceRequest req)".to_string()),
+            signature: Some("private string RelationOrderNo(DailyPerformanceRequest req)".into()),
             docstring: None,
-            inline_comments: vec!["//总业绩(基本盘)".to_string()],
-            comments: vec![super::super::graph::StructuredComment {
-                text: "//总业绩(基本盘)".to_string(),
+            inline_comments: Box::new(["//总业绩(基本盘)".into()]),
+            comments: Box::new([super::super::graph::StructuredComment {
+                text: "//总业绩(基本盘)".into(),
                 scope: super::super::graph::CommentScope::BranchInline {
                     branch_kind: "switch_case".to_string(),
                 },
                 line: 58,
-            }],
-            sql_predicates: vec![super::super::graph::SqlPredicate {
-                raw_clause: "AND po.BKOrderType IN (0,2)".to_string(),
-                target_fields: vec!["BKOrderType".to_string()],
+            }]),
+            sql_predicates: Box::new([super::super::graph::SqlPredicate {
+                raw_clause: "AND po.BKOrderType IN (0,2)".into(),
+                target_fields: Box::new(["BKOrderType".into()]),
                 line: 59,
-            }],
-            string_literals: vec!["AND po.BKOrderType IN (0,2)".to_string()],
+            }]),
+            string_literals: Box::new(["AND po.BKOrderType IN (0,2)".into()]),
             metrics: super::super::graph::AstMetrics {
                 cyclomatic_complexity: 5,
                 branch_count: 4,
@@ -4842,18 +4924,18 @@ mod tests {
         // 2. Pure DTO containing "Performance" in name but no logic
         let dto_node = SymbolNode {
             id: 2,
-            name: "PerformanceIndexData".to_string(),
+            name: Arc::from("PerformanceIndexData"),
             kind: SymbolKind::Class,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from("sources/ERP.API/Apis/Ailai.Statistics/Models/Data/Workbenchs/PerformanceIndexData.cs"),
+            file: Arc::from(Path::new("sources/ERP.API/Apis/Ailai.Statistics/Models/Data/Workbenchs/PerformanceIndexData.cs")),
             start_line: 10,
             end_line: 40,
-            signature: Some("public class PerformanceIndexData".to_string()),
-            docstring: Some("/// 工作台考评数据".to_string()),
-            inline_comments: vec![],
-            comments: vec![],
-            sql_predicates: vec![],
-            string_literals: vec![],
+            signature: Some("public class PerformanceIndexData".into()),
+            docstring: Some("/// 工作台考评数据".into()),
+            inline_comments: Box::new([]),
+            comments: Box::new([]),
+            sql_predicates: Box::new([]),
+            string_literals: Box::new([]),
             metrics: super::super::graph::AstMetrics {
                 cyclomatic_complexity: 1,
                 branch_count: 0,
@@ -4887,8 +4969,8 @@ mod tests {
 
         assert!(!candidates.is_empty(), "Must score candidates");
         assert_eq!(
-            candidates[0].file,
-            core_sql_node.file,
+            candidates[0].file.as_path(),
+            core_sql_node.file.as_ref(),
             "DailyPerformanceStatSqlStr must rank #1 ahead of DTO noise. Actual order: {:?}",
             candidates
                 .iter()
@@ -4947,21 +5029,21 @@ mod tests {
                 name: name.into(),
                 kind,
                 visibility: Visibility::Public,
-                file: PathBuf::from(file),
+                file: Arc::from(Path::new(file)),
                 start_line: 1,
                 end_line: 20,
                 signature: None,
-                docstring: (!doc.is_empty()).then(|| doc.to_string()),
-                inline_comments: vec![],
-                comments: vec![StructuredComment {
-                    text: branch.to_string(),
+                docstring: (!doc.is_empty()).then(|| doc.into()),
+                inline_comments: Box::new([]),
+                comments: Box::new([StructuredComment {
+                    text: branch.into(),
                     scope: CommentScope::BranchInline {
                         branch_kind: "if_condition".into(),
                     },
                     line: 5,
-                }],
-                sql_predicates: vec![],
-                string_literals: vec![],
+                }]),
+                sql_predicates: Box::new([]),
+                string_literals: Box::new([]),
                 metrics: AstMetrics {
                     cyclomatic_complexity: 3,
                     branch_count: 2,
@@ -5170,37 +5252,37 @@ mod tests {
         // 1. 核心 SQL 组装类：DailyPerformanceStatSqlStr.cs (负责每日美莱业绩统计的核心 SQL 生成)
         let core_sql_node = SymbolNode {
             id: 101,
-            name: "DailyPerformanceStatSqlStr".to_string(),
+            name: Arc::from("DailyPerformanceStatSqlStr"),
             kind: SymbolKind::Class,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from("sources/ERP.API/Apis/Ailai.Order/Models/Data/WhereModel/DailyPerformanceStatSqlStr.cs"),
+            file: Arc::from(Path::new("sources/ERP.API/Apis/Ailai.Order/Models/Data/WhereModel/DailyPerformanceStatSqlStr.cs")),
             start_line: 15,
             end_line: 120,
-            signature: Some("public class DailyPerformanceStatSqlStr".to_string()),
-            docstring: Some("/// 每日业绩统计SQL组装策略".to_string()),
-            inline_comments: vec!["// 美莱每日业绩汇总计算".to_string(), "// 总业绩(基本盘)".to_string()],
-            comments: vec![
+            signature: Some("public class DailyPerformanceStatSqlStr".into()),
+            docstring: Some("/// 每日业绩统计SQL组装策略".into()),
+            inline_comments: Box::new(["// 美莱每日业绩汇总计算".into(), "// 总业绩(基本盘)".into()]),
+            comments: Box::new([
                 super::super::graph::StructuredComment {
-                    text: "/// 每日业绩统计SQL组装策略".to_string(),
+                    text: "/// 每日业绩统计SQL组装策略".into(),
                     scope: super::super::graph::CommentScope::Docstring,
                     line: 14,
                 },
                 super::super::graph::StructuredComment {
-                    text: "// 美莱每日业绩汇总计算".to_string(),
+                    text: "// 美莱每日业绩汇总计算".into(),
                     scope: super::super::graph::CommentScope::BranchInline {
                         branch_kind: "switch_case".to_string(),
                     },
                     line: 48,
                 },
-            ],
-            sql_predicates: vec![
+            ]),
+            sql_predicates: Box::new([
                 super::super::graph::SqlPredicate {
-                    raw_clause: "AND po.BKOrderType IN (0,2) AND po.OrderDate >= @StartDate".to_string(),
-                    target_fields: vec!["BKOrderType".to_string(), "OrderDate".to_string()],
+                    raw_clause: "AND po.BKOrderType IN (0,2) AND po.OrderDate >= @StartDate".into(),
+                    target_fields: Box::new(["BKOrderType".into(), "OrderDate".into()]),
                     line: 50,
                 },
-            ],
-            string_literals: vec!["AND po.BKOrderType IN (0,2)".to_string(), "美莱业绩统计".to_string()],
+            ]),
+            string_literals: Box::new(["AND po.BKOrderType IN (0,2)".into(), "美莱业绩统计".into()]),
             metrics: super::super::graph::AstMetrics {
                 cyclomatic_complexity: 8,
                 branch_count: 6,
@@ -5214,24 +5296,24 @@ mod tests {
         // 2. 实体/DTO 类：DailyPerformanceEntity.cs
         let entity_node = SymbolNode {
             id: 102,
-            name: "DailyPerformanceEntity".to_string(),
+            name: Arc::from("DailyPerformanceEntity"),
             kind: SymbolKind::Class,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from(
+            file: Arc::from(Path::new(
                 "sources/ERP.API/Apis/Ailai.Order/Models/Data/DailyPerformanceEntity.cs",
-            ),
+            )),
             start_line: 10,
             end_line: 60,
-            signature: Some("public class DailyPerformanceEntity".to_string()),
-            docstring: Some("/// 美莱每日业绩数据实体".to_string()),
-            inline_comments: vec![],
-            comments: vec![super::super::graph::StructuredComment {
-                text: "/// 美莱每日业绩数据实体".to_string(),
+            signature: Some("public class DailyPerformanceEntity".into()),
+            docstring: Some("/// 美莱每日业绩数据实体".into()),
+            inline_comments: Box::new([]),
+            comments: Box::new([super::super::graph::StructuredComment {
+                text: "/// 美莱每日业绩数据实体".into(),
                 scope: super::super::graph::CommentScope::Docstring,
                 line: 9,
-            }],
-            sql_predicates: vec![],
-            string_literals: vec![],
+            }]),
+            sql_predicates: Box::new([]),
+            string_literals: Box::new([]),
             metrics: super::super::graph::AstMetrics {
                 cyclomatic_complexity: 1,
                 branch_count: 0,
@@ -5245,18 +5327,18 @@ mod tests {
         // 3. 噪音干扰项：无关工作台考评 DTO
         let noise_node = SymbolNode {
             id: 103,
-            name: "PerformanceIndexData".to_string(),
+            name: Arc::from("PerformanceIndexData"),
             kind: SymbolKind::Class,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from("sources/ERP.API/Apis/Ailai.Statistics/Models/Data/Workbenchs/PerformanceIndexData.cs"),
+            file: Arc::from(Path::new("sources/ERP.API/Apis/Ailai.Statistics/Models/Data/Workbenchs/PerformanceIndexData.cs")),
             start_line: 10,
             end_line: 50,
-            signature: Some("public class PerformanceIndexData".to_string()),
-            docstring: Some("/// 工作台考评数据".to_string()),
-            inline_comments: vec![],
-            comments: vec![],
-            sql_predicates: vec![],
-            string_literals: vec![],
+            signature: Some("public class PerformanceIndexData".into()),
+            docstring: Some("/// 工作台考评数据".into()),
+            inline_comments: Box::new([]),
+            comments: Box::new([]),
+            sql_predicates: Box::new([]),
+            string_literals: Box::new([]),
             metrics: super::super::graph::AstMetrics {
                 cyclomatic_complexity: 1,
                 branch_count: 0,
@@ -5290,7 +5372,8 @@ mod tests {
 
         // 核心 SQL 类必须稳居第一
         assert_eq!(
-            candidates[0].file, core_sql_node.file,
+            candidates[0].file.as_path(),
+            core_sql_node.file.as_ref(),
             "核心 SQL 组装类 DailyPerformanceStatSqlStr.cs 必须排在第 1 位！实际第一位: {:?}",
             candidates[0].file
         );
@@ -5307,17 +5390,17 @@ mod tests {
             name: name.into(),
             kind: SymbolKind::Method,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from(file),
+            file: Arc::from(Path::new(file)),
             start_line: 40,
             end_line: 120,
             docstring: Some("/// 每日业绩 / 基本盘".into()),
-            inline_comments: vec!["// 总业绩(基本盘)".into()],
-            sql_predicates: vec![super::super::graph::SqlPredicate {
+            inline_comments: Box::new(["// 总业绩(基本盘)".into()]),
+            sql_predicates: Box::new([super::super::graph::SqlPredicate {
                 raw_clause: extra_sql.into(),
-                target_fields: vec!["BKOrderType".into(), "MaylifeAmount".into()],
+                target_fields: Box::new(["BKOrderType".into(), "MaylifeAmount".into()]),
                 line: 80,
-            }],
-            string_literals: vec!["基本盘".into(), extra_sql.into()],
+            }]),
+            string_literals: Box::new(["基本盘".into(), extra_sql.into()]),
             metrics: super::super::graph::AstMetrics {
                 has_sql_or_qs: true,
                 is_active_logic: true,
@@ -5334,15 +5417,15 @@ mod tests {
             name: name.into(),
             kind: SymbolKind::Method,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from(file),
+            file: Arc::from(Path::new(file)),
             start_line: 10,
             end_line: 80,
             docstring: Some("/// 订单服务".into()),
-            sql_predicates: vec![super::super::graph::SqlPredicate {
+            sql_predicates: Box::new([super::super::graph::SqlPredicate {
                 raw_clause: "SELECT * FROM PurchaseOrder WHERE OrderId = @id".into(),
-                target_fields: vec!["OrderId".into()],
+                target_fields: Box::new(["OrderId".into()]),
                 line: 20,
-            }],
+            }]),
             metrics: super::super::graph::AstMetrics {
                 is_active_logic: true,
                 has_sql_or_qs: true,
@@ -5487,31 +5570,31 @@ mod tests {
         // 1. 金客业务控制器/服务
         let jinke_node = SymbolNode {
             id: 201,
-            name: "CustomerIntroAttachmentController".to_string(),
+            name: Arc::from("CustomerIntroAttachmentController"),
             kind: SymbolKind::Class,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from("sources/ERP.API/Apis/Ailai.Customer/Controllers/CustomerIntroAttachmentController.cs"),
+            file: Arc::from(Path::new("sources/ERP.API/Apis/Ailai.Customer/Controllers/CustomerIntroAttachmentController.cs")),
             start_line: 20,
             end_line: 200,
-            signature: Some("public class CustomerIntroAttachmentController : ControllerBase".to_string()),
-            docstring: Some("/// 金客赠品跟进考核所需客户侧数据".to_string()),
-            inline_comments: vec!["// 获取金客赠品跟进考核所需客户侧数据".to_string()],
-            comments: vec![
+            signature: Some("public class CustomerIntroAttachmentController : ControllerBase".into()),
+            docstring: Some("/// 金客赠品跟进考核所需客户侧数据".into()),
+            inline_comments: Box::new(["// 获取金客赠品跟进考核所需客户侧数据".into()]),
+            comments: Box::new([
                 super::super::graph::StructuredComment {
-                    text: "/// 金客赠品跟进考核所需客户侧数据".to_string(),
+                    text: "/// 金客赠品跟进考核所需客户侧数据".into(),
                     scope: super::super::graph::CommentScope::Docstring,
                     line: 19,
                 },
                 super::super::graph::StructuredComment {
-                    text: "// 获取金客赠品跟进考核所需客户侧数据".to_string(),
+                    text: "// 获取金客赠品跟进考核所需客户侧数据".into(),
                     scope: super::super::graph::CommentScope::BranchInline {
                         branch_kind: "if_condition".to_string(),
                     },
                     line: 175,
                 },
-            ],
-            sql_predicates: vec![],
-            string_literals: vec!["JinkeGiftFollowAssessment".to_string()],
+            ]),
+            sql_predicates: Box::new([]),
+            string_literals: Box::new(["JinkeGiftFollowAssessment".into()]),
             metrics: super::super::graph::AstMetrics {
                 cyclomatic_complexity: 5,
                 branch_count: 4,
@@ -5525,33 +5608,33 @@ mod tests {
         // 2. 三水项目分配服务
         let sanshui_node = SymbolNode {
             id: 202,
-            name: "CustomerBaseData".to_string(),
+            name: Arc::from("CustomerBaseData"),
             kind: SymbolKind::Class,
             visibility: super::super::graph::Visibility::Public,
-            file: PathBuf::from(
+            file: Arc::from(Path::new(
                 "sources/ERP.API/Apis/Ailai.Customer/Models/Data/CustomerBaseData.cs",
-            ),
+            )),
             start_line: 50,
             end_line: 4000,
-            signature: Some("public class CustomerBaseData : ICustomerBaseData".to_string()),
-            docstring: Some("/// 客户资源分配与三水项目二调统计".to_string()),
-            inline_comments: vec![
-                "// 三水项目工号分配与二调流转".to_string(),
-                "case ProjectTraceRequest.PageTypeEnum.三水一调:".to_string(),
-            ],
-            comments: vec![super::super::graph::StructuredComment {
-                text: "// 三水项目工号分配与二调流转".to_string(),
+            signature: Some("public class CustomerBaseData : ICustomerBaseData".into()),
+            docstring: Some("/// 客户资源分配与三水项目二调统计".into()),
+            inline_comments: Box::new([
+                "// 三水项目工号分配与二调流转".into(),
+                "case ProjectTraceRequest.PageTypeEnum.三水一调:".into(),
+            ]),
+            comments: Box::new([super::super::graph::StructuredComment {
+                text: "// 三水项目工号分配与二调流转".into(),
                 scope: super::super::graph::CommentScope::BranchInline {
                     branch_kind: "switch_case".to_string(),
                 },
                 line: 2756,
-            }],
-            sql_predicates: vec![super::super::graph::SqlPredicate {
-                raw_clause: "WHERE o.CustomerId = cb.CustomerId AND o.OrderSource <> 9".to_string(),
-                target_fields: vec!["CustomerId".to_string(), "OrderSource".to_string()],
+            }]),
+            sql_predicates: Box::new([super::super::graph::SqlPredicate {
+                raw_clause: "WHERE o.CustomerId = cb.CustomerId AND o.OrderSource <> 9".into(),
+                target_fields: Box::new(["CustomerId".into(), "OrderSource".into()]),
                 line: 677,
-            }],
-            string_literals: vec!["三水一调".to_string(), "三水二调".to_string()],
+            }]),
+            string_literals: Box::new(["三水一调".into(), "三水二调".into()]),
             metrics: super::super::graph::AstMetrics {
                 cyclomatic_complexity: 12,
                 branch_count: 10,
@@ -5582,7 +5665,8 @@ mod tests {
         );
         assert!(!cands1.is_empty());
         assert_eq!(
-            cands1[0].file, jinke_node.file,
+            cands1[0].file.as_path(),
+            jinke_node.file.as_ref(),
             "搜索金客必须命中 CustomerIntroAttachmentController"
         );
 
@@ -5602,7 +5686,8 @@ mod tests {
         );
         assert!(!cands2.is_empty());
         assert_eq!(
-            cands2[0].file, sanshui_node.file,
+            cands2[0].file.as_path(),
+            sanshui_node.file.as_ref(),
             "搜索三水一调必须命中 CustomerBaseData"
         );
     }

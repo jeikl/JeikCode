@@ -4,6 +4,7 @@ import { useMemo, useRef, useEffect, useLayoutEffect, useState } from 'preact/ho
 import { render } from 'preact';
 import { createPortal } from 'preact/compat';
 import { markdownToHtml } from '../lib/markdownRender';
+import { highlightCode } from '../lib/codeHighlight';
 import { isCommitHash } from '../lib/markdownCommit';
 import { enhanceMarkdownTables } from '../lib/markdownTables';
 import { MermaidDiagram } from './MermaidDiagram';
@@ -439,6 +440,66 @@ export function Markdown({
       }
     });
   }, [renderedHtml, lang, t, targetContext]);
+
+  // 离屏代码块高亮节点延迟回收：视口上下 600px 之外且非流式/非搜索的历史代码块
+  // 暂将 `<span class="hl-*">` 合并为单文本节点（字体/行高/Copy 按钮不变，零滚动跳动与视觉削减）；
+  // 滚动靠近视口时立即按原语言重新高亮，直接压掉数千个离屏 `<SPAN>` DOM 节点。
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || typeof IntersectionObserver === 'undefined') return;
+    if (search && search.trim()) {
+      root.querySelectorAll<HTMLElement>('pre > code[data-hl-deferred="1"]').forEach((code) => {
+        const langMatch = code.className.match(/\blanguage-([\w+-]+)/);
+        const langName = langMatch?.[1] ?? 'txt';
+        const rawText = code.textContent ?? '';
+        const safe = DOMPurify.sanitize(highlightCode(rawText, `snippet.${langName}`), {
+          ALLOWED_TAGS: ['span'],
+          ALLOWED_ATTR: ['class'],
+        });
+        code.innerHTML = safe;
+        delete code.dataset.hlDeferred;
+      });
+      return;
+    }
+    if (root.closest('.is-live, .is-last, .is-search-open')) return;
+    const codeNodes = Array.from(
+      root.querySelectorAll<HTMLElement>('.code-block-wrapper pre > code[class*="language-"]'),
+    ).filter((code) => code.childElementCount > 0 || code.dataset.hlDeferred === '1');
+    if (codeNodes.length === 0) return;
+
+    const scrollRoot = root.closest('.messages-container') || null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const code = entry.target as HTMLElement;
+          if (code.closest('.is-live, .is-last, .is-search-open')) continue;
+          if (entry.isIntersecting) {
+            if (code.dataset.hlDeferred === '1') {
+              const langMatch = code.className.match(/\blanguage-([\w+-]+)/);
+              const langName = langMatch?.[1] ?? 'txt';
+              const rawText = code.textContent ?? '';
+              const safe = DOMPurify.sanitize(highlightCode(rawText, `snippet.${langName}`), {
+                ALLOWED_TAGS: ['span'],
+                ALLOWED_ATTR: ['class'],
+              });
+              code.innerHTML = safe;
+              delete code.dataset.hlDeferred;
+            }
+          } else if (
+            code.dataset.hlDeferred !== '1' &&
+            code.childElementCount > 0 &&
+            !code.querySelector('mark')
+          ) {
+            code.textContent = code.textContent ?? '';
+            code.dataset.hlDeferred = '1';
+          }
+        }
+      },
+      { root: scrollRoot, rootMargin: '600px 0px' },
+    );
+    for (const code of codeNodes) observer.observe(code);
+    return () => observer.disconnect();
+  }, [renderedHtml, search]);
 
   // 监听鼠标长按拖拽划词事件：拖选文字时光标自适应切换为点击形 (text)，松开即恢复；
   // 同步记录按下时的可点击目标快照，避免流式重排恰好在按下-松开间替换节点导致点击丢失。

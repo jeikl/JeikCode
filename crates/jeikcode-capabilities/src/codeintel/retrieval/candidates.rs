@@ -363,7 +363,7 @@ mod tests {
             name: name.into(),
             kind: SymbolKind::Class,
             visibility: Visibility::Public,
-            file: PathBuf::from(format!("backend/{name}.cs")),
+            file: std::sync::Arc::from(PathBuf::from(format!("backend/{name}.cs")).as_path()),
             start_line: 1,
             end_line: 10,
             docstring: Some(doc.into()),

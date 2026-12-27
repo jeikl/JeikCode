@@ -76,7 +76,7 @@ pub fn symbol_cjk_phrases(node: &SymbolNode) -> Vec<String> {
 
 /// Lowercased concatenation of every indexed field of a symbol.
 pub fn symbol_text(node: &SymbolNode) -> String {
-    let mut s = node.name.clone();
+    let mut s = node.name.as_ref().to_string();
     if let Some(sig) = &node.signature {
         s.push(' ');
         s.push_str(sig);
@@ -275,15 +275,15 @@ mod tests {
             name: name.into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: "crates/x/src/y.rs".into(),
+            file: std::sync::Arc::from(std::path::Path::new("crates/x/src/y.rs")),
             start_line: 1,
             end_line: 5,
             signature: None,
             docstring: doc.map(|s| s.into()),
-            inline_comments: vec![],
-            comments: vec![],
-            sql_predicates: vec![],
-            string_literals: vec![],
+            inline_comments: Box::new([]),
+            comments: Box::new([]),
+            sql_predicates: Box::new([]),
+            string_literals: Box::new([]),
             metrics: Default::default(),
         }
     }

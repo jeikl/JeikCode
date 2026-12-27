@@ -170,7 +170,9 @@ mod tests {
             name: "sampler_turn".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("src/session/acp_session_impl/sampler_turn.rs"),
+            file: std::sync::Arc::from(std::path::Path::new(
+                "src/session/acp_session_impl/sampler_turn.rs",
+            )),
             start_line: 10,
             end_line: 20,
             signature: None,
@@ -183,7 +185,9 @@ mod tests {
             name: "handle_tool_call".into(),
             kind: SymbolKind::Function,
             visibility: Visibility::Public,
-            file: PathBuf::from("src/session/acp_session_impl/tool_calls.rs"),
+            file: std::sync::Arc::from(std::path::Path::new(
+                "src/session/acp_session_impl/tool_calls.rs",
+            )),
             start_line: 30,
             end_line: 40,
             signature: None,
@@ -198,7 +202,9 @@ mod tests {
                 name: "handle_tool_call".into(),
                 kind: SymbolKind::Function,
                 visibility: Visibility::Public,
-                file: PathBuf::from(format!("src/tools/tool_{i}.rs")),
+                file: std::sync::Arc::from(
+                    PathBuf::from(format!("src/tools/tool_{i}.rs")).as_path(),
+                ),
                 start_line: 1,
                 end_line: 5,
                 signature: None,

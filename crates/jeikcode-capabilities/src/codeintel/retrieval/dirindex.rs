@@ -173,7 +173,7 @@ mod tests {
                 name: name.into(),
                 kind: SymbolKind::Function,
                 visibility: Visibility::Public,
-                file: PathBuf::from(file),
+                file: std::sync::Arc::from(Path::new(file)),
                 start_line: 1,
                 end_line: 5,
                 signature: None,

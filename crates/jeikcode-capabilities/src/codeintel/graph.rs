@@ -6,10 +6,33 @@
 //! callee}` (forward); `edges_in[to]` holds `Edge{to: from}` — i.e. in the reverse map
 //! the `to` field stores the SOURCE (caller). Do not "fix" this.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+mod arc_str_serde {
+    use super::*;
+    pub fn serialize<S: Serializer>(val: &Arc<str>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(val)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
+        let raw = String::deserialize(d)?;
+        Ok(Arc::from(raw.as_str()))
+    }
+}
+
+mod arc_path_serde {
+    use super::*;
+    pub fn serialize<S: Serializer>(val: &Arc<Path>, s: S) -> Result<S::Ok, S::Error> {
+        val.serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Path>, D::Error> {
+        let raw = PathBuf::deserialize(d)?;
+        Ok(Arc::from(raw.as_path()))
+    }
+}
 
 pub type SymbolId = u64;
 
@@ -57,15 +80,15 @@ pub enum CommentScope {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StructuredComment {
-    pub text: String,
+    pub text: Box<str>,
     pub scope: CommentScope,
     pub line: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SqlPredicate {
-    pub raw_clause: String,
-    pub target_fields: Vec<String>,
+    pub raw_clause: Box<str>,
+    pub target_fields: Box<[Box<str>]>,
     pub line: usize,
 }
 
@@ -86,23 +109,27 @@ pub struct AstMetrics {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SymbolNode {
     pub id: SymbolId,
-    pub name: String,
+    /// `Arc<str>` 与 `CodeGraph::by_name` 共享同一份堆分配，并保持 `bincode` 与 `String` 完全一致。
+    #[serde(with = "arc_str_serde")]
+    pub name: Arc<str>,
     pub kind: SymbolKind,
     pub visibility: Visibility,
-    pub file: PathBuf,
+    /// `Arc<Path>` 在同文件符号间共享路径分配，并保持 `bincode` 与 `PathBuf` 完全一致。
+    #[serde(with = "arc_path_serde")]
+    pub file: Arc<Path>,
     pub start_line: usize,
     pub end_line: usize,
-    pub signature: Option<String>,
+    pub signature: Option<Box<str>>,
     #[serde(default)]
-    pub docstring: Option<String>,
+    pub docstring: Option<Box<str>>,
     #[serde(default)]
-    pub inline_comments: Vec<String>,
+    pub inline_comments: Box<[Box<str>]>,
     #[serde(default)]
-    pub comments: Vec<StructuredComment>,
+    pub comments: Box<[StructuredComment]>,
     #[serde(default)]
-    pub sql_predicates: Vec<SqlPredicate>,
+    pub sql_predicates: Box<[SqlPredicate]>,
     #[serde(default)]
-    pub string_literals: Vec<String>,
+    pub string_literals: Box<[Box<str>]>,
     #[serde(default)]
     pub metrics: AstMetrics,
 }
@@ -111,18 +138,18 @@ impl Default for SymbolNode {
     fn default() -> Self {
         Self {
             id: 0,
-            name: String::new(),
+            name: Arc::from(""),
             kind: SymbolKind::Other("unknown".to_string()),
             visibility: Visibility::Unknown,
-            file: PathBuf::new(),
+            file: Arc::from(Path::new("")),
             start_line: 0,
             end_line: 0,
             signature: None,
             docstring: None,
-            inline_comments: Vec::new(),
-            comments: Vec::new(),
-            sql_predicates: Vec::new(),
-            string_literals: Vec::new(),
+            inline_comments: Box::new([]),
+            comments: Box::new([]),
+            sql_predicates: Box::new([]),
+            string_literals: Box::new([]),
             metrics: AstMetrics::default(),
         }
     }
@@ -140,18 +167,18 @@ impl SymbolNode {
     ) -> Self {
         Self {
             id,
-            name,
+            name: Arc::from(name.as_str()),
             kind,
             visibility,
-            file,
+            file: Arc::from(file.as_path()),
             start_line,
             end_line,
             signature: None,
             docstring: None,
-            inline_comments: Vec::new(),
-            comments: Vec::new(),
-            sql_predicates: Vec::new(),
-            string_literals: Vec::new(),
+            inline_comments: Box::new([]),
+            comments: Box::new([]),
+            sql_predicates: Box::new([]),
+            string_literals: Box::new([]),
             metrics: AstMetrics::default(),
         }
     }
@@ -187,7 +214,7 @@ pub struct CodeGraph {
     /// serialized form, so `rebuild_name_index` must be called after a deserialize.
     /// Lets `find_by_name` be O(candidates) instead of an O(nodes) scan.
     #[serde(skip)]
-    pub by_name: HashMap<String, Vec<SymbolId>>,
+    pub by_name: HashMap<Arc<str>, Vec<SymbolId>>,
 }
 
 impl CodeGraph {
@@ -195,7 +222,8 @@ impl CodeGraph {
         Self::default()
     }
 
-    /// Release excess HashMap/Vec capacities after bulk construction or deserialization.
+    /// Release excess HashMap/Vec capacities, deduplicate legacy inline comments,
+    /// and intern per-file `Arc<Path>` allocations after bulk build or deserialize.
     pub fn shrink_to_fit(&mut self) {
         self.nodes.shrink_to_fit();
         for v in self.edges_out.values_mut() {
@@ -215,39 +243,29 @@ impl CodeGraph {
             v.shrink_to_fit();
         }
         self.by_name.shrink_to_fit();
+
+        let mut path_pool: HashMap<PathBuf, Arc<Path>> =
+            HashMap::with_capacity(self.file_symbols.len());
         for node in self.nodes.values_mut() {
+            if let Some(shared) = path_pool.get(node.file.as_ref()) {
+                if !Arc::ptr_eq(&node.file, shared) {
+                    node.file = Arc::clone(shared);
+                }
+            } else {
+                path_pool.insert(node.file.to_path_buf(), Arc::clone(&node.file));
+            }
             // 旧版 SQLite 快照同时把行内注释双写进 `inline_comments` 与 `comments`，
             // 加载/收缩时剔除已在 `comments` 中的重复文本（零召回损失，兼容 bincode）。
             if !node.comments.is_empty() && !node.inline_comments.is_empty() {
-                node.inline_comments
-                    .retain(|ic| !node.comments.iter().any(|sc| sc.text == *ic));
-            }
-            node.inline_comments.shrink_to_fit();
-            for s in &mut node.inline_comments {
-                s.shrink_to_fit();
-            }
-            node.comments.shrink_to_fit();
-            for c in &mut node.comments {
-                c.text.shrink_to_fit();
-            }
-            node.sql_predicates.shrink_to_fit();
-            for p in &mut node.sql_predicates {
-                p.target_fields.shrink_to_fit();
-                for f in &mut p.target_fields {
-                    f.shrink_to_fit();
+                let kept: Vec<Box<str>> = node
+                    .inline_comments
+                    .iter()
+                    .filter(|ic| !node.comments.iter().any(|sc| sc.text == **ic))
+                    .cloned()
+                    .collect();
+                if kept.len() != node.inline_comments.len() {
+                    node.inline_comments = kept.into_boxed_slice();
                 }
-                p.raw_clause.shrink_to_fit();
-            }
-            node.string_literals.shrink_to_fit();
-            for s in &mut node.string_literals {
-                s.shrink_to_fit();
-            }
-            node.name.shrink_to_fit();
-            if let Some(sig) = node.signature.as_mut() {
-                sig.shrink_to_fit();
-            }
-            if let Some(doc) = node.docstring.as_mut() {
-                doc.shrink_to_fit();
             }
         }
     }
@@ -263,8 +281,11 @@ impl CodeGraph {
 
     pub fn add_symbol(&mut self, node: SymbolNode) {
         let id = node.id;
-        let file = node.file.clone();
-        self.by_name.entry(node.name.clone()).or_default().push(id);
+        let file = node.file.to_path_buf();
+        self.by_name
+            .entry(Arc::clone(&node.name))
+            .or_default()
+            .push(id);
         self.nodes.insert(id, node);
         self.file_symbols.entry(file).or_default().push(id);
     }
@@ -322,16 +343,20 @@ impl CodeGraph {
     pub fn rebuild_name_index(&mut self) {
         self.by_name.clear();
         for (id, node) in &self.nodes {
-            self.by_name.entry(node.name.clone()).or_default().push(*id);
+            self.by_name
+                .entry(Arc::clone(&node.name))
+                .or_default()
+                .push(*id);
         }
+        self.by_name.shrink_to_fit();
     }
 
     pub fn remove_symbol(&mut self, id: SymbolId) {
         if let Some(node) = self.nodes.remove(&id) {
-            if let Some(ids) = self.by_name.get_mut(&node.name) {
+            if let Some(ids) = self.by_name.get_mut(node.name.as_ref()) {
                 ids.retain(|&x| x != id);
             }
-            if let Some(ids) = self.file_symbols.get_mut(&node.file) {
+            if let Some(ids) = self.file_symbols.get_mut(node.file.as_ref()) {
                 ids.retain(|&x| x != id);
             }
             // remove outgoing edges from id
@@ -458,8 +483,8 @@ impl CodeGraph {
         for sid in ids {
             for (cid, _) in self.trace_callers(sid, max_depth) {
                 if let Some(n) = self.node(cid) {
-                    if n.file != fb {
-                        deps.insert(n.file.clone());
+                    if n.file.as_ref() != fb {
+                        deps.insert(n.file.to_path_buf());
                     }
                 }
             }
@@ -667,5 +692,84 @@ mod tests {
         );
         g.rebuild_name_index();
         assert_eq!(g.find_by_name("dup").len(), 2, "rebuild restores the index");
+    }
+
+    #[test]
+    fn compact_symbol_node_bincode_wire_compatible_with_legacy_strings() {
+        #[derive(Serialize)]
+        struct LegacyComment {
+            text: String,
+            scope: CommentScope,
+            line: usize,
+        }
+        #[derive(Serialize)]
+        struct LegacySql {
+            raw_clause: String,
+            target_fields: Vec<String>,
+            line: usize,
+        }
+        #[derive(Serialize)]
+        struct LegacyNode {
+            id: SymbolId,
+            name: String,
+            kind: SymbolKind,
+            visibility: Visibility,
+            file: PathBuf,
+            start_line: usize,
+            end_line: usize,
+            signature: Option<String>,
+            docstring: Option<String>,
+            inline_comments: Vec<String>,
+            comments: Vec<LegacyComment>,
+            sql_predicates: Vec<LegacySql>,
+            string_literals: Vec<String>,
+            metrics: AstMetrics,
+        }
+
+        let legacy = LegacyNode {
+            id: 42,
+            name: "calc".into(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            file: PathBuf::from("src/a.rs"),
+            start_line: 10,
+            end_line: 20,
+            signature: Some("fn calc()".into()),
+            docstring: Some("doc".into()),
+            inline_comments: vec!["// dup".into(), "// unique".into()],
+            comments: vec![LegacyComment {
+                text: "// dup".into(),
+                scope: CommentScope::PlainInline,
+                line: 12,
+            }],
+            sql_predicates: vec![LegacySql {
+                raw_clause: "WHERE x = 1".into(),
+                target_fields: vec!["x".into()],
+                line: 13,
+            }],
+            string_literals: vec!["lit".into()],
+            metrics: AstMetrics::default(),
+        };
+        let bytes = bincode::serialize(&legacy).unwrap();
+        let node: SymbolNode = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(node.id, 42);
+        assert_eq!(node.name.as_ref(), "calc");
+        assert_eq!(node.file.as_ref(), Path::new("src/a.rs"));
+        assert_eq!(node.signature.as_deref(), Some("fn calc()"));
+        assert_eq!(node.comments.len(), 1);
+        assert_eq!(node.sql_predicates[0].raw_clause.as_ref(), "WHERE x = 1");
+
+        let mut g = CodeGraph::new();
+        let mut node2 = node.clone();
+        node2.id = 43;
+        node2.file = Arc::from(Path::new("src/a.rs"));
+        g.add_symbol(node);
+        g.add_symbol(node2);
+        g.shrink_to_fit();
+        let n1 = g.node(42).unwrap();
+        let n2 = g.node(43).unwrap();
+        assert!(Arc::ptr_eq(&n1.file, &n2.file));
+        assert_eq!(n1.inline_comments.len(), 1);
+        assert_eq!(n1.inline_comments[0].as_ref(), "// unique");
     }
 }
