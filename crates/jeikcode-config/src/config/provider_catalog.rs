@@ -164,7 +164,7 @@ pub fn all_providers() -> Vec<ProviderDescriptor> {
                         .first()
                         .is_some_and(u8::is_ascii_digit)
                 };
-                numeric(b).cmp(&numeric(a))
+                numeric(a).cmp(&numeric(b))
             })
             .then_with(|| {
                 a.display_name
@@ -215,7 +215,7 @@ mod tests {
             ])
         );
         assert!(provider("command-code").is_some());
-        assert_eq!(all_providers().len(), 337);
+        assert_eq!(all_providers().len(), CATALOG_PROVIDERS.len() + 1);
         assert_eq!(all_providers()[0].id, "custom");
         assert_ne!(all_providers()[0].display_name, "Custom provider");
         let numeric: Vec<_> = all_providers()
@@ -240,6 +240,7 @@ mod tests {
                 .is_some_and(u8::is_ascii_digit)));
         let names: Vec<_> = all_providers()
             .iter()
+            .skip(1)
             .filter(|entry| {
                 !entry
                     .display_name

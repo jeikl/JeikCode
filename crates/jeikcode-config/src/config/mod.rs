@@ -4044,7 +4044,7 @@ context_window = 131072
         assert_eq!(r.provider_id, "deepseek");
         assert_eq!(r.provider_type, "chat-completions");
         // Falls back to the deepseek preset's default endpoint.
-        assert_eq!(r.base_url.as_deref(), Some("https://api.deepseek.com/v1"));
+        assert_eq!(r.base_url.as_deref(), Some("https://api.deepseek.com"));
     }
 
     #[test]

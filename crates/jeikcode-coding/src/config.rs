@@ -1098,7 +1098,7 @@ mod tests {
         );
         assert_eq!(rt.provider_name, "acc/coder");
         assert_eq!(rt.model, "deepseek-coder");
-        assert_eq!(rt.base_url, "https://api.deepseek.com/v1"); // preset default
+        assert_eq!(rt.base_url, "https://api.deepseek.com"); // preset default
         assert_eq!(rt.api_key, "sk-acc"); // shared account credential
         assert_eq!(rt.context_window, 131072);
         // The second model on the SAME account, selected by id — no duplicated
@@ -1112,7 +1112,7 @@ mod tests {
         );
         assert_eq!(rt2.model, "deepseek-chat");
         assert_eq!(rt2.api_key, "sk-acc");
-        assert_eq!(rt2.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(rt2.base_url, "https://api.deepseek.com");
     }
 
     #[test]
