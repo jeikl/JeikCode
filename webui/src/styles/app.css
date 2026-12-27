@@ -14788,6 +14788,32 @@ html[data-keyboard-open] .chat-landing {
   to { transform: rotate(360deg); }
 }
 
+.provider-form-inline-row--model {
+  align-items: start;
+}
+
+.provider-form-inline-row--model > .provider-form-field-label {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+}
+
+.provider-form-status {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--app-secondary-foreground);
+  word-break: break-word;
+}
+
+.provider-form-status.is-error {
+  color: var(--app-error-foreground, #f87171);
+}
+
+.provider-form-status.is-ok {
+  color: var(--app-success-foreground, #34d399);
+}
+
 .provider-form-refresh-count {
   display: inline-flex;
   align-items: center;
@@ -15510,6 +15536,9 @@ html[data-keyboard-open] .chat-landing {
   .provider-form-inline-row {
     grid-template-columns: 1fr;
     gap: 6px;
+  }
+  .provider-form-inline-row--model > .provider-form-field-label {
+    min-height: 0;
   }
   .provider-form-config-head {
     padding: 10px 12px;

@@ -1866,6 +1866,7 @@ function ProviderFormDialog({
   const [candidates, setCandidates] = useState<MergedUpstreamModel[]>([]);
   const [fetching, setFetching] = useState(false);
   const [fetchStatus, setFetchStatus] = useState<string | null>(null);
+  const [fetchTone, setFetchTone] = useState<'info' | 'ok' | 'error'>('info');
   const [capabilities, setCapabilities] = useState<ModelCapabilities | null>(null);
   const capabilityMemoRef = useRef(new Map<string, ModelCapabilities>());
   const capabilityRequestRef = useRef(0);
@@ -2251,10 +2252,12 @@ function ProviderFormDialog({
 
   const refreshUpstream = async () => {
     if (!selectedAccount || refreshTargets.length === 0) {
+      setFetchTone('error');
       setFetchStatus(t('settings.needAccountFirst'));
       return;
     }
     setFetching(true);
+    setFetchTone('info');
     setFetchStatus(t('settings.upstreamFetching'));
     setModelMenuOpen(true);
     const failures: string[] = [];
@@ -2275,18 +2278,22 @@ function ProviderFormDialog({
     }));
     const merged = mergeUpstreamModelCandidates(results);
     setCandidates(merged);
-    setFetchStatus(
-      merged.length
-        ? t('settings.upstreamLoaded', { n: merged.length })
-        : failures.length
-          ? `${t('settings.upstreamFailed')}: ${failures[0]}`
-          : t('settings.upstreamEmpty'),
-    );
+    if (merged.length) {
+      setFetchTone('ok');
+      setFetchStatus(t('settings.upstreamLoaded', { n: merged.length }));
+    } else if (failures.length) {
+      setFetchTone('error');
+      setFetchStatus(`${t('settings.upstreamFailed')}: ${failures[0]}`);
+    } else {
+      setFetchTone('info');
+      setFetchStatus(t('settings.upstreamEmpty'));
+    }
     setFetching(false);
   };
 
   const runProbe = async () => {
     if (!selectedAccount || !activeTag?.model.trim()) {
+      setFetchTone('error');
       setFetchStatus(t('settings.allRequired'));
       return;
     }
@@ -2599,7 +2606,7 @@ function ProviderFormDialog({
               </div>
             </div>
 
-            <div class="provider-form-inline-row">
+            <div class="provider-form-inline-row provider-form-inline-row--model">
               <label class="provider-form-field-label" for={modelInputId}>{t('settings.modelId')}</label>
               <div class="provider-form-inline-control">
                 <div class="provider-form-combobox" ref={modelWrapRef}>
@@ -2695,6 +2702,15 @@ function ProviderFormDialog({
                       )}
                     </button>
                   </div>
+                  {fetchStatus && (
+                    <div
+                      class={'provider-form-status' + (fetchTone === 'error' ? ' is-error' : fetchTone === 'ok' ? ' is-ok' : '')}
+                      role={fetchTone === 'error' ? 'alert' : 'status'}
+                      aria-live={fetchTone === 'error' ? 'assertive' : 'polite'}
+                    >
+                      {fetchStatus}
+                    </div>
+                  )}
                   {modelMenuOpen && filtered.length > 0 && typeof document !== 'undefined' && createPortal(
                     <div
                       ref={modelMenuRef}
@@ -3136,10 +3152,10 @@ function ProviderFormDialog({
           setEditingAccount(null);
           capabilityMemoRef.current.clear();
           setProbeResults({});
+          setFetchStatus(null);
           if (savedAccountId && savedAccountId !== account) {
             setAccount(savedAccountId);
             setCandidates([]);
-            setFetchStatus(null);
           }
           void onConfigUpdated?.(savedAccountId);
         }}
