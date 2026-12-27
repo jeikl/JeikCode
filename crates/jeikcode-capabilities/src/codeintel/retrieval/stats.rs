@@ -144,45 +144,55 @@ impl IdfStats {
         })
     }
 
-    /// Build corpus statistics from the whole workspace graph in parallel.
+    /// Build corpus statistics from the whole workspace graph with bounded
+    /// parallel shards (<= 2) to avoid spawning up to 16 full `df` HashMaps.
     pub fn build(graph: &CodeGraph) -> Self {
         let total_symbols = graph.nodes.len() as u32;
+        if total_symbols == 0 {
+            return Self::default();
+        }
         let nodes: Vec<&SymbolNode> = graph.nodes.values().collect();
-        let (total_ascii, total_cjk, merged_df) = nodes
-            .into_par_iter()
-            .fold(
-                || (0u64, 0u64, HashMap::<String, u32>::new()),
-                |mut acc, node| {
+        let workers = rayon::current_num_threads().clamp(1, 2);
+        let chunk_size = nodes.len().div_ceil(workers);
+        let shards: Vec<(u64, u64, HashMap<String, u32>)> = nodes
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut total_ascii = 0u64;
+                let mut total_cjk = 0u64;
+                let mut df: HashMap<String, u32> = HashMap::new();
+                let mut local_seen = HashSet::new();
+                for &node in chunk {
                     let ascii = symbol_ascii_terms(node);
                     let cjk = symbol_cjk_phrases(node);
-                    acc.0 += ascii.len() as u64;
-                    acc.1 += cjk.len() as u64;
-                    let mut local_seen = HashSet::new();
+                    total_ascii += ascii.len() as u64;
+                    total_cjk += cjk.len() as u64;
+                    local_seen.clear();
                     for t in ascii {
                         if local_seen.insert(t.clone()) {
-                            *acc.2.entry(t).or_insert(0) += 1;
+                            *df.entry(t).or_insert(0) += 1;
                         }
                     }
                     for p in cjk {
                         let pl = p.to_ascii_lowercase();
                         if local_seen.insert(pl.clone()) {
-                            *acc.2.entry(pl).or_insert(0) += 1;
+                            *df.entry(pl).or_insert(0) += 1;
                         }
                     }
-                    acc
-                },
-            )
-            .reduce(
-                || (0, 0, HashMap::new()),
-                |mut a, b| {
-                    a.0 += b.0;
-                    a.1 += b.1;
-                    for (k, v) in b.2 {
-                        *a.2.entry(k).or_insert(0) += v;
-                    }
-                    a
-                },
-            );
+                }
+                (total_ascii, total_cjk, df)
+            })
+            .collect();
+
+        let mut total_ascii = 0u64;
+        let mut total_cjk = 0u64;
+        let mut merged_df: HashMap<String, u32> = HashMap::new();
+        for (a, c, df) in shards {
+            total_ascii += a;
+            total_cjk += c;
+            for (k, v) in df {
+                *merged_df.entry(k).or_insert(0) += v;
+            }
+        }
 
         IdfStats {
             df: merged_df,

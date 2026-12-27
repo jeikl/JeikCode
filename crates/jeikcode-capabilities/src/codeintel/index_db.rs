@@ -31,6 +31,8 @@ pub(crate) fn shared_dbs_stats() -> serde_json::Value {
     };
     let mut total_db_bytes: u64 = 0;
     let mut total_wal_bytes: u64 = 0;
+    let mut total_cache_used_bytes: u64 = 0;
+    let mut total_schema_used_bytes: u64 = 0;
     let mut dbs = Vec::with_capacity(guard.len());
     for (root, db) in guard.iter() {
         let db_bytes = std::fs::metadata(&db.db_path).map(|m| m.len()).unwrap_or(0);
@@ -38,6 +40,43 @@ pub(crate) fn shared_dbs_stats() -> serde_json::Value {
         let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         total_db_bytes = total_db_bytes.saturating_add(db_bytes);
         total_wal_bytes = total_wal_bytes.saturating_add(wal_bytes);
+        let (cache_used, schema_used) = db
+            .conn
+            .try_lock()
+            .ok()
+            .map(|conn| {
+                let mut cur: std::ffi::c_int = 0;
+                let mut hi: std::ffi::c_int = 0;
+                let mut c = 0u64;
+                let mut s = 0u64;
+                unsafe {
+                    let h = conn.handle();
+                    if rusqlite::ffi::sqlite3_db_status(
+                        h,
+                        rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+                        &mut cur,
+                        &mut hi,
+                        0,
+                    ) == rusqlite::ffi::SQLITE_OK
+                    {
+                        c = cur.max(0) as u64;
+                    }
+                    if rusqlite::ffi::sqlite3_db_status(
+                        h,
+                        rusqlite::ffi::SQLITE_DBSTATUS_SCHEMA_USED,
+                        &mut cur,
+                        &mut hi,
+                        0,
+                    ) == rusqlite::ffi::SQLITE_OK
+                    {
+                        s = cur.max(0) as u64;
+                    }
+                }
+                (c, s)
+            })
+            .unwrap_or((0, 0));
+        total_cache_used_bytes = total_cache_used_bytes.saturating_add(cache_used);
+        total_schema_used_bytes = total_schema_used_bytes.saturating_add(schema_used);
         let name = root
             .file_name()
             .and_then(|s| s.to_str())
@@ -47,12 +86,16 @@ pub(crate) fn shared_dbs_stats() -> serde_json::Value {
             "root_name": name,
             "db_bytes": db_bytes,
             "wal_bytes": wal_bytes,
+            "cache_used_bytes": cache_used,
+            "schema_used_bytes": schema_used,
         }));
     }
     serde_json::json!({
         "count": guard.len(),
         "total_db_bytes": total_db_bytes,
         "total_wal_bytes": total_wal_bytes,
+        "total_cache_used_bytes": total_cache_used_bytes,
+        "total_schema_used_bytes": total_schema_used_bytes,
         "dbs": dbs,
     })
 }

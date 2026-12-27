@@ -1870,15 +1870,24 @@ fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimin
 
     let t_units = Instant::now();
     let (units, graph, headers_only) = if let Some(g) = graph_opt {
-        let headers = db.load_unit_headers();
+        let mut headers = db.load_unit_headers();
+        // Strip out-of-root tombstones BEFORE coverage check so a single stale
+        // external path never forces a full `load_units()` payload decode.
+        let purged_hdr = strip_out_of_root_units(root, &mut headers, None);
+        if !purged_hdr.is_empty() {
+            persist_units_incremental(root, &[], &purged_hdr);
+        }
         if !headers.is_empty() && graph_covers_units(&headers, &g) {
+            crate::session::perf_trace::record_phase_mem("ci_headers_ok");
             (headers, g, true)
         } else {
+            crate::session::perf_trace::record_phase_mem("ci_headers_fallback");
             drop(headers);
             let full = db.load_units();
             (full, g, false)
         }
     } else {
+        crate::session::perf_trace::record_phase_mem("ci_no_graph_full");
         let full = db.load_units();
         (full, CodeGraph::new(), false)
     };
@@ -3785,11 +3794,39 @@ impl CodeIndex {
                 node_breakdown.add(n);
             }
             let by_name_key_bytes: u64 = g.by_name.keys().map(|k| k.capacity() as u64).sum();
+            let by_name_vec_bytes: u64 = g
+                .by_name
+                .values()
+                .map(|v| (v.capacity() * std::mem::size_of::<SymbolId>()) as u64)
+                .sum();
+            let file_symbols_bytes: u64 = g
+                .file_symbols
+                .iter()
+                .map(|(p, v)| {
+                    p.as_os_str().len() as u64
+                        + (v.capacity() * std::mem::size_of::<SymbolId>()) as u64
+                })
+                .sum();
+            let file_mtimes_bytes: u64 = g
+                .file_mtimes
+                .keys()
+                .map(|p| p.as_os_str().len() as u64 + 16)
+                .sum();
+            let map_overhead_bytes = (g.edges_out.capacity()
+                + g.edges_in.capacity()
+                + g.file_symbols.capacity()
+                + g.file_mtimes.capacity()
+                + g.by_name.capacity()) as u64
+                * 48;
             let struct_bytes = (g.nodes.capacity()
                 * (std::mem::size_of::<SymbolId>() + std::mem::size_of::<SymbolNode>() + 16))
                 as u64
                 + ((edges_out_cap + edges_in_cap) * std::mem::size_of::<Edge>()) as u64
-                + by_name_key_bytes;
+                + by_name_key_bytes
+                + by_name_vec_bytes
+                + file_symbols_bytes
+                + file_mtimes_bytes
+                + map_overhead_bytes;
             serde_json::json!({
                 "present": true,
                 "nodes": g.nodes.len(),
@@ -3798,8 +3835,12 @@ impl CodeIndex {
                 "edges_in": edges_in,
                 "edges_cap_bytes": ((edges_out_cap + edges_in_cap) * std::mem::size_of::<Edge>()) as u64,
                 "file_symbols": g.file_symbols.len(),
+                "file_symbols_bytes": file_symbols_bytes,
+                "file_mtimes_bytes": file_mtimes_bytes,
                 "by_name": g.by_name.len(),
                 "by_name_key_bytes": by_name_key_bytes,
+                "by_name_vec_bytes": by_name_vec_bytes,
+                "map_overhead_bytes": map_overhead_bytes,
                 "approx_struct_and_edge_bytes": struct_bytes,
                 "node_breakdown": node_breakdown.to_json(),
             })
