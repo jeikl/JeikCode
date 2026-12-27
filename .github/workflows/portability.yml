@@ -49,7 +49,7 @@ jobs:
       matrix:
         # ubuntu 由 ci.yml 的 Rust static + contracts / daemon / libs 覆盖；
         # 这里只保留 Windows/macOS 的跨平台维度，避免同一套件在 ubuntu 跑两遍。
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
         with:
