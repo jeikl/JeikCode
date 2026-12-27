@@ -3574,6 +3574,8 @@ pub struct CodeIndex {
     cv: Condvar,
     /// Background refresher already spawned for this index instance.
     watcher_started: AtomicBool,
+    /// 编辑/写入发生时无锁递增；阻止途中落盘的编辑被并发 `restat` 结束后误写成“全仓干净”。
+    restat_epoch: std::sync::atomic::AtomicU64,
 }
 
 struct IndexState {
@@ -3666,6 +3668,7 @@ impl Default for CodeIndex {
             inner: Mutex::new(IndexState::default()),
             cv: Condvar::new(),
             watcher_started: AtomicBool::new(false),
+            restat_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -4139,6 +4142,8 @@ impl CodeIndex {
 
     /// 仅失效短时全仓 `restat` 冷却时间戳，不在编辑期解析 AST、克隆图谱或唤醒休眠索引。
     pub(crate) fn invalidate_warm_restat(&self) {
+        self.restat_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Ok(mut guard) = self.inner.try_lock() {
             guard.last_full_restat_ok = None;
             guard.fast_patch_pending = false;
@@ -4540,6 +4545,8 @@ impl CodeIndex {
                         }
                     }
                 }
+                let restat_epoch_start =
+                    self.restat_epoch.load(std::sync::atomic::Ordering::Acquire);
                 let restat_guard = if is_full_scope {
                     if guard
                         .last_full_restat_ok
@@ -4624,7 +4631,11 @@ impl CodeIndex {
                             if guard.fast_patch_pending {
                                 guard.fast_patch_pending = false;
                                 if is_full_scope {
-                                    guard.last_full_restat_ok = Some(Instant::now());
+                                    if self.restat_epoch.load(std::sync::atomic::Ordering::Acquire)
+                                        == restat_epoch_start
+                                    {
+                                        guard.last_full_restat_ok = Some(Instant::now());
+                                    }
                                     guard.restating_full = false;
                                     self.cv.notify_all();
                                     std::mem::forget(restat_guard);
@@ -4665,7 +4676,11 @@ impl CodeIndex {
                             guard.last_update_instant = Some(Instant::now());
                             guard.last_access_instant = Some(Instant::now());
                             if is_full_scope {
-                                guard.last_full_restat_ok = Some(Instant::now());
+                                if self.restat_epoch.load(std::sync::atomic::Ordering::Acquire)
+                                    == restat_epoch_start
+                                {
+                                    guard.last_full_restat_ok = Some(Instant::now());
+                                }
                                 guard.restating_full = false;
                                 self.cv.notify_all();
                                 std::mem::forget(restat_guard);
@@ -7552,5 +7567,14 @@ public class OrderController
         let _ = idx.get_scoped(&root, Some(&root));
         let warm_ts_after = idx.inner.lock().unwrap().last_full_restat_ok.unwrap();
         assert_eq!(warm_ts, warm_ts_after);
+
+        // 编辑失效通知应无锁递增 restat_epoch 并清空冷却时间戳。
+        let epoch_before = idx.restat_epoch.load(std::sync::atomic::Ordering::Acquire);
+        idx.invalidate_warm_restat();
+        assert_eq!(
+            idx.restat_epoch.load(std::sync::atomic::Ordering::Acquire),
+            epoch_before + 1
+        );
+        assert!(idx.inner.lock().unwrap().last_full_restat_ok.is_none());
     }
 }
