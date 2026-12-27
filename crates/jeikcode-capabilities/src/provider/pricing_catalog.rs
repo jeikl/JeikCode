@@ -548,6 +548,30 @@ pub fn spawn_models_dev_catalog_refresh() {
     });
 }
 
+/// Non-blocking summary of cached `models.dev` catalog memory state for `JEIKCODE_PERF_TRACE`.
+pub fn models_dev_cache_stats_json() -> serde_json::Value {
+    let parsed_summary = PARSED_CACHE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| {
+            g.as_ref().map(|c| {
+                serde_json::json!({
+                    "loaded": true,
+                    "file_bytes": c.len,
+                    "providers": c.catalog.providers.len(),
+                    "models_total": c.catalog.providers.values().map(|p| p.models.len()).sum::<usize>(),
+                    "capabilities_built": c.capabilities.get().is_some(),
+                })
+            })
+        })
+        .unwrap_or_else(|| serde_json::json!({ "loaded": false }));
+    let bundled_loaded = BUNDLED_CACHE.get().is_some();
+    serde_json::json!({
+        "disk_cache": parsed_summary,
+        "bundled_loaded": bundled_loaded,
+    })
+}
+
 /// Resolve a price from the current disk cache, falling back to the bundled
 /// snapshot. A custom proxy URL never inherits an official provider's price.
 pub fn resolve_models_dev_pricing(
@@ -594,8 +618,11 @@ fn read_cached_catalog() -> Option<Arc<ParsedCache>> {
             return Some(cached.clone());
         }
     }
+    crate::session::perf_trace::record_phase_mem("models_cat_before");
     let bytes = fs::read(&path).ok()?;
+    crate::session::perf_trace::record_phase_mem("models_cat_read");
     let catalog = ModelCatalog::parse_v1_v2(&bytes).ok()?;
+    crate::session::perf_trace::record_phase_mem("models_cat_parsed");
     let cache = Arc::new(ParsedCache {
         modified,
         len,

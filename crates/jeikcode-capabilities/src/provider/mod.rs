@@ -138,8 +138,8 @@ pub use openai_compat::{
     resolve_wire_effort, OpenAiCompatConfig, OpenAiCompatProvider,
 };
 pub use pricing_catalog::{
-    ensure_models_dev_catalog, is_recommended_model_endpoint, recommended_model_route,
-    resolve_model_capabilities, resolve_model_capabilities_for_provider,
+    ensure_models_dev_catalog, is_recommended_model_endpoint, models_dev_cache_stats_json,
+    recommended_model_route, resolve_model_capabilities, resolve_model_capabilities_for_provider,
     resolve_models_dev_pricing, spawn_models_dev_catalog_refresh, CapabilitySource, CatalogPricing,
     ModelCapabilities,
 };

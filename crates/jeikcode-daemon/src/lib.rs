@@ -10709,11 +10709,13 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
             "mcp_has_global": mcp_has_global,
             "git": api_git::cache_stats_json(),
             "upstream_models": api_provider::cache_stats_json(),
+            "models_dev_catalog": jeikcode_capabilities::provider::models_dev_cache_stats_json(),
         })
     } else {
         serde_json::json!({
             "git": api_git::cache_stats_json(),
             "upstream_models": api_provider::cache_stats_json(),
+            "models_dev_catalog": jeikcode_capabilities::provider::models_dev_cache_stats_json(),
         })
     };
     let process_stats = process_memory_stats();
@@ -10898,6 +10900,9 @@ async fn perf_http_middleware(
     }
     let method = req.method().as_str().to_string();
     let route = jeikcode_capabilities::session::perf_trace::normalize_route_label(req.uri().path());
+    let mem_before = jeikcode_capabilities::session::perf_trace::sample_phase_mem()
+        .map(|(_, commit)| commit)
+        .unwrap_or(0);
     let start = std::time::Instant::now();
     let resp = next.run(req).await;
     let status = resp.status().as_u16();
@@ -10915,6 +10920,15 @@ async fn perf_http_middleware(
             bytes,
             start.elapsed().as_secs_f64() * 1000.0,
         );
+        if let Some((_, mem_after)) = jeikcode_capabilities::session::perf_trace::sample_phase_mem()
+        {
+            jeikcode_capabilities::session::perf_trace::record_phase_mem_delta(
+                &format!("http:{method} {route}"),
+                mem_before,
+                mem_after,
+                8 * 1024 * 1024,
+            );
+        }
     }
     resp
 }
@@ -16836,6 +16850,15 @@ fn target_compacted_in_display(
     let Some(tid) = target_id.map(str::trim).filter(|id| !id.is_empty()) else {
         return false;
     };
+    if let Some((_meta, index)) = manager.read_display_index(session_id).ok().flatten() {
+        return index.iter().any(|row| row.id.as_deref() == Some(tid));
+    }
+    jeikcode_capabilities::session::perf_trace::record_op(
+        "read_display_caller:target_compacted_fallback",
+        Some(session_id),
+        0,
+        0.0,
+    );
     manager
         .read_display(session_id)
         .ok()
@@ -22445,7 +22468,28 @@ pub(crate) fn ensure_v4_display_for_session(
         .map(|stat| stat.turn_id)
         .max()
         .unwrap_or(0);
+    // Fast path: check v5 coverage from the ~0.7 MiB sidecar index instead of
+    // reading, parsing, and hydrating the entire 22+ MiB display transcript.
+    if let Some((meta, index)) = manager.read_display_index(&loaded.meta.id).ok().flatten() {
+        let ids: std::collections::HashSet<String> =
+            index.iter().filter_map(|row| row.id.clone()).collect();
+        if v4_display_covers_completed_user_turns(
+            &meta,
+            &ids,
+            &loaded.snapshot.messages,
+            &loaded.meta.turn_stats,
+            snapshot_last_turn,
+        ) {
+            return;
+        }
+    }
     if let Some((meta, records)) = manager.read_display(&loaded.meta.id).ok().flatten() {
+        jeikcode_capabilities::session::perf_trace::record_op(
+            "read_display_caller:ensure_v4_fallback",
+            Some(&loaded.meta.id),
+            0,
+            0.0,
+        );
         let covered = meta.complete
             && if matches!(meta.v, 4 | jeikcode_capabilities::session::DISPLAY_VERSION) {
                 v4_display_covers_completed_user_turns(
@@ -34788,7 +34832,13 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                     == 0
                 {
                     let _ = tokio::task::spawn_blocking(|| {
+                        jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                            "mi_collect_before",
+                        );
                         perf_os::collect_allocator(false);
+                        jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                            "mi_collect_after",
+                        );
                     })
                     .await;
                 }

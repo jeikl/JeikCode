@@ -1360,7 +1360,7 @@ impl SessionManager {
         read_display_meta_file(&self.display_meta_path(id)?)
     }
 
-    fn read_display_index(
+    pub fn read_display_index(
         &self,
         id: &str,
     ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayIndexRow>)>> {
@@ -2114,6 +2114,7 @@ impl SessionManager {
 
             let maybe_existing = meta.flushed_record_ids.iter().any(|k| k == &event_key);
             if maybe_existing {
+                crate::session::perf_trace::record_op("read_display_caller:notice_update", Some(id), 0, 0.0);
                 if let Some((_read_meta, mut records)) = self.read_display(id)? {
                     if let Some(pos) = records.iter().rposition(|row| {
                         row.event_id.as_deref() == Some(&event_key)
@@ -2144,6 +2145,7 @@ impl SessionManager {
                             updated.anchor_part_id = existing.anchor_part_id.clone();
                         }
                         records[pos] = updated;
+                        let updated_out = records[pos].clone();
                         self.rewrite_display_rows_with_slices_unlocked(
                             id,
                             &records,
@@ -2153,11 +2155,7 @@ impl SessionManager {
                             &meta.flushed_slice_keys,
                             Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
                         )?;
-                        let result = self
-                            .read_display(id)?
-                            .and_then(|(_, rows)| rows.get(pos).cloned())
-                            .unwrap_or(records[pos].clone());
-                        return Ok(Some(result));
+                        return Ok(Some(updated_out));
                     }
                 }
             }
@@ -2166,6 +2164,7 @@ impl SessionManager {
                 self.read_last_non_diagnostic_anchor_id(id).as_deref() == Some(anchor)
             });
             if !can_fast_append {
+                crate::session::perf_trace::record_op("read_display_caller:notice_insert", Some(id), 0, 0.0);
                 if let Some((_, mut records)) = self.read_display(id)? {
                     // 按 anchor_message_id 找到因果插槽，保持历史顺序与直播一致。
                     if let Some(pos) = records.iter().rposition(|row| {
@@ -2176,6 +2175,7 @@ impl SessionManager {
                     }
                     let insert_at = Self::notice_insertion_index(&records, &notice);
                     records.insert(insert_at, notice);
+                    let inserted_out = records[insert_at].clone();
                     self.rewrite_display_rows_with_slices_unlocked(
                         id,
                         &records,
@@ -2185,11 +2185,7 @@ impl SessionManager {
                         &meta.flushed_slice_keys,
                         Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
                     )?;
-                    let inserted = self
-                        .read_display(id)?
-                        .and_then(|(_, rows)| rows.get(insert_at).cloned())
-                        .unwrap_or_else(|| records[insert_at].clone());
-                    return Ok(Some(inserted));
+                    return Ok(Some(inserted_out));
                 }
             }
 
@@ -2420,6 +2416,9 @@ impl SessionManager {
         flushed_slice_keys: &[String],
         preserved_prompt_ids: Option<(&[String], &[String])>,
     ) -> SessionResult<()> {
+        if records.len() > 200 {
+            super::perf_trace::record_phase_mem("disp_rewrite_start");
+        }
         // Drop the old index first: a crash between the log rewrite and the new
         // index must never leave a same-length stale index that still passes the
         // `last_seq` check.

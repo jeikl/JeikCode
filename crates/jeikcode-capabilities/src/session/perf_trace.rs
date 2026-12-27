@@ -10,7 +10,7 @@ use std::time::Instant;
 
 const MAX_SLOW_EVENTS: usize = 64;
 const MAX_HTTP_OPS: usize = 128;
-const MAX_PHASE_MARKS: usize = 64;
+const MAX_PHASE_MARKS: usize = 128;
 const SLOW_READ_MS: f64 = 20.0;
 const SLOW_READ_BYTES: u64 = 2 * 1024 * 1024;
 const SLOW_HTTP_MS: f64 = 100.0;
@@ -88,6 +88,38 @@ impl PerfState {
 /// Register a lightweight `(rss_bytes, commit_bytes)` probe for [`record_phase_mem`].
 pub fn register_phase_mem_probe(probe: PhaseMemProbe) {
     let _ = PHASE_MEM_PROBE.set(probe);
+}
+
+/// Read the current `(rss_bytes, commit_bytes)` sample when tracing is enabled.
+#[inline]
+pub fn sample_phase_mem() -> Option<(u64, u64)> {
+    if !perf_trace_enabled() {
+        return None;
+    }
+    PHASE_MEM_PROBE.get().map(|probe| probe())
+}
+
+/// Record a phase memory mark only when the local `(before_commit, after_commit)`
+/// jump meets `min_delta_bytes` — catches surprise multi-MB allocators without noise.
+#[inline]
+pub fn record_phase_mem_delta(
+    stage: &str,
+    before_commit: u64,
+    after_commit: u64,
+    min_delta_bytes: i64,
+) {
+    if !perf_trace_enabled() {
+        return;
+    }
+    let delta = after_commit as i64 - before_commit as i64;
+    if delta.abs() < min_delta_bytes {
+        return;
+    }
+    record_phase_mem(&format!(
+        "{stage}:{}{}M",
+        if delta >= 0 { "+" } else { "" },
+        delta / (1024 * 1024)
+    ));
 }
 
 /// Capture a bounded phase memory mark (no-op unless `JEIKCODE_PERF_TRACE` is set).
