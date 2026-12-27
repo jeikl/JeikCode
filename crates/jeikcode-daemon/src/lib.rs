@@ -34557,6 +34557,12 @@ pub struct ServerOpts {
 /// calling this; see `src/main.rs`.
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     use axum::routing::{patch, put};
+    if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        jeikcode_capabilities::session::perf_trace::register_phase_mem_probe(
+            perf_os::phase_mem_sample,
+        );
+        jeikcode_capabilities::session::perf_trace::record_phase_mem("run_server_enter");
+    }
     crate::logging::init_process_file_logging("jeikcode-daemon.log", "jeikcode-daemon");
     let _ = crate::api_update::bootstrap_initial_assets_on_startup();
     jeikcode_capabilities::session::spawn_post_upgrade_cleanup(
@@ -34565,6 +34571,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     );
     let home = Config::config_dir();
     jeikcode_capabilities::session::cleanup_interrupted_staging(&home);
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_bootstrap_cleanup");
     if jeikcode_capabilities::session::active_storage_engine_mode(&home)
         == jeikcode_capabilities::session::StorageEngineMode::Legacy
     {
@@ -34691,6 +34698,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .and_then(|cfg| cfg.language)
         .unwrap_or(jeikcode_config::locale::Locale::En);
     jeikcode_config::i18n::set_locale(ui_locale);
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_config_load");
 
     // Best-effort metadata; failure leaves `/cost` token-only and never
     // prevents daemon/provider startup.
@@ -34704,6 +34712,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let initial_mcp_project = project_state.working_dir.clone();
     let mcp_pool = jeikcode_capabilities::mcp::ProjectMcpPool::global();
     let mcp_registry = mcp_pool.registry(&initial_mcp_project).await;
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_mcp_registry");
 
     // Step 7: Build AppState (R1.4)
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -34759,6 +34768,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // restart, so orphaned steering/steer queue cards must be reconciled here,
     // never as a side effect of GET /chat/queue.
     reconcile_all_stale_steer_queues().await;
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_reconcile_steer");
 
     if perf_os::has_allocator_collect_hook() {
         let active_chats = state.active_chats.clone();
@@ -34787,9 +34797,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     }
 
     if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
-        jeikcode_capabilities::session::perf_trace::register_phase_mem_probe(
-            perf_os::phase_mem_sample,
-        );
         jeikcode_capabilities::session::perf_trace::record_phase_mem("server_start");
         let log_path = NativeSessionManager::sessions_root()
             .parent()
@@ -35259,6 +35266,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .layer(cors_layer())
         .layer(compression_layer());
     let _ = router_slot.set(app.clone());
+    jeikcode_capabilities::session::perf_trace::record_phase_mem("after_router_build");
 
     // Warm the lightweight update badge cache before the first browser poll.
     tokio::spawn(async move {
@@ -35270,7 +35278,9 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // does not pay the O(N) directory scan on the request path.
     tokio::spawn(async move {
         let _ = tokio::task::spawn_blocking(|| {
+            jeikcode_capabilities::session::perf_trace::record_phase_mem("before_scan_all");
             let _ = NativeSessionManager::scan_all();
+            jeikcode_capabilities::session::perf_trace::record_phase_mem("after_scan_all");
         })
         .await;
     });

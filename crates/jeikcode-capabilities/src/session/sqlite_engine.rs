@@ -144,8 +144,16 @@ pub fn shared_engines_stats() -> serde_json::Value {
             "hot_wal_shards": shard_files,
         }));
     }
+    let (sqlite_mem_used, sqlite_mem_highwater) = unsafe {
+        (
+            rusqlite::ffi::sqlite3_memory_used().max(0) as u64,
+            rusqlite::ffi::sqlite3_memory_highwater(0).max(0) as u64,
+        )
+    };
     serde_json::json!({
         "count": guard.len(),
+        "sqlite_memory_used_bytes": sqlite_mem_used,
+        "sqlite_memory_highwater_bytes": sqlite_mem_highwater,
         "engines": engines,
     })
 }
