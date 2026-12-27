@@ -1111,6 +1111,7 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.customProvider': "Пользовательский провайдер",
   'settings.accountNamePlaceholder': "например: my-provider",
   'settings.provider': "Провайдер",
+  'settings.providerSelect': 'Провайдер (можно ввести для поиска, выбрать ещё в списке)',
   'settings.editEndpoint': "Изменить конечную точку",
   'settings.addEndpoint': "Добавить конечную точку",
   'settings.endpointFullUrl': 'Точный',

@@ -45,6 +45,7 @@ export function ContextWindowControl({
   onCommit,
   allowAuto = false,
   portal = false,
+  searchable = false,
 }: {
   value: number | '';
   onChange: (value: number | '') => void;
@@ -53,6 +54,7 @@ export function ContextWindowControl({
   onCommit?: (value: number) => void | Promise<boolean>;
   allowAuto?: boolean;
   portal?: boolean;
+  searchable?: boolean;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -268,6 +270,8 @@ export function ContextWindowControl({
       <div class="context-window-select">
         <Select
           portal={portal}
+          searchable={searchable}
+          ariaLabel={t('settings.contextWindow')}
           value={selected}
           disabled={disabled || saving}
           options={contextOptions(t, allowAuto, value)}

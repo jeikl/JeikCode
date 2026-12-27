@@ -888,6 +888,7 @@ export const vi: Record<keyof typeof en, string> = {
   'settings.customProvider': "Nhà cung cấp tùy chỉnh",
   'settings.accountNamePlaceholder': "ví dụ: my-provider",
   'settings.provider': "Nhà cung cấp",
+  'settings.providerSelect': 'Nhà cung cấp (có thể nhập để tìm kiếm, chọn thêm)',
   'settings.editEndpoint': "Sửa điểm cuối",
   'settings.addEndpoint': "Thêm điểm cuối",
   'settings.endpointFullUrl': 'Tùy chỉnh',

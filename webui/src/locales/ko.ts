@@ -1111,6 +1111,7 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.customProvider': "사용자 지정 제공자",
   'settings.accountNamePlaceholder': "예: my-provider",
   'settings.provider': "제공자",
+  'settings.providerSelect': '공급자 (입력하여 검색, 드롭다운에서 더 선택)',
   'settings.editEndpoint': "엔드포인트 편집",
   'settings.addEndpoint': "엔드포인트 추가",
   'settings.endpointFullUrl': '사용자 지정',

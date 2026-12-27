@@ -1111,6 +1111,7 @@ export const fr: Record<keyof typeof en, string> = {
   'settings.customProvider': "Fournisseur personnalisé",
   'settings.accountNamePlaceholder': "ex. : my-provider",
   'settings.provider': "Fournisseur",
+  'settings.providerSelect': 'Fournisseur (saisie pour rechercher, sélectionner plus)',
   'settings.editEndpoint': "Modifier le point de terminaison",
   'settings.addEndpoint': "Ajouter un point de terminaison",
   'settings.endpointFullUrl': 'Exact',

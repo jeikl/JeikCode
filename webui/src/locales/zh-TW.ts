@@ -1111,6 +1111,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.customProvider': "自訂提供商",
   'settings.accountNamePlaceholder': "例如：my-provider",
   'settings.provider': "提供商",
+  'settings.providerSelect': '提供商（可輸入搜尋，下拉選擇更多）',
   'settings.editEndpoint': "編輯端點",
   'settings.addEndpoint': "新增端點",
   'settings.endpointFullUrl': '自訂',

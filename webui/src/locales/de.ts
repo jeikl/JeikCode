@@ -1111,6 +1111,7 @@ export const de: Record<keyof typeof en, string> = {
   'settings.customProvider': "Benutzerdefinierter Anbieter",
   'settings.accountNamePlaceholder': "z. B. my-provider",
   'settings.provider': "Anbieter",
+  'settings.providerSelect': 'Anbieter (durchsuchbar, weitere auswählen)',
   'settings.editEndpoint': "Endpunkt bearbeiten",
   'settings.addEndpoint': "Endpunkt hinzufügen",
   'settings.endpointFullUrl': 'Exakt',

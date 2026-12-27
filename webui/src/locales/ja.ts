@@ -1111,6 +1111,7 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.customProvider': "カスタムプロバイダー",
   'settings.accountNamePlaceholder': "例: my-provider",
   'settings.provider': "プロバイダー",
+  'settings.providerSelect': 'プロバイダー（入力して検索、ドロップダウンでさらに選択）',
   'settings.editEndpoint': "エンドポイントを編集",
   'settings.addEndpoint': "エンドポイントを追加",
   'settings.endpointFullUrl': 'カスタム',

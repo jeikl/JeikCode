@@ -1111,6 +1111,7 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.customProvider': "مزود مخصص",
   'settings.accountNamePlaceholder': "مثال: my-provider",
   'settings.provider': "المزود",
+  'settings.providerSelect': 'المزود (يمكن الكتابة للبحث، اختر المزيد من القائمة)',
   'settings.editEndpoint': "تعديل نقطة النهاية",
   'settings.addEndpoint': "إضافة نقطة نهاية",
   'settings.endpointFullUrl': 'مخصص',

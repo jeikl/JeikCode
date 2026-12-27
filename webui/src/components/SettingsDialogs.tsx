@@ -672,12 +672,12 @@ function AccountFormDialog({
             </div>
 
             <div class="provider-stacked-field">
-              <span class="provider-field-label">{t('settings.provider')}</span>
+              <span class="provider-field-label">{t('settings.providerSelect')}</span>
               <Select
                 portal
                 searchable
                 menuMaxHeight={240}
-                ariaLabel={t('settings.provider')}
+                ariaLabel={t('settings.providerSelect')}
                 value={provider}
                 options={providerOptions}
                 onChange={handleProviderChange}
@@ -2556,6 +2556,7 @@ function ProviderFormDialog({
                   <div class="provider-account-picker-wrap">
                     <Select
                       portal
+                      searchable
                       ariaLabel={t('settings.accountSelect')}
                       value={account}
                       options={accountOptions}
@@ -2848,6 +2849,7 @@ function ProviderFormDialog({
                     ) : (
                       <Select
                         portal
+                        searchable
                         class="provider-endpoint-select"
                         ariaLabel={t('settings.endpoint')}
                         value={endpointValue}
@@ -2864,6 +2866,7 @@ function ProviderFormDialog({
                 <div class="provider-form-inline-control">
                   <ContextWindowControl
                     portal
+                    searchable
                     value={draft.contextWindow}
                     onChange={(value) => {
                       markTouched('contextWindow');
@@ -2879,6 +2882,7 @@ function ProviderFormDialog({
                   <div class="provider-form-token-select">
                     <Select
                       portal
+                      searchable
                       ariaLabel={t('settings.maxTokensOutput')}
                       value={draft.maxTokens === '' ? 'custom' : MAX_OUTPUT_PRESETS.includes(Number(draft.maxTokens)) ? String(draft.maxTokens) : 'custom'}
                       options={[
@@ -3000,6 +3004,7 @@ function ProviderFormDialog({
                   <div class="provider-form-inline-control provider-form-effort-control">
                     <Select
                       portal
+                      searchable
                       ariaLabel={t('settings.reasoningEffort')}
                       value={draft.reasoningEffort}
                       options={reasoningEffortOptions}
