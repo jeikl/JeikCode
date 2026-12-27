@@ -10,10 +10,12 @@ use std::sync::OnceLock;
 type AllocatorStatsProbe = fn() -> serde_json::Value;
 type AllocatorCollectHook = fn(bool);
 type AllocatorCommitProbe = fn() -> u64;
+type AllocProfileProbe = fn() -> serde_json::Value;
 
 static ALLOCATOR_PROBE: OnceLock<AllocatorStatsProbe> = OnceLock::new();
 static ALLOCATOR_COLLECT: OnceLock<AllocatorCollectHook> = OnceLock::new();
 static ALLOCATOR_COMMIT_PROBE: OnceLock<AllocatorCommitProbe> = OnceLock::new();
+static ALLOC_PROFILE_PROBE: OnceLock<AllocProfileProbe> = OnceLock::new();
 
 static PREV_RSS_BYTES: AtomicU64 = AtomicU64::new(0);
 static PREV_PRIVATE_COMMIT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +55,16 @@ pub fn collect_allocator(force: bool) {
 /// Register a lightweight probe returning allocator current committed bytes.
 pub fn register_allocator_commit_probe(probe: AllocatorCommitProbe) {
     let _ = ALLOCATOR_COMMIT_PROBE.set(probe);
+}
+
+/// Register the global allocation histogram + live call-stack profiler snapshot probe.
+pub fn register_alloc_profile_probe(probe: AllocProfileProbe) {
+    let _ = ALLOC_PROFILE_PROBE.set(probe);
+}
+
+/// Read the registered live allocation profile snapshot, if any.
+pub fn alloc_profile_json() -> Option<serde_json::Value> {
+    ALLOC_PROFILE_PROBE.get().map(|f| f())
 }
 
 /// Lightweight `(working_set_bytes, commit_bytes)` sample for phase memory marks.

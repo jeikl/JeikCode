@@ -1,9 +1,7 @@
-// Swap in mimalloc on Windows — the default HeapAlloc is the biggest single
-// contributor to per-keystroke render latency (hundreds of small Line/Span
-// clones per frame). No-op on macOS/Linux where the system allocator is fine.
-#[cfg(target_os = "windows")]
+mod alloc_prof;
+
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: alloc_prof::TrackingAllocator = alloc_prof::TrackingAllocator;
 
 #[cfg(target_os = "windows")]
 const MI_OPTION_ABANDONED_PAGE_PURGE: core::ffi::c_int = 12;
@@ -1896,6 +1894,8 @@ fn main() {
         jeikcode_daemon::register_allocator_commit_probe(mimalloc_commit_bytes);
         jeikcode_daemon::register_allocator_stats_probe(mimalloc_stats_json);
     }
+    alloc_prof::init_from_env();
+    jeikcode_daemon::register_alloc_profile_probe(alloc_prof::snapshot_json);
 
     // Before any thread or child process exists: a Git-Bash launch leaves TMP/TEMP/TMPDIR
     // as POSIX paths, which native children spawned directly (not via the bash tool) would

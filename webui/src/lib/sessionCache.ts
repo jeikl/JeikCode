@@ -1311,6 +1311,15 @@ export function getSessionCacheStats(): Record<string, unknown> {
   for (const content of fileMemoryCache.values()) {
     fileCacheChars += content.length;
   }
+  const topSessions = [...memoryCache.values()]
+    .map((entry) => ({
+      sid: entry.sessionId.slice(0, 8),
+      rows: entry.messages?.length ?? 0,
+      bytes: entrySizeBytes(entry),
+      phase: entry.phase ?? 'unknown',
+    }))
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, 8);
   return {
     memory_entries: memoryCache.size,
     memory_bytes: memoryCacheBytes,
@@ -1319,5 +1328,6 @@ export function getSessionCacheStats(): Record<string, unknown> {
     file_cache_entries: fileMemoryCache.size,
     file_cache_chars: fileCacheChars,
     tree_cache_entries: treeMemoryCache.size,
+    top_sessions: topSessions,
   };
 }

@@ -45,7 +45,7 @@ mod fs_upload;
 pub mod git_adapter;
 mod perf_os;
 pub use perf_os::{
-    register_allocator_collect_hook, register_allocator_commit_probe,
+    register_alloc_profile_probe, register_allocator_collect_hook, register_allocator_commit_probe,
     register_allocator_stats_probe,
 };
 mod git_intent;
@@ -10721,6 +10721,7 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
     let process_stats = process_memory_stats();
     let os_stats = perf_os::os_memory_and_threads_json();
     let allocator_stats = perf_os::allocator_stats_json();
+    let alloc_profile = perf_os::alloc_profile_json();
     let ci_stats = jeikcode_capabilities::codeintel::memory_stats_json();
     let rss_bytes = process_stats
         .get("rss_bytes")
@@ -10756,8 +10757,10 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
         "process": process_stats,
         "os": os_stats,
         "allocator": allocator_stats,
+        "alloc_profile": alloc_profile,
         "deltas": deltas,
         "display_cache": display_stats,
+        "display_transcript_cache": display_transcript_cache_memory_stats(),
         "session_caches": jeikcode_capabilities::session::memory_stats_json(),
         "codeintel": ci_stats,
         "daemon_caches": daemon_caches,
@@ -14054,17 +14057,59 @@ struct DisplayTranscriptCache {
     turns: Arc<Vec<jeikcode_capabilities::session::TurnRecord>>,
 }
 
-fn display_transcript_cache_shard(
-    key: &str,
-) -> &'static std::sync::Mutex<Option<DisplayTranscriptCache>> {
+fn display_transcript_cache_shards(
+) -> &'static Vec<std::sync::Mutex<Option<DisplayTranscriptCache>>> {
     static SHARDS: std::sync::OnceLock<Vec<std::sync::Mutex<Option<DisplayTranscriptCache>>>> =
         std::sync::OnceLock::new();
-    let shards = SHARDS.get_or_init(|| {
+    SHARDS.get_or_init(|| {
         (0..DISPLAY_CACHE_SHARDS)
             .map(|_| std::sync::Mutex::new(None))
             .collect()
-    });
-    &shards[display_cache_shard_idx(key)]
+    })
+}
+
+fn display_transcript_cache_shard(
+    key: &str,
+) -> &'static std::sync::Mutex<Option<DisplayTranscriptCache>> {
+    &display_transcript_cache_shards()[display_cache_shard_idx(key)]
+}
+
+fn display_transcript_cache_memory_stats() -> serde_json::Value {
+    let mut entries = 0usize;
+    let mut turns_total = 0usize;
+    let mut text_bytes = 0u64;
+    let mut top = Vec::new();
+    for shard in display_transcript_cache_shards() {
+        if let Ok(guard) = shard.try_lock() {
+            if let Some(cache) = guard.as_ref() {
+                entries += 1;
+                let turns = cache.turns.len();
+                turns_total += turns;
+                let mut bytes = 0u64;
+                for t in cache.turns.iter() {
+                    bytes = bytes.saturating_add(t.user.capacity() as u64);
+                    bytes = bytes.saturating_add(t.assistant.capacity() as u64);
+                    bytes = bytes.saturating_add(t.reasoning.capacity() as u64);
+                    for tool in &t.tools {
+                        bytes = bytes.saturating_add(tool.args.capacity() as u64);
+                        bytes = bytes.saturating_add(tool.result.capacity() as u64);
+                    }
+                }
+                text_bytes = text_bytes.saturating_add(bytes);
+                top.push(serde_json::json!({
+                    "key": cache.key.chars().take(16).collect::<String>(),
+                    "turns": turns,
+                    "text_bytes": bytes,
+                }));
+            }
+        }
+    }
+    serde_json::json!({
+        "entries": entries,
+        "turns_total": turns_total,
+        "text_bytes": text_bytes,
+        "top_entries": top,
+    })
 }
 
 /// Read the append-only transcript for display reconstruction, with a

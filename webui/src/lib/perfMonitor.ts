@@ -66,6 +66,8 @@ export interface PerfSnapshot {
     total_js_heap_bytes: number | null;
     js_heap_limit_bytes: number | null;
     heap_delta_bytes: number;
+    ua_specific_bytes?: number | null;
+    ua_breakdown?: Array<{ attribution: string; bytes: number }>;
   };
   dom: {
     total_nodes: number;
@@ -77,6 +79,7 @@ export interface PerfSnapshot {
     img_nodes: number;
     active_animations: number;
     active_animation_names: string[];
+    top_tags?: Array<{ tag: string; count: number }>;
   };
   caches: Record<string, Record<string, unknown>>;
   fetch: {
@@ -370,9 +373,20 @@ function readDomStats(): PerfSnapshot['dom'] {
       img_nodes: 0,
       active_animations: 0,
       active_animation_names: [],
+      top_tags: [],
     };
   }
-  const totalNodes = document.getElementsByTagName('*').length;
+  const allEls = document.getElementsByTagName('*');
+  const totalNodes = allEls.length;
+  const tagCounts = new Map<string, number>();
+  for (let i = 0; i < totalNodes; i++) {
+    const tag = allEls[i].tagName;
+    tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+  }
+  const topTags = [...tagCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([tag, count]) => ({ tag, count }));
   const domDelta = lastDomNodes > 0 ? totalNodes - lastDomNodes : 0;
   lastDomNodes = totalNodes;
   const chatEl = document.querySelector('.messages-container, .chat-scroll, .messages, [data-chat-scroll]');
@@ -405,6 +419,7 @@ function readDomStats(): PerfSnapshot['dom'] {
     img_nodes: document.getElementsByTagName('img').length,
     active_animations: activeAnimations,
     active_animation_names: [...animNames],
+    top_tags: topTags,
   };
 }
 
