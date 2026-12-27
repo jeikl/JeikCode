@@ -209,6 +209,7 @@ function estimateCachedBytes(data: CachedSessionData): number {
   const messages = Array.isArray(data.messages) ? data.messages : [];
   for (const message of messages) {
     bytes += 96;
+    if (typeof message?.content === 'string') bytes += message.content.length * 2;
     const parts = Array.isArray(message?.parts) ? message.parts : [];
     for (const part of parts) {
       if (typeof part?.text === 'string') bytes += part.text.length * 2;
@@ -677,10 +678,12 @@ async function persistEntry(entry: CachedSessionData): Promise<void> {
  * - 页面隐藏/卸载前强制冲刷（flushPendingPersist），绝不丢最后状态。
  */
 const PERSIST_MIN_INTERVAL_MS = 12_000;
-/** Skip periodic background IDB structured-clone writes for giant streaming sessions;
- *  terminal commits, session switches, hide, and unload still flush them immediately. */
-const LIVE_PERSIST_SKIP_BYTES = 4 * 1024 * 1024;
+/** Hard cap for L2 IndexedDB session persistence. Giant sessions stay in L1
+ *  memory for instant tab switching; cold reloads fetch `tail=48` from SQLite
+ *  faster and without multi-hundred-MB structured-clone IO churn. */
+const MAX_PERSIST_BYTES = 4 * 1024 * 1024;
 const pendingPersist = new Map<string, CachedSessionData>();
+const evictedOversizedKeys = new Set<string>();
 let persistScheduled = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let lastPersistAt = 0;
@@ -745,12 +748,38 @@ export async function flushPendingPersist(): Promise<void> {
   }
 }
 
-/** 延后落盘的入口：同 key 覆盖，idle 时批量写；超大流式会话仅在终态/切换/隐藏/卸载时落盘。 */
+async function deletePersistedOnly(key: string): Promise<void> {
+  const db = await getDB();
+  if (!db) return;
+  try {
+    const hasMeta = db.objectStoreNames.contains(STORE_SESSIONS_META);
+    const tx = db.transaction(
+      hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
+      'readwrite',
+    );
+    tx.objectStore(STORE_SESSIONS).delete(key);
+    if (hasMeta) {
+      tx.objectStore(STORE_SESSIONS_META).delete(key);
+    }
+  } catch (err) {
+    console.warn('[SessionCache] Failed to drop oversized IndexedDB entry:', err);
+  }
+}
+
+/** 延后落盘的入口：同 key 覆盖，idle 时批量写；超过 MAX_PERSIST_BYTES 的大会话仅留 L1 内存，
+ *  绝不塞进 pendingPersist，避免其它 flush 顺带把 30-40 MB 画布反复 structured-clone 写入 IndexedDB。 */
 function queuePersist(entry: CachedSessionData): void {
-  pendingPersist.set(makeKey(entry.projectHash, entry.sessionId), entry);
-  if (entry.phase === 'live' && entrySizeBytes(entry) > LIVE_PERSIST_SKIP_BYTES) {
+  const key = makeKey(entry.projectHash, entry.sessionId);
+  if (entrySizeBytes(entry) > MAX_PERSIST_BYTES) {
+    pendingPersist.delete(key);
+    if (!evictedOversizedKeys.has(key)) {
+      evictedOversizedKeys.add(key);
+      void deletePersistedOnly(key);
+    }
     return;
   }
+  evictedOversizedKeys.delete(key);
+  pendingPersist.set(key, entry);
   scheduleFlush();
 }
 
@@ -841,6 +870,7 @@ export async function deleteSessionCache(
   const key = makeKey(projectHash, sessionId);
   deleteMemoryEntry(key);
   pendingPersist.delete(key);
+  evictedOversizedKeys.delete(key);
   knownRevisions.delete(key);
   const db = await getDB();
   if (!db) return;
@@ -865,6 +895,7 @@ export async function deleteSessionCache(
 export async function clearAllSessionCache(): Promise<void> {
   clearScheduledPersist();
   pendingPersist.clear();
+  evictedOversizedKeys.clear();
   lastPersistAt = 0;
   memoryCache.clear();
   memoryCacheBytes = 0;

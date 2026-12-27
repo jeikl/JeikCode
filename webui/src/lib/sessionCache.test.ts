@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  flushPendingPersist,
   getMemorySession,
   getSessionCache,
+  getSessionCacheStats,
   hasMemorySession,
   mergeCachePatch,
   writeSessionCache,
@@ -234,4 +236,32 @@ test('mergeCachePatch resets inherited lastSeq when operationId changes and clea
 
   const clearedSeq = mergeCachePatch('p-op', 's-op', nextOp, { lastSeq: null });
   assert.equal(clearedSeq.lastSeq, undefined);
+});
+
+test('oversized sessions stay in L1 memory and never enter pendingPersist', async () => {
+  const p = 'proj-big';
+  const s = 'sess-big';
+  await clearAllSessionCache();
+
+  // > 2M UTF-16 chars * 2 bytes/char > 4 MiB MAX_PERSIST_BYTES.
+  const huge = 'x'.repeat(2 * 1024 * 1024 + 1024);
+  const ok = writeSessionCache(p, s, {
+    messages: [{ role: 'assistant', parts: [{ type: 'text', text: huge }] }],
+    phase: 'terminal',
+  });
+  assert.equal(ok, true, 'oversized entry should still update L1 cache');
+  assert.equal(
+    getMemorySession(p, s)?.messages.length,
+    1,
+    'oversized entry must stay readable from L1',
+  );
+  assert.equal(
+    getSessionCacheStats().pending_persist,
+    0,
+    'oversized entry must never queue for IndexedDB persistence',
+  );
+
+  await flushPendingPersist();
+  assert.equal(getSessionCacheStats().pending_persist, 0);
+  await clearAllSessionCache();
 });
