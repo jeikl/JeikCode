@@ -7,9 +7,12 @@
 //! 5. Keyset cursor pagination + external-content FTS5 `trigram` (`<3` char `LIKE` fallback).
 //! 6. Group-committed streaming checkpoints (8 ms window) with strong-ACK commits for messages.
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use jeikcode_kernel::message::SessionSnapshot;
@@ -23,6 +26,46 @@ use super::now_ms;
 use super::sqlite_engine::ShardedSqliteEngine;
 
 const MAX_FTS_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+const CONTEXT_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(10);
+const CONTEXT_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 2;
+const CONTEXT_SNAPSHOT_CACHE_MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
+
+type SnapshotHeadStamp = (i64, i64, i64, i64);
+
+struct CachedContextSnapshot {
+    stamp: SnapshotHeadStamp,
+    snapshot: SessionSnapshot,
+    approx_json_bytes: usize,
+    cached_at: Instant,
+}
+
+fn context_snapshot_cache_epoch() -> &'static AtomicU64 {
+    static EPOCH: OnceLock<AtomicU64> = OnceLock::new();
+    EPOCH.get_or_init(|| AtomicU64::new(0))
+}
+
+fn context_snapshot_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedContextSnapshot>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedContextSnapshot>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_context_snapshot_cache(data_dir: &std::path::Path, session_id: &str) {
+    context_snapshot_cache_epoch().fetch_add(1, Ordering::Release);
+    let mut cache = context_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    cache.retain(|k, v| {
+        now.duration_since(v.cached_at) < CONTEXT_SNAPSHOT_CACHE_TTL
+            && !(k.0 == data_dir && k.1 == session_id)
+    });
+}
+
+#[inline]
+fn doc_kind_uses_chunks(doc_kind: &str) -> bool {
+    matches!(doc_kind, "display_log" | "transcript")
+}
 
 struct PreparedSnapshotBlob {
     cache_epoch: i64,
@@ -779,6 +822,9 @@ impl SqliteSessionStore {
             .map_err(io_err)?;
             Ok(())
         });
+        if res.is_ok() {
+            invalidate_context_snapshot_cache(self.engine.data_dir(), session_id);
+        }
         if let Some(start) = trace_start {
             super::perf_trace::record_op(
                 "snapshot_write",
@@ -792,6 +838,41 @@ impl SqliteSessionStore {
 
     pub fn load_context_snapshot(&self, session_id: &str) -> io::Result<Option<SessionSnapshot>> {
         let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+        let head_stamp: Option<SnapshotHeadStamp> =
+            self.engine.shard(session_id).with_reader(|conn| {
+                conn.query_row(
+                    "SELECT cache_epoch, turn_counter, request_counter, updated_at_ms
+                     FROM session_heads WHERE id = ?1",
+                    params![session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(io_err)
+            })?;
+        let cache_key = (self.engine.data_dir().to_path_buf(), session_id.to_string());
+        if let Some(stamp) = head_stamp {
+            let now = Instant::now();
+            let mut cache = context_snapshot_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.retain(|_, v| now.duration_since(v.cached_at) < CONTEXT_SNAPSHOT_CACHE_TTL);
+            if let Some(entry) = cache.get(&cache_key) {
+                if entry.stamp == stamp {
+                    let cloned = entry.snapshot.clone();
+                    drop(cache);
+                    if let Some(start) = trace_start {
+                        super::perf_trace::record_op(
+                            "snapshot_read:hit",
+                            Some(session_id),
+                            0,
+                            start.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                    return Ok(Some(cloned));
+                }
+            }
+        }
+        let epoch = context_snapshot_cache_epoch().load(Ordering::Acquire);
         let blob: Option<Vec<u8>> = self.engine.shard(session_id).with_reader(|conn| {
             conn.query_row(
                 "SELECT payload_blob FROM context_snapshots WHERE session_id = ?1",
@@ -816,6 +897,37 @@ impl SqliteSessionStore {
         let json = decompress_zstd_bytes(&blob)?;
         let mut snap: SessionSnapshot = serde_json::from_slice(&json).map_err(io_err)?;
         self.blobs.hydrate_messages_images(&mut snap.messages);
+        if let Some(stamp) = head_stamp {
+            if blob.len() <= CONTEXT_SNAPSHOT_CACHE_MAX_BLOB_BYTES
+                && context_snapshot_cache_epoch().load(Ordering::Acquire) == epoch
+            {
+                let mut cache = context_snapshot_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = Instant::now();
+                cache.retain(|_, v| now.duration_since(v.cached_at) < CONTEXT_SNAPSHOT_CACHE_TTL);
+                if cache.len() >= CONTEXT_SNAPSHOT_CACHE_MAX_ENTRIES
+                    && !cache.contains_key(&cache_key)
+                {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(
+                    cache_key,
+                    CachedContextSnapshot {
+                        stamp,
+                        snapshot: snap.clone(),
+                        approx_json_bytes: json.len(),
+                        cached_at: now,
+                    },
+                );
+            }
+        }
         if let Some(start) = trace_start {
             super::perf_trace::record_op(
                 "snapshot_read",
@@ -842,11 +954,13 @@ impl SqliteSessionStore {
         let raw_len = bytes.len() as i64;
         let ts = now_ms().max(0);
         let res = self.engine.shard(session_id).write_immediate(move |tx| {
-            tx.execute(
-                "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
-                params![sid, kind],
-            )
-            .map_err(io_err)?;
+            if doc_kind_uses_chunks(&kind) {
+                tx.execute(
+                    "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                    params![sid, kind],
+                )
+                .map_err(io_err)?;
+            }
             tx.execute(
                 "INSERT INTO session_docs (session_id, doc_kind, payload_blob, raw_len, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -956,11 +1070,13 @@ impl SqliteSessionStore {
         let sid = session_id.to_string();
         let kind = doc_kind.to_string();
         let res = self.engine.shard(session_id).write_immediate(move |tx| {
-            tx.execute(
-                "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
-                params![sid, kind],
-            )
-            .map_err(io_err)?;
+            if doc_kind_uses_chunks(&kind) {
+                tx.execute(
+                    "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                    params![sid, kind],
+                )
+                .map_err(io_err)?;
+            }
             tx.execute(
                 "DELETE FROM session_docs WHERE session_id = ?1 AND doc_kind = ?2",
                 params![sid, kind],
@@ -1003,11 +1119,13 @@ impl SqliteSessionStore {
                 SessionDocMutation::Set(bytes) => {
                     let raw_len = bytes.len();
                     let blob = compress_zstd_bytes(&bytes);
-                    tx.execute(
-                        "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
-                        params![sid, kind],
-                    )
-                    .map_err(io_err)?;
+                    if doc_kind_uses_chunks(&kind) {
+                        tx.execute(
+                            "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                            params![sid, kind],
+                        )
+                        .map_err(io_err)?;
+                    }
                     tx.execute(
                         "INSERT INTO session_docs (
                              session_id, doc_kind, payload_blob, raw_len, updated_at_ms
@@ -1023,11 +1141,13 @@ impl SqliteSessionStore {
                     written_w.store(raw_len as u64, Ordering::Relaxed);
                 }
                 SessionDocMutation::Delete => {
-                    tx.execute(
-                        "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
-                        params![sid, kind],
-                    )
-                    .map_err(io_err)?;
+                    if doc_kind_uses_chunks(&kind) {
+                        tx.execute(
+                            "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = ?2",
+                            params![sid, kind],
+                        )
+                        .map_err(io_err)?;
+                    }
                     tx.execute(
                         "DELETE FROM session_docs WHERE session_id = ?1 AND doc_kind = ?2",
                         params![sid, kind],
@@ -1370,11 +1490,6 @@ impl SqliteSessionStore {
             }
             if let Some((payload_blob, raw_len)) = pres_entry {
                 tx.execute(
-                    "DELETE FROM session_doc_chunks WHERE session_id = ?1 AND doc_kind = 'presentation'",
-                    params![sid],
-                )
-                .map_err(io_err)?;
-                tx.execute(
                     "INSERT INTO session_docs (
                          session_id, doc_kind, payload_blob, raw_len, updated_at_ms
                      ) VALUES (?1, 'presentation', ?2, ?3, ?4)
@@ -1388,6 +1503,7 @@ impl SqliteSessionStore {
             }
             Ok(())
         })?;
+        invalidate_context_snapshot_cache(self.engine.data_dir(), &summary.id);
         self.upsert_catalog_summary(
             summary,
             shard_idx,
@@ -1862,6 +1978,7 @@ impl SqliteSessionStore {
         })?;
         super::inputs::invalidate_sqlite_cache(self.engine.data_dir(), session_id);
         super::manager::invalidate_inflight_cache_for_session(session_id);
+        invalidate_context_snapshot_cache(self.engine.data_dir(), session_id);
         let sid_cat = session_id.to_string();
         let ts = now_ms().max(0);
         self.engine.catalog.write_immediate(move |tx| {

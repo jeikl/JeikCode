@@ -22159,11 +22159,15 @@ impl ChatRuntimeProjector {
         if uuid::Uuid::parse_str(&session_id).is_err() {
             return;
         }
+        if self.partial_bytes_since_save == 0 {
+            return;
+        }
         let now = std::time::Instant::now();
         let due = self.partial_last_save.map_or(true, |last| {
-            now.duration_since(last) >= std::time::Duration::from_millis(100)
+            now.duration_since(last) >= std::time::Duration::from_millis(500)
         });
-        if !due && self.partial_bytes_since_save < 4096 {
+        // 控制流式中断恢复副表的落盘频率，避免双会话流式期间每秒十余次 write_immediate 全量覆写。
+        if !due && self.partial_bytes_since_save < 32 * 1024 {
             return;
         }
         self.partial_last_save = Some(now);

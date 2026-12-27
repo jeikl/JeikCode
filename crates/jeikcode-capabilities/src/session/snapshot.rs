@@ -308,7 +308,7 @@ impl SnapshotHook {
                 drop(_guard);
                 // Let a burst of progress calls collapse into one write: only
                 // the latest snapshot is meaningful, a queued old one is not.
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                std::thread::sleep(std::time::Duration::from_millis(250));
                 if pending
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())

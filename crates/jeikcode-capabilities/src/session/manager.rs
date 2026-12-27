@@ -42,6 +42,19 @@ const INFLIGHT_SNAPSHOT_VERSION: u32 = 1;
 const INFLIGHT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 #[cfg(feature = "codeintel")]
 const INFLIGHT_CACHE_MAX_ENTRIES: usize = 1024;
+#[cfg(feature = "codeintel")]
+const INFLIGHT_SNAPSHOT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(feature = "codeintel")]
+const INFLIGHT_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 2;
+#[cfg(feature = "codeintel")]
+const INFLIGHT_SNAPSHOT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(feature = "codeintel")]
+struct CachedInflightSnapshot {
+    stamp: (u64, u64),
+    checkpoint: InflightSnapshot,
+    cached_at: std::time::Instant,
+}
 
 #[cfg(feature = "codeintel")]
 fn inflight_cache_epoch() -> &'static AtomicU64 {
@@ -58,12 +71,27 @@ fn inflight_validity_cache(
 }
 
 #[cfg(feature = "codeintel")]
+fn inflight_snapshot_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedInflightSnapshot>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedInflightSnapshot>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "codeintel")]
 pub(crate) fn invalidate_inflight_cache_for_session(session_id: &str) {
     inflight_cache_epoch().fetch_add(1, Ordering::Release);
     let mut cache = inflight_validity_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.retain(|(_, sid), _| sid != session_id);
+    drop(cache);
+    let mut snap_cache = inflight_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    snap_cache.retain(|(_, sid), v| {
+        sid != session_id && now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL
+    });
 }
 
 #[cfg(feature = "codeintel")]
@@ -79,6 +107,15 @@ fn set_inflight_cache_entry(root: &Path, session_id: &str, valid: bool) {
         (root.to_path_buf(), session_id.to_string()),
         (valid, std::time::Instant::now()),
     );
+    drop(cache);
+    let mut snap_cache = inflight_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    snap_cache.retain(|(r, sid), v| {
+        !(r == root && sid == session_id)
+            && now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL
+    });
 }
 
 #[cfg(feature = "codeintel")]
@@ -88,6 +125,15 @@ fn invalidate_inflight_cache_entry(root: &Path, session_id: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.remove(&(root.to_path_buf(), session_id.to_string()));
+    drop(cache);
+    let mut snap_cache = inflight_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    snap_cache.retain(|(r, sid), v| {
+        !(r == root && sid == session_id)
+            && now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL
+    });
 }
 pub const MAX_LEGACY_SESSION_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -2205,21 +2251,47 @@ impl SessionManager {
         id: &str,
     ) -> SessionResult<Option<InflightSnapshot>> {
         #[cfg(feature = "codeintel")]
-        let bytes_opt = if let Some((data_dir, _)) =
+        let (sqlite_stamp, sqlite_epoch, bytes_opt) = if let Some((data_dir, _)) =
             super::sqlite_engine::sqlite_context_for_bucket(&self.root)
         {
             let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
                 .map_err(|e| io_at(&data_dir, e))?;
-            store
-                .load_session_doc(id, "snapshot_inflight")
+            let Some(stamp) = store
+                .stat_session_doc(id, "snapshot_inflight")
                 .map_err(|e| io_at(&data_dir, e))?
+            else {
+                return Ok(None);
+            };
+            let key = (self.root.clone(), id.to_string());
+            {
+                let now = std::time::Instant::now();
+                let mut cache = inflight_snapshot_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.retain(|_, v| now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL);
+                if let Some(entry) = cache.get(&key) {
+                    if entry.stamp == stamp {
+                        let cloned = entry.checkpoint.clone();
+                        drop(cache);
+                        super::perf_trace::record_op("inflight_cache:hit", Some(id), 0, 0.0);
+                        return Ok(Some(cloned));
+                    }
+                }
+            }
+            let epoch = inflight_cache_epoch().load(Ordering::Acquire);
+            let bytes = store
+                .load_session_doc(id, "snapshot_inflight")
+                .map_err(|e| io_at(&data_dir, e))?;
+            (Some(stamp), epoch, bytes)
         } else {
             let path = self.inflight_path(id)?;
-            match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            }
+            let bytes =
+                match read_regular_file_bounded(&path, "inflight snapshot", MAX_SNAPSHOT_BYTES) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+            (None, 0, bytes)
         };
         #[cfg(not(feature = "codeintel"))]
         let bytes_opt = {
@@ -2249,6 +2321,36 @@ impl SessionManager {
             blobs.hydrate_messages_images(&mut checkpoint.snapshot.messages);
         }
         validate_snapshot(&checkpoint.snapshot)?;
+        #[cfg(feature = "codeintel")]
+        if let Some(stamp) = sqlite_stamp {
+            if bytes.len() <= INFLIGHT_SNAPSHOT_CACHE_MAX_BYTES
+                && inflight_cache_epoch().load(Ordering::Acquire) == sqlite_epoch
+            {
+                let key = (self.root.clone(), id.to_string());
+                let now = std::time::Instant::now();
+                let mut cache = inflight_snapshot_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.retain(|_, v| now.duration_since(v.cached_at) < INFLIGHT_SNAPSHOT_CACHE_TTL);
+                if cache.len() >= INFLIGHT_SNAPSHOT_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(
+                    key,
+                    CachedInflightSnapshot {
+                        stamp,
+                        checkpoint: checkpoint.clone(),
+                        cached_at: now,
+                    },
+                );
+            }
+        }
         Ok(Some(checkpoint))
     }
 
