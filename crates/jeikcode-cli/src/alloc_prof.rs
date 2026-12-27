@@ -1,8 +1,9 @@
 //! Opt-in global allocation size-histogram and optional call-stack profiler.
 //!
-//! Also hosts the zero-alloc Windows allocator backend selector
-//! (`JEIKCODE_ALLOCATOR=system` switches from `mimalloc` to OS `HeapAlloc`
-//! consistently from the very first allocation in the process).
+//! Also hosts the zero-alloc Windows allocator backend selector: defaults to
+//! the OS `std::alloc::System` (`HeapAlloc`) allocator to avoid `mimalloc` v2
+//! segment-retention bloat on Windows, with `JEIKCODE_ALLOCATOR=mimalloc` as an
+//! opt-in escape hatch locked from the very first allocation in the process.
 //!
 //! Strictly inert when `JEIKCODE_PERF_TRACE=1` is unset: every `alloc`/`dealloc`
 //! executes only a relaxed atomic load before forwarding straight to the chosen
@@ -57,7 +58,7 @@ fn resolve_windows_backend() -> u8 {
     let mut buf = [0u16; 32];
     let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
         as usize;
-    let is_system = if n > 0 && n < buf.len() {
+    let is_mimalloc = if n > 0 && n < buf.len() {
         let mut ascii = [0u8; 32];
         let mut len = 0usize;
         for &c in &buf[..n] {
@@ -71,11 +72,11 @@ fn resolve_windows_backend() -> u8 {
             ascii[len] = (c as u8).to_ascii_lowercase();
             len += 1;
         }
-        matches!(&ascii[..len], b"system" | b"os" | b"heap")
+        matches!(&ascii[..len], b"mimalloc" | b"mi")
     } else {
         false
     };
-    let chosen = if is_system { 2u8 } else { 1u8 };
+    let chosen = if is_mimalloc { 1u8 } else { 2u8 };
     // First writer wins permanently so every allocation and free stays paired.
     match ALLOC_BACKEND.compare_exchange(0, chosen, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => chosen,
