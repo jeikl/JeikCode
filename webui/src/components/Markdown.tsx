@@ -486,6 +486,8 @@ export function Markdown({
               delete code.dataset.hlDeferred;
             }
           } else if (
+            !document.hidden &&
+            (scrollRoot ? scrollRoot.getClientRects().length > 0 : root.getClientRects().length > 0) &&
             code.dataset.hlDeferred !== '1' &&
             code.childElementCount > 0 &&
             !code.querySelector('mark')
