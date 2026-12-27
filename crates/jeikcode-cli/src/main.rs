@@ -6,10 +6,43 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(target_os = "windows")]
+const MI_OPTION_ABANDONED_PAGE_PURGE: core::ffi::c_int = 12;
+#[cfg(target_os = "windows")]
+const MI_OPTION_PURGE_DELAY: core::ffi::c_int = 15;
+#[cfg(target_os = "windows")]
+const MI_OPTION_ARENA_PURGE_MULT: core::ffi::c_int = 24;
+
+#[cfg(target_os = "windows")]
+fn configure_mimalloc_defaults() {
+    extern "C" {
+        fn mi_option_set_default(option: core::ffi::c_int, value: core::ffi::c_long);
+    }
+    // Use `set_default` so explicit user `MIMALLOC_*` env vars always win.
+    // Keep `purge_delay` at mimalloc's default (10 ms) to avoid `purge_delay=0`
+    // decommit/recommit churn, while immediately reclaiming dead-thread abandoned
+    // segments and removing the 10x arena purge delay multiplier.
+    unsafe {
+        mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
+        mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn mimalloc_collect(force: bool) {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    unsafe {
+        mi_collect(force);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn mimalloc_stats_json() -> serde_json::Value {
     type MiOutputFun =
         Option<unsafe extern "C" fn(msg: *const core::ffi::c_char, arg: *mut core::ffi::c_void)>;
     extern "C" {
+        fn mi_option_get(option: core::ffi::c_int) -> core::ffi::c_long;
         fn mi_process_info(
             elapsed_msecs: *mut usize,
             user_msecs: *mut usize,
@@ -81,8 +114,20 @@ fn mimalloc_stats_json() -> serde_json::Value {
         .take(36)
         .map(ToOwned::to_owned)
         .collect();
+    let (abandoned_page_purge, purge_delay_ms, arena_purge_mult) = unsafe {
+        (
+            mi_option_get(MI_OPTION_ABANDONED_PAGE_PURGE),
+            mi_option_get(MI_OPTION_PURGE_DELAY),
+            mi_option_get(MI_OPTION_ARENA_PURGE_MULT),
+        )
+    };
     serde_json::json!({
         "allocator": "mimalloc",
+        "options": {
+            "abandoned_page_purge": abandoned_page_purge,
+            "purge_delay_ms": purge_delay_ms,
+            "arena_purge_mult": arena_purge_mult,
+        },
         "elapsed_ms": elapsed,
         "user_ms": user,
         "system_ms": sys,
@@ -1804,7 +1849,11 @@ fn main() {
     jeikcode_updater::capture_launch_markers();
 
     #[cfg(target_os = "windows")]
-    jeikcode_daemon::register_allocator_stats_probe(mimalloc_stats_json);
+    {
+        configure_mimalloc_defaults();
+        jeikcode_daemon::register_allocator_collect_hook(mimalloc_collect);
+        jeikcode_daemon::register_allocator_stats_probe(mimalloc_stats_json);
+    }
 
     // Before any thread or child process exists: a Git-Bash launch leaves TMP/TEMP/TMPDIR
     // as POSIX paths, which native children spawned directly (not via the bash tool) would
@@ -1835,7 +1884,13 @@ fn main() {
 }
 
 fn real_main() {
+    // Cap async poll workers across all platforms to cut idle stacks and per-thread
+    // allocator segment pools (was spawning 15-19 workers on high-core CPUs).
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         // Worker threads (for `tokio::spawn`ed tasks) get a generous stack
         // too — same rationale as the main thread above.

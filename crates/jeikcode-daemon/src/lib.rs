@@ -44,7 +44,7 @@ mod compat_api;
 mod fs_upload;
 pub mod git_adapter;
 mod perf_os;
-pub use perf_os::register_allocator_stats_probe;
+pub use perf_os::{register_allocator_collect_hook, register_allocator_stats_probe};
 mod git_intent;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
@@ -34756,6 +34756,32 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // restart, so orphaned steering/steer queue cards must be reconciled here,
     // never as a side effect of GET /chat/queue.
     reconcile_all_stale_steer_queues().await;
+
+    if perf_os::has_allocator_collect_hook() {
+        let active_chats = state.active_chats.clone();
+        tokio::spawn(async move {
+            // Gently return idle freed pages and abandoned thread segments without
+            // enabling `purge_delay = 0` (which caused 42 GiB / 2 min commit churn).
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate startup tick so cold boot stays completely untouched.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if active_chats
+                    .shards
+                    .active_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0
+                {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        perf_os::collect_allocator(false);
+                    })
+                    .await;
+                }
+            }
+        });
+    }
 
     if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
         let log_path = NativeSessionManager::sessions_root()

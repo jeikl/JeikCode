@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 type AllocatorStatsProbe = fn() -> serde_json::Value;
+type AllocatorCollectHook = fn(bool);
 
 static ALLOCATOR_PROBE: OnceLock<AllocatorStatsProbe> = OnceLock::new();
+static ALLOCATOR_COLLECT: OnceLock<AllocatorCollectHook> = OnceLock::new();
 
 static PREV_RSS_BYTES: AtomicU64 = AtomicU64::new(0);
 static PREV_PRIVATE_COMMIT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -27,6 +29,23 @@ pub fn register_allocator_stats_probe(probe: AllocatorStatsProbe) {
 /// Read the registered allocator stats callback, if any.
 pub fn allocator_stats_json() -> Option<serde_json::Value> {
     ALLOCATOR_PROBE.get().map(|f| f())
+}
+
+/// Register an optional allocator collection hook (e.g. Windows `mi_collect`).
+pub fn register_allocator_collect_hook(hook: AllocatorCollectHook) {
+    let _ = ALLOCATOR_COLLECT.set(hook);
+}
+
+/// True when the host binary registered an allocator collection hook.
+pub fn has_allocator_collect_hook() -> bool {
+    ALLOCATOR_COLLECT.get().is_some()
+}
+
+/// Ask the host allocator to gently reclaim freed pages (`force=false` avoids aggressive churn).
+pub fn collect_allocator(force: bool) {
+    if let Some(hook) = ALLOCATOR_COLLECT.get() {
+        hook(force);
+    }
 }
 
 /// Sampling interval configured via `JEIKCODE_PERF_INTERVAL_S` (clamped `5..=300`, default `30`).
