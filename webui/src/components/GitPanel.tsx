@@ -620,7 +620,7 @@ export function GitPanel({
     const hasData = Boolean(storeState.branches || storeState.gitStatus);
     gitStore.scheduleRefresh(cwd, {
       immediate: triggered || !hasData,
-      forceAll: triggered,
+      forceAll: false,
       filterBranch,
     });
   }, [cwd, refreshTrigger, filterBranch]);

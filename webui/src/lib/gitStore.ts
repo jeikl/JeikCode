@@ -297,10 +297,10 @@ class ProjectGitManager {
   ): Promise<void> {
     const key = this.normalizeKey(cwd);
     const now = Date.now();
-    // Multiple GitPanel mounts/subscriptions can schedule the same initial
-    // refresh back-to-back. Coalesce them unless this is an explicit force-all
-    // mutation/remote invalidation.
-    if (!options.forceAll && now - (this.lastScheduledRefresh.get(key) ?? 0) < 5000) {
+    // Multiple GitPanel mounts/subscriptions or rapid agent tool edits can
+    // schedule refreshes back-to-back. Coalesce non-forced refreshes within
+    // a 15s window; explicit user mutations (`forceAll: true`) still run.
+    if (!options.forceAll && now - (this.lastScheduledRefresh.get(key) ?? 0) < 15000) {
       return Promise.resolve();
     }
     this.lastScheduledRefresh.set(key, now);
@@ -440,8 +440,9 @@ class ProjectGitManager {
           ctrlAfter.running = false;
           if (ctrlAfter.needsFollowup) {
             ctrlAfter.needsFollowup = false;
-            // 排队追踪执行，立即发起
-            this.scheduleRefresh(key, { immediate: true, forceAll: true, reason: 'followup' });
+            // Coalesce followup without forcing a full git graph reload unless
+            // branches/ahead/behind actually moved.
+            this.scheduleRefresh(key, { immediate: false, forceAll: false, debounceMs: 1000, reason: 'followup' });
           }
         }
       }

@@ -9218,7 +9218,9 @@ export function Chat({
   const scheduleGitRefresh = (immediate = false) => {
     if (!isRightPanelVisible || rightPanelTab !== 'git') return;
     gitStore.scheduleRefresh(effectiveWorkingDir, { immediate });
-    setGitRefreshTrigger((n) => n + 1);
+    if (immediate) {
+      setGitRefreshTrigger((n) => n + 1);
+    }
   };
 
   // 终端活跃标签页数量与预览/差异标签页数量（角标与提问历史对齐）
