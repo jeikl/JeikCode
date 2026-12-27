@@ -76,6 +76,21 @@ fn invalidate_context_snapshot_cache(data_dir: &std::path::Path, session_id: &st
     });
 }
 
+/// Evict expired context snapshots and reclaim spare map capacity when idle.
+pub fn sweep_idle_context_snapshot_cache(ttl: Duration) -> usize {
+    let Ok(mut cache) = context_snapshot_cache().try_lock() else {
+        return 0;
+    };
+    let now = Instant::now();
+    let before = cache.len();
+    cache.retain(|_, v| now.duration_since(v.cached_at) < ttl);
+    let evicted = before.saturating_sub(cache.len());
+    if cache.is_empty() && cache.capacity() > 0 {
+        cache.shrink_to_fit();
+    }
+    evicted
+}
+
 static SQLITE_CATALOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[inline]

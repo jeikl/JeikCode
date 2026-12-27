@@ -38,6 +38,22 @@ const DEFAULT_READ_POOL_SIZE: usize = 2;
 static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =
     OnceLock::new();
 
+/// Non-blocking `PRAGMA shrink_memory` across all cached sharded SQLite engines.
+pub fn shrink_memory_shared_engines() {
+    let Some(cache) = SHARED_ENGINES.get() else {
+        return;
+    };
+    let Ok(guard) = cache.try_lock() else {
+        return;
+    };
+    for engine in guard.values() {
+        engine.catalog.try_shrink_memory();
+        for shard in &engine.shards {
+            shard.try_shrink_memory();
+        }
+    }
+}
+
 /// Non-blocking summary of open shared SQLite shard engines, shard/WAL disk sizes,
 /// and live `sqlite3_db_status` reader cache memory.
 pub fn shared_engines_stats() -> serde_json::Value {
@@ -1010,6 +1026,7 @@ enum DbCmd {
     QuickCheck {
         ack: SyncSender<io::Result<()>>,
     },
+    ShrinkMemory,
     Shutdown,
 }
 
@@ -1080,6 +1097,21 @@ impl DbHandle {
             }),
             readers_idle: Condvar::new(),
         })
+    }
+
+    /// Non-blocking idle memory trim for reader connections and writer thread.
+    pub fn try_shrink_memory(&self) {
+        if let Ok(pool) = self.readers.try_lock() {
+            if pool.active == 0 && !pool.closing {
+                for conn in &pool.conns {
+                    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+                    unsafe {
+                        rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
+                    }
+                }
+            }
+        }
+        let _ = self.writer_tx.try_send(DbCmd::ShrinkMemory);
     }
 
     pub fn path(&self) -> &Path {
@@ -1345,6 +1377,14 @@ fn run_writer_actor(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                         }
                     });
                 let _ = ack.send(res);
+            }
+            DbCmd::ShrinkMemory => {
+                if group.is_empty() {
+                    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+                    unsafe {
+                        rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
+                    }
+                }
             }
             DbCmd::Shutdown => {
                 flush_group_tasks(&mut conn, &mut group);

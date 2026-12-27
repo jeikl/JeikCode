@@ -208,6 +208,21 @@ pub fn memory_stats_json() -> serde_json::Value {
     }
 }
 
+/// Reclaim idle session caches and SQLite page-cache memory without blocking callers.
+pub fn sweep_idle_session_caches(snapshot_ttl: std::time::Duration) -> usize {
+    #[cfg(feature = "codeintel")]
+    {
+        let evicted = sqlite_repo::sweep_idle_context_snapshot_cache(snapshot_ttl);
+        sqlite_engine::shrink_memory_shared_engines();
+        evicted
+    }
+    #[cfg(not(feature = "codeintel"))]
+    {
+        let _ = snapshot_ttl;
+        0
+    }
+}
+
 /// The jeikcode config/data root — delegates to the crate-shared
 /// [`crate::paths::config_dir`] (one home for the rule + its documented `sudo`
 /// divergence from production).

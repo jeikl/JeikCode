@@ -19,15 +19,45 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const MODELS_DEV_URL: &str = "https://models.dev/experimental/v2.0/api.json?type=chat";
 const MODELS_DEV_V1_URL: &str = "https://models.dev/api.json";
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const PARSED_CACHE_IDLE_TTL: Duration = Duration::from_secs(3 * 60);
+const LOOKUP_MEMO_MAX_ENTRIES: usize = 256;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 static REFRESHING: AtomicBool = AtomicBool::new(false);
-static PARSED_CACHE: OnceLock<Mutex<Option<Arc<ParsedCache>>>> = OnceLock::new();
+static PARSED_CACHE: OnceLock<Mutex<Option<ParsedCacheEntry>>> = OnceLock::new();
+static LOOKUP_MEMO: OnceLock<Mutex<LookupMemo>> = OnceLock::new();
+
+struct ParsedCacheEntry {
+    cache: Arc<ParsedCache>,
+    last_access: Instant,
+}
+
+#[derive(Default)]
+struct LookupMemo {
+    stamp: Option<(Option<SystemTime>, u64)>,
+    pricing: HashMap<(String, String, String), Option<CatalogPricing>>,
+    capabilities:
+        HashMap<(String, String, String), (Option<CatalogCapabilities>, Option<Vec<String>>)>,
+}
+
+impl LookupMemo {
+    fn sync_stamp(&mut self, stamp: (Option<SystemTime>, u64)) {
+        if self.stamp != Some(stamp) {
+            self.stamp = Some(stamp);
+            self.pricing.clear();
+            self.capabilities.clear();
+        }
+    }
+}
+
+fn lookup_memo() -> &'static Mutex<LookupMemo> {
+    LOOKUP_MEMO.get_or_init(|| Mutex::new(LookupMemo::default()))
+}
 
 struct RefreshGuard;
 
@@ -548,13 +578,34 @@ pub fn spawn_models_dev_catalog_refresh() {
     });
 }
 
+/// 闲置超过 `ttl` 时卸载完整 `models-dev.json` 解析树（`PARSED_CACHE`），
+/// 同时保留体积仅数 KB 的已查模型小缓存 `LOOKUP_MEMO`，避免常用模型重复读盘。
+pub fn sweep_idle_models_dev_cache(ttl: Duration) -> bool {
+    let Some(cell) = PARSED_CACHE.get() else {
+        return false;
+    };
+    let Ok(mut guard) = cell.try_lock() else {
+        return false;
+    };
+    let should_evict = guard
+        .as_ref()
+        .is_some_and(|entry| entry.last_access.elapsed() >= ttl);
+    if should_evict {
+        *guard = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Non-blocking summary of cached `models.dev` catalog memory state for `JEIKCODE_PERF_TRACE`.
 pub fn models_dev_cache_stats_json() -> serde_json::Value {
     let parsed_summary = PARSED_CACHE
         .get()
         .and_then(|m| m.try_lock().ok())
         .and_then(|g| {
-            g.as_ref().map(|c| {
+            g.as_ref().map(|entry| {
+                let c = &entry.cache;
                 serde_json::json!({
                     "loaded": true,
                     "file_bytes": c.len,
@@ -565,21 +616,59 @@ pub fn models_dev_cache_stats_json() -> serde_json::Value {
             })
         })
         .unwrap_or_else(|| serde_json::json!({ "loaded": false }));
+    let (memo_pricing, memo_caps) = LOOKUP_MEMO
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .map(|g| (g.pricing.len(), g.capabilities.len()))
+        .unwrap_or((0, 0));
     let bundled_loaded = BUNDLED_CACHE.get().is_some();
     serde_json::json!({
         "disk_cache": parsed_summary,
         "bundled_loaded": bundled_loaded,
+        "memo_pricing_entries": memo_pricing,
+        "memo_cap_entries": memo_caps,
+        "ttl_secs": PARSED_CACHE_IDLE_TTL.as_secs(),
     })
 }
 
-/// Resolve a price from the current disk cache, falling back to the bundled
-/// snapshot. A custom proxy URL never inherits an official provider's price.
+fn current_disk_stamp() -> Option<(Option<SystemTime>, u64)> {
+    let path = cache_path();
+    let md = fs::metadata(&path).ok()?;
+    Some((md.modified().ok(), md.len()))
+}
+
+/// Resolve a price from the tiny per-model memo or disk cache, falling back to
+/// the bundled snapshot. A custom proxy URL never inherits an official provider's price.
 pub fn resolve_models_dev_pricing(
     provider_id: &str,
     base_url: &str,
     model_id: &str,
 ) -> Option<CatalogPricing> {
-    with_parsed_cache(|cache| resolve_from_catalog(&cache.catalog, provider_id, base_url, model_id))
+    let key = (
+        provider_id.to_string(),
+        base_url.to_string(),
+        model_id.to_string(),
+    );
+    let stamp = current_disk_stamp().unwrap_or((None, 0));
+    if let Ok(mut memo) = lookup_memo().lock() {
+        memo.sync_stamp(stamp);
+        if let Some(hit) = memo.pricing.get(&key) {
+            return *hit;
+        }
+    }
+    let resolved = with_parsed_cache(|cache| {
+        resolve_from_catalog(&cache.catalog, provider_id, base_url, model_id)
+    });
+    if let Ok(mut memo) = lookup_memo().lock() {
+        memo.sync_stamp(stamp);
+        if memo.pricing.len() >= LOOKUP_MEMO_MAX_ENTRIES {
+            if let Some(oldest) = memo.pricing.keys().next().cloned() {
+                memo.pricing.remove(&oldest);
+            }
+        }
+        memo.pricing.insert(key, resolved);
+    }
+    resolved
 }
 
 fn with_parsed_cache<T>(read: impl FnOnce(&ParsedCache) -> T) -> T {
@@ -613,9 +702,10 @@ fn read_cached_catalog() -> Option<Arc<ParsedCache>> {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = parsed.as_ref() {
-        if cached.modified == modified && cached.len == len {
-            return Some(cached.clone());
+    if let Some(entry) = parsed.as_mut() {
+        if entry.cache.modified == modified && entry.cache.len == len {
+            entry.last_access = Instant::now();
+            return Some(entry.cache.clone());
         }
     }
     #[cfg(feature = "session")]
@@ -631,7 +721,10 @@ fn read_cached_catalog() -> Option<Arc<ParsedCache>> {
         capabilities: OnceLock::new(),
     });
     let result = Arc::clone(&cache);
-    *parsed = Some(cache);
+    *parsed = Some(ParsedCacheEntry {
+        cache,
+        last_access: Instant::now(),
+    });
     Some(result)
 }
 
@@ -725,15 +818,50 @@ pub fn resolve_model_capabilities_for_provider(
     model_id: &str,
     vendor: Option<&UpstreamModel>,
 ) -> ModelCapabilities {
-    with_parsed_cache(|cache| {
-        let index = cache
-            .capabilities
-            .get_or_init(|| CapabilityIndex::build(&cache.catalog));
-        let exact = exact_model(&cache.catalog, provider_id, base_url, model_id);
-        resolve_with_index(index, model_id, vendor, exact)
-    })
+    let key = (
+        provider_id.to_string(),
+        base_url.to_string(),
+        model_id.to_string(),
+    );
+    let stamp = current_disk_stamp().unwrap_or((None, 0));
+    let cached = lookup_memo().lock().ok().and_then(|mut memo| {
+        memo.sync_stamp(stamp);
+        memo.capabilities.get(&key).cloned()
+    });
+    let (metadata, family_levels) = match cached {
+        Some(pair) => pair,
+        None => {
+            let pair = with_parsed_cache(|cache| {
+                let index = cache
+                    .capabilities
+                    .get_or_init(|| CapabilityIndex::build(&cache.catalog));
+                let exact = exact_model(&cache.catalog, provider_id, base_url, model_id)
+                    .map(CatalogCapabilities::from_metadata);
+                let metadata = exact.or_else(|| index.lookup(model_id).cloned());
+                let family_levels = index.family_levels(model_id).map(|l| l.to_vec());
+                (metadata, family_levels)
+            });
+            if let Ok(mut memo) = lookup_memo().lock() {
+                memo.sync_stamp(stamp);
+                if memo.capabilities.len() >= LOOKUP_MEMO_MAX_ENTRIES {
+                    if let Some(oldest) = memo.capabilities.keys().next().cloned() {
+                        memo.capabilities.remove(&oldest);
+                    }
+                }
+                memo.capabilities.insert(key, pair.clone());
+            }
+            pair
+        }
+    };
+    resolve_with_cached_metadata(
+        metadata.as_ref(),
+        family_levels.as_deref(),
+        model_id,
+        vendor,
+    )
 }
 
+#[cfg(test)]
 fn resolve_with_index(
     index: &CapabilityIndex,
     model_id: &str,
@@ -741,8 +869,16 @@ fn resolve_with_index(
     exact: Option<&ModelMetadata>,
 ) -> ModelCapabilities {
     let exact = exact.map(CatalogCapabilities::from_metadata);
-    let catalog = index.lookup(model_id);
-    let metadata = exact.as_ref().or(catalog);
+    let metadata = exact.as_ref().or_else(|| index.lookup(model_id));
+    resolve_with_cached_metadata(metadata, index.family_levels(model_id), model_id, vendor)
+}
+
+fn resolve_with_cached_metadata(
+    metadata: Option<&CatalogCapabilities>,
+    family_levels: Option<&[String]>,
+    model_id: &str,
+    vendor: Option<&UpstreamModel>,
+) -> ModelCapabilities {
     let mut result = ModelCapabilities::default();
 
     if let Some(context) = vendor
@@ -809,7 +945,7 @@ fn resolve_with_index(
     } else if let Some(levels) = metadata.and_then(|model| model.reasoning_levels.as_ref()) {
         result.reasoning_levels = Some(levels.clone());
         result.reasoning_levels_source = CapabilitySource::ModelsDev;
-    } else if let Some(levels) = index.family_levels(model_id) {
+    } else if let Some(levels) = family_levels {
         result.reasoning_levels = Some(levels.to_vec());
         result.reasoning_levels_source = CapabilitySource::NameInference;
     }

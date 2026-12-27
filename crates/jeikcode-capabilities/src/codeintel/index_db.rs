@@ -21,6 +21,24 @@ pub fn disk_cache_path_db(root: &Path) -> PathBuf {
 
 static SHARED_DBS: OnceLock<Mutex<HashMap<PathBuf, Arc<IndexDb>>>> = OnceLock::new();
 
+/// Release idle SQLite page-cache memory on all currently open shared index handles.
+pub(crate) fn shrink_memory_shared_dbs() {
+    let Some(map) = SHARED_DBS.get() else {
+        return;
+    };
+    let Ok(guard) = map.try_lock() else {
+        return;
+    };
+    for db in guard.values() {
+        if let Ok(conn) = db.conn.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            unsafe {
+                rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
+            }
+        }
+    }
+}
+
 /// Non-blocking occupancy summary of open code-graph SQLite index handles.
 pub(crate) fn shared_dbs_stats() -> serde_json::Value {
     let Some(map) = SHARED_DBS.get() else {

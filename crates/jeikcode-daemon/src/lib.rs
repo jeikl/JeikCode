@@ -13766,6 +13766,7 @@ struct DisplayLogCacheEntry {
     rev: jeikcode_capabilities::session::DisplayRevision,
     mem_bytes: u64,
     last_access_seq: u64,
+    last_access: std::time::Instant,
     meta: jeikcode_capabilities::session::DisplayMeta,
     records: Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
 }
@@ -13799,6 +13800,7 @@ impl DisplayLogCache {
             return None;
         }
         entry.last_access_seq = next_display_cache_access_seq();
+        entry.last_access = std::time::Instant::now();
         let meta = entry.meta.clone();
         let records = entry.records.clone();
         self.order.retain(|item| item != key);
@@ -13812,6 +13814,7 @@ impl DisplayLogCache {
         }
         if entry.last_access_seq == 0 {
             entry.last_access_seq = next_display_cache_access_seq();
+            entry.last_access = std::time::Instant::now();
         }
         let key = entry.key.clone();
         let bytes = entry.mem_bytes;
@@ -13862,6 +13865,33 @@ impl DisplayLogCache {
     fn oldest_access_seq(&self) -> Option<u64> {
         let oldest = self.order.front()?;
         self.entries.get(oldest).map(|e| e.last_access_seq)
+    }
+
+    fn sweep_idle(&mut self, ttl: std::time::Duration) -> usize {
+        let now = std::time::Instant::now();
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| now.duration_since(e.last_access) >= ttl)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut evicted = 0usize;
+        for key in expired {
+            if let Some(removed) = self.entries.remove(&key) {
+                let removed_bytes = removed.mem_bytes;
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+                if self.track_global {
+                    sub_global_display_bytes(removed_bytes);
+                }
+                evicted += 1;
+            }
+            self.order.retain(|item| item != &key);
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+        evicted
     }
 
     fn invalidate_session(&mut self, session_id: &str) {
@@ -13921,6 +13951,18 @@ fn display_log_cache_shards() -> &'static Vec<std::sync::Mutex<DisplayLogCache>>
 
 fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCache> {
     &display_log_cache_shards()[display_cache_shard_idx(id)]
+}
+
+const DISPLAY_CACHE_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn sweep_idle_display_cache() -> usize {
+    let mut evicted = 0usize;
+    for shard in display_log_cache_shards() {
+        if let Ok(mut guard) = shard.try_lock() {
+            evicted += guard.sweep_idle(DISPLAY_CACHE_IDLE_TTL);
+        }
+    }
+    evicted
 }
 
 /// Evict globally oldest entries across all shards after releasing the inserting shard lock
@@ -14051,6 +14093,7 @@ fn read_display_with_cache(
             rev,
             mem_bytes,
             last_access_seq: next_display_cache_access_seq(),
+            last_access: std::time::Instant::now(),
             meta: meta.clone(),
             records: records.clone(),
         });
@@ -34961,16 +35004,32 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                let evicted = sweep_idle_display_transcript_cache();
+                let idle_no_active = active_chats
+                    .shards
+                    .active_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0;
+                let evicted_dtc = sweep_idle_display_transcript_cache();
+                let evicted_dc = if idle_no_active {
+                    sweep_idle_display_cache()
+                } else {
+                    0
+                };
+                if evicted_dc > 0 {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                        "display_cache_evict",
+                    );
+                }
+                let models_evicted = jeikcode_capabilities::provider::sweep_idle_models_dev_cache(
+                    std::time::Duration::from_secs(3 * 60),
+                );
+                if models_evicted {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                        "models_dev_evict",
+                    );
+                }
                 // 已停用 3 分钟一档（仅卸派生索引会造成日常频繁多等 ~2.2s 重建）；
                 // 保留 10 分钟二档统一卸载图谱、units、派生索引与探索结果缓存。
-                // let (ci_tier1, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
-                //     std::time::Duration::from_secs(3 * 60),
-                //     std::time::Duration::from_secs(10 * 60),
-                // );
-                // if ci_tier1 {
-                //     jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier1_evict");
-                // }
                 let (_, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
                     std::time::Duration::from_secs(10 * 60),
                     std::time::Duration::from_secs(10 * 60),
@@ -34978,16 +35037,19 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                 if ci_tier2 {
                     jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier2_evict");
                 }
+                let mut sqlite_trimmed = false;
+                if idle_no_active {
+                    let _ = jeikcode_capabilities::session::sweep_idle_session_caches(
+                        std::time::Duration::from_secs(10 * 60),
+                    );
+                    jeikcode_capabilities::codeintel::shrink_idle_codeintel_db();
+                    sqlite_trimmed = true;
+                }
                 if has_collect_hook
-                    && (ci_tier2
-                        || active_chats
-                            .shards
-                            .active_count
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            == 0)
+                    && (ci_tier2 || models_evicted || evicted_dc > 0 || idle_no_active)
                 {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = evicted;
+                        let _ = (evicted_dtc, sqlite_trimmed);
                         jeikcode_capabilities::session::perf_trace::record_phase_mem(
                             "mi_collect_before",
                         );
@@ -43367,6 +43429,7 @@ mod v4_coverage_tests {
                 rev,
                 mem_bytes: 0,
                 last_access_seq: 0,
+                last_access: std::time::Instant::now(),
                 meta: Default::default(),
                 records: std::sync::Arc::new(Vec::new()),
             });

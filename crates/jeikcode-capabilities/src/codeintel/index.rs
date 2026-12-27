@@ -3674,6 +3674,7 @@ impl Default for CodeIndex {
 struct SymbolMemBreakdown {
     name_sig_doc_bytes: u64,
     path_bytes: u64,
+    seen_path_ptrs: HashSet<usize>,
     inline_comments_bytes: u64,
     comments_bytes: u64,
     comments_count: usize,
@@ -3691,9 +3692,13 @@ impl SymbolMemBreakdown {
             .saturating_add(sym.name.len() as u64)
             .saturating_add(sym.signature.as_ref().map_or(0, |s| s.len()) as u64)
             .saturating_add(sym.docstring.as_ref().map_or(0, |s| s.len()) as u64);
-        self.path_bytes = self
-            .path_bytes
-            .saturating_add(sym.file.as_os_str().len() as u64);
+        // `sym.file` 为按文件驻留的 `Arc<Path>`，按数据指针去重统计真实堆占用。
+        let ptr = Arc::as_ptr(&sym.file) as *const u8 as usize;
+        if self.seen_path_ptrs.insert(ptr) {
+            self.path_bytes = self
+                .path_bytes
+                .saturating_add(sym.file.as_os_str().len() as u64);
+        }
         for s in sym.inline_comments.iter() {
             self.inline_comments_bytes = self.inline_comments_bytes.saturating_add(s.len() as u64);
         }
@@ -4130,6 +4135,14 @@ impl CodeIndex {
     /// Mark that an edit occurred on `path`, recording the debounce timestamp.
     pub fn notify_file_changed(&self, path: &Path) {
         let _ = self.update_single_file(path, None);
+    }
+
+    /// 仅失效短时全仓 `restat` 冷却时间戳，不在编辑期解析 AST、克隆图谱或唤醒休眠索引。
+    pub(crate) fn invalidate_warm_restat(&self) {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            guard.last_full_restat_ok = None;
+            guard.fast_patch_pending = false;
+        }
     }
 
     /// Cached graph lookup with no progress callbacks (tests / internal).

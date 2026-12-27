@@ -126,10 +126,18 @@ pub fn memory_stats_json() -> serde_json::Value {
 }
 
 /// Notify the global shared code index that a file was modified/created/deleted.
-/// Triggers a fast 1-3ms in-memory incremental patch.
-pub fn notify_code_index_file_changed(path: &Path, content: Option<&str>) {
-    let index = shared_code_index();
-    let _ = index.update_single_file(path, content);
+/// Pure lazy mode: never initializes `CodeIndex`, never parses ASTs, never clones
+/// the graph, and never wakes a slept index. If already initialized, only clears
+/// the short warm full-restat cooldown so the next `code_explore` sees the edit.
+pub fn notify_code_index_file_changed(_path: &Path, _content: Option<&str>) {
+    if let Some(index) = peek_shared_code_index() {
+        index.invalidate_warm_restat();
+    }
+}
+
+/// Ask open code-graph SQLite handles to release idle page-cache memory.
+pub fn shrink_idle_codeintel_db() {
+    index_db::shrink_memory_shared_dbs();
 }
 
 /// Asynchronously prewarms the shared code index for `root` on a detached background thread.

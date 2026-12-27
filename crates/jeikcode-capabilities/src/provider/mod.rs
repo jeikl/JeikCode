@@ -140,8 +140,8 @@ pub use openai_compat::{
 pub use pricing_catalog::{
     ensure_models_dev_catalog, is_recommended_model_endpoint, models_dev_cache_stats_json,
     recommended_model_route, resolve_model_capabilities, resolve_model_capabilities_for_provider,
-    resolve_models_dev_pricing, spawn_models_dev_catalog_refresh, CapabilitySource, CatalogPricing,
-    ModelCapabilities,
+    resolve_models_dev_pricing, spawn_models_dev_catalog_refresh, sweep_idle_models_dev_cache,
+    CapabilitySource, CatalogPricing, ModelCapabilities,
 };
 pub use reasoning::{ReasoningPolicy, REASONING_PLACEHOLDER};
 pub use responses::{ResponsesConfig, ResponsesProvider};
