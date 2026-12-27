@@ -44,7 +44,10 @@ mod compat_api;
 mod fs_upload;
 pub mod git_adapter;
 mod perf_os;
-pub use perf_os::{register_allocator_collect_hook, register_allocator_stats_probe};
+pub use perf_os::{
+    register_allocator_collect_hook, register_allocator_commit_probe,
+    register_allocator_stats_probe,
+};
 mod git_intent;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
@@ -34784,6 +34787,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     }
 
     if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        jeikcode_capabilities::session::perf_trace::register_phase_mem_probe(
+            perf_os::phase_mem_sample,
+        );
+        jeikcode_capabilities::session::perf_trace::record_phase_mem("server_start");
         let log_path = NativeSessionManager::sessions_root()
             .parent()
             .map(|h| h.join("data").join("perf-trace.jsonl"));

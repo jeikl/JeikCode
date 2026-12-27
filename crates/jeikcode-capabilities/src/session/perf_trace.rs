@@ -10,10 +10,25 @@ use std::time::Instant;
 
 const MAX_SLOW_EVENTS: usize = 64;
 const MAX_HTTP_OPS: usize = 128;
+const MAX_PHASE_MARKS: usize = 64;
 const SLOW_READ_MS: f64 = 20.0;
 const SLOW_READ_BYTES: u64 = 2 * 1024 * 1024;
 const SLOW_HTTP_MS: f64 = 100.0;
 const SLOW_HTTP_BYTES: u64 = 512 * 1024;
+
+type PhaseMemProbe = fn() -> (u64, u64);
+
+static PHASE_MEM_PROBE: OnceLock<PhaseMemProbe> = OnceLock::new();
+
+#[derive(Clone)]
+struct PhaseMark {
+    stage: String,
+    rss_bytes: u64,
+    commit_bytes: u64,
+    rss_delta_bytes: i64,
+    commit_delta_bytes: i64,
+    at_uptime_ms: u64,
+}
 
 #[derive(Clone, Default)]
 struct OpStat {
@@ -49,6 +64,9 @@ struct PerfState {
     http_ops: HashMap<String, OpStat>,
     http_errors: u64,
     recent_http: VecDeque<HttpEvent>,
+    phase_marks: VecDeque<PhaseMark>,
+    last_phase_rss: u64,
+    last_phase_commit: u64,
 }
 
 impl PerfState {
@@ -60,8 +78,47 @@ impl PerfState {
             http_ops: HashMap::new(),
             http_errors: 0,
             recent_http: VecDeque::new(),
+            phase_marks: VecDeque::new(),
+            last_phase_rss: 0,
+            last_phase_commit: 0,
         }
     }
+}
+
+/// Register a lightweight `(rss_bytes, commit_bytes)` probe for [`record_phase_mem`].
+pub fn register_phase_mem_probe(probe: PhaseMemProbe) {
+    let _ = PHASE_MEM_PROBE.set(probe);
+}
+
+/// Capture a bounded phase memory mark (no-op unless `JEIKCODE_PERF_TRACE` is set).
+#[inline]
+pub fn record_phase_mem(stage: &str) {
+    if !perf_trace_enabled() {
+        return;
+    }
+    let Some(probe) = PHASE_MEM_PROBE.get() else {
+        return;
+    };
+    let (rss_bytes, commit_bytes) = probe();
+    let Ok(mut guard) = state().lock() else {
+        return;
+    };
+    let rss_delta_bytes = rss_bytes as i64 - guard.last_phase_rss as i64;
+    let commit_delta_bytes = commit_bytes as i64 - guard.last_phase_commit as i64;
+    guard.last_phase_rss = rss_bytes;
+    guard.last_phase_commit = commit_bytes;
+    let at_uptime_ms = guard.started_at.elapsed().as_millis() as u64;
+    if guard.phase_marks.len() >= MAX_PHASE_MARKS {
+        guard.phase_marks.pop_front();
+    }
+    guard.phase_marks.push_back(PhaseMark {
+        stage: stage.to_string(),
+        rss_bytes,
+        commit_bytes,
+        rss_delta_bytes,
+        commit_delta_bytes,
+        at_uptime_ms,
+    });
 }
 
 fn state() -> &'static Mutex<PerfState> {
@@ -271,6 +328,20 @@ pub fn snapshot_json() -> serde_json::Value {
             })
         })
         .collect();
+    let phase_marks_json: Vec<serde_json::Value> = guard
+        .phase_marks
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "stage": m.stage,
+                "rss_bytes": m.rss_bytes,
+                "commit_bytes": m.commit_bytes,
+                "rss_delta_bytes": m.rss_delta_bytes,
+                "commit_delta_bytes": m.commit_delta_bytes,
+                "uptime_ms": m.at_uptime_ms,
+            })
+        })
+        .collect();
     serde_json::json!({
         "enabled": true,
         "uptime_ms": guard.started_at.elapsed().as_millis() as u64,
@@ -280,5 +351,6 @@ pub fn snapshot_json() -> serde_json::Value {
         "http_errors": guard.http_errors,
         "http_ops": http_ops_json,
         "recent_http": recent_http_json,
+        "phase_marks": phase_marks_json,
     })
 }

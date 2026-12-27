@@ -10,7 +10,32 @@ use crate::codeintel::lang::Lang;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator, Tree};
+
+static TS_PARSER_THREADS: AtomicUsize = AtomicUsize::new(0);
+static TS_PARSER_INSTANCES: AtomicUsize = AtomicUsize::new(0);
+
+struct ParserCache {
+    map: HashMap<Lang, Parser>,
+}
+
+impl Drop for ParserCache {
+    fn drop(&mut self) {
+        if !self.map.is_empty() {
+            TS_PARSER_INSTANCES.fetch_sub(self.map.len(), Ordering::Relaxed);
+            TS_PARSER_THREADS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Live counts of `(threads_with_parsers, parser_instances)` across active threads.
+pub(crate) fn ts_parser_stats() -> (usize, usize) {
+    (
+        TS_PARSER_THREADS.load(Ordering::Relaxed),
+        TS_PARSER_INSTANCES.load(Ordering::Relaxed),
+    )
+}
 
 /// Per-signature display cap in a skeleton — mirrors `read_file`'s line cap so the
 /// skeleton never shows MORE of a (pathologically long, minified) line than a full read.
@@ -33,7 +58,7 @@ pub struct Symbol {
 thread_local! {
     static SYM_QUERIES: RefCell<HashMap<Lang, Query>> = RefCell::new(HashMap::new());
     static CALL_QUERIES: RefCell<HashMap<Lang, Query>> = RefCell::new(HashMap::new());
-    static TS_PARSERS: RefCell<HashMap<Lang, Parser>> = RefCell::new(HashMap::new());
+    static TS_PARSERS: RefCell<ParserCache> = RefCell::new(ParserCache { map: HashMap::new() });
 }
 
 /// Parse `source` once. Shared by symbol outline and call extraction.
@@ -41,14 +66,18 @@ thread_local! {
 pub(crate) fn parse_source(source: &str, lang: Lang) -> Option<Tree> {
     let grammar = lang.grammar()?;
     TS_PARSERS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let parser = match map.get_mut(&lang) {
+        let mut cache = cell.borrow_mut();
+        let parser = match cache.map.get_mut(&lang) {
             Some(p) => p,
             None => {
                 let mut p = Parser::new();
                 p.set_language(&grammar).ok()?;
-                map.insert(lang, p);
-                map.get_mut(&lang)?
+                if cache.map.is_empty() {
+                    TS_PARSER_THREADS.fetch_add(1, Ordering::Relaxed);
+                }
+                TS_PARSER_INSTANCES.fetch_add(1, Ordering::Relaxed);
+                cache.map.insert(lang, p);
+                cache.map.get_mut(&lang)?
             }
         };
         parser.parse(source, None)

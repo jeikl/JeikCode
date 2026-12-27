@@ -38,6 +38,47 @@ fn mimalloc_collect(force: bool) {
 }
 
 #[cfg(target_os = "windows")]
+fn mimalloc_commit_bytes() -> u64 {
+    extern "C" {
+        fn mi_process_info(
+            elapsed_msecs: *mut usize,
+            user_msecs: *mut usize,
+            system_msecs: *mut usize,
+            current_rss: *mut usize,
+            peak_rss: *mut usize,
+            current_commit: *mut usize,
+            peak_commit: *mut usize,
+            page_faults: *mut usize,
+        );
+    }
+    let (
+        mut elapsed,
+        mut user,
+        mut sys,
+        mut rss,
+        mut peak_rss,
+        mut commit,
+        mut peak_commit,
+        mut faults,
+    ) = (
+        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+    );
+    unsafe {
+        mi_process_info(
+            &mut elapsed,
+            &mut user,
+            &mut sys,
+            &mut rss,
+            &mut peak_rss,
+            &mut commit,
+            &mut peak_commit,
+            &mut faults,
+        );
+    }
+    commit as u64
+}
+
+#[cfg(target_os = "windows")]
 fn mimalloc_stats_json() -> serde_json::Value {
     type MiOutputFun =
         Option<unsafe extern "C" fn(msg: *const core::ffi::c_char, arg: *mut core::ffi::c_void)>;
@@ -1852,6 +1893,7 @@ fn main() {
     {
         configure_mimalloc_defaults();
         jeikcode_daemon::register_allocator_collect_hook(mimalloc_collect);
+        jeikcode_daemon::register_allocator_commit_probe(mimalloc_commit_bytes);
         jeikcode_daemon::register_allocator_stats_probe(mimalloc_stats_json);
     }
 

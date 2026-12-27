@@ -1853,10 +1853,12 @@ fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimin
         return (None, timings);
     };
     timings.open_ms = duration_ms_u64(t_open.elapsed());
+    crate::session::perf_trace::record_phase_mem("ci_disk_open");
 
     let t_units = Instant::now();
     let units = db.load_units();
     timings.units_ms = duration_ms_u64(t_units.elapsed());
+    crate::session::perf_trace::record_phase_mem("ci_load_units");
     if units.is_empty() {
         return (None, timings);
     }
@@ -1864,6 +1866,7 @@ fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimin
     let t_graph = Instant::now();
     let graph = db.load_graph().unwrap_or_else(CodeGraph::new);
     timings.graph_ms = duration_ms_u64(t_graph.elapsed());
+    crate::session::perf_trace::record_phase_mem("ci_load_graph");
 
     let t_fp = Instant::now();
     let walk_fp = db.get_walk_fp().unwrap_or(0);
@@ -3792,6 +3795,7 @@ impl CodeIndex {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("");
+        let (ts_threads, ts_instances) = super::symbols::ts_parser_stats();
         serde_json::json!({
             "initialized": true,
             "root_name": root_name,
@@ -3809,6 +3813,10 @@ impl CodeIndex {
             "concept_vectors_bytes": (concept_floats * 4) as u64,
             "candidate_index": state.candidate_index.as_ref().map(|c| c.memory_stats_json()),
             "candidate_pending_count": state.candidate_pending.len(),
+            "ts_parsers": {
+                "threads": ts_threads,
+                "instances": ts_instances,
+            },
         })
     }
 
@@ -4090,9 +4098,12 @@ impl CodeIndex {
         let reset_guard = ResetBuildingCandidates(self);
 
         // Build outside the lock; a stale build is discarded below.
+        crate::session::perf_trace::record_phase_mem("ci_cand_start");
         let started = Instant::now();
         let mut raw_candidates = super::retrieval::CandidateIndex::build(&graph);
+        crate::session::perf_trace::record_phase_mem("ci_cand_built");
         raw_candidates.shrink_to_fit();
+        crate::session::perf_trace::record_phase_mem("ci_cand_shrink");
         let built = Arc::new(raw_candidates);
         let build_ms = started.elapsed().as_secs_f64() * 1000.0;
         crate::session::perf_trace::record_op(
@@ -4194,6 +4205,7 @@ impl CodeIndex {
         let reset_guard = ResetBuildingIdf(self);
 
         // 释放互斥锁后再执行 SQLite 读取与并行构建，避免阻塞同工作区并行读取并保证单飞不重复建多份。
+        crate::session::perf_trace::record_phase_mem("ci_idf_start");
         let built_stats = Arc::new(match load_idf_stats_sqlite(&root) {
             Some(loaded) if loaded.total_symbols as usize == g.node_count() => loaded,
             _ => {
@@ -4209,6 +4221,7 @@ impl CodeIndex {
                 built
             }
         });
+        crate::session::perf_trace::record_phase_mem("ci_idf_done");
 
         let mut guard = self.inner.lock().unwrap();
         guard.building_idf = false;
@@ -4513,6 +4526,7 @@ impl CodeIndex {
                         persist_units_incremental(&root, &[], &purged_ext);
                     }
                     disk_graph.shrink_to_fit();
+                    crate::session::perf_trace::record_phase_mem("ci_graph_shrink");
                     crate::session::perf_trace::record_op(
                         "codeindex_load_disk",
                         None,
@@ -4569,6 +4583,7 @@ impl CodeIndex {
                                 u.calls.clear();
                                 u.calls.shrink_to_fit();
                             }
+                            crate::session::perf_trace::record_phase_mem("ci_units_clear");
                             Arc::new(disk_graph)
                         } else {
                             on_progress(&format!(
@@ -4608,6 +4623,7 @@ impl CodeIndex {
                             guard.building = false;
                             self.cv.notify_all();
                             drop(guard);
+                            crate::session::perf_trace::record_phase_mem("ci_cold_done");
                             diag.maybe_log_slow_hit(&root, "hit_cold_slow", n_files, elapsed);
                             return g;
                         }

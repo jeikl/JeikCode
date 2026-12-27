@@ -2596,11 +2596,21 @@ impl SessionManager {
                 Err(SessionStoreError::NotFound { .. }) => return Ok(None),
                 Err(error) => return Err(error),
             };
+        let trace_phase = bytes.len() > 2 * 1024 * 1024;
+        if trace_phase {
+            super::perf_trace::record_phase_mem("disp_read_bytes");
+        }
         let Some(mut records) = Self::parse_display_records_bytes(&meta, &bytes)? else {
             return Ok(None);
         };
+        if trace_phase {
+            super::perf_trace::record_phase_mem("disp_parse_records");
+        }
         for record in &mut records {
             hydrate_record_images(self.root(), record);
+        }
+        if trace_phase {
+            super::perf_trace::record_phase_mem("disp_hydrate_images");
         }
         Ok(Some((meta, records)))
     }

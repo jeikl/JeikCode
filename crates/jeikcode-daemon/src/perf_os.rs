@@ -9,9 +9,11 @@ use std::sync::OnceLock;
 
 type AllocatorStatsProbe = fn() -> serde_json::Value;
 type AllocatorCollectHook = fn(bool);
+type AllocatorCommitProbe = fn() -> u64;
 
 static ALLOCATOR_PROBE: OnceLock<AllocatorStatsProbe> = OnceLock::new();
 static ALLOCATOR_COLLECT: OnceLock<AllocatorCollectHook> = OnceLock::new();
+static ALLOCATOR_COMMIT_PROBE: OnceLock<AllocatorCommitProbe> = OnceLock::new();
 
 static PREV_RSS_BYTES: AtomicU64 = AtomicU64::new(0);
 static PREV_PRIVATE_COMMIT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +48,76 @@ pub fn collect_allocator(force: bool) {
     if let Some(hook) = ALLOCATOR_COLLECT.get() {
         hook(force);
     }
+}
+
+/// Register a lightweight probe returning allocator current committed bytes.
+pub fn register_allocator_commit_probe(probe: AllocatorCommitProbe) {
+    let _ = ALLOCATOR_COMMIT_PROBE.set(probe);
+}
+
+/// Lightweight `(working_set_bytes, commit_bytes)` sample for phase memory marks.
+#[cfg(target_os = "windows")]
+pub fn phase_mem_sample() -> (u64, u64) {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let (ws_bytes, priv_bytes) = unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            pmc.cb,
+        );
+        if ok != 0 {
+            (pmc.WorkingSetSize as u64, pmc.PrivateUsage as u64)
+        } else {
+            (0, 0)
+        }
+    };
+    let commit_bytes = ALLOCATOR_COMMIT_PROBE
+        .get()
+        .map(|f| f())
+        .unwrap_or(priv_bytes);
+    (ws_bytes, commit_bytes)
+}
+
+/// Lightweight `(rss_bytes, commit_bytes)` sample for phase memory marks on Linux.
+#[cfg(target_os = "linux")]
+pub fn phase_mem_sample() -> (u64, u64) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return (0, 0);
+    };
+    let mut rss = 0u64;
+    let mut data = 0u64;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                .saturating_mul(1024);
+        } else if let Some(rest) = line.strip_prefix("VmData:") {
+            data = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                .saturating_mul(1024);
+        }
+    }
+    let commit = ALLOCATOR_COMMIT_PROBE.get().map(|f| f()).unwrap_or(data);
+    (rss, commit)
+}
+
+/// Fallback phase memory sample for platforms without a lightweight kernel counter.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn phase_mem_sample() -> (u64, u64) {
+    (0, ALLOCATOR_COMMIT_PROBE.get().map(|f| f()).unwrap_or(0))
 }
 
 /// Sampling interval configured via `JEIKCODE_PERF_INTERVAL_S` (clamped `5..=300`, default `30`).
