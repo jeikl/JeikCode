@@ -5699,35 +5699,61 @@ fn catalog_signature(sessions_root: &Path) -> u64 {
 fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
     #[cfg(feature = "codeintel")]
     if let Some(data_dir) = super::sqlite_engine::sqlite_data_dir_for_sessions_root(sessions_root) {
-        let mut scan = CatalogScan::default();
         if let Ok(store) = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir) {
-            if let Ok(rows) = store.list_all_catalog_metas() {
-                for (bucket, json) in rows {
-                    if let Ok(meta) = deserialize::<SessionMeta>(json.as_bytes(), "session meta") {
-                        if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
-                            let id = meta.id.clone();
-                            if let Some(entry) = catalog_entry(
-                                bucket,
-                                id,
-                                CatalogAggregate {
-                                    native: Some(meta),
-                                    legacy: None,
-                                },
-                            ) {
-                                scan.entries.push(entry);
+            if let Ok(sig) = store.catalog_signature() {
+                {
+                    let cache = catalog_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(cached) = cache.get(sessions_root) {
+                        if cached.sig == sig {
+                            return (*cached.scan).clone();
+                        }
+                    }
+                }
+                let mut scan = CatalogScan::default();
+                if let Ok(rows) = store.list_all_catalog_metas() {
+                    for (bucket, json) in rows {
+                        if let Ok(meta) =
+                            deserialize::<SessionMeta>(json.as_bytes(), "session meta")
+                        {
+                            if meta.v <= META_VERSION && validate_meta(&meta).is_ok() {
+                                let id = meta.id.clone();
+                                if let Some(entry) = catalog_entry(
+                                    bucket,
+                                    id,
+                                    CatalogAggregate {
+                                        native: Some(meta),
+                                        legacy: None,
+                                    },
+                                ) {
+                                    scan.entries.push(entry);
+                                }
                             }
                         }
                     }
                 }
+                scan.entries.sort_by(|a, b| {
+                    b.updated_at_ms
+                        .cmp(&a.updated_at_ms)
+                        .then_with(|| a.project_bucket.cmp(&b.project_bucket))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                catalog_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        sessions_root.to_path_buf(),
+                        CachedCatalog {
+                            sig,
+                            scan: Arc::new(scan.clone()),
+                            checked_at: std::time::Instant::now(),
+                        },
+                    );
+                return scan;
             }
         }
-        scan.entries.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.project_bucket.cmp(&b.project_bucket))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        return scan;
+        return CatalogScan::default();
     }
     // Production: a very short reuse window absorbs the multi-tab/multi-request
     // burst on session switches without hiding a new session for long. Tests use

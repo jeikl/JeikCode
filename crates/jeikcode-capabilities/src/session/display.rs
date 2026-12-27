@@ -1360,7 +1360,10 @@ impl SessionManager {
         read_display_meta_file(&self.display_meta_path(id)?)
     }
 
-    fn read_display_index(&self, id: &str) -> SessionResult<Option<Vec<DisplayIndexRow>>> {
+    fn read_display_index(
+        &self,
+        id: &str,
+    ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayIndexRow>)>> {
         let Some(meta) = self.read_display_meta(id)? else {
             return Ok(None);
         };
@@ -1395,7 +1398,7 @@ impl SessionManager {
         }) {
             return Ok(None);
         }
-        Ok(Some(rows))
+        Ok(Some((meta, rows)))
     }
 
     /// Return the meta + a complete offset index, lazily upgrading v4 if needed and
@@ -1404,11 +1407,7 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayIndexRow>)>> {
-        if let Some(rows) = self.read_display_index(id)? {
-            let meta = match self.read_display(id)? {
-                Some((meta, _)) => meta,
-                None => return Ok(None),
-            };
+        if let Some((meta, rows)) = self.read_display_index(id)? {
             return Ok(Some((meta, rows)));
         }
         let _ = self.with_display_lock(id, || self.ensure_v5_display_unlocked(id));

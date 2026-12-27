@@ -662,6 +662,9 @@ async function persistEntry(entry: CachedSessionData): Promise<void> {
  * - 页面隐藏/卸载前强制冲刷（flushPendingPersist），绝不丢最后状态。
  */
 const PERSIST_MIN_INTERVAL_MS = 12_000;
+/** Skip periodic background IDB structured-clone writes for giant streaming sessions;
+ *  terminal commits, session switches, hide, and unload still flush them immediately. */
+const LIVE_PERSIST_SKIP_BYTES = 4 * 1024 * 1024;
 const pendingPersist = new Map<string, CachedSessionData>();
 let persistScheduled = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -727,9 +730,12 @@ export async function flushPendingPersist(): Promise<void> {
   }
 }
 
-/** 延后落盘的入口：同 key 覆盖，idle 时批量写。 */
+/** 延后落盘的入口：同 key 覆盖，idle 时批量写；超大流式会话仅在终态/切换/隐藏/卸载时落盘。 */
 function queuePersist(entry: CachedSessionData): void {
   pendingPersist.set(makeKey(entry.projectHash, entry.sessionId), entry);
+  if (entry.phase === 'live' && entrySizeBytes(entry) > LIVE_PERSIST_SKIP_BYTES) {
+    return;
+  }
   scheduleFlush();
 }
 

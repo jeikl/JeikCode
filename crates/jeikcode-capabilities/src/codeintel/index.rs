@@ -1788,13 +1788,6 @@ pub struct DiskCache {
     pub graph: CodeGraph,
 }
 
-fn units_from_disk(units: HashMap<String, FileUnit>) -> HashMap<PathBuf, FileUnit> {
-    units
-        .into_iter()
-        .map(|(p, u)| (normalize_index_path(&PathBuf::from(p)), u))
-        .collect()
-}
-
 /// Migrate legacy empty tombstones created before `parse_failed` existed.
 /// A disk-loaded unit with no nodes/calls for a non-empty, supported code file
 /// may have been produced by a transient read/parse failure; retry it once.
@@ -1838,11 +1831,17 @@ struct DiskLoadTimings {
     walk_fp_ms: u64,
 }
 
-fn load_disk_cache(root: &Path) -> Option<DiskCache> {
+struct LoadedDiskCache {
+    walk_fp: u64,
+    units: HashMap<PathBuf, FileUnit>,
+    graph: CodeGraph,
+}
+
+fn load_disk_cache(root: &Path) -> Option<LoadedDiskCache> {
     load_disk_cache_timed(root).0
 }
 
-fn load_disk_cache_timed(root: &Path) -> (Option<DiskCache>, DiskLoadTimings) {
+fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimings) {
     let mut timings = DiskLoadTimings::default();
     let db_path = super::index_db::disk_cache_path_db(root);
     if !db_path.is_file() {
@@ -1856,14 +1855,10 @@ fn load_disk_cache_timed(root: &Path) -> (Option<DiskCache>, DiskLoadTimings) {
     timings.open_ms = duration_ms_u64(t_open.elapsed());
 
     let t_units = Instant::now();
-    let units_map = db.load_units();
+    let units = db.load_units();
     timings.units_ms = duration_ms_u64(t_units.elapsed());
-    if units_map.is_empty() {
+    if units.is_empty() {
         return (None, timings);
-    }
-    let mut unit_str_map = HashMap::with_capacity(units_map.len());
-    for (p, u) in units_map {
-        unit_str_map.insert(normalize_index_path(&p).to_string_lossy().into_owned(), u);
     }
 
     let t_graph = Instant::now();
@@ -1875,11 +1870,9 @@ fn load_disk_cache_timed(root: &Path) -> (Option<DiskCache>, DiskLoadTimings) {
     timings.walk_fp_ms = duration_ms_u64(t_fp.elapsed());
 
     (
-        Some(DiskCache {
-            version: DISK_CACHE_VERSION,
-            root: root.display().to_string(),
+        Some(LoadedDiskCache {
             walk_fp,
-            units: unit_str_map,
+            units,
             graph,
         }),
         timings,
@@ -3579,6 +3572,9 @@ struct IndexState {
     /// to every candidate set so a new/renamed symbol is never missed without
     /// rebuilding the whole index on each agent edit.
     candidate_pending: HashSet<SymbolId>,
+    /// True while one thread builds `candidate_index` so concurrent queries wait
+    /// instead of building duplicate multi-MB postings indexes in parallel.
+    building_candidates: bool,
     building: bool,
     /// Stats from the most recent refresh (for `jeikcode init` reporting).
     last_stats: Option<RefreshStats>,
@@ -3603,6 +3599,7 @@ impl Default for IndexState {
             concept_vectors: None,
             candidate_index: None,
             candidate_pending: HashSet::new(),
+            building_candidates: false,
             building: false,
             last_stats: None,
             last_update_instant: None,
@@ -4047,19 +4044,42 @@ impl CodeIndex {
         const MIN_CANDIDATE_GRAPH_SYMBOLS: usize = 4_000;
         let root = super::canonical(root);
         let (graph, revision) = {
-            let guard = self.inner.lock().unwrap();
-            if guard.root.as_ref() != Some(&root) {
-                return None;
+            let mut guard = self.inner.lock().unwrap();
+            loop {
+                if guard.root.as_ref() != Some(&root) {
+                    return None;
+                }
+                if let Some(index) = guard.candidate_index.clone() {
+                    return Some(index);
+                }
+                if guard.building_candidates {
+                    guard = self.cv.wait(guard).unwrap();
+                    continue;
+                }
+                let graph = guard.graph.clone()?;
+                if graph.node_count() < MIN_CANDIDATE_GRAPH_SYMBOLS {
+                    return None;
+                }
+                guard.building_candidates = true;
+                break (graph, guard.graph_revision);
             }
-            if let Some(index) = guard.candidate_index.clone() {
-                return Some(index);
-            }
-            let graph = guard.graph.clone()?;
-            if graph.node_count() < MIN_CANDIDATE_GRAPH_SYMBOLS {
-                return None;
-            }
-            (graph, guard.graph_revision)
         };
+
+        // Ensure `building_candidates` is always cleared even if building panics.
+        struct ResetBuildingCandidates<'a>(&'a CodeIndex);
+        impl Drop for ResetBuildingCandidates<'_> {
+            fn drop(&mut self) {
+                let mut guard = match self.0.inner.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if guard.building_candidates {
+                    guard.building_candidates = false;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let reset_guard = ResetBuildingCandidates(self);
 
         // Build outside the lock; a stale build is discarded below.
         let started = Instant::now();
@@ -4081,14 +4101,19 @@ impl CodeIndex {
         );
 
         let mut guard = self.inner.lock().unwrap();
-        if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
-            return None;
-        }
-        if let Some(existing) = guard.candidate_index.clone() {
-            return Some(existing);
-        }
-        guard.candidate_index = Some(built.clone());
-        Some(built)
+        guard.building_candidates = false;
+        let result = if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
+            None
+        } else if let Some(existing) = guard.candidate_index.clone() {
+            Some(existing)
+        } else {
+            guard.candidate_index = Some(built.clone());
+            Some(built)
+        };
+        self.cv.notify_all();
+        drop(guard);
+        std::mem::forget(reset_guard);
+        result
     }
 
     /// Last refresh statistics for `root` (cache hit / reparsed count), if available.
@@ -4441,7 +4466,7 @@ impl CodeIndex {
 
                 if let Some(disk) = disk_opt {
                     let disk_fp = disk.walk_fp;
-                    let mut loaded = units_from_disk(disk.units);
+                    let mut loaded = disk.units;
                     let mut disk_graph = disk.graph;
                     let purged_ext =
                         strip_out_of_root_units(&root, &mut loaded, Some(&mut disk_graph));
@@ -5085,8 +5110,42 @@ impl CodeIndex {
         guard.graph = Some(g.clone());
         if reparsed > 0 || removed > 0 || need_compose {
             guard.graph_revision = guard.graph_revision.wrapping_add(1);
-            guard.candidate_index = None;
-            guard.candidate_pending.clear();
+            // Small incremental patches keep the existing postings index and
+            // fold reparsed symbols into `candidate_pending` (union'd at query
+            // time; deleted IDs are skipped by `graph.nodes.values()`).
+            const MAX_CANDIDATE_PATCH_FILES: usize = 64;
+            const MAX_CANDIDATE_PENDING_SYMBOLS: usize = 2_000;
+            let can_keep_candidates = can_patch
+                && !need_compose
+                && guard.candidate_index.is_some()
+                && reparsed_files.len() <= MAX_CANDIDATE_PATCH_FILES;
+            if can_keep_candidates {
+                let mut added = 0usize;
+                let mut overflow = false;
+                for path in &reparsed_files {
+                    if let Some(unit) = guard.units.get(path) {
+                        added += unit.nodes.len();
+                        if guard.candidate_pending.len() + added > MAX_CANDIDATE_PENDING_SYMBOLS {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+                if overflow {
+                    guard.candidate_index = None;
+                    guard.candidate_pending.clear();
+                } else {
+                    for path in &reparsed_files {
+                        if let Some(unit) = guard.units.get(path) {
+                            let ids: Vec<SymbolId> = unit.nodes.iter().map(|n| n.id).collect();
+                            guard.candidate_pending.extend(ids);
+                        }
+                    }
+                }
+            } else {
+                guard.candidate_index = None;
+                guard.candidate_pending.clear();
+            }
         }
         guard.fast_patch_pending = false;
         if need_compose && !can_patch {

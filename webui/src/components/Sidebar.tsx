@@ -1000,6 +1000,8 @@ export function Sidebar({
   const pendingAutoExpandSessionRef = useRef<{ id: string; projectHash?: string } | null>(null);
   const expandedProjectsRef = useRef(expandedProjects);
   expandedProjectsRef.current = expandedProjects;
+  const projectHashRef = useRef(projectHash);
+  projectHashRef.current = projectHash;
   // 首次恢复用瞬时定位，之后的用户切换才使用平滑滚动，避免刷新时列表来回滚动。
   const initialCenterDoneRef = useRef(false);
   const [query, setQuery] = useState('');
@@ -1194,10 +1196,10 @@ export function Sidebar({
 
   const coldBootAppliedRef = useRef(false);
 
-  // 刷新指定项目或所有展开项目的会话列表缓存（读取 ref，不再因折叠展开改动回调身份导致 4 连全刷）
+  // 刷新指定项目或所有展开项目的会话列表缓存（读取 ref，不再因折叠展开或切项目改动回调身份触发全刷）
   const refreshProjectSessions = useCallback((targetHashes?: string[]) => {
     const hashes = new Set<string>(targetHashes ?? []);
-    if (projectHash) hashes.add(projectHash);
+    if (projectHashRef.current) hashes.add(projectHashRef.current);
     expandedProjectsRef.current.forEach((h) => hashes.add(h));
 
     hashes.forEach((hash) => {
@@ -1207,7 +1209,7 @@ export function Sidebar({
         })
         .catch(() => {});
     });
-  }, [projectHash]);
+  }, []);
 
   const applySidebarView = useCallback((view: SidebarProjects) => {
     const hidden = new Set(view.hidden);

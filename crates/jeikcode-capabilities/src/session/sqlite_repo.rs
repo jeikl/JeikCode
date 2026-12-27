@@ -76,6 +76,13 @@ fn invalidate_context_snapshot_cache(data_dir: &std::path::Path, session_id: &st
     });
 }
 
+static SQLITE_CATALOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn bump_sqlite_catalog_epoch() {
+    SQLITE_CATALOG_EPOCH.fetch_add(1, Ordering::Release);
+}
+
 #[inline]
 fn doc_kind_uses_chunks(doc_kind: &str) -> bool {
     matches!(doc_kind, "display_log" | "transcript")
@@ -434,7 +441,9 @@ impl SqliteSessionStore {
             )
             .map_err(io_err)?;
             Ok(())
-        })
+        })?;
+        bump_sqlite_catalog_epoch();
+        Ok(())
     }
 
     /// Append one item with write-ahead blob storage, fencing `generation` verification,
@@ -616,7 +625,9 @@ impl SqliteSessionStore {
             };
             tx.execute(sql, params![sid, ts, is_err])
                 .map(|_| ())
-                .map_err(io_err)
+                .map_err(io_err)?;
+            bump_sqlite_catalog_epoch();
+            Ok(())
         });
         Ok(seq)
     }
@@ -763,6 +774,7 @@ impl SqliteSessionStore {
             .map_err(io_err)?;
             Ok(())
         })?;
+        bump_sqlite_catalog_epoch();
         Ok(new_gen)
     }
 
@@ -1425,7 +1437,9 @@ impl SqliteSessionStore {
             )
             .map_err(io_err)?;
             Ok(())
-        })
+        })?;
+        bump_sqlite_catalog_epoch();
+        Ok(())
     }
 
     /// Atomically commit `session_heads` + optional `context_snapshots` + optional `presentation`
@@ -1628,6 +1642,47 @@ impl SqliteSessionStore {
         Ok(out)
     }
 
+    pub fn catalog_signature(&self) -> io::Result<u64> {
+        use std::hash::{Hash, Hasher};
+        let row: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) =
+            self.engine.catalog.with_reader(|conn| {
+                conn.query_row(
+                    "SELECT
+                         COUNT(*),
+                         COALESCE(MAX(updated_at_ms), 0),
+                         COALESCE(SUM(updated_at_ms & 2147483647), 0),
+                         COALESCE(SUM(turn_count), 0),
+                         COALESCE(SUM(message_count), 0),
+                         COALESCE(SUM(has_error), 0),
+                         COALESCE(SUM(generation), 0),
+                         COALESCE(SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END), 0),
+                         COALESCE(MAX(deleted_at_ms), 0),
+                         COALESCE(SUM(LENGTH(name) + LENGTH(COALESCE(preferred_model, '')) + LENGTH(COALESCE(approval_mode, '')) + LENGTH(working_dir)), 0)
+                     FROM sessions",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                        ))
+                    },
+                )
+                .map_err(io_err)
+            })?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        SQLITE_CATALOG_EPOCH.load(Ordering::Acquire).hash(&mut h);
+        row.hash(&mut h);
+        Ok(h.finish())
+    }
+
     pub fn list_all_catalog_metas(&self) -> io::Result<Vec<(String, String)>> {
         let rows: Vec<(String, String)> = self.engine.catalog.with_reader(|conn| {
             let mut stmt = conn
@@ -1702,7 +1757,9 @@ impl SqliteSessionStore {
             )
             .map_err(io_err)?;
             Ok(())
-        })
+        })?;
+        bump_sqlite_catalog_epoch();
+        Ok(())
     }
 
     pub fn list_bucket_session_ids(&self, project_bucket: &str) -> io::Result<Vec<String>> {
@@ -2008,6 +2065,7 @@ impl SqliteSessionStore {
             .map_err(io_err)?;
             Ok(())
         })?;
+        bump_sqlite_catalog_epoch();
         self.blobs.release_session_refs(session_id);
         Ok(())
     }
