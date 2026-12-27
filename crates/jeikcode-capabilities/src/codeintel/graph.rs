@@ -195,6 +195,34 @@ impl CodeGraph {
         Self::default()
     }
 
+    /// Release excess HashMap/Vec capacities after bulk construction or deserialization.
+    pub fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+        for v in self.edges_out.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.edges_out.shrink_to_fit();
+        for v in self.edges_in.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.edges_in.shrink_to_fit();
+        for v in self.file_symbols.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.file_symbols.shrink_to_fit();
+        self.file_mtimes.shrink_to_fit();
+        for v in self.by_name.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.by_name.shrink_to_fit();
+        for node in self.nodes.values_mut() {
+            node.inline_comments.shrink_to_fit();
+            node.comments.shrink_to_fit();
+            node.sql_predicates.shrink_to_fit();
+            node.string_literals.shrink_to_fit();
+        }
+    }
+
     /// Deterministic id from (file, name, start_line) — stable across runs.
     pub fn make_id(file: &Path, name: &str, start_line: usize) -> SymbolId {
         let mut h = DefaultHasher::new();

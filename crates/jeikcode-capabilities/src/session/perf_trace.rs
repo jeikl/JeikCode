@@ -85,7 +85,7 @@ pub fn perf_trace_enabled() -> bool {
     })
 }
 
-/// Record one backend read/cache operation (no-op unless `JEIKCODE_PERF_TRACE` is set).
+/// Record one backend read/cache/span operation (no-op unless `JEIKCODE_PERF_TRACE` is set).
 #[inline]
 pub fn record_op(label: &str, session_id: Option<&str>, bytes: u64, elapsed_ms: f64) {
     if !perf_trace_enabled() {

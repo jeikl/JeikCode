@@ -132,6 +132,18 @@ impl Default for IdfStats {
 }
 
 impl IdfStats {
+    /// Non-blocking memory occupancy breakdown for `JEIKCODE_PERF_TRACE`.
+    pub fn memory_stats_json(&self) -> serde_json::Value {
+        let key_bytes: u64 = self.df.keys().map(|k| k.capacity() as u64).sum();
+        let approx_bytes = key_bytes.saturating_add(self.df.capacity() as u64 * 40);
+        serde_json::json!({
+            "df_entries": self.df.len(),
+            "total_symbols": self.total_symbols,
+            "key_bytes": key_bytes,
+            "approx_bytes": approx_bytes,
+        })
+    }
+
     /// Build corpus statistics from the whole workspace graph in parallel.
     pub fn build(graph: &CodeGraph) -> Self {
         let total_symbols = graph.nodes.len() as u32;

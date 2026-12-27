@@ -15,6 +15,7 @@ import { morphMarkdownRoot, stampEnhancedTableSnapshots } from '../lib/markdownM
 import { enhanceMarkdownBidi } from '../lib/markdownBidi';
 import { getPageZoom } from '../lib/pageZoom';
 import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
+import { recordPerfSpan, reportPerfCrash } from '../lib/perfMonitor';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
   isFilePathSnippet,
@@ -249,10 +250,19 @@ export function Markdown({
     const prev = appliedHtmlRef.current;
     appliedHtmlRef.current = next;
     if (prev === null) {
-      root.innerHTML = next;
-      enhanceMarkdownTables(root, tableLabelsRef.current);
-      stampEnhancedTableSnapshots(root);
-      enhanceMarkdownBidi(root);
+      const t0 = performance.now();
+      try {
+        root.innerHTML = next;
+        enhanceMarkdownTables(root, tableLabelsRef.current);
+        stampEnhancedTableSnapshots(root);
+        enhanceMarkdownBidi(root);
+      } catch (err) {
+        reportPerfCrash('markdown_render', err instanceof Error ? err.message : String(err), err instanceof Error ? err.stack || '' : '');
+      }
+      const elapsed = performance.now() - t0;
+      if (elapsed >= 5 || next.length >= 32 * 1024) {
+        recordPerfSpan('markdown_inner_html', elapsed, next.length);
+      }
       return;
     }
     if (prev === next) return;

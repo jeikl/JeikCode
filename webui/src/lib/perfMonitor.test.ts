@@ -16,12 +16,17 @@ test('normalizePerfRouteLabel strips query tokens and collapses IDs', () => {
   assert.equal(normalizePerfRouteLabel('/'), '/');
 });
 
-test('buildPerfSnapshot collects registered cache stats without DOM', () => {
+test('buildPerfSnapshot collects registered cache stats and new fields without DOM', () => {
   const dispose = registerPerfCacheStats('unit_test_cache', () => ({ entries: 3, bytes: 42 }));
   try {
     const snap = buildPerfSnapshot('unit');
     assert.equal(snap.reason, 'unit');
     assert.deepEqual(snap.caches.unit_test_cache, { entries: 3, bytes: 42 });
+    assert.equal(typeof snap.fetch.total_aborted, 'number');
+    assert.equal(Array.isArray(snap.spans), true);
+    assert.equal(Array.isArray(snap.dom.active_animation_names), true);
+    assert.equal(typeof snap.dom.sidebar_nodes, 'number');
+    assert.equal(typeof snap.dom.right_panel_nodes, 'number');
   } finally {
     dispose();
   }

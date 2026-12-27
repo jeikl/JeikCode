@@ -10448,7 +10448,11 @@ fn executable_sha256() -> &'static str {
 
 const PERF_BACKEND_LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const PERF_FRONTEND_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const PERF_CRASH_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const PERF_CLIENT_BODY_MAX_BYTES: usize = 64 * 1024;
+const PERF_RSS_SPIKE_DELTA_BYTES: u64 = 50 * 1024 * 1024;
+static PERF_RSS_PEAK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PERF_LAST_RSS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone)]
 struct PerfRuntimeRefs {
@@ -10479,9 +10483,18 @@ fn process_memory_stats() -> serde_json::Value {
         .process(pid)
         .map(|p| (p.memory(), p.virtual_memory(), p.cpu_usage()))
         .unwrap_or((0, 0, 0.0));
+    let prev_rss = PERF_LAST_RSS_BYTES.swap(rss_bytes, std::sync::atomic::Ordering::Relaxed);
+    let rss_peak = PERF_RSS_PEAK_BYTES
+        .fetch_max(rss_bytes, std::sync::atomic::Ordering::Relaxed)
+        .max(rss_bytes);
+    let rss_spike =
+        prev_rss > 0 && rss_bytes.saturating_sub(prev_rss) >= PERF_RSS_SPIKE_DELTA_BYTES;
     serde_json::json!({
         "pid": pid_u32,
         "rss_bytes": rss_bytes,
+        "rss_peak_bytes": rss_peak,
+        "rss_delta_bytes": rss_bytes as i64 - prev_rss as i64,
+        "rss_spike": rss_spike,
         "virtual_bytes": virtual_bytes,
         "cpu_pct": (cpu_pct as f64 * 100.0).round() / 100.0,
     })
@@ -10772,6 +10785,53 @@ async fn debug_perf_client_handler(body: axum::body::Bytes) -> impl IntoResponse
     {
         if log_path.parent().is_some_and(|p| p.is_dir()) {
             rotate_perf_log_if_large(&log_path, PERF_FRONTEND_LOG_MAX_BYTES);
+            if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .await
+            {
+                use tokio::io::AsyncWriteExt;
+                let _ = f.write_all(line.as_bytes()).await;
+            }
+        }
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
+/// POST /debug/perf/crash — append one frontend crash/anomaly snapshot (404 unless enabled).
+async fn debug_perf_crash_handler(body: axum::body::Bytes) -> impl IntoResponse {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "JEIKCODE_PERF_TRACE is not enabled" })),
+        );
+    }
+    if body.len() > PERF_CLIENT_BODY_MAX_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "payload too large" })),
+        );
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid json" })),
+        );
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "server_ts_ms".into(),
+            serde_json::json!(jeikcode_capabilities::session::now_ms()),
+        );
+    }
+    let line = format!("{val}\n");
+    if let Some(log_path) = NativeSessionManager::sessions_root()
+        .parent()
+        .map(|h| h.join("data").join("perf-crash.jsonl"))
+    {
+        if log_path.parent().is_some_and(|p| p.is_dir()) {
+            rotate_perf_log_if_large(&log_path, PERF_CRASH_LOG_MAX_BYTES);
             if let Ok(mut f) = tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -11143,8 +11203,27 @@ async fn get_projects() -> impl IntoResponse {
 
 /// GET /projects/:hash/sessions - List sessions for a project
 async fn get_project_sessions(Path(hash): Path<String>, headers: HeaderMap) -> impl IntoResponse {
+    let trace_start = jeikcode_capabilities::session::perf_trace::perf_trace_enabled()
+        .then(std::time::Instant::now);
     match run_session_catalog_io(move || list_sessions(&hash)).await {
-        Ok(sessions) => json_response_with_etag(&headers, &sessions),
+        Ok(sessions) => {
+            let count = sessions.len() as u64;
+            let resp = json_response_with_etag(&headers, &sessions);
+            if let Some(start) = trace_start {
+                let label = if resp.status() == StatusCode::NOT_MODIFIED {
+                    "http:project_sessions:304"
+                } else {
+                    "http:project_sessions"
+                };
+                jeikcode_capabilities::session::perf_trace::record_op(
+                    label,
+                    None,
+                    count,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            resp
+        }
         Err(e) => {
             let msg = format!("Failed to list sessions: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
@@ -34705,9 +34784,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let protected = Router::new()
         // Shutdown endpoint (R7.1)
         .route("/shutdown", post(shutdown_handler))
-        // Opt-in perf trace snapshot & frontend sink (return 404 unless JEIKCODE_PERF_TRACE=1)
+        // Opt-in perf trace snapshot & frontend/crash sinks (return 404 unless JEIKCODE_PERF_TRACE=1)
         .route("/debug/perf", get(debug_perf_handler))
         .route("/debug/perf/client", post(debug_perf_client_handler))
+        .route("/debug/perf/crash", post(debug_perf_crash_handler))
         // Session APIs
         .route("/sessions", get(get_all_sessions).post(create_session))
         .route("/sessions/by-working-dir", get(get_sessions_by_working_dir))
@@ -35093,19 +35173,18 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
 
     let active_chats = state.active_chats.clone();
     let router_slot = state.http_router.clone();
-    let app = public
-        .merge(protected)
-        .with_state(state.clone())
-        .layer(axum::middleware::from_fn(activity_tracker_middleware))
-        .layer(axum::middleware::from_fn(add_noindex_header))
-        .layer(axum::Extension(last_activity.clone()))
-        .layer(cors_layer())
-        .layer(compression_layer());
+    let app = public.merge(protected).with_state(state.clone());
     let app = if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
         app.layer(axum::middleware::from_fn(perf_http_middleware))
     } else {
         app
     };
+    let app = app
+        .layer(axum::middleware::from_fn(activity_tracker_middleware))
+        .layer(axum::middleware::from_fn(add_noindex_header))
+        .layer(axum::Extension(last_activity.clone()))
+        .layer(cors_layer())
+        .layer(compression_layer());
     let _ = router_slot.set(app.clone());
 
     // Warm the lightweight update badge cache before the first browser poll.

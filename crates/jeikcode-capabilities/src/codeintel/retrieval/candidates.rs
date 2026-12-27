@@ -41,6 +41,54 @@ pub struct CandidateIndex {
 }
 
 impl CandidateIndex {
+    /// Release spare HashMap/Vec capacity after bulk postings construction.
+    pub fn shrink_to_fit(&mut self) {
+        for v in self.cjk_bigrams.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.cjk_bigrams.shrink_to_fit();
+        for v in self.ascii_terms.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.ascii_terms.shrink_to_fit();
+    }
+
+    /// Non-blocking memory occupancy breakdown for `JEIKCODE_PERF_TRACE`.
+    pub fn memory_stats_json(&self) -> serde_json::Value {
+        let mut cjk_postings = 0usize;
+        let mut cjk_key_bytes = 0u64;
+        let mut cjk_vec_cap = 0usize;
+        for (k, v) in &self.cjk_bigrams {
+            cjk_key_bytes = cjk_key_bytes.saturating_add(k.capacity() as u64);
+            cjk_postings = cjk_postings.saturating_add(v.len());
+            cjk_vec_cap = cjk_vec_cap.saturating_add(v.capacity());
+        }
+        let mut ascii_postings = 0usize;
+        let mut ascii_key_bytes = 0u64;
+        let mut ascii_vec_cap = 0usize;
+        for (k, v) in &self.ascii_terms {
+            ascii_key_bytes = ascii_key_bytes.saturating_add(k.capacity() as u64);
+            ascii_postings = ascii_postings.saturating_add(v.len());
+            ascii_vec_cap = ascii_vec_cap.saturating_add(v.capacity());
+        }
+        let approx_bytes = cjk_key_bytes
+            .saturating_add(ascii_key_bytes)
+            .saturating_add((cjk_vec_cap + ascii_vec_cap) as u64 * 8)
+            .saturating_add(
+                (self.cjk_bigrams.capacity() + self.ascii_terms.capacity()) as u64 * 56,
+            );
+        serde_json::json!({
+            "total_symbols": self.total_symbols,
+            "cjk_keys": self.cjk_bigrams.len(),
+            "cjk_postings": cjk_postings,
+            "cjk_key_bytes": cjk_key_bytes,
+            "ascii_keys": self.ascii_terms.len(),
+            "ascii_postings": ascii_postings,
+            "ascii_key_bytes": ascii_key_bytes,
+            "approx_bytes": approx_bytes,
+        })
+    }
+
     /// 单符号倒排词条插入辅助函数，供顺序构建与分片并行构建复用。
     fn insert_symbol_postings(
         id: SymbolId,

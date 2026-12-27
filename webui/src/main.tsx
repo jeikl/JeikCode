@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { App } from './app';
 import { AuthExpiredDialog } from './components/AuthExpiredDialog';
 import { SettingsProvider } from './settings';
@@ -54,9 +55,11 @@ registerPerfCacheStats('session_cache', getSessionCacheStats);
 autoStartPerfMonitorIfFlagged();
 
 render(
-  <SettingsProvider>
-    <App />
-    <AuthExpiredDialog />
-  </SettingsProvider>,
+  <ErrorBoundary scope="app">
+    <SettingsProvider>
+      <App />
+      <AuthExpiredDialog />
+    </SettingsProvider>
+  </ErrorBoundary>,
   document.getElementById('app')!,
 );

@@ -3621,23 +3621,104 @@ impl Default for CodeIndex {
     }
 }
 
-fn symbol_string_bytes(sym: &SymbolNode) -> u64 {
-    let mut b = (sym.name.len()
-        + sym.signature.as_deref().map_or(0, str::len)
-        + sym.docstring.as_deref().map_or(0, str::len)) as u64;
-    for s in &sym.inline_comments {
-        b = b.saturating_add(s.len() as u64);
-    }
-    for s in &sym.string_literals {
-        b = b.saturating_add(s.len() as u64);
-    }
-    for p in &sym.sql_predicates {
-        b = b.saturating_add(p.raw_clause.len() as u64);
-        for f in &p.target_fields {
-            b = b.saturating_add(f.len() as u64);
+#[derive(Default)]
+struct SymbolMemBreakdown {
+    name_sig_doc_bytes: u64,
+    path_bytes: u64,
+    inline_comments_bytes: u64,
+    comments_bytes: u64,
+    comments_count: usize,
+    string_literals_bytes: u64,
+    string_literals_count: usize,
+    sql_predicates_bytes: u64,
+    sql_predicates_count: usize,
+    vec_cap_bytes: u64,
+}
+
+impl SymbolMemBreakdown {
+    fn add(&mut self, sym: &SymbolNode) {
+        self.name_sig_doc_bytes = self
+            .name_sig_doc_bytes
+            .saturating_add(sym.name.capacity() as u64)
+            .saturating_add(sym.signature.as_ref().map_or(0, String::capacity) as u64)
+            .saturating_add(sym.docstring.as_ref().map_or(0, String::capacity) as u64);
+        self.path_bytes = self
+            .path_bytes
+            .saturating_add(sym.file.as_os_str().len() as u64);
+        for s in &sym.inline_comments {
+            self.inline_comments_bytes = self
+                .inline_comments_bytes
+                .saturating_add(s.capacity() as u64);
         }
+        self.comments_count = self.comments_count.saturating_add(sym.comments.len());
+        for c in &sym.comments {
+            self.comments_bytes = self.comments_bytes.saturating_add(c.text.capacity() as u64);
+            if let super::graph::CommentScope::BranchInline { ref branch_kind } = c.scope {
+                self.comments_bytes = self
+                    .comments_bytes
+                    .saturating_add(branch_kind.capacity() as u64);
+            }
+        }
+        self.string_literals_count = self
+            .string_literals_count
+            .saturating_add(sym.string_literals.len());
+        for s in &sym.string_literals {
+            self.string_literals_bytes = self
+                .string_literals_bytes
+                .saturating_add(s.capacity() as u64);
+        }
+        self.sql_predicates_count = self
+            .sql_predicates_count
+            .saturating_add(sym.sql_predicates.len());
+        for p in &sym.sql_predicates {
+            self.sql_predicates_bytes = self
+                .sql_predicates_bytes
+                .saturating_add(p.raw_clause.capacity() as u64);
+            for f in &p.target_fields {
+                self.sql_predicates_bytes = self
+                    .sql_predicates_bytes
+                    .saturating_add(f.capacity() as u64);
+            }
+        }
+        self.vec_cap_bytes = self
+            .vec_cap_bytes
+            .saturating_add((sym.inline_comments.capacity() * std::mem::size_of::<String>()) as u64)
+            .saturating_add(
+                (sym.comments.capacity() * std::mem::size_of::<super::graph::StructuredComment>())
+                    as u64,
+            )
+            .saturating_add((sym.string_literals.capacity() * std::mem::size_of::<String>()) as u64)
+            .saturating_add(
+                (sym.sql_predicates.capacity() * std::mem::size_of::<super::graph::SqlPredicate>())
+                    as u64,
+            );
     }
-    b
+
+    fn total_bytes(&self) -> u64 {
+        self.name_sig_doc_bytes
+            .saturating_add(self.path_bytes)
+            .saturating_add(self.inline_comments_bytes)
+            .saturating_add(self.comments_bytes)
+            .saturating_add(self.string_literals_bytes)
+            .saturating_add(self.sql_predicates_bytes)
+            .saturating_add(self.vec_cap_bytes)
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "total_bytes": self.total_bytes(),
+            "name_sig_doc_bytes": self.name_sig_doc_bytes,
+            "path_bytes": self.path_bytes,
+            "inline_comments_bytes": self.inline_comments_bytes,
+            "comments_count": self.comments_count,
+            "comments_bytes": self.comments_bytes,
+            "string_literals_count": self.string_literals_count,
+            "string_literals_bytes": self.string_literals_bytes,
+            "sql_predicates_count": self.sql_predicates_count,
+            "sql_predicates_bytes": self.sql_predicates_bytes,
+            "vec_cap_bytes": self.vec_cap_bytes,
+        })
+    }
 }
 
 impl CodeIndex {
@@ -3652,36 +3733,50 @@ impl CodeIndex {
         };
         let mut units_nodes: usize = 0;
         let mut units_calls: usize = 0;
-        let mut units_string_bytes: u64 = 0;
+        let mut units_breakdown = SymbolMemBreakdown::default();
+        let mut units_call_bytes: u64 = 0;
         for (path, unit) in &state.units {
-            units_string_bytes = units_string_bytes.saturating_add(path.as_os_str().len() as u64);
+            units_breakdown.path_bytes = units_breakdown
+                .path_bytes
+                .saturating_add(path.as_os_str().len() as u64);
             units_nodes = units_nodes.saturating_add(unit.nodes.len());
             units_calls = units_calls.saturating_add(unit.calls.len());
             for sym in &unit.nodes {
-                units_string_bytes = units_string_bytes.saturating_add(symbol_string_bytes(sym));
+                units_breakdown.add(sym);
             }
             for call in &unit.calls {
-                units_string_bytes = units_string_bytes
-                    .saturating_add(call.caller_name.len() as u64)
-                    .saturating_add(call.callee_name.len() as u64);
+                units_call_bytes = units_call_bytes
+                    .saturating_add(call.caller_name.capacity() as u64)
+                    .saturating_add(call.callee_name.capacity() as u64);
             }
         }
         let graph_stats = if let Some(ref g) = state.graph {
             let edges_out: usize = g.edges_out.values().map(Vec::len).sum();
+            let edges_out_cap: usize = g.edges_out.values().map(Vec::capacity).sum();
             let edges_in: usize = g.edges_in.values().map(Vec::len).sum();
-            let node_str_bytes: u64 = g
-                .nodes
-                .values()
-                .map(|n| symbol_string_bytes(n).saturating_add(n.file.as_os_str().len() as u64))
-                .sum();
+            let edges_in_cap: usize = g.edges_in.values().map(Vec::capacity).sum();
+            let mut node_breakdown = SymbolMemBreakdown::default();
+            for n in g.nodes.values() {
+                node_breakdown.add(n);
+            }
+            let by_name_key_bytes: u64 = g.by_name.keys().map(|k| k.capacity() as u64).sum();
+            let struct_bytes = (g.nodes.capacity()
+                * (std::mem::size_of::<SymbolId>() + std::mem::size_of::<SymbolNode>() + 16))
+                as u64
+                + ((edges_out_cap + edges_in_cap) * std::mem::size_of::<Edge>()) as u64
+                + by_name_key_bytes;
             serde_json::json!({
                 "present": true,
                 "nodes": g.nodes.len(),
+                "nodes_cap": g.nodes.capacity(),
                 "edges_out": edges_out,
                 "edges_in": edges_in,
+                "edges_cap_bytes": ((edges_out_cap + edges_in_cap) * std::mem::size_of::<Edge>()) as u64,
                 "file_symbols": g.file_symbols.len(),
                 "by_name": g.by_name.len(),
-                "node_string_bytes": node_str_bytes,
+                "by_name_key_bytes": by_name_key_bytes,
+                "approx_struct_and_edge_bytes": struct_bytes,
+                "node_breakdown": node_breakdown.to_json(),
             })
         } else {
             serde_json::json!({ "present": false })
@@ -3704,13 +3799,14 @@ impl CodeIndex {
             "units_count": state.units.len(),
             "units_nodes": units_nodes,
             "units_calls": units_calls,
-            "units_string_bytes": units_string_bytes,
+            "units_call_bytes": units_call_bytes,
+            "units_breakdown": units_breakdown.to_json(),
             "graph": graph_stats,
-            "dirindex_present": state.dirindex.is_some(),
-            "idf_stats_present": state.idf_stats.is_some(),
+            "dirindex": state.dirindex.as_ref().map(|d| d.memory_stats_json()),
+            "idf_stats": state.idf_stats.as_ref().map(|s| s.memory_stats_json()),
             "concept_vectors_entries": concept_entries,
-            "concept_vectors_floats": concept_floats,
-            "candidate_index_present": state.candidate_index.is_some(),
+            "concept_vectors_bytes": (concept_floats * 4) as u64,
+            "candidate_index": state.candidate_index.as_ref().map(|c| c.memory_stats_json()),
             "candidate_pending_count": state.candidate_pending.len(),
         })
     }
@@ -3967,7 +4063,16 @@ impl CodeIndex {
 
         // Build outside the lock; a stale build is discarded below.
         let started = Instant::now();
-        let built = Arc::new(super::retrieval::CandidateIndex::build(&graph));
+        let mut raw_candidates = super::retrieval::CandidateIndex::build(&graph);
+        raw_candidates.shrink_to_fit();
+        let built = Arc::new(raw_candidates);
+        let build_ms = started.elapsed().as_secs_f64() * 1000.0;
+        crate::session::perf_trace::record_op(
+            "codeindex_build_candidates",
+            None,
+            built.total_symbols() as u64,
+            build_ms,
+        );
         super::index_log::log_derived_rebuild(
             &root,
             "candidate_index",
@@ -4343,6 +4448,14 @@ impl CodeIndex {
                     if !purged_ext.is_empty() {
                         persist_units_incremental(&root, &[], &purged_ext);
                     }
+                    disk_graph.shrink_to_fit();
+                    crate::session::perf_trace::record_op(
+                        "codeindex_load_disk",
+                        None,
+                        loaded.len() as u64,
+                        (disk_timings.open_ms + disk_timings.units_ms + disk_timings.graph_ms)
+                            as f64,
+                    );
 
                     let t_heal = Instant::now();
                     heal_empty_code_units(&mut loaded);
