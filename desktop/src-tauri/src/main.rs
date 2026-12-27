@@ -1085,10 +1085,25 @@ fn is_silent_start(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
     args.into_iter().any(|arg| arg.as_ref() == "--minimized")
 }
 
+/// 判断环境变量是否允许启动多个桌面端实例（未设置时默认保持单实例）。
+#[cfg(target_os = "windows")]
+fn allow_multi_instance() -> bool {
+    matches!(
+        std::env::var("JEIKCODE_ALLOW_MULTI_INSTANCE")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1") | Some("true") | Some("on")
+    )
+}
+
 fn main() {
     let silent_start = is_silent_start(std::env::args().skip(1));
     #[cfg(target_os = "windows")]
-    if ensure_single_instance_windows(silent_start) {
+    let multi_instance = allow_multi_instance();
+    #[cfg(target_os = "windows")]
+    if !multi_instance && ensure_single_instance_windows(silent_start) {
         return;
     }
 
@@ -1208,7 +1223,9 @@ fn main() {
             }
 
             #[cfg(target_os = "windows")]
-            spawn_single_instance_activation_listener(window.clone());
+            if !multi_instance {
+                spawn_single_instance_activation_listener(window.clone());
+            }
 
             watch_host_presence(window.clone());
             let drop_window = window.clone();
