@@ -707,13 +707,19 @@ impl CodeExploreTool {
         // Step 1: Score all symbols in the workspace.
         let t_retrieval_start = std::time::Instant::now();
         // Candidate pruning and IDF statistics both depend only on the active graph;
-        // build/load them concurrently with `rayon::join` instead of paying two sequential stalls.
+        // build/load them concurrently on OS threads (NOT `rayon::join`) because both
+        // use singleflight `Condvar` waiting and dispatch `par_*` work onto the global
+        // rayon pool — parking waiters inside rayon workers deadlocks the pool.
         let t_cand_idx_start = std::time::Instant::now();
         let (candidate_index, prefetched_idf_stats) = if candidates_enabled && bm25_enabled {
-            rayon::join(
-                || self.index.get_candidate_index(&root),
-                || self.index.get_idf_stats(&root),
-            )
+            let root_ref = &root;
+            let index_ref = &self.index;
+            std::thread::scope(|scope| {
+                let cand_handle = scope.spawn(|| index_ref.get_candidate_index(root_ref));
+                let idf = index_ref.get_idf_stats(root_ref);
+                let cand = cand_handle.join().unwrap_or(None);
+                (cand, idf)
+            })
         } else if candidates_enabled {
             (self.index.get_candidate_index(&root), None)
         } else {

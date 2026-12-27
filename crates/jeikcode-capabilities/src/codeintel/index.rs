@@ -3575,6 +3575,9 @@ struct IndexState {
     /// True while one thread builds `candidate_index` so concurrent queries wait
     /// instead of building duplicate multi-MB postings indexes in parallel.
     building_candidates: bool,
+    /// True while one thread loads/builds `idf_stats` so concurrent queries share
+    /// a single build instead of multiplying peak RSS by query concurrency.
+    building_idf: bool,
     building: bool,
     /// Stats from the most recent refresh (for `jeikcode init` reporting).
     last_stats: Option<RefreshStats>,
@@ -3600,6 +3603,7 @@ impl Default for IndexState {
             candidate_index: None,
             candidate_pending: HashSet::new(),
             building_candidates: false,
+            building_idf: false,
             building: false,
             last_stats: None,
             last_update_instant: None,
@@ -4037,6 +4041,10 @@ impl CodeIndex {
     /// Postings index for candidate pruning. Built lazily once per graph
     /// revision; small graphs return `None` so the caller keeps the simpler
     /// full scan (the postings overhead is not worth it below ~4k symbols).
+    ///
+    /// Must NOT be called from inside a global `rayon` worker thread because
+    /// concurrent callers wait on `self.cv` while the builder runs `par_chunks`
+    /// on the global `rayon` pool.
     pub fn get_candidate_index(
         &self,
         root: &Path,
@@ -4143,23 +4151,49 @@ impl CodeIndex {
     /// SQLite meta; if missing/stale it builds from the graph once and caches
     /// in memory so every subsequent query (any session sharing this
     /// `CodeIndex`) reuses it instead of re-scanning all symbols.
+    ///
+    /// Must NOT be called from inside a global `rayon` worker thread because
+    /// concurrent callers wait on `self.cv` while the builder runs `par_*` work
+    /// on the global `rayon` pool.
     pub fn get_idf_stats(&self, root: &Path) -> Option<Arc<super::retrieval::IdfStats>> {
         let root = super::canonical(root);
         let (g, revision) = {
-            let guard = self.inner.lock().unwrap();
-            if guard.root.as_ref() != Some(&root) {
-                return None;
+            let mut guard = self.inner.lock().unwrap();
+            loop {
+                if guard.root.as_ref() != Some(&root) {
+                    return None;
+                }
+                if let Some(stats) = guard.idf_stats.clone() {
+                    return Some(stats);
+                }
+                if guard.building_idf {
+                    guard = self.cv.wait(guard).unwrap();
+                    continue;
+                }
+                let Some(g) = guard.graph.clone() else {
+                    return None;
+                };
+                guard.building_idf = true;
+                break (g, guard.graph_revision);
             }
-            if let Some(stats) = guard.idf_stats.clone() {
-                return Some(stats);
-            }
-            let Some(g) = guard.graph.clone() else {
-                return None;
-            };
-            (g, guard.graph_revision)
         };
 
-        // 释放互斥锁后再执行 SQLite 读取与并行构建，避免阻塞同工作区并行读取并支持并发预构建。
+        struct ResetBuildingIdf<'a>(&'a CodeIndex);
+        impl Drop for ResetBuildingIdf<'_> {
+            fn drop(&mut self) {
+                let mut guard = match self.0.inner.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if guard.building_idf {
+                    guard.building_idf = false;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let reset_guard = ResetBuildingIdf(self);
+
+        // 释放互斥锁后再执行 SQLite 读取与并行构建，避免阻塞同工作区并行读取并保证单飞不重复建多份。
         let built_stats = Arc::new(match load_idf_stats_sqlite(&root) {
             Some(loaded) if loaded.total_symbols as usize == g.node_count() => loaded,
             _ => {
@@ -4177,14 +4211,19 @@ impl CodeIndex {
         });
 
         let mut guard = self.inner.lock().unwrap();
-        if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
-            return Some(built_stats);
-        }
-        if let Some(existing) = guard.idf_stats.clone() {
-            return Some(existing);
-        }
-        guard.idf_stats = Some(built_stats.clone());
-        Some(built_stats)
+        guard.building_idf = false;
+        let result = if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
+            Some(built_stats)
+        } else if let Some(existing) = guard.idf_stats.clone() {
+            Some(existing)
+        } else {
+            guard.idf_stats = Some(built_stats.clone());
+            Some(built_stats)
+        };
+        self.cv.notify_all();
+        drop(guard);
+        std::mem::forget(reset_guard);
+        result
     }
 
     /// Per-symbol concept vectors for `root`, lazily built once and cached in
