@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildSessionChunks,
+  diffSessionChunks,
   flushPendingPersist,
   getMemorySession,
   getSessionCache,
@@ -238,30 +240,39 @@ test('mergeCachePatch resets inherited lastSeq when operationId changes and clea
   assert.equal(clearedSeq.lastSeq, undefined);
 });
 
-test('oversized sessions stay in L1 memory and never enter pendingPersist', async () => {
-  const p = 'proj-big';
-  const s = 'sess-big';
-  await clearAllSessionCache();
+test('chunked L2 persistence isolates metadata updates, appends, prepends, and truncations', () => {
+  const mkRows = (start: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `m-${start + i}`,
+      role: (start + i) % 2 === 0 ? 'user' : 'assistant',
+      parts: [{ kind: 'text', text: `row-${start + i}` }],
+    }));
 
-  // > 2M UTF-16 chars * 2 bytes/char > 4 MiB MAX_PERSIST_BYTES.
-  const huge = 'x'.repeat(2 * 1024 * 1024 + 1024);
-  const ok = writeSessionCache(p, s, {
-    messages: [{ role: 'assistant', parts: [{ type: 'text', text: huge }] }],
-    phase: 'terminal',
-  });
-  assert.equal(ok, true, 'oversized entry should still update L1 cache');
-  assert.equal(
-    getMemorySession(p, s)?.messages.length,
-    1,
-    'oversized entry must stay readable from L1',
-  );
-  assert.equal(
-    getSessionCacheStats().pending_persist,
-    0,
-    'oversized entry must never queue for IndexedDB persistence',
-  );
+  const base = mkRows(48, 100);
+  const chunks1 = buildSessionChunks(base, 48);
+  assert.equal(chunks1.length, 3);
+  const sigs1 = new Map(chunks1.map((c) => [c.bucket, c.sig]));
 
-  await flushPendingPersist();
-  assert.equal(getSessionCacheStats().pending_persist, 0);
-  await clearAllSessionCache();
+  // Identical rows: zero dirty chunks even when metadata changes.
+  const sameDiff = diffSessionChunks(sigs1, buildSessionChunks(base, 48));
+  assert.equal(sameDiff.dirty.length, 0);
+  assert.equal(sameDiff.removedBuckets.length, 0);
+
+  // Append 1 row: only the tail bucket is dirty.
+  const appended = [...base, ...mkRows(148, 1)];
+  const appendDiff = diffSessionChunks(sigs1, buildSessionChunks(appended, 48));
+  assert.deepEqual(appendDiff.dirty.map((c) => c.bucket), [3]);
+  assert.equal(appendDiff.removedBuckets.length, 0);
+
+  // Prepend 48 older rows (`historyOffset: 48 -> 0`): only new bucket 0 is dirty.
+  const prepended = [...mkRows(0, 48), ...base];
+  const prependDiff = diffSessionChunks(sigs1, buildSessionChunks(prepended, 0));
+  assert.deepEqual(prependDiff.dirty.map((c) => c.bucket), [0]);
+  assert.equal(prependDiff.removedBuckets.length, 0);
+
+  // Truncate back to 48 rows: obsolete tail buckets are marked for deletion.
+  const truncated = mkRows(48, 48);
+  const truncDiff = diffSessionChunks(sigs1, buildSessionChunks(truncated, 48));
+  assert.equal(truncDiff.dirty.length, 0);
+  assert.deepEqual(truncDiff.removedBuckets, [2, 3]);
 });

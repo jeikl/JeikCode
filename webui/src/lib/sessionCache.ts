@@ -137,11 +137,16 @@ export function stripUnbackedProvisionalTurns(
 }
 
 const DB_NAME = 'jeikcode_cache';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_SESSIONS = 'sessions';
 const STORE_SESSIONS_META = 'sessions_meta';
+const STORE_SESSION_CHUNKS = 'session_chunks';
 const STORE_FILES = 'files';
 const STORE_TREES = 'trees';
+const SESSION_CHUNK_SIZE = 48;
+/** Skip periodic background writes of a single oversized dirty tail bucket during
+ *  active streaming; terminal commits, switch, hide, and unload flush it once. */
+const LIVE_CHUNK_FLUSH_MAX_BYTES = 512 * 1024;
 const MAX_MEMORY_ENTRIES = 30;
 /** L1 memory budget so multi-MB long sessions evict back to IndexedDB instead of bloating renderer RAM. */
 const MAX_MEMORY_BYTES = 48 * 1024 * 1024;
@@ -415,19 +420,42 @@ async function runSessionCacheEviction(): Promise<void> {
   const targetBytes = Math.floor(MAX_DB_BYTES * DB_TARGET_RATIO);
   const targetEntries = Math.floor(MAX_DB_ENTRIES * DB_TARGET_RATIO);
   const deleted: string[] = [];
-  const tx = db.transaction([STORE_SESSIONS, STORE_SESSIONS_META], 'readwrite');
+  const hasChunks = db.objectStoreNames.contains(STORE_SESSION_CHUNKS);
+  const tx = db.transaction(
+    hasChunks ? [STORE_SESSIONS, STORE_SESSIONS_META, STORE_SESSION_CHUNKS] : [STORE_SESSIONS, STORE_SESSIONS_META],
+    'readwrite',
+  );
   const store = tx.objectStore(STORE_SESSIONS);
   const metaStore = tx.objectStore(STORE_SESSIONS_META);
+  const chunkStore = hasChunks ? tx.objectStore(STORE_SESSION_CHUNKS) : null;
   for (const entry of entries) {
     if (total <= targetBytes && entries.length - deleted.length <= targetEntries) break;
     store.delete(entry.key);
     metaStore.delete(entry.key);
+    if (chunkStore) deleteSessionChunksInTx(chunkStore, entry.key);
     deleted.push(entry.key);
     total -= entry.size;
   }
   for (const key of deleted) {
     deleteMemoryEntry(key);
+    clearPersistedTracker(key);
     knownRevisions.delete(key);
+  }
+}
+
+function deleteSessionChunksInTx(chunkStore: IDBObjectStore, sessionKey: string): void {
+  if (!chunkStore.indexNames.contains('by_session')) return;
+  try {
+    const idx = chunkStore.index('by_session');
+    const req = idx.openKeyCursor(IDBKeyRange.only(sessionKey));
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      chunkStore.delete(cursor.primaryKey);
+      cursor.continue();
+    };
+  } catch {
+    // best effort cleanup
   }
 }
 
@@ -448,6 +476,10 @@ function getDB(): Promise<IDBDatabase | null> {
           }
           if (!db.objectStoreNames.contains(STORE_SESSIONS_META)) {
             db.createObjectStore(STORE_SESSIONS_META, { keyPath: 'key' });
+          }
+          if (!db.objectStoreNames.contains(STORE_SESSION_CHUNKS)) {
+            const chunks = db.createObjectStore(STORE_SESSION_CHUNKS, { keyPath: 'key' });
+            chunks.createIndex('by_session', 'sessionKey', { unique: false });
           }
           if (!db.objectStoreNames.contains(STORE_FILES)) {
             db.createObjectStore(STORE_FILES, { keyPath: 'path' });
@@ -548,47 +580,90 @@ export async function getSessionCache(
   if (!db) return null;
 
   return new Promise((resolve) => {
+    const finishLoaded = (raw: (CachedSessionData & { key?: string; chunkBuckets?: number[] }) | undefined, keyHint?: string) => {
+      if (!raw || raw.displayVersion !== CACHE_SCHEMA) {
+        resolve(null);
+        return;
+      }
+      const key = raw.key ?? keyHint ?? makeKey(raw.projectHash, raw.sessionId);
+      const finalize = (messages: any[], seedChunks: boolean) => {
+        const merged: CachedSessionData = { ...raw, messages };
+        const result = cleanCachedSession(merged);
+        if (!result || !Array.isArray(result.messages)) {
+          resolve(null);
+          return;
+        }
+        result.lastAccess = Date.now();
+        if (typeof result.size !== 'number') result.size = estimateCachedBytes(result);
+        if (typeof result.revision === 'number') knownRevisions.set(key, result.revision);
+        if (seedChunks && result.messages === merged.messages) {
+          const offset = result.historyOffset ?? 0;
+          const built = buildSessionChunks(result.messages, offset);
+          seedPersistedTracker(key, result.messages, offset, built);
+        }
+        setMemorySession(result.projectHash, result.sessionId, result);
+        persistSessionCacheAccess(result.projectHash, result.sessionId, result);
+        resolve(result);
+      };
+      // Legacy pre-v4 monolithic row: read directly and migrate lazily on next write.
+      if (Array.isArray(raw.messages)) {
+        finalize(raw.messages, false);
+        return;
+      }
+      if (!Array.isArray(raw.chunkBuckets) || !db.objectStoreNames.contains(STORE_SESSION_CHUNKS)) {
+        resolve(null);
+        return;
+      }
+      if (raw.chunkBuckets.length === 0) {
+        finalize([], true);
+        return;
+      }
+      try {
+        const cTx = db.transaction(STORE_SESSION_CHUNKS, 'readonly');
+        const cStore = cTx.objectStore(STORE_SESSION_CHUNKS);
+        if (!cStore.indexNames.contains('by_session')) {
+          resolve(null);
+          return;
+        }
+        const cReq = cStore.index('by_session').getAll(IDBKeyRange.only(key));
+        cReq.onsuccess = () => {
+          const rows = (cReq.result as Array<{ bucket: number; messages: any[] }> | undefined) ?? [];
+          rows.sort((a, b) => a.bucket - b.bucket);
+          const assembled: any[] = [];
+          for (const row of rows) {
+            if (Array.isArray(row?.messages)) {
+              for (const m of row.messages) assembled.push(m);
+            }
+          }
+          finalize(assembled, true);
+        };
+        cReq.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    };
+
     try {
       const tx = db.transaction(STORE_SESSIONS, 'readonly');
       const store = tx.objectStore(STORE_SESSIONS);
       if (projectHash) {
-        const req = store.get(makeKey(projectHash, sessionId));
-        req.onsuccess = () => {
-          const result = cleanCachedSession(req.result as CachedSessionData | undefined);
-          if (
-            result &&
-            result.displayVersion === CACHE_SCHEMA &&
-            Array.isArray(result.messages)
-          ) {
-            result.lastAccess = Date.now();
-            if (typeof result.size !== 'number') result.size = estimateCachedBytes(result);
-            if (typeof result.revision === 'number') knownRevisions.set(makeKey(projectHash, sessionId), result.revision);
-            setMemorySession(projectHash, sessionId, result);
-            persistSessionCacheAccess(projectHash, sessionId, result);
-            resolve(result);
-          } else {
-            resolve(null);
-          }
-        };
+        const key = makeKey(projectHash, sessionId);
+        const req = store.get(key);
+        req.onsuccess = () => finishLoaded(req.result as any, key);
         req.onerror = () => resolve(null);
       } else {
         const req = store.openCursor();
         req.onsuccess = () => {
           const cursor = req.result;
           if (cursor) {
-            const result = cleanCachedSession(cursor.value as CachedSessionData | undefined);
+            const candidate = cursor.value as CachedSessionData & { key?: string; chunkBuckets?: number[] };
             if (
-              result &&
-              result.sessionId === sessionId &&
-              result.displayVersion === CACHE_SCHEMA &&
-              Array.isArray(result.messages)
+              candidate &&
+              candidate.sessionId === sessionId &&
+              candidate.displayVersion === CACHE_SCHEMA &&
+              (Array.isArray(candidate.messages) || Array.isArray(candidate.chunkBuckets))
             ) {
-              result.lastAccess = Date.now();
-              if (typeof result.size !== 'number') result.size = estimateCachedBytes(result);
-              if (typeof result.revision === 'number') knownRevisions.set(makeKey(result.projectHash, sessionId), result.revision);
-              setMemorySession(result.projectHash, sessionId, result);
-              persistSessionCacheAccess(result.projectHash, sessionId, result);
-              resolve(result);
+              finishLoaded(candidate, candidate.key ?? (cursor.primaryKey as string));
               return;
             }
             cursor.continue();
@@ -638,33 +713,264 @@ function setMemorySession(projectHash: string, sessionId: string, data: CachedSe
 }
 
 // ============================================================================
-// 写（唯一入口）
+// 分块增量落盘（元数据分离 + 48 条不可变历史块，彻底消除 400x 写放大）
 // ============================================================================
 
-async function persistEntry(entry: CachedSessionData): Promise<void> {
+export interface SessionChunk {
+  bucket: number;
+  messages: any[];
+  sig: string;
+  bytes: number;
+}
+
+const persistedChunkSigs = new Map<string, Map<number, string>>();
+const persistedMessageRefs = new Map<string, any[]>();
+const persistedOffsets = new Map<string, number>();
+
+function clearPersistedTracker(key: string): void {
+  persistedChunkSigs.delete(key);
+  persistedMessageRefs.delete(key);
+  persistedOffsets.delete(key);
+}
+
+function seedPersistedTracker(
+  key: string,
+  messages: any[],
+  offset: number,
+  chunks: SessionChunk[],
+): void {
+  const sigs = new Map<number, string>();
+  for (const c of chunks) sigs.set(c.bucket, c.sig);
+  persistedChunkSigs.set(key, sigs);
+  persistedMessageRefs.set(key, messages);
+  persistedOffsets.set(key, offset);
+}
+
+function hashStep(h: number, v: number): number {
+  return Math.imul(h ^ (v | 0), 0x01000193) >>> 0;
+}
+
+function hashStr(h: number, s: string): number {
+  let acc = hashStep(h, s.length);
+  if (s.length <= 64) {
+    for (let i = 0; i < s.length; i++) acc = hashStep(acc, s.charCodeAt(i));
+    return acc;
+  }
+  for (let i = 0; i < 32; i++) acc = hashStep(acc, s.charCodeAt(i));
+  for (let i = s.length - 32; i < s.length; i++) acc = hashStep(acc, s.charCodeAt(i));
+  return acc;
+}
+
+function estimateMessageBytes(message: any): number {
+  let bytes = 96;
+  if (typeof message?.content === 'string') bytes += message.content.length * 2;
+  const parts = Array.isArray(message?.parts) ? message.parts : [];
+  for (const part of parts) {
+    if (typeof part?.text === 'string') bytes += part.text.length * 2;
+    if (typeof part?.tool?.args === 'string') bytes += part.tool.args.length * 2;
+    if (typeof part?.tool?.output === 'string') bytes += part.tool.output.length * 2;
+    if (typeof part?.tool?.progress === 'string') bytes += part.tool.progress.length;
+  }
+  const images = Array.isArray(message?.images) ? message.images : [];
+  for (const image of images) {
+    bytes += typeof image?.data === 'string' ? image.data.length : 0;
+  }
+  return bytes;
+}
+
+/**
+ * Partition `messages` into fixed `SESSION_CHUNK_SIZE`-row buckets anchored on
+ * absolute timeline index (`historyOffset + i`). Prepending an older page shifts
+ * `historyOffset` by `-48` while keeping every already-seen bucket's index and
+ * signature identical, so scrolled history is written once and never rewritten.
+ */
+export function buildSessionChunks(messages: any[], historyOffset = 0): SessionChunk[] {
+  const base = Number.isFinite(historyOffset) && historyOffset > 0 ? Math.floor(historyOffset) : 0;
+  const groups = new Map<number, any[]>();
+  for (let i = 0; i < messages.length; i++) {
+    const bucket = Math.floor((base + i) / SESSION_CHUNK_SIZE);
+    let list = groups.get(bucket);
+    if (!list) {
+      list = [];
+      groups.set(bucket, list);
+    }
+    list.push(messages[i]);
+  }
+  const out: SessionChunk[] = [];
+  for (const [bucket, list] of groups) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    let bytes = 0;
+    for (const msg of list) {
+      bytes += estimateMessageBytes(msg);
+      if (typeof msg?.id === 'string') h1 = hashStr(h1, msg.id);
+      if (typeof msg?.role === 'string') h2 = hashStr(h2, msg.role);
+      if (typeof msg?.status === 'string') h2 = hashStr(h2, msg.status);
+      if (typeof msg?.content === 'string') {
+        h1 = hashStr(h1, msg.content);
+        h2 = hashStep(h2, msg.content.length);
+      }
+      if (typeof msg?.elapsed_ms === 'number') h2 = hashStep(h2, msg.elapsed_ms);
+      if (typeof msg?.timestamp === 'number') h1 = hashStep(h1, msg.timestamp);
+      const parts = Array.isArray(msg?.parts) ? msg.parts : [];
+      h1 = hashStep(h1, parts.length);
+      for (const p of parts) {
+        if (typeof p?.kind === 'string') h1 = hashStr(h1, p.kind);
+        if (typeof p?.type === 'string') h1 = hashStr(h1, p.type);
+        if (typeof p?.part_rev === 'number') h2 = hashStep(h2, p.part_rev);
+        if (typeof p?.text === 'string') {
+          h1 = hashStr(h1, p.text);
+          h2 = hashStep(h2, p.text.length);
+        }
+        const tool = p?.tool;
+        if (tool) {
+          if (typeof tool.id === 'string') h1 = hashStr(h1, tool.id);
+          if (typeof tool.status === 'string') h2 = hashStr(h2, tool.status);
+          if (typeof tool.args === 'string') h1 = hashStr(h1, tool.args);
+          if (typeof tool.output === 'string') h1 = hashStr(h1, tool.output);
+          if (typeof tool.progress === 'string') h2 = hashStep(h2, tool.progress.length);
+        }
+      }
+      const images = Array.isArray(msg?.images) ? msg.images : [];
+      h2 = hashStep(h2, images.length);
+    }
+    out.push({
+      bucket,
+      messages: list,
+      sig: `${list.length}:${h1.toString(16)}:${h2.toString(16)}`,
+      bytes,
+    });
+  }
+  out.sort((a, b) => a.bucket - b.bucket);
+  return out;
+}
+
+export function diffSessionChunks(
+  prevSigs: Map<number, string> | undefined,
+  nextChunks: SessionChunk[],
+): { dirty: SessionChunk[]; removedBuckets: number[]; dirtyBytes: number } {
+  const dirty: SessionChunk[] = [];
+  let dirtyBytes = 0;
+  const nextSet = new Set<number>();
+  for (const c of nextChunks) {
+    nextSet.add(c.bucket);
+    if (prevSigs?.get(c.bucket) !== c.sig) {
+      dirty.push(c);
+      dirtyBytes += c.bytes;
+    }
+  }
+  const removedBuckets: number[] = [];
+  if (prevSigs) {
+    for (const bucket of prevSigs.keys()) {
+      if (!nextSet.has(bucket)) removedBuckets.push(bucket);
+    }
+  }
+  return { dirty, removedBuckets, dirtyBytes };
+}
+
+async function persistEntry(
+  entry: CachedSessionData,
+  allowLargeLiveChunk: boolean,
+): Promise<{ wroteBytes: number; dirtyChunks: number; skippedLargeLive: boolean }> {
   const db = await getDB();
-  if (!db) return;
+  if (!db) return { wroteBytes: 0, dirtyChunks: 0, skippedLargeLive: false };
   try {
     const key = makeKey(entry.projectHash, entry.sessionId);
     const hasMeta = db.objectStoreNames.contains(STORE_SESSIONS_META);
-    const tx = db.transaction(
-      hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
-      'readwrite',
-    );
-    tx.objectStore(STORE_SESSIONS).put({
-      key,
-      ...entry,
-    });
-    if (hasMeta) {
-      tx.objectStore(STORE_SESSIONS_META).put({
+    const hasChunks = db.objectStoreNames.contains(STORE_SESSION_CHUNKS);
+    const offset = entry.historyOffset ?? 0;
+    const sameMessages =
+      hasChunks &&
+      persistedMessageRefs.get(key) === entry.messages &&
+      persistedOffsets.get(key) === offset &&
+      persistedChunkSigs.has(key);
+
+    const { messages: _omitMessages, ...headerFields } = entry;
+    const sizeBytes = entrySizeBytes(entry);
+    const lastAccess = entry.lastAccess ?? entry.timestamp ?? Date.now();
+
+    if (sameMessages) {
+      // Metadata-only update (~480 B): NEVER re-clone or rewrite the message canvas.
+      const prevSigs = persistedChunkSigs.get(key)!;
+      const chunkBuckets = [...prevSigs.keys()].sort((a, b) => a - b);
+      const tx = db.transaction(
+        hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
+        'readwrite',
+      );
+      tx.objectStore(STORE_SESSIONS).put({
         key,
-        size: entrySizeBytes(entry),
-        lastAccess: entry.lastAccess ?? entry.timestamp ?? Date.now(),
+        ...headerFields,
+        chunkBuckets,
+        messageCount: entry.messages.length,
+      });
+      if (hasMeta) {
+        tx.objectStore(STORE_SESSIONS_META).put({ key, size: sizeBytes, lastAccess });
+      }
+      return { wroteBytes: 512, dirtyChunks: 0, skippedLargeLive: false };
+    }
+
+    if (!hasChunks) {
+      // Fallback only if IndexedDB failed upgrade.
+      const tx = db.transaction(
+        hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
+        'readwrite',
+      );
+      tx.objectStore(STORE_SESSIONS).put({ key, ...entry });
+      if (hasMeta) {
+        tx.objectStore(STORE_SESSIONS_META).put({ key, size: sizeBytes, lastAccess });
+      }
+      scheduleSessionCacheEviction();
+      return { wroteBytes: sizeBytes, dirtyChunks: 1, skippedLargeLive: false };
+    }
+
+    const chunks = buildSessionChunks(entry.messages, offset);
+    const prevSigs = persistedChunkSigs.get(key);
+    const { dirty, removedBuckets, dirtyBytes } = diffSessionChunks(prevSigs, chunks);
+
+    if (
+      !allowLargeLiveChunk &&
+      entry.phase === 'live' &&
+      dirtyBytes > LIVE_CHUNK_FLUSH_MAX_BYTES
+    ) {
+      // Defer giant active tail bucket until terminal/switch/hide/unload while
+      // leaving the entry queued so it never gets dropped.
+      return { wroteBytes: 0, dirtyChunks: 0, skippedLargeLive: true };
+    }
+
+    const stores = [STORE_SESSIONS, STORE_SESSION_CHUNKS];
+    if (hasMeta) stores.push(STORE_SESSIONS_META);
+    const tx = db.transaction(stores, 'readwrite');
+    const cStore = tx.objectStore(STORE_SESSION_CHUNKS);
+    for (const c of dirty) {
+      cStore.put({
+        key: `${key}#${c.bucket}`,
+        sessionKey: key,
+        bucket: c.bucket,
+        messages: c.messages,
       });
     }
+    for (const b of removedBuckets) {
+      cStore.delete(`${key}#${b}`);
+    }
+    tx.objectStore(STORE_SESSIONS).put({
+      key,
+      ...headerFields,
+      chunkBuckets: chunks.map((c) => c.bucket),
+      messageCount: entry.messages.length,
+    });
+    if (hasMeta) {
+      tx.objectStore(STORE_SESSIONS_META).put({ key, size: sizeBytes, lastAccess });
+    }
+    seedPersistedTracker(key, entry.messages, offset, chunks);
     scheduleSessionCacheEviction();
+    return {
+      wroteBytes: dirtyBytes + 512,
+      dirtyChunks: dirty.length,
+      skippedLargeLive: false,
+    };
   } catch (err) {
     console.warn('[SessionCache] Failed to write to IndexedDB:', err);
+    return { wroteBytes: 0, dirtyChunks: 0, skippedLargeLive: false };
   }
 }
 
@@ -678,12 +984,7 @@ async function persistEntry(entry: CachedSessionData): Promise<void> {
  * - 页面隐藏/卸载前强制冲刷（flushPendingPersist），绝不丢最后状态。
  */
 const PERSIST_MIN_INTERVAL_MS = 12_000;
-/** Hard cap for L2 IndexedDB session persistence. Giant sessions stay in L1
- *  memory for instant tab switching; cold reloads fetch `tail=48` from SQLite
- *  faster and without multi-hundred-MB structured-clone IO churn. */
-const MAX_PERSIST_BYTES = 4 * 1024 * 1024;
 const pendingPersist = new Map<string, CachedSessionData>();
-const evictedOversizedKeys = new Set<string>();
 let persistScheduled = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let lastPersistAt = 0;
@@ -703,7 +1004,7 @@ function scheduleFlush(): void {
   const runIdle = () => {
     persistTimer = null;
     persistScheduled = false;
-    void flushPendingPersist();
+    void flushPendingPersist(false);
   };
   const enqueueIdle = () => {
     const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
@@ -728,57 +1029,33 @@ function scheduleFlush(): void {
 }
 
 /** 立即把所有待落盘条目写入 L2（页面隐藏/切会话/卸载前调用）。 */
-export async function flushPendingPersist(): Promise<void> {
+export async function flushPendingPersist(allowLargeLiveChunk = true): Promise<void> {
   clearScheduledPersist();
   if (pendingPersist.size === 0) return;
-  const entries = [...pendingPersist.values()];
+  const entries = [...pendingPersist.entries()];
   pendingPersist.clear();
   lastPersistAt = Date.now();
-  for (const entry of entries) {
+  for (const [key, entry] of entries) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
-    await persistEntry(entry);
-    if (t0 > 0) {
+    const res = await persistEntry(entry, allowLargeLiveChunk);
+    if (res.skippedLargeLive) {
+      if (!pendingPersist.has(key)) pendingPersist.set(key, entry);
+      continue;
+    }
+    if (t0 > 0 && res.wroteBytes > 0) {
       recordPerfSpan(
         'idb_persist',
         performance.now() - t0,
-        entry.size ?? 0,
-        `${entry.sessionId.slice(0, 8)}:${entry.messages?.length ?? 0}rows`,
+        res.wroteBytes,
+        `${entry.sessionId.slice(0, 8)}:${res.dirtyChunks}chk/${entry.messages?.length ?? 0}rows`,
       );
     }
   }
 }
 
-async function deletePersistedOnly(key: string): Promise<void> {
-  const db = await getDB();
-  if (!db) return;
-  try {
-    const hasMeta = db.objectStoreNames.contains(STORE_SESSIONS_META);
-    const tx = db.transaction(
-      hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
-      'readwrite',
-    );
-    tx.objectStore(STORE_SESSIONS).delete(key);
-    if (hasMeta) {
-      tx.objectStore(STORE_SESSIONS_META).delete(key);
-    }
-  } catch (err) {
-    console.warn('[SessionCache] Failed to drop oversized IndexedDB entry:', err);
-  }
-}
-
-/** 延后落盘的入口：同 key 覆盖，idle 时批量写；超过 MAX_PERSIST_BYTES 的大会话仅留 L1 内存，
- *  绝不塞进 pendingPersist，避免其它 flush 顺带把 30-40 MB 画布反复 structured-clone 写入 IndexedDB。 */
+/** 延后落盘的入口：同 key 覆盖，idle 时按不可变分块增量落盘，元数据变化绝不重写旧消息块。 */
 function queuePersist(entry: CachedSessionData): void {
   const key = makeKey(entry.projectHash, entry.sessionId);
-  if (entrySizeBytes(entry) > MAX_PERSIST_BYTES) {
-    pendingPersist.delete(key);
-    if (!evictedOversizedKeys.has(key)) {
-      evictedOversizedKeys.add(key);
-      void deletePersistedOnly(key);
-    }
-    return;
-  }
-  evictedOversizedKeys.delete(key);
   pendingPersist.set(key, entry);
   scheduleFlush();
 }
@@ -870,19 +1147,24 @@ export async function deleteSessionCache(
   const key = makeKey(projectHash, sessionId);
   deleteMemoryEntry(key);
   pendingPersist.delete(key);
-  evictedOversizedKeys.delete(key);
+  clearPersistedTracker(key);
   knownRevisions.delete(key);
   const db = await getDB();
   if (!db) return;
   try {
-    const hasMeta = db.objectStoreNames.contains(STORE_SESSIONS_META);
-    const tx = db.transaction(
-      hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
-      'readwrite',
+    const stores = [STORE_SESSIONS, STORE_SESSIONS_META, STORE_SESSION_CHUNKS].filter((name) =>
+      db.objectStoreNames.contains(name)
     );
-    tx.objectStore(STORE_SESSIONS).delete(key);
-    if (hasMeta) {
+    if (stores.length === 0) return;
+    const tx = db.transaction(stores, 'readwrite');
+    if (db.objectStoreNames.contains(STORE_SESSIONS)) {
+      tx.objectStore(STORE_SESSIONS).delete(key);
+    }
+    if (db.objectStoreNames.contains(STORE_SESSIONS_META)) {
       tx.objectStore(STORE_SESSIONS_META).delete(key);
+    }
+    if (db.objectStoreNames.contains(STORE_SESSION_CHUNKS)) {
+      deleteSessionChunksInTx(tx.objectStore(STORE_SESSION_CHUNKS), key);
     }
   } catch (err) {
     console.warn('[SessionCache] Failed to delete from IndexedDB:', err);
@@ -895,7 +1177,9 @@ export async function deleteSessionCache(
 export async function clearAllSessionCache(): Promise<void> {
   clearScheduledPersist();
   pendingPersist.clear();
-  evictedOversizedKeys.clear();
+  persistedChunkSigs.clear();
+  persistedMessageRefs.clear();
+  persistedOffsets.clear();
   lastPersistAt = 0;
   memoryCache.clear();
   memoryCacheBytes = 0;
@@ -906,9 +1190,13 @@ export async function clearAllSessionCache(): Promise<void> {
   const db = await getDB();
   if (!db) return;
   try {
-    const stores = [STORE_SESSIONS, STORE_SESSIONS_META, STORE_FILES, STORE_TREES].filter((name) =>
-      db.objectStoreNames.contains(name)
-    );
+    const stores = [
+      STORE_SESSIONS,
+      STORE_SESSIONS_META,
+      STORE_SESSION_CHUNKS,
+      STORE_FILES,
+      STORE_TREES,
+    ].filter((name) => db.objectStoreNames.contains(name));
     if (stores.length === 0) return;
     const tx = db.transaction(stores, 'readwrite');
     for (const name of stores) {
