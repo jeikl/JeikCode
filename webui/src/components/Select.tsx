@@ -15,7 +15,7 @@ export interface SelectOption<T extends string> {
 interface PortalMenuPos {
   top: number;
   left: number;
-  /** 触发器宽度：菜单不窄于它 */
+  /** 菜单宽度：默认跟随触发器，内容更长时扩展 */
   width: number;
   /** 菜单最宽不超过可视视口 */
   maxWidth: number;
@@ -144,10 +144,11 @@ export function Select<T extends string>({
     }
     const place = () => {
       const trigger = searchable ? inputRef.current : triggerRef.current;
+      const anchor = ref.current ?? trigger;
       const menu = menuRef.current;
-      if (!trigger || !menu) return;
+      if (!anchor || !menu) return;
       const zoom = getPageZoom() || 1.0;
-      const rect = trigger.getBoundingClientRect();
+      const rect = anchor.getBoundingClientRect();
       const visualViewport = window.visualViewport;
       const viewLeft = (visualViewport ? visualViewport.offsetLeft : 0) / zoom;
       const viewTop = (visualViewport ? visualViewport.offsetTop : 0) / zoom;
@@ -155,20 +156,26 @@ export function Select<T extends string>({
       const viewHeight = (visualViewport ? visualViewport.height : window.innerHeight) / zoom;
       const margin = 8;
       const gap = 4;
-      const width = Math.max(
-        0,
-        Math.min(
-          Math.max(rect.width / zoom, (menuWidth ?? 0) / zoom),
-          viewWidth - margin * 2,
-        ),
-      );
+      const maxWidth = Math.max(0, viewWidth - margin * 2);
+      // 先移除旧宽度约束，量出内容的 max-content 宽度，再以触发器宽度为下限。
+      const previousWidth = menu.style.width;
+      const previousMinWidth = menu.style.minWidth;
+      const previousMaxWidth = menu.style.maxWidth;
+      menu.style.width = 'max-content';
+      menu.style.minWidth = '0';
+      menu.style.maxWidth = `${maxWidth}px`;
+      const naturalWidth = menu.getBoundingClientRect().width / zoom;
+      menu.style.width = previousWidth;
+      menu.style.minWidth = previousMinWidth;
+      menu.style.maxWidth = previousMaxWidth;
+      const minWidth = Math.max(rect.width / zoom, (menuWidth ?? 0) / zoom);
+      const width = Math.max(0, Math.min(Math.max(minWidth, naturalWidth), maxWidth));
       const anchorLeft = rect.left / zoom;
       const anchorTop = rect.top / zoom;
       const anchorBottom = rect.bottom / zoom;
       // box-sizing: border-box 下 max-height 包含上下边框，补回边框高度避免短列表出现 2px 冗余滚动条
       const borderHeight = Math.max(0, menu.offsetHeight - menu.clientHeight);
       const naturalHeight = Math.ceil(menu.scrollHeight + borderHeight);
-      const naturalWidth = menu.offsetWidth / zoom;
       let top = anchorBottom + gap;
       let left = anchorLeft;
       let maxHeight = Math.max(48, Math.min(
@@ -213,7 +220,6 @@ export function Select<T extends string>({
         left = Math.max(viewLeft + margin, Math.min(anchorLeft, viewLeft + viewWidth - width - margin));
       }
 
-      void naturalWidth;
       const next: PortalMenuPos = {
         top: Math.round(top),
         left: Math.round(left),
@@ -244,7 +250,7 @@ export function Select<T extends string>({
       window.visualViewport?.removeEventListener('resize', place);
       window.visualViewport?.removeEventListener('scroll', place);
     };
-  }, [open, portal, placement, menuWidth, menuMaxHeight, filteredOptions.length]);
+  }, [open, portal, placement, menuWidth, menuMaxHeight, filteredOptions.length, normalizedQuery]);
 
   const toggleOpen = () => {
     if (disabled) return;
@@ -271,6 +277,8 @@ export function Select<T extends string>({
   const selectedText = (typeof selected?.selectedLabel === 'string' ? selected.selectedLabel : undefined)
     ?? (typeof selected?.label === 'string' ? selected.label : selected?.title)
     ?? value;
+  const selectedDisplay = selected?.selectedLabel ?? selected?.label;
+  const hasCustomSelectedDisplay = selectedDisplay != null && typeof selectedDisplay !== 'string';
 
   const menu = open ? (
     <div
@@ -337,48 +345,54 @@ export function Select<T extends string>({
       class={'custom-select-trigger custom-select-trigger--searchable' + (open ? ' open' : '')}
       onClick={() => { if (!open) toggleOpen(); }}
     >
-      <input
-        ref={inputRef}
-        type="text"
-        role="combobox"
-        aria-label={ariaLabel}
-        aria-expanded={open}
-        aria-controls={`select-listbox-${listboxId}`}
-        aria-autocomplete="list"
-        aria-activedescendant={open && filteredOptions[highlight]
-          ? `select-option-${listboxId}-${filteredOptions[highlight]!.value}`
-          : undefined}
-        autoComplete="off"
-        spellcheck={false}
-        disabled={disabled}
-        value={searching ? query : selectedText}
-        onFocus={() => { if (!open) toggleOpen(); }}
-        onInput={(event) => {
-          setSearching(true);
-          setQuery((event.target as HTMLInputElement).value);
-          if (!open) toggleOpen();
-        }}
-        onKeyDown={(event) => {
-          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-            event.preventDefault();
-            if (!open) {
-              setHighlight(event.key === 'ArrowUp' ? Math.max(0, filteredOptions.length - 1) : 0);
-              toggleOpen();
-            } else if (filteredOptions.length > 0) {
-              const direction = event.key === 'ArrowDown' ? 1 : -1;
-              setHighlight((current) => (current + direction + filteredOptions.length) % filteredOptions.length);
+      <span class="custom-select-searchable-body">
+        {!searching && hasCustomSelectedDisplay && (
+          <span class="custom-select-selected-display">{selectedDisplay}</span>
+        )}
+        <input
+          ref={inputRef}
+          type="text"
+          role="combobox"
+          aria-label={ariaLabel}
+          aria-expanded={open}
+          aria-controls={`select-listbox-${listboxId}`}
+          aria-autocomplete="list"
+          aria-activedescendant={open && filteredOptions[highlight]
+            ? `select-option-${listboxId}-${filteredOptions[highlight]!.value}`
+            : undefined}
+          autoComplete="off"
+          spellcheck={false}
+          disabled={disabled}
+          class={!searching && hasCustomSelectedDisplay ? 'has-custom-selected' : ''}
+          value={searching ? query : selectedText}
+          onFocus={() => { if (!open) toggleOpen(); }}
+          onInput={(event) => {
+            setSearching(true);
+            setQuery((event.target as HTMLInputElement).value);
+            if (!open) toggleOpen();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              event.preventDefault();
+              if (!open) {
+                setHighlight(event.key === 'ArrowUp' ? Math.max(0, filteredOptions.length - 1) : 0);
+                toggleOpen();
+              } else if (filteredOptions.length > 0) {
+                const direction = event.key === 'ArrowDown' ? 1 : -1;
+                setHighlight((current) => (current + direction + filteredOptions.length) % filteredOptions.length);
+              }
+            } else if (event.key === 'Enter') {
+              event.preventDefault();
+              const option = open ? filteredOptions[highlight] : selected;
+              if (option) {
+                onChange(option.value);
+                setSearching(false);
+                setOpen(false);
+              }
             }
-          } else if (event.key === 'Enter') {
-            event.preventDefault();
-            const option = open ? filteredOptions[highlight] : selected;
-            if (option) {
-              onChange(option.value);
-              setSearching(false);
-              setOpen(false);
-            }
-          }
-        }}
-      />
+          }}
+        />
+      </span>
       <svg class="custom-select-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none"
         stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <polyline points="6 9 12 15 18 9" />

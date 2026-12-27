@@ -14437,6 +14437,24 @@ html[data-keyboard-open] .chat-landing {
   padding: 0 8px;
 }
 
+.custom-select-searchable-body {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+}
+
+.custom-select-selected-display {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .custom-select-trigger--searchable input {
   flex: 1 1 auto;
   width: 100%;
@@ -14448,6 +14466,14 @@ html[data-keyboard-open] .chat-landing {
   background: transparent;
   color: inherit;
   font: inherit;
+}
+
+.custom-select-trigger--searchable input.has-custom-selected {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  color: transparent;
+  caret-color: transparent;
 }
 
 .custom-select-trigger--searchable input:disabled {
@@ -14833,7 +14859,9 @@ html[data-keyboard-open] .chat-landing {
 /* 上游模型候选下拉菜单 */
 .provider-form-model-menu {
   position: fixed;
-  max-height: 260px;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -14903,16 +14931,18 @@ html[data-keyboard-open] .chat-landing {
   line-height: 15px;
 }
 
-.provider-form-model-option-dot-sep {
-  opacity: 0.5;
-  flex-shrink: 0;
-}
-
 .provider-form-model-option-url {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--app-monospace-font-family);
+}
+
+.provider-form-model-option-endpoint > .provider-proto-select-item {
+  flex: 0 0 auto;
 }
 
 .provider-form-model-option-icon {

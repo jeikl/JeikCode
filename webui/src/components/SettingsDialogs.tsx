@@ -1873,7 +1873,8 @@ function ProviderFormDialog({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelMenuPos, setModelMenuPos] = useState<{ top: number; left: number; width: number; maxHeight: number } | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
-  const modelRowRef = useRef<HTMLDivElement | null>(null);
+  const modelInputRef = useRef<HTMLInputElement | null>(null);
+  const modelRefreshRef = useRef<HTMLButtonElement | null>(null);
   const [highlight, setHighlight] = useState(0);
   const [highlightActive, setHighlightActive] = useState(false);
   const modelWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2039,11 +2040,12 @@ function ProviderFormDialog({
       return;
     }
     const place = () => {
-      const anchor = modelRowRef.current;
+      const anchor = modelInputRef.current;
       const menu = modelMenuRef.current;
       if (!anchor || !menu) return;
       const zoom = getPageZoom() || 1;
       const rect = anchor.getBoundingClientRect();
+      const refreshRect = modelRefreshRef.current?.getBoundingClientRect();
       const viewport = window.visualViewport;
       const viewLeft = (viewport?.offsetLeft ?? 0) / zoom;
       const viewTop = (viewport?.offsetTop ?? 0) / zoom;
@@ -2051,13 +2053,30 @@ function ProviderFormDialog({
       const viewHeight = (viewport?.height ?? window.innerHeight) / zoom;
       const margin = 8;
       const gap = 4;
-      const width = Math.max(0, Math.min(rect.width / zoom, viewWidth - margin * 2));
+      const maxWidth = Math.max(0, viewWidth - margin * 2);
+      // 先量内容宽度，再以“输入框左边缘到刷新按钮右边缘”的距离为下限。
+      const previousWidth = menu.style.width;
+      const previousMinWidth = menu.style.minWidth;
+      const previousMaxWidth = menu.style.maxWidth;
+      menu.style.width = 'max-content';
+      menu.style.minWidth = '0';
+      menu.style.maxWidth = `${maxWidth}px`;
+      const naturalWidth = menu.getBoundingClientRect().width / zoom;
+      menu.style.width = previousWidth;
+      menu.style.minWidth = previousMinWidth;
+      menu.style.maxWidth = previousMaxWidth;
+      const minWidth = Math.max(
+        rect.width / zoom,
+        refreshRect ? (refreshRect.right - rect.left) / zoom : 0,
+      );
+      const width = Math.max(0, Math.min(Math.max(minWidth, naturalWidth), maxWidth));
       const left = Math.max(viewLeft + margin, Math.min(rect.left / zoom, viewLeft + viewWidth - width - margin));
       const borderHeight = Math.max(0, menu.offsetHeight - menu.clientHeight);
       const naturalHeight = Math.ceil(menu.scrollHeight + borderHeight);
       const spaceBelow = viewTop + viewHeight - rect.bottom / zoom - gap - margin;
       const spaceAbove = rect.top / zoom - viewTop - gap - margin;
-      const openBelow = spaceBelow >= naturalHeight || spaceBelow >= spaceAbove;
+      const minUsefulBelow = Math.min(naturalHeight, 240);
+      const openBelow = spaceBelow >= minUsefulBelow || spaceBelow >= spaceAbove;
       const maxHeight = Math.max(48, Math.min(naturalHeight, openBelow ? spaceBelow : spaceAbove));
       const top = openBelow
         ? rect.bottom / zoom + gap
@@ -2079,7 +2098,7 @@ function ProviderFormDialog({
       window.visualViewport?.removeEventListener('resize', place);
       window.visualViewport?.removeEventListener('scroll', place);
     };
-  }, [modelMenuOpen, filtered.length]);
+  }, [modelMenuOpen, filtered]);
 
   const applyCapabilitiesToDraft = (tagKey: string, next: ModelCapabilities, force = false) => {
     setDrafts((previous) => {
@@ -2610,9 +2629,10 @@ function ProviderFormDialog({
               <label class="provider-form-field-label" for={modelInputId}>{t('settings.modelId')}</label>
               <div class="provider-form-inline-control">
                 <div class="provider-form-combobox" ref={modelWrapRef}>
-                  <div class="provider-form-model-row" ref={modelRowRef}>
+                  <div class="provider-form-model-row">
                     <div class="provider-form-model-input-wrap">
                       <input
+                        ref={modelInputRef}
                         id={modelInputId}
                         class={'menu-input provider-form-model-input' + (model.trim() ? ' has-add' : '')}
                         type="text"
@@ -2689,6 +2709,7 @@ function ProviderFormDialog({
                       </button>
                     </div>
                     <button
+                      ref={modelRefreshRef}
                       type="button"
                       class={'btn provider-form-refresh-btn' + (fetching ? ' is-loading' : '')}
                       disabled={fetching || !selectedAccount || refreshTargets.length === 0}
@@ -2722,10 +2743,11 @@ function ProviderFormDialog({
                         top: `${modelMenuPos.top}px`,
                         left: `${modelMenuPos.left}px`,
                         width: `${modelMenuPos.width}px`,
+                        minWidth: `${modelMenuPos.width}px`,
                         maxHeight: `${modelMenuPos.maxHeight}px`,
                         visibility: 'visible',
                         zIndex: 2_147_483_647,
-                      } : { position: 'fixed', top: '0', left: '0', visibility: 'hidden', zIndex: 2_147_483_647 }}
+                      } : { position: 'fixed', top: '0', left: '0', width: 'max-content', maxWidth: 'calc(100vw - 16px)', visibility: 'hidden', zIndex: 2_147_483_647 }}
                     >
                       {filtered.slice(0, 80).map((entry, index) => {
                         const alreadyAdded = tags.some((tag) => tag.model === entry.id);
@@ -2748,8 +2770,7 @@ function ProviderFormDialog({
                             <span class="provider-form-model-option-main">
                               <span class="provider-form-model-option-id">{entry.id}</span>
                               <span class="provider-form-model-option-endpoint">
-                                <span class="provider-form-model-option-url">{entry.base_url}</span>
-                                <span class="provider-form-model-option-dot-sep">·</span>
+                                <span class="provider-form-model-option-url" title={entry.base_url}>{entry.base_url}</span>
                                 <span class={`provider-proto-select-item proto-${protocolTag(entry.protocol)?.tone ?? 'neutral'}`}>
                                   {formatProtocolShortLabel(entry.protocol)}
                                 </span>
