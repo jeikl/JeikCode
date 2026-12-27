@@ -267,7 +267,7 @@ fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::R
          PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -4096;
+         PRAGMA cache_size = -2048;
          PRAGMA wal_autocheckpoint = 500;
          PRAGMA journal_size_limit = 67108864;",
     )
@@ -282,7 +282,7 @@ fn configure_reader_conn(conn: &Connection) -> io::Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -2048;",
+         PRAGMA cache_size = -1024;",
     )
     .map_err(io_err)?;
     conn.execute_batch(mmap_pragma_sql()).map_err(io_err)

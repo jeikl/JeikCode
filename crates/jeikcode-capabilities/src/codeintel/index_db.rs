@@ -76,21 +76,25 @@ impl IndexDb {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
 
-        // Performance & concurrency tunings. Incremental agent edits must not
-        // stall on fsync or a cold page cache. mmap/cache used to be 512MB/128MB,
-        // which on a 16GB Linux box competing with a 15k-file first index left
-        // nothing for sshd. 128MB mmap + 32MB cache is enough for single-row
-        // upserts; journal_size_limit caps WAL growth between checkpoints.
+        // Performance & memory tunings: keep WAL single-row upserts snappy while
+        // bounding resident page cache and avoiding Windows mmap working-set bloat.
+        let mmap_pragma = if cfg!(windows) {
+            "PRAGMA mmap_size = 0;"
+        } else {
+            "PRAGMA mmap_size = 67108864;"
+        };
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -32768;
-             PRAGMA mmap_size = 134217728;
+             PRAGMA cache_size = -8192;
              PRAGMA journal_size_limit = 67108864;
-             PRAGMA wal_autocheckpoint = 1000;
-             CREATE TABLE IF NOT EXISTS meta (
+             PRAGMA wal_autocheckpoint = 1000;",
+        )?;
+        conn.execute_batch(mmap_pragma)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );

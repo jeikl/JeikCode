@@ -489,12 +489,25 @@ export function invalidateCapabilitiesCache(): void {
 }
 
 export function invalidateApiGetCache(mutatedPath?: string): void {
+  const isChatSubMutation =
+    Boolean(mutatedPath) &&
+    (mutatedPath === '/chat' ||
+      mutatedPath!.startsWith('/chat/')) &&
+    mutatedPath !== '/chat/stop';
   for (const key of [...getCache.keys()]) {
-    if (key.includes('/projects') || key.includes('/sessions') || key.includes('/chat')) {
+    if (isChatSubMutation) {
+      // Routine chat/queue/steer mutations must not blow away the project session
+      // list TTL or ETag cache on every turn event.
+      if (key.includes('/chat')) {
+        getCache.delete(key);
+      }
+    } else if (key.includes('/projects') || key.includes('/sessions') || key.includes('/chat')) {
       getCache.delete(key);
     }
   }
-  projectSessionsEtagCache.clear();
+  if (!isChatSubMutation) {
+    projectSessionsEtagCache.clear();
+  }
   if (
     mutatedPath &&
     CONFIG_MUTATION_PREFIXES.some(

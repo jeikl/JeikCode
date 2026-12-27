@@ -151,12 +151,47 @@ const DB_TARGET_RATIO = 0.8;
 let evictionScheduled = false;
 
 // L1 内存 LRU 缓存 (0.00ms 极速响应)
+import { recordPerfSpan } from './perfMonitor.ts';
+
+const MAX_FILE_CACHE_ENTRIES = 64;
+const MAX_FILE_CACHE_CHARS = 4 * 1024 * 1024;
+const MAX_TREE_CACHE_ENTRIES = 64;
+
 const memoryCache = new Map<string, CachedSessionData>();
 let memoryCacheBytes = 0;
 /** 已见过的最大 revision（按 key）。即使 L1 尚未水合，也能拦住旧快照回写。 */
 const knownRevisions = new Map<string, number>();
 const fileMemoryCache = new Map<string, string>();
+let fileMemoryCacheChars = 0;
 const treeMemoryCache = new Map<string, any>();
+
+function setFileMemoryCache(key: string, content: string): void {
+  const prev = fileMemoryCache.get(key);
+  if (prev !== undefined) {
+    fileMemoryCacheChars = Math.max(0, fileMemoryCacheChars - prev.length);
+    fileMemoryCache.delete(key);
+  }
+  if (content.length > MAX_FILE_CACHE_CHARS) return;
+  fileMemoryCache.set(key, content);
+  fileMemoryCacheChars += content.length;
+  while (fileMemoryCache.size > MAX_FILE_CACHE_ENTRIES || fileMemoryCacheChars > MAX_FILE_CACHE_CHARS) {
+    const oldest = fileMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    const removed = fileMemoryCache.get(oldest) ?? '';
+    fileMemoryCache.delete(oldest);
+    fileMemoryCacheChars = Math.max(0, fileMemoryCacheChars - removed.length);
+  }
+}
+
+function setTreeMemoryCache(key: string, tree: any): void {
+  if (treeMemoryCache.has(key)) treeMemoryCache.delete(key);
+  treeMemoryCache.set(key, tree);
+  while (treeMemoryCache.size > MAX_TREE_CACHE_ENTRIES) {
+    const oldest = treeMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    treeMemoryCache.delete(oldest);
+  }
+}
 
 function makeKey(projectHash: string, sessionId: string): string {
   return `${projectHash}:${sessionId}`;
@@ -626,7 +661,7 @@ async function persistEntry(entry: CachedSessionData): Promise<void> {
  * - 同一 key 只保留最后一次（画布是快照，旧版本无意义）；
  * - 页面隐藏/卸载前强制冲刷（flushPendingPersist），绝不丢最后状态。
  */
-const PERSIST_MIN_INTERVAL_MS = 4_000;
+const PERSIST_MIN_INTERVAL_MS = 12_000;
 const pendingPersist = new Map<string, CachedSessionData>();
 let persistScheduled = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -679,7 +714,16 @@ export async function flushPendingPersist(): Promise<void> {
   pendingPersist.clear();
   lastPersistAt = Date.now();
   for (const entry of entries) {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
     await persistEntry(entry);
+    if (t0 > 0) {
+      recordPerfSpan(
+        'idb_persist',
+        performance.now() - t0,
+        entry.size ?? 0,
+        `${entry.sessionId.slice(0, 8)}:${entry.messages?.length ?? 0}rows`,
+      );
+    }
   }
 }
 
@@ -798,6 +842,7 @@ export async function clearAllSessionCache(): Promise<void> {
   memoryCacheBytes = 0;
   knownRevisions.clear();
   fileMemoryCache.clear();
+  fileMemoryCacheChars = 0;
   treeMemoryCache.clear();
   const db = await getDB();
   if (!db) return;
@@ -835,7 +880,7 @@ export async function getCachedFileContent(path: string): Promise<string | null>
       req.onsuccess = () => {
         const res = req.result;
         if (res && typeof res.content === 'string') {
-          fileMemoryCache.set(norm, res.content);
+          setFileMemoryCache(norm, res.content);
           resolve(res.content);
         } else {
           resolve(null);
@@ -853,7 +898,7 @@ export async function getCachedFileContent(path: string): Promise<string | null>
  */
 export async function saveCachedFileContent(path: string, content: string): Promise<void> {
   const norm = path.replace(/\\/g, '/');
-  fileMemoryCache.set(norm, content);
+  setFileMemoryCache(norm, content);
 
   const db = await getDB();
   if (!db || !db.objectStoreNames.contains(STORE_FILES)) return;
@@ -883,7 +928,7 @@ export async function getCachedDirectoryTree<T = any>(path: string): Promise<T |
       req.onsuccess = () => {
         const res = req.result;
         if (res && res.tree) {
-          treeMemoryCache.set(norm, res.tree);
+          setTreeMemoryCache(norm, res.tree);
           resolve(res.tree as T);
         } else {
           resolve(null);
@@ -901,7 +946,7 @@ export async function getCachedDirectoryTree<T = any>(path: string): Promise<T |
  */
 export async function saveCachedDirectoryTree(path: string, tree: any): Promise<void> {
   const norm = (path || 'root').replace(/\\/g, '/');
-  treeMemoryCache.set(norm, tree);
+  setTreeMemoryCache(norm, tree);
 
   const db = await getDB();
   if (!db || !db.objectStoreNames.contains(STORE_TREES)) return;

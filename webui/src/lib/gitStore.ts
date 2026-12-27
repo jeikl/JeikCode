@@ -10,6 +10,7 @@ import {
   type GitRepoInfo,
 } from '../api.ts';
 import { gitPanelFingerprint, toolTouchesWorktree } from './gitRefresh.ts';
+import { recordPerfSpan } from './perfMonitor.ts';
 
 export { toolTouchesWorktree };
 
@@ -299,7 +300,7 @@ class ProjectGitManager {
     // Multiple GitPanel mounts/subscriptions can schedule the same initial
     // refresh back-to-back. Coalesce them unless this is an explicit force-all
     // mutation/remote invalidation.
-    if (!options.forceAll && now - (this.lastScheduledRefresh.get(key) ?? 0) < 2000) {
+    if (!options.forceAll && now - (this.lastScheduledRefresh.get(key) ?? 0) < 5000) {
       return Promise.resolve();
     }
     this.lastScheduledRefresh.set(key, now);
@@ -319,16 +320,16 @@ class ProjectGitManager {
       if (!ctrl) return;
 
       if (ctrl.running) {
-        // Duplicate mount/effect requests share the in-flight result. Only a
-        // force-all invalidation (mutation/remote event) needs a follow-up run.
+        // Coalesce duplicate or invalidating refreshes behind the active run
+        // instead of aborting and re-spawning git subprocesses repeatedly.
         if (options.forceAll) {
           ctrl.needsFollowup = true;
-          ctrl.abortController?.abort();
         }
         return;
       }
 
       ctrl.running = true;
+      const runStarted = performance.now();
       const abortController = typeof AbortController === 'function' ? new AbortController() : null;
       ctrl.abortController = abortController;
       const signal = abortController?.signal;
@@ -421,6 +422,7 @@ class ProjectGitManager {
         this.states.set(key, nextState);
         this.saveToStorage(key, nextState);
         this.notify(key);
+        recordPerfSpan('git_refresh', performance.now() - runStarted, newCommits.length, options.reason || 'auto');
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) {
           return;
