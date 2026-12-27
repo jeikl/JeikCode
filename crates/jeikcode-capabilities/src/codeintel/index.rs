@@ -1835,6 +1835,7 @@ struct LoadedDiskCache {
     walk_fp: u64,
     units: HashMap<PathBuf, FileUnit>,
     graph: CodeGraph,
+    headers_only: bool,
 }
 
 fn load_disk_cache(root: &Path) -> Option<LoadedDiskCache> {
@@ -1855,18 +1856,37 @@ fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimin
     timings.open_ms = duration_ms_u64(t_open.elapsed());
     crate::session::perf_trace::record_phase_mem("ci_disk_open");
 
+    // Load and shrink the composed graph BEFORE reading file_units so cold
+    // restart can stream metadata-only unit headers instead of holding every
+    // file's full AST payload alongside the graph (~80+ MiB peak saved).
+    let t_graph = Instant::now();
+    let mut graph_opt = db.load_graph().filter(|g| g.node_count() > 0);
+    timings.graph_ms = duration_ms_u64(t_graph.elapsed());
+    crate::session::perf_trace::record_phase_mem("ci_load_graph");
+    if let Some(ref mut g) = graph_opt {
+        g.shrink_to_fit();
+        crate::session::perf_trace::record_phase_mem("ci_graph_shrink");
+    }
+
     let t_units = Instant::now();
-    let units = db.load_units();
+    let (units, graph, headers_only) = if let Some(g) = graph_opt {
+        let headers = db.load_unit_headers();
+        if !headers.is_empty() && graph_covers_units(&headers, &g) {
+            (headers, g, true)
+        } else {
+            drop(headers);
+            let full = db.load_units();
+            (full, g, false)
+        }
+    } else {
+        let full = db.load_units();
+        (full, CodeGraph::new(), false)
+    };
     timings.units_ms = duration_ms_u64(t_units.elapsed());
     crate::session::perf_trace::record_phase_mem("ci_load_units");
     if units.is_empty() {
         return (None, timings);
     }
-
-    let t_graph = Instant::now();
-    let graph = db.load_graph().unwrap_or_else(CodeGraph::new);
-    timings.graph_ms = duration_ms_u64(t_graph.elapsed());
-    crate::session::perf_trace::record_phase_mem("ci_load_graph");
 
     let t_fp = Instant::now();
     let walk_fp = db.get_walk_fp().unwrap_or(0);
@@ -1877,6 +1897,7 @@ fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimin
             walk_fp,
             units,
             graph,
+            headers_only,
         }),
         timings,
     )
@@ -4068,7 +4089,7 @@ impl CodeIndex {
                 if let Some(index) = guard.candidate_index.clone() {
                     return Some(index);
                 }
-                if guard.building_candidates {
+                if guard.building || guard.building_candidates {
                     guard = self.cv.wait(guard).unwrap();
                     continue;
                 }
@@ -4518,15 +4539,16 @@ impl CodeIndex {
 
                 if let Some(disk) = disk_opt {
                     let disk_fp = disk.walk_fp;
+                    let headers_only = disk.headers_only;
                     let mut loaded = disk.units;
                     let mut disk_graph = disk.graph;
                     let purged_ext =
                         strip_out_of_root_units(&root, &mut loaded, Some(&mut disk_graph));
                     if !purged_ext.is_empty() {
                         persist_units_incremental(&root, &[], &purged_ext);
+                        disk_graph.shrink_to_fit();
+                        crate::session::perf_trace::record_phase_mem("ci_graph_shrink");
                     }
-                    disk_graph.shrink_to_fit();
-                    crate::session::perf_trace::record_phase_mem("ci_graph_shrink");
                     crate::session::perf_trace::record_op(
                         "codeindex_load_disk",
                         None,
@@ -4536,12 +4558,15 @@ impl CodeIndex {
                     );
 
                     let t_heal = Instant::now();
-                    heal_empty_code_units(&mut loaded);
+                    if !headers_only {
+                        heal_empty_code_units(&mut loaded);
+                    }
                     diag.disk_heal_ms = duration_ms_u64(t_heal.elapsed());
 
                     let t_cover = Instant::now();
-                    let disk_graph_ok =
-                        disk_graph.node_count() > 0 && graph_covers_units(&loaded, &disk_graph);
+                    let disk_graph_ok = headers_only
+                        || (disk_graph.node_count() > 0
+                            && graph_covers_units(&loaded, &disk_graph));
                     diag.disk_cover_check_ms = duration_ms_u64(t_cover.elapsed());
 
                     if !loaded.is_empty() {
@@ -4577,11 +4602,13 @@ impl CodeIndex {
                             }
                             // Graph already holds the symbols. Drop node/call
                             // payloads so a 15k-file restart is not 2× RSS.
-                            for u in loaded.values_mut() {
-                                u.nodes.clear();
-                                u.nodes.shrink_to_fit();
-                                u.calls.clear();
-                                u.calls.shrink_to_fit();
+                            if !headers_only {
+                                for u in loaded.values_mut() {
+                                    u.nodes.clear();
+                                    u.nodes.shrink_to_fit();
+                                    u.calls.clear();
+                                    u.calls.shrink_to_fit();
+                                }
                             }
                             crate::session::perf_trace::record_phase_mem("ci_units_clear");
                             Arc::new(disk_graph)
@@ -5218,6 +5245,7 @@ impl CodeIndex {
         guard.last_stats = Some(stats);
         guard.building = false;
         self.cv.notify_all();
+        crate::session::perf_trace::record_phase_mem("ci_reconcile_done");
         g
     }
 }

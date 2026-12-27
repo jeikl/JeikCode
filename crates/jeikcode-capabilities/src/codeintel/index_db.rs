@@ -235,6 +235,74 @@ impl IndexDb {
         map
     }
 
+    /// Loads metadata-only `FileUnit` headers in bounded 128-row chunks so cold
+    /// start with a valid `graph_meta` snapshot never holds every file's full
+    /// `nodes`/`calls` payload in memory at once. Empty-unit tombstone healing
+    /// runs before stripping payloads so legacy rows still get retried once.
+    pub fn load_unit_headers(&self) -> HashMap<PathBuf, FileUnit> {
+        use rayon::prelude::*;
+
+        const CHUNK_SIZE: usize = 128;
+        let mut map = HashMap::new();
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return map,
+        };
+        let mut stmt = match conn.prepare("SELECT path, data FROM file_units") {
+            Ok(s) => s,
+            Err(_) => return map,
+        };
+        let mut rows = match stmt.query([]) {
+            Ok(r) => r,
+            Err(_) => return map,
+        };
+
+        let flush_batch = |batch: Vec<(String, Vec<u8>)>, out: &mut HashMap<PathBuf, FileUnit>| {
+            let decoded: Vec<(PathBuf, FileUnit)> = batch
+                .into_par_iter()
+                .filter_map(|(p, blob)| {
+                    let decompressed = zstd::stream::decode_all(&blob[..]).ok()?;
+                    let mut unit = bincode::deserialize::<FileUnit>(&decompressed).ok()?;
+                    let norm_p = super::index::normalize_index_path(&PathBuf::from(p));
+                    let was_empty = unit.nodes.is_empty() && unit.calls.is_empty();
+                    if !unit.parse_failed
+                        && unit.len > 0
+                        && was_empty
+                        && super::lang::Lang::detect(&norm_p).is_some_and(|lang| lang.is_indexed())
+                    {
+                        unit.parse_failed = true;
+                    }
+                    unit.nodes = Vec::new();
+                    unit.calls = Vec::new();
+                    Some((norm_p, unit))
+                })
+                .collect();
+            out.reserve(decoded.len());
+            for (p, u) in decoded {
+                out.insert(p, u);
+            }
+        };
+
+        let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(CHUNK_SIZE);
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(path_str) = row.get::<_, String>(0) else {
+                continue;
+            };
+            let Ok(blob) = row.get::<_, Vec<u8>>(1) else {
+                continue;
+            };
+            batch.push((path_str, blob));
+            if batch.len() >= CHUNK_SIZE {
+                let to_decode = std::mem::replace(&mut batch, Vec::with_capacity(CHUNK_SIZE));
+                flush_batch(to_decode, &mut map);
+            }
+        }
+        if !batch.is_empty() {
+            flush_batch(batch, &mut map);
+        }
+        map
+    }
+
     /// Loads the cached `CodeGraph` from SQLite.
     pub fn load_graph(&self) -> Option<CodeGraph> {
         let conn = self.conn.lock().ok()?;

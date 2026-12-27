@@ -44,13 +44,21 @@ impl CandidateIndex {
     /// Release spare HashMap/Vec capacity after bulk postings construction.
     pub fn shrink_to_fit(&mut self) {
         for v in self.cjk_bigrams.values_mut() {
-            v.shrink_to_fit();
+            if v.capacity() > v.len().saturating_add(4) {
+                v.shrink_to_fit();
+            }
         }
-        self.cjk_bigrams.shrink_to_fit();
+        if self.cjk_bigrams.capacity() > self.cjk_bigrams.len().saturating_mul(2) {
+            self.cjk_bigrams.shrink_to_fit();
+        }
         for v in self.ascii_terms.values_mut() {
-            v.shrink_to_fit();
+            if v.capacity() > v.len().saturating_add(4) {
+                v.shrink_to_fit();
+            }
         }
-        self.ascii_terms.shrink_to_fit();
+        if self.ascii_terms.capacity() > self.ascii_terms.len().saturating_mul(2) {
+            self.ascii_terms.shrink_to_fit();
+        }
     }
 
     /// Non-blocking memory occupancy breakdown for `JEIKCODE_PERF_TRACE`.
@@ -150,7 +158,9 @@ impl CandidateIndex {
 
         let nodes: Vec<(SymbolId, &super::super::graph::SymbolNode)> =
             graph.nodes.iter().map(|(&id, node)| (id, node)).collect();
-        let workers = rayon::current_num_threads().clamp(1, 8);
+        // Bound parallel shard maps to 2 so peak duplication stays ~2x instead of
+        // ~8x (and avoids scattering segments across 8 mimalloc thread heaps).
+        let workers = rayon::current_num_threads().clamp(1, 2);
         let chunk_size = nodes.len().div_ceil(workers);
         let shards: Vec<(
             HashMap<String, Vec<SymbolId>>,
