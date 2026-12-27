@@ -14063,10 +14063,35 @@ fn read_display_with_cache(
     Some((meta, records))
 }
 
+const MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const DISPLAY_TRANSCRIPT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+fn next_transcript_cache_access_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn transcript_turns_mem_bytes(turns: &[jeikcode_capabilities::session::TurnRecord]) -> u64 {
+    let mut bytes = 0u64;
+    for t in turns {
+        bytes = bytes.saturating_add(t.user.capacity() as u64);
+        bytes = bytes.saturating_add(t.assistant.capacity() as u64);
+        bytes = bytes.saturating_add(t.reasoning.capacity() as u64);
+        for tool in &t.tools {
+            bytes = bytes.saturating_add(tool.args.capacity() as u64);
+            bytes = bytes.saturating_add(tool.result.capacity() as u64);
+        }
+    }
+    bytes
+}
+
 /// Single-entry cache for the parsed raw transcript guarded by opaque `RevisionToken`.
 struct DisplayTranscriptCache {
     key: String,
     rev: Option<jeikcode_capabilities::session::RevisionToken>,
+    mem_bytes: u64,
+    last_access: std::time::Instant,
+    last_access_seq: u64,
     turns: Arc<Vec<jeikcode_capabilities::session::TurnRecord>>,
 }
 
@@ -14081,10 +14106,53 @@ fn display_transcript_cache_shards(
     })
 }
 
-fn display_transcript_cache_shard(
-    key: &str,
-) -> &'static std::sync::Mutex<Option<DisplayTranscriptCache>> {
-    &display_transcript_cache_shards()[display_cache_shard_idx(key)]
+fn sweep_idle_display_transcript_cache() -> usize {
+    let mut evicted = 0usize;
+    let now = std::time::Instant::now();
+    for shard in display_transcript_cache_shards() {
+        if let Ok(mut guard) = shard.try_lock() {
+            if let Some(cache) = guard.as_ref() {
+                if now.duration_since(cache.last_access) >= DISPLAY_TRANSCRIPT_CACHE_TTL {
+                    *guard = None;
+                    evicted += 1;
+                }
+            }
+        }
+    }
+    evicted
+}
+
+fn evict_display_transcript_cache_overflow(keep_shard_idx: usize) {
+    let shards = display_transcript_cache_shards();
+    loop {
+        let mut total = 0u64;
+        let mut oldest: Option<(usize, u64)> = None;
+        for (idx, shard) in shards.iter().enumerate() {
+            if let Ok(guard) = shard.try_lock() {
+                if let Some(cache) = guard.as_ref() {
+                    total = total.saturating_add(cache.mem_bytes);
+                    if idx != keep_shard_idx
+                        && oldest.map_or(true, |(_, seq)| cache.last_access_seq < seq)
+                    {
+                        oldest = Some((idx, cache.last_access_seq));
+                    }
+                }
+            }
+        }
+        if total <= MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES {
+            break;
+        }
+        let Some((victim_idx, _)) = oldest else {
+            break;
+        };
+        if let Ok(mut guard) = shards[victim_idx].try_lock() {
+            if guard.take().is_none() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
 }
 
 fn display_transcript_cache_memory_stats() -> serde_json::Value {
@@ -14098,16 +14166,7 @@ fn display_transcript_cache_memory_stats() -> serde_json::Value {
                 entries += 1;
                 let turns = cache.turns.len();
                 turns_total += turns;
-                let mut bytes = 0u64;
-                for t in cache.turns.iter() {
-                    bytes = bytes.saturating_add(t.user.capacity() as u64);
-                    bytes = bytes.saturating_add(t.assistant.capacity() as u64);
-                    bytes = bytes.saturating_add(t.reasoning.capacity() as u64);
-                    for tool in &t.tools {
-                        bytes = bytes.saturating_add(tool.args.capacity() as u64);
-                        bytes = bytes.saturating_add(tool.result.capacity() as u64);
-                    }
-                }
+                let bytes = cache.mem_bytes;
                 text_bytes = text_bytes.saturating_add(bytes);
                 top.push(serde_json::json!({
                     "key": cache.key.chars().take(16).collect::<String>(),
@@ -14121,13 +14180,16 @@ fn display_transcript_cache_memory_stats() -> serde_json::Value {
         "entries": entries,
         "turns_total": turns_total,
         "text_bytes": text_bytes,
+        "cap_bytes": MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES,
+        "ttl_secs": DISPLAY_TRANSCRIPT_CACHE_TTL.as_secs(),
         "top_entries": top,
     })
 }
 
 /// Read the append-only transcript for display reconstruction, with a
-/// fingerprint-guarded per-shard cache. `None` means the transcript cannot
-/// be read (no file / corrupt); callers then keep the snapshot-only projection.
+/// fingerprint-guarded per-shard cache (capped at 16 MiB globally with 5-minute
+/// idle eviction). `None` means the transcript cannot be read (no file / corrupt);
+/// callers then keep the snapshot-only projection.
 fn load_display_transcript(
     project_hash: &str,
     id: &str,
@@ -14137,20 +14199,34 @@ fn load_display_transcript(
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(project_hash));
     let rev = manager.transcript_revision(id);
     let key = manager.transcript_cache_key(id);
-    let cache_shard = display_transcript_cache_shard(&key);
+    let shard_idx = display_cache_shard_idx(&key);
+    let cache_shard = &display_transcript_cache_shards()[shard_idx];
 
     let mut guard = cache_shard.lock().ok()?;
-    if let Some(cache) = guard.as_ref() {
+    if let Some(cache) = guard.as_mut() {
         if cache.key == key && cache.rev == rev {
+            cache.last_access = std::time::Instant::now();
+            cache.last_access_seq = next_transcript_cache_access_seq();
             return Some(cache.turns.clone());
         }
     }
     let turns = Arc::new(manager.read_transcript_turns_all(id).ok()?);
-    *guard = Some(DisplayTranscriptCache {
-        key,
-        rev,
-        turns: turns.clone(),
-    });
+    let mem_bytes = transcript_turns_mem_bytes(&turns);
+    if mem_bytes <= MAX_DISPLAY_TRANSCRIPT_CACHE_BYTES {
+        *guard = Some(DisplayTranscriptCache {
+            key,
+            rev,
+            mem_bytes,
+            last_access: std::time::Instant::now(),
+            last_access_seq: next_transcript_cache_access_seq(),
+            turns: turns.clone(),
+        });
+        drop(guard);
+        evict_display_transcript_cache_overflow(shard_idx);
+    } else {
+        // Oversized single transcript: serve it to the caller without pinning it in RAM.
+        *guard = None;
+    }
     Some(turns)
 }
 
@@ -34872,24 +34948,29 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     reconcile_all_stale_steer_queues().await;
     jeikcode_capabilities::session::perf_trace::record_phase_mem("after_reconcile_steer");
 
-    if perf_os::has_allocator_collect_hook() {
+    {
         let active_chats = state.active_chats.clone();
+        let has_collect_hook = perf_os::has_allocator_collect_hook();
         tokio::spawn(async move {
-            // Gently return idle freed pages and abandoned thread segments without
-            // enabling `purge_delay = 0` (which caused 42 GiB / 2 min commit churn).
+            // Sweep idle `display_transcript_cache` entries on every platform, and
+            // when a custom allocator collect hook is registered (e.g. opt-in
+            // `JEIKCODE_ALLOCATOR=mimalloc`), reclaim idle freed segments too.
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip the immediate startup tick so cold boot stays completely untouched.
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if active_chats
-                    .shards
-                    .active_count
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    == 0
+                let evicted = sweep_idle_display_transcript_cache();
+                if has_collect_hook
+                    && active_chats
+                        .shards
+                        .active_count
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        == 0
                 {
-                    let _ = tokio::task::spawn_blocking(|| {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = evicted;
                         jeikcode_capabilities::session::perf_trace::record_phase_mem(
                             "mi_collect_before",
                         );
