@@ -2339,6 +2339,17 @@ fn upstream_cache() -> &'static Mutex<HashMap<String, CachedUpstreamModels>> {
     UPSTREAM_MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Non-blocking summary of the upstream model discovery cache.
+pub(crate) fn cache_stats_json() -> serde_json::Value {
+    match upstream_cache().try_lock() {
+        Ok(g) => serde_json::json!({
+            "entries": g.len(),
+            "models_total": g.values().map(|v| v.models.len()).sum::<usize>(),
+        }),
+        Err(_) => serde_json::json!({ "contended": true }),
+    }
+}
+
 fn upstream_cache_key(req: &UpstreamModelsRequest, resolved: &UpstreamResolve) -> String {
     let owner = req
         .account

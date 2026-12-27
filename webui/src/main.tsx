@@ -6,6 +6,8 @@ import { ensureRandomUUIDPolyfill } from './lib/randomId';
 import { initPageZoom, initEditorFontSize } from './lib/pageZoom';
 import { installViewportSync } from './lib/viewport';
 import { installNativeContextMenuSuppression } from './lib/nativeContextMenu';
+import { autoStartPerfMonitorIfFlagged, registerPerfCacheStats } from './lib/perfMonitor';
+import { getSessionCacheStats } from './lib/sessionCache';
 // Bundled UI sans, monospace, and landing serif (offline-ready, crisp lowercase Latin).
 import '@fontsource-variable/geist';
 import '@fontsource-variable/geist-mono';
@@ -48,6 +50,8 @@ initEditorFontSize();
 installViewportSync();
 // 禁用桌面 WebView 与浏览器原生右键菜单（保留自定义菜单及输入框原生编辑菜单）
 installNativeContextMenuSuppression();
+registerPerfCacheStats('session_cache', getSessionCacheStats);
+autoStartPerfMonitorIfFlagged();
 
 render(
   <SettingsProvider>

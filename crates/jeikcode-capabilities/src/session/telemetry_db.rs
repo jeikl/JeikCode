@@ -46,6 +46,17 @@ const DROP_WARN_EVERY: u64 = 256;
 
 static SHARED_TELEMETRY_DBS: OnceLock<Mutex<HashMap<PathBuf, Arc<TelemetryDb>>>> = OnceLock::new();
 
+/// Non-blocking count of open shared telemetry DB handles.
+pub fn shared_telemetry_dbs_stats() -> serde_json::Value {
+    let Some(map) = SHARED_TELEMETRY_DBS.get() else {
+        return serde_json::json!({ "count": 0 });
+    };
+    match map.try_lock() {
+        Ok(guard) => serde_json::json!({ "count": guard.len() }),
+        Err(_) => serde_json::json!({ "contended": true }),
+    }
+}
+
 /// Compact row returned by [`TelemetryDb::read_trace_spans`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraceSpanRow {

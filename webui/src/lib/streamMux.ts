@@ -9,6 +9,7 @@
  */
 import type { GlobalWireEvent, SSEEvent, SeqTaggedFrame } from '../api';
 import { observeServerTime } from './serverClock.ts';
+import { recordPerfStreamFrame } from './perfMonitor.ts';
 
 export interface MuxChatWatchOptions {
   standbyOnly?: boolean;
@@ -476,6 +477,7 @@ function ensureMuxSocket(getToken: () => string): boolean {
       wsPingAckTimer = null;
     }
     if (typeof msgEvent.data !== 'string') return;
+    recordPerfStreamFrame('ws_raw', msgEvent.data.length);
     let parsed: {
       channel?: string;
       event?: unknown;
@@ -496,6 +498,9 @@ function ensureMuxSocket(getToken: () => string): boolean {
     }
 
     if (parsed.channel === 'pong') return;
+    if (parsed.channel) {
+      recordPerfStreamFrame(parsed.channel, msgEvent.data.length);
+    }
 
     if (parsed.channel === 'global' && parsed.event && typeof parsed.event === 'object') {
       const ev = parsed.event as GlobalWireEvent;

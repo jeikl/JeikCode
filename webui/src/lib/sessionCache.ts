@@ -912,3 +912,20 @@ export async function saveCachedDirectoryTree(path: string, tree: any): Promise<
     store.put({ path: norm, tree, timestamp: Date.now() });
   } catch {}
 }
+
+/** Read-only L1 memory occupancy snapshot for opt-in `perfMonitor`. */
+export function getSessionCacheStats(): Record<string, unknown> {
+  let fileCacheChars = 0;
+  for (const content of fileMemoryCache.values()) {
+    fileCacheChars += content.length;
+  }
+  return {
+    memory_entries: memoryCache.size,
+    memory_bytes: memoryCacheBytes,
+    known_revisions: knownRevisions.size,
+    pending_persist: pendingPersist.size,
+    file_cache_entries: fileMemoryCache.size,
+    file_cache_chars: fileCacheChars,
+    tree_cache_entries: treeMemoryCache.size,
+  };
+}

@@ -259,6 +259,33 @@ fn inputs_cache() -> &'static Mutex<InputsCacheState> {
     })
 }
 
+/// Non-blocking summary of input log caches.
+#[cfg(feature = "codeintel")]
+pub fn cache_stats_json() -> serde_json::Value {
+    let (entries, bytes) = match inputs_cache().try_lock() {
+        Ok(guard) => (Some(guard.entries.len()), Some(guard.total_bytes)),
+        Err(_) => (None, None),
+    };
+    let seq_entries = seq_cache().try_lock().ok().map(|g| g.len());
+    let compact_entries = compact_hints().try_lock().ok().map(|g| g.len());
+    serde_json::json!({
+        "inputs_cache_entries": entries,
+        "inputs_cache_bytes": bytes,
+        "seq_cache_entries": seq_entries,
+        "compact_hints_entries": compact_entries,
+    })
+}
+
+#[cfg(not(feature = "codeintel"))]
+pub fn cache_stats_json() -> serde_json::Value {
+    let seq_entries = seq_cache().try_lock().ok().map(|g| g.len());
+    let compact_entries = compact_hints().try_lock().ok().map(|g| g.len());
+    serde_json::json!({
+        "seq_cache_entries": seq_entries,
+        "compact_hints_entries": compact_entries,
+    })
+}
+
 #[cfg(feature = "codeintel")]
 pub(crate) fn invalidate_sqlite_cache(data_dir: &Path, session_id: &str) {
     inputs_cache_epoch().fetch_add(1, std::sync::atomic::Ordering::Release);

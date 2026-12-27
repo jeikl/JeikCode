@@ -108,6 +108,7 @@ import {
 } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
 import { setStreamEpoch } from './lib/streamCursor';
+import { initPerfMonitorFromHealth } from './lib/perfMonitor';
 import { sessionMessagesToMarkdownLines } from './lib/historyMessages';
 import { onSoftRefresh } from './lib/appRefresh';
 import { hasCoreUpdate, hasEffectiveUpdate } from './lib/updateRouting';
@@ -615,7 +616,10 @@ export function App() {
       if (skipIfHidden && typeof document !== 'undefined' && document.hidden) return;
       getHealth()
         .then((info) => {
-          if (!cancelled) setStreamEpoch(info.instance_id ?? null);
+          if (!cancelled) {
+            setStreamEpoch(info.instance_id ?? null);
+            initPerfMonitorFromHealth(info.perf_trace_enabled === true);
+          }
         })
         .catch(() => {
           /* health 不可用：保持上一个已知纪元；从未拿到过则游标一律视为无效 */
@@ -623,7 +627,10 @@ export function App() {
     };
     getBootstrap()
       .then((boot) => {
-        if (!cancelled) setStreamEpoch(boot.health?.instance_id ?? null);
+        if (!cancelled) {
+          setStreamEpoch(boot.health?.instance_id ?? null);
+          initPerfMonitorFromHealth(boot.health?.perf_trace_enabled === true);
+        }
       })
       .catch(() => syncEpoch(false));
     // 只在回前台 / 网络恢复这类边沿校准纪元；不设置周期轮询。

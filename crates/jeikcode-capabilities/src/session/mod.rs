@@ -184,6 +184,30 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Non-blocking summary of process-wide session caches and shared DB pools.
+pub fn memory_stats_json() -> serde_json::Value {
+    #[cfg(feature = "codeintel")]
+    {
+        serde_json::json!({
+            "sqlite_engines": sqlite_engine::shared_engines_stats(),
+            "blob_stores": blob_store::shared_blob_stores_stats(),
+            "telemetry_dbs": telemetry_db::shared_telemetry_dbs_stats(),
+            "context_snapshot_cache": sqlite_repo::context_snapshot_cache_stats(),
+            "manager_caches": manager::memory_stats_json(),
+            "inputs_caches": inputs::cache_stats_json(),
+            "mtime_file_cache": mtime_file::cache_stats_json(),
+        })
+    }
+    #[cfg(not(feature = "codeintel"))]
+    {
+        serde_json::json!({
+            "manager_caches": manager::memory_stats_json(),
+            "inputs_caches": inputs::cache_stats_json(),
+            "mtime_file_cache": mtime_file::cache_stats_json(),
+        })
+    }
+}
+
 /// The jeikcode config/data root — delegates to the crate-shared
 /// [`crate::paths::config_dir`] (one home for the rule + its documented `sudo`
 /// divergence from production).

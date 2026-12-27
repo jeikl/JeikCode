@@ -59,6 +59,25 @@ fn get_repo_meta_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, Re
     REPO_META_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Non-blocking summary of daemon Git caches (`repos`, `graph`, `repo_meta`).
+pub(crate) fn cache_stats_json() -> serde_json::Value {
+    let repos_entries = get_repos_cache().try_lock().ok().map(|g| g.len());
+    let (graph_entries, graph_commits_total) = match get_graph_cache().try_lock() {
+        Ok(g) => (
+            Some(g.len()),
+            Some(g.values().map(|v| v.response.commits.len()).sum::<usize>()),
+        ),
+        Err(_) => (None, None),
+    };
+    let repo_meta_entries = get_repo_meta_cache().try_lock().ok().map(|g| g.len());
+    serde_json::json!({
+        "repos_cache_entries": repos_entries,
+        "graph_cache_entries": graph_entries,
+        "graph_commits_total": graph_commits_total,
+        "repo_meta_cache_entries": repo_meta_entries,
+    })
+}
+
 pub fn invalidate_git_cache(dir: &Path) {
     if let Ok(mut g) = get_graph_cache().lock() {
         g.remove(dir);

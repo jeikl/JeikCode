@@ -38,6 +38,55 @@ const DEFAULT_READ_POOL_SIZE: usize = 2;
 static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =
     OnceLock::new();
 
+/// Non-blocking summary of open shared SQLite shard engines and shard/WAL disk sizes.
+pub fn shared_engines_stats() -> serde_json::Value {
+    let Some(map) = SHARED_ENGINES.get() else {
+        return serde_json::json!({ "count": 0 });
+    };
+    let Ok(guard) = map.try_lock() else {
+        return serde_json::json!({ "contended": true });
+    };
+    let mut engines = Vec::with_capacity(guard.len());
+    for engine in guard.values() {
+        let mut total_db_bytes: u64 = 0;
+        let mut total_wal_bytes: u64 = 0;
+        let mut max_wal_bytes: u64 = 0;
+        let mut shard_files = Vec::with_capacity(engine.shard_count);
+        for idx in 0..engine.shard_count {
+            let db_path = engine
+                .data_dir
+                .join("shards")
+                .join(format!("sessions-{idx:02}.db"));
+            let wal_path = db_path.with_extension("db-wal");
+            let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            let wal_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            total_db_bytes = total_db_bytes.saturating_add(db_bytes);
+            total_wal_bytes = total_wal_bytes.saturating_add(wal_bytes);
+            if wal_bytes > max_wal_bytes {
+                max_wal_bytes = wal_bytes;
+            }
+            if wal_bytes >= 1024 * 1024 {
+                shard_files.push(serde_json::json!({
+                    "shard": idx,
+                    "db_bytes": db_bytes,
+                    "wal_bytes": wal_bytes,
+                }));
+            }
+        }
+        engines.push(serde_json::json!({
+            "shard_count": engine.shard_count,
+            "total_db_bytes": total_db_bytes,
+            "total_wal_bytes": total_wal_bytes,
+            "max_wal_bytes": max_wal_bytes,
+            "hot_wal_shards": shard_files,
+        }));
+    }
+    serde_json::json!({
+        "count": guard.len(),
+        "engines": engines,
+    })
+}
+
 /// Active storage backend selected at startup (`legacy` until Stage 5C cutover completes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageEngineMode {

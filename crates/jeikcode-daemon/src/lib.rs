@@ -10430,6 +10430,8 @@ pub struct HealthResponse {
     pub service: &'static str,
     pub binary_hash: &'static str,
     pub instance_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub perf_trace_enabled: bool,
 }
 
 fn executable_sha256() -> &'static str {
@@ -10444,22 +10446,275 @@ fn executable_sha256() -> &'static str {
     })
 }
 
-/// Build live perf snapshot combining `perf_trace` read counters and cache occupancy.
-fn build_perf_trace_snapshot() -> serde_json::Value {
+const PERF_BACKEND_LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const PERF_FRONTEND_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const PERF_CLIENT_BODY_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct PerfRuntimeRefs {
+    active_chats: ActiveChatRegistry,
+    session_bash_runtimes: kernel_runtime::SharedSessionBashRuntimes,
+    mcp_pool: Arc<jeikcode_capabilities::mcp::ProjectMcpPool>,
+}
+
+fn rotate_perf_log_if_large(path: &std::path::Path, max_bytes: u64) {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > max_bytes {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".old");
+        let _ = std::fs::rename(path, PathBuf::from(old));
+    }
+}
+
+fn process_memory_stats() -> serde_json::Value {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid_u32 = std::process::id();
+    let pid = Pid::from_u32(pid_u32);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory().with_cpu(),
+    );
+    let (rss_bytes, virtual_bytes, cpu_pct) = sys
+        .process(pid)
+        .map(|p| (p.memory(), p.virtual_memory(), p.cpu_usage()))
+        .unwrap_or((0, 0, 0.0));
+    serde_json::json!({
+        "pid": pid_u32,
+        "rss_bytes": rss_bytes,
+        "virtual_bytes": virtual_bytes,
+        "cpu_pct": (cpu_pct as f64 * 100.0).round() / 100.0,
+    })
+}
+
+fn display_cache_memory_stats() -> serde_json::Value {
     let mut entries: usize = 0;
+    let mut total_records: usize = 0;
+    let mut total_estimated_bytes: u64 = 0;
+    let mut total_cap_bytes: u64 = 0;
+    let mut total_images_bytes: u64 = 0;
+    let mut items: Vec<serde_json::Value> = Vec::new();
     for shard in display_log_cache_shards() {
-        if let Ok(guard) = shard.try_lock() {
-            entries = entries.saturating_add(guard.entries.len());
+        let Ok(guard) = shard.try_lock() else {
+            continue;
+        };
+        entries = entries.saturating_add(guard.entries.len());
+        for entry in guard.entries.values() {
+            let mut cap_bytes: u64 = (entry.records.capacity()
+                * std::mem::size_of::<jeikcode_capabilities::session::DisplayRecord>())
+                as u64;
+            let mut img_bytes: u64 = 0;
+            let mut tool_calls: usize = 0;
+            for rec in entry.records.iter() {
+                cap_bytes = cap_bytes
+                    .saturating_add(rec.role.capacity() as u64)
+                    .saturating_add(rec.id.as_ref().map_or(0, String::capacity) as u64)
+                    .saturating_add(rec.content.capacity() as u64)
+                    .saturating_add(rec.reasoning.as_ref().map_or(0, String::capacity) as u64)
+                    .saturating_add(
+                        (rec.tool_calls.capacity()
+                            * std::mem::size_of_val(rec.tool_calls.as_slice()))
+                        .min(rec.tool_calls.capacity() * 128) as u64,
+                    );
+                tool_calls = tool_calls.saturating_add(rec.tool_calls.len());
+                for tc in &rec.tool_calls {
+                    cap_bytes = cap_bytes
+                        .saturating_add(tc.id.capacity() as u64)
+                        .saturating_add(tc.name.capacity() as u64)
+                        .saturating_add(tc.arguments.capacity() as u64);
+                }
+                for img in &rec.images {
+                    let b = (img.data.capacity() + img.media_type.capacity()) as u64;
+                    cap_bytes = cap_bytes.saturating_add(b);
+                    img_bytes = img_bytes.saturating_add(b);
+                }
+            }
+            total_records = total_records.saturating_add(entry.records.len());
+            total_estimated_bytes = total_estimated_bytes.saturating_add(entry.mem_bytes);
+            total_cap_bytes = total_cap_bytes.saturating_add(cap_bytes);
+            total_images_bytes = total_images_bytes.saturating_add(img_bytes);
+            let session_prefix: String = entry
+                .key
+                .rsplit(['/', '\\', ':'])
+                .next()
+                .unwrap_or(&entry.key)
+                .chars()
+                .take(8)
+                .collect();
+            items.push(serde_json::json!({
+                "session": session_prefix,
+                "records": entry.records.len(),
+                "tool_calls": tool_calls,
+                "estimated_bytes": entry.mem_bytes,
+                "raw_size_bytes": entry.rev.meta.size_bytes,
+                "capacity_bytes": cap_bytes,
+                "images_bytes": img_bytes,
+            }));
         }
     }
+    items.sort_by_key(|v| {
+        std::cmp::Reverse(
+            v.get("capacity_bytes")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+        )
+    });
+    items.truncate(8);
+    serde_json::json!({
+        "entries": entries,
+        "global_bytes": GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        "total_records": total_records,
+        "total_estimated_bytes": total_estimated_bytes,
+        "total_capacity_bytes": total_cap_bytes,
+        "total_images_bytes": total_images_bytes,
+        "top_entries": items,
+    })
+}
+
+fn active_chats_memory_stats(chats: &ActiveChatRegistry) -> serde_json::Value {
+    let mut aliases: usize = 0;
+    let mut operations: usize = 0;
+    let mut terminal_ops: usize = 0;
+    let mut standby_sessions: usize = 0;
+    let mut standby_watchers: usize = 0;
+    let mut session_seq_entries: usize = 0;
+    let mut session_terminal_entries: usize = 0;
+    let mut replay_events_total: usize = 0;
+    let mut replay_max_events: usize = 0;
+    let mut wire_cache_entries: usize = 0;
+    let mut wire_cache_bytes: u64 = 0;
+    let mut per_op: Vec<serde_json::Value> = Vec::new();
+
+    for shard in &chats.shards.aliases {
+        if let Ok(g) = shard.try_read() {
+            aliases = aliases.saturating_add(g.len());
+        }
+    }
+    for shard in &chats.shards.operations {
+        if let Ok(g) = shard.try_read() {
+            operations = operations.saturating_add(g.len());
+            for op in g.values() {
+                if op.terminal_reached {
+                    terminal_ops = terminal_ops.saturating_add(1);
+                }
+                let ev_len = op
+                    .replay
+                    .try_lock()
+                    .ok()
+                    .map(|r| r.events.len())
+                    .unwrap_or(0);
+                replay_events_total = replay_events_total.saturating_add(ev_len);
+                if ev_len > replay_max_events {
+                    replay_max_events = ev_len;
+                }
+                let (wc_len, wc_bytes) = op
+                    .wire_cache
+                    .try_lock()
+                    .ok()
+                    .map(|wc| {
+                        let bytes: u64 = wc
+                            .entries
+                            .iter()
+                            .map(|(_, _, wj, wf)| (wj.len() + wf.len()) as u64)
+                            .sum();
+                        (wc.entries.len(), bytes)
+                    })
+                    .unwrap_or((0, 0));
+                wire_cache_entries = wire_cache_entries.saturating_add(wc_len);
+                wire_cache_bytes = wire_cache_bytes.saturating_add(wc_bytes);
+                let sid_prefix: String = op
+                    .session_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(8)
+                    .collect();
+                per_op.push(serde_json::json!({
+                    "session": sid_prefix,
+                    "terminal": op.terminal_reached,
+                    "stopped": op.stopped,
+                    "replay_events": ev_len,
+                    "wire_entries": wc_len,
+                    "wire_bytes": wc_bytes,
+                }));
+            }
+        }
+    }
+    for shard in &chats.shards.sessions {
+        if let Ok(g) = shard.try_read() {
+            standby_sessions = standby_sessions.saturating_add(g.standby_watchers.len());
+            for watchers in g.standby_watchers.values() {
+                standby_watchers = standby_watchers.saturating_add(watchers.len());
+            }
+            session_seq_entries = session_seq_entries.saturating_add(g.session_seq.len());
+            session_terminal_entries =
+                session_terminal_entries.saturating_add(g.session_terminal.len());
+        }
+    }
+    per_op.sort_by_key(|v| {
+        std::cmp::Reverse(v.get("wire_bytes").and_then(|x| x.as_u64()).unwrap_or(0))
+    });
+    per_op.truncate(8);
+    serde_json::json!({
+        "active_count": chats.shards.active_count.load(std::sync::atomic::Ordering::Relaxed),
+        "aliases": aliases,
+        "operations": operations,
+        "terminal_ops": terminal_ops,
+        "standby_sessions": standby_sessions,
+        "standby_watchers": standby_watchers,
+        "session_seq_entries": session_seq_entries,
+        "session_terminal_entries": session_terminal_entries,
+        "replay_events_total": replay_events_total,
+        "replay_max_events": replay_max_events,
+        "wire_cache_entries": wire_cache_entries,
+        "wire_cache_bytes": wire_cache_bytes,
+        "top_ops": per_op,
+    })
+}
+
+/// Build live perf snapshot combining `perf_trace` read/HTTP counters and memory probes.
+fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Value {
+    let display_stats = display_cache_memory_stats();
     let display_cache_bytes = GLOBAL_DISPLAY_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let display_cache_entries = display_stats
+        .get("entries")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let mut snap = jeikcode_capabilities::session::perf_trace::snapshot_json();
+    let daemon_caches = if let Some(r) = refs {
+        let bash_runtimes = r.session_bash_runtimes.try_lock().ok().map(|g| g.len());
+        let (mcp_project_slots, mcp_has_global) = r.mcp_pool.slot_count_try();
+        serde_json::json!({
+            "active_chats": active_chats_memory_stats(&r.active_chats),
+            "session_bash_runtimes": bash_runtimes,
+            "mcp_project_slots": mcp_project_slots,
+            "mcp_has_global": mcp_has_global,
+            "git": api_git::cache_stats_json(),
+            "upstream_models": api_provider::cache_stats_json(),
+        })
+    } else {
+        serde_json::json!({
+            "git": api_git::cache_stats_json(),
+            "upstream_models": api_provider::cache_stats_json(),
+        })
+    };
+    let memory = serde_json::json!({
+        "process": process_memory_stats(),
+        "display_cache": display_stats,
+        "session_caches": jeikcode_capabilities::session::memory_stats_json(),
+        "codeintel": jeikcode_capabilities::codeintel::memory_stats_json(),
+        "daemon_caches": daemon_caches,
+    });
     if let Some(obj) = snap.as_object_mut() {
         obj.insert(
             "display_cache_bytes".into(),
             serde_json::json!(display_cache_bytes),
         );
-        obj.insert("display_cache_entries".into(), serde_json::json!(entries));
+        obj.insert(
+            "display_cache_entries".into(),
+            serde_json::json!(display_cache_entries),
+        );
+        obj.insert("memory".into(), memory);
         obj.insert(
             "ts_ms".into(),
             serde_json::json!(jeikcode_capabilities::session::now_ms()),
@@ -10468,15 +10723,98 @@ fn build_perf_trace_snapshot() -> serde_json::Value {
     snap
 }
 
-/// GET /debug/perf — opt-in read/cache telemetry, 404 unless `JEIKCODE_PERF_TRACE=1`.
-async fn debug_perf_handler() -> impl IntoResponse {
+/// GET /debug/perf — opt-in read/HTTP/memory telemetry, 404 unless `JEIKCODE_PERF_TRACE=1`.
+async fn debug_perf_handler(State(state): State<AppState>) -> impl IntoResponse {
     if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "JEIKCODE_PERF_TRACE is not enabled" })),
         );
     }
-    (StatusCode::OK, Json(build_perf_trace_snapshot()))
+    let refs = PerfRuntimeRefs {
+        active_chats: state.active_chats.clone(),
+        session_bash_runtimes: state.session_bash_runtimes.clone(),
+        mcp_pool: state.mcp_pool.clone(),
+    };
+    (StatusCode::OK, Json(build_perf_trace_snapshot(Some(&refs))))
+}
+
+/// POST /debug/perf/client — append one frontend perf/memory snapshot (404 unless enabled).
+async fn debug_perf_client_handler(body: axum::body::Bytes) -> impl IntoResponse {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "JEIKCODE_PERF_TRACE is not enabled" })),
+        );
+    }
+    if body.len() > PERF_CLIENT_BODY_MAX_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "payload too large" })),
+        );
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid json" })),
+        );
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "server_ts_ms".into(),
+            serde_json::json!(jeikcode_capabilities::session::now_ms()),
+        );
+    }
+    let line = format!("{val}\n");
+    if let Some(log_path) = NativeSessionManager::sessions_root()
+        .parent()
+        .map(|h| h.join("data").join("perf-frontend.jsonl"))
+    {
+        if log_path.parent().is_some_and(|p| p.is_dir()) {
+            rotate_perf_log_if_large(&log_path, PERF_FRONTEND_LOG_MAX_BYTES);
+            if let Ok(mut f) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .await
+            {
+                use tokio::io::AsyncWriteExt;
+                let _ = f.write_all(line.as_bytes()).await;
+            }
+        }
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
+/// Opt-in HTTP route latency/size capture middleware (never logs query strings or tokens).
+async fn perf_http_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        return next.run(req).await;
+    }
+    let method = req.method().as_str().to_string();
+    let route = jeikcode_capabilities::session::perf_trace::normalize_route_label(req.uri().path());
+    let start = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let bytes = resp
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if !route.starts_with("/debug/perf") {
+        jeikcode_capabilities::session::perf_trace::record_http(
+            &method,
+            &route,
+            status,
+            bytes,
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+    resp
 }
 
 /// GET /health - Health check endpoint
@@ -10487,6 +10825,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         service: "jeikcode-daemon",
         binary_hash: executable_sha256(),
         instance_id: state.daemon_instance_id.to_string(),
+        perf_trace_enabled: jeikcode_capabilities::session::perf_trace::perf_trace_enabled(),
     })
 }
 
@@ -15077,6 +15416,7 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
             service: "jeikcode-daemon",
             binary_hash,
             instance_id: state.daemon_instance_id.to_string(),
+            perf_trace_enabled: jeikcode_capabilities::session::perf_trace::perf_trace_enabled(),
         },
     })
 }
@@ -34303,15 +34643,21 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         let log_path = NativeSessionManager::sessions_root()
             .parent()
             .map(|h| h.join("data").join("perf-trace.jsonl"));
+        let perf_refs = PerfRuntimeRefs {
+            active_chats: state.active_chats.clone(),
+            session_bash_runtimes: state.session_bash_runtimes.clone(),
+            mcp_pool: state.mcp_pool.clone(),
+        };
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let line = build_perf_trace_snapshot().to_string();
+                let line = build_perf_trace_snapshot(Some(&perf_refs)).to_string();
                 tracing::info!(target: "jeikcode_perf", "{line}");
                 if let Some(ref path) = log_path {
                     if path.parent().is_some_and(|p| p.is_dir()) {
+                        rotate_perf_log_if_large(path, PERF_BACKEND_LOG_MAX_BYTES);
                         if let Ok(mut f) = tokio::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
@@ -34359,8 +34705,9 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let protected = Router::new()
         // Shutdown endpoint (R7.1)
         .route("/shutdown", post(shutdown_handler))
-        // Opt-in perf trace snapshot (returns 404 unless JEIKCODE_PERF_TRACE=1)
+        // Opt-in perf trace snapshot & frontend sink (return 404 unless JEIKCODE_PERF_TRACE=1)
         .route("/debug/perf", get(debug_perf_handler))
+        .route("/debug/perf/client", post(debug_perf_client_handler))
         // Session APIs
         .route("/sessions", get(get_all_sessions).post(create_session))
         .route("/sessions/by-working-dir", get(get_sessions_by_working_dir))
@@ -34754,6 +35101,11 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .layer(axum::Extension(last_activity.clone()))
         .layer(cors_layer())
         .layer(compression_layer());
+    let app = if jeikcode_capabilities::session::perf_trace::perf_trace_enabled() {
+        app.layer(axum::middleware::from_fn(perf_http_middleware))
+    } else {
+        app
+    };
     let _ = router_slot.set(app.clone());
 
     // Warm the lightweight update badge cache before the first browser poll.

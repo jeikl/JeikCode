@@ -111,6 +111,44 @@ fn query_cache_insert(key: QueryCacheKey, output: String) {
     guard.insert(key, strip_diagnostic_headers(&output));
 }
 
+/// Non-blocking occupancy summary of process-wide `code_explore` caches.
+pub(crate) fn explore_cache_stats() -> serde_json::Value {
+    let (query_entries, query_bytes, query_cap_bytes) = match QUERY_RESULT_CACHE.try_read() {
+        Ok(guard) => {
+            let mut bytes = 0u64;
+            let mut cap = 0u64;
+            for (k, v) in guard.iter() {
+                bytes = bytes
+                    .saturating_add(v.len() as u64)
+                    .saturating_add(k.query.len() as u64)
+                    .saturating_add(k.root.len() as u64)
+                    .saturating_add(k.scope.len() as u64);
+                cap = cap.saturating_add(v.capacity() as u64);
+            }
+            (Some(guard.len()), Some(bytes), Some(cap))
+        }
+        Err(_) => (None, None, None),
+    };
+    let (sent_sessions, sent_spans_total) = match SESSION_SENT_SPANS.try_read() {
+        Ok(guard) => {
+            let total: usize = guard.values().map(Vec::len).sum();
+            (Some(guard.len()), Some(total))
+        }
+        Err(_) => (None, None),
+    };
+    let thesaurus_count = THESAURUS_ASSETS.len();
+    let thesaurus_bytes: u64 = THESAURUS_ASSETS.values().map(|s| s.len() as u64).sum();
+    serde_json::json!({
+        "query_cache_entries": query_entries,
+        "query_cache_bytes": query_bytes,
+        "query_cache_cap_bytes": query_cap_bytes,
+        "session_sent_spans_sessions": sent_sessions,
+        "session_sent_spans_total": sent_spans_total,
+        "thesaurus_assets_count": thesaurus_count,
+        "thesaurus_assets_bytes": thesaurus_bytes,
+    })
+}
+
 fn is_diagnostic_header(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("> ⚡ **Performance**")

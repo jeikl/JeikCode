@@ -5561,6 +5561,52 @@ fn catalog_cache() -> &'static Mutex<HashMap<PathBuf, CachedCatalog>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Non-blocking summary of manager-level in-memory caches (`catalog`, `inflight`).
+pub fn memory_stats_json() -> serde_json::Value {
+    let (catalog_entries, catalog_rows) = match catalog_cache().try_lock() {
+        Ok(guard) => (
+            Some(guard.len()),
+            Some(
+                guard
+                    .values()
+                    .map(|v| v.scan.entries.len() + v.scan.diagnostics.len())
+                    .sum::<usize>(),
+            ),
+        ),
+        Err(_) => (None, None),
+    };
+    #[cfg(feature = "codeintel")]
+    let (inflight_valid_entries, inflight_snap_entries, inflight_snap_messages) = {
+        let valid_len = inflight_validity_cache().try_lock().ok().map(|g| g.len());
+        let (snap_len, snap_msgs) = match inflight_snapshot_cache().try_lock() {
+            Ok(guard) => (
+                Some(guard.len()),
+                Some(
+                    guard
+                        .values()
+                        .map(|v| v.checkpoint.snapshot.messages.len())
+                        .sum::<usize>(),
+                ),
+            ),
+            Err(_) => (None, None),
+        };
+        (valid_len, snap_len, snap_msgs)
+    };
+    #[cfg(not(feature = "codeintel"))]
+    let (inflight_valid_entries, inflight_snap_entries, inflight_snap_messages): (
+        Option<usize>,
+        Option<usize>,
+        Option<usize>,
+    ) = (None, None, None);
+    serde_json::json!({
+        "catalog_cache_entries": catalog_entries,
+        "catalog_cache_rows": catalog_rows,
+        "inflight_validity_entries": inflight_valid_entries,
+        "inflight_snapshot_entries": inflight_snap_entries,
+        "inflight_snapshot_messages": inflight_snap_messages,
+    })
+}
+
 fn invalidate_catalog_cache_for_bucket(bucket_dir: &Path) {
     if let Some(sessions_root) = bucket_dir.parent() {
         catalog_cache()

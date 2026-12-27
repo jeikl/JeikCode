@@ -55,6 +55,17 @@ static BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static SHARED_BLOB_STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<GlobalBlobStore>>>> =
     OnceLock::new();
 
+/// Non-blocking count of open shared blob store handles.
+pub fn shared_blob_stores_stats() -> serde_json::Value {
+    let Some(map) = SHARED_BLOB_STORES.get() else {
+        return serde_json::json!({ "count": 0 });
+    };
+    match map.try_lock() {
+        Ok(guard) => serde_json::json!({ "count": guard.len() }),
+        Err(_) => serde_json::json!({ "contended": true }),
+    }
+}
+
 /// Logical category recorded in `blobs_meta.kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlobKind {

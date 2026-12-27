@@ -3621,9 +3621,98 @@ impl Default for CodeIndex {
     }
 }
 
+fn symbol_string_bytes(sym: &SymbolNode) -> u64 {
+    let mut b = (sym.name.len()
+        + sym.signature.as_deref().map_or(0, str::len)
+        + sym.docstring.as_deref().map_or(0, str::len)) as u64;
+    for s in &sym.inline_comments {
+        b = b.saturating_add(s.len() as u64);
+    }
+    for s in &sym.string_literals {
+        b = b.saturating_add(s.len() as u64);
+    }
+    for p in &sym.sql_predicates {
+        b = b.saturating_add(p.raw_clause.len() as u64);
+        for f in &p.target_fields {
+            b = b.saturating_add(f.len() as u64);
+        }
+    }
+    b
+}
+
 impl CodeIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Non-blocking memory occupancy estimate for `JEIKCODE_PERF_TRACE`.
+    pub fn memory_stats_json(&self) -> serde_json::Value {
+        let Ok(state) = self.inner.try_lock() else {
+            return serde_json::json!({ "initialized": true, "contended": true });
+        };
+        let mut units_nodes: usize = 0;
+        let mut units_calls: usize = 0;
+        let mut units_string_bytes: u64 = 0;
+        for (path, unit) in &state.units {
+            units_string_bytes = units_string_bytes.saturating_add(path.as_os_str().len() as u64);
+            units_nodes = units_nodes.saturating_add(unit.nodes.len());
+            units_calls = units_calls.saturating_add(unit.calls.len());
+            for sym in &unit.nodes {
+                units_string_bytes = units_string_bytes.saturating_add(symbol_string_bytes(sym));
+            }
+            for call in &unit.calls {
+                units_string_bytes = units_string_bytes
+                    .saturating_add(call.caller_name.len() as u64)
+                    .saturating_add(call.callee_name.len() as u64);
+            }
+        }
+        let graph_stats = if let Some(ref g) = state.graph {
+            let edges_out: usize = g.edges_out.values().map(Vec::len).sum();
+            let edges_in: usize = g.edges_in.values().map(Vec::len).sum();
+            let node_str_bytes: u64 = g
+                .nodes
+                .values()
+                .map(|n| symbol_string_bytes(n).saturating_add(n.file.as_os_str().len() as u64))
+                .sum();
+            serde_json::json!({
+                "present": true,
+                "nodes": g.nodes.len(),
+                "edges_out": edges_out,
+                "edges_in": edges_in,
+                "file_symbols": g.file_symbols.len(),
+                "by_name": g.by_name.len(),
+                "node_string_bytes": node_str_bytes,
+            })
+        } else {
+            serde_json::json!({ "present": false })
+        };
+        let (concept_entries, concept_floats) = match state.concept_vectors.as_ref() {
+            Some(map) => (map.len(), map.values().map(Vec::len).sum::<usize>()),
+            None => (0, 0),
+        };
+        let root_name = state
+            .root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        serde_json::json!({
+            "initialized": true,
+            "root_name": root_name,
+            "graph_revision": state.graph_revision,
+            "building": state.building,
+            "units_count": state.units.len(),
+            "units_nodes": units_nodes,
+            "units_calls": units_calls,
+            "units_string_bytes": units_string_bytes,
+            "graph": graph_stats,
+            "dirindex_present": state.dirindex.is_some(),
+            "idf_stats_present": state.idf_stats.is_some(),
+            "concept_vectors_entries": concept_entries,
+            "concept_vectors_floats": concept_floats,
+            "candidate_index_present": state.candidate_index.is_some(),
+            "candidate_pending_count": state.candidate_pending.len(),
+        })
     }
 
     /// Start a cheap background poller that incrementally refreshes the last-used

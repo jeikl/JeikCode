@@ -85,15 +85,33 @@ pub fn register_codeintel_tools(reg: &mut ToolRegistry) {
 /// thread-safe (Mutex + single-flight + background refresh guarded by an
 /// AtomicBool), so sharing is safe. A session operating on a different
 /// project root will swap the index via the normal per-root get path.
+static SHARED_CODE_INDEX: std::sync::OnceLock<Arc<CodeIndex>> = std::sync::OnceLock::new();
+
 pub fn shared_code_index() -> Arc<CodeIndex> {
-    static SHARED: std::sync::OnceLock<Arc<CodeIndex>> = std::sync::OnceLock::new();
-    SHARED
+    SHARED_CODE_INDEX
         .get_or_init(|| {
             let idx = Arc::new(CodeIndex::new());
             idx.start_background_refresh();
             idx
         })
         .clone()
+}
+
+/// Return the shared code index only if already initialized (never spawns refresh thread).
+pub fn peek_shared_code_index() -> Option<Arc<CodeIndex>> {
+    SHARED_CODE_INDEX.get().cloned()
+}
+
+/// Non-blocking snapshot of code-intelligence memory occupancy for `JEIKCODE_PERF_TRACE`.
+pub fn memory_stats_json() -> serde_json::Value {
+    let index = peek_shared_code_index()
+        .map(|idx| idx.memory_stats_json())
+        .unwrap_or_else(|| serde_json::json!({ "initialized": false }));
+    serde_json::json!({
+        "index": index,
+        "shared_dbs": index_db::shared_dbs_stats(),
+        "explore_caches": explore::explore_cache_stats(),
+    })
 }
 
 /// Notify the global shared code index that a file was modified/created/deleted.

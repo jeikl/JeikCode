@@ -322,6 +322,7 @@ import {
   updateSessionCacheMeta,
 } from '../lib/sessionCache';
 import { gitStore, type GitProjectState } from '../lib/gitStore';
+import { registerPerfCacheStats } from '../lib/perfMonitor';
 import { isInternalHistoryAssistantMessage } from '../lib/historyMessages';
 import { legacyUserTextsMatch as userTextsMatch, resolveEditable, resolveInternal, resolveUserDisplayText, stripInjectedRemindersForDisplay, stripSteerEnvelopeForDisplay, visibleUserText } from '../lib/wire/legacy';
 import {
@@ -5804,6 +5805,10 @@ export function Chat({
   }
   // Cache of session messages, used to preserve in-progress streaming turns when switching sessions.
   const messageCacheRef = useRef<SessionStoreMap<Message>>(new SessionStoreMap<Message>());
+  useEffect(
+    () => registerPerfCacheStats('chat_message_cache', () => messageCacheRef.current.getStats()),
+    [],
+  );
   /** 每个会话已水合到的后端 revision；写缓存前用它做闸门，旧快照不得覆盖新快照。 */
   const cacheRevisionBySessionRef = useRef<Map<string, number>>(new Map());
   // Mirror of messages state to read the latest value without dependency tracking.

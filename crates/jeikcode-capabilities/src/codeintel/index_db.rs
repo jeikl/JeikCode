@@ -21,6 +21,42 @@ pub fn disk_cache_path_db(root: &Path) -> PathBuf {
 
 static SHARED_DBS: OnceLock<Mutex<HashMap<PathBuf, Arc<IndexDb>>>> = OnceLock::new();
 
+/// Non-blocking occupancy summary of open code-graph SQLite index handles.
+pub(crate) fn shared_dbs_stats() -> serde_json::Value {
+    let Some(map) = SHARED_DBS.get() else {
+        return serde_json::json!({ "count": 0, "dbs": [] });
+    };
+    let Ok(guard) = map.try_lock() else {
+        return serde_json::json!({ "contended": true });
+    };
+    let mut total_db_bytes: u64 = 0;
+    let mut total_wal_bytes: u64 = 0;
+    let mut dbs = Vec::with_capacity(guard.len());
+    for (root, db) in guard.iter() {
+        let db_bytes = std::fs::metadata(&db.db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_path = db.db_path.with_extension("db-wal");
+        let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        total_db_bytes = total_db_bytes.saturating_add(db_bytes);
+        total_wal_bytes = total_wal_bytes.saturating_add(wal_bytes);
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        dbs.push(serde_json::json!({
+            "root_name": name,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+        }));
+    }
+    serde_json::json!({
+        "count": guard.len(),
+        "total_db_bytes": total_db_bytes,
+        "total_wal_bytes": total_wal_bytes,
+        "dbs": dbs,
+    })
+}
+
 /// Thread-safe SQLite connection wrapper for index operations.
 pub struct IndexDb {
     conn: Mutex<Connection>,

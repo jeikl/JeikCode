@@ -695,6 +695,7 @@ export interface HealthInfo {
   service: string;
   binary_hash?: string;
   instance_id?: string;
+  perf_trace_enabled?: boolean;
 }
 
 /** Public GET /health — version matches the running binary (CARGO_PKG_VERSION). */

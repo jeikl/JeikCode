@@ -55,6 +55,13 @@ impl ProjectMcpPool {
         }
     }
 
+    /// Non-blocking slot occupancy check for `JEIKCODE_PERF_TRACE`.
+    pub fn slot_count_try(&self) -> (Option<usize>, Option<bool>) {
+        let project_slots = self.slots.try_read().ok().map(|g| g.len());
+        let has_global = self.global_slot.try_read().ok().map(|g| g.is_some());
+        (project_slots, has_global)
+    }
+
     /// 获取或延迟初始化纯全局 MCP 注册表（仅来自 `$JEIKCODE_HOME/mcp.json`，不绑定任何工作区）。
     pub async fn global_registry(&self) -> Arc<McpRegistry> {
         if let Some(existing) = self.global_slot.read().await.clone() {

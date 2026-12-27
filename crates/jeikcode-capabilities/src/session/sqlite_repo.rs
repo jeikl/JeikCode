@@ -50,6 +50,20 @@ fn context_snapshot_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedC
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Non-blocking summary of the bounded in-memory context snapshot cache.
+pub fn context_snapshot_cache_stats() -> serde_json::Value {
+    let Ok(guard) = context_snapshot_cache().try_lock() else {
+        return serde_json::json!({ "contended": true });
+    };
+    let total_messages: usize = guard.values().map(|v| v.snapshot.messages.len()).sum();
+    let approx_bytes: u64 = guard.values().map(|v| v.approx_json_bytes as u64).sum();
+    serde_json::json!({
+        "entries": guard.len(),
+        "total_messages": total_messages,
+        "approx_json_bytes": approx_bytes,
+    })
+}
+
 fn invalidate_context_snapshot_cache(data_dir: &std::path::Path, session_id: &str) {
     context_snapshot_cache_epoch().fetch_add(1, Ordering::Release);
     let mut cache = context_snapshot_cache()
