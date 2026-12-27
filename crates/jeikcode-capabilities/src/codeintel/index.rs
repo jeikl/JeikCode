@@ -3611,6 +3611,11 @@ struct IndexState {
     /// True while one thread loads/builds `idf_stats` so concurrent queries share
     /// a single build instead of multiplying peak RSS by query concurrency.
     building_idf: bool,
+    /// True while one thread runs a full (`focus == None`) warm NTFS restat + discover
+    /// so concurrent queries coalesce instead of multiplying filesystem pressure.
+    restating_full: bool,
+    /// Last instant a full (`focus == None`) warm restat saw zero dirty/missing/new files.
+    last_full_restat_ok: Option<Instant>,
     building: bool,
     /// Stats from the most recent refresh (for `jeikcode init` reporting).
     last_stats: Option<RefreshStats>,
@@ -3637,6 +3642,8 @@ impl Default for IndexState {
             candidate_pending: HashSet::new(),
             building_candidates: false,
             building_idf: false,
+            restating_full: false,
+            last_full_restat_ok: None,
             building: false,
             last_stats: None,
             last_update_instant: None,
@@ -3964,6 +3971,7 @@ impl CodeIndex {
                     });
                     guard.graph_revision = guard.graph_revision.wrapping_add(1);
                     guard.last_update_instant = Some(Instant::now());
+                    guard.last_full_restat_ok = None;
                     guard.fast_patch_pending = true;
                     drop(guard);
                     persist_units_incremental(&root, &[], &[norm_path]);
@@ -4039,6 +4047,7 @@ impl CodeIndex {
             ..Default::default()
         });
         guard.last_update_instant = Some(Instant::now());
+        guard.last_full_restat_ok = None;
         guard.fast_patch_pending = true;
         guard.graph_revision = guard.graph_revision.wrapping_add(1);
         drop(guard);
@@ -4418,6 +4427,43 @@ impl CodeIndex {
                     diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
                     continue;
                 }
+                // Short cooldown + singleflight for full-workspace warm restats:
+                // 6 concurrent `code_explore` calls share one NTFS scan instead of
+                // hammering 1,417 files x 6 simultaneously.
+                const WARM_FULL_RESTAT_TTL: Duration = Duration::from_secs(2);
+                struct ResetRestatingFull<'a>(&'a CodeIndex);
+                impl Drop for ResetRestatingFull<'_> {
+                    fn drop(&mut self) {
+                        let mut guard = match self.0.inner.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if guard.restating_full {
+                            guard.restating_full = false;
+                            self.0.cv.notify_all();
+                        }
+                    }
+                }
+                let restat_guard = if focus.is_none() {
+                    if guard
+                        .last_full_restat_ok
+                        .is_some_and(|t| t.elapsed() < WARM_FULL_RESTAT_TTL)
+                    {
+                        let g = guard.graph.clone().unwrap();
+                        drop(guard);
+                        return g;
+                    }
+                    if guard.restating_full {
+                        let t_wait = Instant::now();
+                        guard = self.cv.wait(guard).unwrap();
+                        diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
+                        continue;
+                    }
+                    guard.restating_full = true;
+                    Some(ResetRestatingFull(self))
+                } else {
+                    None
+                };
                 let snapshot: Vec<(PathBuf, u128, u64)> = guard
                     .units
                     .iter()
@@ -4480,6 +4526,12 @@ impl CodeIndex {
                         if guard.root.as_ref() == Some(&root) && guard.graph.is_some() {
                             if guard.fast_patch_pending {
                                 guard.fast_patch_pending = false;
+                                if focus.is_none() {
+                                    guard.last_full_restat_ok = Some(Instant::now());
+                                    guard.restating_full = false;
+                                    self.cv.notify_all();
+                                    std::mem::forget(restat_guard);
+                                }
                                 let elapsed = started.elapsed();
                                 diag.total_ms = duration_ms_u64(elapsed);
                                 if let Some(stats) = guard.last_stats.as_mut() {
@@ -4513,13 +4565,21 @@ impl CodeIndex {
                                 ..Default::default()
                             });
                             guard.last_update_instant = Some(Instant::now());
+                            if focus.is_none() {
+                                guard.last_full_restat_ok = Some(Instant::now());
+                                guard.restating_full = false;
+                                self.cv.notify_all();
+                                std::mem::forget(restat_guard);
+                            }
                             let g = guard.graph.clone().unwrap_or(warm_graph);
                             drop(guard);
                             diag.maybe_log_slow_hit(&root, "hit_slow", kept_hint, elapsed);
                             return g;
                         }
                         drop(guard);
+                        drop(restat_guard);
                     } else {
+                        drop(restat_guard);
                         return self.reconcile_known_files_with_diag(
                             &root,
                             focus,
@@ -4530,6 +4590,7 @@ impl CodeIndex {
                         );
                     }
                 } else {
+                    drop(restat_guard);
                     return self.reconcile_known_files_with_diag(
                         &root,
                         focus,
@@ -5271,6 +5332,7 @@ impl CodeIndex {
             }
         }
         guard.fast_patch_pending = false;
+        guard.last_full_restat_ok = None;
         if need_compose && !can_patch {
             let t_di = Instant::now();
             guard.dirindex = Some(Arc::new(super::retrieval::DirIndex::build(&g)));

@@ -55,13 +55,10 @@ pub fn bm25_search_with_candidates(
         return hits;
     }
 
-    for node in graph.nodes.values() {
-        if candidate_ids.is_some_and(|ids| !ids.contains(&node.id)) {
-            continue;
-        }
+    let mut score_node = |node: &SymbolNode| {
         if let Some(sc) = scope {
             if !super::super::path_matches_scope(&node.file, sc) {
-                continue;
+                return;
             }
         }
         let score = bm25_symbol(node, stats, avgdl, &query_ascii, &query_cjk);
@@ -70,6 +67,20 @@ pub fn bm25_search_with_candidates(
                 node_id: node.id,
                 score,
             });
+        }
+    };
+    if let Some(ids) = candidate_ids.filter(|ids| ids.len().saturating_mul(2) < graph.nodes.len()) {
+        for &id in ids {
+            if let Some(node) = graph.nodes.get(&id) {
+                score_node(node);
+            }
+        }
+    } else {
+        for node in graph.nodes.values() {
+            if candidate_ids.is_some_and(|ids| !ids.contains(&node.id)) {
+                continue;
+            }
+            score_node(node);
         }
     }
 
@@ -92,37 +103,49 @@ fn bm25_symbol(
 ) -> f64 {
     let mut score = 0.0;
 
-    let ascii_terms = symbol_ascii_terms(node);
-    let mut seen_ascii: HashSet<&str> = HashSet::new();
-    for t in &ascii_terms {
-        if seen_ascii.contains(t.as_str()) {
-            continue;
+    let ascii_terms = if query_ascii.is_empty() && query_cjk.is_empty() {
+        return 0.0;
+    } else {
+        symbol_ascii_terms(node)
+    };
+    let ascii_len = ascii_terms.len();
+    if !query_ascii.is_empty() {
+        let mut matched: Option<std::collections::HashMap<&str, usize>> = None;
+        for t in &ascii_terms {
+            if query_ascii.contains(t.as_str()) {
+                *matched
+                    .get_or_insert_with(Default::default)
+                    .entry(t.as_str())
+                    .or_insert(0) += 1;
+            }
         }
-        seen_ascii.insert(t.as_str());
-        if !query_ascii.contains(t.as_str()) {
-            continue;
+        if let Some(counts) = matched {
+            let doc_len = ascii_len as f64;
+            for (term, tf) in counts {
+                score += bm25_term(tf as f64, stats.idf(term), doc_len, avgdl);
+            }
         }
-        let tf = ascii_terms.iter().filter(|x| *x == t).count() as f64;
-        score += bm25_term(tf, stats.idf(t), ascii_terms.len() as f64, avgdl);
     }
 
-    let cjk_phrases = symbol_cjk_phrases(node);
-    let mut seen_cjk: HashSet<&str> = HashSet::new();
-    for p in &cjk_phrases {
-        if seen_cjk.contains(p.as_str()) {
-            continue;
+    // Skip CJK phrase extraction completely on ASCII-only queries.
+    if !query_cjk.is_empty() {
+        let cjk_phrases = symbol_cjk_phrases(node);
+        let cjk_len = (ascii_len + cjk_phrases.len()) as f64;
+        let mut matched_cjk: Option<std::collections::HashMap<String, usize>> = None;
+        for p in &cjk_phrases {
+            let p_lower = p.to_ascii_lowercase();
+            if query_cjk.contains(p_lower.as_str()) {
+                *matched_cjk
+                    .get_or_insert_with(Default::default)
+                    .entry(p_lower)
+                    .or_insert(0) += 1;
+            }
         }
-        seen_cjk.insert(p.as_str());
-        let p_lower = p.to_ascii_lowercase();
-        if !query_cjk.contains(p_lower.as_str()) {
-            continue;
+        if let Some(counts) = matched_cjk {
+            for (phrase, tf) in counts {
+                score += bm25_term(tf as f64, stats.idf(&phrase), cjk_len, avgdl);
+            }
         }
-        let tf = cjk_phrases
-            .iter()
-            .filter(|x| x.eq_ignore_ascii_case(p))
-            .count() as f64;
-        let len = (ascii_terms.len() + cjk_phrases.len()) as f64;
-        score += bm25_term(tf, stats.idf(&p_lower), len, avgdl);
     }
 
     score
