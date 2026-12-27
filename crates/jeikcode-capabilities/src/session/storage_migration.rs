@@ -22,8 +22,8 @@ use super::blob_store::{GlobalBlobStore, IMAGE_BLOB_REF_PREFIX};
 use super::manager::{validate_session_id, SessionManager, SessionMeta};
 use super::now_ms;
 use super::sqlite_engine::{
-    active_storage_engine_mode, parse_requested_shard_count, ShardedSqliteEngine,
-    StorageEngineMode, DEFAULT_SHARD_COUNT,
+    active_storage_engine_mode, parse_requested_shard_count, recommended_shard_count,
+    ShardedSqliteEngine, StorageEngineMode, DEFAULT_SHARD_COUNT,
 };
 use super::sqlite_repo::{
     NewTimelineItem, NewTimelinePart, SqliteSessionStore, SqliteSessionSummary,
@@ -295,7 +295,7 @@ pub fn collect_storage_status(home: &Path) -> StorageStatusSnapshot {
         .map(|m| m.shard_count)
         .filter(|&n| n > 0)
         .or_else(parse_requested_shard_count)
-        .unwrap_or(DEFAULT_SHARD_COUNT);
+        .unwrap_or_else(recommended_shard_count);
     StorageStatusSnapshot {
         mode: match mode {
             StorageEngineMode::Legacy => "legacy".into(),
@@ -367,7 +367,7 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     }
 
     set_progress("scan", 20, "Scanning legacy sessions", true, None);
-    let shard_count = parse_requested_shard_count().unwrap_or(DEFAULT_SHARD_COUNT);
+    let shard_count = parse_requested_shard_count().unwrap_or_else(recommended_shard_count);
     let engine = std::sync::Arc::new(ShardedSqliteEngine::open(&staging, Some(shard_count))?);
     let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
     let store = SqliteSessionStore::new(
@@ -1541,7 +1541,7 @@ mod tests {
         let marker = execute_legacy_to_sqlite_migration(home).unwrap();
         assert!(marker.done);
         assert_eq!(marker.source_sessions, 2);
-        assert_eq!(marker.shard_count, DEFAULT_SHARD_COUNT);
+        assert_eq!(marker.shard_count, recommended_shard_count());
         assert!(marker.archive_file.is_some());
         assert!(!home.join("sessions").exists());
         assert!(home.join("desktop-settings.json").exists());

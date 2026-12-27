@@ -4,8 +4,9 @@
 //! - Control plane (`data/catalog.db`): global session directory, `sessions_fts` (`trigram`,
 //!   external content backed by integer `doc_id`), `session_leases` with monotonic fencing
 //!   `lease_epoch`, and `kv_state` (including locked `shard_count`).
-//! - Sharded data plane (`data/shards/sessions-00..07.db`, default 8 shards; configurable via
-//!   `JEIKCODE_SQLITE_SHARDS` to `1 | 4 | 8 | 16` before initial creation and locked afterward).
+//! - Sharded data plane (`data/shards/sessions-00..XX.db`, auto-sized by effective RAM to
+//!   `1 | 4 | 8` shards; configurable via `JEIKCODE_SQLITE_SHARDS` to `1 | 4 | 8 | 16` before
+//!   initial creation and locked afterward).
 //! - Each database file owns exactly 1 dedicated OS writer thread (`BEGIN IMMEDIATE`, strong ACK
 //!   for committed mutations, 8 ms group commit for streaming checkpoints) and a bounded
 //!   `SQLITE_OPEN_READ_ONLY` read pool whose scoped closures prevent checkpoint starvation.
@@ -25,15 +26,22 @@ use rusqlite::{
 
 use super::now_ms;
 
-/// Default shard count balancing desktop simplicity (24 files incl. `-wal`/`-shm`) and
-/// server-grade write parallelism (hundreds to ~1,200+ concurrent streaming sessions).
+/// Default fallback shard count when effective RAM cannot be determined.
 pub const DEFAULT_SHARD_COUNT: usize = 8;
 pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
 pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 7;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+const LOW_RAM_SHARD_THRESHOLD: u64 = 512 * MIB;
+const MID_RAM_SHARD_THRESHOLD: u64 = 3 * GIB;
+const MMAP_MIN_RAM_THRESHOLD: u64 = 1536 * MIB;
+const CGROUP_UNLIMITED_SENTINEL: u64 = 1u64 << 50;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 512;
 const DEFAULT_READ_POOL_SIZE: usize = 2;
+
+static EFFECTIVE_MEMORY_BYTES: OnceLock<Option<u64>> = OnceLock::new();
 
 static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =
     OnceLock::new();
@@ -230,11 +238,98 @@ pub fn active_storage_engine_mode(home: &Path) -> StorageEngineMode {
     StorageEngineMode::Legacy
 }
 
-/// Parse requested shard count from `JEIKCODE_SQLITE_SHARDS`, falling back to `8`.
+/// Parse requested shard count from `JEIKCODE_SQLITE_SHARDS`, falling back to
+/// [`recommended_shard_count`] when unset or invalid.
 pub fn parse_requested_shard_count() -> Option<usize> {
     let raw = std::env::var("JEIKCODE_SQLITE_SHARDS").ok()?;
     let n = raw.trim().parse::<usize>().ok()?;
     ALLOWED_SHARD_COUNTS.contains(&n).then_some(n)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_meminfo_total_bytes(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return (kb > 0).then(|| kb.saturating_mul(1024));
+    }
+    None
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_cgroup_limit_bytes(contents: &str) -> Option<u64> {
+    let trimmed = contents.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let val = trimmed.parse::<u64>().ok()?;
+    (val > 0 && val < CGROUP_UNLIMITED_SENTINEL).then_some(val)
+}
+
+fn probe_effective_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut limit = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| parse_meminfo_total_bytes(&s));
+        for path in [
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ] {
+            if let Some(cg) = fs::read_to_string(path)
+                .ok()
+                .and_then(|s| parse_cgroup_limit_bytes(&s))
+            {
+                limit = Some(limit.map_or(cg, |cur| cur.min(cg)));
+            }
+        }
+        limit
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages > 0 && page_size > 0 {
+            Some((pages as u64).saturating_mul(page_size as u64))
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
+            Some(status.ullTotalPhys)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn detect_effective_memory_bytes() -> Option<u64> {
+    *EFFECTIVE_MEMORY_BYTES.get_or_init(probe_effective_memory_bytes)
+}
+
+fn recommended_shard_count_for(total_bytes: Option<u64>) -> usize {
+    match total_bytes {
+        Some(bytes) if bytes < LOW_RAM_SHARD_THRESHOLD => 1,
+        Some(bytes) if bytes <= MID_RAM_SHARD_THRESHOLD => 4,
+        Some(_) | None => DEFAULT_SHARD_COUNT,
+    }
+}
+
+/// Auto-select initial shard count (`1 | 4 | 8`) from effective host/container memory:
+/// `< 512 MiB` -> `1`, `512 MiB..=3 GiB` -> `4`, `> 3 GiB` (or unknown) -> `8`.
+pub fn recommended_shard_count() -> usize {
+    recommended_shard_count_for(detect_effective_memory_bytes())
 }
 
 /// Deterministic FNV-1a 64-bit hash mapping `session_id` to a fixed shard index.
@@ -337,14 +432,19 @@ fn is_likely_network_path(path: &Path) -> bool {
     s.starts_with("\\\\") || s.starts_with("//")
 }
 
-fn mmap_pragma_sql() -> &'static str {
-    // Keep mmap enabled on POSIX; disable on Windows so WAL readers never observe
-    // stale mapped views or hold section locks during Stage 5C rollback renames.
-    if cfg!(windows) {
+fn mmap_pragma_sql_for(is_windows: bool, total_bytes: Option<u64>) -> &'static str {
+    // Disable mmap on Windows so WAL readers never observe stale mapped views or hold
+    // section locks during Stage 5C rollback renames, and on POSIX systems with < 1.5 GiB
+    // effective RAM to avoid page-cache churn on routers, NAS boxes, and small containers.
+    if is_windows || matches!(total_bytes, Some(bytes) if bytes < MMAP_MIN_RAM_THRESHOLD) {
         "PRAGMA mmap_size = 0;"
     } else {
         "PRAGMA mmap_size = 268435456;"
     }
+}
+
+fn mmap_pragma_sql() -> &'static str {
+    mmap_pragma_sql_for(cfg!(windows), detect_effective_memory_bytes())
 }
 
 fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::Result<()> {
@@ -1409,7 +1509,8 @@ pub struct ShardedSqliteEngine {
 impl ShardedSqliteEngine {
     /// Open or initialize the engine under `data_dir` (e.g. `$JEIKCODE_HOME/data`).
     ///
-    /// When `requested_shards` is `None`, uses the persisted `shard_count` (or `8` on fresh init).
+    /// When `requested_shards` is `None`, uses the persisted `shard_count` (or
+    /// [`recommended_shard_count`] on fresh init).
     /// Existing installs fail closed if `requested_shards` disagrees with the persisted count.
     pub fn open(data_dir: impl Into<PathBuf>, requested_shards: Option<usize>) -> io::Result<Self> {
         let data_dir = data_dir.into();
@@ -1449,7 +1550,7 @@ impl ShardedSqliteEngine {
                     "invalid shard_count {invalid}; expected one of {ALLOWED_SHARD_COUNTS:?}"
                 )));
             }
-            (None, None) => DEFAULT_SHARD_COUNT,
+            (None, None) => recommended_shard_count(),
         };
 
         if persisted.is_none() {
@@ -2084,5 +2185,53 @@ mod tests {
 
         // Re-running migration at v7 is a no-op.
         migrate_shard(&mut conn).unwrap();
+    }
+
+    #[test]
+    fn memory_adaptive_shard_and_mmap_thresholds() {
+        use super::{
+            mmap_pragma_sql_for, parse_cgroup_limit_bytes, parse_meminfo_total_bytes,
+            recommended_shard_count_for, DEFAULT_SHARD_COUNT, GIB, MIB,
+        };
+        assert_eq!(recommended_shard_count_for(None), DEFAULT_SHARD_COUNT);
+        assert_eq!(recommended_shard_count_for(Some(256 * MIB)), 1);
+        assert_eq!(recommended_shard_count_for(Some(512 * MIB - 1)), 1);
+        assert_eq!(recommended_shard_count_for(Some(512 * MIB)), 4);
+        assert_eq!(recommended_shard_count_for(Some(1024 * MIB)), 4);
+        assert_eq!(recommended_shard_count_for(Some(3 * GIB)), 4);
+        assert_eq!(recommended_shard_count_for(Some(3 * GIB + 1)), 8);
+        assert_eq!(recommended_shard_count_for(Some(16 * GIB)), 8);
+
+        assert_eq!(mmap_pragma_sql_for(true, None), "PRAGMA mmap_size = 0;");
+        assert_eq!(
+            mmap_pragma_sql_for(true, Some(16 * GIB)),
+            "PRAGMA mmap_size = 0;"
+        );
+        assert_eq!(
+            mmap_pragma_sql_for(false, Some(512 * MIB)),
+            "PRAGMA mmap_size = 0;"
+        );
+        assert_eq!(
+            mmap_pragma_sql_for(false, Some(1536 * MIB - 1)),
+            "PRAGMA mmap_size = 0;"
+        );
+        assert_eq!(
+            mmap_pragma_sql_for(false, Some(1536 * MIB)),
+            "PRAGMA mmap_size = 268435456;"
+        );
+        assert_eq!(
+            mmap_pragma_sql_for(false, None),
+            "PRAGMA mmap_size = 268435456;"
+        );
+
+        assert_eq!(
+            parse_meminfo_total_bytes("MemTotal:       524288 kB\nMemFree: 12345 kB\n"),
+            Some(512 * MIB)
+        );
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 12345 kB\n"), None);
+        assert_eq!(parse_cgroup_limit_bytes("max\n"), None);
+        assert_eq!(parse_cgroup_limit_bytes("0\n"), None);
+        assert_eq!(parse_cgroup_limit_bytes("9223372036854771712\n"), None);
+        assert_eq!(parse_cgroup_limit_bytes("402653184\n"), Some(384 * MIB));
     }
 }
