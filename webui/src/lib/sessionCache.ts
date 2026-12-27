@@ -137,8 +137,9 @@ export function stripUnbackedProvisionalTurns(
 }
 
 const DB_NAME = 'jeikcode_cache';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_SESSIONS = 'sessions';
+const STORE_SESSIONS_META = 'sessions_meta';
 const STORE_FILES = 'files';
 const STORE_TREES = 'trees';
 const MAX_MEMORY_ENTRIES = 30;
@@ -331,20 +332,17 @@ export function mergeCachePatch(
 function persistSessionCacheAccess(projectHash: string, sessionId: string, data: CachedSessionData): void {
   void (async () => {
     const db = await getDB();
-    if (!db) return;
+    if (!db || !db.objectStoreNames.contains(STORE_SESSIONS_META)) return;
     try {
       const key = makeKey(projectHash, sessionId);
-      const tx = db.transaction(STORE_SESSIONS, 'readwrite');
-      const store = tx.objectStore(STORE_SESSIONS);
-      const req = store.get(key);
-      req.onsuccess = () => {
-        const latest = req.result as CachedSessionData | undefined;
-        // 只更新时间戳，绝不把刚才读到的旧快照写回去（那会覆盖更新的写入）。
-        // key 必须一并写回：store 的 keyPath 是 `key`，缺字段的 put 会失败。
-        if (latest && latest.timestamp === data.timestamp) {
-          store.put({ key, ...latest, lastAccess: data.lastAccess ?? Date.now() });
-        }
-      };
+      const tx = db.transaction(STORE_SESSIONS_META, 'readwrite');
+      // Only update the tiny metadata index (~80 B) instead of re-reading and
+      // re-writing a 38 MB session payload just to bump `lastAccess`.
+      tx.objectStore(STORE_SESSIONS_META).put({
+        key,
+        size: entrySizeBytes(data),
+        lastAccess: data.lastAccess ?? Date.now(),
+      });
     } catch {
       // best effort: LRU accuracy does not justify surfacing a cache error
     }
@@ -358,8 +356,7 @@ let evictionInFlight = false;
 function scheduleSessionCacheEviction(): void {
   if (evictionScheduled || evictionInFlight) return;
   evictionScheduled = true;
-  // Throttle full-store IndexedDB cursor scans so streaming saves do not walk
-  // every cached session once per second on the main thread.
+  // Throttle LRU budget sweeps so streaming saves never pile up eviction transactions.
   const elapsed = Date.now() - lastEvictionAt;
   const delayMs = lastEvictionAt === 0 ? 10_000 : Math.max(10_000, EVICTION_MIN_INTERVAL_MS - elapsed);
   const timer = typeof window !== 'undefined' ? window.setTimeout : globalThis.setTimeout;
@@ -382,24 +379,25 @@ async function evictSessionCacheBudget(): Promise<void> {
 
 async function runSessionCacheEviction(): Promise<void> {
   const db = await getDB();
-  if (!db) return;
+  if (!db || !db.objectStoreNames.contains(STORE_SESSIONS_META)) return;
   const entries: Array<{ key: string; size: number; lastAccess: number }> = [];
   try {
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_SESSIONS, 'readonly');
-      const req = tx.objectStore(STORE_SESSIONS).openCursor();
+      // Scan only the tiny `sessions_meta` store (~80 B/row) so eviction NEVER
+      // deserializes multi-MB session canvases into the JS heap every 60 seconds.
+      const tx = db.transaction(STORE_SESSIONS_META, 'readonly');
+      const req = tx.objectStore(STORE_SESSIONS_META).openCursor();
       req.onsuccess = () => {
         const cursor = req.result;
         if (!cursor) {
           resolve();
           return;
         }
-        const value = cursor.value as CachedSessionData & { key?: string };
-        const size = typeof value.size === 'number' ? value.size : estimateCachedBytes(value);
+        const value = cursor.value as { key?: string; size?: number; lastAccess?: number };
         entries.push({
-          key: value.key ?? cursor.primaryKey as string,
-          size,
-          lastAccess: value.lastAccess ?? value.timestamp ?? 0,
+          key: value.key ?? (cursor.primaryKey as string),
+          size: typeof value.size === 'number' && Number.isFinite(value.size) ? value.size : 0,
+          lastAccess: typeof value.lastAccess === 'number' ? value.lastAccess : 0,
         });
         cursor.continue();
       };
@@ -416,11 +414,13 @@ async function runSessionCacheEviction(): Promise<void> {
   const targetBytes = Math.floor(MAX_DB_BYTES * DB_TARGET_RATIO);
   const targetEntries = Math.floor(MAX_DB_ENTRIES * DB_TARGET_RATIO);
   const deleted: string[] = [];
-  const tx = db.transaction(STORE_SESSIONS, 'readwrite');
+  const tx = db.transaction([STORE_SESSIONS, STORE_SESSIONS_META], 'readwrite');
   const store = tx.objectStore(STORE_SESSIONS);
+  const metaStore = tx.objectStore(STORE_SESSIONS_META);
   for (const entry of entries) {
     if (total <= targetBytes && entries.length - deleted.length <= targetEntries) break;
     store.delete(entry.key);
+    metaStore.delete(entry.key);
     deleted.push(entry.key);
     total -= entry.size;
   }
@@ -444,6 +444,9 @@ function getDB(): Promise<IDBDatabase | null> {
           const db = (e.target as IDBOpenDBRequest).result;
           if (!db.objectStoreNames.contains(STORE_SESSIONS)) {
             db.createObjectStore(STORE_SESSIONS, { keyPath: 'key' });
+          }
+          if (!db.objectStoreNames.contains(STORE_SESSIONS_META)) {
+            db.createObjectStore(STORE_SESSIONS_META, { keyPath: 'key' });
           }
           if (!db.objectStoreNames.contains(STORE_FILES)) {
             db.createObjectStore(STORE_FILES, { keyPath: 'path' });
@@ -641,11 +644,23 @@ async function persistEntry(entry: CachedSessionData): Promise<void> {
   const db = await getDB();
   if (!db) return;
   try {
-    const tx = db.transaction(STORE_SESSIONS, 'readwrite');
+    const key = makeKey(entry.projectHash, entry.sessionId);
+    const hasMeta = db.objectStoreNames.contains(STORE_SESSIONS_META);
+    const tx = db.transaction(
+      hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
+      'readwrite',
+    );
     tx.objectStore(STORE_SESSIONS).put({
-      key: makeKey(entry.projectHash, entry.sessionId),
+      key,
       ...entry,
     });
+    if (hasMeta) {
+      tx.objectStore(STORE_SESSIONS_META).put({
+        key,
+        size: entrySizeBytes(entry),
+        lastAccess: entry.lastAccess ?? entry.timestamp ?? Date.now(),
+      });
+    }
     scheduleSessionCacheEviction();
   } catch (err) {
     console.warn('[SessionCache] Failed to write to IndexedDB:', err);
@@ -830,8 +845,15 @@ export async function deleteSessionCache(
   const db = await getDB();
   if (!db) return;
   try {
-    const tx = db.transaction(STORE_SESSIONS, 'readwrite');
+    const hasMeta = db.objectStoreNames.contains(STORE_SESSIONS_META);
+    const tx = db.transaction(
+      hasMeta ? [STORE_SESSIONS, STORE_SESSIONS_META] : [STORE_SESSIONS],
+      'readwrite',
+    );
     tx.objectStore(STORE_SESSIONS).delete(key);
+    if (hasMeta) {
+      tx.objectStore(STORE_SESSIONS_META).delete(key);
+    }
   } catch (err) {
     console.warn('[SessionCache] Failed to delete from IndexedDB:', err);
   }
@@ -853,7 +875,7 @@ export async function clearAllSessionCache(): Promise<void> {
   const db = await getDB();
   if (!db) return;
   try {
-    const stores = [STORE_SESSIONS, STORE_FILES, STORE_TREES].filter((name) =>
+    const stores = [STORE_SESSIONS, STORE_SESSIONS_META, STORE_FILES, STORE_TREES].filter((name) =>
       db.objectStoreNames.contains(name)
     );
     if (stores.length === 0) return;
