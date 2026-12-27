@@ -4510,8 +4510,9 @@ impl CodeIndex {
                     continue;
                 }
                 // Short cooldown + singleflight for full-workspace warm restats:
-                // 6 concurrent `code_explore` calls share one NTFS scan instead of
-                // hammering 1,417 files x 6 simultaneously.
+                // 6 concurrent `code_explore(path=".")` calls pass `Some(root)`, not `None`,
+                // so treat both `None` and `Some(root)` as full-workspace scope.
+                let is_full_scope = focus.is_none_or(|f| f == root.as_path());
                 const WARM_FULL_RESTAT_TTL: Duration = Duration::from_secs(2);
                 struct ResetRestatingFull<'a>(&'a CodeIndex);
                 impl Drop for ResetRestatingFull<'_> {
@@ -4526,7 +4527,7 @@ impl CodeIndex {
                         }
                     }
                 }
-                let restat_guard = if focus.is_none() {
+                let restat_guard = if is_full_scope {
                     if guard
                         .last_full_restat_ok
                         .is_some_and(|t| t.elapsed() < WARM_FULL_RESTAT_TTL)
@@ -4609,7 +4610,7 @@ impl CodeIndex {
                         if guard.root.as_ref() == Some(&root) && guard.graph.is_some() {
                             if guard.fast_patch_pending {
                                 guard.fast_patch_pending = false;
-                                if focus.is_none() {
+                                if is_full_scope {
                                     guard.last_full_restat_ok = Some(Instant::now());
                                     guard.restating_full = false;
                                     self.cv.notify_all();
@@ -4650,7 +4651,7 @@ impl CodeIndex {
                             });
                             guard.last_update_instant = Some(Instant::now());
                             guard.last_access_instant = Some(Instant::now());
-                            if focus.is_none() {
+                            if is_full_scope {
                                 guard.last_full_restat_ok = Some(Instant::now());
                                 guard.restating_full = false;
                                 self.cv.notify_all();
@@ -7516,5 +7517,27 @@ public class OrderController
         // 再次查询时应直接从 SQLite 增量载入并看见新增符号 `beta`。
         let reloaded = idx.get(d.path());
         assert!(!reloaded.find_by_name("beta").is_empty());
+    }
+
+    #[test]
+    fn full_scope_root_path_reuses_warm_restat_ttl() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        init_workspace_index(d.path(), false, &|_| {}).expect("init");
+
+        let root = super::super::canonical(d.path());
+        let idx = CodeIndex::new();
+        let _ = idx.get_scoped(&root, Some(&root));
+        // 第一次冷载入后尚未建立 warm full-restat 时间戳；再调一次以 Some(&root) 走热路径。
+        let _ = idx.get_scoped(&root, Some(&root));
+        let warm_ts = {
+            let g = idx.inner.lock().unwrap();
+            g.last_full_restat_ok
+                .expect("Some(&root) must populate last_full_restat_ok")
+        };
+        // TTL 内再次以 Some(&root) 查询应直接命中复用，不刷新时间戳。
+        let _ = idx.get_scoped(&root, Some(&root));
+        let warm_ts_after = idx.inner.lock().unwrap().last_full_restat_ok.unwrap();
+        assert_eq!(warm_ts, warm_ts_after);
     }
 }

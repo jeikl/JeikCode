@@ -34962,19 +34962,24 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             loop {
                 interval.tick().await;
                 let evicted = sweep_idle_display_transcript_cache();
-                let (ci_tier1, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
-                    std::time::Duration::from_secs(3 * 60),
+                // 已停用 3 分钟一档（仅卸派生索引会造成日常频繁多等 ~2.2s 重建）；
+                // 保留 10 分钟二档统一卸载图谱、units、派生索引与探索结果缓存。
+                // let (ci_tier1, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
+                //     std::time::Duration::from_secs(3 * 60),
+                //     std::time::Duration::from_secs(10 * 60),
+                // );
+                // if ci_tier1 {
+                //     jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier1_evict");
+                // }
+                let (_, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
+                    std::time::Duration::from_secs(10 * 60),
                     std::time::Duration::from_secs(10 * 60),
                 );
-                if ci_tier1 {
-                    jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier1_evict");
-                }
                 if ci_tier2 {
                     jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier2_evict");
                 }
                 if has_collect_hook
-                    && (ci_tier1
-                        || ci_tier2
+                    && (ci_tier2
                         || active_chats
                             .shards
                             .active_count
