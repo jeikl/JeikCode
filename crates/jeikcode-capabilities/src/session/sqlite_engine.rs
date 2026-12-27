@@ -32,7 +32,7 @@ pub const ALLOWED_SHARD_COUNTS: &[usize] = &[1, 4, 8, 16];
 pub const SQLITE_ENGINE_SCHEMA_VERSION: u32 = 7;
 pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
-const WRITER_QUEUE_CAPACITY: usize = 8_192;
+const WRITER_QUEUE_CAPACITY: usize = 512;
 const DEFAULT_READ_POOL_SIZE: usize = 2;
 
 static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =

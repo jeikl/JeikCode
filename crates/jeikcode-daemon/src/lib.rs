@@ -10443,11 +10443,24 @@ fn executable_sha256() -> &'static str {
     static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HASH.get_or_init(|| {
         use sha2::{Digest, Sha256};
+        use std::io::Read;
 
-        std::env::current_exe()
-            .and_then(std::fs::read)
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-            .unwrap_or_else(|_| "unknown".to_string())
+        let Ok(path) = std::env::current_exe() else {
+            return "unknown".to_string();
+        };
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return "unknown".to_string();
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => return "unknown".to_string(),
+            }
+        }
+        format!("{:x}", hasher.finalize())
     })
 }
 
@@ -34880,7 +34893,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                         jeikcode_capabilities::session::perf_trace::record_phase_mem(
                             "mi_collect_before",
                         );
-                        perf_os::collect_allocator(false);
+                        perf_os::collect_allocator(true);
                         jeikcode_capabilities::session::perf_trace::record_phase_mem(
                             "mi_collect_after",
                         );

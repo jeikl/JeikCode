@@ -360,6 +360,76 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 }
 
 /// High-level sharded repository combining `ShardedSqliteEngine` and autonomous `GlobalBlobStore`.
+/// Extracted scalar fields required to keep SQLite `timeline_items` / FTS5 in sync
+/// without re-parsing the full serialized `display_log` JSONL bytes.
+pub(crate) struct TimelineIndexRow {
+    pub id: Option<String>,
+    pub turn_id: u64,
+    pub index: u32,
+    pub role: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_args: Option<String>,
+    pub tool_output_idx: Option<String>,
+    pub synthetic: bool,
+    pub is_steer: bool,
+    pub is_error: bool,
+    pub elapsed_ms: Option<u64>,
+    pub notice_kind: Option<String>,
+    pub severity: Option<String>,
+    pub created_at: u64,
+}
+
+impl TimelineIndexRow {
+    pub(crate) fn from_display_record(rec: &super::display::DisplayRecord) -> Self {
+        let tool_name = (!rec.tool_calls.is_empty()).then(|| {
+            rec.tool_calls
+                .iter()
+                .map(|tc| tc.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let tool_args = (!rec.tool_calls.is_empty()).then(|| {
+            rec.tool_calls
+                .iter()
+                .map(|tc| tc.arguments.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let tool_output_idx = (rec.role == "tool" && !rec.content.is_empty())
+            .then(|| rec.content.chars().take(1024).collect::<String>());
+        let notice_kind = rec
+            .notice_kind
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
+        let severity = rec
+            .severity
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
+        Self {
+            id: rec.id.clone(),
+            turn_id: rec.turn_id,
+            index: rec.index,
+            role: rec.role.clone(),
+            content: rec.content.clone(),
+            reasoning: rec.reasoning.clone(),
+            tool_name,
+            tool_args,
+            tool_output_idx,
+            synthetic: rec.synthetic,
+            is_steer: rec.is_steer,
+            is_error: rec.is_error,
+            elapsed_ms: rec.elapsed_ms,
+            notice_kind,
+            severity,
+            created_at: rec.created_at.unwrap_or(0),
+        }
+    }
+}
+
 pub struct SqliteSessionStore {
     engine: Arc<ShardedSqliteEngine>,
     blobs: Arc<GlobalBlobStore>,
@@ -1825,9 +1895,18 @@ impl SqliteSessionStore {
                 continue;
             }
             if let Ok(rec) = serde_json::from_slice::<super::display::DisplayRecord>(line) {
-                parsed.push(rec);
+                parsed.push(TimelineIndexRow::from_display_record(&rec));
             }
         }
+        self.index_timeline_rows(session_id, parsed, replace_all)
+    }
+
+    pub(crate) fn index_timeline_rows(
+        &self,
+        session_id: &str,
+        parsed: Vec<TimelineIndexRow>,
+        replace_all: bool,
+    ) -> io::Result<()> {
         if parsed.is_empty() && !replace_all {
             return Ok(());
         }
@@ -1904,33 +1983,7 @@ impl SqliteSessionStore {
                 if replace_all {
                     retained_ids.insert(item_id.clone());
                 }
-                let tool_name = (!rec.tool_calls.is_empty()).then(|| {
-                    rec.tool_calls
-                        .iter()
-                        .map(|tc| tc.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-                let tool_args = (!rec.tool_calls.is_empty()).then(|| {
-                    rec.tool_calls
-                        .iter()
-                        .map(|tc| tc.arguments.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-                let tool_output_idx = (rec.role == "tool" && !rec.content.is_empty())
-                    .then(|| rec.content.chars().take(1024).collect::<String>());
                 let stop_reason: Option<String> = None;
-                let notice_kind = rec
-                    .notice_kind
-                    .as_ref()
-                    .and_then(|v| serde_json::to_value(v).ok())
-                    .and_then(|v| v.as_str().map(str::to_string));
-                let severity = rec
-                    .severity
-                    .as_ref()
-                    .and_then(|v| serde_json::to_value(v).ok())
-                    .and_then(|v| v.as_str().map(str::to_string));
                 if exists {
                     tx.execute(
                         "UPDATE timeline_items
@@ -1950,14 +2003,14 @@ impl SqliteSessionStore {
                             sid,
                             rec.content,
                             rec.reasoning,
-                            tool_name,
-                            tool_args,
-                            tool_output_idx,
+                            rec.tool_name,
+                            rec.tool_args,
+                            rec.tool_output_idx,
                             i64::from(rec.is_error),
                             rec.elapsed_ms.map(|v| v as i64),
-                            notice_kind,
-                            severity,
-                            rec.created_at.unwrap_or(0) as i64,
+                            rec.notice_kind,
+                            rec.severity,
+                            rec.created_at as i64,
                         ],
                     )
                     .map_err(io_err)?;
@@ -1992,15 +2045,15 @@ impl SqliteSessionStore {
                             i64::from(!rec.synthetic && !rec.is_steer),
                             rec.content,
                             rec.reasoning,
-                            tool_name,
-                            tool_args,
-                            tool_output_idx,
+                            rec.tool_name,
+                            rec.tool_args,
+                            rec.tool_output_idx,
                             stop_reason,
                             i64::from(rec.is_error),
                             rec.elapsed_ms.map(|v| v as i64),
-                            notice_kind,
-                            severity,
-                            rec.created_at.unwrap_or(0) as i64,
+                            rec.notice_kind,
+                            rec.severity,
+                            rec.created_at as i64,
                         ],
                     )
                     .map_err(io_err)?;

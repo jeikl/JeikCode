@@ -38,7 +38,7 @@ use super::tool_metrics::{ToolMetricRecord, ToolMetricStatus, TOOL_METRIC_VERSIO
 
 /// Default TTL for high-volume observability rows (14 days).
 pub const DEFAULT_TELEMETRY_TTL_MS: u64 = 14 * 24 * 3600 * 1000;
-const WRITER_QUEUE_CAPACITY: usize = 16_384;
+const WRITER_QUEUE_CAPACITY: usize = 1_024;
 const BATCH_WINDOW: Duration = Duration::from_millis(10);
 const MAX_BATCH_SIZE: usize = 256;
 const AUTO_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 3600);

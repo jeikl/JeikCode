@@ -4,29 +4,42 @@ mod alloc_prof;
 static GLOBAL: alloc_prof::TrackingAllocator = alloc_prof::TrackingAllocator;
 
 #[cfg(target_os = "windows")]
+const MI_OPTION_EAGER_COMMIT: core::ffi::c_int = 3;
+#[cfg(target_os = "windows")]
 const MI_OPTION_ABANDONED_PAGE_PURGE: core::ffi::c_int = 12;
 #[cfg(target_os = "windows")]
 const MI_OPTION_PURGE_DELAY: core::ffi::c_int = 15;
+#[cfg(target_os = "windows")]
+const MI_OPTION_MAX_SEGMENT_RECLAIM: core::ffi::c_int = 21;
 #[cfg(target_os = "windows")]
 const MI_OPTION_ARENA_PURGE_MULT: core::ffi::c_int = 24;
 
 #[cfg(target_os = "windows")]
 fn configure_mimalloc_defaults() {
+    if alloc_prof::is_system_allocator() {
+        return;
+    }
     extern "C" {
         fn mi_option_set_default(option: core::ffi::c_int, value: core::ffi::c_long);
     }
     // Use `set_default` so explicit user `MIMALLOC_*` env vars always win.
-    // Keep `purge_delay` at mimalloc's default (10 ms) to avoid `purge_delay=0`
-    // decommit/recommit churn, while immediately reclaiming dead-thread abandoned
-    // segments and removing the 10x arena purge delay multiplier.
+    // Disable eager full-segment commits, immediately purge abandoned thread
+    // segments, allow reclaiming up to 100% of abandoned segments on collect,
+    // and drop the 10x arena purge delay multiplier while keeping `purge_delay`
+    // at 10 ms to avoid immediate commit/decommit thrashing.
     unsafe {
+        mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
         mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
+        mi_option_set_default(MI_OPTION_MAX_SEGMENT_RECLAIM, 100);
         mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
     }
 }
 
 #[cfg(target_os = "windows")]
 fn mimalloc_collect(force: bool) {
+    if alloc_prof::is_system_allocator() {
+        return;
+    }
     extern "C" {
         fn mi_collect(force: bool);
     }
@@ -37,6 +50,9 @@ fn mimalloc_collect(force: bool) {
 
 #[cfg(target_os = "windows")]
 fn mimalloc_commit_bytes() -> u64 {
+    if alloc_prof::is_system_allocator() {
+        return 0;
+    }
     extern "C" {
         fn mi_process_info(
             elapsed_msecs: *mut usize,
@@ -1889,10 +1905,12 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        configure_mimalloc_defaults();
-        jeikcode_daemon::register_allocator_collect_hook(mimalloc_collect);
-        jeikcode_daemon::register_allocator_commit_probe(mimalloc_commit_bytes);
-        jeikcode_daemon::register_allocator_stats_probe(mimalloc_stats_json);
+        if !alloc_prof::is_system_allocator() {
+            configure_mimalloc_defaults();
+            jeikcode_daemon::register_allocator_collect_hook(mimalloc_collect);
+            jeikcode_daemon::register_allocator_commit_probe(mimalloc_commit_bytes);
+            jeikcode_daemon::register_allocator_stats_probe(mimalloc_stats_json);
+        }
     }
     alloc_prof::init_from_env();
     jeikcode_daemon::register_alloc_profile_probe(alloc_prof::snapshot_json);

@@ -620,10 +620,8 @@ fn read_cached_catalog() -> Option<Arc<ParsedCache>> {
     }
     #[cfg(feature = "session")]
     crate::session::perf_trace::record_phase_mem("models_cat_before");
-    let bytes = fs::read(&path).ok()?;
-    #[cfg(feature = "session")]
-    crate::session::perf_trace::record_phase_mem("models_cat_read");
-    let catalog = ModelCatalog::parse_v1_v2(&bytes).ok()?;
+    let file = fs::File::open(&path).ok()?;
+    let catalog = ModelCatalog::parse_v1_v2_reader(std::io::BufReader::new(file)).ok()?;
     #[cfg(feature = "session")]
     crate::session::perf_trace::record_phase_mem("models_cat_parsed");
     let cache = Arc::new(ParsedCache {

@@ -2115,7 +2115,8 @@ impl SessionManager {
             let maybe_existing = meta.flushed_record_ids.iter().any(|k| k == &event_key);
             if maybe_existing {
                 crate::session::perf_trace::record_op("read_display_caller:notice_update", Some(id), 0, 0.0);
-                if let Some((_read_meta, mut records)) = self.read_display(id)? {
+                // Rewrite path never needs inline base64 image payloads hydrated.
+                if let Some((_read_meta, mut records)) = self.read_display_raw(id)? {
                     if let Some(pos) = records.iter().rposition(|row| {
                         row.event_id.as_deref() == Some(&event_key)
                             || row.id.as_deref() == Some(&event_key)
@@ -2165,7 +2166,8 @@ impl SessionManager {
             });
             if !can_fast_append {
                 crate::session::perf_trace::record_op("read_display_caller:notice_insert", Some(id), 0, 0.0);
-                if let Some((_, mut records)) = self.read_display(id)? {
+                // Rewrite path never needs inline base64 image payloads hydrated.
+                if let Some((_, mut records)) = self.read_display_raw(id)? {
                     // 按 anchor_message_id 找到因果插槽，保持历史顺序与直播一致。
                     if let Some(pos) = records.iter().rposition(|row| {
                         row.event_id.as_deref() == Some(&event_key)
@@ -2467,6 +2469,9 @@ impl SessionManager {
         self.write_display_meta(id, &incomplete)?;
         let path = self.display_path(id)?;
         let mut bytes = Vec::with_capacity(records.len() * 512);
+        let mut index_rows = Vec::with_capacity(records.len());
+        #[cfg(feature = "codeintel")]
+        let mut timeline_rows = Vec::with_capacity(records.len());
         let mut next_seq = 0u64;
         for record in records {
             next_seq = next_seq.saturating_add(1);
@@ -2474,6 +2479,7 @@ impl SessionManager {
             record.v = DISPLAY_VERSION;
             record.seq = next_seq;
             dehydrate_record_images(self.root(), &mut record);
+            let offset = bytes.len() as u64;
             serde_json::to_writer(&mut bytes, &record).map_err(|error| {
                 SessionStoreError::Corrupt {
                     kind: "display record",
@@ -2481,9 +2487,32 @@ impl SessionManager {
                 }
             })?;
             bytes.push(b'\n');
+            index_rows.push(DisplayIndexRow {
+                seq: record.seq,
+                offset,
+                role: record.role.clone(),
+                turn_id: record.turn_id,
+                id: record.id.clone(),
+                synthetic: record.synthetic,
+                has_system_event: record.system_event.is_some(),
+                content: if record.role.eq_ignore_ascii_case("user") {
+                    record.content.clone()
+                } else {
+                    String::new()
+                },
+            });
+            #[cfg(feature = "codeintel")]
+            timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
+                &record,
+            ));
         }
-        self.write_bytes_atomic(&path, &bytes, "display transcript", MAX_DISPLAY_BYTES)?;
-        let index_rows = index_rows_for_bytes(&bytes);
+        self.write_display_log_with_timeline_rows(
+            &path,
+            &bytes,
+            MAX_DISPLAY_BYTES,
+            #[cfg(feature = "codeintel")]
+            timeline_rows,
+        )?;
         if self.write_display_index(id, &index_rows).is_err() {
             self.remove_display_index(id);
         }
@@ -2579,9 +2608,9 @@ impl SessionManager {
         Ok(Some(records))
     }
 
-    /// Read a complete display log. `None` means it is absent or incomplete; the
-    /// caller must fall back to the snapshot projection (and may backfill).
-    pub fn read_display(
+    /// Read a complete display log without hydrating `blob:<sha256>` images into base64.
+    /// Internal rewrite/upsert callers use this to avoid multi-megabyte base64 churn.
+    pub fn read_display_raw(
         &self,
         id: &str,
     ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayRecord>)>> {
@@ -2599,12 +2628,25 @@ impl SessionManager {
         if trace_phase {
             super::perf_trace::record_phase_mem("disp_read_bytes");
         }
-        let Some(mut records) = Self::parse_display_records_bytes(&meta, &bytes)? else {
+        let Some(records) = Self::parse_display_records_bytes(&meta, &bytes)? else {
             return Ok(None);
         };
         if trace_phase {
             super::perf_trace::record_phase_mem("disp_parse_records");
         }
+        Ok(Some((meta, records)))
+    }
+
+    /// Read a complete display log. `None` means it is absent or incomplete; the
+    /// caller must fall back to the snapshot projection (and may backfill).
+    pub fn read_display(
+        &self,
+        id: &str,
+    ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayRecord>)>> {
+        let Some((meta, mut records)) = self.read_display_raw(id)? else {
+            return Ok(None);
+        };
+        let trace_phase = records.len() > 200;
         for record in &mut records {
             hydrate_record_images(self.root(), record);
         }

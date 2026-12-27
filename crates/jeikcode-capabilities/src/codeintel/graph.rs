@@ -217,9 +217,43 @@ impl CodeGraph {
         self.by_name.shrink_to_fit();
         for node in self.nodes.values_mut() {
             node.inline_comments.shrink_to_fit();
+            for s in &mut node.inline_comments {
+                if s.capacity() > s.len() + 16 {
+                    s.shrink_to_fit();
+                }
+            }
             node.comments.shrink_to_fit();
+            for c in &mut node.comments {
+                if c.text.capacity() > c.text.len() + 16 {
+                    c.text.shrink_to_fit();
+                }
+            }
             node.sql_predicates.shrink_to_fit();
+            for p in &mut node.sql_predicates {
+                p.target_fields.shrink_to_fit();
+                if p.raw_clause.capacity() > p.raw_clause.len() + 16 {
+                    p.raw_clause.shrink_to_fit();
+                }
+            }
             node.string_literals.shrink_to_fit();
+            for s in &mut node.string_literals {
+                if s.capacity() > s.len() + 16 {
+                    s.shrink_to_fit();
+                }
+            }
+            if node.name.capacity() > node.name.len() + 16 {
+                node.name.shrink_to_fit();
+            }
+            if let Some(sig) = node.signature.as_mut() {
+                if sig.capacity() > sig.len() + 16 {
+                    sig.shrink_to_fit();
+                }
+            }
+            if let Some(doc) = node.docstring.as_mut() {
+                if doc.capacity() > doc.len() + 16 {
+                    doc.shrink_to_fit();
+                }
+            }
         }
     }
 

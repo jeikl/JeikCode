@@ -5372,6 +5372,35 @@ impl SessionManager {
         atomic_write(path, bytes)
     }
 
+    /// Persist a rewritten `display_log` together with pre-extracted timeline rows
+    /// so SQLite mode never re-parses the full multi-megabyte JSONL payload.
+    pub(crate) fn write_display_log_with_timeline_rows(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        limit: usize,
+        #[cfg(feature = "codeintel")] timeline_rows: Vec<super::sqlite_repo::TimelineIndexRow>,
+    ) -> SessionResult<()> {
+        ensure_size("display transcript", bytes.len(), limit)?;
+        #[cfg(feature = "codeintel")]
+        if let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root) {
+            if let Some((doc_id, doc_kind)) =
+                super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+            {
+                let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                store
+                    .save_session_doc(&doc_id, doc_kind, bytes)
+                    .map_err(|e| io_at(&data_dir, e))?;
+                if doc_kind == "display_log" {
+                    let _ = store.index_timeline_rows(&doc_id, timeline_rows, true);
+                }
+                return Ok(());
+            }
+        }
+        atomic_write(path, bytes)
+    }
+
     fn ensure_native_writable(&self, id: &str, operation: &'static str) -> SessionResult<()> {
         match self.read_meta(id) {
             Ok(meta) if meta.owner == StorageOwner::Legacy => {

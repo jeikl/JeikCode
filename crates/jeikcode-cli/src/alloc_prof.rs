@@ -1,15 +1,14 @@
-//! Opt-in global allocation size-histogram and live call-stack profiler.
+//! Opt-in global allocation size-histogram and optional call-stack profiler.
+//!
+//! Also hosts the zero-alloc Windows allocator backend selector
+//! (`JEIKCODE_ALLOCATOR=system` switches from `mimalloc` to OS `HeapAlloc`
+//! consistently from the very first allocation in the process).
 //!
 //! Strictly inert when `JEIKCODE_PERF_TRACE=1` is unset: every `alloc`/`dealloc`
-//! executes only a single relaxed atomic load before forwarding straight to the
-//! underlying allocator (`mimalloc` on Windows, `System` on Unix).
-//!
-//! When enabled via `JEIKCODE_PERF_TRACE=1`:
-//! - Exact live bytes and counts across 10 size buckets (`<64B` .. `>=8MiB`)
-//! - Exact live bytes for every allocation `>= JEIKCODE_ALLOC_STACK_MIN_BYTES` (default 8 KiB)
-//!   with captured `std::backtrace::Backtrace` call stacks
-//! - 1-in-64 sampling for `512B..min_stack_bytes` to catch small-object floods
-//! - Zero external crates and thread-local reentrancy guard to prevent recursion.
+//! executes only a relaxed atomic load before forwarding straight to the chosen
+//! backend. When `JEIKCODE_PERF_TRACE=1` is set, exact 10-bucket live byte/count
+//! histograms are always tracked, while heavy `std::backtrace::Backtrace` capture
+//! is opt-in via `JEIKCODE_ALLOC_STACKS=1` so routine perf tracing stays fast.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::backtrace::Backtrace;
@@ -20,14 +19,145 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "windows")]
-type InnerAlloc = mimalloc::MiMalloc;
+static ALLOC_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=uninit, 1=mimalloc, 2=system
+
 #[cfg(target_os = "windows")]
-const INNER: InnerAlloc = mimalloc::MiMalloc;
+#[inline]
+fn resolve_windows_backend() -> u8 {
+    let cached = ALLOC_BACKEND.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetEnvironmentVariableW(lp_name: *const u16, lp_buffer: *mut u16, n_size: u32) -> u32;
+    }
+    // "JEIKCODE_ALLOCATOR\0" in UTF-16LE — zero heap allocations.
+    const NAME: [u16; 19] = [
+        b'J' as u16,
+        b'E' as u16,
+        b'I' as u16,
+        b'K' as u16,
+        b'C' as u16,
+        b'O' as u16,
+        b'D' as u16,
+        b'E' as u16,
+        b'_' as u16,
+        b'A' as u16,
+        b'L' as u16,
+        b'L' as u16,
+        b'O' as u16,
+        b'C' as u16,
+        b'A' as u16,
+        b'T' as u16,
+        b'O' as u16,
+        b'R' as u16,
+        0,
+    ];
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+        as usize;
+    let is_system = if n > 0 && n < buf.len() {
+        let mut ascii = [0u8; 32];
+        let mut len = 0usize;
+        for &c in &buf[..n] {
+            if c == b' ' as u16 || c == b'\t' as u16 {
+                continue;
+            }
+            if c > 127 || len >= ascii.len() {
+                len = 0;
+                break;
+            }
+            ascii[len] = (c as u8).to_ascii_lowercase();
+            len += 1;
+        }
+        matches!(&ascii[..len], b"system" | b"os" | b"heap")
+    } else {
+        false
+    };
+    let chosen = if is_system { 2u8 } else { 1u8 };
+    // First writer wins permanently so every allocation and free stays paired.
+    match ALLOC_BACKEND.compare_exchange(0, chosen, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => chosen,
+        Err(existing) => existing,
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+pub fn is_system_allocator() -> bool {
+    resolve_windows_backend() == 2
+}
 
 #[cfg(not(target_os = "windows"))]
-type InnerAlloc = std::alloc::System;
-#[cfg(not(target_os = "windows"))]
-const INNER: InnerAlloc = std::alloc::System;
+#[inline]
+#[allow(dead_code)]
+pub fn is_system_allocator() -> bool {
+    true
+}
+
+pub fn active_allocator_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        if is_system_allocator() {
+            "system"
+        } else {
+            "mimalloc"
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "system"
+    }
+}
+
+#[inline]
+unsafe fn backend_alloc(layout: Layout) -> *mut u8 {
+    #[cfg(target_os = "windows")]
+    {
+        if is_system_allocator() {
+            std::alloc::System.alloc(layout)
+        } else {
+            mimalloc::MiMalloc.alloc(layout)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::alloc::System.alloc(layout)
+    }
+}
+
+#[inline]
+unsafe fn backend_dealloc(ptr: *mut u8, layout: Layout) {
+    #[cfg(target_os = "windows")]
+    {
+        if is_system_allocator() {
+            std::alloc::System.dealloc(ptr, layout);
+        } else {
+            mimalloc::MiMalloc.dealloc(ptr, layout);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::alloc::System.dealloc(ptr, layout);
+    }
+}
+
+#[inline]
+unsafe fn backend_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    #[cfg(target_os = "windows")]
+    {
+        if is_system_allocator() {
+            std::alloc::System.realloc(ptr, layout, new_size)
+        } else {
+            mimalloc::MiMalloc.realloc(ptr, layout, new_size)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::alloc::System.realloc(ptr, layout, new_size)
+    }
+}
 
 const NUM_BUCKETS: usize = 10;
 const BUCKET_LABELS: [&str; NUM_BUCKETS] = [
@@ -41,7 +171,8 @@ const MAX_STACK_ENTRIES: usize = 4096;
 const MAX_LIVE_PTRS: usize = 250_000;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static STACK_MIN_BYTES: AtomicUsize = AtomicUsize::new(8 * 1024);
+static STACKS_ENABLED: AtomicBool = AtomicBool::new(false);
+static STACK_MIN_BYTES: AtomicUsize = AtomicUsize::new(64 * 1024);
 
 static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
 static LIVE_COUNT: AtomicI64 = AtomicI64::new(0);
@@ -250,6 +381,9 @@ fn is_noise_frame(name: &str) -> bool {
 
 #[inline]
 fn sample_weight_for(size: usize) -> u64 {
+    if !STACKS_ENABLED.load(Ordering::Relaxed) {
+        return 0;
+    }
     let min_stack = STACK_MIN_BYTES.load(Ordering::Relaxed);
     if size >= min_stack {
         1
@@ -345,7 +479,7 @@ pub struct TrackingAllocator;
 unsafe impl GlobalAlloc for TrackingAllocator {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = INNER.alloc(layout);
+        let ptr = backend_alloc(layout);
         if ptr.is_null() || !ENABLED.load(Ordering::Relaxed) {
             return ptr;
         }
@@ -389,12 +523,12 @@ unsafe impl GlobalAlloc for TrackingAllocator {
                 let _ = IN_PROF.try_with(|c| c.set(false));
             }
         }
-        INNER.dealloc(ptr, layout);
+        backend_dealloc(ptr, layout);
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_ptr = INNER.realloc(ptr, layout, new_size);
+        let new_ptr = backend_realloc(ptr, layout, new_size);
         if new_ptr.is_null() || !ENABLED.load(Ordering::Relaxed) {
             return new_ptr;
         }
@@ -436,6 +570,15 @@ pub fn init_from_env() {
     if !enabled {
         return;
     }
+    let stacks_enabled = matches!(
+        std::env::var("JEIKCODE_ALLOC_STACKS")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1") | Some("true") | Some("on")
+    );
+    STACKS_ENABLED.store(stacks_enabled, Ordering::Relaxed);
     if let Ok(raw) = std::env::var("JEIKCODE_ALLOC_STACK_MIN_BYTES") {
         if let Ok(val) = raw.trim().parse::<usize>() {
             STACK_MIN_BYTES.store(val.clamp(512, 1024 * 1024), Ordering::Relaxed);
@@ -449,7 +592,10 @@ pub fn init_from_env() {
 /// Non-blocking JSON snapshot of exact size buckets and top live/churn call stacks.
 pub fn snapshot_json() -> serde_json::Value {
     if !ENABLED.load(Ordering::Relaxed) {
-        return serde_json::json!({ "enabled": false });
+        return serde_json::json!({
+            "enabled": false,
+            "allocator_backend": active_allocator_name(),
+        });
     }
     let _reentry = IN_PROF.try_with(|c| c.set(true));
     let mut buckets = serde_json::Map::new();
@@ -516,6 +662,8 @@ pub fn snapshot_json() -> serde_json::Value {
 
     let out = serde_json::json!({
         "enabled": true,
+        "allocator_backend": active_allocator_name(),
+        "stacks_enabled": STACKS_ENABLED.load(Ordering::Relaxed),
         "stack_min_bytes": STACK_MIN_BYTES.load(Ordering::Relaxed),
         "live_bytes": LIVE_BYTES.load(Ordering::Relaxed).max(0),
         "live_count": LIVE_COUNT.load(Ordering::Relaxed).max(0),
