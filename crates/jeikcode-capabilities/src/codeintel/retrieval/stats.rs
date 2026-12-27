@@ -108,7 +108,7 @@ pub fn symbol_text(node: &SymbolNode) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdfStats {
     /// term (lowercased ascii word or CJK phrase) → number of symbols containing it.
-    pub df: HashMap<String, u32>,
+    pub df: HashMap<Box<str>, u32>,
     /// total number of symbol documents.
     pub total_symbols: u32,
     /// total ascii term occurrences across the corpus (for avgdl).
@@ -132,10 +132,16 @@ impl Default for IdfStats {
 }
 
 impl IdfStats {
+    /// 释放 `df` 哈希表多余桶容量（`Box<str>` 键本身零冗余容量）。
+    pub fn shrink_to_fit(&mut self) {
+        self.df.shrink_to_fit();
+    }
+
     /// Non-blocking memory occupancy breakdown for `JEIKCODE_PERF_TRACE`.
     pub fn memory_stats_json(&self) -> serde_json::Value {
-        let key_bytes: u64 = self.df.keys().map(|k| k.capacity() as u64).sum();
-        let approx_bytes = key_bytes.saturating_add(self.df.capacity() as u64 * 40);
+        let key_bytes: u64 = self.df.keys().map(|k| k.len() as u64).sum();
+        // Box<str>(16) + u32(4) + align(4) + hashbrown ctrl ≈ 32B/slot
+        let approx_bytes = key_bytes.saturating_add(self.df.capacity() as u64 * 32);
         serde_json::json!({
             "df_entries": self.df.len(),
             "total_symbols": self.total_symbols,
@@ -185,15 +191,20 @@ impl IdfStats {
 
         let mut total_ascii = 0u64;
         let mut total_cjk = 0u64;
-        let mut merged_df: HashMap<String, u32> = HashMap::new();
+        let mut merged_df: HashMap<Box<str>, u32> = HashMap::new();
         for (a, c, df) in shards {
             total_ascii += a;
             total_cjk += c;
             for (k, v) in df {
-                *merged_df.entry(k).or_insert(0) += v;
+                if let Some(slot) = merged_df.get_mut(k.as_str()) {
+                    *slot += v;
+                } else {
+                    merged_df.insert(k.into_boxed_str(), v);
+                }
             }
         }
 
+        merged_df.shrink_to_fit();
         IdfStats {
             df: merged_df,
             total_symbols,
@@ -243,8 +254,9 @@ impl IdfStats {
     /// Load from a JSON file. Returns `None` on missing/corrupt/version-mismatch.
     pub fn load(path: &std::path::Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
-        let stats: IdfStats = serde_json::from_slice(&bytes).ok()?;
+        let mut stats: IdfStats = serde_json::from_slice(&bytes).ok()?;
         if stats.version == STATS_VERSION {
+            stats.shrink_to_fit();
             Some(stats)
         } else {
             None

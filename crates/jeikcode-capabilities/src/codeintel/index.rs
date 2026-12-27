@@ -2026,7 +2026,9 @@ fn persist_derived_sidecars(
 fn load_idf_stats_sqlite(root: &Path) -> Option<super::retrieval::IdfStats> {
     let db = super::index_db::IndexDb::open_shared(root).ok()?;
     let bytes = db.get_meta_blob(META_IDF_STATS)?;
-    serde_json::from_slice(&bytes).ok()
+    let mut stats: super::retrieval::IdfStats = serde_json::from_slice(&bytes).ok()?;
+    stats.shrink_to_fit();
+    Some(stats)
 }
 
 /// Delete leftover pre-SQLite snapshot files if a workspace still has them.
@@ -3621,6 +3623,9 @@ struct IndexState {
     last_stats: Option<RefreshStats>,
     /// Last instant an edit or incremental update occurred (for background debouncing).
     last_update_instant: Option<Instant>,
+    /// Last instant a query/lookup accessed the index (drives 2-tier idle eviction;
+    /// diagnostic reads like `last_stats`/`memory_stats_json` must NOT update this).
+    last_access_instant: Option<Instant>,
     /// True after `update_single_file` patched memory. The next `get()` must
     /// return that graph without walking the workspace — otherwise every agent
     /// edit is followed by a 10s+ "incremental" reindex of every file.
@@ -3647,6 +3652,7 @@ impl Default for IndexState {
             building: false,
             last_stats: None,
             last_update_instant: None,
+            last_access_instant: None,
             fast_patch_pending: false,
         }
     }
@@ -3900,6 +3906,67 @@ impl CodeIndex {
         // lock contention and CPU/IO jitter.
     }
 
+    /// 两档闲置休眠：
+    /// - 第一档（`derived_ttl`，默认 3 分钟）卸载派生检索索引（`candidate_index`、`idf_stats`、`concept_vectors`、`dirindex`）。
+    /// - 第二档（`graph_ttl`，默认 10 分钟）卸载 `graph` 与 `units` 并清空 `code_explore` 结果缓存，
+    ///   同时保留 `root` 与 `walk_fp`，保证休眠期间 `update_single_file` 仍增量直写 SQLite、下次查询无 `--force` 冷载入。
+    pub fn evict_idle_tiers(&self, derived_ttl: Duration, graph_ttl: Duration) -> (bool, bool) {
+        let (dropped_derived, dropped_graph) = {
+            let Ok(mut guard) = self.inner.try_lock() else {
+                return (false, false);
+            };
+            if guard.building
+                || guard.building_candidates
+                || guard.building_idf
+                || guard.restating_full
+            {
+                return (false, false);
+            }
+            let Some(last_access) = guard.last_access_instant else {
+                return (false, false);
+            };
+            let idle = last_access.elapsed();
+            let mut dropped_derived = false;
+            if idle >= derived_ttl {
+                if guard.candidate_index.take().is_some() {
+                    dropped_derived = true;
+                }
+                if !guard.candidate_pending.is_empty() {
+                    guard.candidate_pending.clear();
+                    guard.candidate_pending.shrink_to_fit();
+                    dropped_derived = true;
+                }
+                if guard.idf_stats.take().is_some() {
+                    dropped_derived = true;
+                }
+                if guard.concept_vectors.take().is_some() {
+                    dropped_derived = true;
+                }
+                if guard.dirindex.take().is_some() {
+                    dropped_derived = true;
+                }
+            }
+            let mut dropped_graph = false;
+            if idle >= graph_ttl {
+                if guard.graph.take().is_some() {
+                    dropped_graph = true;
+                }
+                if !guard.units.is_empty() {
+                    guard.units.clear();
+                    guard.units.shrink_to_fit();
+                    dropped_graph = true;
+                }
+                guard.last_full_restat_ok = None;
+                guard.fast_patch_pending = false;
+            }
+            (dropped_derived, dropped_graph)
+        };
+        if dropped_graph {
+            super::explore::clear_query_cache();
+        }
+        (dropped_derived, dropped_graph)
+    }
+
     /// Notify the code index that a file was modified, triggering a fast
     /// in-memory unit parse and local graph/vector patch in 1-3ms without
     /// full directory tree scanning or global recomposition.
@@ -3932,6 +3999,12 @@ impl CodeIndex {
             .map(is_indexed_ext)
             .unwrap_or(false);
         if !ext_ok || is_generated_source(&norm_path) || path_under_skip_dir(&norm_path) {
+            return false;
+        }
+
+        if guard.graph.is_none() {
+            // 二档休眠期间跳过内存/单表写入，保留 SQLite `file_units` 与 `graph_meta` 一致；
+            // 下次唤醒会通过 `restat_known_units` 自动增量重解析。
             return false;
         }
 
@@ -4137,6 +4210,7 @@ impl CodeIndex {
                     return None;
                 }
                 if let Some(index) = guard.candidate_index.clone() {
+                    guard.last_access_instant = Some(Instant::now());
                     return Some(index);
                 }
                 if guard.building || guard.building_candidates {
@@ -4198,6 +4272,7 @@ impl CodeIndex {
             Some(existing)
         } else {
             guard.candidate_index = Some(built.clone());
+            guard.last_access_instant = Some(Instant::now());
             Some(built)
         };
         self.cv.notify_all();
@@ -4221,8 +4296,11 @@ impl CodeIndex {
     /// Returns `None` if no graph is loaded for `root`.
     pub fn get_dirindex(&self, root: &Path) -> Option<Arc<super::retrieval::DirIndex>> {
         let root = super::canonical(root);
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
         if guard.root.as_ref() == Some(&root) {
+            if guard.dirindex.is_some() {
+                guard.last_access_instant = Some(Instant::now());
+            }
             guard.dirindex.clone()
         } else {
             None
@@ -4246,6 +4324,7 @@ impl CodeIndex {
                     return None;
                 }
                 if let Some(stats) = guard.idf_stats.clone() {
+                    guard.last_access_instant = Some(Instant::now());
                     return Some(stats);
                 }
                 if guard.building_idf {
@@ -4302,6 +4381,7 @@ impl CodeIndex {
             Some(existing)
         } else {
             guard.idf_stats = Some(built_stats.clone());
+            guard.last_access_instant = Some(Instant::now());
             Some(built_stats)
         };
         self.cv.notify_all();
@@ -4324,6 +4404,7 @@ impl CodeIndex {
             return None;
         }
         if let Some(vectors) = guard.concept_vectors.clone() {
+            guard.last_access_instant = Some(Instant::now());
             return Some(vectors);
         }
         let Some(g) = guard.graph.clone() else {
@@ -4337,9 +4418,11 @@ impl CodeIndex {
                 super::retrieval::concept_projection(&node.name, &HashSet::new()),
             );
         }
+        map.shrink_to_fit();
         let n = map.len();
         let vectors = Arc::new(map);
         guard.concept_vectors = Some(vectors.clone());
+        guard.last_access_instant = Some(Instant::now());
         super::index_log::log_derived_rebuild(
             &root,
             "concept_vectors",
@@ -4411,6 +4494,7 @@ impl CodeIndex {
                     });
                 }
                 let g = guard.graph.clone().unwrap();
+                guard.last_access_instant = Some(Instant::now());
                 drop(guard);
                 diag.maybe_log_slow_hit(&root, "fast_patch_slow", kept_hint, elapsed);
                 return g;
@@ -4449,6 +4533,7 @@ impl CodeIndex {
                         .last_full_restat_ok
                         .is_some_and(|t| t.elapsed() < WARM_FULL_RESTAT_TTL)
                     {
+                        guard.last_access_instant = Some(Instant::now());
                         let g = guard.graph.clone().unwrap();
                         drop(guard);
                         return g;
@@ -4538,6 +4623,7 @@ impl CodeIndex {
                                     stats.diagnostics = Some(diag.clone());
                                 }
                                 let g = guard.graph.clone().unwrap();
+                                guard.last_access_instant = Some(Instant::now());
                                 drop(guard);
                                 diag.maybe_log_slow_hit(
                                     &root,
@@ -4565,6 +4651,7 @@ impl CodeIndex {
                                 ..Default::default()
                             });
                             guard.last_update_instant = Some(Instant::now());
+                            guard.last_access_instant = Some(Instant::now());
                             if focus.is_none() {
                                 guard.last_full_restat_ok = Some(Instant::now());
                                 guard.restating_full = false;
@@ -4741,6 +4828,7 @@ impl CodeIndex {
                             guard.units = loaded;
                             guard.graph = Some(g.clone());
                             guard.fast_patch_pending = false;
+                            guard.last_access_instant = Some(Instant::now());
                             guard.last_stats = Some(RefreshStats {
                                 reparsed: 0,
                                 removed: 0,
@@ -4883,6 +4971,7 @@ impl CodeIndex {
                     if let Some(stats) = guard.last_stats.as_mut() {
                         stats.diagnostics = Some(diag.clone());
                     }
+                    guard.last_access_instant = Some(Instant::now());
                     drop(guard);
                     diag.maybe_log_slow_hit(root, "wait_hit_slow", kept_hint, elapsed);
                     return g;
@@ -5189,7 +5278,9 @@ impl CodeIndex {
                     "Code graph: unit update - reparsed {reparsed}, removed {removed}, kept {kept}."
                 ));
             }
-            let res = Arc::new(compose_graph(root, &mut units, on_progress));
+            let mut composed = compose_graph(root, &mut units, on_progress);
+            composed.shrink_to_fit();
+            let res = Arc::new(composed);
             compose_dur = t_compose.elapsed();
             diag.compose_ms = duration_ms_u64(compose_dur);
             res
@@ -5346,6 +5437,7 @@ impl CodeIndex {
             guard.concept_vectors = None;
         }
         guard.last_stats = Some(stats);
+        guard.last_access_instant = Some(Instant::now());
         guard.building = false;
         self.cv.notify_all();
         crate::session::perf_trace::record_phase_mem("ci_reconcile_done");
@@ -7363,5 +7455,68 @@ public class OrderController
                 .is_some_and(|edges| edges.iter().any(|e| e.to == sym_a.id)),
             "批量并行修补应建出 b -> a 调用边"
         );
+    }
+
+    #[test]
+    fn evict_idle_tiers_drops_derived_then_graph_and_keeps_root_incremental() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.rs");
+        std::fs::write(&a, "pub fn alpha() {}\n").unwrap();
+        init_workspace_index(d.path(), false, &|_| {}).expect("init");
+
+        let idx = CodeIndex::new();
+        let _ = idx.get(d.path());
+        let _ = idx.get_idf_stats(d.path());
+        assert!(idx.get_idf_stats(d.path()).is_some());
+
+        // 模拟超过 3 分钟但未到 10 分钟：仅卸载派生索引，图谱仍在内存。
+        {
+            let mut g = idx.inner.lock().unwrap();
+            g.last_access_instant = Some(Instant::now() - Duration::from_secs(4 * 60));
+        }
+        let (t1, t2) =
+            idx.evict_idle_tiers(Duration::from_secs(3 * 60), Duration::from_secs(10 * 60));
+        assert!(t1 && !t2);
+        {
+            let g = idx.inner.lock().unwrap();
+            assert!(g.idf_stats.is_none());
+            assert!(g.dirindex.is_none());
+            assert!(g.candidate_index.is_none());
+            assert!(g.graph.is_some());
+            assert!(!g.units.is_empty());
+        }
+
+        // 模拟超过 10 分钟：卸载图谱与 units，保留 root 与 walk_fp。
+        {
+            let mut g = idx.inner.lock().unwrap();
+            g.last_access_instant = Some(Instant::now() - Duration::from_secs(11 * 60));
+        }
+        let (_t1, t2) =
+            idx.evict_idle_tiers(Duration::from_secs(3 * 60), Duration::from_secs(10 * 60));
+        assert!(t2);
+        let root_after;
+        let fp_after;
+        {
+            let g = idx.inner.lock().unwrap();
+            assert!(g.graph.is_none());
+            assert!(g.units.is_empty());
+            root_after = g.root.clone();
+            fp_after = g.walk_fp;
+        }
+        assert!(root_after.is_some());
+        assert_ne!(fp_after, 0);
+
+        // 休眠期间触发单文件变更：跳过残缺写入，保留 SQLite `file_units`/`graph_meta` 一致。
+        std::fs::write(&a, "pub fn alpha() {}\npub fn beta() {}\n").unwrap();
+        assert!(!idx.update_single_file(&a, None));
+        {
+            let g = idx.inner.lock().unwrap();
+            assert!(g.graph.is_none());
+            assert!(g.units.is_empty());
+        }
+
+        // 再次查询时应直接从 SQLite 增量载入并看见新增符号 `beta`。
+        let reloaded = idx.get(d.path());
+        assert!(!reloaded.find_by_name("beta").is_empty());
     }
 }

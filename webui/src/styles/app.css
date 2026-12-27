@@ -4441,6 +4441,18 @@ body pre {
   contain-intrinsic-size: none;
 }
 
+/*
+ * 仅对已完全落稳的离屏历史行启用 `content-visibility: auto`：
+ * - `.is-busy` 时全部 `.timeline-message` 豁免，彻底杜绝流式输出与代码框闭合闪失；
+ * - `.is-search-open` 时全部豁免，保证页内搜索跳转高度精确；
+ * - 正在编辑/命中搜索/获焦的行豁免，不裁剪交互与视觉效果。
+ */
+.messages-container:not(.is-busy):not(.is-search-open) .timeline-message:not(.is-live):not(.is-last):not(.is-active-search-match):not(:focus-within),
+.messages-container:not(.is-search-open) .user-message-wrapper:not(.is-editing):not(.is-active-search-match):not(:focus-within) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
 .timeline-message:first-child { padding-top: 0; }
 
 /* === User Message (right-aligned chat bubble) === */

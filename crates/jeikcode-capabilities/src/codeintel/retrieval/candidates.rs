@@ -35,74 +35,74 @@ const MAX_QUERY_TERMS: usize = 12;
 
 #[derive(Debug, Default)]
 pub struct CandidateIndex {
-    cjk_bigrams: HashMap<String, Vec<SymbolId>>,
-    ascii_terms: HashMap<String, Vec<SymbolId>>,
+    /// 稠密符号表：倒排列表仅存 `u32` 下标而非 8 字节 `SymbolId`，直接把 posting 体积减半。
+    symbols: Box<[SymbolId]>,
+    cjk_bigrams: HashMap<Box<str>, Box<[u32]>>,
+    ascii_terms: HashMap<Box<str>, Box<[u32]>>,
     total_symbols: usize,
 }
 
 impl CandidateIndex {
-    /// Release spare HashMap/Vec capacity after bulk postings construction.
+    fn pack_postings(map: HashMap<String, Vec<u32>>) -> HashMap<Box<str>, Box<[u32]>> {
+        let mut out = HashMap::with_capacity(map.len());
+        for (k, v) in map {
+            out.insert(k.into_boxed_str(), v.into_boxed_slice());
+        }
+        out.shrink_to_fit();
+        out
+    }
+
+    /// Release spare HashMap capacity after bulk postings construction.
+    /// (`Box<[u32]>` postings and `Box<str>` keys already carry zero spare capacity.)
     pub fn shrink_to_fit(&mut self) {
-        for v in self.cjk_bigrams.values_mut() {
-            if v.capacity() > v.len().saturating_add(4) {
-                v.shrink_to_fit();
-            }
-        }
-        if self.cjk_bigrams.capacity() > self.cjk_bigrams.len().saturating_mul(2) {
-            self.cjk_bigrams.shrink_to_fit();
-        }
-        for v in self.ascii_terms.values_mut() {
-            if v.capacity() > v.len().saturating_add(4) {
-                v.shrink_to_fit();
-            }
-        }
-        if self.ascii_terms.capacity() > self.ascii_terms.len().saturating_mul(2) {
-            self.ascii_terms.shrink_to_fit();
-        }
+        self.cjk_bigrams.shrink_to_fit();
+        self.ascii_terms.shrink_to_fit();
     }
 
     /// Non-blocking memory occupancy breakdown for `JEIKCODE_PERF_TRACE`.
     pub fn memory_stats_json(&self) -> serde_json::Value {
         let mut cjk_postings = 0usize;
         let mut cjk_key_bytes = 0u64;
-        let mut cjk_vec_cap = 0usize;
         for (k, v) in &self.cjk_bigrams {
-            cjk_key_bytes = cjk_key_bytes.saturating_add(k.capacity() as u64);
+            cjk_key_bytes = cjk_key_bytes.saturating_add(k.len() as u64);
             cjk_postings = cjk_postings.saturating_add(v.len());
-            cjk_vec_cap = cjk_vec_cap.saturating_add(v.capacity());
         }
         let mut ascii_postings = 0usize;
         let mut ascii_key_bytes = 0u64;
-        let mut ascii_vec_cap = 0usize;
         for (k, v) in &self.ascii_terms {
-            ascii_key_bytes = ascii_key_bytes.saturating_add(k.capacity() as u64);
+            ascii_key_bytes = ascii_key_bytes.saturating_add(k.len() as u64);
             ascii_postings = ascii_postings.saturating_add(v.len());
-            ascii_vec_cap = ascii_vec_cap.saturating_add(v.capacity());
         }
-        let approx_bytes = cjk_key_bytes
+        let symbols_bytes = (self.symbols.len() * std::mem::size_of::<SymbolId>()) as u64;
+        let posting_bytes = (cjk_postings + ascii_postings) as u64 * 4;
+        let approx_bytes = symbols_bytes
+            .saturating_add(cjk_key_bytes)
             .saturating_add(ascii_key_bytes)
-            .saturating_add((cjk_vec_cap + ascii_vec_cap) as u64 * 8)
+            .saturating_add(posting_bytes)
+            // Box<str>(16) + Box<[u32]>(16) + hashbrown control/padding ≈ 40B/slot
             .saturating_add(
-                (self.cjk_bigrams.capacity() + self.ascii_terms.capacity()) as u64 * 56,
+                (self.cjk_bigrams.capacity() + self.ascii_terms.capacity()) as u64 * 40,
             );
         serde_json::json!({
             "total_symbols": self.total_symbols,
+            "symbols_bytes": symbols_bytes,
             "cjk_keys": self.cjk_bigrams.len(),
             "cjk_postings": cjk_postings,
             "cjk_key_bytes": cjk_key_bytes,
             "ascii_keys": self.ascii_terms.len(),
             "ascii_postings": ascii_postings,
             "ascii_key_bytes": ascii_key_bytes,
+            "posting_bytes": posting_bytes,
             "approx_bytes": approx_bytes,
         })
     }
 
     /// 单符号倒排词条插入辅助函数，供顺序构建与分片并行构建复用。
     fn insert_symbol_postings(
-        id: SymbolId,
+        idx: u32,
         node: &super::super::graph::SymbolNode,
-        ascii_terms: &mut HashMap<String, Vec<SymbolId>>,
-        cjk_bigrams: &mut HashMap<String, Vec<SymbolId>>,
+        ascii_terms: &mut HashMap<String, Vec<u32>>,
+        cjk_bigrams: &mut HashMap<String, Vec<u32>>,
     ) {
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -111,19 +111,19 @@ impl CandidateIndex {
             .take(MAX_TERMS_PER_SYMBOL)
         {
             if term.len() >= 2 && seen.insert(term.clone()) {
-                ascii_terms.entry(term).or_default().push(id);
+                ascii_terms.entry(term).or_default().push(idx);
             }
         }
         let compact = compact_ident(&node.name);
         if compact.len() >= 4 && seen.insert(compact.clone()) {
-            ascii_terms.entry(compact).or_default().push(id);
+            ascii_terms.entry(compact).or_default().push(idx);
         }
         // CamelCase/snake_case subwords are what users type ("double11",
         // "promotion"); the full identifier alone would miss them.
         for part in split_identifier(&node.name) {
             let part = part.to_ascii_lowercase();
             if part.len() >= 2 && seen.insert(part.clone()) {
-                ascii_terms.entry(part).or_default().push(id);
+                ascii_terms.entry(part).or_default().push(idx);
             }
         }
 
@@ -131,7 +131,7 @@ impl CandidateIndex {
         for phrase in symbol_cjk_phrases(node) {
             let chars = phrase.chars().count();
             if chars == 2 && cjk_seen.insert(phrase.clone()) {
-                cjk_bigrams.entry(phrase).or_default().push(id);
+                cjk_bigrams.entry(phrase).or_default().push(idx);
                 if cjk_seen.len() >= MAX_TERMS_PER_SYMBOL {
                     break;
                 }
@@ -139,46 +139,56 @@ impl CandidateIndex {
         }
     }
 
-    /// Build postings from the current graph. 大图场景下按有界线程分片（<= 8 片）
-    /// 并行构建后归并，既保持峰值内存受控，又显著缩短首次/增量重建耗时。
+    /// Build postings from the current graph. 大图场景下按有界线程分片（<= 2 片）
+    /// 并行构建后归并，并用 `u32` 稠密下标与 `Box<str>`/`Box<[u32]>` 消除冗余容量。
     pub fn build(graph: &CodeGraph) -> Self {
         let total_symbols = graph.nodes.len();
+        debug_assert!(total_symbols <= u32::MAX as usize);
         if total_symbols < 1024 {
+            let mut symbols = Vec::with_capacity(total_symbols);
             let mut ascii_terms = HashMap::new();
             let mut cjk_bigrams = HashMap::new();
             for (&id, node) in &graph.nodes {
-                Self::insert_symbol_postings(id, node, &mut ascii_terms, &mut cjk_bigrams);
+                let idx = symbols.len() as u32;
+                symbols.push(id);
+                Self::insert_symbol_postings(idx, node, &mut ascii_terms, &mut cjk_bigrams);
             }
             return Self {
-                cjk_bigrams,
-                ascii_terms,
+                symbols: symbols.into_boxed_slice(),
+                cjk_bigrams: Self::pack_postings(cjk_bigrams),
+                ascii_terms: Self::pack_postings(ascii_terms),
                 total_symbols,
             };
         }
 
         let nodes: Vec<(SymbolId, &super::super::graph::SymbolNode)> =
             graph.nodes.iter().map(|(&id, node)| (id, node)).collect();
+        let symbols: Box<[SymbolId]> = nodes.iter().map(|(id, _)| *id).collect();
         // Bound parallel shard maps to 2 so peak duplication stays ~2x instead of
-        // ~8x (and avoids scattering segments across 8 mimalloc thread heaps).
+        // ~8x (and avoids scattering segments across 8 allocator thread heaps).
         let workers = rayon::current_num_threads().clamp(1, 2);
         let chunk_size = nodes.len().div_ceil(workers);
-        let shards: Vec<(
-            HashMap<String, Vec<SymbolId>>,
-            HashMap<String, Vec<SymbolId>>,
-        )> = nodes
+        let shards: Vec<(HashMap<String, Vec<u32>>, HashMap<String, Vec<u32>>)> = nodes
             .par_chunks(chunk_size)
-            .map(|chunk| {
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * chunk_size;
                 let mut local_ascii = HashMap::new();
                 let mut local_cjk = HashMap::new();
-                for &(id, node) in chunk {
-                    Self::insert_symbol_postings(id, node, &mut local_ascii, &mut local_cjk);
+                for (offset, &(_, node)) in chunk.iter().enumerate() {
+                    Self::insert_symbol_postings(
+                        (base + offset) as u32,
+                        node,
+                        &mut local_ascii,
+                        &mut local_cjk,
+                    );
                 }
                 (local_ascii, local_cjk)
             })
             .collect();
 
-        let mut ascii_terms: HashMap<String, Vec<SymbolId>> = HashMap::new();
-        let mut cjk_bigrams: HashMap<String, Vec<SymbolId>> = HashMap::new();
+        let mut ascii_terms: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut cjk_bigrams: HashMap<String, Vec<u32>> = HashMap::new();
         for (shard_ascii, shard_cjk) in shards {
             for (term, ids) in shard_ascii {
                 ascii_terms
@@ -195,8 +205,9 @@ impl CandidateIndex {
         }
 
         Self {
-            cjk_bigrams,
-            ascii_terms,
+            symbols,
+            cjk_bigrams: Self::pack_postings(cjk_bigrams),
+            ascii_terms: Self::pack_postings(ascii_terms),
             total_symbols,
         }
     }
@@ -281,14 +292,14 @@ impl CandidateIndex {
         // Hard dictionary terms carry weight 2: an exact business-language
         // bridge (e.g. 部门前置喜报 -> depqzxibao) is by itself a strong seed,
         // while a shared CJK suffix is only weight 1.
-        let mut seeds: Vec<(usize, u32, &str, &Vec<SymbolId>)> = Vec::new();
+        let mut seeds: Vec<(usize, u32, &str, &Box<[u32]>)> = Vec::new();
         for term in cjk_terms.iter() {
-            if let Some(ids) = self.cjk_bigrams.get(term) {
+            if let Some(ids) = self.cjk_bigrams.get(term.as_str()) {
                 seeds.push((ids.len(), 1, term.as_str(), ids));
             }
         }
         for term in ascii_terms.iter() {
-            if let Some(ids) = self.ascii_terms.get(term) {
+            if let Some(ids) = self.ascii_terms.get(term.as_str()) {
                 let weight = if hard_ascii.contains(term) { 2 } else { 1 };
                 seeds.push((ids.len(), weight, term.as_str(), ids));
             }
@@ -299,10 +310,10 @@ impl CandidateIndex {
             return None;
         }
 
-        let mut counts: HashMap<SymbolId, u32> = HashMap::new();
+        let mut counts: HashMap<u32, u32> = HashMap::new();
         for (_, weight, _, ids) in &seeds {
-            for id in ids.iter().take(MAX_POSTINGS_PER_TERM) {
-                *counts.entry(*id).or_insert(0) += *weight;
+            for idx in ids.iter().take(MAX_POSTINGS_PER_TERM) {
+                *counts.entry(*idx).or_insert(0) += *weight;
             }
         }
 
@@ -313,6 +324,12 @@ impl CandidateIndex {
         let mut ranked: Vec<(SymbolId, u32)> = counts
             .into_iter()
             .filter(|(_, count)| *count >= required)
+            .filter_map(|(idx, count)| {
+                self.symbols
+                    .get(idx as usize)
+                    .copied()
+                    .map(|id| (id, count))
+            })
             .collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1));
         // Apply the scope before the cap: a narrow `path:` query must not lose

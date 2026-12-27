@@ -18399,7 +18399,7 @@ export function Chat({
       <div class="chat-main-column">
         {/* Message timeline */}
         <div
-          class="messages-container"
+          class={'messages-container' + (busy ? ' is-busy' : '') + (searchOpen ? ' is-search-open' : '')}
           tabIndex={-1}
           ref={attachTimeline}
           style={activeMainTabId !== 'chat' ? { display: 'none' } : undefined}

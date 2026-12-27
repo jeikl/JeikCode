@@ -102,6 +102,17 @@ pub fn peek_shared_code_index() -> Option<Arc<CodeIndex>> {
     SHARED_CODE_INDEX.get().cloned()
 }
 
+/// Run two-tier idle eviction on the shared code index without initializing it.
+pub fn sweep_idle_code_index(
+    derived_ttl: std::time::Duration,
+    graph_ttl: std::time::Duration,
+) -> (bool, bool) {
+    match peek_shared_code_index() {
+        Some(idx) => idx.evict_idle_tiers(derived_ttl, graph_ttl),
+        None => (false, false),
+    }
+}
+
 /// Non-blocking snapshot of code-intelligence memory occupancy for `JEIKCODE_PERF_TRACE`.
 pub fn memory_stats_json() -> serde_json::Value {
     let index = peek_shared_code_index()

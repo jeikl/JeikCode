@@ -34962,12 +34962,24 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             loop {
                 interval.tick().await;
                 let evicted = sweep_idle_display_transcript_cache();
+                let (ci_tier1, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
+                    std::time::Duration::from_secs(3 * 60),
+                    std::time::Duration::from_secs(10 * 60),
+                );
+                if ci_tier1 {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier1_evict");
+                }
+                if ci_tier2 {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier2_evict");
+                }
                 if has_collect_hook
-                    && active_chats
-                        .shards
-                        .active_count
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        == 0
+                    && (ci_tier1
+                        || ci_tier2
+                        || active_chats
+                            .shards
+                            .active_count
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            == 0)
                 {
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = evicted;

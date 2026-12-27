@@ -216,43 +216,38 @@ impl CodeGraph {
         }
         self.by_name.shrink_to_fit();
         for node in self.nodes.values_mut() {
+            // 旧版 SQLite 快照同时把行内注释双写进 `inline_comments` 与 `comments`，
+            // 加载/收缩时剔除已在 `comments` 中的重复文本（零召回损失，兼容 bincode）。
+            if !node.comments.is_empty() && !node.inline_comments.is_empty() {
+                node.inline_comments
+                    .retain(|ic| !node.comments.iter().any(|sc| sc.text == *ic));
+            }
             node.inline_comments.shrink_to_fit();
             for s in &mut node.inline_comments {
-                if s.capacity() > s.len() + 16 {
-                    s.shrink_to_fit();
-                }
+                s.shrink_to_fit();
             }
             node.comments.shrink_to_fit();
             for c in &mut node.comments {
-                if c.text.capacity() > c.text.len() + 16 {
-                    c.text.shrink_to_fit();
-                }
+                c.text.shrink_to_fit();
             }
             node.sql_predicates.shrink_to_fit();
             for p in &mut node.sql_predicates {
                 p.target_fields.shrink_to_fit();
-                if p.raw_clause.capacity() > p.raw_clause.len() + 16 {
-                    p.raw_clause.shrink_to_fit();
+                for f in &mut p.target_fields {
+                    f.shrink_to_fit();
                 }
+                p.raw_clause.shrink_to_fit();
             }
             node.string_literals.shrink_to_fit();
             for s in &mut node.string_literals {
-                if s.capacity() > s.len() + 16 {
-                    s.shrink_to_fit();
-                }
+                s.shrink_to_fit();
             }
-            if node.name.capacity() > node.name.len() + 16 {
-                node.name.shrink_to_fit();
-            }
+            node.name.shrink_to_fit();
             if let Some(sig) = node.signature.as_mut() {
-                if sig.capacity() > sig.len() + 16 {
-                    sig.shrink_to_fit();
-                }
+                sig.shrink_to_fit();
             }
             if let Some(doc) = node.docstring.as_mut() {
-                if doc.capacity() > doc.len() + 16 {
-                    doc.shrink_to_fit();
-                }
+                doc.shrink_to_fit();
             }
         }
     }

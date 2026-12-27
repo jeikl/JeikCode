@@ -111,6 +111,14 @@ fn query_cache_insert(key: QueryCacheKey, output: String) {
     guard.insert(key, strip_diagnostic_headers(&output));
 }
 
+/// 清空进程级 `code_explore` 结果缓存并归还哈希表容量（供图谱二档休眠调用）。
+pub(crate) fn clear_query_cache() {
+    if let Ok(mut guard) = QUERY_RESULT_CACHE.try_write() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 /// Non-blocking occupancy summary of process-wide `code_explore` caches.
 pub(crate) fn explore_cache_stats() -> serde_json::Value {
     let (query_entries, query_bytes, query_cap_bytes) = match QUERY_RESULT_CACHE.try_read() {
@@ -1134,6 +1142,16 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
                 return true;
             }
         }
+        for sc in &node.comments {
+            if matches!(
+                sc.scope,
+                super::graph::CommentScope::BranchInline { .. }
+                    | super::graph::CommentScope::PlainInline
+            ) && sc.text.to_ascii_lowercase().contains(&query_lower)
+            {
+                return true;
+            }
+        }
 
         return false;
     }
@@ -1199,10 +1217,36 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
         }
     }
 
-    // 7. Check inline comments
+    // 7. Check inline comments (legacy `inline_comments` plus deduplicated `comments`)
     for c in &node.inline_comments {
         let c_lower = c.to_ascii_lowercase();
         if has_cjk_anchor(tokens, c)
+            || tokens
+                .hard_expanded_terms
+                .iter()
+                .any(|t| c_lower.contains(t))
+        {
+            return true;
+        }
+        let matched_in_comment = tokens
+            .words
+            .iter()
+            .filter(|w| w.len() >= 3 && c_lower.contains(*w))
+            .count();
+        if matched_in_comment >= 2 {
+            return true;
+        }
+    }
+    for sc in &node.comments {
+        if !matches!(
+            sc.scope,
+            super::graph::CommentScope::BranchInline { .. }
+                | super::graph::CommentScope::PlainInline
+        ) {
+            continue;
+        }
+        let c_lower = sc.text.to_ascii_lowercase();
+        if has_cjk_anchor(tokens, &sc.text)
             || tokens
                 .hard_expanded_terms
                 .iter()

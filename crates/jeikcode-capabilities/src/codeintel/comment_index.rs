@@ -185,7 +185,6 @@ pub fn bind_comments_to_symbols_with_source(
         let sym_end = sym.end_line;
 
         let mut leading_docs = Vec::new();
-        let mut inline_comments = Vec::new();
         let mut structured_comments = Vec::new();
 
         for cb in comments {
@@ -208,9 +207,8 @@ pub fn bind_comments_to_symbols_with_source(
                 });
             }
             // 2. Inline body comment: contained inside symbol body
+            // （原文只存进 `structured_comments`，不再向 `inline_comments` 双写克隆，保持 bincode 兼容同时消除重复内存。）
             else if cb.start_line >= sym_start && cb.end_line <= sym_end {
-                inline_comments.push(cb.text.clone());
-
                 let line_idx = cb.start_line.saturating_sub(1);
                 let line_text = source_lines.get(line_idx).copied().unwrap_or("");
                 let prev_line_text = if line_idx > 0 {
@@ -254,7 +252,7 @@ pub fn bind_comments_to_symbols_with_source(
         if !leading_docs.is_empty() {
             sym.docstring = Some(leading_docs.join("\n"));
         }
-        sym.inline_comments = inline_comments;
+        sym.inline_comments.clear();
         sym.comments = structured_comments;
     }
 }
