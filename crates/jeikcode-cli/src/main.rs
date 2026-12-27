@@ -5,6 +5,96 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(target_os = "windows")]
+fn mimalloc_stats_json() -> serde_json::Value {
+    type MiOutputFun =
+        Option<unsafe extern "C" fn(msg: *const core::ffi::c_char, arg: *mut core::ffi::c_void)>;
+    extern "C" {
+        fn mi_process_info(
+            elapsed_msecs: *mut usize,
+            user_msecs: *mut usize,
+            system_msecs: *mut usize,
+            current_rss: *mut usize,
+            peak_rss: *mut usize,
+            current_commit: *mut usize,
+            peak_commit: *mut usize,
+            page_faults: *mut usize,
+        );
+        fn mi_stats_print_out(out: MiOutputFun, arg: *mut core::ffi::c_void);
+    }
+    unsafe extern "C" fn collect_output(
+        msg: *const core::ffi::c_char,
+        arg: *mut core::ffi::c_void,
+    ) {
+        if msg.is_null() || arg.is_null() {
+            return;
+        }
+        let buf = &mut *(arg as *mut String);
+        if buf.len() >= 4096 {
+            return;
+        }
+        let c_str = core::ffi::CStr::from_ptr(msg);
+        if let Ok(s) = c_str.to_str() {
+            let remaining = 4096usize.saturating_sub(buf.len());
+            let take = s.len().min(remaining);
+            let mut end = take;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.push_str(&s[..end]);
+        }
+    }
+
+    let (
+        mut elapsed,
+        mut user,
+        mut sys,
+        mut rss,
+        mut peak_rss,
+        mut commit,
+        mut peak_commit,
+        mut faults,
+    ) = (
+        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+    );
+    let mut raw = String::new();
+    unsafe {
+        mi_process_info(
+            &mut elapsed,
+            &mut user,
+            &mut sys,
+            &mut rss,
+            &mut peak_rss,
+            &mut commit,
+            &mut peak_commit,
+            &mut faults,
+        );
+        mi_stats_print_out(
+            Some(collect_output),
+            (&mut raw as *mut String).cast::<core::ffi::c_void>(),
+        );
+    }
+    let stats_lines: Vec<String> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(36)
+        .map(ToOwned::to_owned)
+        .collect();
+    serde_json::json!({
+        "allocator": "mimalloc",
+        "elapsed_ms": elapsed,
+        "user_ms": user,
+        "system_ms": sys,
+        "current_rss_bytes": rss,
+        "peak_rss_bytes": peak_rss,
+        "current_commit_bytes": commit,
+        "peak_commit_bytes": peak_commit,
+        "page_faults": faults,
+        "stats_lines": stats_lines,
+    })
+}
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1712,6 +1802,9 @@ fn main() {
 
     // 在任何线程/子进程创建前收走启动方式标记，避免 bash 工具里的子 jeikcode 继承后误判。
     jeikcode_updater::capture_launch_markers();
+
+    #[cfg(target_os = "windows")]
+    jeikcode_daemon::register_allocator_stats_probe(mimalloc_stats_json);
 
     // Before any thread or child process exists: a Git-Bash launch leaves TMP/TEMP/TMPDIR
     // as POSIX paths, which native children spawned directly (not via the bash tool) would

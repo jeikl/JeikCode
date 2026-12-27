@@ -38,7 +38,8 @@ const DEFAULT_READ_POOL_SIZE: usize = 2;
 static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =
     OnceLock::new();
 
-/// Non-blocking summary of open shared SQLite shard engines and shard/WAL disk sizes.
+/// Non-blocking summary of open shared SQLite shard engines, shard/WAL disk sizes,
+/// and live `sqlite3_db_status` reader cache memory.
 pub fn shared_engines_stats() -> serde_json::Value {
     let Some(map) = SHARED_ENGINES.get() else {
         return serde_json::json!({ "count": 0 });
@@ -46,11 +47,63 @@ pub fn shared_engines_stats() -> serde_json::Value {
     let Ok(guard) = map.try_lock() else {
         return serde_json::json!({ "contended": true });
     };
+    fn reader_db_status_bytes(handle: &DbHandle) -> (usize, u64, u64, u64) {
+        let Ok(pool) = handle.readers.try_lock() else {
+            return (0, 0, 0, 0);
+        };
+        let mut cache_used: u64 = 0;
+        let mut schema_used: u64 = 0;
+        let mut stmt_used: u64 = 0;
+        for conn in &pool.conns {
+            let mut cur: std::ffi::c_int = 0;
+            let mut hi: std::ffi::c_int = 0;
+            unsafe {
+                let h = conn.handle();
+                if rusqlite::ffi::sqlite3_db_status(
+                    h,
+                    rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+                    &mut cur,
+                    &mut hi,
+                    0,
+                ) == rusqlite::ffi::SQLITE_OK
+                {
+                    cache_used = cache_used.saturating_add(cur.max(0) as u64);
+                }
+                if rusqlite::ffi::sqlite3_db_status(
+                    h,
+                    rusqlite::ffi::SQLITE_DBSTATUS_SCHEMA_USED,
+                    &mut cur,
+                    &mut hi,
+                    0,
+                ) == rusqlite::ffi::SQLITE_OK
+                {
+                    schema_used = schema_used.saturating_add(cur.max(0) as u64);
+                }
+                if rusqlite::ffi::sqlite3_db_status(
+                    h,
+                    rusqlite::ffi::SQLITE_DBSTATUS_STMT_USED,
+                    &mut cur,
+                    &mut hi,
+                    0,
+                ) == rusqlite::ffi::SQLITE_OK
+                {
+                    stmt_used = stmt_used.saturating_add(cur.max(0) as u64);
+                }
+            }
+        }
+        (pool.conns.len(), cache_used, schema_used, stmt_used)
+    }
+
     let mut engines = Vec::with_capacity(guard.len());
     for engine in guard.values() {
         let mut total_db_bytes: u64 = 0;
         let mut total_wal_bytes: u64 = 0;
         let mut max_wal_bytes: u64 = 0;
+        let (cat_conns, cat_cache, cat_schema, cat_stmt) = reader_db_status_bytes(&engine.catalog);
+        let mut total_reader_conns: usize = cat_conns;
+        let mut total_reader_cache_bytes: u64 = cat_cache;
+        let mut total_reader_schema_bytes: u64 = cat_schema;
+        let mut total_reader_stmt_bytes: u64 = cat_stmt;
         let mut shard_files = Vec::with_capacity(engine.shard_count);
         for idx in 0..engine.shard_count {
             let db_path = engine
@@ -65,11 +118,17 @@ pub fn shared_engines_stats() -> serde_json::Value {
             if wal_bytes > max_wal_bytes {
                 max_wal_bytes = wal_bytes;
             }
+            let (rc, r_cache, r_schema, r_stmt) = reader_db_status_bytes(&engine.shards[idx]);
+            total_reader_conns = total_reader_conns.saturating_add(rc);
+            total_reader_cache_bytes = total_reader_cache_bytes.saturating_add(r_cache);
+            total_reader_schema_bytes = total_reader_schema_bytes.saturating_add(r_schema);
+            total_reader_stmt_bytes = total_reader_stmt_bytes.saturating_add(r_stmt);
             if wal_bytes >= 1024 * 1024 {
                 shard_files.push(serde_json::json!({
                     "shard": idx,
                     "db_bytes": db_bytes,
                     "wal_bytes": wal_bytes,
+                    "reader_cache_used_bytes": r_cache,
                 }));
             }
         }
@@ -78,6 +137,10 @@ pub fn shared_engines_stats() -> serde_json::Value {
             "total_db_bytes": total_db_bytes,
             "total_wal_bytes": total_wal_bytes,
             "max_wal_bytes": max_wal_bytes,
+            "total_reader_conns": total_reader_conns,
+            "total_reader_cache_used_bytes": total_reader_cache_bytes,
+            "total_reader_schema_used_bytes": total_reader_schema_bytes,
+            "total_reader_stmt_used_bytes": total_reader_stmt_bytes,
             "hot_wal_shards": shard_files,
         }));
     }

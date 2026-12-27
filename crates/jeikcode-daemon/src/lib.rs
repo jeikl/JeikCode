@@ -43,6 +43,8 @@ mod commands;
 mod compat_api;
 mod fs_upload;
 pub mod git_adapter;
+mod perf_os;
+pub use perf_os::register_allocator_stats_probe;
 mod git_intent;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
@@ -10711,11 +10713,48 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
             "upstream_models": api_provider::cache_stats_json(),
         })
     };
+    let process_stats = process_memory_stats();
+    let os_stats = perf_os::os_memory_and_threads_json();
+    let allocator_stats = perf_os::allocator_stats_json();
+    let ci_stats = jeikcode_capabilities::codeintel::memory_stats_json();
+    let rss_bytes = process_stats
+        .get("rss_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let priv_commit = os_stats
+        .get("private_commit_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let img_commit = os_stats
+        .get("image_commit_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let map_commit = os_stats
+        .get("mapped_commit_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let thread_count = os_stats
+        .get("thread_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let ci_bytes = perf_os::estimate_codeintel_live_bytes(&ci_stats);
+    let deltas = perf_os::compute_memory_deltas(
+        rss_bytes,
+        priv_commit,
+        img_commit,
+        map_commit,
+        thread_count,
+        display_cache_bytes,
+        ci_bytes,
+    );
     let memory = serde_json::json!({
-        "process": process_memory_stats(),
+        "process": process_stats,
+        "os": os_stats,
+        "allocator": allocator_stats,
+        "deltas": deltas,
         "display_cache": display_stats,
         "session_caches": jeikcode_capabilities::session::memory_stats_json(),
-        "codeintel": jeikcode_capabilities::codeintel::memory_stats_json(),
+        "codeintel": ci_stats,
         "daemon_caches": daemon_caches,
     });
     if let Some(obj) = snap.as_object_mut() {
@@ -34728,7 +34767,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             mcp_pool: state.mcp_pool.clone(),
         };
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            let interval_secs = perf_os::perf_trace_interval_secs();
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
