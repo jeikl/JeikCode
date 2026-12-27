@@ -1014,14 +1014,20 @@ test('compactToolDisplay uses progressive verbs while running and preserves form
     [{ text: 'Edit', tone: 'name' }],
   );
 
-  // `Searching` 宽度为 9，超过 8 单元阈值，但仍需继承正式别名 `Grep` / `Explore` 的 short 优先级。
+  // `Searching` / `Exploring` 宽度为 9，超过 8 单元阈值，但仍需继承正式别名 `Grep` / `Explore` 的 short 优先级。
   const grepRunning = compactToolDisplay('grep', JSON.stringify({ pattern: 'TODO' }), { running: true });
   assert.deepEqual(grepRunning.description, [{ text: 'Searching', tone: 'name' }]);
   assert.equal(grepRunning.isShort, true);
 
   const exploreRunning = compactToolDisplay('code_explore', JSON.stringify({ query: 'auth' }), { running: true });
-  assert.deepEqual(exploreRunning.description, [{ text: 'Searching', tone: 'name' }]);
+  assert.deepEqual(exploreRunning.description, [{ text: 'Exploring', tone: 'name' }]);
   assert.equal(exploreRunning.isShort, true);
+
+  const webSearchRunning = compactToolDisplay('web_search', JSON.stringify({ query: 'rust' }), { running: true });
+  assert.deepEqual(webSearchRunning.description, [{ text: 'Searching', tone: 'name' }]);
+
+  const webFetchRunning = compactToolDisplay('web_fetch', JSON.stringify({ url: 'https://example.com' }), { running: true });
+  assert.deepEqual(webFetchRunning.description, [{ text: 'Fetching', tone: 'name' }]);
 
   // `Task` 在运行期使用短动词 `Running`，避免窄屏移动端被 `Coordinating` 挤占。
   const taskRunning = compactToolDisplay('task', JSON.stringify({ tasks: [{ description: 'Scan' }] }), { running: true });

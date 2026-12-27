@@ -1573,7 +1573,7 @@ const FRONTEND_RUNNING_VERBS: Record<string, string> = {
   taskctl: 'Running',
   grep: 'Searching',
   glob: 'Searching',
-  code_explore: 'Searching',
+  code_explore: 'Exploring',
   repo_map: 'Searching',
   web_search: 'Searching',
   web_fetch: 'Fetching',
