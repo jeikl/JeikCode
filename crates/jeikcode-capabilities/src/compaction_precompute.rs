@@ -95,7 +95,7 @@ pub fn cancel_session_precomputes_and_purge(session_id: &str) {
             .collect()
     };
     for rt in snapshot {
-        rt.cancel_and_purge_all();
+        rt.cancel_session_all();
     }
     let mut slots = session_slots().lock().unwrap_or_else(|e| e.into_inner());
     slots.retain(|(sid, _), w| sid != session_id && w.strong_count() > 0);
@@ -668,8 +668,13 @@ impl InFlightPrecompute {
 }
 
 /// 会话级共享预压缩状态（slot/取消门/信号量），跨 OverflowCompaction 实例存活。
+///
+/// 后台预压缩与前台同步摘要（Manual / Auto Tier-2 / Overflow）使用独立的取消闸门，
+/// 确保切换策略调用 `cancel_all_active_precomputes_and_purge()` 时不会误杀前台正在进行的摘要；
+/// 仅在删除/清空会话（`cancel_session_precomputes_and_purge`）时同时取消两把闸门。
 pub(super) struct SharedPrecomputeSlot {
     pub(super) cancel_gate: CompactCancelGate,
+    pub(super) fg_cancel_gate: CompactCancelGate,
     pub(super) bg_semaphore: Arc<Semaphore>,
     pub(super) slot: Mutex<PrecomputeSlotState>,
 }
@@ -678,6 +683,7 @@ impl SharedPrecomputeSlot {
     fn new(saved: Option<PrecomputedSidecar>) -> Self {
         Self {
             cancel_gate: CompactCancelGate::new(),
+            fg_cancel_gate: CompactCancelGate::new(),
             bg_semaphore: Arc::new(Semaphore::new(1)),
             slot: Mutex::new(PrecomputeSlotState {
                 saved,
@@ -900,7 +906,14 @@ impl PrecomputeRuntimeState {
         cfg.normalized()
     }
 
+    /// 删除/清空会话时同时中止前台同步摘要与后台预压缩并清理侧文件。
+    pub(super) fn cancel_session_all(&self) {
+        self.fg_cancel_gate.cancel_all();
+        self.cancel_and_purge_all();
+    }
+
     /// 彻底取消在飞预压缩并作废侧文件及临时 `.pin`（切换 `Legacy` 策略 / 关闭清洗）。
+    /// 不取消前台同步摘要（由 `fg_cancel_gate` 单独管控）。
     pub(super) fn cancel_and_purge_all(&self) {
         self.cancel_gate.cancel_all();
         let (stale_saved, inflight_handle) = {

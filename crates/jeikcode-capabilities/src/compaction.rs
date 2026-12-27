@@ -2061,7 +2061,9 @@ impl OverflowCompaction {
         );
 
         let rt = self.rt();
-        let cancel_tok = rt.cancel_gate.issue_token();
+        // 前台同步摘要（Manual / Auto Tier-2 / Overflow）使用独立闸门，避免被全局策略切换的
+        // `cancel_all_active_precomputes_and_purge()` 误杀；删会话仍会同时取消两把闸门。
+        let cancel_tok = rt.fg_cancel_gate.issue_token();
 
         // Codex 式 ModelDownshift：跨模型降窗时优先让旧大窗口模型按「目标新窗口」切点直压；
         // 旧模型失败或压后无净缩减，无缝回退下方的新模型四档引擎。
@@ -8519,6 +8521,32 @@ Dependencies verified.
         assert!(
             split.preserved_active_reads[0].contains("// target_marker_end"),
             "P0.1 raised 4000-char excerpt must keep full 2600-char read without 1200 truncation"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(precompute_global)]
+    fn global_precompute_purge_keeps_foreground_gate_alive_but_session_purge_cancels_both() {
+        let strat = OverflowCompaction::new(StubCompaction::default(), None)
+            .with_session_id("sess-fg-bg-gate");
+        let rt = strat.rt();
+        let bg_tok = rt.cancel_gate.issue_token();
+        let fg_tok = rt.fg_cancel_gate.issue_token();
+
+        cancel_all_active_precomputes_and_purge();
+        assert!(
+            bg_tok.is_cancelled(),
+            "global precompute purge must cancel background precompute"
+        );
+        assert!(
+            !fg_tok.is_cancelled(),
+            "global precompute purge must NOT cancel foreground sync summary"
+        );
+
+        cancel_session_precomputes_and_purge("sess-fg-bg-gate");
+        assert!(
+            fg_tok.is_cancelled(),
+            "session delete/clear purge must cancel foreground sync summary too"
         );
     }
 
