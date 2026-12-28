@@ -128,12 +128,10 @@ export function sortProviderGroupsByAccountId<
 
 /** 对提供商分组列表排序：选中优先 → 刚好新增（含空提供商）→ 使用频次 → 最近活跃 → 最近添加 → 名称序。 */
 export function sortProviderGroups<
-  A extends ActivitySortable & { id: string },
-  M extends ActivitySortable,
-  G extends ProviderAccountGroup<A, M> = ProviderAccountGroup<A, M>,
+  G extends ProviderAccountGroup<ActivitySortable & { id: string }, ActivitySortable>,
 >(
   groups: readonly G[],
-  getModelKey: (m: M) => string,
+  getModelKey: (m: G['models'][number]) => string,
   activeModelKey?: string | null,
 ): G[] {
   const cleanActive = activeModelKey?.trim() || null;
