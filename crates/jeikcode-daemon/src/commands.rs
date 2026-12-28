@@ -582,7 +582,13 @@ async fn exec_undo(
     let mgr_root = native.manager.root().to_path_buf();
     let result = exec_native_undo(native, arg)?;
     if matches!(result, CommandResult::Undo { undone } if undone > 0) {
-        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
+        if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await {
+            tracing::warn!(
+                session_id = %sid,
+                error = ?error,
+                "exec_undo: failed to refresh runtime snapshot after mutation"
+            );
+        }
         crate::invalidate_display_log_cache(sid);
         let mgr = NativeSessionManager::with_root(mgr_root);
         if let Ok(meta) = mgr.read_meta(sid) {
@@ -886,7 +892,13 @@ async fn exec_compact(
             )
             .await;
         if revision.is_some() {
-            let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
+            if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await {
+                tracing::warn!(
+                    session_id = %sid,
+                    error = ?error,
+                    "exec_compact: failed to refresh runtime snapshot after mutation"
+                );
+            }
             crate::invalidate_display_log_cache(sid);
             // 手动 /compact 仅向展示日志追加压缩边界而不删改历史行，
             // 广播 DisplayAppended 与自动压缩保持一致，不触发客户端整页缓存作废。

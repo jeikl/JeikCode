@@ -737,10 +737,21 @@ async fn prepare_chat_turn_runtime(
             let handle = crate::native_live::wait_for_existing_runner_handle(session_id)
                 .await
                 .ok_or_else(|| {
-                    format!(
-                        "session {session_id:?} is already in use by another runtime; \
-                         observer attach failed (TUI / another view still holds the unique runtime)"
-                    )
+                    let has_registry_entry =
+                        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                            .lookup(&session_id.to_string())
+                            .is_some();
+                    if has_registry_entry {
+                        format!(
+                            "session {session_id:?} is already in use by another runtime; \
+                             observer attach failed (registry entry has no live handle)"
+                        )
+                    } else {
+                        format!(
+                            "session {session_id:?} is already in use by another runtime or unreleased lease; \
+                             observer attach failed (no live runtime handle in registry)"
+                        )
+                    }
                 })?;
             reassemble_observed_provider_if_needed(session_id, &handle, &coding_cfg).await?;
             observe_existing_chat_turn(session_id, working_dir, handle, coding_cfg)
@@ -1733,8 +1744,11 @@ pub(crate) async fn run_chat_turn_v2(
     if let Err(error) = handle.set_mode(native_runtime_mode(approval_mode)).await {
         send_chat_start_failure(&runtime_event_tx, format!("切换模式失败：{error}"));
         if let Some(task) = owned_task {
+            let instance_id = handle.instance_id().to_string();
             let _ = handle.shutdown().await;
             let _ = task.await;
+            jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                .detach_if_runtime_instance(&session_id, &instance_id);
         }
         return;
     }
@@ -1743,8 +1757,11 @@ pub(crate) async fn run_chat_turn_v2(
         Err(error) => {
             send_chat_start_failure(&runtime_event_tx, error);
             if let Some(task) = owned_task {
+                let instance_id = handle.instance_id().to_string();
                 let _ = handle.shutdown().await;
                 let _ = task.await;
+                jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                    .detach_if_runtime_instance(&session_id, &instance_id);
             }
             return;
         }

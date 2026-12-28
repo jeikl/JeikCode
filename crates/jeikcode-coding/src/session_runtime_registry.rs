@@ -1467,6 +1467,8 @@ impl SessionRuntimeRegistry {
         })
     }
 
+    /// 仅异步下发 `DriverCommand::Shutdown` 并立即移除条目；若调用方随后需要立即重建同会话 runtime，
+    /// 必须先 `await handle.shutdown()` 等待租约释放，再调用 `detach_if_runtime_instance`。
     pub fn release_if_idle(&self, key: &SessionKey) -> bool {
         let mut guard = self
             .entry_shard(key)
@@ -1485,6 +1487,8 @@ impl SessionRuntimeRegistry {
         }
     }
 
+    /// 仅异步下发 `DriverCommand::Shutdown` 并立即移除条目；调用方必须先确保 `handle.shutdown().await`
+    /// 已完成（或接受异步退出），避免立刻重开同会话时撞上旧租约。
     pub fn force_remove(&self, key: &SessionKey) -> bool {
         let mut guard = self
             .entry_shard(key)
@@ -1534,6 +1538,7 @@ impl SessionRuntimeRegistry {
         }
     }
 
+    /// 向所有条目异步下发 `DriverCommand::Shutdown` 并清空注册表（不等待租约释放）。
     pub fn shutdown_all(&self) {
         for shard in self.entry_shards.iter() {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
@@ -1546,6 +1551,7 @@ impl SessionRuntimeRegistry {
         }
     }
 
+    /// 对不在 `keep` 内且空闲可释放的条目异步下发 `DriverCommand::Shutdown` 并移除（不等待租约释放）。
     pub fn retain_sessions(&self, keep: &HashSet<SessionKey>) {
         for shard in self.entry_shards.iter() {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());

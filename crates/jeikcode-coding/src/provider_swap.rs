@@ -212,6 +212,14 @@ impl SwappableProvider {
             .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
+    /// 清空尚未消费的热切换候选；仅清理 `pending`，不影响当前生效连接 `self.inner`。
+    pub fn clear_pending(&self) {
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
     fn current(&self) -> Arc<dyn LlmProvider> {
         self.inner
             .read()
@@ -689,5 +697,47 @@ mod tests {
         assert_eq!(idle_snap.model_name, "big-model");
         wrapper.clear_downshift_snapshot();
         assert!(wrapper.downshift_snapshot(128_000).is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_pending_drops_candidate_without_touching_current_provider() {
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let hook_dropped = Arc::new(AtomicUsize::new(0));
+        struct DropFlag(Arc<AtomicUsize>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let flag = DropFlag(Arc::clone(&hook_dropped));
+        let wrapper = SwappableProvider::new(
+            Arc::new(NamedProvider {
+                name: "model-a",
+                calls: Arc::clone(&calls_a),
+            }),
+            "model-a",
+        );
+        let _ = wrapper.swap_pending_with_hook(
+            Arc::new(NamedProvider {
+                name: "model-b",
+                calls: Arc::clone(&calls_b),
+            }),
+            "provider-b",
+            "model-b",
+            Some(Box::new(move || {
+                let _ = &flag;
+            })),
+        );
+
+        wrapper.clear_pending();
+        assert_eq!(hook_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(wrapper.model_name(), "model-a");
+        let _ = wrapper
+            .chat_stream_pinned(&[], &[], &ChatOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(calls_a.load(Ordering::Relaxed), 1);
+        assert_eq!(calls_b.load(Ordering::Relaxed), 0);
     }
 }

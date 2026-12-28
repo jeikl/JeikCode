@@ -5353,6 +5353,13 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let (snapshot_hook, trace_hook, summary_usage_provider, compaction_strategy) =
                             runtime.parts.clone_attribution_hooks();
+                        // 仅持有 Weak：避免 SwappableProvider.pending.on_applied 与 UsageRecordingProvider /
+                        // OverflowCompaction 形成 Arc 强引用环，同时防止关闭后后台预压缩任务反向拖住 SessionLease。
+                        let snapshot_hook = snapshot_hook.as_ref().map(Arc::downgrade);
+                        let trace_hook = trace_hook.as_ref().map(Arc::downgrade);
+                        let summary_usage_provider =
+                            summary_usage_provider.as_ref().map(Arc::downgrade);
+                        let compaction_strategy = compaction_strategy.as_ref().map(Arc::downgrade);
                         let supports_vision = Arc::clone(&runtime.parts.supports_vision);
                         let shared_context_window = Arc::clone(&runtime.parts.context_window);
                         let next_supports_vision = next.supports_vision;
@@ -5377,24 +5384,28 @@ fn spawn_runtime_owner_with_optional_agent(
                                     next_window,
                                     std::sync::atomic::Ordering::Release,
                                 );
-                                if let Some(hook) = snapshot_hook {
+                                if let Some(hook) = snapshot_hook.and_then(|weak| weak.upgrade()) {
                                     hook.set_model_attribution(
                                         &attr_provider,
                                         &attr_model,
                                         attr_pricing,
                                     );
                                 }
-                                if let Some(hook) = trace_hook {
+                                if let Some(hook) = trace_hook.and_then(|weak| weak.upgrade()) {
                                     hook.set_model_attribution(&attr_provider, &attr_model);
                                 }
-                                if let Some(usage) = summary_usage_provider {
+                                if let Some(usage) =
+                                    summary_usage_provider.and_then(|weak| weak.upgrade())
+                                {
                                     usage.set_model_attribution(
                                         &attr_provider,
                                         &attr_model,
                                         attr_pricing,
                                     );
                                 }
-                                if let Some(strat) = compaction_strategy {
+                                if let Some(strat) =
+                                    compaction_strategy.and_then(|weak| weak.upgrade())
+                                {
                                     let new_budget =
                                         jeikcode_kernel::agent::input_watermark_budget(next_window);
                                     strat.on_model_switched(new_budget, &[]);
@@ -7410,6 +7421,13 @@ fn spawn_runtime_owner_with_optional_agent(
         }
         // Release the active-session lease before publishing the shutdown terminal,
         // so a caller may safely start a replacement immediately after `shutdown`.
+        // 先清空尚未消费的热切换候选（不影响 self.current() 和后台预压缩），再释放会话租约。
+        if let Some(swap) = resources
+            .as_ref()
+            .and_then(|runtime| runtime.parts.primary_provider_swap.as_ref())
+        {
+            swap.clear_pending();
+        }
         drop(resources);
         controls.terminal_tx.send_replace(Some(RuntimeExit {
             reason: exit_reason,
@@ -16067,6 +16085,51 @@ anchored summary
             "ModelSwitched 必须在第二轮正文前到达：{observed:?}"
         );
         runtime.handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    async fn queued_provider_swap_shutdown_releases_session_lease_immediately() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let session_id = "swap-lease-release";
+        let manager = jeikcode_capabilities::session::SessionManager::for_project(project.path());
+        persist_native_session(
+            &manager,
+            session_id,
+            project.path(),
+            &SessionSnapshot::new(vec![Message::user("persisted")]),
+        );
+
+        let mut start = native_start(false);
+        start.agent.working_dir = project.path().to_path_buf();
+        start.agent.provider_name = "provider-a".into();
+        start.agent.model = "model-a".into();
+        start.prepare.session = crate::SessionMode::Resume(session_id.into());
+
+        let runtime = CodingRuntime::start(start).await.unwrap();
+        assert!(matches!(
+            manager.acquire_lease(session_id),
+            Err(SessionStoreError::SessionInUse { .. })
+        ));
+
+        // 排队热切换但不触发 chat_stream（apply_pending 不执行），验证关闭时不会因 Arc 环泄漏租约。
+        let next_cfg =
+            CodingAgentConfig::new("key", "https://example.test/v1", "model-b", project.path());
+        runtime
+            .handle
+            .swap_provider_for_next_round(next_cfg, "provider-b".into(), "model-b".into())
+            .await
+            .expect("queue runtime model switch");
+
+        runtime.handle.shutdown().await.unwrap();
+        let _ = runtime.task.await.unwrap();
+
+        let lease = manager
+            .acquire_lease(session_id)
+            .expect("shutdown with unconsumed queued swap must release session lease");
+        drop(lease);
     }
 
     async fn sentry_test_runtime() -> (

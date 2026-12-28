@@ -639,7 +639,7 @@ pub async fn release_idle_session_for_delete(session_id: &str) -> Result<(), Hub
     }
 }
 
-pub async fn force_release_session_for_purge(session_id: &str) {
+pub async fn force_release_session_for_purge(session_id: &str) -> bool {
     let key = session_id.to_string();
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
     let _ = reg.cancel(&key);
@@ -654,14 +654,31 @@ pub async fn force_release_session_for_purge(session_id: &str) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    if let Some(handle) = reg.handle(&key) {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_millis(400), handle.shutdown()).await;
-    }
-    let _ = reg.force_remove(&key);
+    let released = if let Some(handle) = reg.handle(&key) {
+        let instance_id = handle.instance_id().to_string();
+        match tokio::time::timeout(std::time::Duration::from_millis(400), handle.shutdown()).await {
+            Ok(_) => {
+                let _ = reg.detach_if_runtime_instance(&key, &instance_id);
+                true
+            }
+            Err(_) => {
+                // 超时不强制 remove，避免把仍在运行的 runtime 与注册表脱管。
+                tracing::warn!(
+                    session_id = %session_id,
+                    runtime_instance_id = %instance_id,
+                    "force_release_session_for_purge: shutdown timed out; keeping registry entry attached"
+                );
+                false
+            }
+        }
+    } else {
+        let _ = reg.force_remove(&key);
+        true
+    };
     let _ = take_session_draft(session_id);
     let _ = take_session_draft_provider(session_id);
     let _ = take_session_draft_effort(session_id);
+    released
 }
 
 fn load_snapshot(working_dir: &Path, session_id: &str) -> Result<SessionSnapshot, String> {

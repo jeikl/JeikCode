@@ -7818,8 +7818,14 @@ pub(crate) fn fanout_chat_events_for_session(
                     deferred_upsert_sid = Some(session_id.clone());
                 }
                 ChatEvent::Stopped | ChatEvent::Error { .. } => {
-                    if matches!(event, ChatEvent::Stopped) {
-                        tracing::info!("chat: turn stopped");
+                    match event {
+                        ChatEvent::Stopped => tracing::info!("chat: turn stopped"),
+                        ChatEvent::Error { ref message, .. } => tracing::warn!(
+                            session_id = ?current_sid,
+                            error = %message,
+                            "chat: turn error"
+                        ),
+                        _ => {}
                     }
                     if let Some(sid) = current_sid.clone() {
                         jeikcode_capabilities::session::view::global()
@@ -7924,32 +7930,17 @@ pub(crate) fn fanout_chat_events_for_session(
 }
 
 fn mirror_chat_event_to_registry(session_id: &str, event: &ChatEvent) {
-    use jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry;
+    use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
+    let activity = match event {
+        ChatEvent::PermissionRequest { .. } => RuntimeActivity::WaitingApproval,
+        ChatEvent::UserInputRequest { .. } => RuntimeActivity::WaitingUserInput,
+        _ => return,
+    };
     let reg = SessionRuntimeRegistry::global();
-    let working_dir = reg
-        .lookup(&session_id.to_string())
-        .map(|e| e.working_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let _ = reg.open_or_attach(session_id.to_string(), working_dir);
-    // Runtime observations are mirrored at the raw CodingRuntimeEvent boundary
-    // (owned /chat runtimes in run_chat_turn_v2, or the owning TUI / observer
-    // for shared runtimes). Only set interactive activity here as a fallback
-    // for callers that synthesized ChatEvents without a raw runtime event;
-    // never mirror deltas / user echoes / terminals twice.
-    match event {
-        ChatEvent::PermissionRequest { .. } => {
-            let _ = reg.set_activity(
-                &session_id.to_string(),
-                jeikcode_coding::session_runtime_registry::RuntimeActivity::WaitingApproval,
-            );
-        }
-        ChatEvent::UserInputRequest { .. } => {
-            let _ = reg.set_activity(
-                &session_id.to_string(),
-                jeikcode_coding::session_runtime_registry::RuntimeActivity::WaitingUserInput,
-            );
-        }
-        _ => {}
+    let key = session_id.to_string();
+    // 仅更新已登记会话的交互态，避免在失败/普通事件上制造无句柄空壳条目。
+    if reg.lookup(&key).is_some() {
+        let _ = reg.set_activity(&key, activity);
     }
 }
 impl Drop for SseConnectionGuard {
@@ -16791,7 +16782,12 @@ async fn purge_sidebar_project(
                     .active_chats
                     .stop_and_wait(sid.clone(), Some(std::time::Duration::from_millis(1200)))
                     .await;
-                crate::native_live::force_release_session_for_purge(&sid).await;
+                if !crate::native_live::force_release_session_for_purge(&sid).await {
+                    tracing::warn!(
+                        session_id = %sid,
+                        "purge session: runtime shutdown did not finish before timeout"
+                    );
+                }
                 jeikcode_capabilities::compaction::cancel_session_precomputes_and_purge(&sid);
                 jeikcode_capabilities::session::inputs::clear_global(&sid);
                 jeikcode_capabilities::session::partial::clear_global(&sid);
@@ -17308,7 +17304,8 @@ fn acquire_mutation_lease_if_unowned(
 ) -> Result<Option<jeikcode_capabilities::session::SessionLease>, axum::response::Response> {
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
     let key = id.to_string();
-    if reg.lookup(&key).is_some() {
+    // 仅当注册表持有活跃且未停止的 handle 时才跳过 OS 锁检查，避免空壳条目屏蔽未释放租约。
+    if reg.handle(&key).is_some_and(|h| !h.is_stopped()) {
         if reg.activity(&key).as_ref().is_some_and(|a| a.is_busy()) {
             return Err((
                 StatusCode::CONFLICT,
@@ -17339,6 +17336,59 @@ fn acquire_mutation_lease_if_unowned(
     }
 }
 
+/// 在历史改写/回溯/删除前有界等待当前回合退出，并提前释放空闲非嵌入式 runtime；超时一律返回 409。
+async fn stop_and_wait_for_mutation(
+    state: &AppState,
+    id: &str,
+) -> Result<(), axum::response::Response> {
+    let stopped = state
+        .active_chats
+        .stop_and_wait(id.to_string(), Some(std::time::Duration::from_millis(1500)))
+        .await;
+    let stopped_reg = crate::native_live::cancel_via_registry(id).is_ok();
+    if !stopped {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session turn is still stopping; retry shortly",
+            })),
+        )
+            .into_response());
+    }
+    if stopped_reg {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+        while crate::native_live::live_turn_running(id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": "session turn is still stopping; retry shortly",
+                    })),
+                )
+                    .into_response());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+    if crate::native_live::live_turn_running(id)
+        || crate::native_live::release_idle_registry_runtime_for_mutation(id)
+            .await
+            .is_err()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "session turn is still running; retry shortly",
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 /// PATCH /projects/:hash/sessions/:id/messages/:index - Mutate message in place
 async fn patch_session_message(
     State(state): State<AppState>,
@@ -17346,20 +17396,8 @@ async fn patch_session_message(
     Json(req): Json<PatchMessageRequest>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let stopped = state_clone
-        .active_chats
-        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-        .await;
-    let _ = crate::native_live::cancel_via_registry(&id);
-    if !stopped {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "success": false,
-                "error": "session turn is still stopping; retry shortly",
-            })),
-        )
-            .into_response();
+    if let Err(resp) = stop_and_wait_for_mutation(&state_clone, &id).await {
+        return resp;
     }
 
     enum PatchOutcome {
@@ -17626,7 +17664,13 @@ async fn patch_session_message(
         }
     };
 
-    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
+    if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await {
+        tracing::warn!(
+            session_id = %id,
+            error = ?error,
+            "patch_session_message: failed to refresh runtime snapshot after mutation"
+        );
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -17696,20 +17740,8 @@ async fn delete_session_message(
     Query(query): Query<DeleteMessageQuery>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let stopped = state_clone
-        .active_chats
-        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-        .await;
-    let _ = crate::native_live::cancel_via_registry(&id);
-    if !stopped {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "success": false,
-                "error": "session turn is still stopping; retry shortly",
-            })),
-        )
-            .into_response();
+    if let Err(resp) = stop_and_wait_for_mutation(&state_clone, &id).await {
+        return resp;
     }
 
     enum DeleteOutcome {
@@ -17934,7 +17966,13 @@ async fn delete_session_message(
         }
     };
 
-    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
+    if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await {
+        tracing::warn!(
+            session_id = %id,
+            error = ?error,
+            "delete_session_message: failed to refresh runtime snapshot after mutation"
+        );
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -17998,20 +18036,8 @@ async fn truncate_session(
     Json(req): Json<TruncateSessionRequest>,
 ) -> impl IntoResponse {
     let state_clone = state.clone();
-    let stopped = state_clone
-        .active_chats
-        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-        .await;
-    let _ = crate::native_live::cancel_via_registry(&id);
-    if !stopped {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "success": false,
-                "error": "session turn is still stopping; retry shortly",
-            })),
-        )
-            .into_response();
+    if let Err(resp) = stop_and_wait_for_mutation(&state_clone, &id).await {
+        return resp;
     }
 
     enum TruncateOutcome {
@@ -18221,7 +18247,13 @@ async fn truncate_session(
         }
     };
 
-    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
+    if let Err(error) = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await {
+        tracing::warn!(
+            session_id = %id,
+            error = ?error,
+            "truncate_session: failed to refresh runtime snapshot after mutation"
+        );
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -37603,6 +37635,43 @@ mod tests {
             "a stale live permission must not mutate approval policy"
         );
         registry.force_remove(&session_id);
+    }
+
+    #[test]
+    fn mirror_chat_event_error_does_not_create_empty_registry_entry() {
+        let session_id = format!("mirror-err-{}", uuid::Uuid::new_v4());
+        let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        mirror_chat_event_to_registry(
+            &session_id,
+            &ChatEvent::Error {
+                message: "session already in use".into(),
+                message_id: None,
+                event_id: None,
+            },
+        );
+        assert!(
+            registry.lookup(&session_id).is_none(),
+            "ChatEvent::Error must not create a handle-less registry entry"
+        );
+    }
+
+    #[test]
+    fn acquire_mutation_lease_checks_os_lock_when_registry_entry_has_no_handle() {
+        let home = ScopedChatHome::new();
+        let session_id = format!("shell-entry-lease-{}", uuid::Uuid::new_v4());
+        let manager = NativeSessionManager::for_project(home._dir.path());
+        let lease = manager.acquire_lease(&session_id).unwrap();
+        let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        registry
+            .open_or_attach(session_id.clone(), home._dir.path().to_path_buf())
+            .unwrap();
+
+        let result = acquire_mutation_lease_if_unowned(&manager, &session_id);
+        registry.force_remove(&session_id);
+        drop(lease);
+
+        let resp = result.expect_err("handle-less registry entry must not bypass OS lease check");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
     }
 
     #[test]
