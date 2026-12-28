@@ -363,6 +363,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'effort.max': 'Max',
   'effort.medium': 'Medium',
   'effort.off': 'Off',
+  'effort.none': 'None',
   'effort.xhigh': 'XHigh',
   'explorer.copyFileName': '複製檔案名',
   'explorer.copyFolderName': '複製檔案夹名称',

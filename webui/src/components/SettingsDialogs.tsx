@@ -1406,12 +1406,17 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                               >
                                 <div class="model-row-info">
                                   <span class="model-row-name">{modelTitle}</span>
-                                  {p.reasoning_model && p.reasoning_effort && (
-                                    <span class="model-row-effort-inline" title={`${t('settings.reasoningEffort')}: ${p.reasoning_effort}`}>
-                                      <span class="model-row-effort-dot" aria-hidden="true">·</span>
-                                      <span class="model-row-effort-val">{p.reasoning_effort}</span>
-                                    </span>
-                                  )}
+                                  {p.reasoning_model && p.reasoning_effort && (() => {
+                                    const effortKey = `effort.${p.reasoning_effort.toLowerCase()}` as MsgKey;
+                                    const translated = t(effortKey);
+                                    const displayEffort = translated && translated !== effortKey ? translated : p.reasoning_effort;
+                                    return (
+                                      <span class="model-row-effort-inline" title={`${t('settings.reasoningEffort')}: ${displayEffort}`}>
+                                        <span class="model-row-effort-dot" aria-hidden="true">·</span>
+                                        <span class="model-row-effort-val">{displayEffort}</span>
+                                      </span>
+                                    );
+                                  })()}
                                   {p.context_window && (
                                     <span
                                       class="model-row-ctx-tag"
@@ -3048,7 +3053,7 @@ function ProviderFormDialog({
                       options={reasoningEffortOptions}
                       onChange={(value) => {
                         setReasoningEffort(value);
-                        if (value === 'off') {
+                        if (value === 'off' || value === 'none') {
                           setBudgetEnabled(false);
                           setThinkingBudget('');
                         } else if (draft.budgetEnabled) {
@@ -3057,7 +3062,7 @@ function ProviderFormDialog({
                         }
                       }}
                     />
-                    {draft.reasoningEffort && draft.reasoningEffort !== 'off' && (
+                    {draft.reasoningEffort && draft.reasoningEffort !== 'off' && draft.reasoningEffort !== 'none' && (
                       <div
                         class={'provider-form-unit-input provider-form-budget-inline' + (!draft.budgetEnabled ? ' is-disabled' : '')}
                         title={t('settings.reasoningBudget')}

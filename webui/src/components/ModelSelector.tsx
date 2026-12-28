@@ -765,7 +765,7 @@ export function ModelSelector({
       { val: null, label: t('effort.default'), hasBudget: false },
       ...currentLevels.map((lvl) => {
         const lower = lvl.toLowerCase();
-        const hasBudget = lower !== 'off';
+        const hasBudget = lower !== 'off' && lower !== 'none';
         const key = `effort.${lower}` as MsgKey;
         let label = lvl;
         try {
@@ -791,7 +791,7 @@ export function ModelSelector({
     const lower = v.toLowerCase();
     const match = effortOptions.find((x) => x.val === lower);
     let name = match ? match.label : v;
-    if (activeBudget && activeBudget > 0 && lower !== 'off') {
+    if (activeBudget && activeBudget > 0 && lower !== 'off' && lower !== 'none') {
       const k = activeBudget >= 1024 ? `${Math.round(activeBudget / 1024)}k` : `${activeBudget}`;
       return `${name} · ${k}`;
     }
@@ -810,7 +810,7 @@ export function ModelSelector({
     // 「Default」= 清除会话级覆盖、跟随模型默认值：本地也不钉成 null，
     // 让显示回退到模型默认档位（与落地页一致），避免无覆盖会话停在 Default。
     setEffortOverride(lvl === null ? undefined : lvl);
-    if (lvl === 'off' || lvl === null || clearBudget) {
+    if (lvl === 'off' || lvl === 'none' || lvl === null || clearBudget) {
       setBudgetOverride(lvl === null ? undefined : null);
     } else if (budgetVal !== undefined) {
       setBudgetOverride(budgetVal);

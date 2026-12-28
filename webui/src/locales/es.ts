@@ -363,6 +363,7 @@ export const es: Record<keyof typeof en, string> = {
   'effort.max': 'Max',
   'effort.medium': 'Medium',
   'effort.off': 'Off',
+  'effort.none': 'None',
   'effort.xhigh': 'XHigh',
   'explorer.copyFileName': 'Copy File Name',
   'explorer.copyFolderName': 'Copy Folder Name',
