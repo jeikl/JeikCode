@@ -88,7 +88,7 @@ struct QueryCacheKey {
     candidates_enabled: bool,
 }
 
-const QUERY_CACHE_SCHEMA: u16 = 5;
+const QUERY_CACHE_SCHEMA: u16 = 6;
 
 /// Process-wide query-result cache, keyed by [`QueryCacheKey`]. Stores the
 /// **body only** — never the Index Status line. That line is rewritten on
@@ -253,7 +253,9 @@ pub(crate) fn explore_cache_stats() -> serde_json::Value {
 
 fn is_diagnostic_header(line: &str) -> bool {
     let t = line.trim_start();
-    t.starts_with("> ⚡ **Performance**")
+    t.starts_with("> **Performance**")
+        || t.starts_with("> **Index Status**")
+        || t.starts_with("> ⚡ **Performance**")
         || t.starts_with("> ⚡ **Index Status**")
         || t.starts_with("> 🔄 **Index Status**")
 }
@@ -290,12 +292,12 @@ fn index_status_line(stats: &super::index::RefreshStats) -> String {
         String::new()
     } else if stats.kept == 0 {
         format!(
-            "> 🔄 **Index Status**: [Cache MISS] 全量重建（解析 {} 个文件，移除 {} 个）\n",
+            "> **Index Status**: [Cache MISS] 全量重建（解析 {} 个文件，移除 {} 个）\n",
             stats.reparsed, stats.removed
         )
     } else {
         format!(
-            "> ⚡ **Index Status**: [Incremental] 增量补丁（重解析 {} 个文件，保留 {} 个，移除 {} 个）\n",
+            "> **Index Status**: [Incremental] 增量补丁（重解析 {} 个文件，保留 {} 个，移除 {} 个）\n",
             stats.reparsed, stats.kept, stats.removed
         )
     }
@@ -916,7 +918,7 @@ impl CodeExploreTool {
         let concept_ms = t_concept_start.elapsed().as_millis() as u64;
 
         let t_score_start = std::time::Instant::now();
-        let scored_files = score_workspace_symbols_multi(
+        let mut scored_files = score_workspace_symbols_multi(
             &graph,
             &query_tokens,
             &query_intents,
@@ -928,6 +930,11 @@ impl CodeExploreTool {
             concept_vectors.as_deref(),
             candidate_ids.as_ref(),
         );
+        let unmatched_specific =
+            unmatched_specific_query_terms(&graph, &query_tokens, &scored_files);
+        if !unmatched_specific.is_empty() {
+            scored_files.clear();
+        }
         let score_ms = t_score_start.elapsed().as_millis() as u64;
 
         if scored_files.is_empty() {
@@ -978,7 +985,7 @@ impl CodeExploreTool {
                     let mut ext_list: Vec<String> = disk_exts.into_iter().collect();
                     ext_list.sort();
                     if files_in_scope.is_empty() && disk_files > 0 {
-                        format!("* ⚠️ Disk Inspection: Found {} source file(s) on disk {:?}, but 0 files indexed in memory. (Likely filtered by ignore rules or index needs rebuild).\n", disk_files, ext_list)
+                        format!("* Disk Inspection: Found {} source file(s) on disk {:?}, but 0 files indexed in memory. (Likely filtered by ignore rules or index needs rebuild).\n", disk_files, ext_list)
                     } else {
                         format!(
                             "* Disk Inspection: {} source file(s) on disk {:?}.\n",
@@ -987,12 +994,21 @@ impl CodeExploreTool {
                     }
                 } else {
                     format!(
-                        "* ⚠️ Disk Inspection: Specified path `{}` does not exist on disk.\n",
+                        "* Disk Inspection: Specified path `{}` does not exist on disk.\n",
                         sc.display()
                     )
                 }
             } else {
                 String::new()
+            };
+
+            let unmatched_note = if unmatched_specific.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  * Unmatched specific query term(s): [{}] (weak generic-only overlaps were dropped to avoid false positives).\n",
+                    unmatched_specific.join(", ")
+                )
             };
 
             log_explore_outcome(
@@ -1014,8 +1030,8 @@ impl CodeExploreTool {
                 }),
             );
             return ok(format!(
-                "🔍 Zero-Hit Diagnostic for query '{}':\n\
-                 ⚠️ **0 hits ≠ feature absent** — an empty result is INCONCLUSIVE, not proof the \
+                "Zero-Hit Diagnostic for query '{}':\n\
+                 **0 hits != feature absent** — an empty result is INCONCLUSIVE, not proof the \
                  feature does not exist (thresholds, per-file caps, index coverage, or synonyms can \
                  all hide matches).\n\
                  - Scope Path: `{}` (Matched {} files in index, {} indexed symbols, Language Exts: {:?})\n\
@@ -1023,8 +1039,8 @@ impl CodeExploreTool {
                  - Query Analysis: {}\n\
                  - Diagnostic Assessment:\n\
                  {}  * Scope file(s) contained {} AST symbols in memory.\n\
-                   * None of the symbols/comments matched query tokens with threshold >= 12.0.\n\
-                 👉 Before concluding absence: retry with synonyms / English / a wider path, or grep likely identifiers.",
+                 {}  * None of the symbols/comments matched query tokens with threshold >= 12.0.\n\
+                 Before concluding absence: retry with synonyms / English / a wider path, or grep likely identifiers.",
                 a.query,
                 scope_desc,
                 files_in_scope.len(),
@@ -1034,13 +1050,15 @@ impl CodeExploreTool {
                 graph.nodes.values().map(|n| &n.file).collect::<HashSet<_>>().len(),
                 query_terms_str,
                 disk_inspection,
-                symbols_in_scope
+                symbols_in_scope,
+                unmatched_note
             ));
         }
 
         // Step 2: Attempt Flow Spine extraction from top seeds
         let t_spine_start = std::time::Instant::now();
-        let (flow_spine, connected) = extract_flow_spine(&graph, &scored_files);
+        let (flow_spine, connected) =
+            extract_flow_spine(&graph, &scored_files, scope_path.as_deref());
         let spine_ms = t_spine_start.elapsed().as_millis() as u64;
         let t_retrieval = t_retrieval_start.elapsed();
 
@@ -2237,9 +2255,107 @@ const SPINE_ALWAYS_SEED_SCORE: f64 = 180.0;
 
 /// renderer may still cap the mermaid drawing, but it reports the omitted
 /// count/names via the Coverage line and the omitted-edge list.
+/// For multi-concept queries carrying specific ASCII/code terms (e.g. `Redis 缓存配置`),
+/// return those terms when zero candidate files mention any of them — preventing weak
+/// generic overlaps (`配置` -> `config` hitting `WebConfig`) from masquerading as high hits.
+fn unmatched_specific_query_terms(
+    graph: &CodeGraph,
+    tokens: &SearchTokens,
+    candidates: &[FileCandidate],
+) -> Vec<String> {
+    if candidates.is_empty() || (tokens.cjk_segments.is_empty() && tokens.words.len() < 2) {
+        return Vec::new();
+    }
+    let specific: Vec<String> = tokens
+        .words
+        .iter()
+        .chain(tokens.code_identifiers.iter())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 3 && !is_generic_ident_fragment(w))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if specific.is_empty() {
+        return Vec::new();
+    }
+    let any_matched = candidates.iter().any(|fc| {
+        let path_l = fc.file.to_string_lossy().to_ascii_lowercase();
+        if specific.iter().any(|w| path_l.contains(w.as_str())) {
+            return true;
+        }
+        let Some(ids) = graph.file_symbols.get(&fc.file) else {
+            return false;
+        };
+        ids.iter().filter_map(|id| graph.node(*id)).any(|node| {
+            let name_l = node.name.to_ascii_lowercase();
+            if specific.iter().any(|w| name_l.contains(w.as_str())) {
+                return true;
+            }
+            if let Some(doc) = graph.node_docstring(node) {
+                let d = doc.to_ascii_lowercase();
+                if specific.iter().any(|w| d.contains(w.as_str())) {
+                    return true;
+                }
+            }
+            for c in &node.inline_comments {
+                let cl = c.to_ascii_lowercase();
+                if specific.iter().any(|w| cl.contains(w.as_str())) {
+                    return true;
+                }
+            }
+            let mut hit = false;
+            graph.for_each_node_comment(node, |text, _, _| {
+                if !hit {
+                    let tl = text.to_ascii_lowercase();
+                    if specific.iter().any(|w| tl.contains(w.as_str())) {
+                        hit = true;
+                    }
+                }
+            });
+            if hit {
+                return true;
+            }
+            graph.for_each_node_sql(node, |raw, fields| {
+                if !hit {
+                    let rl = raw.to_ascii_lowercase();
+                    if specific.iter().any(|w| rl.contains(w.as_str())) {
+                        hit = true;
+                    } else {
+                        for f in fields {
+                            let fl = f.to_ascii_lowercase();
+                            if specific.iter().any(|w| fl.contains(w.as_str())) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            if hit {
+                return true;
+            }
+            graph.for_each_node_literal(node, |lit| {
+                if !hit {
+                    let ll = lit.to_ascii_lowercase();
+                    if specific.iter().any(|w| ll.contains(w.as_str())) {
+                        hit = true;
+                    }
+                }
+            });
+            hit
+        })
+    });
+    if any_matched {
+        Vec::new()
+    } else {
+        specific
+    }
+}
+
 fn extract_flow_spine(
     graph: &CodeGraph,
     candidates: &[FileCandidate],
+    scope: Option<&Path>,
 ) -> (Vec<(SymbolId, Option<SymbolId>, EdgeKind)>, bool) {
     let mut high_seeds = Vec::new();
     let mut rest_seeds = Vec::new();
@@ -2276,6 +2392,17 @@ fn extract_flow_spine(
     let mut spine_edges = Vec::new();
     let mut visited = HashSet::new();
 
+    let in_spine_scope = |id: SymbolId| -> bool {
+        if !is_workspace_symbol(graph, id) {
+            return false;
+        }
+        match (scope, graph.node(id)) {
+            (Some(sc), Some(node)) => path_matches_scope(&node.file, sc),
+            (None, _) => true,
+            _ => false,
+        }
+    };
+
     for &seed in &seeds {
         if spine_edges.len() >= MAX_SPINE_EDGES {
             break;
@@ -2288,7 +2415,7 @@ fn extract_flow_spine(
                 if spine_edges.len() >= MAX_SPINE_EDGES || over_seed(spine_edges.len()) {
                     break;
                 }
-                if visited.insert(e.to) && is_workspace_symbol(graph, e.to) {
+                if visited.insert(e.to) && in_spine_scope(e.to) {
                     spine_edges.push((seed, Some(e.to), e.kind.clone()));
                     if let Some(sub_callees) = graph.callees(e.to) {
                         for sub_e in sub_callees {
@@ -2296,7 +2423,7 @@ fn extract_flow_spine(
                             {
                                 break;
                             }
-                            if visited.insert(sub_e.to) && is_workspace_symbol(graph, sub_e.to) {
+                            if visited.insert(sub_e.to) && in_spine_scope(sub_e.to) {
                                 spine_edges.push((e.to, Some(sub_e.to), sub_e.kind.clone()));
                             }
                         }
@@ -2309,7 +2436,7 @@ fn extract_flow_spine(
                 if spine_edges.len() >= MAX_SPINE_EDGES || over_seed(spine_edges.len()) {
                     break;
                 }
-                if visited.insert(e.to) && is_workspace_symbol(graph, e.to) {
+                if visited.insert(e.to) && in_spine_scope(e.to) {
                     spine_edges.push((e.to, Some(seed), e.kind.clone()));
                 }
             }
@@ -2728,13 +2855,13 @@ fn weak_dir_score(
 /// single file-level label derived from only the top symbol.
 fn symbol_match_signal(s: &ScoredSymbol) -> &'static str {
     if s.name_score > 40.0 {
-        "🎯 精确符号/标识符"
+        "精确符号/标识符"
     } else if s.doc_score > 30.0 {
-        "📝 注释/文档"
+        "注释/文档"
     } else if s.inline_score > 30.0 {
-        "🔍 内部代码逻辑"
+        "内部代码逻辑"
     } else {
-        "🌐 语义/拓扑相关"
+        "语义/拓扑相关"
     }
 }
 
@@ -3259,7 +3386,7 @@ fn render_intent_hits(candidates: &[FileCandidate], root: &Path) -> Vec<String> 
     rows.truncate(24);
 
     let mut out = Vec::new();
-    out.push("### 🎯 INTENT HITS (multi-intent query)".to_string());
+    out.push("### INTENT HITS (multi-intent query)".to_string());
     out.push("| Intent | # | File | Symbol | Score |".to_string());
     out.push("| :--- | ---: | :--- | :--- | ---: |".to_string());
     for (_, rank, hit, file) in rows {
@@ -3360,7 +3487,7 @@ fn render_explore_output(
 
     let mut card = Vec::new();
     card.push(format!(
-        "> 📊 **Coverage** evidence {}/{} files",
+        "> **Coverage** evidence {}/{} files",
         evidence_file_set.len(),
         candidates.len(),
     ));
@@ -3382,7 +3509,7 @@ fn render_explore_output(
             v.dedup();
             v
         };
-        out.push(format!("### 🧷 IDENTIFIER HITS: `{}`", idents.join("` `")));
+        out.push(format!("### IDENTIFIER HITS: `{}`", idents.join("` `")));
         out.push("| Role | File | Symbol | Kind | Line |".to_string());
         out.push("| :--- | :--- | :--- | :--- | ---: |".to_string());
         for h in &ident_hits {
@@ -3398,7 +3525,7 @@ fn render_explore_output(
         out.push(String::new());
     }
 
-    out.push(format!("### 🔗 LAYERS: \"{query}\""));
+    out.push(format!("### LAYERS: \"{query}\""));
     if connected && !business_hops.is_empty() {
         for (from, to, label) in &business_hops {
             out.push(format!("  {from} --{label}--> {to}"));
@@ -3410,7 +3537,7 @@ fn render_explore_output(
             ));
         }
     } else {
-        out.push("> ℹ️ No multi-hop business flow. Ranked symbols below.".to_string());
+        out.push("> No multi-hop business flow. Ranked symbols below.".to_string());
     }
     if !evidence.is_empty() {
         let mut seen_l: HashSet<CodeLayer> = HashSet::new();
@@ -3428,7 +3555,7 @@ fn render_explore_output(
     }
     out.push("".to_string());
 
-    out.push("#### 📋 Matched Symbol Candidates:".to_string());
+    out.push("#### Matched Symbol Candidates:".to_string());
     out.push("| Score | File | Layer | Symbols & Lines |".to_string());
     out.push("| :--- | :--- | :--- | :--- |".to_string());
     for fc in top_files {
@@ -3504,7 +3631,7 @@ fn render_explore_output(
         if printed_capsules.insert(e.fc.file.as_path()) {
             let capsule = graph.file_capsule(&e.fc.file);
             if !capsule.is_empty() {
-                out.push("> 📋 **File Capability Capsule**:".to_string());
+                out.push("> **File Capability Capsule**:".to_string());
                 for cap_line in capsule.iter().take(3) {
                     out.push(format!("> - {cap_line}"));
                 }
@@ -3636,7 +3763,7 @@ fn render_explore_output(
     }
     if !dir_block.is_empty() || skipped_foreign > 0 || !other_groups.is_empty() {
         out.push(
-            "\n> 📁 **Directory Panorama** (anchor + same-repo graph; other groups counted):"
+            "\n> **Directory Panorama** (anchor + same-repo graph; other groups counted):"
                 .to_string(),
         );
         out.extend(dir_block);
@@ -3701,7 +3828,7 @@ fn render_explore_output(
         None => format!("  workspace: {workspace_files} indexed files · {workspace_syms} symbols"),
     };
     let coverage = format!(
-        "> 📊 **Coverage** evidence {ev}/{total} files{scope_part} · catalog listed {listed} remaining · omitted-sym {omitted_symbols} · {folded} span(s) folded ({folded_lines} lines) · spine {spine_shown}/{spine_total} hops · {adjacent} adjacent dir(s) in 📁",
+        "> **Coverage** evidence {ev}/{total} files{scope_part} · catalog listed {listed} remaining · omitted-sym {omitted_symbols} · {folded} span(s) folded ({folded_lines} lines) · spine {spine_shown}/{spine_total} hops · {adjacent} adjacent dir(s) in Directory Panorama",
         ev = evidence_file_set.len(),
         total = candidates.len(),
         listed = remaining_listed,
@@ -3846,7 +3973,7 @@ mod tests {
             None,
         );
         assert!(
-            out.contains("📊 **Coverage**"),
+            out.contains("**Coverage**"),
             "coverage summary missing:\n{out}"
         );
         assert!(
@@ -4127,7 +4254,7 @@ mod tests {
             }],
         }];
 
-        let (spine, connected) = extract_flow_spine(&graph, &candidates);
+        let (spine, connected) = extract_flow_spine(&graph, &candidates, None);
         assert!(connected, "spine should be connected");
         let spine_froms: Vec<u64> = spine.iter().map(|(f, _, _)| *f).collect();
         let spine_tos: Vec<u64> = spine.iter().filter_map(|(_, t, _)| *t).collect();
@@ -4358,14 +4485,14 @@ mod tests {
         // dir must appear; the far kernel/src dir must not.
         assert!(
             out.contains("crates/capabilities/src/tools/"),
-            "hit dir must be listed in 📁:\n{out}"
+            "hit dir must be listed in Directory Panorama:\n{out}"
         );
         assert!(
             !out.contains("kernel/src/"),
             "far dir must NOT be listed:\n{out}"
         );
         assert!(
-            out.contains("adjacent dir(s) in 📁"),
+            out.contains("adjacent dir(s) in Directory Panorama"),
             "adjacent dir count missing in Coverage:\n{out}"
         );
     }
@@ -6024,5 +6151,119 @@ mod tests {
             names.iter().any(|n| n == "proxy") && names.iter().any(|n| n == "server"),
             "vite.config.ts must expose server/proxy config nodes: {names:?}"
         );
+    }
+
+    #[test]
+    fn extract_flow_spine_filters_out_of_scope_edges() {
+        use super::super::graph::{Edge, EdgeKind, SymbolKind, Visibility};
+
+        let mut graph = CodeGraph::new();
+        let backend_file = PathBuf::from("testfull/backend/Todo.java");
+        let repo_file = PathBuf::from("testfull/backend/TodoRepo.java");
+        let rust_noise = PathBuf::from("crates/jeikcode-tuix/src/user_echo.rs");
+
+        for (id, name, file) in [
+            (1, "Todo", &backend_file),
+            (2, "saveTodo", &repo_file),
+            (3, "user_echo_suppressed", &rust_noise),
+        ] {
+            graph.add_symbol(SymbolNode {
+                id,
+                name: name.into(),
+                kind: SymbolKind::Function,
+                visibility: Visibility::Public,
+                file: Arc::from(file.as_path()),
+                start_line: 1,
+                end_line: 5,
+                ..Default::default()
+            });
+        }
+        graph.add_edge(
+            1,
+            Edge {
+                to: 2,
+                kind: EdgeKind::Calls,
+                line: 2,
+            },
+        );
+        graph.add_edge(
+            3,
+            Edge {
+                to: 1,
+                kind: EdgeKind::Calls,
+                line: 3,
+            },
+        );
+
+        let todo_node = graph.node(1).unwrap().clone();
+        let cands = vec![FileCandidate {
+            file: backend_file.clone(),
+            top_score: 80.0,
+            symbols: vec![ScoredSymbol {
+                node: todo_node,
+                total_score: 80.0,
+                name_score: 80.0,
+                doc_score: 0.0,
+                inline_score: 0.0,
+                graph_mass: 2.0,
+                intent_evidence: Vec::new(),
+            }],
+            intent_hits: Vec::new(),
+        }];
+
+        let (scoped, _) = extract_flow_spine(&graph, &cands, Some(Path::new("testfull/backend")));
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].0, 1);
+        assert_eq!(scoped[0].1, Some(2));
+    }
+
+    #[test]
+    fn unmatched_specific_query_terms_blocks_generic_config_false_positive() {
+        use super::super::graph::{SymbolKind, Visibility};
+
+        let mut graph = CodeGraph::new();
+        let web_cfg = PathBuf::from("testfull/backend/WebConfig.java");
+        let node = SymbolNode {
+            id: 1,
+            name: "WebConfig".into(),
+            kind: SymbolKind::Class,
+            visibility: Visibility::Public,
+            file: Arc::from(web_cfg.as_path()),
+            start_line: 8,
+            end_line: 18,
+            docstring: Some("跨域配置：放行 Vite 开发服务器".into()),
+            ..Default::default()
+        };
+        graph.add_symbol(node.clone());
+        let cands = vec![FileCandidate {
+            file: web_cfg,
+            top_score: 77.7,
+            symbols: vec![ScoredSymbol {
+                node,
+                total_score: 77.7,
+                name_score: 50.0,
+                doc_score: 20.0,
+                inline_score: 0.0,
+                graph_mass: 0.0,
+                intent_evidence: Vec::new(),
+            }],
+            intent_hits: Vec::new(),
+        }];
+
+        let dt = super::super::bilingual_nlp::DynamicThesaurus::new();
+        let redis_q = super::super::bilingual_nlp::parse_bilingual_query_with_thesaurus(
+            "Redis 缓存配置",
+            &dt,
+        );
+        assert_eq!(
+            unmatched_specific_query_terms(&graph, &redis_q, &cands),
+            vec!["redis".to_string()]
+        );
+
+        let vite_q = super::super::bilingual_nlp::parse_bilingual_query_with_thesaurus(
+            "Vite 开发服务器代理配置",
+            &dt,
+        );
+        assert!(unmatched_specific_query_terms(&graph, &vite_q, &cands).is_empty());
     }
 }

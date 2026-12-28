@@ -569,10 +569,47 @@ impl IndexDb {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![walk_fp.to_string()],
         )?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('graph_dirty', '0')
+             ON CONFLICT(key) DO UPDATE SET value = '0'",
+            [],
+        )?;
         tx.commit()?;
         drop(conn);
         self.checkpoint();
         Ok(())
+    }
+
+    /// Mark whether `graph_meta` lags behind incremental `file_units` updates.
+    /// Cold restarts check this flag so stale graph blobs are recomposed once from
+    /// `file_units` instead of silently hiding newly parsed symbols (e.g. `vite.config.ts`).
+    pub fn set_graph_dirty(&self, dirty: bool) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().map_err(|_| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("lock poisoned".into()),
+            )
+        })?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('graph_dirty', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if dirty { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    /// True when an earlier incremental patch updated `file_units` without rewriting `graph_meta`.
+    pub fn is_graph_dirty(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = 'graph_dirty'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .is_some_and(|v| v == "1")
     }
 
     /// Persist walk fingerprint without rewriting a graph blob.

@@ -1867,7 +1867,13 @@ fn heal_empty_code_units(units: &mut HashMap<PathBuf, FileUnit>) {
 /// A crash/partial write can save a new unit without refreshing the graph blob;
 /// reusing that graph would make the new file invisible until touch/init.
 fn graph_covers_units(units: &HashMap<PathBuf, FileUnit>, graph: &CodeGraph) -> bool {
-    !units.is_empty() && units.keys().all(|p| graph.file_mtimes.contains_key(p))
+    !units.is_empty()
+        && units.iter().all(|(p, u)| {
+            graph
+                .file_mtimes
+                .get(p)
+                .is_some_and(|&gm| gm == (u.mtime_ns / 1_000_000_000) as u64)
+        })
 }
 
 /// Re-key an in-memory unit map so lookups never miss due to slash / drive
@@ -1921,7 +1927,13 @@ fn load_disk_cache_timed(root: &Path) -> (Option<LoadedDiskCache>, DiskLoadTimin
     // restart can stream metadata-only unit headers instead of holding every
     // file's full AST payload alongside the graph (~80+ MiB peak saved).
     let t_graph = Instant::now();
-    let mut graph_opt = db.load_graph().filter(|g| g.node_count() > 0);
+    let graph_dirty = db.is_graph_dirty();
+    let mut graph_opt = if graph_dirty {
+        crate::session::perf_trace::record_phase_mem("ci_graph_dirty_recompose");
+        None
+    } else {
+        db.load_graph().filter(|g| g.node_count() > 0)
+    };
     timings.graph_ms = duration_ms_u64(t_graph.elapsed());
     crate::session::perf_trace::record_phase_mem("ci_load_graph");
     if let Some(ref mut g) = graph_opt {
@@ -5508,6 +5520,10 @@ impl CodeIndex {
             if let Ok(db) = super::index_db::IndexDb::open_shared(root) {
                 if need_compose {
                     let _ = db.save_graph_only(fp, g.as_ref());
+                } else {
+                    // 增量 patch 跳过整图序列化，必须显式标脏；下次冷加载/休眠唤醒时
+                    // 会从最新 `file_units` 一次重合成 `graph_meta`，避免新解析符号静默丢失。
+                    let _ = db.set_graph_dirty(true);
                 }
                 let _ = db.set_walk_fp(fp);
             }
@@ -7750,5 +7766,54 @@ public class OrderController
             epoch_before + 1
         );
         assert!(idx.inner.lock().unwrap().last_full_restat_ok.is_none());
+    }
+
+    #[test]
+    fn graph_dirty_flag_forces_recompose_from_file_units_on_cold_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = super::super::canonical(dir.path());
+        let db = super::super::index_db::IndexDb::open_shared(&root).unwrap();
+        let f = root.join("vite.config.ts");
+        let unit = FileUnit {
+            mtime_ns: 10_000_000_000,
+            len: 100,
+            nodes: vec![SymbolNode {
+                id: CodeGraph::make_id(&f, "proxy", 5),
+                name: "proxy".into(),
+                kind: SymbolKind::ConfigProperty,
+                visibility: Visibility::Public,
+                file: Arc::from(f.as_path()),
+                start_line: 5,
+                end_line: 8,
+                ..Default::default()
+            }],
+            calls: Vec::new(),
+            parse_failed: false,
+        };
+        let mut stale_graph = CodeGraph::new();
+        stale_graph.file_mtimes.insert(f.clone(), 10);
+        // 故意不放 proxy 符号进 stale_graph，模拟增量 patch 跳过 save_graph_only 后的旧快照。
+        stale_graph.add_symbol(SymbolNode {
+            id: 999,
+            name: "other".into(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            file: Arc::from(root.join("other.ts").as_path()),
+            start_line: 1,
+            end_line: 2,
+            ..Default::default()
+        });
+        db.save_graph_only(1, &stale_graph).unwrap();
+        assert!(!db.is_graph_dirty());
+        persist_units_incremental(&root, &[(f.clone(), unit)], &[]);
+        db.set_graph_dirty(true).unwrap();
+        assert!(db.is_graph_dirty());
+
+        // 冷加载必须跳过 stale_graph 并加载完整 units（headers_only = false）以便重合成。
+        let loaded = load_disk_cache(&root).expect("must load from units");
+        assert!(!loaded.headers_only);
+        assert_eq!(loaded.graph.node_count(), 0);
+        assert_eq!(loaded.units.get(&f).unwrap().nodes.len(), 1);
+        super::super::index_db::IndexDb::drop_shared(&root);
     }
 }
