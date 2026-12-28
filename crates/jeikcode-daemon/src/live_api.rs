@@ -2543,7 +2543,7 @@ async fn drive_prepared_chat_turn(
                 );
                 tokio::spawn(async move {
                     use jeikcode_coding::RuntimePhase;
-                    const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+                    const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
                     let reg =
                         jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
                     let mut idle_deadline = tokio::time::Instant::now() + IDLE_TTL;
@@ -2567,10 +2567,12 @@ async fn drive_prepared_chat_turn(
                                     .activity(&pump_session_id)
                                     .is_some_and(|activity| activity.is_busy());
                                 let has_background_task = !jeikcode_capabilities::tools::bash_runtime::active_background_tasks_for_session(&pump_session_id).is_empty();
+                                let has_inflight_precompute = jeikcode_capabilities::compaction::has_inflight_precompute_for_session(&pump_session_id);
                                 let held_sleeping = handle.is_held_turn_sleeping();
                                 if !busy
                                     && !held_sleeping
                                     && !has_background_task
+                                    && !has_inflight_precompute
                                     && matches!(phase, RuntimePhase::Ready)
                                 {
                                     tracing::info!(
@@ -3174,6 +3176,13 @@ impl NativeLiveWireProjector {
                     );
                     let after_tokens = (bytes_after as f32 / 3.5).ceil() as usize;
                     let _ = bytes_before;
+                    tracing::info!(
+                        session_id = %self.session_id,
+                        tokens_after = after_tokens,
+                        lifecycle = "compaction_projected",
+                        path = "live_kernel",
+                        "projected ContextCompacted after Kernel::Compacted"
+                    );
                     // /live 投影器只转发上下文计数刷新，不再双写 display 账本；
                     // 压缩边界通知卡片由 kernel紧随发出的 AgentEvent::SystemNotice 承担。
                     LiveWireEvent::ContextCompacted {
@@ -3464,6 +3473,15 @@ impl NativeLiveWireProjector {
                     &self.session_id,
                     crate::COMPACTION_OWNER_LIVE,
                     true,
+                );
+                tracing::info!(
+                    session_id = %self.session_id,
+                    epoch = outcome.epoch,
+                    fold_reason = ?outcome.fold_reason,
+                    tokens_after = outcome.estimated_tokens_after,
+                    lifecycle = "compaction_projected",
+                    path = "live_runtime",
+                    "projected ContextCompacted after Runtime::CompactionFinished"
                 );
                 // 压缩边界通知由 kernel 的 AgentEvent::SystemNotice 统一推送，
                 // 不在此二次写盘或发送第二张提示卡片；只同步最新 context tokens。

@@ -120,6 +120,27 @@ pub fn invalidate_active_precompute_for_session(session_id: &str, msgs: &[Messag
     affected
 }
 
+/// 查询指定会话当前是否存在静默执行中的后台预压缩任务（只读，供闲置 runtime 回收守卫使用）。
+pub fn has_inflight_precompute_for_session(session_id: &str) -> bool {
+    if session_id.trim().is_empty() {
+        return false;
+    }
+    let snapshot: Vec<Arc<PrecomputeRuntimeState>> = {
+        let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, w| w.strong_count() > 0);
+        map.values()
+            .filter_map(|w| w.upgrade())
+            .filter(|rt| rt.session_id.as_deref() == Some(session_id))
+            .collect()
+    };
+    snapshot.iter().any(|rt| {
+        rt.shared
+            .slot
+            .try_lock()
+            .is_ok_and(|g| g.inflight.is_some())
+    })
+}
+
 /// 磁盘侧直接校验并作废过期 `<id>.precompact.json` 侧文件（供 Idle 会话改动主快照后复用，不依赖活动 `Agent` 实例）。
 ///
 /// 返回 `true` 表示侧文件存在但因越界、损坏或语义指纹失配而被清理（并顺手 `unpin` 归档）。

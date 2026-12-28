@@ -560,6 +560,16 @@ impl Default for SessionRuntimeRegistry {
 /// exclusive "foreground" ownership of a single CodingRuntime.
 static GLOBAL_REGISTRY: OnceLock<SessionRuntimeRegistry> = OnceLock::new();
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionRuntimeRegistryStats {
+    pub live_entries: usize,
+    pub with_handle_count: usize,
+    pub snapshot_count: usize,
+    pub snapshot_messages_total: usize,
+    pub snapshot_approx_bytes: u64,
+    pub journal_events_total: usize,
+}
+
 impl SessionRuntimeRegistry {
     pub fn global() -> &'static SessionRuntimeRegistry {
         GLOBAL_REGISTRY.get_or_init(SessionRuntimeRegistry::new)
@@ -649,6 +659,39 @@ impl SessionRuntimeRegistry {
 
     pub fn live_count(&self) -> usize {
         self.live_entry_count.load(Ordering::Relaxed)
+    }
+
+    /// 非阻塞统计当前注册表内驻留的会话 runtime、`snapshot` 近似字节数与事件环长度。
+    pub fn memory_stats(&self) -> SessionRuntimeRegistryStats {
+        let mut stats = SessionRuntimeRegistryStats::default();
+        for shard in self.entry_shards.iter() {
+            let Ok(guard) = shard.try_read() else {
+                continue;
+            };
+            for entry in guard.values() {
+                stats.live_entries += 1;
+                if entry.handle.is_some() {
+                    stats.with_handle_count += 1;
+                }
+                stats.journal_events_total += entry.journal.len();
+                if let Some(snapshot) = entry.meta.snapshot.as_ref() {
+                    stats.snapshot_count += 1;
+                    stats.snapshot_messages_total += snapshot.messages.len();
+                    for msg in &snapshot.messages {
+                        stats.snapshot_approx_bytes = stats
+                            .snapshot_approx_bytes
+                            .saturating_add(msg.text.len() as u64);
+                        for call in &msg.tool_calls {
+                            stats.snapshot_approx_bytes = stats
+                                .snapshot_approx_bytes
+                                .saturating_add(call.name.len() as u64)
+                                .saturating_add(call.arguments.len() as u64);
+                        }
+                    }
+                }
+            }
+        }
+        stats
     }
 
     fn entry_is_evictable(inner: &LiveInner) -> bool {

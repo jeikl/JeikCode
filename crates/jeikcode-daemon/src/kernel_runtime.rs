@@ -13,6 +13,18 @@ pub(crate) type SharedSessionBashRuntimes = Arc<Mutex<HashMap<String, Arc<BashRu
 
 static DAEMON_BOOT_ID: OnceLock<String> = OnceLock::new();
 static SHARED_SESSION_BASH_RUNTIMES: OnceLock<SharedSessionBashRuntimes> = OnceLock::new();
+static SHARED_SESSION_BASH_LAST_TOUCH: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    OnceLock::new();
+
+fn shared_session_bash_last_touch() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    SHARED_SESSION_BASH_LAST_TOUCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn touch_session_bash_runtime(session_id: &str) {
+    if let Ok(mut map) = shared_session_bash_last_touch().try_lock() {
+        map.insert(session_id.to_string(), std::time::Instant::now());
+    }
+}
 
 /// 记录当前进程启动批次 `boot_id`（优先由 `start_server` 显式注入）。
 ///
@@ -69,6 +81,7 @@ pub(crate) fn shared_session_bash_runtimes() -> &'static SharedSessionBashRuntim
 
 /// 获取或创建指定会话的跨回合 `BashRuntimeState`。
 pub(crate) fn get_or_create_shared_bash_runtime(session_id: &str) -> Arc<BashRuntimeState> {
+    touch_session_bash_runtime(session_id);
     let mut map = shared_session_bash_runtimes()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -80,11 +93,15 @@ pub(crate) fn get_or_create_shared_bash_runtime(session_id: &str) -> Arc<BashRun
 
 /// 仅查询指定会话当前已登记的 `BashRuntimeState`（不新建）。
 pub(crate) fn peek_shared_bash_runtime(session_id: &str) -> Option<Arc<BashRuntimeState>> {
-    shared_session_bash_runtimes()
+    let found = shared_session_bash_runtimes()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(session_id)
-        .cloned()
+        .cloned();
+    if found.is_some() {
+        touch_session_bash_runtime(session_id);
+    }
+    found
 }
 
 /// 从注册表中移除并彻底终止指定会话的所有后台进程（仅用于删除会话 / 清空项目）。
@@ -93,8 +110,66 @@ pub(crate) fn remove_and_cancel_session_bash_runtime(session_id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(session_id);
+    if let Ok(mut touch) = shared_session_bash_last_touch().lock() {
+        touch.remove(session_id);
+    }
     if let Some(state) = removed {
         state.cancel_all_live_bash();
+    }
+}
+
+/// 回收闲置且无任何活跃子进程/外部强引用的会话级 `BashRuntimeState`。
+pub(crate) fn sweep_idle_session_bash_runtimes(ttl: std::time::Duration) -> usize {
+    let now = std::time::Instant::now();
+    let mut map = match shared_session_bash_runtimes().try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return 0,
+    };
+    let mut touch = match shared_session_bash_last_touch().try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return 0,
+    };
+    let expired: Vec<String> = map
+        .iter()
+        .filter(|(sid, state)| {
+            Arc::strong_count(state) == 1
+                && state.live_process_count() == 0
+                && state.active_background_tasks().is_empty()
+                && touch
+                    .get(*sid)
+                    .is_some_and(|last| now.duration_since(*last) >= ttl)
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    let mut evicted = 0usize;
+    for sid in expired {
+        map.remove(&sid);
+        touch.remove(&sid);
+        evicted += 1;
+    }
+    if map.is_empty() && map.capacity() > 0 {
+        map.shrink_to_fit();
+    }
+    touch.retain(|sid, _| map.contains_key(sid));
+    evicted
+}
+
+/// 无阻塞采集会话级 `BashRuntimeState` 注册表计数（供 `perf_trace` 排查常驻内存）。
+pub(crate) fn session_bash_runtime_stats_json(
+    runtimes: &SharedSessionBashRuntimes,
+) -> serde_json::Value {
+    match runtimes.try_lock() {
+        Ok(guard) => {
+            let with_live_bash = guard
+                .values()
+                .filter(|state| state.live_process_count() > 0)
+                .count();
+            serde_json::json!({
+                "total": guard.len(),
+                "with_live_bash": with_live_bash,
+            })
+        }
+        Err(_) => serde_json::Value::Null,
     }
 }
 

@@ -2702,7 +2702,9 @@ impl RunningAgent {
         let eff_threshold = self.effective_compact_threshold();
         // The view borrows `&convo.messages`; confine that borrow to this block so
         // it is released before the &mut apply below.
-        let mut plan = {
+        let compaction_wall_started = std::time::Instant::now();
+        let mut started_emitted = false;
+        let (mut plan, plan_ms) = {
             let view = CompactionView {
                 messages: &convo.messages,
                 trigger,
@@ -2727,14 +2729,19 @@ impl RunningAgent {
             };
             // 仅在前端配置为 `precompute`（预压缩）模式且命中已就绪暂存（0ms 瞬换）时
             // 跳过 `CompactionStarted` 避免前端闪烁；`legacy` 模式完全保持原生广播。
+            // 注意：纯本地 `tier1_cold_fold` 暂保留 `CompactionStarted`，配合下方精确打点定位耗时。
             let skip_started =
                 self.is_precompute_mode() && self.compaction.has_ready_precompute(&view);
             if !skip_started {
+                started_emitted = true;
                 self.rt.emit(AgentEvent::CompactionStarted {
                     trigger: trigger_for_event.clone(),
                 });
             }
-            self.compaction.plan(&view).await
+            let plan_started = std::time::Instant::now();
+            let planned = self.compaction.plan(&view).await;
+            let elapsed_ms = plan_started.elapsed().as_millis() as u64;
+            (planned, elapsed_ms)
         };
         let mut plan_metrics = plan.metrics.take();
         let blocked_notice = plan.blocked_notice.take();
@@ -2745,9 +2752,13 @@ impl RunningAgent {
         // still has exclusive ownership; only a successful save unlocks the final,
         // infallible ownership move below. Auto/overflow compaction keeps its
         // existing turn-owned persistence path.
+        let prepare_started = std::time::Instant::now();
         let prepared = convo.prepare_plan(plan, floor);
+        let prepare_ms = prepare_started.elapsed().as_millis() as u64;
         let report = prepared.report();
         let mut snapshot = None;
+        let mut checkpoint_save_ms = 0u64;
+        let mut pre_compaction_ms = 0u64;
         let pre_compact_anchor = Self::last_visible_anchor(convo);
         if report.committed {
             let Some(candidate) = prepared.candidate() else {
@@ -2765,6 +2776,7 @@ impl RunningAgent {
             };
             let candidate_snapshot = self.capture_snapshot(candidate);
             if let Some(checkpoint) = &self.compaction_checkpoint {
+                let cp_started = std::time::Instant::now();
                 if let Err(error) = checkpoint.save(&candidate_snapshot) {
                     self.hooks
                         .on_compaction_failed(&trigger_for_event, &error.to_string(), ctx)
@@ -2775,13 +2787,16 @@ impl RunningAgent {
                     });
                     return None;
                 }
+                checkpoint_save_ms = cp_started.elapsed().as_millis() as u64;
             }
             snapshot = Some(candidate_snapshot);
             // 裁减 convo.messages 之前先把本轮已有消息与缓冲通知刷入显示账本，
             // 防止早期轮次的因果锚点在压缩后从工作集里消失。
+            let pre_hook_started = std::time::Instant::now();
             self.hooks
                 .pre_compaction(convo, &trigger_for_event, ctx)
                 .await;
+            pre_compaction_ms = pre_hook_started.elapsed().as_millis() as u64;
         }
 
         let report = convo.commit_prepared(prepared);
@@ -2888,9 +2903,32 @@ impl RunningAgent {
                 turn_id: ctx.map(|c| c.turn_id),
                 persist: true,
             };
+            let post_hook_started = std::time::Instant::now();
             self.hooks
                 .post_compaction(&report, &notice, plan_metrics.as_ref(), ctx)
                 .await;
+            let post_compaction_ms = post_hook_started.elapsed().as_millis() as u64;
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = now_epoch_ms(),
+                lifecycle = "compaction_timing",
+                status = "succeeded",
+                epoch = report.epoch_after,
+                stage = plan_metrics
+                    .as_ref()
+                    .map(|m| m.stage.as_str())
+                    .unwrap_or(""),
+                started_emitted,
+                plan_ms,
+                prepare_ms,
+                checkpoint_save_ms,
+                pre_compaction_ms,
+                commit_ms = plan_metrics.as_ref().map(|m| m.commit_ms).unwrap_or(0),
+                post_compaction_ms,
+                pre_emit_total_ms = compaction_wall_started.elapsed().as_millis() as u64,
+                anchor_message_id = notice.anchor_message_id.as_deref().unwrap_or(""),
+                "compaction phase timing before Compacted emit"
+            );
             post_compact_notice = Some(notice);
         }
         let compacted_prompt_tokens = if report.committed {
@@ -2923,6 +2961,22 @@ impl RunningAgent {
             snapshot,
             metrics: plan_metrics,
         });
+        if report.committed || started_emitted {
+            tracing::info!(
+                session_id = self.session_id.as_deref().unwrap_or("-"),
+                ts_ms = now_epoch_ms(),
+                lifecycle = "compaction_event_emitted",
+                status = if report.committed {
+                    "succeeded"
+                } else {
+                    "noop"
+                },
+                epoch = report.epoch_after,
+                started_emitted,
+                total_ms = compaction_wall_started.elapsed().as_millis() as u64,
+                "compaction AgentEvent::Compacted emitted"
+            );
+        }
         if let Some(notice) = post_compact_notice {
             self.rt.emit(AgentEvent::SystemNotice(notice));
         } else if let Some(notice) = blocked_notice {

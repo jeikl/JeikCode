@@ -3782,9 +3782,79 @@ impl SymbolMemBreakdown {
     }
 }
 
+/// Serializes cold SQLite graph loads across concurrent pool slots so two
+/// workspaces waking at the same instant do not double peak RSS. Warm queries
+/// never acquire this gate.
+static COLD_BUILD_GATE: Mutex<()> = Mutex::new(());
+
 impl CodeIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn is_building_any(&self) -> bool {
+        let Ok(state) = self.inner.try_lock() else {
+            return true;
+        };
+        state.building || state.building_candidates || state.building_idf || state.restating_full
+    }
+
+    pub(crate) fn last_access_instant(&self) -> Option<Instant> {
+        self.inner
+            .try_lock()
+            .ok()
+            .and_then(|s| s.last_access_instant)
+    }
+
+    pub(crate) fn approx_resident_bytes(&self) -> u64 {
+        let Ok(state) = self.inner.try_lock() else {
+            return 0;
+        };
+        let mut total = 0u64;
+        if let Some(ref g) = state.graph {
+            let (_, _, _, text_arena_bytes) = g.compact_text_stats();
+            total = total
+                .saturating_add(
+                    (g.nodes.capacity()
+                        * (std::mem::size_of::<SymbolId>()
+                            + std::mem::size_of::<SymbolNode>()
+                            + 16)) as u64,
+                )
+                .saturating_add(g.edges_cap_bytes())
+                .saturating_add(text_arena_bytes)
+                .saturating_add(
+                    (g.edge_map_capacity()
+                        + g.file_symbols.capacity()
+                        + g.file_mtimes.capacity()
+                        + g.by_name.capacity()) as u64
+                        * 48,
+                );
+        }
+        if let Some(ref cand) = state.candidate_index {
+            total = total.saturating_add(
+                cand.memory_stats_json()
+                    .get("approx_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+        if let Some(ref idf) = state.idf_stats {
+            total = total.saturating_add(
+                idf.memory_stats_json()
+                    .get("approx_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+        if let Some(ref dir) = state.dirindex {
+            total = total.saturating_add(
+                dir.memory_stats_json()
+                    .get("approx_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+        total
     }
 
     /// Non-blocking memory occupancy estimate for `JEIKCODE_PERF_TRACE`.
@@ -3812,13 +3882,29 @@ impl CodeIndex {
             }
         }
         let graph_stats = if let Some(ref g) = state.graph {
-            let edges_out: usize = g.edges_out.values().map(Vec::len).sum();
-            let edges_out_cap: usize = g.edges_out.values().map(Vec::capacity).sum();
-            let edges_in: usize = g.edges_in.values().map(Vec::len).sum();
-            let edges_in_cap: usize = g.edges_in.values().map(Vec::capacity).sum();
+            let edges_out = g.edges_out_count();
+            let edges_in = g.edges_in_count();
+            let edges_cap_bytes = g.edges_cap_bytes();
+            let (arena_bytes, arena_dead_bytes, arena_nodes, arena_approx_bytes) =
+                g.compact_text_stats();
             let mut node_breakdown = SymbolMemBreakdown::default();
             for n in g.nodes.values() {
                 node_breakdown.add(n);
+                let (sig_doc, c_cnt, c_bytes, l_cnt, l_bytes, s_cnt, s_bytes) =
+                    g.compact_node_stats_add(n);
+                node_breakdown.name_sig_doc_bytes =
+                    node_breakdown.name_sig_doc_bytes.saturating_add(sig_doc);
+                node_breakdown.comments_count = node_breakdown.comments_count.saturating_add(c_cnt);
+                node_breakdown.comments_bytes =
+                    node_breakdown.comments_bytes.saturating_add(c_bytes);
+                node_breakdown.string_literals_count =
+                    node_breakdown.string_literals_count.saturating_add(l_cnt);
+                node_breakdown.string_literals_bytes =
+                    node_breakdown.string_literals_bytes.saturating_add(l_bytes);
+                node_breakdown.sql_predicates_count =
+                    node_breakdown.sql_predicates_count.saturating_add(s_cnt);
+                node_breakdown.sql_predicates_bytes =
+                    node_breakdown.sql_predicates_bytes.saturating_add(s_bytes);
             }
             // `by_name` 的键与 `node.name` 共享同一份 `Arc<str>` 堆分配，无额外字符串拷贝开销。
             let by_name_key_bytes: u64 = 0;
@@ -3840,8 +3926,7 @@ impl CodeIndex {
                 .keys()
                 .map(|p| p.as_os_str().len() as u64 + 16)
                 .sum();
-            let map_overhead_bytes = (g.edges_out.capacity()
-                + g.edges_in.capacity()
+            let map_overhead_bytes = (g.edge_map_capacity()
                 + g.file_symbols.capacity()
                 + g.file_mtimes.capacity()
                 + g.by_name.capacity()) as u64
@@ -3849,7 +3934,7 @@ impl CodeIndex {
             let struct_bytes = (g.nodes.capacity()
                 * (std::mem::size_of::<SymbolId>() + std::mem::size_of::<SymbolNode>() + 16))
                 as u64
-                + ((edges_out_cap + edges_in_cap) * std::mem::size_of::<Edge>()) as u64
+                + edges_cap_bytes
                 + by_name_key_bytes
                 + by_name_vec_bytes
                 + file_symbols_bytes
@@ -3861,7 +3946,12 @@ impl CodeIndex {
                 "nodes_cap": g.nodes.capacity(),
                 "edges_out": edges_out,
                 "edges_in": edges_in,
-                "edges_cap_bytes": ((edges_out_cap + edges_in_cap) * std::mem::size_of::<Edge>()) as u64,
+                "edges_cap_bytes": edges_cap_bytes,
+                "edges_csr_flat": g.edge_map_capacity() > 0 && edges_cap_bytes > 0,
+                "compact_text_arena_bytes": arena_bytes,
+                "compact_text_dead_bytes": arena_dead_bytes,
+                "compact_text_nodes": arena_nodes,
+                "compact_text_approx_bytes": arena_approx_bytes,
                 "file_symbols": g.file_symbols.len(),
                 "file_symbols_bytes": file_symbols_bytes,
                 "file_mtimes_bytes": file_mtimes_bytes,
@@ -4352,7 +4442,7 @@ impl CodeIndex {
                     guard.last_access_instant = Some(Instant::now());
                     return Some(stats);
                 }
-                if guard.building_idf {
+                if guard.building || guard.building_idf {
                     guard = self.cv.wait(guard).unwrap();
                     continue;
                 }
@@ -4536,11 +4626,14 @@ impl CodeIndex {
                     diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
                     continue;
                 }
-                // Short cooldown + singleflight for full-workspace warm restats:
+                // Cooldown + singleflight for full-workspace warm restats:
                 // 6 concurrent `code_explore(path=".")` calls pass `Some(root)`, not `None`,
                 // so treat both `None` and `Some(root)` as full-workspace scope.
+                // Internal `edit`/`write` calls bump `restat_epoch` and clear
+                // `last_full_restat_ok` immediately, so a 15s TTL keeps back-to-back
+                // unchanged queries under a few ms while still catching external edits soon.
                 let is_full_scope = focus.is_none_or(|f| f == root.as_path());
-                const WARM_FULL_RESTAT_TTL: Duration = Duration::from_secs(2);
+                const WARM_FULL_RESTAT_TTL: Duration = Duration::from_secs(15);
                 struct ResetRestatingFull<'a>(&'a CodeIndex);
                 impl Drop for ResetRestatingFull<'_> {
                     fn drop(&mut self) {
@@ -4769,6 +4862,8 @@ impl CodeIndex {
             // look like a guaranteed rebuild even when the db already existed.
             let mut prev_graph = prev_graph;
             if units.is_empty() {
+                // Serialize cold disk loads across pool slots without holding `self.inner`.
+                let _cold_gate = COLD_BUILD_GATE.lock().unwrap_or_else(|e| e.into_inner());
                 let (disk_opt, disk_timings) = load_disk_cache_timed(&root);
                 diag.disk_open_ms = disk_timings.open_ms;
                 diag.disk_units_ms = disk_timings.units_ms;
@@ -6412,8 +6507,14 @@ public class OrderController
         let alpha = g.find_by_name("alpha").into_iter().next().expect("alpha");
         let beta = g.find_by_name("beta").into_iter().next().expect("beta");
 
-        let a_callees = g.callees(a_handler.id).cloned().unwrap_or_default();
-        let b_callees = g.callees(b_handler.id).cloned().unwrap_or_default();
+        let a_callees = g
+            .callees(a_handler.id)
+            .map(<[Edge]>::to_vec)
+            .unwrap_or_default();
+        let b_callees = g
+            .callees(b_handler.id)
+            .map(<[Edge]>::to_vec)
+            .unwrap_or_default();
 
         assert!(
             a_callees.iter().any(|e| e.to == alpha.id),

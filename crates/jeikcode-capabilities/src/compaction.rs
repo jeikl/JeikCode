@@ -43,8 +43,8 @@ mod compaction_summary;
 
 pub use compaction_precompute::{
     cancel_all_active_precomputes_and_purge, cancel_session_precomputes_and_purge,
-    has_ready_sidecar_on_disk, invalidate_active_precompute_for_session,
-    invalidate_precompute_sidecar_if_stale_at,
+    has_inflight_precompute_for_session, has_ready_sidecar_on_disk,
+    invalidate_active_precompute_for_session, invalidate_precompute_sidecar_if_stale_at,
 };
 
 /// Tool results at or below this byte size are left alone. A produced stub is far under
@@ -4322,12 +4322,26 @@ impl CompactionStrategy for OverflowCompaction {
                             None,
                             None,
                         );
+                        let fold_started = std::time::Instant::now();
                         let mut plan = self.inner.plan(view).await;
+                        let fold_plan_ms = fold_started.elapsed().as_millis() as u64;
                         self.stamp_fold_reason(
                             view,
                             &mut plan,
                             CompactFoldReason::ColdCache,
                             "tier1_cold_fold",
+                        );
+                        tracing::info!(
+                            session_id = self.session_id.as_deref().unwrap_or("-"),
+                            ts_ms = compaction_now_ms(),
+                            lifecycle = "tier1_fold_planned",
+                            status = "succeeded",
+                            strategy = "legacy",
+                            stage = "tier1_cold_fold",
+                            plan_ms = fold_plan_ms,
+                            used_tokens = view.used_tokens,
+                            ctx_window = view.ctx_window,
+                            "compaction legacy tier1 cold fold planned"
                         );
                         return plan;
                     }
@@ -4651,12 +4665,26 @@ impl CompactionStrategy for OverflowCompaction {
                             None,
                             None,
                         );
+                        let fold_started = std::time::Instant::now();
                         let mut plan = self.inner.plan(view).await;
+                        let fold_plan_ms = fold_started.elapsed().as_millis() as u64;
                         self.stamp_fold_reason(
                             view,
                             &mut plan,
                             CompactFoldReason::ColdCache,
                             "tier1_cold_fold",
+                        );
+                        tracing::info!(
+                            session_id = self.session_id.as_deref().unwrap_or("-"),
+                            ts_ms = compaction_now_ms(),
+                            lifecycle = "tier1_fold_planned",
+                            status = "succeeded",
+                            strategy = "precompute",
+                            stage = "tier1_cold_fold",
+                            plan_ms = fold_plan_ms,
+                            used_tokens = view.used_tokens,
+                            ctx_window = view.ctx_window,
+                            "compaction cold tier1 fold planned"
                         );
                         return plan;
                     }

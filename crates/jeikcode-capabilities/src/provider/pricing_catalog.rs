@@ -1212,15 +1212,31 @@ fn replace_cache_file(temporary: &Path, destination: &Path) {
 }
 
 fn cache_is_fresh(path: &Path, now: SystemTime) -> bool {
-    let fresh = fs::metadata(path)
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() == 0 {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let fresh = now
+        .duration_since(modified)
+        .is_ok_and(|age| age < CACHE_TTL);
+    if !fresh {
+        return false;
+    }
+    // 命中与 `(modified_nanos, len)` 一致的持久化 memo 时，直接免读/免解析整份 13 MB 目录。
+    let stamp = (system_time_nanos(Some(modified)), meta.len());
+    let memo_path = path.with_file_name("models-dev.memo.json");
+    if memo_path.is_file() && load_persisted_lookup_memo(&memo_path, stamp).is_some() {
+        return true;
+    }
+    // 尚无 memo 时改为 BufReader 流式校验，避免 `fs::read` 额外常驻一份 13 MB 原始字节缓冲。
+    fs::File::open(path)
         .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age < CACHE_TTL);
-    fresh
-        && fs::read(path)
-            .ok()
-            .is_some_and(|bytes| ModelCatalog::parse_v1_v2(&bytes).is_ok())
+        .is_some_and(|file| ModelCatalog::parse_v1_v2_reader(std::io::BufReader::new(file)).is_ok())
 }
 
 #[cfg(test)]
@@ -1331,6 +1347,20 @@ mod tests {
 
         std::fs::write(&path, b"{not-json").unwrap();
         assert!(!cache_is_fresh(&path, SystemTime::now()));
+
+        // Matching sibling memo must satisfy freshness without re-parsing the catalog file.
+        let memo_path = dir.path().join("models-dev.memo.json");
+        let meta = std::fs::metadata(&path).unwrap();
+        let memo = PersistedLookupMemo {
+            version: LOOKUP_MEMO_SCHEMA_VERSION,
+            modified_nanos: system_time_nanos(meta.modified().ok()),
+            len: meta.len(),
+            pricing: Vec::new(),
+            capabilities: Vec::new(),
+            routes: Vec::new(),
+        };
+        std::fs::write(&memo_path, serde_json::to_vec(&memo).unwrap()).unwrap();
+        assert!(cache_is_fresh(&path, SystemTime::now()));
     }
 
     #[test]

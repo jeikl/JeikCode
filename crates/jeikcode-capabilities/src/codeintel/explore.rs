@@ -57,7 +57,9 @@ static SESSION_SENT_SPANS: std::sync::LazyLock<RwLock<HashMap<String, Vec<(usize
 
 #[derive(Clone)]
 pub struct CodeExploreTool {
-    index: Arc<CodeIndex>,
+    /// `None` resolves the shared per-workspace [`CodeIndexPool`] slot dynamically;
+    /// `Some(idx)` preserves injected test instances.
+    index: Option<Arc<CodeIndex>>,
     thesaurus: Arc<RwLock<DynamicThesaurus>>,
     /// Directory signature used to make project/global thesaurus hot-reload
     /// idempotent. `u64::MAX` forces the first query to build a fresh snapshot.
@@ -118,6 +120,15 @@ pub(crate) fn clear_query_cache() {
         guard.shrink_to_fit();
     }
     clear_evidence_file_cache();
+}
+
+/// 仅清空指定工作区根目录对应的 `code_explore` 结果缓存，不影响其他热驻留槽位。
+pub(crate) fn clear_query_cache_for_root(root: &Path) {
+    let root_key = root.display().to_string();
+    if let Ok(mut guard) = QUERY_RESULT_CACHE.try_write() {
+        guard.retain(|k, _| k.root != root_key);
+        guard.shrink_to_fit();
+    }
 }
 
 const EVIDENCE_CACHE_MAX_ENTRIES: usize = 64;
@@ -317,6 +328,15 @@ fn query_cache_clear() {
 
 impl CodeExploreTool {
     pub fn new(index: Arc<CodeIndex>) -> Self {
+        Self::build(Some(index))
+    }
+
+    /// Create a tool backed by the process-wide bounded [`super::shared_code_index_for`] pool.
+    pub fn new_shared() -> Self {
+        Self::build(None)
+    }
+
+    fn build(index: Option<Arc<CodeIndex>>) -> Self {
         // Embedded defaults are loaded here; user/global/project dictionaries
         // are loaded lazily on the first execute and rebuilt only when their
         // directory signature changes.
@@ -739,9 +759,16 @@ impl CodeExploreTool {
             }
         }
 
+        let index = self
+            .index
+            .clone()
+            .unwrap_or_else(|| super::shared_code_index_for(&root));
         let t_index_start = std::time::Instant::now();
-        let graph = self.index.get_scoped(&root, scope_path.as_deref());
+        let graph = index.get_scoped(&root, scope_path.as_deref());
         let t_index = t_index_start.elapsed();
+        if self.index.is_none() {
+            super::evict_code_index_pool_overflow(Some(&root));
+        }
         if graph.node_count() == 0 && !super::has_nonempty_codegraph(&root) {
             return ok(super::no_codegraph_tool_guidance().to_string());
         }
@@ -756,7 +783,7 @@ impl CodeExploreTool {
             .unwrap_or_default();
         let bm25_enabled = std::env::var("JEIKCODE_EXPLORE_BM25").as_deref() != Ok("0");
         let concept_enabled = std::env::var("JEIKCODE_EXPLORE_CONCEPT").as_deref() == Ok("1");
-        let graph_revision = self.index.graph_revision(&root).unwrap_or(0);
+        let graph_revision = index.graph_revision(&root).unwrap_or(0);
         let ignore_revision = crate::ignore_policy::IgnorePolicy::load(&root).fingerprint();
         let cache_key = QueryCacheKey {
             schema: QUERY_CACHE_SCHEMA,
@@ -776,10 +803,10 @@ impl CodeExploreTool {
             let t_retrieval = Duration::ZERO;
             let t_render = Duration::ZERO;
             let total_cost = t0.elapsed();
-            let stats = self.index.last_stats(&root);
+            let stats = index.last_stats(&root);
             log_explore_outcome(
                 &root,
-                &self.index,
+                &index,
                 json!({
                     "outcome": "query_cache_hit",
                     "index_ms": t_index.as_millis() as u64,
@@ -804,7 +831,7 @@ impl CodeExploreTool {
         let t_cand_idx_start = std::time::Instant::now();
         let (candidate_index, prefetched_idf_stats) = if candidates_enabled && bm25_enabled {
             let root_ref = &root;
-            let index_ref = &self.index;
+            let index_ref = &index;
             std::thread::scope(|scope| {
                 let cand_handle = scope.spawn(|| index_ref.get_candidate_index(root_ref));
                 let idf = index_ref.get_idf_stats(root_ref);
@@ -812,7 +839,7 @@ impl CodeExploreTool {
                 (cand, idf)
             })
         } else if candidates_enabled {
-            (self.index.get_candidate_index(&root), None)
+            (index.get_candidate_index(&root), None)
         } else {
             (None, None)
         };
@@ -835,7 +862,7 @@ impl CodeExploreTool {
                 (union.len() >= 128).then_some(union)
             });
         if let Some(ids) = candidate_ids.as_mut() {
-            ids.extend(self.index.candidate_pending_ids(&root));
+            ids.extend(index.candidate_pending_ids(&root));
         }
         let cand_prune_ms = t_cand_prune_start.elapsed().as_millis() as u64;
 
@@ -846,9 +873,7 @@ impl CodeExploreTool {
         let bm25_scores: HashMap<SymbolId, f64> = {
             if bm25_enabled {
                 // 复用并行预取或缓存的 IDF 统计。
-                if let Some(stats) =
-                    prefetched_idf_stats.or_else(|| self.index.get_idf_stats(&root))
-                {
+                if let Some(stats) = prefetched_idf_stats.or_else(|| index.get_idf_stats(&root)) {
                     super::retrieval::bm25_search_with_candidates(
                         &graph,
                         &stats,
@@ -884,7 +909,7 @@ impl CodeExploreTool {
         // graph (31万 on a full ERP) — that was the 40–50s "Retrieval" stall
         // even when JEIKCODE_EXPLORE_CONCEPT was unset and the vectors unused.
         let concept_vectors = if concept_enabled {
-            self.index.get_concept_vectors(&root)
+            index.get_concept_vectors(&root)
         } else {
             None
         };
@@ -972,7 +997,7 @@ impl CodeExploreTool {
 
             log_explore_outcome(
                 &root,
-                &self.index,
+                &index,
                 json!({
                     "outcome": "zero_hit",
                     "index_ms": t_index.as_millis() as u64,
@@ -1021,8 +1046,8 @@ impl CodeExploreTool {
 
         // Step 3: Render. t_render wraps the real Markdown assembly, not just
         // get_dirindex / last_stats (those two used to make Render always 0ms).
-        let dirindex = self.index.get_dirindex(&root);
-        let cache_status = self.index.last_stats(&root);
+        let dirindex = index.get_dirindex(&root);
+        let cache_status = index.last_stats(&root);
         let t_render_start = std::time::Instant::now();
         let body = render_explore_output(
             &graph,
@@ -1049,7 +1074,7 @@ impl CodeExploreTool {
 
         log_explore_outcome(
             &root,
-            &self.index,
+            &index,
             json!({
                 "outcome": "ok",
                 "index_ms": t_index.as_millis() as u64,
@@ -1169,7 +1194,7 @@ fn has_cjk_anchor(tokens: &SearchTokens, text: &str) -> bool {
             .any(|phrase| phrase.chars().count() >= 3 && text.contains(phrase))
 }
 
-fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
+fn has_genuine_match_anchor(graph: &CodeGraph, tokens: &SearchTokens, node: &SymbolNode) -> bool {
     let node_name_lower = node.name.to_ascii_lowercase();
     let query_lower = tokens.raw_query.to_ascii_lowercase();
 
@@ -1213,7 +1238,7 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
         }
 
         // For single identifier, only match docstring/comment if it contains the full identifier
-        if let Some(doc) = &node.docstring {
+        if let Some(doc) = graph.node_docstring(node) {
             let doc_lower = doc.to_ascii_lowercase();
             if doc_lower.contains(&query_lower) {
                 return true;
@@ -1225,15 +1250,21 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
                 return true;
             }
         }
-        for sc in &node.comments {
-            if matches!(
-                sc.scope,
-                super::graph::CommentScope::BranchInline { .. }
-                    | super::graph::CommentScope::PlainInline
-            ) && sc.text.to_ascii_lowercase().contains(&query_lower)
+        let mut hit_inline_comment = false;
+        graph.for_each_node_comment(node, |text, scope, _| {
+            if !hit_inline_comment
+                && matches!(
+                    scope,
+                    super::graph::CommentScope::BranchInline { .. }
+                        | super::graph::CommentScope::PlainInline
+                )
+                && text.to_ascii_lowercase().contains(&query_lower)
             {
-                return true;
+                hit_inline_comment = true;
             }
+        });
+        if hit_inline_comment {
+            return true;
         }
 
         return false;
@@ -1280,7 +1311,7 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
     }
 
     // 6. Check docstring
-    if let Some(doc) = &node.docstring {
+    if let Some(doc) = graph.node_docstring(node) {
         let doc_lower = doc.to_ascii_lowercase();
         if has_cjk_anchor(tokens, doc)
             || tokens
@@ -1320,50 +1351,49 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
             return true;
         }
     }
-    for sc in &node.comments {
-        if !matches!(
-            sc.scope,
-            super::graph::CommentScope::BranchInline { .. }
-                | super::graph::CommentScope::PlainInline
-        ) {
-            continue;
+    // 7 & 8. Check inline and structured comments via arena accessors.
+    let mut comment_hit = false;
+    graph.for_each_node_comment(node, |text, scope, _| {
+        if comment_hit {
+            return;
         }
-        let c_lower = sc.text.to_ascii_lowercase();
-        if has_cjk_anchor(tokens, &sc.text)
+        let c_lower = text.to_ascii_lowercase();
+        if has_cjk_anchor(tokens, text)
             || tokens
                 .hard_expanded_terms
                 .iter()
                 .any(|t| c_lower.contains(t))
         {
-            return true;
+            comment_hit = true;
+            return;
         }
-        let matched_in_comment = tokens
-            .words
-            .iter()
-            .filter(|w| w.len() >= 3 && c_lower.contains(*w))
-            .count();
-        if matched_in_comment >= 2 {
-            return true;
-        }
-    }
-
-    // 8. Check structured comments
-    for sc in &node.comments {
-        let sc_lower = sc.text.to_ascii_lowercase();
-        if has_cjk_anchor(tokens, &sc.text)
-            || tokens
-                .hard_expanded_terms
+        if matches!(
+            scope,
+            super::graph::CommentScope::BranchInline { .. }
+                | super::graph::CommentScope::PlainInline
+        ) {
+            let matched_in_comment = tokens
+                .words
                 .iter()
-                .any(|t| sc_lower.contains(t))
-        {
-            return true;
+                .filter(|w| w.len() >= 3 && c_lower.contains(*w))
+                .count();
+            if matched_in_comment >= 2 {
+                comment_hit = true;
+            }
         }
+    });
+    if comment_hit {
+        return true;
     }
 
     // 9. Check SQL predicates and string literals
-    for sql in &node.sql_predicates {
-        let sql_lower = sql.raw_clause.to_ascii_lowercase();
-        if has_cjk_anchor(tokens, &sql.raw_clause)
+    let mut sql_or_lit_hit = false;
+    graph.for_each_node_sql(node, |raw_clause, _| {
+        if sql_or_lit_hit {
+            return;
+        }
+        let sql_lower = raw_clause.to_ascii_lowercase();
+        if has_cjk_anchor(tokens, raw_clause)
             || tokens
                 .hard_expanded_terms
                 .iter()
@@ -1373,10 +1403,16 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
                 .iter()
                 .any(|w| w.len() >= 3 && sql_lower.contains(w))
         {
-            return true;
+            sql_or_lit_hit = true;
         }
+    });
+    if sql_or_lit_hit {
+        return true;
     }
-    for lit in &node.string_literals {
+    graph.for_each_node_literal(node, |lit| {
+        if sql_or_lit_hit {
+            return;
+        }
         let lit_lower = lit.to_ascii_lowercase();
         if has_cjk_anchor(tokens, lit)
             || tokens
@@ -1388,18 +1424,17 @@ fn has_genuine_match_anchor(tokens: &SearchTokens, node: &SymbolNode) -> bool {
                 .iter()
                 .any(|w| w.len() >= 3 && lit_lower.contains(w))
         {
-            return true;
+            sql_or_lit_hit = true;
         }
-    }
-
-    false
+    });
+    sql_or_lit_hit
 }
 
 /// Cheap per-intent evidence for RRF. This deliberately uses lexical/text
 /// similarity only (no kind/graph weights) so multi-intent reranking cannot
 /// override the main scorer's domain priors. It runs only on symbols that
 /// already passed the main relevance gate.
-fn intent_evidence_for_node(tokens: &SearchTokens, node: &SymbolNode) -> f64 {
+fn intent_evidence_for_node(graph: &CodeGraph, tokens: &SearchTokens, node: &SymbolNode) -> f64 {
     let name_lex = calculate_lexical_similarity(tokens, &node.name);
     let name = if name_lex > 0.0 {
         calculate_text_similarity(tokens, &node.name)
@@ -1409,15 +1444,15 @@ fn intent_evidence_for_node(tokens: &SearchTokens, node: &SymbolNode) -> f64 {
     let mut doc = 0.0f64;
     let mut branch = 0.0f64;
     let mut inline = 0.0f64;
-    if let Some(d) = &node.docstring {
+    if let Some(d) = graph.node_docstring(node) {
         doc = doc.max(calculate_lexical_similarity(tokens, d));
     }
     for c in &node.inline_comments {
         inline = inline.max(calculate_lexical_similarity(tokens, c));
     }
-    for sc in &node.comments {
-        let sim = calculate_lexical_similarity(tokens, &sc.text);
-        match sc.scope {
+    graph.for_each_node_comment(node, |text, scope, _| {
+        let sim = calculate_lexical_similarity(tokens, text);
+        match scope {
             super::graph::CommentScope::BranchInline { .. } => branch = branch.max(sim),
             super::graph::CommentScope::Docstring | super::graph::CommentScope::MethodHeader => {
                 doc = doc.max(sim)
@@ -1426,17 +1461,17 @@ fn intent_evidence_for_node(tokens: &SearchTokens, node: &SymbolNode) -> f64 {
                 inline = inline.max(sim)
             }
         }
-    }
+    });
     let mut sql = 0.0f64;
-    for predicate in &node.sql_predicates {
-        sql = sql.max(calculate_lexical_similarity(tokens, &predicate.raw_clause));
-        for field in &predicate.target_fields {
+    graph.for_each_node_sql(node, |raw_clause, fields| {
+        sql = sql.max(calculate_lexical_similarity(tokens, raw_clause));
+        for field in fields {
             sql = sql.max(calculate_lexical_similarity(tokens, field));
         }
-    }
-    for lit in &node.string_literals {
+    });
+    graph.for_each_node_literal(node, |lit| {
         sql = sql.max(calculate_lexical_similarity(tokens, lit));
-    }
+    });
     (name * 0.20 + doc * 0.25 + branch * 0.30 + sql * 0.20 + inline * 0.05).min(100.0)
 }
 
@@ -1703,16 +1738,16 @@ fn score_workspace_symbols_multi(
                     let mut sql_sim = 0.0f64;
                     let scan_body = true;
                     if scan_body {
-                        if let Some(doc) = &node.docstring {
+                        if let Some(doc) = graph.node_docstring(node) {
                             doc_sim = doc_sim.max(calculate_lexical_similarity(tokens, doc));
                         }
                         for c in &node.inline_comments {
                             plain_inline_sim =
                                 plain_inline_sim.max(calculate_lexical_similarity(tokens, c));
                         }
-                        for sc in &node.comments {
-                            let sim = calculate_lexical_similarity(tokens, &sc.text);
-                            match sc.scope {
+                        graph.for_each_node_comment(node, |text, scope, _| {
+                            let sim = calculate_lexical_similarity(tokens, text);
+                            match scope {
                                 super::graph::CommentScope::BranchInline { .. } => {
                                     branch_comment_sim = branch_comment_sim.max(sim);
                                 }
@@ -1725,17 +1760,16 @@ fn score_workspace_symbols_multi(
                                     plain_inline_sim = plain_inline_sim.max(sim);
                                 }
                             }
-                        }
-                        for sql in &node.sql_predicates {
-                            sql_sim =
-                                sql_sim.max(calculate_lexical_similarity(tokens, &sql.raw_clause));
-                            for f in &sql.target_fields {
+                        });
+                        graph.for_each_node_sql(node, |raw_clause, fields| {
+                            sql_sim = sql_sim.max(calculate_lexical_similarity(tokens, raw_clause));
+                            for f in fields {
                                 sql_sim = sql_sim.max(calculate_lexical_similarity(tokens, f));
                             }
-                        }
-                        for lit in &node.string_literals {
+                        });
+                        graph.for_each_node_literal(node, |lit| {
                             sql_sim = sql_sim.max(calculate_lexical_similarity(tokens, lit));
-                        }
+                        });
                     }
 
                     let path_sim = path_sims.get(node.file.as_ref()).copied().unwrap_or(0.0);
@@ -1767,7 +1801,7 @@ fn score_workspace_symbols_multi(
 
                     let genuine = bm25_scores.contains_key(&node.id)
                         || has_strong_anchor
-                        || (scan_body && has_genuine_match_anchor(tokens, node));
+                        || (scan_body && has_genuine_match_anchor(graph, tokens, node));
                     let text_relevant = genuine || name_bonus >= 30.0 || text_match >= 12.0;
                     if !text_relevant {
                         return None;
@@ -1885,7 +1919,7 @@ fn score_workspace_symbols_multi(
                         let intent_evidence = if intents.len() > 1 {
                             intents
                                 .iter()
-                                .map(|intent| intent_evidence_for_node(intent, node))
+                                .map(|intent| intent_evidence_for_node(graph, intent, node))
                                 .collect()
                         } else {
                             Vec::new()

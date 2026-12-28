@@ -114,7 +114,7 @@ pub fn bm25_search_with_candidates(
                 return;
             }
         }
-        let score = bm25_symbol(node, avgdl, &query, &mut scratch);
+        let score = bm25_symbol(graph, node, avgdl, &query, &mut scratch);
         if score > 0.0 {
             hits.push(Bm25Hit {
                 node_id: node.id,
@@ -236,8 +236,9 @@ fn scan_field_terms(
     }
 }
 
-/// Zero-allocation Okapi BM25 scorer over a symbol's indexed fields.
+/// Zero-allocation Okapi BM25 scorer over a symbol's indexed fields (arena-aware).
 fn bm25_symbol(
+    graph: &CodeGraph,
     node: &SymbolNode,
     avgdl: f64,
     query: &Bm25Query<'_>,
@@ -254,36 +255,30 @@ fn bm25_symbol(
         &mut ascii_len,
         &mut cjk_phrases_len,
     );
-    if let Some(sig) = &node.signature {
+    if let Some(sig) = graph.node_signature(node) {
         scan_field_terms(sig, query, scratch, &mut ascii_len, &mut cjk_phrases_len);
     }
-    if let Some(doc) = &node.docstring {
+    if let Some(doc) = graph.node_docstring(node) {
         scan_field_terms(doc, query, scratch, &mut ascii_len, &mut cjk_phrases_len);
     }
     for c in &node.inline_comments {
         scan_field_terms(c, query, scratch, &mut ascii_len, &mut cjk_phrases_len);
     }
-    for sc in &node.comments {
-        scan_field_terms(
-            &sc.text,
-            query,
-            scratch,
-            &mut ascii_len,
-            &mut cjk_phrases_len,
-        );
-    }
-    for lit in &node.string_literals {
+    graph.for_each_node_comment(node, |text, _, _| {
+        scan_field_terms(text, query, scratch, &mut ascii_len, &mut cjk_phrases_len);
+    });
+    graph.for_each_node_literal(node, |lit| {
         scan_field_terms(lit, query, scratch, &mut ascii_len, &mut cjk_phrases_len);
-    }
-    for sql in &node.sql_predicates {
+    });
+    graph.for_each_node_sql(node, |raw_clause, _| {
         scan_field_terms(
-            &sql.raw_clause,
+            raw_clause,
             query,
             scratch,
             &mut ascii_len,
             &mut cjk_phrases_len,
         );
-    }
+    });
 
     let mut score = 0.0;
     let doc_len = ascii_len as f64;

@@ -52,6 +52,125 @@ pub fn collect_allocator(force: bool) {
     }
 }
 
+/// Best-effort Windows process heap compaction invoked strictly after major idle evictions
+/// (e.g. `ci_tier2_evict`). No-op on non-Windows targets.
+#[cfg(target_os = "windows")]
+pub fn compact_process_heap() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn compact_process_heap() {}
+
+/// Opt-in Windows Win32 heap walk gated strictly on `JEIKCODE_HEAP_WALK=1`
+/// (zero syscalls and zero overhead when unset).
+pub fn heap_walk_json() -> Option<serde_json::Value> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("JEIKCODE_HEAP_WALK").as_deref() == Ok("1")) {
+        return None;
+    }
+    heap_walk_impl()
+}
+
+#[cfg(target_os = "windows")]
+fn heap_walk_impl() -> Option<serde_json::Value> {
+    use std::mem::zeroed;
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY,
+    };
+    // Win32 `minwinbase.h` flags omitted by `windows-sys` 0.61.
+    const PROCESS_HEAP_REGION: u16 = 0x0001;
+    const PROCESS_HEAP_UNCOMMITTED_RANGE: u16 = 0x0002;
+    const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;
+
+    const MAX_ENTRIES_PER_HEAP: usize = 2_000_000;
+    let count = unsafe { GetProcessHeaps(0, std::ptr::null_mut()) };
+    if count == 0 {
+        return Some(
+            serde_json::json!({ "heaps": [], "total_busy_bytes": 0, "total_free_committed_bytes": 0 }),
+        );
+    }
+    let mut handles = vec![std::ptr::null_mut(); count as usize];
+    let actual = unsafe { GetProcessHeaps(count, handles.as_mut_ptr()) } as usize;
+    handles.truncate(actual.min(handles.len()));
+
+    let mut total_busy_bytes = 0u64;
+    let mut total_free_committed_bytes = 0u64;
+    let mut total_uncommitted_bytes = 0u64;
+    let mut heaps_json = Vec::with_capacity(handles.len());
+
+    for (idx, heap) in handles.into_iter().enumerate() {
+        if heap.is_null() {
+            continue;
+        }
+        let locked = unsafe { HeapLock(heap) } != 0;
+        if !locked {
+            heaps_json.push(serde_json::json!({ "index": idx, "lock_failed": true }));
+            continue;
+        }
+        let mut entry: PROCESS_HEAP_ENTRY = unsafe { zeroed() };
+        let mut busy_bytes = 0u64;
+        let mut busy_blocks = 0u64;
+        let mut free_committed_bytes = 0u64;
+        let mut free_blocks = 0u64;
+        let mut uncommitted_bytes = 0u64;
+        let mut truncated = false;
+        let mut steps = 0usize;
+        while unsafe { HeapWalk(heap, &mut entry) } != 0 {
+            steps += 1;
+            if steps > MAX_ENTRIES_PER_HEAP {
+                truncated = true;
+                break;
+            }
+            let size = entry.cbData as u64;
+            if (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY) != 0 {
+                busy_bytes = busy_bytes.saturating_add(size);
+                busy_blocks += 1;
+            } else if (entry.wFlags & PROCESS_HEAP_UNCOMMITTED_RANGE) != 0 {
+                uncommitted_bytes = uncommitted_bytes.saturating_add(size);
+            } else if (entry.wFlags & PROCESS_HEAP_REGION) == 0 {
+                free_committed_bytes = free_committed_bytes.saturating_add(size);
+                free_blocks += 1;
+            }
+        }
+        unsafe {
+            let _ = HeapUnlock(heap);
+        }
+        total_busy_bytes = total_busy_bytes.saturating_add(busy_bytes);
+        total_free_committed_bytes =
+            total_free_committed_bytes.saturating_add(free_committed_bytes);
+        total_uncommitted_bytes = total_uncommitted_bytes.saturating_add(uncommitted_bytes);
+        heaps_json.push(serde_json::json!({
+            "index": idx,
+            "busy_bytes": busy_bytes,
+            "busy_blocks": busy_blocks,
+            "free_committed_bytes": free_committed_bytes,
+            "free_blocks": free_blocks,
+            "uncommitted_bytes": uncommitted_bytes,
+            "truncated": truncated,
+        }));
+    }
+
+    Some(serde_json::json!({
+        "heap_count": heaps_json.len(),
+        "total_busy_bytes": total_busy_bytes,
+        "total_free_committed_bytes": total_free_committed_bytes,
+        "total_uncommitted_bytes": total_uncommitted_bytes,
+        "heaps": heaps_json,
+    }))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn heap_walk_impl() -> Option<serde_json::Value> {
+    None
+}
+
 /// Register a lightweight probe returning allocator current committed bytes.
 pub fn register_allocator_commit_probe(probe: AllocatorCommitProbe) {
     let _ = ALLOCATOR_COMMIT_PROBE.set(probe);
@@ -172,6 +291,16 @@ pub fn compute_memory_deltas(
 
 /// Sum estimated live bytes reported by `jeikcode_capabilities::codeintel::memory_stats_json()`.
 pub fn estimate_codeintel_live_bytes(ci: &serde_json::Value) -> u64 {
+    if let Some(pool_total) = ci
+        .pointer("/pool/total_approx_bytes")
+        .and_then(|v| v.as_u64())
+    {
+        let explore = ci
+            .pointer("/explore_caches/query_cache_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        return pool_total.saturating_add(explore);
+    }
     let Some(idx) = ci.get("index") else {
         return 0;
     };

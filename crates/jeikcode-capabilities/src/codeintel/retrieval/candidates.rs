@@ -20,7 +20,7 @@ use rayon::prelude::*;
 
 use super::super::bilingual_nlp::{compact_ident, is_cjk, split_identifier, SearchTokens};
 use super::super::graph::{CodeGraph, SymbolId};
-use super::stats::{symbol_ascii_terms, symbol_cjk_phrases};
+use super::stats::{graph_symbol_ascii_terms, graph_symbol_cjk_phrases};
 
 /// Cap unique terms stored per symbol. Names/docs come first in the text
 /// concatenation, so identifier terms are never crowded out by comment noise.
@@ -33,56 +33,133 @@ const MAX_CANDIDATES: usize = 5_000;
 /// Query-term fanout: at most this many postings lists are unioned/intersected.
 const MAX_QUERY_TERMS: usize = 12;
 
+/// Contiguous sorted postings table: 4 allocations total instead of one `Box<str>`
+/// plus one `Box<[u32]>` per term (~200k allocations on a 57k-symbol repo).
+#[derive(Debug)]
+struct FlatPostings {
+    key_arena: Box<str>,
+    key_offsets: Box<[u32]>,
+    post_offsets: Box<[u32]>,
+    postings: Box<[u32]>,
+}
+
+impl Default for FlatPostings {
+    fn default() -> Self {
+        Self {
+            key_arena: "".into(),
+            key_offsets: Box::new([0]),
+            post_offsets: Box::new([0]),
+            postings: Box::new([]),
+        }
+    }
+}
+
+impl FlatPostings {
+    fn from_map(map: HashMap<String, Vec<u32>>) -> Self {
+        if map.is_empty() {
+            return Self::default();
+        }
+        let mut pairs: Vec<(String, Vec<u32>)> = map.into_iter().collect();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let total_key_bytes: usize = pairs.iter().map(|(k, _)| k.len()).sum();
+        let total_postings: usize = pairs.iter().map(|(_, v)| v.len()).sum();
+        assert!(
+            total_key_bytes <= u32::MAX as usize && total_postings <= u32::MAX as usize,
+            "CandidateIndex arena exceeds u32 offset limit"
+        );
+        let mut key_arena = String::with_capacity(total_key_bytes);
+        let mut key_offsets = Vec::with_capacity(pairs.len() + 1);
+        let mut post_offsets = Vec::with_capacity(pairs.len() + 1);
+        let mut postings = Vec::with_capacity(total_postings);
+        key_offsets.push(0u32);
+        post_offsets.push(0u32);
+        for (k, v) in pairs {
+            key_arena.push_str(&k);
+            key_offsets.push(key_arena.len() as u32);
+            postings.extend(v);
+            post_offsets.push(postings.len() as u32);
+        }
+        Self {
+            key_arena: key_arena.into_boxed_str(),
+            key_offsets: key_offsets.into_boxed_slice(),
+            post_offsets: post_offsets.into_boxed_slice(),
+            postings: postings.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.key_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn key_at(&self, idx: usize) -> &str {
+        let start = self.key_offsets[idx] as usize;
+        let end = self.key_offsets[idx + 1] as usize;
+        &self.key_arena[start..end]
+    }
+
+    fn get(&self, term: &str) -> Option<&[u32]> {
+        let mut lo = 0usize;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.key_at(mid).cmp(term) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let p0 = self.post_offsets[mid] as usize;
+                    let p1 = self.post_offsets[mid + 1] as usize;
+                    return Some(&self.postings[p0..p1]);
+                }
+            }
+        }
+        None
+    }
+
+    fn key_bytes(&self) -> u64 {
+        self.key_arena.len() as u64
+    }
+
+    fn postings_count(&self) -> usize {
+        self.postings.len()
+    }
+
+    fn approx_bytes(&self) -> u64 {
+        (self.key_arena.len()
+            + (self.key_offsets.len() + self.post_offsets.len() + self.postings.len())
+                * std::mem::size_of::<u32>()) as u64
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CandidateIndex {
     /// 稠密符号表：倒排列表仅存 `u32` 下标而非 8 字节 `SymbolId`，直接把 posting 体积减半。
     symbols: Box<[SymbolId]>,
-    cjk_bigrams: HashMap<Box<str>, Box<[u32]>>,
-    ascii_terms: HashMap<Box<str>, Box<[u32]>>,
+    cjk_bigrams: FlatPostings,
+    ascii_terms: FlatPostings,
     total_symbols: usize,
 }
 
 impl CandidateIndex {
-    fn pack_postings(map: HashMap<String, Vec<u32>>) -> HashMap<Box<str>, Box<[u32]>> {
-        let mut out = HashMap::with_capacity(map.len());
-        for (k, v) in map {
-            out.insert(k.into_boxed_str(), v.into_boxed_slice());
-        }
-        out.shrink_to_fit();
-        out
+    fn pack_postings(map: HashMap<String, Vec<u32>>) -> FlatPostings {
+        FlatPostings::from_map(map)
     }
 
-    /// Release spare HashMap capacity after bulk postings construction.
-    /// (`Box<[u32]>` postings and `Box<str>` keys already carry zero spare capacity.)
-    pub fn shrink_to_fit(&mut self) {
-        self.cjk_bigrams.shrink_to_fit();
-        self.ascii_terms.shrink_to_fit();
-    }
+    /// Flat arena `Box` slices already carry zero spare capacity.
+    pub fn shrink_to_fit(&mut self) {}
 
     /// Non-blocking memory occupancy breakdown for `JEIKCODE_PERF_TRACE`.
     pub fn memory_stats_json(&self) -> serde_json::Value {
-        let mut cjk_postings = 0usize;
-        let mut cjk_key_bytes = 0u64;
-        for (k, v) in &self.cjk_bigrams {
-            cjk_key_bytes = cjk_key_bytes.saturating_add(k.len() as u64);
-            cjk_postings = cjk_postings.saturating_add(v.len());
-        }
-        let mut ascii_postings = 0usize;
-        let mut ascii_key_bytes = 0u64;
-        for (k, v) in &self.ascii_terms {
-            ascii_key_bytes = ascii_key_bytes.saturating_add(k.len() as u64);
-            ascii_postings = ascii_postings.saturating_add(v.len());
-        }
+        let cjk_postings = self.cjk_bigrams.postings_count();
+        let cjk_key_bytes = self.cjk_bigrams.key_bytes();
+        let ascii_postings = self.ascii_terms.postings_count();
+        let ascii_key_bytes = self.ascii_terms.key_bytes();
         let symbols_bytes = (self.symbols.len() * std::mem::size_of::<SymbolId>()) as u64;
         let posting_bytes = (cjk_postings + ascii_postings) as u64 * 4;
         let approx_bytes = symbols_bytes
-            .saturating_add(cjk_key_bytes)
-            .saturating_add(ascii_key_bytes)
-            .saturating_add(posting_bytes)
-            // Box<str>(16) + Box<[u32]>(16) + hashbrown control/padding ≈ 40B/slot
-            .saturating_add(
-                (self.cjk_bigrams.capacity() + self.ascii_terms.capacity()) as u64 * 40,
-            );
+            .saturating_add(self.cjk_bigrams.approx_bytes())
+            .saturating_add(self.ascii_terms.approx_bytes());
         serde_json::json!({
             "total_symbols": self.total_symbols,
             "symbols_bytes": symbols_bytes,
@@ -94,19 +171,21 @@ impl CandidateIndex {
             "ascii_key_bytes": ascii_key_bytes,
             "posting_bytes": posting_bytes,
             "approx_bytes": approx_bytes,
+            "arena_flat": true,
         })
     }
 
     /// 单符号倒排词条插入辅助函数，供顺序构建与分片并行构建复用。
     fn insert_symbol_postings(
         idx: u32,
+        graph: &CodeGraph,
         node: &super::super::graph::SymbolNode,
         ascii_terms: &mut HashMap<String, Vec<u32>>,
         cjk_bigrams: &mut HashMap<String, Vec<u32>>,
     ) {
         let mut seen: HashSet<String> = HashSet::new();
 
-        for term in symbol_ascii_terms(node)
+        for term in graph_symbol_ascii_terms(graph, node)
             .into_iter()
             .take(MAX_TERMS_PER_SYMBOL)
         {
@@ -128,7 +207,7 @@ impl CandidateIndex {
         }
 
         let mut cjk_seen: HashSet<String> = HashSet::new();
-        for phrase in symbol_cjk_phrases(node) {
+        for phrase in graph_symbol_cjk_phrases(graph, node) {
             let chars = phrase.chars().count();
             if chars == 2 && cjk_seen.insert(phrase.clone()) {
                 cjk_bigrams.entry(phrase).or_default().push(idx);
@@ -151,7 +230,7 @@ impl CandidateIndex {
             for (&id, node) in &graph.nodes {
                 let idx = symbols.len() as u32;
                 symbols.push(id);
-                Self::insert_symbol_postings(idx, node, &mut ascii_terms, &mut cjk_bigrams);
+                Self::insert_symbol_postings(idx, graph, node, &mut ascii_terms, &mut cjk_bigrams);
             }
             return Self {
                 symbols: symbols.into_boxed_slice(),
@@ -178,6 +257,7 @@ impl CandidateIndex {
                 for (offset, &(_, node)) in chunk.iter().enumerate() {
                     Self::insert_symbol_postings(
                         (base + offset) as u32,
+                        graph,
                         node,
                         &mut local_ascii,
                         &mut local_cjk,
@@ -292,7 +372,7 @@ impl CandidateIndex {
         // Hard dictionary terms carry weight 2: an exact business-language
         // bridge (e.g. 部门前置喜报 -> depqzxibao) is by itself a strong seed,
         // while a shared CJK suffix is only weight 1.
-        let mut seeds: Vec<(usize, u32, &str, &Box<[u32]>)> = Vec::new();
+        let mut seeds: Vec<(usize, u32, &str, &[u32])> = Vec::new();
         for term in cjk_terms.iter() {
             if let Some(ids) = self.cjk_bigrams.get(term.as_str()) {
                 seeds.push((ids.len(), 1, term.as_str(), ids));
@@ -431,5 +511,18 @@ mod tests {
         let tokens = parse_bilingual_query_with_thesaurus("PhoenixInvoice", &dt);
         let candidates = index.candidates(&graph, &tokens, None).unwrap_or_default();
         assert!(candidates.contains(&9999), "{candidates:?}");
+    }
+
+    #[test]
+    fn flat_postings_exact_lookup_parity() {
+        let mut map = HashMap::new();
+        map.insert("sqlite".to_string(), vec![1, 5, 9]);
+        map.insert("分片".to_string(), vec![2, 4]);
+        map.insert("alpha".to_string(), vec![7]);
+        let flat = FlatPostings::from_map(map);
+        assert_eq!(flat.get("alpha"), Some(&[7][..]));
+        assert_eq!(flat.get("sqlite"), Some(&[1, 5, 9][..]));
+        assert_eq!(flat.get("分片"), Some(&[2, 4][..]));
+        assert_eq!(flat.get("missing"), None);
     }
 }

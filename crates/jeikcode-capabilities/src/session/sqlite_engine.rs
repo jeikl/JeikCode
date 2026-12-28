@@ -36,12 +36,9 @@ const GIB: u64 = 1024 * MIB;
 const LOW_RAM_SHARD_THRESHOLD: u64 = 512 * MIB;
 const MID_RAM_SHARD_THRESHOLD: u64 = 3 * GIB;
 const MMAP_MIN_RAM_THRESHOLD: u64 = 1536 * MIB;
-const CGROUP_UNLIMITED_SENTINEL: u64 = 1u64 << 50;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 512;
 const DEFAULT_READ_POOL_SIZE: usize = 2;
-
-static EFFECTIVE_MEMORY_BYTES: OnceLock<Option<u64>> = OnceLock::new();
 
 static SHARED_ENGINES: OnceLock<Mutex<HashMap<PathBuf, Arc<ShardedSqliteEngine>>>> =
     OnceLock::new();
@@ -246,78 +243,6 @@ pub fn parse_requested_shard_count() -> Option<usize> {
     ALLOWED_SHARD_COUNTS.contains(&n).then_some(n)
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn parse_meminfo_total_bytes(contents: &str) -> Option<u64> {
-    for line in contents.lines() {
-        let Some(rest) = line.strip_prefix("MemTotal:") else {
-            continue;
-        };
-        let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-        return (kb > 0).then(|| kb.saturating_mul(1024));
-    }
-    None
-}
-
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn parse_cgroup_limit_bytes(contents: &str) -> Option<u64> {
-    let trimmed = contents.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
-        return None;
-    }
-    let val = trimmed.parse::<u64>().ok()?;
-    (val > 0 && val < CGROUP_UNLIMITED_SENTINEL).then_some(val)
-}
-
-fn probe_effective_memory_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut limit = fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| parse_meminfo_total_bytes(&s));
-        for path in [
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ] {
-            if let Some(cg) = fs::read_to_string(path)
-                .ok()
-                .and_then(|s| parse_cgroup_limit_bytes(&s))
-            {
-                limit = Some(limit.map_or(cg, |cur| cur.min(cg)));
-            }
-        }
-        limit
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if pages > 0 && page_size > 0 {
-            Some((pages as u64).saturating_mul(page_size as u64))
-        } else {
-            None
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
-            Some(status.ullTotalPhys)
-        } else {
-            None
-        }
-    }
-    #[cfg(not(any(unix, target_os = "windows")))]
-    {
-        None
-    }
-}
-
-fn detect_effective_memory_bytes() -> Option<u64> {
-    *EFFECTIVE_MEMORY_BYTES.get_or_init(probe_effective_memory_bytes)
-}
-
 fn recommended_shard_count_for(total_bytes: Option<u64>) -> usize {
     match total_bytes {
         Some(bytes) if bytes < LOW_RAM_SHARD_THRESHOLD => 1,
@@ -329,7 +254,7 @@ fn recommended_shard_count_for(total_bytes: Option<u64>) -> usize {
 /// Auto-select initial shard count (`1 | 4 | 8`) from effective host/container memory:
 /// `< 512 MiB` -> `1`, `512 MiB..=3 GiB` -> `4`, `> 3 GiB` (or unknown) -> `8`.
 pub fn recommended_shard_count() -> usize {
-    recommended_shard_count_for(detect_effective_memory_bytes())
+    recommended_shard_count_for(crate::sys_mem::detect_effective_memory_bytes())
 }
 
 /// Deterministic FNV-1a 64-bit hash mapping `session_id` to a fixed shard index.
@@ -444,7 +369,10 @@ fn mmap_pragma_sql_for(is_windows: bool, total_bytes: Option<u64>) -> &'static s
 }
 
 fn mmap_pragma_sql() -> &'static str {
-    mmap_pragma_sql_for(cfg!(windows), detect_effective_memory_bytes())
+    mmap_pragma_sql_for(
+        cfg!(windows),
+        crate::sys_mem::detect_effective_memory_bytes(),
+    )
 }
 
 fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::Result<()> {
@@ -2190,9 +2118,9 @@ mod tests {
     #[test]
     fn memory_adaptive_shard_and_mmap_thresholds() {
         use super::{
-            mmap_pragma_sql_for, parse_cgroup_limit_bytes, parse_meminfo_total_bytes,
-            recommended_shard_count_for, DEFAULT_SHARD_COUNT, GIB, MIB,
+            mmap_pragma_sql_for, recommended_shard_count_for, DEFAULT_SHARD_COUNT, GIB, MIB,
         };
+        use crate::sys_mem::{parse_cgroup_limit_bytes, parse_meminfo_total_bytes};
         assert_eq!(recommended_shard_count_for(None), DEFAULT_SHARD_COUNT);
         assert_eq!(recommended_shard_count_for(Some(256 * MIB)), 1);
         assert_eq!(recommended_shard_count_for(Some(512 * MIB - 1)), 1);

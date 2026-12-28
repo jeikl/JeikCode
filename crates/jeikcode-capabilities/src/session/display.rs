@@ -1161,6 +1161,7 @@ impl LifecycleHooks for DisplayHook {
         let mgr = Arc::clone(&self.mgr);
         let session_id = self.session_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
             if let Err(error) = mgr.upsert_display_notice_record(&session_id, record) {
                 tracing::warn!(
                     target: "jeikcode_capabilities::session::display",
@@ -1170,6 +1171,15 @@ impl LifecycleHooks for DisplayHook {
                     "post_compaction display notice failed"
                 );
                 eprintln!("[DisplayHook] post_compaction notice failed: {error}");
+            } else {
+                tracing::info!(
+                    target: "jeikcode_capabilities::session::display",
+                    session_id = %session_id,
+                    turn_id,
+                    lifecycle = "post_compaction_notice_done",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "post_compaction display notice settled"
+                );
             }
         })
         .await;
@@ -2161,13 +2171,20 @@ impl SessionManager {
                 }
             }
 
+            let upsert_started = std::time::Instant::now();
+            let last_display_anchor = notice
+                .anchor_message_id
+                .as_deref()
+                .and_then(|_| self.read_last_non_diagnostic_anchor_id(id));
             let can_fast_append = notice.anchor_message_id.as_deref().is_none_or(|anchor| {
-                self.read_last_non_diagnostic_anchor_id(id).as_deref() == Some(anchor)
+                last_display_anchor.as_deref() == Some(anchor)
             });
             if !can_fast_append {
                 crate::session::perf_trace::record_op("read_display_caller:notice_insert", Some(id), 0, 0.0);
                 // Rewrite path never needs inline base64 image payloads hydrated.
+                let read_started = std::time::Instant::now();
                 if let Some((_, mut records)) = self.read_display_raw(id)? {
+                    let read_ms = read_started.elapsed().as_millis() as u64;
                     // 按 anchor_message_id 找到因果插槽，保持历史顺序与直播一致。
                     if let Some(pos) = records.iter().rposition(|row| {
                         row.event_id.as_deref() == Some(&event_key)
@@ -2176,18 +2193,51 @@ impl SessionManager {
                         return Ok(Some(records[pos].clone()));
                     }
                     let insert_at = Self::notice_insertion_index(&records, &notice);
-                    records.insert(insert_at, notice);
-                    let inserted_out = records[insert_at].clone();
-                    self.rewrite_display_rows_with_slices_unlocked(
-                        id,
-                        &records,
-                        meta.last_turn_id,
-                        &meta.completed_turns,
-                        meta.backfilled,
-                        &meta.flushed_slice_keys,
-                        Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
-                    )?;
-                    return Ok(Some(inserted_out));
+                    let total_records = records.len();
+                    if insert_at < total_records {
+                        records.insert(insert_at, notice);
+                        let inserted_out = records[insert_at].clone();
+                        let rewrite_started = std::time::Instant::now();
+                        self.rewrite_display_rows_with_slices_unlocked(
+                            id,
+                            &records,
+                            meta.last_turn_id,
+                            &meta.completed_turns,
+                            meta.backfilled,
+                            &meta.flushed_slice_keys,
+                            Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
+                        )?;
+                        let rewrite_ms = rewrite_started.elapsed().as_millis() as u64;
+                        tracing::info!(
+                            target: "jeikcode_capabilities::session::display",
+                            session_id = id,
+                            event_id = %event_key,
+                            lifecycle = "notice_insert_rewrote",
+                            fast_append_hit = false,
+                            notice_anchor = inserted_out.anchor_message_id.as_deref().unwrap_or(""),
+                            last_display_anchor = last_display_anchor.as_deref().unwrap_or(""),
+                            insert_at,
+                            total_records,
+                            read_ms,
+                            rewrite_ms,
+                            upsert_ms = upsert_started.elapsed().as_millis() as u64,
+                            "display notice missed fast append and rewrote display log"
+                        );
+                        return Ok(Some(inserted_out));
+                    }
+                    // 未在既有记录中找到因果锚点时直接回退到末尾追加，避免整表重写数十 MB。
+                    tracing::info!(
+                        target: "jeikcode_capabilities::session::display",
+                        session_id = id,
+                        event_id = %event_key,
+                        lifecycle = "notice_insert_tail_fallback",
+                        fast_append_hit = false,
+                        notice_anchor = notice.anchor_message_id.as_deref().unwrap_or(""),
+                        last_display_anchor = last_display_anchor.as_deref().unwrap_or(""),
+                        total_records,
+                        read_ms,
+                        "display notice anchor missing; falling back to fast tail append"
+                    );
                 }
             }
 

@@ -10713,10 +10713,21 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
         .unwrap_or(0);
     let mut snap = jeikcode_capabilities::session::perf_trace::snapshot_json();
     let daemon_caches = if let Some(r) = refs {
-        let bash_runtimes = r.session_bash_runtimes.try_lock().ok().map(|g| g.len());
+        let bash_runtimes =
+            kernel_runtime::session_bash_runtime_stats_json(&r.session_bash_runtimes);
+        let reg_stats = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+            .memory_stats();
         let (mcp_project_slots, mcp_has_global) = r.mcp_pool.slot_count_try();
         serde_json::json!({
             "active_chats": active_chats_memory_stats(&r.active_chats),
+            "runtime_registry": {
+                "live_entries": reg_stats.live_entries,
+                "with_handle_count": reg_stats.with_handle_count,
+                "snapshot_count": reg_stats.snapshot_count,
+                "snapshot_messages_total": reg_stats.snapshot_messages_total,
+                "snapshot_approx_bytes": reg_stats.snapshot_approx_bytes,
+                "journal_events_total": reg_stats.journal_events_total,
+            },
             "session_bash_runtimes": bash_runtimes,
             "mcp_project_slots": mcp_project_slots,
             "mcp_has_global": mcp_has_global,
@@ -10725,7 +10736,17 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
             "models_dev_catalog": jeikcode_capabilities::provider::models_dev_cache_stats_json(),
         })
     } else {
+        let reg_stats = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+            .memory_stats();
         serde_json::json!({
+            "runtime_registry": {
+                "live_entries": reg_stats.live_entries,
+                "with_handle_count": reg_stats.with_handle_count,
+                "snapshot_count": reg_stats.snapshot_count,
+                "snapshot_messages_total": reg_stats.snapshot_messages_total,
+                "snapshot_approx_bytes": reg_stats.snapshot_approx_bytes,
+                "journal_events_total": reg_stats.journal_events_total,
+            },
             "git": api_git::cache_stats_json(),
             "upstream_models": api_provider::cache_stats_json(),
             "models_dev_catalog": jeikcode_capabilities::provider::models_dev_cache_stats_json(),
@@ -10735,6 +10756,7 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
     let os_stats = perf_os::os_memory_and_threads_json();
     let allocator_stats = perf_os::allocator_stats_json();
     let alloc_profile = perf_os::alloc_profile_json();
+    let heap_walk = perf_os::heap_walk_json();
     let ci_stats = jeikcode_capabilities::codeintel::memory_stats_json();
     let rss_bytes = process_stats
         .get("rss_bytes")
@@ -10766,7 +10788,7 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
         display_cache_bytes,
         ci_bytes,
     );
-    let memory = serde_json::json!({
+    let mut memory = serde_json::json!({
         "process": process_stats,
         "os": os_stats,
         "allocator": allocator_stats,
@@ -10778,6 +10800,9 @@ fn build_perf_trace_snapshot(refs: Option<&PerfRuntimeRefs>) -> serde_json::Valu
         "codeintel": ci_stats,
         "daemon_caches": daemon_caches,
     });
+    if let (Some(obj), Some(hw)) = (memory.as_object_mut(), heap_walk) {
+        obj.insert("heap_walk".into(), hw);
+    }
     if let Some(obj) = snap.as_object_mut() {
         obj.insert(
             "display_cache_bytes".into(),
@@ -13953,7 +13978,7 @@ fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCach
     &display_log_cache_shards()[display_cache_shard_idx(id)]
 }
 
-const DISPLAY_CACHE_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const DISPLAY_CACHE_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 fn sweep_idle_display_cache() -> usize {
     let mut evicted = 0usize;
@@ -22973,6 +22998,15 @@ impl ChatRuntimeProjector {
                     permission_session_id,
                     crate::COMPACTION_OWNER_TURN,
                     true,
+                );
+                tracing::info!(
+                    session_id = %permission_session_id,
+                    epoch = outcome.epoch,
+                    fold_reason = ?outcome.fold_reason,
+                    tokens_after = outcome.estimated_tokens_after,
+                    lifecycle = "compaction_projected",
+                    path = "chat_turn",
+                    "projected ContextCompacted and SessionStatus after CompactionFinished"
                 );
                 vec![
                     ChatEvent::ContextCompacted {
@@ -35036,6 +35070,15 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                 );
                 if ci_tier2 {
                     jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier2_evict");
+                    perf_os::compact_process_heap();
+                }
+                let bash_evicted = kernel_runtime::sweep_idle_session_bash_runtimes(
+                    std::time::Duration::from_secs(10 * 60),
+                );
+                if bash_evicted > 0 {
+                    jeikcode_capabilities::session::perf_trace::record_phase_mem(
+                        "bash_runtime_evict",
+                    );
                 }
                 let mut sqlite_trimmed = false;
                 if idle_no_active {

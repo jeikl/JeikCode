@@ -75,62 +75,236 @@ pub fn register_codeintel_tools(reg: &mut ToolRegistry) {
     register_codeintel_tools_with_mode(reg, &mode);
 }
 
-/// Process-wide shared code index.
+/// Process-wide bounded multi-slot code index pool keyed by canonical workspace root.
 ///
-/// Every session/runtime that registers codeintel tools reuses this ONE
-/// instance, so N concurrent sessions (daemon /chat, /live, CLI, subagents)
-/// share a single in-memory graph + sidecar caches (`dirindex` / `idf_stats` /
-/// `concept_vectors`) instead of N copies — the key optimization for the
-/// 30-40 concurrent read-heavy session scenario. `CodeIndex` is already
-/// thread-safe (Mutex + single-flight + background refresh guarded by an
-/// AtomicBool), so sharing is safe. A session operating on a different
-/// project root will swap the index via the normal per-root get path.
-static SHARED_CODE_INDEX: std::sync::OnceLock<Arc<CodeIndex>> = std::sync::OnceLock::new();
+/// Each active workspace gets its own `Arc<CodeIndex>`, lock, and 5-minute idle timer so
+/// alternating between backend/frontend or helper repos never thrashes a single slot,
+/// while memory-adaptive `(max_slots, budget_approx_bytes)` (calibrated to ~2.4x OS
+/// `Private`) plus a guaranteed floor of 1 slot caps total RAM and prevents mega-ERPs
+/// from self-evicting.
+static SHARED_CODE_INDEXES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<CodeIndex>>>,
+> = std::sync::OnceLock::new();
 
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+fn pool_limits_for(effective_mem_bytes: Option<u64>) -> (usize, u64) {
+    match effective_mem_bytes {
+        Some(b) if b < 1536 * MIB => (1, 0),
+        Some(b) if b < 4 * GIB => (2, 65 * MIB),
+        Some(b) if b <= 12 * GIB => (2, 100 * MIB),
+        Some(_) | None => (3, 145 * MIB),
+    }
+}
+
+fn code_index_pool_limits() -> (usize, u64) {
+    pool_limits_for(crate::sys_mem::detect_effective_memory_bytes())
+}
+
+fn code_index_pool() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<CodeIndex>>>
+{
+    SHARED_CODE_INDEXES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Return (or lazily create) the dedicated `CodeIndex` slot for `root`.
+pub fn shared_code_index_for(root: &Path) -> Arc<CodeIndex> {
+    let key = canonical(root);
+    let idx = {
+        let mut map = code_index_pool().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(CodeIndex::new());
+        created.start_background_refresh();
+        map.insert(key.clone(), Arc::clone(&created));
+        created
+    };
+    evict_code_index_pool_overflow(Some(&key));
+    idx
+}
+
+/// Compatibility helper returning the most-recently-accessed pool slot (or creating one).
 pub fn shared_code_index() -> Arc<CodeIndex> {
-    SHARED_CODE_INDEX
-        .get_or_init(|| {
-            let idx = Arc::new(CodeIndex::new());
-            idx.start_background_refresh();
-            idx
-        })
-        .clone()
+    let mut map = code_index_pool().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, best)) = map.iter().max_by_key(|(_, idx)| idx.last_access_instant()) {
+        return Arc::clone(best);
+    }
+    let created = Arc::new(CodeIndex::new());
+    created.start_background_refresh();
+    map.insert(PathBuf::new(), Arc::clone(&created));
+    created
 }
 
-/// Return the shared code index only if already initialized (never spawns refresh thread).
+/// Return an already-initialized slot without creating one (never allocates on idle paths).
 pub fn peek_shared_code_index() -> Option<Arc<CodeIndex>> {
-    SHARED_CODE_INDEX.get().cloned()
+    let map = SHARED_CODE_INDEXES.get()?.try_lock().ok()?;
+    map.values()
+        .max_by_key(|idx| idx.approx_resident_bytes())
+        .cloned()
 }
 
-/// Run two-tier idle eviction on the shared code index without initializing it.
+/// Evict least-recently-used idle slots until both `slot_count <= max_slots` and
+/// `total_approx_bytes <= budget_approx_bytes`, always keeping at least 1 slot.
+pub(crate) fn evict_code_index_pool_overflow(keep_root: Option<&Path>) {
+    let Some(cell) = SHARED_CODE_INDEXES.get() else {
+        return;
+    };
+    let (max_slots, budget_bytes) = code_index_pool_limits();
+    let keep_key = keep_root.map(canonical);
+    let evicted_roots: Vec<PathBuf> = {
+        let Ok(mut map) = cell.try_lock() else {
+            return;
+        };
+        if map.len() <= 1 {
+            return;
+        }
+        let mut total_bytes: u64 = map.values().map(|i| i.approx_resident_bytes()).sum();
+        let mut evicted = Vec::new();
+        while map.len() > 1
+            && (map.len() > max_slots || (budget_bytes > 0 && total_bytes > budget_bytes))
+        {
+            let victim = map
+                .iter()
+                .filter(|(root, idx)| {
+                    keep_key.as_deref() != Some(root.as_path())
+                        && Arc::strong_count(idx) == 1
+                        && !idx.is_building_any()
+                })
+                .min_by_key(|(_, idx)| idx.last_access_instant())
+                .map(|(root, idx)| (root.clone(), idx.approx_resident_bytes()));
+            let Some((victim_root, victim_bytes)) = victim else {
+                break;
+            };
+            if map.remove(&victim_root).is_some() {
+                total_bytes = total_bytes.saturating_sub(victim_bytes);
+                evicted.push(victim_root);
+            } else {
+                break;
+            }
+        }
+        evicted
+    };
+    for root in evicted_roots {
+        explore::clear_query_cache_for_root(&root);
+    }
+}
+
+/// Run per-slot two-tier idle eviction across all pool slots without initializing any.
 pub fn sweep_idle_code_index(
     derived_ttl: std::time::Duration,
     graph_ttl: std::time::Duration,
 ) -> (bool, bool) {
-    match peek_shared_code_index() {
-        Some(idx) => idx.evict_idle_tiers(derived_ttl, graph_ttl),
-        None => (false, false),
+    let Some(cell) = SHARED_CODE_INDEXES.get() else {
+        return (false, false);
+    };
+    let mut any_tier1 = false;
+    let mut any_tier2 = false;
+    let mut drop_roots = Vec::new();
+    let snapshot: Vec<(PathBuf, Arc<CodeIndex>)> = {
+        let Ok(map) = cell.try_lock() else {
+            return (false, false);
+        };
+        map.iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
+    };
+    for (root, idx) in snapshot {
+        let (t1, t2) = idx.evict_idle_tiers(derived_ttl, graph_ttl);
+        any_tier1 |= t1;
+        if t2 {
+            any_tier2 = true;
+            drop_roots.push(root);
+        }
     }
+    let mut removed_roots = Vec::new();
+    if !drop_roots.is_empty() {
+        if let Ok(mut map) = cell.try_lock() {
+            for root in drop_roots {
+                if let Some(idx) = map.get(&root) {
+                    if Arc::strong_count(idx) == 1 && !idx.is_building_any() {
+                        map.remove(&root);
+                        removed_roots.push(root);
+                    }
+                }
+            }
+            map.shrink_to_fit();
+        }
+    }
+    for root in removed_roots {
+        explore::clear_query_cache_for_root(&root);
+    }
+    (any_tier1, any_tier2)
 }
 
 /// Non-blocking snapshot of code-intelligence memory occupancy for `JEIKCODE_PERF_TRACE`.
 pub fn memory_stats_json() -> serde_json::Value {
-    let index = peek_shared_code_index()
-        .map(|idx| idx.memory_stats_json())
-        .unwrap_or_else(|| serde_json::json!({ "initialized": false }));
+    let (max_slots, budget_bytes) = code_index_pool_limits();
+    let mut slots_json = Vec::new();
+    let mut total_approx_bytes = 0u64;
+    let mut primary_index = serde_json::json!({ "initialized": false });
+    let mut primary_bytes = 0u64;
+
+    if let Some(cell) = SHARED_CODE_INDEXES.get() {
+        if let Ok(map) = cell.try_lock() {
+            for (root, idx) in map.iter() {
+                let approx = idx.approx_resident_bytes();
+                total_approx_bytes = total_approx_bytes.saturating_add(approx);
+                let idle_secs = idx
+                    .last_access_instant()
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                let root_name = root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                slots_json.push(serde_json::json!({
+                    "root_name": root_name,
+                    "approx_bytes": approx,
+                    "idle_secs": idle_secs,
+                    "building": idx.is_building_any(),
+                }));
+                if approx >= primary_bytes {
+                    primary_bytes = approx;
+                    primary_index = idx.memory_stats_json();
+                }
+            }
+        }
+    }
     serde_json::json!({
-        "index": index,
+        "index": primary_index,
+        "pool": {
+            "slot_count": slots_json.len(),
+            "max_slots": max_slots,
+            "budget_approx_bytes": budget_bytes,
+            "total_approx_bytes": total_approx_bytes,
+            "slots": slots_json,
+        },
         "shared_dbs": index_db::shared_dbs_stats(),
         "explore_caches": explore::explore_cache_stats(),
     })
 }
 
-/// Notify the global shared code index that a file was modified/created/deleted.
+/// Notify the owning workspace slot that a file was modified/created/deleted.
 /// Pure lazy mode: never initializes `CodeIndex`, never parses ASTs, never clones
-/// the graph, and never wakes a slept index. If already initialized, only clears
-/// the short warm full-restat cooldown so the next `code_explore` sees the edit.
-pub fn notify_code_index_file_changed(_path: &Path, _content: Option<&str>) {
-    if let Some(index) = peek_shared_code_index() {
+/// the graph, and never wakes a slept index. Uses longest-prefix matching so nested
+/// subrepos only invalidate their own slot.
+pub fn notify_code_index_file_changed(path: &Path, _content: Option<&str>) {
+    let Some(cell) = SHARED_CODE_INDEXES.get() else {
+        return;
+    };
+    let Ok(map) = cell.try_lock() else {
+        return;
+    };
+    let norm_path = canonical(path);
+    let target = map
+        .iter()
+        .filter(|(root, _)| !root.as_os_str().is_empty() && norm_path.starts_with(root))
+        .max_by_key(|(root, _)| root.as_os_str().len())
+        .map(|(_, idx)| Arc::clone(idx));
+    drop(map);
+    if let Some(index) = target {
         index.invalidate_warm_restat();
     }
 }
@@ -153,7 +327,7 @@ pub fn prewarm_code_index(root: &Path) {
     if !has_nonempty_codegraph(&root_buf) {
         return;
     }
-    let index = shared_code_index();
+    let index = shared_code_index_for(&root_buf);
     std::thread::Builder::new()
         .name("codeintel-prewarm".to_string())
         .spawn(move || {
@@ -162,14 +336,14 @@ pub fn prewarm_code_index(root: &Path) {
             let _ = index.get_dirindex(&root_buf);
             // Large graphs: build the postings index off the first query's hot path.
             let _ = index.get_candidate_index(&root_buf);
+            evict_code_index_pool_overflow(Some(&root_buf));
         })
         .ok();
 }
 
 /// Register `code_explore`. Mode is ignored (fine-grained tools retired).
 pub fn register_codeintel_tools_with_mode(reg: &mut ToolRegistry, _mode: &CodeIntelMode) {
-    let index = shared_code_index();
-    reg.register(Arc::new(CodeExploreTool::new(index)));
+    reg.register(Arc::new(CodeExploreTool::new_shared()));
 }
 
 /// Canonicalize a path (resolve symlinks / `.`/`..`), falling back to the original on
@@ -391,5 +565,15 @@ mod tests {
         assert!(g.contains("jeikcode init --force"), "{g}");
         assert!(g.contains("单一项目"), "{g}");
         assert!(g.contains("前后端"), "{g}");
+    }
+
+    #[test]
+    fn code_index_pool_limits_scale_with_memory() {
+        assert_eq!(pool_limits_for(Some(512 * MIB)), (1, 0));
+        assert_eq!(pool_limits_for(Some(1536 * MIB - 1)), (1, 0));
+        assert_eq!(pool_limits_for(Some(2 * GIB)), (2, 65 * MIB));
+        assert_eq!(pool_limits_for(Some(8 * GIB)), (2, 100 * MIB));
+        assert_eq!(pool_limits_for(Some(32 * GIB)), (3, 145 * MIB));
+        assert_eq!(pool_limits_for(None), (3, 145 * MIB));
     }
 }
