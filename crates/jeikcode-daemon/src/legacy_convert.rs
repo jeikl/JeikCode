@@ -1095,17 +1095,64 @@ pub(crate) fn repair_catalog_names_for_display_in_root(
     sessions_root: &std::path::Path,
     entries: &mut [jeikcode_capabilities::session::CatalogEntry],
 ) {
+    type NameRepairKey = (std::path::PathBuf, String);
+    type NameRepairVal = (i64, usize, String);
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<NameRepairKey, NameRepairVal>>,
+    > = std::sync::OnceLock::new();
+    const MAX_MEMO_ENTRIES: usize = 2048;
+
+    let memo = MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     for entry in entries {
         if !SessionMeta::name_needs_fallback(&entry.name, &entry.id) {
             continue;
         }
+        // 占位名会话若上次已按相同的 (updated_at_ms, message_count) 校验过，
+        // 直接复用结果，避免每次 GET /projects/:hash/sessions (含 304 轮询)
+        // 都重读完整会话快照造成 +8~14MB 内存抖动和百毫秒延迟。
+        let can_cache = entry.updated_at_ms > 0;
+        let key = (sessions_root.to_path_buf(), entry.id.clone());
+        if can_cache {
+            if let Ok(guard) = memo.lock() {
+                if let Some((ts, cnt, cached_name)) = guard.get(&key) {
+                    if *ts == entry.updated_at_ms && *cnt == entry.message_count {
+                        entry.name = cached_name.clone();
+                        continue;
+                    }
+                }
+            }
+        }
         match load_catalog_session_view_in_root(sessions_root, entry) {
-            Ok(view) => entry.name = view.meta.name,
-            Err(error) => tracing::warn!(
-                session_id = %entry.id,
-                error = %error,
-                "session placeholder name repair failed; keeping catalog entry"
-            ),
+            Ok(view) => {
+                let resolved = view.meta.name;
+                entry.name = resolved.clone();
+                if can_cache {
+                    if let Ok(mut guard) = memo.lock() {
+                        if guard.len() >= MAX_MEMO_ENTRIES && !guard.contains_key(&key) {
+                            guard.clear();
+                        }
+                        guard.insert(key, (entry.updated_at_ms, entry.message_count, resolved));
+                    }
+                }
+            }
+            Err(error) => {
+                if can_cache {
+                    if let Ok(mut guard) = memo.lock() {
+                        if guard.len() >= MAX_MEMO_ENTRIES && !guard.contains_key(&key) {
+                            guard.clear();
+                        }
+                        guard.insert(
+                            key,
+                            (entry.updated_at_ms, entry.message_count, entry.name.clone()),
+                        );
+                    }
+                }
+                tracing::warn!(
+                    session_id = %entry.id,
+                    error = %error,
+                    "session placeholder name repair failed; keeping catalog entry"
+                );
+            }
         }
     }
 }

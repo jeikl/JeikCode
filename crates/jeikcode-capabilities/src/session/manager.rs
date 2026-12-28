@@ -5417,6 +5417,51 @@ impl SessionManager {
         atomic_write(path, bytes)
     }
 
+    /// Splice only the tail of a chunked SQLite `display_log` and delta-index changed timeline rows.
+    /// Returns `Ok(false)` when not in chunked SQLite mode so the caller falls back to full rewrite.
+    #[cfg(feature = "codeintel")]
+    pub(crate) fn splice_display_log_tail_with_timeline_rows(
+        &self,
+        path: &Path,
+        splice_offset: u64,
+        tail_bytes: &[u8],
+        limit: usize,
+        timeline_rows: Vec<super::sqlite_repo::TimelineIndexRow>,
+    ) -> SessionResult<bool> {
+        let Some((data_dir, _)) = super::sqlite_engine::sqlite_context_for_bucket(&self.root)
+        else {
+            return Ok(false);
+        };
+        let Some((doc_id, doc_kind)) =
+            super::sqlite_engine::doc_kind_for_session_path(&self.root, path)
+        else {
+            return Ok(false);
+        };
+        if doc_kind != "display_log" {
+            return Ok(false);
+        }
+        let store = super::sqlite_repo::SqliteSessionStore::open_shared(&data_dir)
+            .map_err(|e| io_at(&data_dir, e))?;
+        let spliced = store
+            .splice_session_doc_tail(&doc_id, doc_kind, splice_offset, tail_bytes, limit)
+            .map_err(|e| io_at(&data_dir, e))?;
+        if !spliced {
+            return Ok(false);
+        }
+        let row_count = timeline_rows.len() as u64;
+        let idx_started = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+        let _ = store.index_timeline_rows(&doc_id, timeline_rows, false);
+        if let Some(started) = idx_started {
+            super::perf_trace::record_op(
+                "timeline_index:delta",
+                Some(&doc_id),
+                row_count,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        Ok(true)
+    }
+
     fn ensure_native_writable(&self, id: &str, operation: &'static str) -> SessionResult<()> {
         match self.read_meta(id) {
             Ok(meta) if meta.owner == StorageOwner::Legacy => {

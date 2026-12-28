@@ -2166,7 +2166,7 @@ impl SessionManager {
                             meta.backfilled,
                             &meta.flushed_slice_keys,
                             Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
-                            Some(pos),
+                            Some((pos, false)),
                         )?;
                         return Ok(Some(updated_out));
                     }
@@ -2208,7 +2208,7 @@ impl SessionManager {
                             meta.backfilled,
                             &meta.flushed_slice_keys,
                             Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
-                            Some(insert_at),
+                            Some((insert_at, true)),
                         )?;
                         let rewrite_ms = rewrite_started.elapsed().as_millis() as u64;
                         tracing::info!(
@@ -2472,11 +2472,45 @@ impl SessionManager {
         backfilled: bool,
         flushed_slice_keys: &[String],
         preserved_prompt_ids: Option<(&[String], &[String])>,
-        timeline_only_index: Option<usize>,
+        timeline_delta_op: Option<(usize, bool)>,
     ) -> SessionResult<()> {
         if records.len() > 200 {
             super::perf_trace::record_phase_mem("disp_rewrite_start");
         }
+        #[cfg(feature = "codeintel")]
+        const TAIL_SPLICE_MAX_RECORDS: usize = 64;
+        #[cfg(feature = "codeintel")]
+        let tail_splice_plan: Option<(u64, Vec<DisplayIndexRow>)> = timeline_delta_op
+            .filter(|&(target_idx, _)| {
+                target_idx > 0
+                    && records.len().saturating_sub(target_idx) <= TAIL_SPLICE_MAX_RECORDS
+                    && records.get(target_idx).is_some_and(|r| r.id.is_some())
+            })
+            .and_then(|(target_idx, is_insert)| {
+                let expected_old_len = if is_insert {
+                    records.len().checked_sub(1)?
+                } else {
+                    records.len()
+                };
+                let (old_meta, old_index) = self.read_display_index(id).ok().flatten()?;
+                if !old_meta.complete
+                    || old_meta.v != DISPLAY_VERSION
+                    || old_index.len() != expected_old_len
+                    || target_idx >= old_index.len()
+                {
+                    return None;
+                }
+                for (i, row) in old_index[..target_idx].iter().enumerate() {
+                    if row.seq != (i + 1) as u64 {
+                        return None;
+                    }
+                }
+                let splice_offset = old_index[target_idx].offset;
+                if splice_offset == 0 || old_index[target_idx - 1].offset >= splice_offset {
+                    return None;
+                }
+                Some((splice_offset, old_index[..target_idx].to_vec()))
+            });
         // Drop the old index first: a crash between the log rewrite and the new
         // index must never leave a same-length stale index that still passes the
         // `last_seq` check.
@@ -2524,11 +2558,70 @@ impl SessionManager {
         };
         self.write_display_meta(id, &incomplete)?;
         let path = self.display_path(id)?;
+        #[cfg(feature = "codeintel")]
+        let timeline_delta_idx = timeline_delta_op
+            .map(|(idx, _)| idx)
+            .filter(|&idx| records.get(idx).is_some_and(|record| record.id.is_some()));
+        #[cfg(feature = "codeintel")]
+        if let (Some((splice_offset, mut prefix_index)), Some(target_idx)) =
+            (tail_splice_plan, timeline_delta_idx)
+        {
+            let mut tail_bytes = Vec::with_capacity((records.len() - target_idx) * 512);
+            let mut timeline_rows = Vec::with_capacity(1);
+            let mut next_seq = target_idx as u64;
+            for (rel_idx, record) in records[target_idx..].iter().enumerate() {
+                next_seq = next_seq.saturating_add(1);
+                let mut record = record.clone();
+                record.v = DISPLAY_VERSION;
+                record.seq = next_seq;
+                dehydrate_record_images(self.root(), &mut record);
+                let offset = splice_offset.saturating_add(tail_bytes.len() as u64);
+                serde_json::to_writer(&mut tail_bytes, &record).map_err(|error| {
+                    SessionStoreError::Corrupt {
+                        kind: "display record",
+                        message: error.to_string(),
+                    }
+                })?;
+                tail_bytes.push(b'\n');
+                prefix_index.push(DisplayIndexRow {
+                    seq: record.seq,
+                    offset,
+                    role: record.role.clone(),
+                    turn_id: record.turn_id,
+                    id: record.id.clone(),
+                    synthetic: record.synthetic,
+                    has_system_event: record.system_event.is_some(),
+                    content: if record.role.eq_ignore_ascii_case("user") {
+                        record.content.clone()
+                    } else {
+                        String::new()
+                    },
+                });
+                if rel_idx == 0 {
+                    timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
+                        &record,
+                    ));
+                }
+            }
+            if self.splice_display_log_tail_with_timeline_rows(
+                &path,
+                splice_offset,
+                &tail_bytes,
+                MAX_DISPLAY_BYTES,
+                timeline_rows,
+            )? {
+                if self.write_display_index(id, &prefix_index).is_err() {
+                    self.remove_display_index(id);
+                }
+                incomplete.complete = true;
+                incomplete.last_turn_id = last_turn_id;
+                incomplete.last_seq = next_seq;
+                incomplete.updated_at = u64::try_from(super::now_ms()).unwrap_or(0);
+                return self.write_display_meta(id, &incomplete);
+            }
+        }
         let mut bytes = Vec::with_capacity(records.len() * 512);
         let mut index_rows = Vec::with_capacity(records.len());
-        #[cfg(feature = "codeintel")]
-        let timeline_delta_idx = timeline_only_index
-            .filter(|&idx| records.get(idx).is_some_and(|record| record.id.is_some()));
         #[cfg(feature = "codeintel")]
         let timeline_replace_all = timeline_delta_idx.is_none();
         #[cfg(feature = "codeintel")]

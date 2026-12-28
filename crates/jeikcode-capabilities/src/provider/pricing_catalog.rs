@@ -21,10 +21,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(feature = "codeintel")]
+#[path = "pricing_catalog_db.rs"]
+mod pricing_catalog_db;
+
 const MODELS_DEV_URL: &str = "https://models.dev/experimental/v2.0/api.json?type=chat";
 const MODELS_DEV_V1_URL: &str = "https://models.dev/api.json";
-const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const PARSED_CACHE_IDLE_TTL: Duration = Duration::from_secs(3 * 60);
+const CACHE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// 完整 `models-dev.json` 解析树在闲置 15 秒后释放，兼顾批量列表页连查命中与低常驻内存。
+pub const MODELS_DEV_PARSED_IDLE_TTL: Duration = Duration::from_secs(15);
+const PARSED_CACHE_IDLE_TTL: Duration = MODELS_DEV_PARSED_IDLE_TTL;
 const LOOKUP_MEMO_MAX_ENTRIES: usize = 256;
 const LOOKUP_MEMO_SCHEMA_VERSION: u32 = 1;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -612,7 +618,12 @@ fn cache_path() -> PathBuf {
         .join("models-dev.json")
 }
 
-/// Populate the on-disk catalog when absent or older than 24 hours.
+#[cfg(feature = "codeintel")]
+fn db_cache_path() -> PathBuf {
+    cache_path().with_file_name("models-dev.db")
+}
+
+/// Populate the on-disk catalog when absent or older than 12 hours.
 ///
 /// The v2 endpoint is preferred. A v1-compatible mirror or an older server can
 /// still serve `/api.json`; both formats normalize to the same `ModelCatalog`.
@@ -653,9 +664,9 @@ pub async fn ensure_models_dev_catalog() {
             _ => return,
         },
     };
-    if ModelCatalog::parse_v1_v2(&bytes).is_err() {
+    let Ok(parsed_catalog) = ModelCatalog::parse_v1_v2(&bytes) else {
         return;
-    }
+    };
     let Some(parent) = path.parent() else {
         return;
     };
@@ -679,6 +690,17 @@ pub async fn ensure_models_dev_catalog() {
     let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
     if fs::write(&temporary, &bytes).is_ok() {
         replace_cache_file(&temporary, &path);
+        #[cfg(feature = "codeintel")]
+        if let Ok(md) = fs::metadata(&path) {
+            let stamp = (system_time_nanos(md.modified().ok()), md.len());
+            let cap_index = CapabilityIndex::build(&parsed_catalog);
+            let _ = pricing_catalog_db::build_db_atomic(
+                &path.with_file_name("models-dev.db"),
+                &parsed_catalog,
+                &cap_index,
+                stamp,
+            );
+        }
     }
 }
 
@@ -734,13 +756,20 @@ pub fn models_dev_cache_stats_json() -> serde_json::Value {
         .map(|g| (g.pricing.len(), g.capabilities.len(), g.routes.len()))
         .unwrap_or((0, 0, 0));
     let bundled_loaded = BUNDLED_CACHE.get().is_some();
+    #[cfg(feature = "codeintel")]
+    let sqlite_index_present = current_disk_stamp()
+        .is_some_and(|stamp| pricing_catalog_db::db_stamp_matches(&db_cache_path(), stamp));
+    #[cfg(not(feature = "codeintel"))]
+    let sqlite_index_present = false;
     serde_json::json!({
         "disk_cache": parsed_summary,
         "bundled_loaded": bundled_loaded,
+        "sqlite_index_present": sqlite_index_present,
         "memo_pricing_entries": memo_pricing,
         "memo_cap_entries": memo_caps,
         "memo_route_entries": memo_routes,
         "ttl_secs": PARSED_CACHE_IDLE_TTL.as_secs(),
+        "refresh_ttl_secs": CACHE_TTL.as_secs(),
     })
 }
 
@@ -770,6 +799,31 @@ pub fn resolve_models_dev_pricing(
             return *hit;
         }
     }
+    #[cfg(feature = "codeintel")]
+    let resolved = {
+        let db_path = db_cache_path();
+        if let Some(hit) =
+            pricing_catalog_db::lookup_pricing(&db_path, stamp, provider_id, base_url, model_id)
+        {
+            hit
+        } else {
+            with_parsed_cache(|cache| {
+                if cache.len > 0 {
+                    let cap_index = cache
+                        .capabilities
+                        .get_or_init(|| CapabilityIndex::build(&cache.catalog));
+                    let _ = pricing_catalog_db::build_db_atomic(
+                        &db_path,
+                        &cache.catalog,
+                        cap_index,
+                        (system_time_nanos(cache.modified), cache.len),
+                    );
+                }
+                resolve_from_catalog(&cache.catalog, provider_id, base_url, model_id)
+            })
+        }
+    };
+    #[cfg(not(feature = "codeintel"))]
     let resolved = with_parsed_cache(|cache| {
         resolve_from_catalog(&cache.catalog, provider_id, base_url, model_id)
     });
@@ -947,6 +1001,39 @@ pub fn resolve_model_capabilities_for_provider(
     let (metadata, family_levels) = match cached {
         Some(pair) => pair,
         None => {
+            #[cfg(feature = "codeintel")]
+            let pair = {
+                let db_path = db_cache_path();
+                if let Some(hit) = pricing_catalog_db::lookup_capabilities(
+                    &db_path,
+                    stamp,
+                    provider_id,
+                    base_url,
+                    model_id,
+                ) {
+                    hit
+                } else {
+                    with_parsed_cache(|cache| {
+                        let index = cache
+                            .capabilities
+                            .get_or_init(|| CapabilityIndex::build(&cache.catalog));
+                        if cache.len > 0 {
+                            let _ = pricing_catalog_db::build_db_atomic(
+                                &db_path,
+                                &cache.catalog,
+                                index,
+                                (system_time_nanos(cache.modified), cache.len),
+                            );
+                        }
+                        let exact = exact_model(&cache.catalog, provider_id, base_url, model_id)
+                            .map(CatalogCapabilities::from_metadata);
+                        let metadata = exact.or_else(|| index.lookup(model_id).cloned());
+                        let family_levels = index.family_levels(model_id).map(|l| l.to_vec());
+                        (metadata, family_levels)
+                    })
+                }
+            };
+            #[cfg(not(feature = "codeintel"))]
             let pair = with_parsed_cache(|cache| {
                 let index = cache
                     .capabilities
@@ -1089,6 +1176,55 @@ pub fn recommended_model_route(
             return hit.clone();
         }
     }
+    #[cfg(feature = "codeintel")]
+    let resolved = {
+        let db_path = db_cache_path();
+        if let Some(hit) = pricing_catalog_db::lookup_recommended_route(
+            &db_path,
+            stamp,
+            provider_id,
+            base_url,
+            model_id,
+        ) {
+            hit
+        } else {
+            with_parsed_cache(|cache| {
+                if cache.len > 0 {
+                    let cap_index = cache
+                        .capabilities
+                        .get_or_init(|| CapabilityIndex::build(&cache.catalog));
+                    let _ = pricing_catalog_db::build_db_atomic(
+                        &db_path,
+                        &cache.catalog,
+                        cap_index,
+                        (system_time_nanos(cache.modified), cache.len),
+                    );
+                }
+                let model = cache
+                    .catalog
+                    .provider(provider_id)
+                    .and_then(|provider| {
+                        provider
+                            .models
+                            .get(model_id)
+                            .or_else(|| provider.models.values().find(|model| model.id == model_id))
+                            .or_else(|| {
+                                provider.models.values().find(|model| {
+                                    model.canonical_model_id.as_deref() == Some(model_id)
+                                })
+                            })
+                    })
+                    .or_else(|| exact_model(&cache.catalog, provider_id, base_url, model_id))?;
+                let protocol = model.recommended_protocol.as_ref()?;
+                model
+                    .routes
+                    .iter()
+                    .find(|route| &route.protocol == protocol)
+                    .cloned()
+            })
+        }
+    };
+    #[cfg(not(feature = "codeintel"))]
     let resolved = with_parsed_cache(|cache| {
         let model = cache
             .catalog
@@ -1227,8 +1363,15 @@ fn cache_is_fresh(path: &Path, now: SystemTime) -> bool {
     if !fresh {
         return false;
     }
-    // 命中与 `(modified_nanos, len)` 一致的持久化 memo 时，直接免读/免解析整份 13 MB 目录。
+    // 命中与 `(modified_nanos, len)` 一致的 SQLite 索引库或持久化 memo 时，免读/免解析整份 13 MB 目录。
     let stamp = (system_time_nanos(Some(modified)), meta.len());
+    #[cfg(feature = "codeintel")]
+    {
+        let db_path = path.with_file_name("models-dev.db");
+        if pricing_catalog_db::db_stamp_matches(&db_path, stamp) {
+            return true;
+        }
+    }
     let memo_path = path.with_file_name("models-dev.memo.json");
     if memo_path.is_file() && load_persisted_lookup_memo(&memo_path, stamp).is_some() {
         return true;
@@ -1638,5 +1781,85 @@ mod tests {
         assert!(
             load_persisted_lookup_memo(&memo_path, (Some(1_700_000_000_000), 12_346)).is_none()
         );
+    }
+
+    #[cfg(feature = "codeintel")]
+    #[test]
+    fn sqlite_index_matches_pricing_capabilities_and_routes_without_json_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("models-dev.db");
+        let cat = catalog();
+        let cap_index = CapabilityIndex::build(&cat);
+        let stamp = (Some(1_700_000_000_000u128), 999u64);
+        assert!(pricing_catalog_db::build_db_atomic(
+            &db_path, &cat, &cap_index, stamp
+        ));
+        assert!(pricing_catalog_db::db_stamp_matches(&db_path, stamp));
+        assert!(!pricing_catalog_db::db_stamp_matches(
+            &db_path,
+            (Some(1_700_000_000_001u128), 999u64)
+        ));
+
+        // 精确 provider 命中。
+        let price =
+            pricing_catalog_db::lookup_pricing(&db_path, stamp, "deepseek", "", "deepseek-chat")
+                .unwrap()
+                .unwrap();
+        assert_eq!(price.input_per_million, 0.27);
+        assert_eq!(price.cached_input_per_million, 0.07);
+
+        // 自定义 provider_id 仅通过唯一官方 URL 命中。
+        let by_url = pricing_catalog_db::lookup_pricing(
+            &db_path,
+            stamp,
+            "my-custom-provider",
+            "https://API.DEEPSEEK.com/",
+            "deepseek-chat",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(by_url.output_per_million, 1.1);
+
+        // 官方 provider_id 不得覆盖自定义代理 URL。
+        assert_eq!(
+            pricing_catalog_db::lookup_pricing(
+                &db_path,
+                stamp,
+                "deepseek",
+                "https://proxy.example/v1",
+                "deepseek-chat",
+            ),
+            Some(None)
+        );
+
+        // 能力查询与跨厂商投票回退。
+        let (caps, _) = pricing_catalog_db::lookup_capabilities(
+            &db_path,
+            stamp,
+            "deepseek",
+            "",
+            "deepseek-chat",
+        )
+        .unwrap();
+        assert!(caps.is_some());
+        let (voted, _) = pricing_catalog_db::lookup_capabilities(
+            &db_path,
+            stamp,
+            "unknown",
+            "",
+            "relay-deepseek-chat",
+        )
+        .unwrap();
+        assert!(voted.is_some());
+
+        // stamp 失配时必须返回 None 让调用方回退刷新/解析。
+        assert!(pricing_catalog_db::lookup_pricing(
+            &db_path,
+            (Some(1u128), 1u64),
+            "deepseek",
+            "",
+            "deepseek-chat",
+        )
+        .is_none());
     }
 }

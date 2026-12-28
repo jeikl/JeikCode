@@ -208,13 +208,17 @@ pub fn memory_stats_json() -> serde_json::Value {
     }
 }
 
-/// Reclaim idle session caches and SQLite page-cache memory without blocking callers.
+/// Reclaim idle session caches, expired inputs caches, SQLite page-cache memory,
+/// and oversized idle WAL files without blocking callers.
 pub fn sweep_idle_session_caches(snapshot_ttl: std::time::Duration) -> usize {
     #[cfg(feature = "codeintel")]
     {
+        const IDLE_WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
         let evicted = sqlite_repo::sweep_idle_context_snapshot_cache(snapshot_ttl);
+        let inputs_evicted = inputs::sweep_idle_inputs_cache();
         sqlite_engine::shrink_memory_shared_engines();
-        evicted
+        sqlite_engine::passive_checkpoint_shared_engines(IDLE_WAL_CHECKPOINT_THRESHOLD_BYTES);
+        evicted.saturating_add(inputs_evicted)
     }
     #[cfg(not(feature = "codeintel"))]
     {

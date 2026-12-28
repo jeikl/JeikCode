@@ -1456,6 +1456,138 @@ impl SqliteSessionStore {
         res
     }
 
+    /// Replace only the tail of a chunked `session_doc_chunks` document starting at `splice_offset`.
+    /// Returns `Ok(false)` (leaving the document untouched) when missing, legacy inline-blob, or
+    /// chunk invariants do not match, so callers can safely fall back to a full rewrite.
+    pub fn splice_session_doc_tail(
+        &self,
+        session_id: &str,
+        doc_kind: &str,
+        splice_offset: u64,
+        tail_bytes: &[u8],
+        max_bytes: usize,
+    ) -> io::Result<bool> {
+        if !doc_kind_uses_chunks(doc_kind) {
+            return Ok(false);
+        }
+        let trace_start = super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+        let sid = session_id.to_string();
+        let kind = doc_kind.to_string();
+        let tail = tail_bytes.to_vec();
+        let tail_len = tail.len() as u64;
+        let ts = now_ms().max(0);
+        let spliced = self.engine.shard(session_id).write_immediate(move |tx| {
+            let Some((blob, raw_len)) = tx
+                .query_row(
+                    "SELECT payload_blob, raw_len FROM session_docs
+                     WHERE session_id = ?1 AND doc_kind = ?2",
+                    params![sid, kind],
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(io_err)?
+            else {
+                return Ok(false);
+            };
+            if !blob.is_empty() {
+                return Ok(false);
+            }
+            let cur_len = raw_len.max(0) as u64;
+            if splice_offset > cur_len {
+                return Ok(false);
+            }
+            let next_len = splice_offset
+                .checked_add(tail.len() as u64)
+                .ok_or_else(|| io_err("session doc size overflow"))?;
+            if next_len > max_bytes as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("session doc exceeds limit ({next_len} > {max_bytes})"),
+                ));
+            }
+            let Some((chunk_idx, chunk_off_i64, chunk_payload)) = tx
+                .query_row(
+                    "SELECT chunk_idx, byte_offset, payload
+                     FROM session_doc_chunks
+                     WHERE session_id = ?1 AND doc_kind = ?2 AND byte_offset <= ?3
+                     ORDER BY chunk_idx DESC
+                     LIMIT 1",
+                    params![sid, kind, splice_offset as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(io_err)?
+            else {
+                return Ok(false);
+            };
+            let chunk_off = chunk_off_i64.max(0) as u64;
+            let chunk_end = chunk_off.saturating_add(chunk_payload.len() as u64);
+            if splice_offset < chunk_off || splice_offset > chunk_end {
+                return Ok(false);
+            }
+            let prefix_len = (splice_offset - chunk_off) as usize;
+            let prefix = &chunk_payload[..prefix_len];
+
+            tx.execute(
+                "DELETE FROM session_doc_chunks
+                 WHERE session_id = ?1 AND doc_kind = ?2 AND chunk_idx >= ?3",
+                params![sid, kind, chunk_idx],
+            )
+            .map_err(io_err)?;
+            let mut next_idx = chunk_idx;
+            if !prefix.is_empty() {
+                tx.execute(
+                    "INSERT INTO session_doc_chunks (
+                         session_id, doc_kind, chunk_idx, byte_offset, payload
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![sid, kind, next_idx, chunk_off as i64, prefix],
+                )
+                .map_err(io_err)?;
+                next_idx = next_idx
+                    .checked_add(1)
+                    .ok_or_else(|| io_err("session doc chunk index overflow"))?;
+            }
+            if !tail.is_empty() {
+                tx.execute(
+                    "INSERT INTO session_doc_chunks (
+                         session_id, doc_kind, chunk_idx, byte_offset, payload
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![sid, kind, next_idx, splice_offset as i64, tail],
+                )
+                .map_err(io_err)?;
+            }
+            tx.execute(
+                "UPDATE session_docs
+                 SET raw_len = ?3, updated_at_ms = ?4
+                 WHERE session_id = ?1 AND doc_kind = ?2",
+                params![sid, kind, next_len as i64, ts],
+            )
+            .map_err(io_err)?;
+            Ok(true)
+        })?;
+        if spliced {
+            invalidate_doc_caches(self.engine.data_dir(), session_id, doc_kind);
+        }
+        record_doc_trace(
+            if spliced {
+                "doc_splice"
+            } else {
+                "doc_splice_skip"
+            },
+            doc_kind,
+            session_id,
+            if spliced { tail_len } else { 0 },
+            trace_start,
+        );
+        Ok(spliced)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upsert_catalog_summary(
         &self,
@@ -2888,6 +3020,107 @@ mod tests {
             })
             .unwrap();
         assert_eq!(final_counts, (4, 1));
+        engine.graceful_shutdown();
+    }
+
+    #[test]
+    fn splice_session_doc_tail_rewrites_only_tail_chunks_and_preserves_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let engine = Arc::new(ShardedSqliteEngine::open(&data_dir, Some(1)).unwrap());
+        let blobs = Arc::new(GlobalBlobStore::open(data_dir.join("blobs")).unwrap());
+        let store = SqliteSessionStore::new(Arc::clone(&engine), blobs);
+
+        let l0 = b"{\"seq\":1}\n";
+        let l1 = b"{\"seq\":2}\n";
+        let l2 = b"{\"seq\":3}\n";
+        store
+            .append_session_doc_bytes("s-sp", "display_log", l0, 4096)
+            .unwrap();
+        store
+            .append_session_doc_bytes("s-sp", "display_log", l1, 4096)
+            .unwrap();
+        store
+            .append_session_doc_bytes("s-sp", "display_log", l2, 4096)
+            .unwrap();
+
+        let splice_off = (l0.len() + l1.len()) as u64;
+        let replacement = b"{\"seq\":3,\"notice\":1}\n{\"seq\":4}\n";
+        let ok = store
+            .splice_session_doc_tail("s-sp", "display_log", splice_off, replacement, 4096)
+            .unwrap();
+        assert!(ok);
+
+        let mut want = Vec::new();
+        want.extend_from_slice(l0);
+        want.extend_from_slice(l1);
+        want.extend_from_slice(replacement);
+        assert_eq!(
+            store.load_session_doc("s-sp", "display_log").unwrap(),
+            Some(want.clone())
+        );
+        assert_eq!(
+            store
+                .load_session_doc_from_offset("s-sp", "display_log", splice_off)
+                .unwrap(),
+            Some(replacement.to_vec())
+        );
+
+        // 验证前两个 chunk 未被删除重写（原 chunk_idx 与 byte_offset 保持不变）。
+        let chunks: Vec<(i64, i64, i64)> = engine
+            .shard("s-sp")
+            .with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT chunk_idx, byte_offset, length(payload)
+                         FROM session_doc_chunks
+                         WHERE session_id='s-sp' AND doc_kind='display_log'
+                         ORDER BY chunk_idx ASC",
+                    )
+                    .map_err(io_err)?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(io_err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(io_err)?;
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(
+            chunks,
+            vec![
+                (0, 0, l0.len() as i64),
+                (1, l0.len() as i64, l1.len() as i64),
+                (2, splice_off as i64, replacement.len() as i64),
+            ]
+        );
+
+        // 中间偏移裁剪（保留 chunk 1 前半段）也应精确无损。
+        let mid_off = (l0.len() + 3) as u64;
+        let mid_tail = b"MID_TAIL\n";
+        assert!(store
+            .splice_session_doc_tail("s-sp", "display_log", mid_off, mid_tail, 4096)
+            .unwrap());
+        let mut want_mid = Vec::new();
+        want_mid.extend_from_slice(l0);
+        want_mid.extend_from_slice(&l1[..3]);
+        want_mid.extend_from_slice(mid_tail);
+        assert_eq!(
+            store.load_session_doc("s-sp", "display_log").unwrap(),
+            Some(want_mid)
+        );
+
+        // 旧式单 blob 文档必须返回 Ok(false) 且保持原数据不变，交给调用方回退全量重写。
+        store
+            .save_session_doc("s-inline", "display_log", l0)
+            .unwrap();
+        assert!(!store
+            .splice_session_doc_tail("s-inline", "display_log", 0, replacement, 4096)
+            .unwrap());
+        assert_eq!(
+            store.load_session_doc("s-inline", "display_log").unwrap(),
+            Some(l0.to_vec())
+        );
         engine.graceful_shutdown();
     }
 }

@@ -59,6 +59,23 @@ pub fn shrink_memory_shared_engines() {
     }
 }
 
+/// Non-blocking idle `PRAGMA wal_checkpoint(PASSIVE)` for any shard/catalog whose
+/// `-wal` file reached `min_wal_bytes`. Never waits on foreground readers or writers.
+pub fn passive_checkpoint_shared_engines(min_wal_bytes: u64) {
+    let Some(cache) = SHARED_ENGINES.get() else {
+        return;
+    };
+    let Ok(guard) = cache.try_lock() else {
+        return;
+    };
+    for engine in guard.values() {
+        engine.catalog.try_passive_checkpoint_wal(min_wal_bytes);
+        for shard in &engine.shards {
+            shard.try_passive_checkpoint_wal(min_wal_bytes);
+        }
+    }
+}
+
 /// Non-blocking summary of open shared SQLite shard engines, shard/WAL disk sizes,
 /// and live `sqlite3_db_status` reader cache memory.
 pub fn shared_engines_stats() -> serde_json::Value {
@@ -1055,6 +1072,9 @@ enum DbCmd {
         ack: SyncSender<io::Result<()>>,
     },
     ShrinkMemory,
+    PassiveCheckpoint {
+        min_wal_bytes: u64,
+    },
     Shutdown,
 }
 
@@ -1140,6 +1160,21 @@ impl DbHandle {
             }
         }
         let _ = self.writer_tx.try_send(DbCmd::ShrinkMemory);
+    }
+
+    /// Schedule a non-blocking `PASSIVE` WAL checkpoint only when the sibling `-wal` file
+    /// already reached `min_wal_bytes` (avoids waking quiet shard writer threads).
+    pub fn try_passive_checkpoint_wal(&self, min_wal_bytes: u64) {
+        let mut wal_os = self.path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_len = fs::metadata(PathBuf::from(wal_os))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if wal_len >= min_wal_bytes {
+            let _ = self
+                .writer_tx
+                .try_send(DbCmd::PassiveCheckpoint { min_wal_bytes });
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -1412,6 +1447,11 @@ fn run_writer_actor(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                     unsafe {
                         rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
                     }
+                }
+            }
+            DbCmd::PassiveCheckpoint { min_wal_bytes: _ } => {
+                if group.is_empty() {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                 }
             }
             DbCmd::Shutdown => {

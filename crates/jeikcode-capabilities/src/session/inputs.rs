@@ -298,6 +298,26 @@ pub(crate) fn invalidate_sqlite_cache(data_dir: &Path, session_id: &str) {
     }
 }
 
+/// Non-blocking sweep removing expired `inputs_caches` entries (reads already expire at `INPUTS_CACHE_TTL`).
+#[cfg(feature = "codeintel")]
+pub(crate) fn sweep_idle_inputs_cache() -> usize {
+    let Ok(mut state) = inputs_cache().try_lock() else {
+        return 0;
+    };
+    let now = std::time::Instant::now();
+    let before = state.entries.len();
+    let mut reclaimed_bytes = 0usize;
+    state.entries.retain(|_, v| {
+        let keep = now.duration_since(v.cached_at) < INPUTS_CACHE_TTL;
+        if !keep {
+            reclaimed_bytes = reclaimed_bytes.saturating_add(v.approx_bytes);
+        }
+        keep
+    });
+    state.total_bytes = state.total_bytes.saturating_sub(reclaimed_bytes);
+    before.saturating_sub(state.entries.len())
+}
+
 #[cfg(feature = "codeintel")]
 fn store_inputs_cache(
     data_dir: &Path,

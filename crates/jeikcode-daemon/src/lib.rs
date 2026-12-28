@@ -35085,14 +35085,16 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                     jeikcode_capabilities::session::perf_trace::record_phase_mem(
                         "display_cache_evict",
                     );
+                    perf_os::compact_process_heap();
                 }
                 let models_evicted = jeikcode_capabilities::provider::sweep_idle_models_dev_cache(
-                    std::time::Duration::from_secs(3 * 60),
+                    jeikcode_capabilities::provider::MODELS_DEV_PARSED_IDLE_TTL,
                 );
                 if models_evicted {
                     jeikcode_capabilities::session::perf_trace::record_phase_mem(
                         "models_dev_evict",
                     );
+                    perf_os::compact_process_heap();
                 }
                 // 已停用 3 分钟一档（仅卸派生索引会造成日常频繁多等 ~2.2s 重建）；
                 // 保留 5 分钟二档统一卸载图谱、units、派生索引与探索结果缓存。
