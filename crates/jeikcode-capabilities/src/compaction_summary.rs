@@ -1919,7 +1919,10 @@ pub(super) async fn execute_unified_summary(
         )
     };
 
-    // 第 1 档（热/冷统一全量路径）：完整保留历史、图片与工具定义并禁止调用工具（空工具列表由底层发包器省略 tool_choice）。
+    let mut force_tool_free = false;
+    // 第 1 档（热/冷统一全量路径）：对齐 OpenCode，保留历史、图片与工具定义并保持 `ToolChoice::Auto`
+    // （Responses/Chat/Anthropic 省略 tool_choice、Gemini 发送 AUTO，与主对话前缀一致），
+    // 依靠系统/模板提示词禁止调用工具 + `called_tool` 检测与至多一次 Nudge 兜底，避免网关拒收 `"none"`。
     // 估算上叠加实测基线（防低估），一旦已经超过物理窗口上限（如 272k/262k），直接跳过本档进草稿瘦身/分块急救。
     let full_base_raw = view.wire_messages.unwrap_or(view.messages);
     if !full_base_raw.is_empty() {
@@ -1943,7 +1946,7 @@ pub(super) async fn execute_unified_summary(
                     effective_target_ctx,
                 )),
                 temperature: base_chat_opts.temperature,
-                tool_choice: ToolChoice::None,
+                tool_choice: ToolChoice::Auto,
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
                 disable_cache_write: !cache_warm,
             };
@@ -2029,7 +2032,7 @@ pub(super) async fn execute_unified_summary(
                             effective_target_ctx,
                         )),
                         temperature: None,
-                        tool_choice: ToolChoice::None,
+                        tool_choice: ToolChoice::Auto,
                         rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
                         disable_cache_write: true,
                     };
@@ -2086,9 +2089,13 @@ pub(super) async fn execute_unified_summary(
                     }
                 }
                 Err(SummarizeFailure::ProviderSuppressed {
-                    tier: CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema,
+                    tier:
+                        ref tier @ (CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema),
                     ..
                 }) => {
+                    if matches!(tier, CompactionSuppressionTier::Schema) {
+                        force_tool_free = true;
+                    }
                     tracing::warn!(
                         session_id = telemetry.1.unwrap_or("-"),
                         lifecycle = "summary_shrink_fallback",
@@ -2112,6 +2119,32 @@ pub(super) async fn execute_unified_summary(
                         None,
                     );
                     // 全量自身超出上限或网关协议拒收时，自动降级到草稿瘦身阶梯与分块递归重算。
+                }
+                Err(SummarizeFailure::Degenerate) if !view.tools.is_empty() => {
+                    force_tool_free = true;
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "summary_shrink_fallback",
+                        status = "warning",
+                        stage = "full_prefix_to_shrink_ladder",
+                        reason = "degenerate_with_tools",
+                        "compaction full prefix remained degenerate with tools enabled; falling back to shrink ladder"
+                    );
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "summary_shrink_fallback",
+                        "warning",
+                        Some("summary"),
+                        Some("full_prefix_to_shrink_ladder"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("degenerate_with_tools"),
+                        None,
+                        None,
+                    );
                 }
                 Err(e) => return Err(e),
             }
@@ -2151,7 +2184,7 @@ pub(super) async fn execute_unified_summary(
             let has_tool_blocks = shrunk
                 .iter()
                 .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
-            let pass_tools = if has_tool_blocks && !view.tools.is_empty() {
+            let pass_tools = if !force_tool_free && has_tool_blocks && !view.tools.is_empty() {
                 view.tools.to_vec()
             } else {
                 Vec::new()
@@ -2197,7 +2230,7 @@ pub(super) async fn execute_unified_summary(
                     effective_target_ctx,
                 )),
                 temperature: None,
-                tool_choice: ToolChoice::None,
+                tool_choice: ToolChoice::Auto,
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
                 disable_cache_write: true,
             };
@@ -2249,6 +2282,7 @@ pub(super) async fn execute_unified_summary(
                     tier: CompactionSuppressionTier::Schema,
                     ..
                 }) if sent_tools => {
+                    force_tool_free = true;
                     tracing::warn!(
                         session_id = telemetry.1.unwrap_or("-"),
                         lifecycle = "summary_shrink_step",
@@ -2303,6 +2337,34 @@ pub(super) async fn execute_unified_summary(
                         None,
                     );
                     break;
+                }
+                Err(SummarizeFailure::Degenerate) if sent_tools => {
+                    force_tool_free = true;
+                    tracing::warn!(
+                        session_id = telemetry.1.unwrap_or("-"),
+                        lifecycle = "summary_shrink_step",
+                        status = "warning",
+                        pass_idx,
+                        ratio,
+                        reason = "degenerate_with_tools",
+                        "compaction shrink ladder step remained degenerate with tools enabled; retrying tighter/tool-free"
+                    );
+                    crate::compaction::compaction_precompute::emit_lifecycle_event(
+                        telemetry.0,
+                        telemetry.1,
+                        "summary_shrink_step",
+                        "warning",
+                        Some("summary"),
+                        Some("shrink_ladder"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("degenerate_with_tools"),
+                        None,
+                        Some(serde_json::json!({ "pass_idx": pass_idx, "ratio": ratio })),
+                    );
+                    continue;
                 }
                 // 若 `pass_tools` 已为空且图片/思考均已剥离，继续缩小草稿无法消除 400 Schema 拒收，立即返回避免无效重试。
                 Err(e) => return Err(e),
@@ -2605,7 +2667,7 @@ fn chunk_recursive_summarize<'a>(
                     target_raw_ctx,
                 )),
                 temperature: None,
-                tool_choice: ToolChoice::None,
+                tool_choice: ToolChoice::Auto,
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
                 disable_cache_write: true,
             };
@@ -2710,7 +2772,7 @@ fn chunk_recursive_summarize<'a>(
                         target_raw_ctx,
                     )),
                     temperature: None,
-                    tool_choice: ToolChoice::None,
+                    tool_choice: ToolChoice::Auto,
                     rate_limit_retry_owner: opts.rate_limit_retry_owner,
                     disable_cache_write: true,
                 };

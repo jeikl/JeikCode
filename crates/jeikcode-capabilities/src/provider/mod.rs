@@ -1583,8 +1583,10 @@ pub(crate) fn extract_provider_error_code(text: &str) -> Option<String> {
 
 pub(crate) fn extract_provider_error_code_from_value(val: &Value) -> Option<String> {
     let v = unwrap_error_envelope(val);
-    v.get("error")
+    // 兼容 Responses API 的 `response.failed`（错误嵌在 `/response/error`），避免回退误读根节点的 `type: "response.failed"`。
+    v.pointer("/response/error")
         .and_then(extract_code_from_obj)
+        .or_else(|| v.get("error").and_then(extract_code_from_obj))
         .or_else(|| v.get("detail").and_then(extract_code_from_obj))
         .or_else(|| {
             v.get("errors")
@@ -1671,11 +1673,11 @@ pub(crate) fn build_stream_json_error(
     let embedded_status =
         extract_embedded_http_status(err_obj).or_else(|| extract_embedded_http_status(root));
 
-    if matches!(
-        embedded_status,
-        Some(s) if (400..500).contains(&s) && !matches!(s, 408 | 425 | 429)
-    ) {
-        return err;
+    if let Some(s) = embedded_status {
+        if (400..500).contains(&s) && !matches!(s, 408 | 425 | 429) {
+            err.http_status = Some(s);
+            return err;
+        }
     }
 
     let code_lower = err
@@ -1744,6 +1746,9 @@ pub(crate) fn build_stream_json_error(
     if msg_lower.contains("content_filter")
         || msg_lower.contains("safety filter")
         || msg_lower.contains("prohibited_content")
+        || msg_lower.contains("invalid_request_error")
+        || msg_lower.contains("(http 400,")
+        || msg_lower.contains("(http 400)")
         || msg_lower.contains("billing")
         || msg_lower.contains("余额不足")
         || msg_lower.contains("请充值")
@@ -2652,6 +2657,65 @@ mod l1_shared_compat_tests {
         );
         assert!(!err_bill.resumable);
         assert_eq!(err_bill.http_status, None);
+
+        // 5. Responses `response.failed` 嵌套 `/response/error`（无 `code`，仅 `type: "invalid_request_error"`）
+        // 必须提取出 `invalid_request_error` 而非根节点 `type: "response.failed"`，并归类为 Schema 抑制。
+        let resp_failed_schema = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "The provider rejected this request."
+                }
+            }
+        });
+        let extracted_code = extract_provider_error_code_from_value(&resp_failed_schema);
+        assert_eq!(extracted_code.as_deref(), Some("invalid_request_error"));
+        let err_rf = build_stream_json_error(
+            &resp_failed_schema,
+            "The provider rejected this request.".into(),
+            extracted_code,
+        );
+        assert!(!err_rf.resumable);
+        assert!(!err_rf.retryable);
+        assert_eq!(
+            err_rf.classify_compaction_suppression(),
+            Some(jeikcode_kernel::stream::CompactionSuppressionTier::Schema)
+        );
+
+        // 6. 内嵌数字状态码 400 回填 `http_status = Some(400)`，网关包装 `code: "upstream_error"`
+        // 且消息包含 `(HTTP 400, invalid_request_error)` 时同样保持终态并归类为 Schema。
+        let embedded_400 = json!({
+            "error": { "status": 400, "message": "bad request" }
+        });
+        let err_e400 = build_stream_json_error(&embedded_400, "bad request".into(), None);
+        assert_eq!(err_e400.http_status, Some(400));
+        assert!(!err_e400.resumable);
+        assert_eq!(
+            err_e400.classify_compaction_suppression(),
+            Some(jeikcode_kernel::stream::CompactionSuppressionTier::Schema)
+        );
+
+        let wrapped_400 = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "upstream_error",
+                    "message": "command: The provider rejected this request. (HTTP 400, invalid_request_error)"
+                }
+            }
+        });
+        let err_w400 = build_stream_json_error(
+            &wrapped_400,
+            "command: The provider rejected this request. (HTTP 400, invalid_request_error)".into(),
+            Some("upstream_error".into()),
+        );
+        assert!(!err_w400.resumable);
+        assert!(!err_w400.retryable);
+        assert_eq!(
+            err_w400.classify_compaction_suppression(),
+            Some(jeikcode_kernel::stream::CompactionSuppressionTier::Schema)
+        );
     }
 }
 

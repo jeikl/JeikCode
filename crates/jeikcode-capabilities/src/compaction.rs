@@ -8249,8 +8249,8 @@ Dependencies verified.
             assert!(!calls[0].2.disable_cache_write);
             assert_eq!(
                 calls[0].2.tool_choice,
-                jeikcode_kernel::provider::ToolChoice::None,
-                "压缩期间显式禁止调用工具"
+                jeikcode_kernel::provider::ToolChoice::Auto,
+                "对齐 OpenCode，温热全前缀压缩不强制 tool_choice: none"
             );
             assert!(!calls[0].1.is_empty(), "温热全前缀模式保留工具定义");
         }
@@ -8278,14 +8278,189 @@ Dependencies verified.
             assert!(calls[0].2.disable_cache_write);
             assert_eq!(
                 calls[0].2.tool_choice,
-                jeikcode_kernel::provider::ToolChoice::None,
-                "冷全量压缩期间同样显式禁止调用工具"
+                jeikcode_kernel::provider::ToolChoice::Auto,
+                "对齐 OpenCode，冷全量压缩同样不强制 tool_choice: none"
             );
             assert!(
                 !calls[0].1.is_empty(),
                 "冷全量压缩完整保留工具定义不破坏精准度"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_falls_back_to_tool_free_shrink_on_sse_400_and_repeated_tool_calls() {
+        use futures::StreamExt;
+
+        let msgs = build_large_multi_turn_history(5, 4_000);
+        let tools = [jeikcode_kernel::tool::ToolDef {
+            name: "read".into(),
+            description: "r".into(),
+            parameters: serde_json::json!({}),
+        }];
+
+        // 1. 网关将上游 HTTP 400 invalid_request_error 包裹在 SSE 帧且 code="upstream_error" 时，
+        // 必须归类为 Schema 抑制并自动退档至无工具 shrink_ladder 成功完成摘要。
+        struct RejectWhileToolsPresent {
+            seen: Arc<std::sync::Mutex<Vec<(usize, jeikcode_kernel::provider::ToolChoice)>>>,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for RejectWhileToolsPresent {
+            fn model_name(&self) -> &str {
+                "reject-tools"
+            }
+            fn context_window(&self) -> u32 {
+                200_000
+            }
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                tools: &[jeikcode_kernel::tool::ToolDef],
+                options: &ChatOptions,
+            ) -> Result<
+                futures::stream::BoxStream<'static, StreamEvent>,
+                jeikcode_kernel::stream::ProviderError,
+            > {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((tools.len(), options.tool_choice.clone()));
+                let events = if !tools.is_empty() {
+                    vec![StreamEvent::Error(jeikcode_kernel::stream::ProviderError {
+                        retryable: false,
+                        resumable: false,
+                        http_status: None,
+                        code: Some("upstream_error".into()),
+                        message: "command: The provider rejected this request. (HTTP 400, invalid_request_error)".into(),
+                        retry_after_secs: None,
+                    })]
+                } else {
+                    vec![
+                        StreamEvent::TextDelta(valid_13_section_summary("schema-fallback-ok")),
+                        StreamEvent::Done { truncated: false },
+                    ]
+                };
+                Ok(futures::stream::iter(events).boxed())
+            }
+        }
+        let seen_400 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let strat_400 = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(RejectWhileToolsPresent {
+                seen: Arc::clone(&seen_400),
+            })),
+        );
+        let p_400 = strat_400
+            .plan(&CompactionView {
+                messages: &msgs,
+                wire_messages: Some(&msgs),
+                tools: &tools,
+                trigger: CompactTrigger::Manual { focus: None },
+                ctx_window: 180_000,
+                used_tokens: 90_000,
+                utilization: 0.50,
+                sacred_floor: 2,
+                at_turn_boundary: true,
+                now_ms: 1_002_000,
+                raw_ctx_window: 200_000,
+                ..CompactionView::default()
+            })
+            .await;
+        assert_eq!(
+            p_400.metrics.as_ref().map(|m| m.summary_mode.as_str()),
+            Some("shrink_ladder")
+        );
+        assert!(p_400
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("schema-fallback-ok")));
+        let recorded_400 = seen_400.lock().unwrap();
+        assert!(recorded_400.iter().any(|(n, _)| *n > 0));
+        assert!(recorded_400
+            .iter()
+            .all(|(_, tc)| *tc == jeikcode_kernel::provider::ToolChoice::Auto));
+        assert_eq!(recorded_400.last().map(|(n, _)| *n), Some(0));
+
+        // 2. 在 ToolChoice::Auto 下若模型执意连续调工具（含 Nudge 后仍调工具），
+        // 必须自动退档到去工具 shrink_ladder 并成功产出摘要。
+        struct ToolCallLoopWhileToolsPresent {
+            seen: Arc<std::sync::Mutex<Vec<(usize, jeikcode_kernel::provider::ToolChoice)>>>,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for ToolCallLoopWhileToolsPresent {
+            fn model_name(&self) -> &str {
+                "tool-loop"
+            }
+            fn context_window(&self) -> u32 {
+                200_000
+            }
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                tools: &[jeikcode_kernel::tool::ToolDef],
+                options: &ChatOptions,
+            ) -> Result<
+                futures::stream::BoxStream<'static, StreamEvent>,
+                jeikcode_kernel::stream::ProviderError,
+            > {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((tools.len(), options.tool_choice.clone()));
+                let events = if !tools.is_empty() {
+                    vec![
+                        StreamEvent::ToolCall(jeikcode_kernel::tool::ToolCall {
+                            id: "loop-call".into(),
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        }),
+                        StreamEvent::Done { truncated: false },
+                    ]
+                } else {
+                    vec![
+                        StreamEvent::TextDelta(valid_13_section_summary("tool-loop-fallback-ok")),
+                        StreamEvent::Done { truncated: false },
+                    ]
+                };
+                Ok(futures::stream::iter(events).boxed())
+            }
+        }
+        let seen_loop = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let strat_loop = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(ToolCallLoopWhileToolsPresent {
+                seen: Arc::clone(&seen_loop),
+            })),
+        );
+        let p_loop = strat_loop
+            .plan(&CompactionView {
+                messages: &msgs,
+                wire_messages: Some(&msgs),
+                tools: &tools,
+                trigger: CompactTrigger::Manual { focus: None },
+                ctx_window: 180_000,
+                used_tokens: 90_000,
+                utilization: 0.50,
+                sacred_floor: 2,
+                at_turn_boundary: true,
+                now_ms: 1_002_000,
+                raw_ctx_window: 200_000,
+                ..CompactionView::default()
+            })
+            .await;
+        assert_eq!(
+            p_loop.metrics.as_ref().map(|m| m.summary_mode.as_str()),
+            Some("shrink_ladder")
+        );
+        assert!(p_loop
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("tool-loop-fallback-ok")));
+        let recorded_loop = seen_loop.lock().unwrap();
+        assert!(recorded_loop
+            .iter()
+            .all(|(_, tc)| *tc == jeikcode_kernel::provider::ToolChoice::Auto));
+        assert_eq!(recorded_loop.last().map(|(n, _)| *n), Some(0));
     }
 
     #[tokio::test]

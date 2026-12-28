@@ -277,6 +277,9 @@ impl ProviderError {
                 code_lower.as_str(),
                 "invalid_request_error" | "invalid_argument" | "bad_request"
             )
+            || msg_lower.contains("invalid_request_error")
+            || msg_lower.contains("(http 400,")
+            || msg_lower.contains("(http 400)")
         {
             return Some(CompactionSuppressionTier::Schema);
         }
