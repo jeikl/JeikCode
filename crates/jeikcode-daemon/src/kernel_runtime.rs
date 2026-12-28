@@ -41,6 +41,24 @@ pub(crate) fn init_daemon_boot_id(id: &str) -> String {
     daemon_boot_id()
 }
 
+/// 按会话创建者判定是否挂载 `request_user_input`：
+/// API 端点创建的会话（`SessionOrigin::Protocol`）无论从哪个入口恢复或续聊都定死卸载；
+/// 其他来源（WebUI/TUI `Manual`、新建会话、`Scheduled`）保持挂载，
+/// 仍与进程级 `--yolo` / `JEIKCODE_REQUEST_USER_INPUT` 总开关叠加。
+pub(crate) fn session_allows_request_user_input(
+    working_dir: &std::path::Path,
+    session: &SessionMode,
+) -> bool {
+    let session_id = match session {
+        SessionMode::Resume(id) | SessionMode::ExternalSnapshot { id, .. } => id.as_str(),
+        SessionMode::Draft { .. } | SessionMode::Fresh | SessionMode::Disabled => return true,
+    };
+    jeikcode_capabilities::session::SessionManager::for_project(working_dir)
+        .read_meta(session_id)
+        .map(|meta| meta.origin != jeikcode_capabilities::session::SessionOrigin::Protocol)
+        .unwrap_or(true)
+}
+
 /// 构造统一的原生 runtime `PrepareOptions`，确保 TUI 初始 runtime、`/resume` 恢复 runtime
 /// 与 daemon server 共享同一套 `daemon_boot_id`、`rate_limit_source` 与插件技能目录注入逻辑。
 pub fn native_prepare_options(
@@ -51,8 +69,9 @@ pub fn native_prepare_options(
     reuse_bash_runtime: Option<Arc<BashRuntimeState>>,
     review: bool,
 ) -> PrepareOptions {
+    let request_user_input = session_allows_request_user_input(working_dir, &session);
     PrepareOptions {
-        request_user_input: true,
+        request_user_input,
         session,
         skill_dirs: None,
         plugin_skill_dirs: crate::gather_plugin_skill_dirs_for(working_dir),
@@ -878,5 +897,57 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), second_tx.closed())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn native_prepare_options_disables_request_user_input_only_for_protocol_sessions() {
+        use jeikcode_capabilities::session::{
+            PresentationFile, SessionManager, SessionMeta, SessionOrigin, StorageOwner,
+        };
+
+        let _home = ScopedHome::new();
+        let working_dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::for_project(working_dir.path());
+        let wd_str = working_dir.path().to_string_lossy().to_string();
+
+        let seed_session = |id: &str, origin: SessionOrigin| {
+            let lease = manager.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, wd_str.clone(), 100);
+            meta.owner = StorageOwner::Native;
+            meta.origin = origin;
+            manager
+                .commit_native_import(
+                    &lease,
+                    Some(&jeikcode_kernel::message::SessionSnapshot::new(Vec::new())),
+                    Some(&PresentationFile::default()),
+                    &meta,
+                )
+                .unwrap();
+        };
+
+        seed_session("sess-manual", SessionOrigin::Manual);
+        seed_session("sess-protocol", SessionOrigin::Protocol);
+        seed_session("sess-scheduled", SessionOrigin::Scheduled);
+
+        let check = |session: SessionMode| {
+            native_prepare_options(session, working_dir.path(), false, None, None, false)
+                .request_user_input
+        };
+
+        assert!(check(SessionMode::Fresh));
+        assert!(check(SessionMode::Disabled));
+        assert!(check(SessionMode::Draft {
+            id: "sess-draft".into(),
+            reasoning_effort: None,
+            thinking_budget: None,
+        }));
+        assert!(check(SessionMode::Resume("sess-missing".into())));
+        assert!(check(SessionMode::Resume("sess-manual".into())));
+        assert!(check(SessionMode::Resume("sess-scheduled".into())));
+        assert!(!check(SessionMode::Resume("sess-protocol".into())));
+        assert!(!check(SessionMode::ExternalSnapshot {
+            id: "sess-protocol".into(),
+            snapshot: jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
+        }));
     }
 }

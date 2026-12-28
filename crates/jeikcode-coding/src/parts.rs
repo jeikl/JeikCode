@@ -889,10 +889,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // CRITICAL: Registered BEFORE SnapshotHook so that on turn_complete, TodoHook's
     // close_todo_board_if_complete runs first, allowing SnapshotHook to observe the converged
     // board closure and delete completed .todo sidecars during commit_native_runtime_mutation.
-    hooks.push(Arc::new(match todo_live {
-        Some(live) => crate::todo::TodoHook::with_live(live),
-        None => crate::todo::TodoHook::new(),
-    }));
+    hooks.push(Arc::new(
+        match todo_live {
+            Some(live) => crate::todo::TodoHook::with_live(live),
+            None => crate::todo::TodoHook::new(),
+        }
+        .with_request_user_input_enabled(request_user_input_enabled),
+    ));
     if let Some(b) = &session {
         let wd = cfg.working_dir.to_string_lossy().into_owned();
         let snapshot_hook = Arc::new(

@@ -81,11 +81,12 @@ fn build_coding_agent_from_tools(
     startup_warning: Option<String>,
 ) -> Agent {
     let summary_provider = provider.clone(); // tier-2 overflow summary uses the same provider
+    let request_user_input_enabled = crate::persona::request_user_input_switch_enabled();
     let mut system_blocks = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
         true,
-        crate::persona::request_user_input_switch_enabled(),
+        request_user_input_enabled,
         true,
         Some(&cfg.working_dir),
     );
@@ -179,10 +180,13 @@ fn build_coding_agent_from_tools(
     }
     // Todo-list hook: always mounted so the current list stays visible per turn and
     // surviving compaction.
-    builder = builder.hook(Arc::new(match todo_live {
-        Some(live) => crate::todo::TodoHook::with_live(live),
-        None => crate::todo::TodoHook::new(),
-    }));
+    builder = builder.hook(Arc::new(
+        match todo_live {
+            Some(live) => crate::todo::TodoHook::with_live(live),
+            None => crate::todo::TodoHook::new(),
+        }
+        .with_request_user_input_enabled(request_user_input_enabled),
+    ));
     builder.build()
 }
 
