@@ -1029,6 +1029,8 @@ export interface ModelInfo {
   last_used_at?: number | null;
   /** Added/created timestamp (ms epoch), if recorded. */
   created_at?: number | null;
+  /** Cumulative usage count, if recorded. */
+  use_count?: number | null;
 }
 
 export interface SessionRequestParams {
@@ -2582,6 +2584,7 @@ export interface AccountInfo {
   skip_tls_verify?: boolean;
   last_used_at?: number | null;
   created_at?: number | null;
+  use_count?: number | null;
 }
 
 export interface EndpointInfo {
@@ -2707,6 +2710,7 @@ export interface ProviderInfo {
   reasoning_model?: boolean | null;
   last_used_at?: number | null;
   created_at?: number | null;
+  use_count?: number | null;
 }
 
 export interface ConfigInfo {

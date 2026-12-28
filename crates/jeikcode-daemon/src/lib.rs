@@ -204,6 +204,8 @@ pub(crate) struct AccountInfo {
     pub last_used_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
 }
 
 /// Sanitized endpoint view (no credentials).
@@ -265,6 +267,8 @@ pub(crate) struct ProviderInfo {
     pub last_used_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
 }
 
 /// Create a structured JSON error response.
@@ -18989,6 +18993,9 @@ pub struct ModelInfo {
     /// 最近添加时间戳（毫秒，未记录时省略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    /// 累计使用次数（未记录时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
 }
 
 /// Build the `/models` list from the UNIFIED model catalog (`logical_models`)
@@ -19006,7 +19013,8 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
             let model_entry = logical_models.get(id);
             let account = model_entry.map(|m| m.account.clone());
             let display_name = model_entry.and_then(|m| m.display_name.clone());
-            let (last_used_at, created_at) = crate::provider_activity::model_times(&activity, id);
+            let (last_used_at, created_at, use_count) =
+                crate::provider_activity::model_activity(&activity, id);
             config.provider_config_for_selection(id).map(|p| ModelInfo {
                 provider: id.clone(),
                 display_name,
@@ -19042,19 +19050,28 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                 max_tokens: p.max_tokens,
                 last_used_at,
                 created_at,
+                use_count,
             })
         })
         .collect();
+    let latest_used_ts = models
+        .iter()
+        .filter_map(|m| m.last_used_at)
+        .max()
+        .unwrap_or(0);
     models.sort_by(|a, b| {
         crate::provider_activity::compare_activity_order(
             a.is_default,
+            a.use_count,
             a.last_used_at,
             a.created_at,
             a.display_name.as_deref().unwrap_or(&a.provider),
             b.is_default,
+            b.use_count,
             b.last_used_at,
             b.created_at,
             b.display_name.as_deref().unwrap_or(&b.provider),
+            latest_used_ts,
         )
     });
     models

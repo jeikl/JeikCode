@@ -23,7 +23,7 @@
 | | `eval_round_deltas` | 每轮请求参数、窗口占用与增量消息 | `session_id`, `eval_seq`, `turn_id`, `round_index`, `provider`, `model`, `provider_model`, `context_bundle_sha256`, `options_json`, `used_tokens`, `ctx_window`, `utilization`, `ttft_ms`, `elapsed_ms`, `finish_reason`, `messages_delta_blob`, `response_msg_blob`, `rewound` |
 | | `model_switches` | 模型切换记录与等待耗时 | `session_id`, `provider`, `model`, `reasoning_effort`, `status`, `requested_at`, `applied_at`, `wait_ms`, `context_window`, `max_tokens`, `thinking_budget` |
 | | `session_telemetry_kv` | 会话累计遥测汇总 | `session_id`, `payload_json`, `rev`, `updated_at_ms` |
-| | `provider_activity` | 账号与模型活跃时间 | `entity_kind`, `entity_id`, `last_used_at`, `created_at` |
+| | `provider_activity` | 账号与模型活跃时间及使用频次 | `entity_kind`, `entity_id`, `last_used_at`, `created_at`, `use_count` |
 | `data/blobs/meta.db` | `blobs_meta` | 图片、产物与请求包元数据 | `sha256`, `kind`, `media_type`, `raw_bytes`, `stored_bytes`, `pinned`, `unpinned_at_ms` |
 | | `blob_refs` | 资源引用归属 | `sha256`, `owner_kind`, `owner_id` |
 

@@ -55,6 +55,7 @@ function areModelsEqual(a: ModelInfo[], b: ModelInfo[]): boolean {
       ma.reasoning_history !== mb.reasoning_history ||
       ma.last_used_at !== mb.last_used_at ||
       ma.created_at !== mb.created_at ||
+      ma.use_count !== mb.use_count ||
       JSON.stringify(ma.reasoning_levels) !== JSON.stringify(mb.reasoning_levels)
     ) {
       return false;

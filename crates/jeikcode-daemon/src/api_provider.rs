@@ -1300,8 +1300,8 @@ pub(crate) async fn patch_provider(
         .into_response()
     } else if let Some(acc) = config.logical_accounts().get(&final_name) {
         let activity = crate::provider_activity::snapshot();
-        let (last_used_at, created_at) =
-            crate::provider_activity::effective_account_times(&activity, &final_name, &[]);
+        let (last_used_at, created_at, use_count) =
+            crate::provider_activity::effective_account_activity(&activity, &final_name, &[]);
         let info = ProviderInfo {
             name: final_name.clone(),
             provider_type: acc.provider.clone(),
@@ -1334,6 +1334,7 @@ pub(crate) async fn patch_provider(
             display_name: None,
             last_used_at,
             created_at,
+            use_count,
         };
         Json(info).into_response()
     } else {
@@ -1989,8 +1990,8 @@ pub(crate) async fn create_or_update_provider_account(
         .filter(|(_, m)| m.account == resolved_id)
         .map(|(id, _)| id.as_str())
         .collect();
-    let (last_used_at, created_at) =
-        crate::provider_activity::effective_account_times(&activity, &resolved_id, &model_ids);
+    let (last_used_at, created_at, use_count) =
+        crate::provider_activity::effective_account_activity(&activity, &resolved_id, &model_ids);
     let status = if is_create {
         StatusCode::CREATED
     } else {
@@ -2010,6 +2011,7 @@ pub(crate) async fn create_or_update_provider_account(
             skip_tls_verify: acc.skip_tls_verify,
             last_used_at,
             created_at,
+            use_count,
         }),
     )
         .into_response()
@@ -2140,8 +2142,8 @@ pub(crate) async fn clone_provider_account(Path(id): Path<String>) -> impl IntoR
         .filter(|(_, m)| m.account == cloned_id)
         .map(|(k, _)| k.as_str())
         .collect();
-    let (last_used_at, created_at) =
-        crate::provider_activity::effective_account_times(&activity, &cloned_id, &model_ids);
+    let (last_used_at, created_at, use_count) =
+        crate::provider_activity::effective_account_activity(&activity, &cloned_id, &model_ids);
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
     (
         StatusCode::CREATED,
@@ -2156,6 +2158,7 @@ pub(crate) async fn clone_provider_account(Path(id): Path<String>) -> impl IntoR
             skip_tls_verify: acc.skip_tls_verify,
             last_used_at,
             created_at,
+            use_count,
         }),
     )
         .into_response()

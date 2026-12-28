@@ -66,16 +66,24 @@ pub(crate) fn catalog_providers_and_accounts(
             })
         })
         .collect();
+    let latest_model_used_ts = providers
+        .iter()
+        .filter_map(|p| p.last_used_at)
+        .max()
+        .unwrap_or(0);
     providers.sort_by(|a, b| {
         crate::provider_activity::compare_activity_order(
             a.is_default,
+            a.use_count,
             a.last_used_at,
             a.created_at,
             a.display_name.as_deref().unwrap_or(&a.name),
             b.is_default,
+            b.use_count,
             b.last_used_at,
             b.created_at,
             b.display_name.as_deref().unwrap_or(&b.name),
+            latest_model_used_ts,
         )
     });
 
@@ -92,8 +100,8 @@ pub(crate) fn catalog_providers_and_accounts(
             let has_default = providers
                 .iter()
                 .any(|p| p.account.as_deref() == Some(id.as_str()) && p.is_default);
-            let (last_used_at, created_at) =
-                crate::provider_activity::effective_account_times(&activity, id, &model_ids);
+            let (last_used_at, created_at, use_count) =
+                crate::provider_activity::effective_account_activity(&activity, id, &model_ids);
             (
                 has_default,
                 crate::AccountInfo {
@@ -107,20 +115,29 @@ pub(crate) fn catalog_providers_and_accounts(
                     skip_tls_verify: a.skip_tls_verify,
                     last_used_at,
                     created_at,
+                    use_count,
                 },
             )
         })
         .collect();
+    let latest_account_used_ts = accounts_with_default
+        .iter()
+        .filter_map(|(_, a)| a.last_used_at)
+        .max()
+        .unwrap_or(0);
     accounts_with_default.sort_by(|(a_def, a), (b_def, b)| {
         crate::provider_activity::compare_activity_order(
             *a_def,
+            a.use_count,
             a.last_used_at,
             a.created_at,
             &a.id,
             *b_def,
+            b.use_count,
             b.last_used_at,
             b.created_at,
             &b.id,
+            latest_account_used_ts,
         )
     });
     let accounts: Vec<crate::AccountInfo> =
@@ -166,9 +183,11 @@ fn model_provider_info_from_catalog(
         info.endpoint = m.endpoint.clone();
         info.display_name = m.display_name.clone();
     }
-    let (last_used_at, created_at) = crate::provider_activity::model_times(activity, id);
+    let (last_used_at, created_at, use_count) =
+        crate::provider_activity::model_activity(activity, id);
     info.last_used_at = last_used_at;
     info.created_at = created_at;
+    info.use_count = use_count;
     info
 }
 
@@ -258,6 +277,7 @@ pub(crate) fn provider_info(
         display_name: None,
         last_used_at: None,
         created_at: None,
+        use_count: None,
     }
 }
 

@@ -139,13 +139,14 @@ pub struct EvalRoundDeltaRow {
     pub created_at_ms: u64,
 }
 
-/// Persisted `provider_activity` timestamp tuple.
+/// Persisted `provider_activity` timestamp and usage-count tuple.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderActivityRow {
     pub entity_kind: String,
     pub entity_id: String,
     pub last_used_at: i64,
     pub created_at: i64,
+    pub use_count: i64,
 }
 
 /// New span payload queued onto the telemetry writer actor.
@@ -323,6 +324,7 @@ enum TelemetryWriteCmd {
         entity_id: String,
         last_used_at: i64,
         created_at: i64,
+        use_count: i64,
     },
     ProviderActivityRename {
         seq: u64,
@@ -541,6 +543,7 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
                  entity_id    TEXT NOT NULL,
                  last_used_at INTEGER NOT NULL,
                  created_at   INTEGER NOT NULL,
+                 use_count    INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (entity_kind, entity_id)
              );
 
@@ -587,6 +590,23 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
             }
         }
         tx.execute_batch("PRAGMA user_version = 3;")?;
+    }
+    if version < 4 {
+        let mut existing = std::collections::HashSet::new();
+        {
+            let mut stmt = tx.prepare("PRAGMA table_info(provider_activity)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                existing.insert(name);
+            }
+        }
+        if !existing.contains("use_count") {
+            tx.execute(
+                "ALTER TABLE provider_activity ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 4;")?;
     }
     tx.commit()?;
     Ok(())
@@ -1225,15 +1245,17 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
             entity_id,
             last_used_at,
             created_at,
+            use_count,
             ..
         } => {
             tx.execute(
-                "INSERT INTO provider_activity (entity_kind, entity_id, last_used_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO provider_activity (entity_kind, entity_id, last_used_at, created_at, use_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
                      last_used_at = MAX(excluded.last_used_at, provider_activity.last_used_at),
-                     created_at = MAX(excluded.created_at, provider_activity.created_at)",
-                params![entity_kind, entity_id, last_used_at, created_at],
+                     created_at = MAX(excluded.created_at, provider_activity.created_at),
+                     use_count = MAX(excluded.use_count, provider_activity.use_count)",
+                params![entity_kind, entity_id, last_used_at, created_at, use_count],
             )?;
             Ok(())
         }
@@ -1243,23 +1265,30 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
             new_id,
             ..
         } => {
-            if let Ok((last_used_at, created_at)) = tx.query_row(
-                "SELECT last_used_at, created_at FROM provider_activity
+            if let Ok((last_used_at, created_at, use_count)) = tx.query_row(
+                "SELECT last_used_at, created_at, use_count FROM provider_activity
                  WHERE entity_kind = ?1 AND entity_id = ?2",
                 params![entity_kind, old_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
             ) {
                 tx.execute(
                     "DELETE FROM provider_activity WHERE entity_kind = ?1 AND entity_id = ?2",
                     params![entity_kind, old_id],
                 )?;
                 tx.execute(
-                    "INSERT INTO provider_activity (entity_kind, entity_id, last_used_at, created_at)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO provider_activity (entity_kind, entity_id, last_used_at, created_at, use_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
                          last_used_at = MAX(excluded.last_used_at, provider_activity.last_used_at),
-                         created_at = MAX(excluded.created_at, provider_activity.created_at)",
-                    params![entity_kind, new_id, last_used_at, created_at],
+                         created_at = MAX(excluded.created_at, provider_activity.created_at),
+                         use_count = MAX(excluded.use_count, provider_activity.use_count)",
+                    params![entity_kind, new_id, last_used_at, created_at, use_count],
                 )?;
             }
             Ok(())
@@ -2383,6 +2412,7 @@ impl TelemetryDb {
         entity_id: &str,
         last_used_at: i64,
         created_at: i64,
+        use_count: i64,
     ) {
         let seq = self.next_seq();
         self.send_nonblocking(TelemetryWriteCmd::ProviderActivityUpsert {
@@ -2391,6 +2421,7 @@ impl TelemetryDb {
             entity_id: entity_id.to_string(),
             last_used_at,
             created_at,
+            use_count: use_count.max(0),
         });
     }
 
@@ -2713,7 +2744,7 @@ impl TelemetryDb {
             return Vec::new();
         };
         let Ok(mut stmt) = conn.prepare(
-            "SELECT entity_kind, entity_id, last_used_at, created_at
+            "SELECT entity_kind, entity_id, last_used_at, created_at, use_count
              FROM provider_activity",
         ) else {
             return Vec::new();
@@ -2724,6 +2755,7 @@ impl TelemetryDb {
                 entity_id: row.get(1)?,
                 last_used_at: row.get(2)?,
                 created_at: row.get(3)?,
+                use_count: row.get::<_, i64>(4)?.max(0),
             })
         }) else {
             return Vec::new();

@@ -64,7 +64,7 @@ import {
   type MergedUpstreamModel,
 } from '../lib/providerEndpoints';
 import { loadSettingsUiState, patchSettingsUiState } from '../lib/settingsUiState';
-import { sortModelsByLabel, sortProviderGroupsByAccountId } from '../lib/modelSort';
+import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import { sortReasoningLevels, STANDARD_REASONING_LEVELS } from '../lib/reasoningLevels';
 import {
   normalizeGeminiBaseUrl,
@@ -1068,6 +1068,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
             skip_tls_verify: p.skip_tls_verify,
             last_used_at: p.last_used_at,
             created_at: p.created_at,
+            use_count: p.use_count,
           },
           models: [],
           endpoints: [],
@@ -1076,8 +1077,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       groupMap.get(accId)!.models.push(p);
     }
 
-    // 稳定排序：只按名称。管理面板里“设为默认 / 最近使用”不能改变分组先后，否则每次激活都会整组跳位。
-    return sortProviderGroupsByAccountId(Array.from(groupMap.values()));
+    // 统一排序：选中模型的提供商置顶 → 刚好新增（含无模型提供商）→ 使用频次倒序 → 最近活跃倒序 → 最近添加倒序 → 名称序。
+    return sortProviderGroups(Array.from(groupMap.values()), (m) => m.name, config.default_provider);
   }, [config]);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -1383,7 +1384,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                         ) : (
                           (() => {
                             const duplicateBadges = computeDuplicateModelBadges(models);
-                            return sortModelsByLabel(models, (m) => m.name, providerDisplayName)
+                            return sortModelsForDisplay(models, (m) => m.name, providerDisplayName, config.default_provider)
                             .map((p) => {
                               const modelTitle = providerDisplayName(p);
                               const modelProto = resolveModelProtocol(p, groupEndpoints);

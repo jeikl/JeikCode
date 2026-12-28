@@ -23,7 +23,7 @@ Shard lookup: `jeikcode storage inspect <session_id_or_keyword>`
 | | `eval_round_deltas` | Per-round API params, window usage, and deltas | `session_id`, `eval_seq`, `turn_id`, `round_index`, `provider`, `model`, `provider_model`, `context_bundle_sha256`, `options_json`, `used_tokens`, `ctx_window`, `utilization`, `ttft_ms`, `elapsed_ms`, `finish_reason`, `messages_delta_blob`, `response_msg_blob`, `rewound` |
 | | `model_switches` | Model switch records and wait latency | `session_id`, `provider`, `model`, `reasoning_effort`, `status`, `requested_at`, `applied_at`, `wait_ms`, `context_window`, `max_tokens`, `thinking_budget` |
 | | `session_telemetry_kv` | Cumulative session telemetry summary | `session_id`, `payload_json`, `rev`, `updated_at_ms` |
-| | `provider_activity` | Account and model activity timestamps | `entity_kind`, `entity_id`, `last_used_at`, `created_at` |
+| | `provider_activity` | Account and model activity timestamps and usage counts | `entity_kind`, `entity_id`, `last_used_at`, `created_at`, `use_count` |
 | `data/blobs/meta.db` | `blobs_meta` | Image, artifact, and bundle metadata | `sha256`, `kind`, `media_type`, `raw_bytes`, `stored_bytes`, `pinned`, `unpinned_at_ms` |
 | | `blob_refs` | Blob ownership references | `sha256`, `owner_kind`, `owner_id` |
 

@@ -311,11 +311,11 @@ fn migrate_provider_activity(
             return;
         };
         for (id, rec) in parsed.accounts {
-            db.upsert_provider_activity("account", &id, rec.last_used_at, rec.created_at);
+            db.upsert_provider_activity("account", &id, rec.last_used_at, rec.created_at, 0);
             report.provider_activity_rows = report.provider_activity_rows.saturating_add(1);
         }
         for (id, rec) in parsed.models {
-            db.upsert_provider_activity("model", &id, rec.last_used_at, rec.created_at);
+            db.upsert_provider_activity("model", &id, rec.last_used_at, rec.created_at, 0);
             report.provider_activity_rows = report.provider_activity_rows.saturating_add(1);
         }
         db.set_meta_value(META_PROVIDER_INIT_KEY, "1");
