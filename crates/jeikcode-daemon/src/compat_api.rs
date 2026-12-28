@@ -62,8 +62,10 @@ use jeikcode_config::config::Config;
 #[path = "compat_stream.rs"]
 mod compat_stream;
 use compat_stream::{
-    apply_artifact_event, close_open_artifact_fences, format_compat_error_response,
-    CompatErrorTracker, CompatProjector, SseChunk,
+    anthropic_stop_reason, apply_artifact_event, close_open_artifact_fences, compat_error_object,
+    format_compat_error_response, openai_finish_reason, responses_terminal_status,
+    select_final_answer_text, CompatBackgroundTaskTracker, CompatErrorTracker, CompatProjector,
+    CompatUsageTracker, SseChunk,
 };
 
 // ─── Shared turn intake ─────────────────────────────────────────────────────
@@ -1543,6 +1545,9 @@ async fn collect_compat_response_with_guard(
     let mut saw_stopped = false;
     let mut saw_terminal = false;
     let mut error_tracker = CompatErrorTracker::default();
+    let mut usage_tracker = CompatUsageTracker::default();
+    let mut background_tasks = CompatBackgroundTaskTracker::default();
+    let mut elapsed_ms: Option<u64> = None;
     let mut tokens = 0usize;
     let mut last_tool_is_todo = false;
     let mut artifact_open = std::collections::HashMap::new();
@@ -1553,9 +1558,16 @@ async fn collect_compat_response_with_guard(
             saw_terminal = true;
         }
         error_tracker.observe(&event);
+        usage_tracker.observe(&event);
+        background_tasks.observe(&event);
         // Still run projector for any side effects / ordering consistency.
         let _ = projector.project(event.clone());
         match event {
+            ChatEvent::SessionAssigned { session_id: sid } => {
+                if !sid.trim().is_empty() {
+                    session_id = sid;
+                }
+            }
             ChatEvent::TextDelta { content, .. } => current_block.push_str(&content),
             ChatEvent::ArtifactStart { .. }
             | ChatEvent::ArtifactContent { .. }
@@ -1615,11 +1627,17 @@ async fn collect_compat_response_with_guard(
                 tokens: t,
                 session_id: sid,
                 stop_reason: sr,
+                elapsed_ms: ems,
                 ..
             } => {
                 tokens = t;
-                session_id = sid;
+                if !sid.trim().is_empty() {
+                    session_id = sid;
+                }
                 stop_reason = sr;
+                if ems.is_some() {
+                    elapsed_ms = ems;
+                }
                 saw_done = true;
                 current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
             }
@@ -1628,7 +1646,7 @@ async fn collect_compat_response_with_guard(
             }
             ChatEvent::Stopped => {
                 saw_stopped = true;
-                stop_reason = stop_reason.or_else(|| Some("stopped".to_string()));
+                stop_reason = stop_reason.or_else(|| Some("cancelled".to_string()));
                 current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
             }
             _ => {}
@@ -1642,57 +1660,29 @@ async fn collect_compat_response_with_guard(
 
     // 非流式只交付最后一段对用户的回答（工具前的中间旁白丢掉），但这一段里的
     // markdown / 代码围栏 / kjson 等混合格式必须原样留下。
-    // 特殊情况（Todo 拦截提醒兜底）：如果该回合以 todo 打勾工具收尾，且打勾前已经有主要业务输出（pre），
-    // 打勾后的文本（post）往往只是客套话（如“草案已核对完毕”），字数显著少于打勾前。此时智能回锚取打勾前的核心正文。
-    let chosen_text = {
-        let valid_blocks: Vec<&String> = text_blocks
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        if valid_blocks.is_empty() {
-            String::new()
-        } else if valid_blocks.len() == 1 {
-            valid_blocks[0].clone()
-        } else {
-            let post = valid_blocks[valid_blocks.len() - 1];
-            let pre = valid_blocks[valid_blocks.len() - 2];
-            // 防误杀严密判定：必须同时满足以下条件才触发回锚：
-            // 1. 最后一个调用的工具是待办工具（last_tool_is_todo）；
-            // 2. 打勾前的正文长度严格大于打勾后的正文长度（pre > post）；
-            // 3. 打勾前的正文达到实质性规模（>= 150 字符）或者字数是后者的 2 倍以上（表明前段是核心成果，后段只是客套附言）。
-            // 这样对于日常用户主动说“帮我勾掉任务1”等两段都很短的普通对话，绝不会误杀！
-            // ⚠️ 受保护算法（不要改）：最终回复选段。
-            // 当最后一个工具是待办工具、且打勾前的正文严格长于打勾后的正文，
-            // 并且打勾前正文达到实质性规模（>= 150 字符，或长度至少是后者的 2 倍）时，
-            // 取**打勾前**那一段作为最终回复；否则取最后一段。
-            // 这防止“勾完待办后只回一句客套话”把真正的交付正文覆盖掉；
-            // 两个条件同时限制了短对话（“帮我勾掉任务 1”）不会被误杀。
-            // 任何重构都不得改变判定条件或选段顺序。
-            let is_asymmetric_todo_nudge = last_tool_is_todo
-                && pre.trim().chars().count() > post.trim().chars().count()
-                && (pre.trim().chars().count() >= 150 || pre.trim().len() >= post.trim().len() * 2);
-            if is_asymmetric_todo_nudge {
-                pre.clone()
-            } else {
-                post.clone()
-            }
-        }
-    };
+    // 与流式 `CompatProjector::final_answer()` 共用受保护的 `select_final_answer_text`。
+    let chosen_text = select_final_answer_text(&text_blocks, last_tool_is_todo);
 
+    let has_answer_text = !chosen_text.trim().is_empty();
     let final_error = if saw_done {
-        error_tracker.resolve_on_done(stop_reason.as_deref(), !chosen_text.trim().is_empty())
+        error_tracker.resolve_on_done(stop_reason.as_deref(), has_answer_text)
     } else if let Some(err) = error_tracker.take_recorded_error() {
+        if stop_reason.is_none() {
+            stop_reason = Some(if saw_stopped { "cancelled" } else { "error" }.to_string());
+        }
         Some(err)
-    } else if chosen_text.trim().is_empty() {
-        Some(if saw_stopped {
-            "Turn was interrupted before producing output.".to_string()
-        } else if !saw_terminal {
-            "Chat stream closed unexpectedly before completing the response.".to_string()
+    } else if saw_stopped {
+        Some(if has_answer_text {
+            "Turn was interrupted before completing.".to_string()
         } else {
-            "Chat stream closed without producing output.".to_string()
+            "Turn was interrupted before producing output.".to_string()
         })
+    } else if !saw_terminal {
+        stop_reason = stop_reason.or_else(|| Some("stream_closed".to_string()));
+        Some("Chat stream closed unexpectedly before completing the response.".to_string())
     } else {
-        None
+        stop_reason = stop_reason.or_else(|| Some("error".to_string()));
+        Some("Chat stream closed without producing output.".to_string())
     };
 
     let final_text = match final_error.as_deref() {
@@ -1707,6 +1697,17 @@ async fn collect_compat_response_with_guard(
     if let Some(ref reason) = stop_reason {
         jeikcode_meta["stop_reason"] = json!(reason);
     }
+    if let Some(ems) = elapsed_ms {
+        jeikcode_meta["elapsed_ms"] = json!(ems);
+    }
+    usage_tracker.apply_meta(&mut jeikcode_meta);
+    let bg_tasks = background_tasks.to_json_vec();
+    if !bg_tasks.is_empty() {
+        jeikcode_meta["background_tasks"] = json!(bg_tasks);
+    }
+    let err_obj = final_error
+        .as_deref()
+        .map(|err| compat_error_object(err, stop_reason.as_deref()));
     if let Some(ref err) = final_error {
         jeikcode_meta["error"] = json!(err);
     }
@@ -1723,7 +1724,7 @@ async fn collect_compat_response_with_guard(
             if !tool_trace.is_empty() {
                 message["jeikcode_tools"] = json!(tool_trace);
             }
-            Json(json!({
+            let mut body = json!({
                 "id": id,
                 "object": "chat.completion",
                 "created": created,
@@ -1731,16 +1732,15 @@ async fn collect_compat_response_with_guard(
                 "choices": [{
                     "index": 0,
                     "message": message,
-                    "finish_reason": "stop"
+                    "finish_reason": openai_finish_reason(stop_reason.as_deref())
                 }],
-                "usage": {
-                    "prompt_tokens": 0,
-                    "completion_tokens": tokens,
-                    "total_tokens": tokens
-                },
+                "usage": usage_tracker.openai_chat_usage(tokens),
                 "jeikcode": jeikcode_meta
-            }))
-            .into_response()
+            });
+            if let Some(err) = err_obj {
+                body["error"] = err;
+            }
+            Json(body).into_response()
         }
         WireFormat::OpenAiResponses => {
             let mut output = Vec::new();
@@ -1756,22 +1756,31 @@ async fn collect_compat_response_with_guard(
                     "content": [{"type": "output_text", "text": tool_trace}]
                 }));
             }
+            let (status, incomplete_details) =
+                responses_terminal_status(stop_reason.as_deref(), final_error.is_some());
             output.push(json!({
                 "type": "message",
                 "role": "assistant",
+                "status": status,
                 "content": [{"type": "output_text", "text": final_text}]
             }));
-            Json(json!({
+            let mut body = json!({
                 "id": id,
                 "object": "response",
                 "created_at": created,
                 "model": model,
-                "status": "completed",
+                "status": status,
                 "output": output,
-                "usage": { "total_tokens": tokens },
+                "usage": usage_tracker.openai_responses_usage(tokens),
                 "jeikcode": jeikcode_meta
-            }))
-            .into_response()
+            });
+            if let Some(details) = incomplete_details {
+                body["incomplete_details"] = details;
+            }
+            if let Some(err) = err_obj {
+                body["error"] = err;
+            }
+            Json(body).into_response()
         }
         WireFormat::Anthropic => {
             let mut content = Vec::new();
@@ -1782,18 +1791,21 @@ async fn collect_compat_response_with_guard(
                 content.push(json!({"type": "text", "text": tool_trace}));
             }
             content.push(json!({"type": "text", "text": final_text}));
-            Json(json!({
+            let mut body = json!({
                 "id": id,
                 "type": "message",
                 "role": "assistant",
                 "model": model,
                 "content": content,
-                "stop_reason": "end_turn",
+                "stop_reason": anthropic_stop_reason(stop_reason.as_deref()),
                 "stop_sequence": null,
-                "usage": { "input_tokens": 0, "output_tokens": tokens },
+                "usage": usage_tracker.anthropic_usage(tokens),
                 "jeikcode": jeikcode_meta
-            }))
-            .into_response()
+            });
+            if let Some(err) = err_obj {
+                body["error"] = err;
+            }
+            Json(body).into_response()
         }
     }
 }
@@ -2785,7 +2797,239 @@ mod tests {
             body_part
                 .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str()),
-            Some("partial ok")
+            Some(
+                format!(
+                    "partial ok\n\nTurn was interrupted before completing.\n\n{}",
+                    compat_stream::COMPAT_ERROR_GUIDANCE
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            body_part.pointer("/error/code").and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_compat_response_tracks_billing_vs_context_and_surviving_bg_tasks() {
+        use jeikcode_kernel::tool::TaskKind;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(ChatEvent::SessionAssigned {
+            session_id: "sess-billing".into(),
+        });
+        let _ = tx.send(ChatEvent::TokenUsage {
+            prompt: 1000,
+            completion: 100,
+            total: 1100,
+            cached: 200,
+            turn_id: 1,
+            request_id: Some(1),
+            message_id: None,
+            ttft_ms: Some(100),
+            output_tps: Some(25.0),
+        });
+        let _ = tx.send(ChatEvent::TokenUsage {
+            prompt: 2000,
+            completion: 300,
+            total: 2300,
+            cached: 1400,
+            turn_id: 1,
+            request_id: Some(2),
+            message_id: None,
+            ttft_ms: Some(80),
+            output_tps: Some(40.0),
+        });
+        let _ = tx.send(ChatEvent::ToolTiming {
+            id: "call_srv".into(),
+            name: "bash".into(),
+            status: "detached".into(),
+            started_at: 1,
+            finished_at: Some(2),
+            duration_ms: Some(50),
+            switch_ms: 5,
+            task_id: Some("srv_1".into()),
+            background_kind: Some(TaskKind::DetachedService),
+        });
+        let _ = tx.send(ChatEvent::Steered {
+            count: 1,
+            inputs: Vec::new(),
+            client_input_ids: Vec::new(),
+            timestamps: Vec::new(),
+            anchor_message_id: None,
+        });
+        let _ = tx.send(ChatEvent::ModelSwitch {
+            provider: "other".into(),
+            model: "other-m".into(),
+            reasoning_effort: None,
+            context_window: None,
+            max_tokens: None,
+            thinking_budget: None,
+            message_id: "m1".into(),
+            requested_at: 1,
+            applied_at: 2,
+        });
+        let _ = tx.send(ChatEvent::TextDelta {
+            content: "final answer".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let _ = tx.send(ChatEvent::Done {
+            tokens: 2300,
+            tool_calls: 1,
+            session_id: "sess-billing".into(),
+            stop_reason: Some("stopped".into()),
+            message: None,
+            message_id: None,
+            explained_by_event_id: None,
+            elapsed_ms: Some(1234),
+        });
+        drop(tx);
+
+        let body = read_response_json(
+            collect_compat_response(
+                rx,
+                WireFormat::Anthropic,
+                "acc/m".into(),
+                Some("u-bill".into()),
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body.pointer("/content/0/text").and_then(Value::as_str),
+            Some("final answer")
+        );
+        assert_eq!(
+            body.pointer("/usage/input_tokens").and_then(Value::as_u64),
+            Some(1400)
+        );
+        assert_eq!(
+            body.pointer("/usage/cache_read_input_tokens")
+                .and_then(Value::as_u64),
+            Some(1600)
+        );
+        assert_eq!(
+            body.pointer("/usage/output_tokens").and_then(Value::as_u64),
+            Some(400)
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/elapsed_ms").and_then(Value::as_u64),
+            Some(1234)
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/context_usage/prompt_tokens")
+                .and_then(Value::as_u64),
+            Some(2000)
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/background_tasks/0/task_id")
+                .and_then(Value::as_str),
+            Some("srv_1")
+        );
+        assert!(body.pointer("/error").is_none());
+        let raw = body.to_string();
+        assert!(!raw.contains("steered") && !raw.contains("model_switch"));
+    }
+
+    #[tokio::test]
+    async fn collect_compat_response_partial_abrupt_close_and_max_rounds_surface_in_body() {
+        // 1. 已有部分输出但未收到终态即断流/重启：必须在正文末尾追加异常反馈
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(ChatEvent::TextDelta {
+            content: "half before crash".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        drop(tx);
+        let body = read_response_json(
+            collect_compat_response(
+                rx,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let text = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            text.starts_with("half before crash")
+                && text.contains("Chat stream closed unexpectedly")
+                && text.contains(compat_stream::COMPAT_ERROR_GUIDANCE),
+            "{text}"
+        );
+        assert_eq!(
+            body.pointer("/error/code").and_then(Value::as_str),
+            Some("stream_closed")
+        );
+        assert_eq!(
+            body.pointer("/jeikcode/stop_reason")
+                .and_then(Value::as_str),
+            Some("stream_closed")
+        );
+
+        // 2. 已有部分输出但撞到 max_rounds：finish_reason=length 且正文给出反馈
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let _ = tx2.send(ChatEvent::TextDelta {
+            content: "partial rounds".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let _ = tx2.send(ChatEvent::Done {
+            tokens: 10,
+            tool_calls: 5,
+            session_id: "s-max".into(),
+            stop_reason: Some("max_rounds".into()),
+            message: None,
+            message_id: None,
+            explained_by_event_id: None,
+            elapsed_ms: Some(900),
+        });
+        drop(tx2);
+        let body2 = read_response_json(
+            collect_compat_response(
+                rx2,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body2
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str),
+            Some("length")
+        );
+        let text2 = body2
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(text2.contains("partial rounds") && text2.contains("maximum round limit"));
+        assert_eq!(
+            body2.pointer("/error/code").and_then(Value::as_str),
+            Some("max_rounds")
         );
     }
 }
