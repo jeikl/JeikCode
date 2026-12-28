@@ -1568,6 +1568,7 @@ impl SessionManager {
             } else {
                 None
             },
+            None,
         )
     }
 
@@ -2165,6 +2166,7 @@ impl SessionManager {
                             meta.backfilled,
                             &meta.flushed_slice_keys,
                             Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
+                            Some(pos),
                         )?;
                         return Ok(Some(updated_out));
                     }
@@ -2206,6 +2208,7 @@ impl SessionManager {
                             meta.backfilled,
                             &meta.flushed_slice_keys,
                             Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
+                            Some(insert_at),
                         )?;
                         let rewrite_ms = rewrite_started.elapsed().as_millis() as u64;
                         tracing::info!(
@@ -2414,6 +2417,7 @@ impl SessionManager {
                 meta.backfilled,
                 &meta.flushed_slice_keys,
                 Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
+                None,
             )?;
             Ok(true)
         })
@@ -2454,6 +2458,7 @@ impl SessionManager {
             backfilled,
             &[],
             None,
+            None,
         )
     }
 
@@ -2467,6 +2472,7 @@ impl SessionManager {
         backfilled: bool,
         flushed_slice_keys: &[String],
         preserved_prompt_ids: Option<(&[String], &[String])>,
+        timeline_only_index: Option<usize>,
     ) -> SessionResult<()> {
         if records.len() > 200 {
             super::perf_trace::record_phase_mem("disp_rewrite_start");
@@ -2521,9 +2527,18 @@ impl SessionManager {
         let mut bytes = Vec::with_capacity(records.len() * 512);
         let mut index_rows = Vec::with_capacity(records.len());
         #[cfg(feature = "codeintel")]
-        let mut timeline_rows = Vec::with_capacity(records.len());
+        let timeline_delta_idx = timeline_only_index
+            .filter(|&idx| records.get(idx).is_some_and(|record| record.id.is_some()));
+        #[cfg(feature = "codeintel")]
+        let timeline_replace_all = timeline_delta_idx.is_none();
+        #[cfg(feature = "codeintel")]
+        let mut timeline_rows = Vec::with_capacity(if timeline_replace_all {
+            records.len()
+        } else {
+            1
+        });
         let mut next_seq = 0u64;
-        for record in records {
+        for (record_idx, record) in records.iter().enumerate() {
             next_seq = next_seq.saturating_add(1);
             let mut record = record.clone();
             record.v = DISPLAY_VERSION;
@@ -2552,9 +2567,11 @@ impl SessionManager {
                 },
             });
             #[cfg(feature = "codeintel")]
-            timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
-                &record,
-            ));
+            if timeline_replace_all || timeline_delta_idx == Some(record_idx) {
+                timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
+                    &record,
+                ));
+            }
         }
         self.write_display_log_with_timeline_rows(
             &path,
@@ -2562,6 +2579,8 @@ impl SessionManager {
             MAX_DISPLAY_BYTES,
             #[cfg(feature = "codeintel")]
             timeline_rows,
+            #[cfg(feature = "codeintel")]
+            timeline_replace_all,
         )?;
         if self.write_display_index(id, &index_rows).is_err() {
             self.remove_display_index(id);

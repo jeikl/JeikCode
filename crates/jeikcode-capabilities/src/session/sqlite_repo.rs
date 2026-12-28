@@ -1944,63 +1944,16 @@ impl SqliteSessionStore {
             } else {
                 std::collections::HashSet::new()
             };
-            for (idx, rec) in parsed.into_iter().enumerate() {
-                // Namespace `DisplayRecord.id` by `session_id` because `timeline_items.id` is
-                // UNIQUE shard-wide and forked sessions preserve parent `DisplayRecord.id` values.
-                // Reuse pre-namespaced `raw_id` rows belonging to this exact session so existing
-                // v2/pre-fix shards update in place without cascade-deleting `timeline_parts`.
-                let (item_id, exists) = match rec.id {
-                    Some(raw_id) => {
-                        let namespaced = format!("{sid}:{raw_id}");
-                        let has_namespaced = tx
-                            .query_row(
-                                "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
-                                params![namespaced, sid],
-                                |_| Ok(()),
-                            )
-                            .optional()
-                            .map_err(io_err)?
-                            .is_some();
-                        if has_namespaced {
-                            (namespaced, true)
-                        } else {
-                            let has_legacy = tx
-                                .query_row(
-                                    "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
-                                    params![raw_id, sid],
-                                    |_| Ok(()),
-                                )
-                                .optional()
-                                .map_err(io_err)?
-                                .is_some();
-                            if has_legacy {
-                                (raw_id, true)
-                            } else {
-                                (namespaced, false)
-                            }
-                        }
-                    }
-                    None => {
-                        let fallback =
-                            format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32));
-                        let has_fallback = tx
-                            .query_row(
-                                "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
-                                params![fallback, sid],
-                                |_| Ok(()),
-                            )
-                            .optional()
-                            .map_err(io_err)?
-                            .is_some();
-                        (fallback, has_fallback)
-                    }
-                };
-                if replace_all {
-                    retained_ids.insert(item_id.clone());
-                }
-                let stop_reason: Option<String> = None;
-                if exists {
-                    tx.execute(
+            {
+                let mut stmt_has_item = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
+                    )
+                    .map_err(io_err)?;
+                // 仅在至少一个字段实际变化时执行 UPDATE，避免无变更行触发
+                // `timeline_au` 把整段 trigram FTS5 索引逐行删除并重建。
+                let mut stmt_update_item = tx
+                    .prepare_cached(
                         "UPDATE timeline_items
                          SET content_text = ?3,
                              reasoning_text = ?4,
@@ -2012,35 +1965,31 @@ impl SqliteSessionStore {
                              notice_kind = ?10,
                              severity = ?11,
                              created_at_ms = CASE WHEN created_at_ms = 0 AND ?12 > 0 THEN ?12 ELSE created_at_ms END
-                         WHERE id = ?1 AND session_id = ?2",
-                        params![
-                            item_id,
-                            sid,
-                            rec.content,
-                            rec.reasoning,
-                            rec.tool_name,
-                            rec.tool_args,
-                            rec.tool_output_idx,
-                            i64::from(rec.is_error),
-                            rec.elapsed_ms.map(|v| v as i64),
-                            rec.notice_kind,
-                            rec.severity,
-                            rec.created_at as i64,
-                        ],
+                         WHERE id = ?1 AND session_id = ?2
+                           AND (
+                               content_text IS NOT ?3
+                               OR reasoning_text IS NOT ?4
+                               OR tool_name IS NOT ?5
+                               OR tool_args_idx IS NOT ?6
+                               OR tool_output_idx IS NOT COALESCE(?7, tool_output_idx)
+                               OR is_error IS NOT ?8
+                               OR elapsed_ms IS NOT ?9
+                               OR notice_kind IS NOT ?10
+                               OR severity IS NOT ?11
+                               OR (created_at_ms = 0 AND ?12 > 0)
+                           )",
                     )
                     .map_err(io_err)?;
-                } else {
-                    let allocated: i64 = tx
-                        .query_row(
-                            "UPDATE session_heads
-                             SET next_seq = next_seq + 1
-                             WHERE id = ?1
-                             RETURNING next_seq - 1",
-                            params![sid],
-                            |row| row.get(0),
-                        )
-                        .map_err(io_err)?;
-                    tx.execute(
+                let mut stmt_alloc_seq = tx
+                    .prepare_cached(
+                        "UPDATE session_heads
+                         SET next_seq = next_seq + 1
+                         WHERE id = ?1
+                         RETURNING next_seq - 1",
+                    )
+                    .map_err(io_err)?;
+                let mut stmt_insert_item = tx
+                    .prepare_cached(
                         "INSERT INTO timeline_items (
                              id, session_id, seq, turn_id, role, item_kind, audience, synthetic,
                              is_root_turn, client_input_id, content_text, reasoning_text,
@@ -2050,34 +1999,102 @@ impl SqliteSessionStore {
                              ?1, ?2, ?3, ?4, ?5, 'message', 'both', ?6, ?7, NULL, ?8, ?9,
                              ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
                          )",
-                        params![
-                            item_id,
-                            sid,
-                            allocated,
-                            rec.turn_id as i64,
-                            rec.role,
-                            i64::from(rec.synthetic),
-                            i64::from(!rec.synthetic && !rec.is_steer),
-                            rec.content,
-                            rec.reasoning,
-                            rec.tool_name,
-                            rec.tool_args,
-                            rec.tool_output_idx,
-                            stop_reason,
-                            i64::from(rec.is_error),
-                            rec.elapsed_ms.map(|v| v as i64),
-                            rec.notice_kind,
-                            rec.severity,
-                            rec.created_at as i64,
-                        ],
                     )
                     .map_err(io_err)?;
+
+                for (idx, rec) in parsed.into_iter().enumerate() {
+                    // Namespace `DisplayRecord.id` by `session_id` because `timeline_items.id` is
+                    // UNIQUE shard-wide and forked sessions preserve parent `DisplayRecord.id` values.
+                    // Reuse pre-namespaced `raw_id` rows belonging to this exact session so existing
+                    // v2/pre-fix shards update in place without cascade-deleting `timeline_parts`.
+                    let (item_id, exists) = match rec.id {
+                        Some(raw_id) => {
+                            let namespaced = format!("{sid}:{raw_id}");
+                            let has_namespaced = stmt_has_item
+                                .query_row(params![namespaced, sid], |_| Ok(()))
+                                .optional()
+                                .map_err(io_err)?
+                                .is_some();
+                            if has_namespaced {
+                                (namespaced, true)
+                            } else {
+                                let has_legacy = stmt_has_item
+                                    .query_row(params![raw_id, sid], |_| Ok(()))
+                                    .optional()
+                                    .map_err(io_err)?
+                                    .is_some();
+                                if has_legacy {
+                                    (raw_id, true)
+                                } else {
+                                    (namespaced, false)
+                                }
+                            }
+                        }
+                        None => {
+                            let fallback =
+                                format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32));
+                            let has_fallback = stmt_has_item
+                                .query_row(params![fallback, sid], |_| Ok(()))
+                                .optional()
+                                .map_err(io_err)?
+                                .is_some();
+                            (fallback, has_fallback)
+                        }
+                    };
+                    if replace_all {
+                        retained_ids.insert(item_id.clone());
+                    }
+                    let stop_reason: Option<String> = None;
+                    if exists {
+                        stmt_update_item
+                            .execute(params![
+                                item_id,
+                                sid,
+                                rec.content,
+                                rec.reasoning,
+                                rec.tool_name,
+                                rec.tool_args,
+                                rec.tool_output_idx,
+                                i64::from(rec.is_error),
+                                rec.elapsed_ms.map(|v| v as i64),
+                                rec.notice_kind,
+                                rec.severity,
+                                rec.created_at as i64,
+                            ])
+                            .map_err(io_err)?;
+                    } else {
+                        let allocated: i64 = stmt_alloc_seq
+                            .query_row(params![sid], |row| row.get(0))
+                            .map_err(io_err)?;
+                        stmt_insert_item
+                            .execute(params![
+                                item_id,
+                                sid,
+                                allocated,
+                                rec.turn_id as i64,
+                                rec.role,
+                                i64::from(rec.synthetic),
+                                i64::from(!rec.synthetic && !rec.is_steer),
+                                rec.content,
+                                rec.reasoning,
+                                rec.tool_name,
+                                rec.tool_args,
+                                rec.tool_output_idx,
+                                stop_reason,
+                                i64::from(rec.is_error),
+                                rec.elapsed_ms.map(|v| v as i64),
+                                rec.notice_kind,
+                                rec.severity,
+                                rec.created_at as i64,
+                            ])
+                            .map_err(io_err)?;
+                    }
                 }
             }
             if replace_all {
                 let existing_ids: Vec<String> = {
                     let mut stmt = tx
-                        .prepare("SELECT id FROM timeline_items WHERE session_id = ?1")
+                        .prepare_cached("SELECT id FROM timeline_items WHERE session_id = ?1")
                         .map_err(io_err)?;
                     let out = stmt
                         .query_map(params![sid], |row| row.get::<_, String>(0))
@@ -2086,9 +2103,13 @@ impl SqliteSessionStore {
                         .map_err(io_err)?;
                     out
                 };
+                let mut stmt_delete_item = tx
+                    .prepare_cached("DELETE FROM timeline_items WHERE id = ?1")
+                    .map_err(io_err)?;
                 for old_id in existing_ids {
                     if !retained_ids.contains(&old_id) {
-                        tx.execute("DELETE FROM timeline_items WHERE id = ?1", params![old_id])
+                        stmt_delete_item
+                            .execute(params![old_id])
                             .map_err(io_err)?;
                     }
                 }
@@ -2729,6 +2750,144 @@ mod tests {
             })
             .unwrap();
         assert_eq!(leftover_chunks, 0);
+        engine.graceful_shutdown();
+    }
+
+    #[test]
+    fn index_timeline_rows_skips_unchanged_fts_updates_and_supports_delta_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(ShardedSqliteEngine::open(dir.path(), Some(1)).unwrap());
+        let blobs = Arc::new(GlobalBlobStore::open(dir.path().join("blobs")).unwrap());
+        let store = SqliteSessionStore::new(Arc::clone(&engine), blobs);
+        let sid = "s-tl-diff";
+        engine
+            .shard(sid)
+            .write_immediate(move |tx| {
+                tx.execute(
+                    "INSERT INTO session_heads (id, generation, next_seq, cache_epoch, turn_counter, request_counter, meta_json, updated_at_ms)
+                     VALUES (?1, 1, 1, 0, 0, 0, '{}', 1)",
+                    params![sid],
+                )
+                .map_err(io_err)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let make_row =
+            |id: &str, role: &str, content: &str, turn_id: u64, created_at: u64| TimelineIndexRow {
+                id: Some(id.to_string()),
+                turn_id,
+                index: turn_id as u32,
+                role: role.to_string(),
+                content: content.to_string(),
+                reasoning: None,
+                tool_name: None,
+                tool_args: None,
+                tool_output_idx: None,
+                synthetic: false,
+                is_steer: false,
+                is_error: false,
+                elapsed_ms: None,
+                notice_kind: None,
+                severity: None,
+                created_at,
+            };
+
+        let initial = vec![
+            make_row("u1", "user", "alpha_query_token", 1, 100),
+            make_row("a1", "assistant", "beta_answer_token", 1, 200),
+            make_row("u2", "user", "gamma_followup_token", 2, 300),
+        ];
+        store.index_timeline_rows(sid, initial, true).unwrap();
+
+        // 记录无变更前后的写连接 `total_changes()`，证明未改动行不会触发 `timeline_au` 重写 FTS5。
+        let before_write: i64 = engine
+            .shard(sid)
+            .write_immediate(|tx| {
+                tx.query_row("SELECT total_changes()", [], |r| r.get(0))
+                    .map_err(io_err)
+            })
+            .unwrap();
+
+        let same_rows = vec![
+            make_row("u1", "user", "alpha_query_token", 1, 100),
+            make_row("a1", "assistant", "beta_answer_token", 1, 200),
+            make_row("u2", "user", "gamma_followup_token", 2, 300),
+        ];
+        store.index_timeline_rows(sid, same_rows, true).unwrap();
+
+        let after_noop: i64 = engine
+            .shard(sid)
+            .write_immediate(|tx| {
+                tx.query_row("SELECT total_changes()", [], |r| r.get(0))
+                    .map_err(io_err)
+            })
+            .unwrap();
+        assert_eq!(
+            after_noop, before_write,
+            "unchanged rows must not execute UPDATE or fire timeline_au FTS5 trigger"
+        );
+
+        // 单行内容变更应准确同步至 FTS5，且未改动行仍保留。
+        let updated_rows = vec![
+            make_row("u1", "user", "alpha_query_token", 1, 100),
+            make_row("a1", "assistant", "delta_updated_token", 1, 200),
+            make_row("u2", "user", "gamma_followup_token", 2, 300),
+        ];
+        store.index_timeline_rows(sid, updated_rows, true).unwrap();
+        let hits = engine
+            .shard(sid)
+            .with_reader(|conn| {
+                let old_cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timeline_fts WHERE timeline_fts MATCH 'beta_answer_token'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                let new_cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timeline_fts WHERE timeline_fts MATCH 'delta_updated_token'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                Ok((old_cnt, new_cnt))
+            })
+            .unwrap();
+        assert_eq!(hits, (0, 1));
+
+        // 增量写入单条通知（replace_all = false）应保留既有 3 行并让新通知可被 FTS5 命中。
+        let mut notice = make_row(
+            "compact:epoch:3",
+            "assistant",
+            "cold_fold_notice_token",
+            1,
+            250,
+        );
+        notice.notice_kind = Some("compaction".to_string());
+        store.index_timeline_rows(sid, vec![notice], false).unwrap();
+        let final_counts = engine
+            .shard(sid)
+            .with_reader(|conn| {
+                let total: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timeline_items WHERE session_id = ?1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                let fts_notice: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timeline_fts WHERE timeline_fts MATCH 'cold_fold_notice_token'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                Ok((total, fts_notice))
+            })
+            .unwrap();
+        assert_eq!(final_counts, (4, 1));
         engine.graceful_shutdown();
     }
 }

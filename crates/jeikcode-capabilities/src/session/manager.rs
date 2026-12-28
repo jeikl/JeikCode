@@ -5380,6 +5380,7 @@ impl SessionManager {
         bytes: &[u8],
         limit: usize,
         #[cfg(feature = "codeintel")] timeline_rows: Vec<super::sqlite_repo::TimelineIndexRow>,
+        #[cfg(feature = "codeintel")] timeline_replace_all: bool,
     ) -> SessionResult<()> {
         ensure_size("display transcript", bytes.len(), limit)?;
         #[cfg(feature = "codeintel")]
@@ -5393,7 +5394,22 @@ impl SessionManager {
                     .save_session_doc(&doc_id, doc_kind, bytes)
                     .map_err(|e| io_at(&data_dir, e))?;
                 if doc_kind == "display_log" {
-                    let _ = store.index_timeline_rows(&doc_id, timeline_rows, true);
+                    let row_count = timeline_rows.len() as u64;
+                    let idx_started =
+                        super::perf_trace::perf_trace_enabled().then(std::time::Instant::now);
+                    let _ = store.index_timeline_rows(&doc_id, timeline_rows, timeline_replace_all);
+                    if let Some(started) = idx_started {
+                        super::perf_trace::record_op(
+                            if timeline_replace_all {
+                                "timeline_index:full"
+                            } else {
+                                "timeline_index:delta"
+                            },
+                            Some(&doc_id),
+                            row_count,
+                            started.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
                 }
                 return Ok(());
             }
