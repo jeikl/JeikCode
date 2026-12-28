@@ -16,29 +16,32 @@ export function SettingsInfoTip({ text, ariaLabel }: { text: string; ariaLabel?:
     const trigger = triggerRef.current;
     if (!trigger || typeof window === 'undefined') return;
     const zoom = getPageZoom() || 1.0;
+    const vv = window.visualViewport;
+    const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+    const vpTop = (vv?.offsetTop ?? 0) / zoom;
+    const vw = (vv?.width ?? window.innerWidth) / zoom;
+    const vh = (vv?.height ?? window.innerHeight) / zoom;
     const rect = trigger.getBoundingClientRect();
     const popRect = popoverRef.current?.getBoundingClientRect();
     const popW = popRect ? popRect.width / zoom : 320;
     const popH = popRect ? popRect.height / zoom : 96;
-    const vw = window.innerWidth / zoom;
-    const vh = window.innerHeight / zoom;
     const pad = 10;
     const gap = 8;
 
-    // 优先判断相对最近滚动容器（如 .system-settings-content）及视口的上下空间，顶部不足时自动翻转向下展开。
+    // 优先判断相对最近滚动容器（如 .system-settings-content）及可见视口的上下空间，顶部不足时自动翻转向下展开。
     const scrollParent = trigger.closest('.system-settings-content, .modal-body');
-    const containerTop = scrollParent ? scrollParent.getBoundingClientRect().top / zoom : 0;
-    const containerBottom = scrollParent ? scrollParent.getBoundingClientRect().bottom / zoom : vh;
+    const containerTop = scrollParent ? scrollParent.getBoundingClientRect().top / zoom : vpTop;
+    const containerBottom = scrollParent ? scrollParent.getBoundingClientRect().bottom / zoom : vpTop + vh;
     const triggerTop = rect.top / zoom;
     const triggerBottom = rect.bottom / zoom;
-    const spaceAbove = triggerTop - Math.max(containerTop, pad);
-    const spaceBelow = Math.min(containerBottom, vh - pad) - triggerBottom;
+    const spaceAbove = triggerTop - Math.max(containerTop, vpTop + pad);
+    const spaceBelow = Math.min(containerBottom, vpTop + vh - pad) - triggerBottom;
 
     const placement: 'top' | 'bottom' =
       spaceAbove >= popH + gap || spaceAbove >= spaceBelow ? 'top' : 'bottom';
     const rawTop = placement === 'top' ? triggerTop - popH - gap : triggerBottom + gap;
-    const top = Math.max(pad, Math.min(vh - popH - pad, rawTop));
-    const left = Math.max(pad, Math.min(vw - popW - pad, rect.left / zoom));
+    const top = Math.max(vpTop + pad, Math.min(vpTop + vh - popH - pad, rawTop));
+    const left = Math.max(vpLeft + pad, Math.min(vpLeft + vw - popW - pad, rect.left / zoom));
     setCoords({ top, left, placement });
   }, []);
 
@@ -49,14 +52,19 @@ export function SettingsInfoTip({ text, ariaLabel }: { text: string; ariaLabel?:
     }
     updatePosition();
     const frame = requestAnimationFrame(updatePosition);
+    const vv = window.visualViewport;
     window.addEventListener('resize', updatePosition);
     window.addEventListener('scroll', updatePosition, true);
     window.addEventListener('jeikcode:zoom_change', updatePosition);
+    vv?.addEventListener('resize', updatePosition);
+    vv?.addEventListener('scroll', updatePosition);
     return () => {
       cancelAnimationFrame(frame);
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
       window.removeEventListener('jeikcode:zoom_change', updatePosition);
+      vv?.removeEventListener('resize', updatePosition);
+      vv?.removeEventListener('scroll', updatePosition);
     };
   }, [open, text, updatePosition]);
 

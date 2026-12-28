@@ -26,6 +26,7 @@ import {
   type TokenTtlUnit,
 } from '../lib/cidrHost';
 import { useSettings } from '../settings';
+import { getPageZoom } from '../lib/pageZoom';
 import { SettingsPaneHeader } from './SettingsPaneHeader';
 
 export interface NetworkSettingsPaneProps {
@@ -344,14 +345,24 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
   const updateUnitMenuPos = useCallback(() => {
     const el = ttlPillRef.current ?? unitBtnRef.current;
     if (!el) return;
+    const zoom = getPageZoom() || 1.0;
+    const vv = window.visualViewport;
+    const vpWidth = (vv?.width ?? window.innerWidth) / zoom;
+    const vpHeight = (vv?.height ?? window.innerHeight) / zoom;
+    const vpTop = (vv?.offsetTop ?? 0) / zoom;
+    const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
     const rect = el.getBoundingClientRect();
+    const boxTop = rect.top / zoom;
+    const boxBottom = rect.bottom / zoom;
+    const boxRight = rect.right / zoom;
+    const boxWidth = rect.width / zoom;
     const estimatedHeight = TOKEN_TTL_UNITS.length * 25 + 8;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const openUp = spaceBelow < estimatedHeight + 12 && rect.top > estimatedHeight + 12;
+    const spaceBelow = vpTop + vpHeight - boxBottom;
+    const openUp = spaceBelow < estimatedHeight + 12 && boxTop - vpTop > estimatedHeight + 12;
     setUnitMenuPos({
-      top: openUp ? rect.top - 5 : rect.bottom + 5,
-      right: Math.max(8, Math.round(window.innerWidth - rect.right)),
-      minWidth: Math.max(66, Math.ceil(rect.width)),
+      top: Math.round(openUp ? boxTop - 5 : boxBottom + 5),
+      right: Math.round(Math.max(8, vpLeft + vpWidth - boxRight)),
+      minWidth: Math.round(Math.max(66, Math.ceil(boxWidth))),
       openUp,
     });
   }, []);
@@ -382,15 +393,22 @@ export function NetworkSettingsPane({ onRegisterDirtyCheck }: NetworkSettingsPan
       setUnitMenuOpen(false);
     };
     const handleResize = () => updateUnitMenuPos();
+    const vv = window.visualViewport;
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('scroll', handleScroll, true);
     window.addEventListener('resize', handleResize);
+    window.addEventListener('jeikcode:zoom_change', handleResize);
+    vv?.addEventListener('resize', handleResize);
+    vv?.addEventListener('scroll', handleResize);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('scroll', handleScroll, true);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('jeikcode:zoom_change', handleResize);
+      vv?.removeEventListener('resize', handleResize);
+      vv?.removeEventListener('scroll', handleResize);
     };
   }, [unitMenuOpen, updateUnitMenuPos]);
 

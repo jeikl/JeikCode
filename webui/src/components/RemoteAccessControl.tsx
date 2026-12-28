@@ -37,6 +37,7 @@ import {
 import { type MsgKey } from '../i18n';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { onGlobalEvent } from '../lib/globalEvents';
+import { getPageZoom } from '../lib/pageZoom';
 import { useT } from '../settings';
 
 function resolveTlsTextEntry(t: ReturnType<typeof useT>, entry: RemoteTlsTextEntry): string {
@@ -102,11 +103,12 @@ export function RemoteAccessControl() {
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
   const [detectedIpv4, setDetectedIpv4] = useState<string[]>([]);
   const [detectedIpv6, setDetectedIpv6] = useState<string[]>([]);
-  const [hostPopoverPos, setHostPopoverPos] = useState<{ top: number; left: number; width: number }>({
-    top: 180,
-    left: 180,
-    width: 480,
-  });
+  const [hostPopoverPos, setHostPopoverPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
   const hostBoxRef = useRef<HTMLDivElement | null>(null);
   const hostInputRef = useRef<HTMLInputElement | null>(null);
   const hostPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -316,24 +318,57 @@ export function RemoteAccessControl() {
   }, [hostEntries, currentClientIp]);
 
   useEffect(() => {
-    if (!hostMenuOpen || !open) return;
+    if (!hostMenuOpen || !open) {
+      setHostPopoverPos(null);
+      return;
+    }
     const updatePos = () => {
       const el = hostBoxRef.current;
       if (!el) return;
+      const zoom = getPageZoom() || 1.0;
+      const vv = window.visualViewport;
+      const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+      const vpTop = (vv?.offsetTop ?? 0) / zoom;
+      const vpWidth = (vv?.width ?? window.innerWidth) / zoom;
+      const vpHeight = (vv?.height ?? window.innerHeight) / zoom;
+      const margin = 12;
       const rect = el.getBoundingClientRect();
-      const width = Math.min(Math.max(rect.width, 460), window.innerWidth - 24);
-      const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
-      const estHeight = 360;
-      const spaceBelow = window.innerHeight - rect.bottom - 12;
-      const top =
-        spaceBelow >= 250 || spaceBelow >= rect.top
-          ? rect.bottom + 6
-          : Math.max(12, rect.top - estHeight - 6);
-      setHostPopoverPos({ top, left, width });
+      const boxLeft = rect.left / zoom;
+      const boxTop = rect.top / zoom;
+      const boxBottom = rect.bottom / zoom;
+      const boxWidth = rect.width / zoom;
+      const minPreferred = vpWidth <= 520 ? vpWidth - margin * 2 : 460;
+      const width = Math.max(220, Math.min(Math.max(boxWidth, minPreferred), vpWidth - margin * 2));
+      const left = Math.max(
+        vpLeft + margin,
+        Math.min(boxLeft, vpLeft + vpWidth - width - margin),
+      );
+      const spaceBelow = vpTop + vpHeight - boxBottom - margin - 6;
+      const spaceAbove = boxTop - vpTop - margin - 6;
+      const openBelow = spaceBelow >= 220 || spaceBelow >= spaceAbove;
+      const maxHeight = Math.max(160, Math.min(390, openBelow ? spaceBelow : spaceAbove));
+      const top = openBelow
+        ? boxBottom + 6
+        : Math.max(vpTop + margin, boxTop - maxHeight - 6);
+      setHostPopoverPos({
+        top: Math.round(top),
+        left: Math.round(left),
+        width: Math.round(width),
+        maxHeight: Math.round(maxHeight),
+      });
     };
     updatePos();
+    const rafId = window.requestAnimationFrame(updatePos);
     window.addEventListener('resize', updatePos);
     window.addEventListener('scroll', updatePos, true);
+    window.addEventListener('jeikcode:zoom_change', updatePos);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', updatePos);
+    vv?.addEventListener('scroll', updatePos);
+    const ro = typeof ResizeObserver !== 'undefined' && hostBoxRef.current
+      ? new ResizeObserver(updatePos)
+      : null;
+    if (ro && hostBoxRef.current) ro.observe(hostBoxRef.current);
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (hostBoxRef.current?.contains(target) || hostPopoverRef.current?.contains(target)) return;
@@ -341,8 +376,13 @@ export function RemoteAccessControl() {
     };
     window.addEventListener('mousedown', onDown);
     return () => {
+      window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('scroll', updatePos, true);
+      window.removeEventListener('jeikcode:zoom_change', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('scroll', updatePos);
+      ro?.disconnect();
       window.removeEventListener('mousedown', onDown);
     };
   }, [hostMenuOpen, open, hostEntries.length]);
@@ -712,8 +752,12 @@ export function RemoteAccessControl() {
 
   const displayedLinks = (() => {
     const activePort = port.trim() || listenPort || '13457';
+    const listeningLoopback = isLoopbackOnlyCidrs(parseHostCidrList(listenHost));
     const sourceLanLinks = lanLinks.length > 0 ? lanLinks : links;
     if (accessMode === 'http') {
+      if (sourceLanLinks.length === 0 && listeningLoopback) {
+        return [rewriteLinkScheme('http://127.0.0.1/', 'http', activePort, token, noToken)];
+      }
       const seen = new Set<string>();
       const result: string[] = [];
       for (const item of sourceLanLinks) {
@@ -742,7 +786,10 @@ export function RemoteAccessControl() {
       );
     }
 
-    // 局域网自签：显示局域网 IP 链接
+    // 局域网自签：显示局域网 IP 链接；仅本机模式补回环链接方便复制
+    if (sourceLanLinks.length === 0 && listeningLoopback) {
+      return [rewriteLinkScheme('https://127.0.0.1/', 'https', activePort, token, noToken)];
+    }
     const seen = new Set<string>();
     const result: string[] = [];
     for (const item of sourceLanLinks) {
@@ -875,8 +922,16 @@ export function RemoteAccessControl() {
                     <input
                       id="remote-host-input"
                       ref={hostInputRef}
+                      name="jeikcode_listen_cidr_filter"
                       class="remote-access-chip-input"
                       value={hostDraft}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      aria-autocomplete="none"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
                       spellcheck={false}
                       placeholder={hostEntries.length === 0 ? '0.0.0.0/0 · 192.168.0.0/16' : ''}
                       onFocus={() => setHostMenuOpen(true)}
@@ -1462,7 +1517,7 @@ export function RemoteAccessControl() {
     </div>
   );
 
-  const hostPopoverDialog = open && hostMenuOpen && (
+  const hostPopoverDialog = open && hostMenuOpen && hostPopoverPos && (
     <div
       ref={hostPopoverRef}
       class="remote-access-dual-popover"
@@ -1470,6 +1525,7 @@ export function RemoteAccessControl() {
         top: `${hostPopoverPos.top}px`,
         left: `${hostPopoverPos.left}px`,
         width: `${hostPopoverPos.width}px`,
+        maxHeight: `${hostPopoverPos.maxHeight}px`,
       }}
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}

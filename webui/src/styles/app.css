@@ -4442,16 +4442,11 @@ body pre {
 }
 
 /*
- * 仅对已完全落稳的离屏历史行启用 `content-visibility: auto`：
- * - `.is-busy` 时全部 `.timeline-message` 豁免，彻底杜绝流式输出与代码框闭合闪失；
- * - `.is-search-open` 时全部豁免，保证页内搜索跳转高度精确；
- * - 正在编辑/命中搜索/获焦的行豁免，不裁剪交互与视觉效果。
+ * 禁止对 `.timeline-message` / `.user-message-wrapper` 启用 `content-visibility: auto`：
+ * 即使仅在 `:not(.is-busy)` 时启用，回合结束移除 `.is-busy` 的那一帧也会让视口上方
+ * 的离屏历史行在真实高度与 `120px` 占位高度之间突变；叠加 `.messages-container` 的
+ * `overflow-anchor: none`，会表现为「发完消息面板向上闪一下，下一帧又被 timelineFollow 拉回底部」。
  */
-.messages-container:not(.is-busy):not(.is-search-open) .timeline-message:not(.is-live):not(.is-last):not(.is-active-search-match):not(:focus-within),
-.messages-container:not(.is-search-open) .user-message-wrapper:not(.is-editing):not(.is-active-search-match):not(:focus-within) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-}
 
 .timeline-message:first-child { padding-top: 0; }
 
@@ -31819,13 +31814,10 @@ input.task-log-input-field {
 .remote-access-dual-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  max-height: 280px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-}
-@media (max-width: 520px) {
-  .remote-access-dual-grid {
-    grid-template-columns: 1fr;
-  }
+  overscroll-behavior: contain;
 }
 .remote-access-dual-col {
   padding: 8px;
@@ -31836,6 +31828,47 @@ input.task-log-input-field {
 }
 .remote-access-dual-col + .remote-access-dual-col {
   border-left: 1px solid var(--app-menu-border);
+}
+@media (max-width: 520px) {
+  .remote-access-modal-body {
+    overflow-x: hidden;
+  }
+  .remote-access-host-port-chips {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .remote-access-port-top {
+    padding-top: 0;
+  }
+  .remote-access-tls-panel {
+    flex-shrink: 0;
+    min-width: 0;
+    overflow-x: hidden;
+  }
+  .remote-access-tls-panel > .remote-access-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .remote-access-tls-mode-controls {
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 6px;
+  }
+  .remote-access-segmented {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .remote-access-dual-grid {
+    grid-template-columns: 1fr;
+  }
+  .remote-access-dual-col + .remote-access-dual-col {
+    border-left: 0;
+    border-top: 1px solid var(--app-menu-border);
+  }
+  .remote-access-dual-foot {
+    flex-wrap: wrap;
+  }
 }
 .remote-access-dual-col-head {
   padding: 2px 7px 6px;

@@ -2557,23 +2557,27 @@ export function Chat({
       const trigger = tokenTriggerRef.current;
       if (!trigger) return;
       const zoom = getPageZoom() || 1.0;
+      const vv = window.visualViewport;
+      const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+      const vpTop = (vv?.offsetTop ?? 0) / zoom;
+      const vpWidth = (vv?.width ?? window.innerWidth) / zoom;
+      const vpHeight = (vv?.height ?? window.innerHeight) / zoom;
+      const layoutVh = window.innerHeight / zoom;
       const rect = trigger.getBoundingClientRect();
-      const vw = window.innerWidth / zoom;
-      const vh = window.innerHeight / zoom;
       const margin = 10;
       const gap = 10;
-      const width = Math.min(316, vw - margin * 2);
+      const width = Math.min(316, vpWidth - margin * 2);
       const triggerCenterX = (rect.left + rect.right) / (2 * zoom);
-      const left = Math.max(margin, Math.min(triggerCenterX - width / 2, vw - margin - width));
-      const spaceAbove = rect.top / zoom - margin - gap;
-      const spaceBelow = vh - rect.bottom / zoom - margin - gap;
+      const left = Math.max(vpLeft + margin, Math.min(triggerCenterX - width / 2, vpLeft + vpWidth - margin - width));
+      const spaceAbove = rect.top / zoom - vpTop - margin - gap;
+      const spaceBelow = vpTop + vpHeight - rect.bottom / zoom - margin - gap;
       if (spaceAbove >= 220 || spaceAbove >= spaceBelow) {
         setTokenPopoverPos({
           position: 'fixed',
           left: `${Math.round(left)}px`,
           right: 'auto',
           top: 'auto',
-          bottom: `${Math.round(vh - rect.top / zoom + gap)}px`,
+          bottom: `${Math.round(layoutVh - rect.top / zoom + gap)}px`,
           width: `${Math.round(width)}px`,
           maxHeight: `${Math.max(160, Math.min(480, Math.floor(spaceAbove)))}px`,
         });
@@ -2590,11 +2594,18 @@ export function Chat({
       }
     };
     updatePosition();
+    const vv = window.visualViewport;
     window.addEventListener('resize', updatePosition);
     window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('jeikcode:zoom_change', updatePosition);
+    vv?.addEventListener('resize', updatePosition);
+    vv?.addEventListener('scroll', updatePosition);
     return () => {
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('jeikcode:zoom_change', updatePosition);
+      vv?.removeEventListener('resize', updatePosition);
+      vv?.removeEventListener('scroll', updatePosition);
     };
   }, [showTokenDetails]);
 

@@ -171,16 +171,19 @@ export function ForkSessionPopover({
       // 页面使用 :root CSS zoom：getBoundingClientRect / window 尺寸都是缩放后的视觉坐标，
       // fixed 弹层的 top/left 会被 zoom 再次放大，需统一除以缩放比例换算回布局像素。
       const zoom = getPageZoom() || 1.0;
+      const vv = window.visualViewport;
+      const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+      const vpTop = (vv?.offsetTop ?? 0) / zoom;
       const popRect = popoverRef.current?.getBoundingClientRect();
       const popW = popRect ? popRect.width / zoom : 560;
       const popH = popRect ? popRect.height / zoom : 96;
       const pad = 12;
-      const vw = window.innerWidth / zoom;
-      const vh = window.innerHeight / zoom;
+      const vw = (vv?.width ?? window.innerWidth) / zoom;
+      const vh = (vv?.height ?? window.innerHeight) / zoom;
       if (!anchorEl) {
         setCoords({
-          top: Math.max(pad, Math.round((vh - popH) / 2)),
-          left: Math.max(pad, Math.round((vw - popW) / 2)),
+          top: Math.max(vpTop + pad, Math.round(vpTop + (vh - popH) / 2)),
+          left: Math.max(vpLeft + pad, Math.round(vpLeft + (vw - popW) / 2)),
         });
         return;
       }
@@ -193,20 +196,20 @@ export function ForkSessionPopover({
       let left: number;
       if (direction === 'left') {
         const candidate = anchorLeft - popW - 8;
-        left = candidate >= pad ? candidate : Math.min(vw - popW - pad, anchorRight - popW);
+        left = candidate >= vpLeft + pad ? candidate : Math.min(vpLeft + vw - popW - pad, anchorRight - popW);
       } else {
         const candidate = anchorRight + 8;
-        left = candidate + popW + pad <= vw
+        left = candidate + popW + pad <= vpLeft + vw
           ? candidate
-          : Math.max(pad, vw - popW - pad);
+          : Math.max(vpLeft + pad, vpLeft + vw - popW - pad);
       }
-      left = Math.max(pad, Math.min(vw - popW - pad, left));
+      left = Math.max(vpLeft + pad, Math.min(vpLeft + vw - popW - pad, left));
 
       // 为内置的 WorkspaceSelector 下拉留出适当下方余量（同时不越出视口）
       const preferredTop = anchorTop + ((anchorBottom - anchorTop) - popH) / 2;
       const top = Math.max(
-        pad,
-        Math.min(vh - popH - pad, preferredTop),
+        vpTop + pad,
+        Math.min(vpTop + vh - popH - pad, preferredTop),
       );
       setCoords((prev) =>
         prev && prev.top === top && prev.left === left ? prev : { top, left },
@@ -223,14 +226,19 @@ export function ForkSessionPopover({
       });
     };
     updatePos();
+    const vv = window.visualViewport;
     window.addEventListener('resize', updatePos);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('jeikcode:zoom_change', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    vv?.addEventListener('scroll', updatePos);
     return () => {
       if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('jeikcode:zoom_change', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('scroll', updatePos);
     };
   }, [anchorEl, direction, isMobile]);
 

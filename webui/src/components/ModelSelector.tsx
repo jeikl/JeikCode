@@ -317,18 +317,21 @@ export function ModelSelector({
     const updatePos = () => {
       const el = ref.current;
       if (!el) return;
-      // :root CSS zoom 下 getBoundingClientRect / window 尺寸为缩放后的视觉坐标，
+      // :root CSS zoom 下 getBoundingClientRect / visualViewport 为缩放后的视觉坐标，
       // fixed popover 的 left/bottom/宽高需按缩放比例归一化，避免整体偏移。
       const zoom = getPageZoom() || 1.0;
+      const vv = window.visualViewport;
+      const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+      const vpTop = (vv?.offsetTop ?? 0) / zoom;
+      const vw = (vv?.width ?? window.innerWidth) / zoom;
+      const layoutVh = window.innerHeight / zoom;
       const rect = el.getBoundingClientRect();
-      const vw = window.innerWidth / zoom;
-      const vh = window.innerHeight / zoom;
       const margin = 10;
       const width = Math.min(500, vw - margin * 2);
-      const left = Math.max(margin, Math.min(rect.left / zoom, vw - margin - width));
-      const spaceAbove = Math.max(200, rect.top / zoom - margin - 8);
+      const left = Math.max(vpLeft + margin, Math.min(rect.left / zoom, vpLeft + vw - margin - width));
+      const spaceAbove = Math.max(200, rect.top / zoom - vpTop - margin - 8);
       const maxHeight = Math.min(400, spaceAbove);
-      const bottom = vh - rect.top / zoom + 8;
+      const bottom = layoutVh - rect.top / zoom + 8;
       setModelPopoverPos({
         left: `${Math.round(left)}px`,
         bottom: `${Math.round(bottom)}px`,
@@ -337,11 +340,21 @@ export function ModelSelector({
       });
     };
     updatePos();
+    const vv = window.visualViewport;
+    const ro = typeof ResizeObserver !== 'undefined' && ref.current ? new ResizeObserver(updatePos) : null;
+    if (ro && ref.current) ro.observe(ref.current);
     window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', updatePos, true);
     window.addEventListener('jeikcode:zoom_change', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    vv?.addEventListener('scroll', updatePos);
     return () => {
+      ro?.disconnect();
       window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
       window.removeEventListener('jeikcode:zoom_change', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('scroll', updatePos);
     };
   }, [isComposer, narrow, open]);
 
@@ -354,16 +367,19 @@ export function ModelSelector({
       const el = effortRef.current;
       if (!el) return;
       const zoom = getPageZoom() || 1.0;
+      const vv = window.visualViewport;
+      const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+      const vpTop = (vv?.offsetTop ?? 0) / zoom;
+      const vw = (vv?.width ?? window.innerWidth) / zoom;
+      const layoutVh = window.innerHeight / zoom;
       const rect = el.getBoundingClientRect();
-      const vw = window.innerWidth / zoom;
-      const vh = window.innerHeight / zoom;
       const margin = 10;
       const maxWidth = Math.min(360, vw - margin * 2);
       const anchorWidth = Math.min(300, maxWidth);
-      const left = Math.max(margin, Math.min(rect.left / zoom, vw - margin - anchorWidth));
-      const spaceAbove = Math.max(180, rect.top / zoom - margin - 8);
+      const left = Math.max(vpLeft + margin, Math.min(rect.left / zoom, vpLeft + vw - margin - anchorWidth));
+      const spaceAbove = Math.max(180, rect.top / zoom - vpTop - margin - 8);
       const maxHeight = Math.min(420, spaceAbove);
-      const bottom = vh - rect.top / zoom + 8;
+      const bottom = layoutVh - rect.top / zoom + 8;
       setEffortPopoverPos({
         left: `${Math.round(left)}px`,
         bottom: `${Math.round(bottom)}px`,
@@ -372,11 +388,21 @@ export function ModelSelector({
       });
     };
     updatePos();
+    const vv = window.visualViewport;
+    const ro = typeof ResizeObserver !== 'undefined' && effortRef.current ? new ResizeObserver(updatePos) : null;
+    if (ro && effortRef.current) ro.observe(effortRef.current);
     window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', updatePos, true);
     window.addEventListener('jeikcode:zoom_change', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    vv?.addEventListener('scroll', updatePos);
     return () => {
+      ro?.disconnect();
       window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
       window.removeEventListener('jeikcode:zoom_change', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('scroll', updatePos);
     };
   }, [isComposer, narrow, effortOpen]);
 

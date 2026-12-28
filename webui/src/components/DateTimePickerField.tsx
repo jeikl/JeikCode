@@ -144,17 +144,20 @@ export function DateTimePickerField({
     // :root CSS zoom 下 getBoundingClientRect / window 尺寸为缩放后的视觉坐标，
     // fixed 弹层的 top/left 又会二次放大，统一除以缩放比例归一化。
     const zoom = getPageZoom() || 1.0;
+    const vv = window.visualViewport;
+    const vpLeft = (vv?.offsetLeft ?? 0) / zoom;
+    const vpTop = (vv?.offsetTop ?? 0) / zoom;
+    const vw = (vv?.width ?? window.innerWidth) / zoom;
+    const vh = (vv?.height ?? window.innerHeight) / zoom;
     const rect = anchor.getBoundingClientRect();
-    const vw = window.innerWidth / zoom;
-    const vh = window.innerHeight / zoom;
     const popW = Math.min(430, vw - 16);
     const popH = Math.min(340, vh - 16);
-    const left = Math.max(8, Math.min(rect.left / zoom, vw - popW - 8));
-    const roomBelow = vh - rect.bottom / zoom - 8;
+    const left = Math.max(vpLeft + 8, Math.min(rect.left / zoom, vpLeft + vw - popW - 8));
+    const roomBelow = vpTop + vh - rect.bottom / zoom - 8;
     const top =
-      roomBelow >= popH || roomBelow >= rect.top / zoom - 8
-        ? Math.min(rect.bottom / zoom + 6, vh - popH - 8)
-        : Math.max(8, rect.top / zoom - popH - 6);
+      roomBelow >= popH || roomBelow >= rect.top / zoom - vpTop - 8
+        ? Math.min(rect.bottom / zoom + 6, vpTop + vh - popH - 8)
+        : Math.max(vpTop + 8, rect.top / zoom - popH - 6);
     setPopPos({ left, top });
   };
 
@@ -190,15 +193,20 @@ export function DateTimePickerField({
         onOpenChange(false);
       }
     };
+    const vv = window.visualViewport;
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onResize, true);
     window.addEventListener('jeikcode:zoom_change', onResize);
+    vv?.addEventListener('resize', onResize);
+    vv?.addEventListener('scroll', onResize);
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onResize, true);
       window.removeEventListener('jeikcode:zoom_change', onResize);
+      vv?.removeEventListener('resize', onResize);
+      vv?.removeEventListener('scroll', onResize);
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown, true);
     };
