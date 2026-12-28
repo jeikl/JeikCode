@@ -146,6 +146,7 @@ impl DynamicThesaurus {
 权限, 资源权限, 按钮权限 = permission, perm, privilege, access, capability
 菜单, 导航栏, 侧边栏 = menu, navigation, navbar, sidebar, route_menu
 鉴权, 授权 = authorize, check_permission, access_control, guard, rbac
+注册, 开户 = register, signup, sign_up, enroll
 流程, 审批流, 工作流 = workflow, bpm, flow, approval_flow, state_machine
 审批, 审核, 通过 = approve, approval, pass, confirm, verify
 驳回, 拒绝, 退回 = reject, decline, refuse, roll_back
@@ -337,29 +338,63 @@ pub fn parse_bilingual_query_with_thesaurus(
     }
 
     for segment in &tokens.cjk_segments {
-        let segment_len = segment.chars().count().max(1);
-        let mut matches: Vec<(usize, usize)> = Vec::new();
+        let seg_chars: Vec<char> = segment.chars().collect();
+        let segment_len = seg_chars.len().max(1);
+        let mut matches: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (idx, rule) in thesaurus.rules.iter().enumerate() {
-            if let Some(len) = rule
-                .cn_terms
-                .iter()
-                .filter(|cn| !cn.is_empty() && segment.contains(cn.as_str()))
-                .map(|cn| cn.chars().count())
-                .max()
-            {
-                matches.push((idx, len));
+            for cn in &rule.cn_terms {
+                if cn.is_empty() {
+                    continue;
+                }
+                let cn_chars: Vec<char> = cn.chars().collect();
+                let cn_len = cn_chars.len();
+                if cn_len > segment_len {
+                    continue;
+                }
+                for start in 0..=(segment_len - cn_len) {
+                    if seg_chars[start..start + cn_len] == cn_chars[..] {
+                        matches.push((idx, start, start + cn_len, cn_len));
+                    }
+                }
             }
         }
-        let best = matches.iter().map(|(_, len)| *len).max().unwrap_or(0);
-        for (idx, len) in matches {
-            if len == best {
-                active.insert(idx);
-                let ratio = len as f64 / segment_len as f64;
-                cn_ratio_by_rule
-                    .entry(idx)
-                    .and_modify(|v| *v = (*v).max(ratio))
-                    .or_insert(ratio);
+        // 非重叠最长优先匹配：既保住 "部门前置喜报" 屏蔽子串 "喜报"，
+        // 又让长自然语言短语 "调用注册接口的封装函数" 能同时提取 "注册"、"接口" 等独立词。
+        matches.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+        let mut covered = vec![false; segment_len];
+        let mut chosen_len_by_rule: HashMap<usize, usize> = HashMap::new();
+        let mut idx_pos = 0usize;
+        while idx_pos < matches.len() {
+            let (start, end, len) = (matches[idx_pos].1, matches[idx_pos].2, matches[idx_pos].3);
+            if covered[start..end].iter().any(|&c| c) {
+                idx_pos += 1;
+                continue;
             }
+            // 同一起止位置的多条同长规则全部保留，不丢同义规则。
+            let mut end_pos = idx_pos;
+            while end_pos < matches.len()
+                && matches[end_pos].1 == start
+                && matches[end_pos].2 == end
+            {
+                let rule_idx = matches[end_pos].0;
+                chosen_len_by_rule
+                    .entry(rule_idx)
+                    .and_modify(|v| *v = (*v).max(len))
+                    .or_insert(len);
+                end_pos += 1;
+            }
+            for flag in &mut covered[start..end] {
+                *flag = true;
+            }
+            idx_pos = end_pos;
+        }
+        for (idx, len) in chosen_len_by_rule {
+            active.insert(idx);
+            let ratio = len as f64 / segment_len as f64;
+            cn_ratio_by_rule
+                .entry(idx)
+                .and_modify(|v| *v = (*v).max(ratio))
+                .or_insert(ratio);
         }
     }
 
@@ -1317,5 +1352,42 @@ mod tests {
         assert!(sql > 40.0, "full identifiers in SQL must still hit: {sql}");
         let cjk = calculate_lexical_similarity(&q, "// 总业绩(基本盘)");
         assert!(cjk > 20.0, "CJK 基本盘 must still hit: {cjk}");
+    }
+
+    #[test]
+    fn long_cjk_phrase_extracts_non_overlapping_terms_without_breaking_suppression() {
+        let mut dt = DynamicThesaurus::new();
+        let q = parse_bilingual_query_with_thesaurus("axios 调用注册接口的封装函数", &dt);
+        assert!(
+            q.expanded_terms.contains("register"),
+            "long CJK phrase must extract 注册 -> register: {:?}",
+            q.expanded_terms
+        );
+        assert!(
+            q.expanded_terms.contains("api"),
+            "long CJK phrase must also keep adjacent 接口 -> api: {:?}",
+            q.expanded_terms
+        );
+        assert!(
+            q.soft_expanded_terms.contains("register")
+                && !q.hard_expanded_terms.contains("register"),
+            "short term inside a long phrase stays soft expansion: hard={:?} soft={:?}",
+            q.hard_expanded_terms,
+            q.soft_expanded_terms
+        );
+
+        let reg_score = calculate_lexical_similarity(&q, "export function registerUser(payload)");
+        let other_score = calculate_lexical_similarity(&q, "export function listTodos()");
+        assert!(
+            reg_score > other_score,
+            "registerUser ({reg_score}) must outscore listTodos ({other_score})"
+        );
+
+        // Longer rule covering the whole span still suppresses covered substrings.
+        dt.parse_and_append("部门前置喜报 = depqzxibao\n喜报 = xibao\n");
+        let q2 = parse_bilingual_query_with_thesaurus("部门前置喜报", &dt);
+        assert!(q2.hard_expanded_terms.contains("depqzxibao"));
+        assert!(!q2.expanded_terms.contains("department"));
+        assert!(!q2.expanded_terms.contains("xibao"));
     }
 }

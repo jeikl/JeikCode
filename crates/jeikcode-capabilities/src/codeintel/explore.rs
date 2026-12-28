@@ -88,7 +88,7 @@ struct QueryCacheKey {
     candidates_enabled: bool,
 }
 
-const QUERY_CACHE_SCHEMA: u16 = 4;
+const QUERY_CACHE_SCHEMA: u16 = 5;
 
 /// Process-wide query-result cache, keyed by [`QueryCacheKey`]. Stores the
 /// **body only** — never the Index Status line. That line is rewritten on

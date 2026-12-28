@@ -1201,26 +1201,36 @@ impl CodeGraph {
         let mut types = Vec::new();
         let mut pipelines = Vec::new();
         let mut plugins = Vec::new();
+        let mut seen_types = HashSet::new();
+        let mut seen_pipelines = HashSet::new();
+        let mut seen_plugins = HashSet::new();
 
         if let Some(ids) = self.file_symbols.get(file) {
             for &id in ids {
                 if let Some(node) = self.node(id) {
+                    let key = (node.name.as_ref(), node.start_line);
                     match node.kind {
                         SymbolKind::Struct
                         | SymbolKind::Class
                         | SymbolKind::Trait
                         | SymbolKind::Interface
                         | SymbolKind::Enum => {
-                            types.push(format!("{}:L{}", node.name, node.start_line));
+                            if seen_types.insert(key) {
+                                types.push(format!("{}:L{}", node.name, node.start_line));
+                            }
                         }
                         SymbolKind::Function
                         | SymbolKind::Method
                         | SymbolKind::Middleware
                         | SymbolKind::RouteEndpoint => {
-                            pipelines.push(format!("{}:L{}", node.name, node.start_line));
+                            if seen_pipelines.insert(key) {
+                                pipelines.push(format!("{}:L{}", node.name, node.start_line));
+                            }
                         }
                         SymbolKind::PluginDeclaration | SymbolKind::ConfigProperty => {
-                            plugins.push(format!("{}:L{}", node.name, node.start_line));
+                            if seen_plugins.insert(key) {
+                                plugins.push(format!("{}:L{}", node.name, node.start_line));
+                            }
                         }
                         _ => {}
                     }
@@ -1529,5 +1539,43 @@ mod tests {
         assert!(dead_after > 0);
         assert_eq!(count_after, 0);
         assert!(g.node(42).is_none());
+    }
+
+    #[test]
+    fn file_capsule_deduplicates_same_name_and_line_entries() {
+        let mut g = CodeGraph::new();
+        let file = PathBuf::from("src/client.ts");
+
+        let mut u1 = node(1, "User", "src/client.ts");
+        u1.kind = SymbolKind::Interface;
+        u1.start_line = 3;
+        let mut u2 = u1.clone();
+        u2.id = 2;
+        let mut f1 = node(3, "fetchUsers", "src/client.ts");
+        f1.kind = SymbolKind::Function;
+        f1.start_line = 10;
+        let mut f2 = f1.clone();
+        f2.id = 4;
+        let mut f3 = f1.clone();
+        f3.id = 5;
+        f3.start_line = 18;
+        let mut p1 = node(6, "server.proxy", "src/client.ts");
+        p1.kind = SymbolKind::ConfigProperty;
+        p1.start_line = 25;
+        let mut p2 = p1.clone();
+        p2.id = 7;
+
+        for sym in [u1, u2, f1, f2, f3, p1, p2] {
+            g.add_symbol(sym);
+        }
+
+        let capsule = g.file_capsule(&file);
+        assert_eq!(capsule.len(), 3);
+        assert_eq!(capsule[0], "**Types/Traits**: User:L3");
+        assert_eq!(
+            capsule[1],
+            "**Pipelines/Methods**: fetchUsers:L10, fetchUsers:L18"
+        );
+        assert_eq!(capsule[2], "**Plugins/Configs**: server.proxy:L25");
     }
 }
