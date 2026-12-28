@@ -35029,10 +35029,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                     );
                 }
                 // 已停用 3 分钟一档（仅卸派生索引会造成日常频繁多等 ~2.2s 重建）；
-                // 保留 10 分钟二档统一卸载图谱、units、派生索引与探索结果缓存。
+                // 保留 5 分钟二档统一卸载图谱、units、派生索引与探索结果缓存。
                 let (_, ci_tier2) = jeikcode_capabilities::codeintel::sweep_idle_code_index(
-                    std::time::Duration::from_secs(10 * 60),
-                    std::time::Duration::from_secs(10 * 60),
+                    std::time::Duration::from_secs(5 * 60),
+                    std::time::Duration::from_secs(5 * 60),
                 );
                 if ci_tier2 {
                     jeikcode_capabilities::session::perf_trace::record_phase_mem("ci_tier2_evict");

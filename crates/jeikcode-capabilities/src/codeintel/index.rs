@@ -2632,10 +2632,19 @@ fn restat_known_units(
     focus: Option<&Path>,
     policy: Option<&IgnorePolicy>,
 ) -> (Vec<Walked>, Vec<PathBuf>) {
-    let mut results: Vec<Result<Walked, PathBuf>> = units
-        .par_iter()
-        .map(|(path, unit)| restat_one(path, unit, focus, policy))
-        .collect();
+    let mut results: Vec<Result<Walked, PathBuf>> = if focus.is_some() {
+        // Scoped restats check only a small subtree; avoid queueing on the global
+        // rayon pool behind concurrent candidate_index/IDF builds.
+        units
+            .iter()
+            .map(|(path, unit)| restat_one(path, unit, focus, policy))
+            .collect()
+    } else {
+        units
+            .par_iter()
+            .map(|(path, unit)| restat_one(path, unit, focus, policy))
+            .collect()
+    };
     let mut walked = Vec::with_capacity(results.len());
     let mut missing = Vec::new();
     for r in results.drain(..) {
@@ -4578,10 +4587,11 @@ impl CodeIndex {
                 drop(guard);
 
                 let t_restat = Instant::now();
-                let (dirty, missing) = snapshot
-                    .par_iter()
-                    .filter(|(path, _, _)| path_in_focus(path, focus))
-                    .map(|(path, mtime_ns, len)| match std::fs::metadata(path) {
+                let check_entry = |(path, mtime_ns, len): &(PathBuf, u128, u64)| {
+                    if !path_in_focus(path, focus) {
+                        return (0usize, 0usize);
+                    }
+                    match std::fs::metadata(path) {
                         _ if ignore_policy.is_ignored_for_graph(path) => (0, 1),
                         Ok(md) => {
                             let disk_mtime = md
@@ -4597,8 +4607,20 @@ impl CodeIndex {
                             }
                         }
                         Err(_) => (0, 1),
-                    })
-                    .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                    }
+                };
+                let (dirty, missing) = if focus.is_some() {
+                    // Run scoped restats inline so they never stall behind global rayon builds.
+                    snapshot
+                        .iter()
+                        .map(check_entry)
+                        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                } else {
+                    snapshot
+                        .par_iter()
+                        .map(check_entry)
+                        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                };
                 diag.restat_ms = duration_ms_u64(t_restat.elapsed());
 
                 if dirty == 0 && missing == 0 {

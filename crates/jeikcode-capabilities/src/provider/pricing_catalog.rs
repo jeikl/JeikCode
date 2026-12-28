@@ -26,6 +26,7 @@ const MODELS_DEV_V1_URL: &str = "https://models.dev/api.json";
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const PARSED_CACHE_IDLE_TTL: Duration = Duration::from_secs(3 * 60);
 const LOOKUP_MEMO_MAX_ENTRIES: usize = 256;
+const LOOKUP_MEMO_SCHEMA_VERSION: u32 = 1;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 static REFRESHING: AtomicBool = AtomicBool::new(false);
@@ -37,20 +38,131 @@ struct ParsedCacheEntry {
     last_access: Instant,
 }
 
+type MemoKey = (String, String, String);
+type MemoCapValue = (Option<CatalogCapabilities>, Option<Vec<String>>);
+
 #[derive(Default)]
 struct LookupMemo {
-    stamp: Option<(Option<SystemTime>, u64)>,
-    pricing: HashMap<(String, String, String), Option<CatalogPricing>>,
-    capabilities:
-        HashMap<(String, String, String), (Option<CatalogCapabilities>, Option<Vec<String>>)>,
+    disk_path: Option<PathBuf>,
+    stamp: Option<(Option<u128>, u64)>,
+    pricing: HashMap<MemoKey, Option<CatalogPricing>>,
+    capabilities: HashMap<MemoKey, MemoCapValue>,
+    routes: HashMap<MemoKey, Option<ModelRoute>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedLookupMemo {
+    version: u32,
+    modified_nanos: Option<u128>,
+    len: u64,
+    #[serde(default)]
+    pricing: Vec<(String, String, String, Option<CatalogPricing>)>,
+    #[serde(default)]
+    capabilities: Vec<(
+        String,
+        String,
+        String,
+        Option<CatalogCapabilities>,
+        Option<Vec<String>>,
+    )>,
+    #[serde(default)]
+    routes: Vec<(String, String, String, Option<ModelRoute>)>,
+}
+
+fn memo_cache_path() -> PathBuf {
+    cache_path().with_file_name("models-dev.memo.json")
+}
+
+fn system_time_nanos(t: Option<SystemTime>) -> Option<u128> {
+    t.and_then(|ts| ts.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+fn load_persisted_lookup_memo(path: &Path, stamp: (Option<u128>, u64)) -> Option<LookupMemo> {
+    let bytes = fs::read(path).ok()?;
+    let disk: PersistedLookupMemo = serde_json::from_slice(&bytes).ok()?;
+    if disk.version != LOOKUP_MEMO_SCHEMA_VERSION
+        || disk.modified_nanos != stamp.0
+        || disk.len != stamp.1
+    {
+        return None;
+    }
+    let mut memo = LookupMemo {
+        disk_path: Some(path.to_path_buf()),
+        stamp: Some(stamp),
+        pricing: HashMap::with_capacity(disk.pricing.len().min(LOOKUP_MEMO_MAX_ENTRIES)),
+        capabilities: HashMap::with_capacity(disk.capabilities.len().min(LOOKUP_MEMO_MAX_ENTRIES)),
+        routes: HashMap::with_capacity(disk.routes.len().min(LOOKUP_MEMO_MAX_ENTRIES)),
+    };
+    for (p, u, m, v) in disk.pricing.into_iter().take(LOOKUP_MEMO_MAX_ENTRIES) {
+        memo.pricing.insert((p, u, m), v);
+    }
+    for (p, u, m, c, l) in disk.capabilities.into_iter().take(LOOKUP_MEMO_MAX_ENTRIES) {
+        memo.capabilities.insert((p, u, m), (c, l));
+    }
+    for (p, u, m, r) in disk.routes.into_iter().take(LOOKUP_MEMO_MAX_ENTRIES) {
+        memo.routes.insert((p, u, m), r);
+    }
+    Some(memo)
+}
+
+fn save_persisted_lookup_memo(path: &Path, memo: &LookupMemo) {
+    let Some(stamp) = memo.stamp else {
+        return;
+    };
+    if stamp.0.is_none() {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let payload = PersistedLookupMemo {
+        version: LOOKUP_MEMO_SCHEMA_VERSION,
+        modified_nanos: stamp.0,
+        len: stamp.1,
+        pricing: memo
+            .pricing
+            .iter()
+            .map(|((p, u, m), v)| (p.clone(), u.clone(), m.clone(), *v))
+            .collect(),
+        capabilities: memo
+            .capabilities
+            .iter()
+            .map(|((p, u, m), (c, l))| (p.clone(), u.clone(), m.clone(), c.clone(), l.clone()))
+            .collect(),
+        routes: memo
+            .routes
+            .iter()
+            .map(|((p, u, m), r)| (p.clone(), u.clone(), m.clone(), r.clone()))
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let tmp = path.with_file_name(format!("models-dev.memo.json.{}.tmp", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() {
+        replace_cache_file(&tmp, path);
+    }
 }
 
 impl LookupMemo {
-    fn sync_stamp(&mut self, stamp: (Option<SystemTime>, u64)) {
-        if self.stamp != Some(stamp) {
+    fn sync_stamp(&mut self, memo_path: &Path, stamp: (Option<u128>, u64)) {
+        let path_changed = self.disk_path.as_deref() != Some(memo_path);
+        if path_changed || self.stamp != Some(stamp) {
+            if stamp.0.is_some() {
+                if let Some(loaded) = load_persisted_lookup_memo(memo_path, stamp) {
+                    *self = loaded;
+                    return;
+                }
+            }
+            self.disk_path = Some(memo_path.to_path_buf());
             self.stamp = Some(stamp);
             self.pricing.clear();
             self.capabilities.clear();
+            self.routes.clear();
         }
     }
 }
@@ -78,7 +190,7 @@ struct ParsedCache {
 
 static BUNDLED_CACHE: OnceLock<Arc<ParsedCache>> = OnceLock::new();
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CatalogPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
@@ -160,7 +272,7 @@ struct ModelVotes {
     levels: HashMap<Vec<String>, usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CatalogCapabilities {
     context_window: Option<u32>,
     max_output_tokens: Option<u32>,
@@ -616,28 +728,29 @@ pub fn models_dev_cache_stats_json() -> serde_json::Value {
             })
         })
         .unwrap_or_else(|| serde_json::json!({ "loaded": false }));
-    let (memo_pricing, memo_caps) = LOOKUP_MEMO
+    let (memo_pricing, memo_caps, memo_routes) = LOOKUP_MEMO
         .get()
         .and_then(|m| m.try_lock().ok())
-        .map(|g| (g.pricing.len(), g.capabilities.len()))
-        .unwrap_or((0, 0));
+        .map(|g| (g.pricing.len(), g.capabilities.len(), g.routes.len()))
+        .unwrap_or((0, 0, 0));
     let bundled_loaded = BUNDLED_CACHE.get().is_some();
     serde_json::json!({
         "disk_cache": parsed_summary,
         "bundled_loaded": bundled_loaded,
         "memo_pricing_entries": memo_pricing,
         "memo_cap_entries": memo_caps,
+        "memo_route_entries": memo_routes,
         "ttl_secs": PARSED_CACHE_IDLE_TTL.as_secs(),
     })
 }
 
-fn current_disk_stamp() -> Option<(Option<SystemTime>, u64)> {
+fn current_disk_stamp() -> Option<(Option<u128>, u64)> {
     let path = cache_path();
     let md = fs::metadata(&path).ok()?;
-    Some((md.modified().ok(), md.len()))
+    Some((system_time_nanos(md.modified().ok()), md.len()))
 }
 
-/// Resolve a price from the tiny per-model memo or disk cache, falling back to
+/// Resolve a price from the tiny persisted per-model memo or disk cache, falling back to
 /// the bundled snapshot. A custom proxy URL never inherits an official provider's price.
 pub fn resolve_models_dev_pricing(
     provider_id: &str,
@@ -649,9 +762,10 @@ pub fn resolve_models_dev_pricing(
         base_url.to_string(),
         model_id.to_string(),
     );
+    let memo_path = memo_cache_path();
     let stamp = current_disk_stamp().unwrap_or((None, 0));
     if let Ok(mut memo) = lookup_memo().lock() {
-        memo.sync_stamp(stamp);
+        memo.sync_stamp(&memo_path, stamp);
         if let Some(hit) = memo.pricing.get(&key) {
             return *hit;
         }
@@ -660,13 +774,14 @@ pub fn resolve_models_dev_pricing(
         resolve_from_catalog(&cache.catalog, provider_id, base_url, model_id)
     });
     if let Ok(mut memo) = lookup_memo().lock() {
-        memo.sync_stamp(stamp);
+        memo.sync_stamp(&memo_path, stamp);
         if memo.pricing.len() >= LOOKUP_MEMO_MAX_ENTRIES {
             if let Some(oldest) = memo.pricing.keys().next().cloned() {
                 memo.pricing.remove(&oldest);
             }
         }
         memo.pricing.insert(key, resolved);
+        save_persisted_lookup_memo(&memo_path, &memo);
     }
     resolved
 }
@@ -823,9 +938,10 @@ pub fn resolve_model_capabilities_for_provider(
         base_url.to_string(),
         model_id.to_string(),
     );
+    let memo_path = memo_cache_path();
     let stamp = current_disk_stamp().unwrap_or((None, 0));
     let cached = lookup_memo().lock().ok().and_then(|mut memo| {
-        memo.sync_stamp(stamp);
+        memo.sync_stamp(&memo_path, stamp);
         memo.capabilities.get(&key).cloned()
     });
     let (metadata, family_levels) = match cached {
@@ -842,13 +958,14 @@ pub fn resolve_model_capabilities_for_provider(
                 (metadata, family_levels)
             });
             if let Ok(mut memo) = lookup_memo().lock() {
-                memo.sync_stamp(stamp);
+                memo.sync_stamp(&memo_path, stamp);
                 if memo.capabilities.len() >= LOOKUP_MEMO_MAX_ENTRIES {
                     if let Some(oldest) = memo.capabilities.keys().next().cloned() {
                         memo.capabilities.remove(&oldest);
                     }
                 }
                 memo.capabilities.insert(key, pair.clone());
+                save_persisted_lookup_memo(&memo_path, &memo);
             }
             pair
         }
@@ -959,7 +1076,20 @@ pub fn recommended_model_route(
     base_url: &str,
     model_id: &str,
 ) -> Option<ModelRoute> {
-    with_parsed_cache(|cache| {
+    let key = (
+        provider_id.to_string(),
+        base_url.to_string(),
+        model_id.to_string(),
+    );
+    let memo_path = memo_cache_path();
+    let stamp = current_disk_stamp().unwrap_or((None, 0));
+    if let Ok(mut memo) = lookup_memo().lock() {
+        memo.sync_stamp(&memo_path, stamp);
+        if let Some(hit) = memo.routes.get(&key) {
+            return hit.clone();
+        }
+    }
+    let resolved = with_parsed_cache(|cache| {
         let model = cache
             .catalog
             .provider(provider_id)
@@ -982,7 +1112,18 @@ pub fn recommended_model_route(
             .iter()
             .find(|route| &route.protocol == protocol)
             .cloned()
-    })
+    });
+    if let Ok(mut memo) = lookup_memo().lock() {
+        memo.sync_stamp(&memo_path, stamp);
+        if memo.routes.len() >= LOOKUP_MEMO_MAX_ENTRIES {
+            if let Some(oldest) = memo.routes.keys().next().cloned() {
+                memo.routes.remove(&oldest);
+            }
+        }
+        memo.routes.insert(key, resolved.clone());
+        save_persisted_lookup_memo(&memo_path, &memo);
+    }
+    resolved
 }
 
 /// Mark whether the endpoint that produced a vendor model row is the
@@ -1408,5 +1549,64 @@ mod tests {
 
         assert_eq!(std::fs::read(&destination).unwrap(), b"new");
         assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn persisted_lookup_memo_roundtrips_and_invalidates_on_stamp_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let memo_path = dir.path().join("models-dev.memo.json");
+        let stamp = (Some(1_700_000_000_000u128), 12_345u64);
+        let key = (
+            "openai".to_string(),
+            "https://api.openai.com/v1".to_string(),
+            "gpt-5".to_string(),
+        );
+        let mut memo = LookupMemo {
+            disk_path: Some(memo_path.clone()),
+            stamp: Some(stamp),
+            ..Default::default()
+        };
+        memo.pricing.insert(
+            key.clone(),
+            Some(CatalogPricing {
+                input_per_million: 1.5,
+                output_per_million: 6.0,
+                cached_input_per_million: 0.25,
+            }),
+        );
+        memo.routes.insert(
+            key.clone(),
+            Some(ModelRoute {
+                protocol: "responses".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                recommended: true,
+                reasoning_field: None,
+                max_tokens_field: None,
+            }),
+        );
+        save_persisted_lookup_memo(&memo_path, &memo);
+        assert!(memo_path.exists());
+
+        let loaded = load_persisted_lookup_memo(&memo_path, stamp).expect("matching stamp");
+        assert_eq!(
+            loaded
+                .pricing
+                .get(&key)
+                .copied()
+                .flatten()
+                .unwrap()
+                .input_per_million,
+            1.5
+        );
+        assert_eq!(
+            loaded.routes.get(&key).cloned().flatten().unwrap().protocol,
+            "responses"
+        );
+        assert!(
+            load_persisted_lookup_memo(&memo_path, (Some(1_700_000_000_001), 12_345)).is_none()
+        );
+        assert!(
+            load_persisted_lookup_memo(&memo_path, (Some(1_700_000_000_000), 12_346)).is_none()
+        );
     }
 }

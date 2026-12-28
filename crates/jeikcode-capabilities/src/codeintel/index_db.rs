@@ -325,14 +325,10 @@ impl IndexDb {
                     let decompressed = zstd::stream::decode_all(&blob[..]).ok()?;
                     let mut unit = bincode::deserialize::<FileUnit>(&decompressed).ok()?;
                     let norm_p = super::index::normalize_index_path(&PathBuf::from(p));
-                    let was_empty = unit.nodes.is_empty() && unit.calls.is_empty();
-                    if !unit.parse_failed
-                        && unit.len > 0
-                        && was_empty
-                        && super::lang::Lang::detect(&norm_p).is_some_and(|lang| lang.is_indexed())
-                    {
-                        unit.parse_failed = true;
-                    }
+                    // Trust persisted `parse_failed`: valid zero-symbol code files
+                    // (pure re-exports, test files, config scripts) legitimately have
+                    // empty `nodes`/`calls`. Forcing `parse_failed = true` here made
+                    // every cold load delete them and the next query reparse them.
                     unit.nodes = Vec::new();
                     unit.calls = Vec::new();
                     Some((norm_p, unit))
