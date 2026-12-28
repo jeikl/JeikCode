@@ -341,6 +341,7 @@ pub fn build_protocol_provider(
             rc.extra_body = cfg.compat.extra_body.clone();
             rc.http_policy = cfg.http_policy.clone();
             rc.full_url = cfg.compat.full_url.unwrap_or(false);
+            rc.prompt_cache_ttl = cfg.compat.prompt_cache_ttl.clone();
             if let Some(authenticator) = authenticator {
                 rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
             }
@@ -452,6 +453,7 @@ pub fn build_protocol_provider(
             pc.extra_body = cfg.compat.extra_body.clone();
             pc.http_policy = cfg.http_policy.clone();
             pc.full_url = cfg.compat.full_url.unwrap_or(false);
+            pc.prompt_cache_ttl = cfg.compat.prompt_cache_ttl.clone();
             if let Some(authenticator) = authenticator {
                 pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
             }

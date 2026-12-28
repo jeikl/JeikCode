@@ -42,6 +42,9 @@ pub struct ProviderCompatOptions {
     /// 是否将 `base_url` 作为完整请求 URL 原样使用，不再自动补全协议路径或版本前缀。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_url: Option<bool>,
+    /// OpenAI Responses / Chat 可选请求级缓存 TTL（`"24h"` 写入 `prompt_cache_retention`，其余值写入 `prompt_cache_options.ttl`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<String>,
     /// 额外附加到 HTTP 请求的自定义 Header（键大小写原样透传）。
     /// 必须放在所有标量字段之后，避免 `toml` 序列化触发 value-after-table 错误。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +121,10 @@ impl ProviderCompatOptions {
                 .reasoning_require_assistant_field
                 .or(self.reasoning_require_assistant_field),
             full_url: override_opts.full_url.or(self.full_url),
+            prompt_cache_ttl: override_opts
+                .prompt_cache_ttl
+                .clone()
+                .or_else(|| self.prompt_cache_ttl.clone()),
         }
     }
 }

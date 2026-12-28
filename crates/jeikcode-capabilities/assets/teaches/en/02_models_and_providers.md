@@ -101,5 +101,6 @@ Place these fields under `[provider_accounts.*]`, `[provider_endpoints.*]`, or `
 | `auth_mode` | Anthropic auth header format: `x-api-key` / `bearer` / `both` / `none` |
 | `tool_schema_sanitizer` | Tool-schema dialect: `default` / `gemini` / `moonshot` / `none` |
 | `full_url` | Uses `base_url` verbatim as the complete request URL without appending protocol paths or version prefixes (disables upstream `/models` discovery; add model IDs manually) |
+| `prompt_cache_ttl` | Optional request-level prompt cache TTL (omitted by default): `"24h"` sends `prompt_cache_retention`, other values (e.g. `"12h"`) send `prompt_cache_options.ttl` |
 | `extra_headers` | Adds custom HTTP headers |
 | `extra_body` | Merges custom top-level request body fields |

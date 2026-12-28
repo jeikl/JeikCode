@@ -119,6 +119,8 @@ pub struct OpenAiCompatConfig {
     pub http_policy: crate::http_pool::ProviderHttpPolicy,
     /// 为 true 时原样使用 `base_url` 作为完整请求 URL，不再自动补全 `/chat/completions`。
     pub full_url: bool,
+    /// 可选请求级提示词缓存 TTL（`"24h"` 写入 `prompt_cache_retention`，其余值写入 `prompt_cache_options.ttl`）。
+    pub prompt_cache_ttl: Option<String>,
 }
 
 /// Canonical native-stack heuristic for whether a model name looks vision-capable.
@@ -187,6 +189,7 @@ impl OpenAiCompatConfig {
             extra_body: None,
             http_policy: Default::default(),
             full_url: false,
+            prompt_cache_ttl: None,
         }
     }
 }
@@ -211,6 +214,10 @@ pub struct OpenAiCompatProvider {
     strict_unsupported: AtomicBool,
     /// 同协议同 Host 跨模型：若优先转译盲捕报文被 400/422 拒收，降级为仅转译通用字段。
     same_host_raw_downgraded: AtomicBool,
+    /// 会话级历史推理排除（用于模糊 400 报错，不污染全局 `provider-capabilities.json`）。
+    session_history_exclude: AtomicBool,
+    /// 会话级自适应位：当网关拒收 `prompt_cache_retention` / `prompt_cache_options` 时自动省略。
+    prompt_cache_ttl_unsupported: AtomicBool,
 }
 
 fn chat_provider_scope(cfg: &OpenAiCompatConfig) -> String {
@@ -258,6 +265,8 @@ impl OpenAiCompatProvider {
             stream_usage_unsupported: AtomicBool::new(false),
             strict_unsupported: AtomicBool::new(false),
             same_host_raw_downgraded: AtomicBool::new(false),
+            session_history_exclude: AtomicBool::new(false),
+            prompt_cache_ttl_unsupported: AtomicBool::new(false),
         })
     }
 
@@ -266,7 +275,13 @@ impl OpenAiCompatProvider {
     }
 
     fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
-        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+        if let Some(explicit) = self.cfg.reasoning_policy {
+            return explicit;
+        }
+        if self.session_history_exclude.load(Ordering::Relaxed) {
+            return ReasoningPolicy::Exclude;
+        }
+        super::resolve_effective_history_policy(scope, None, self.policy)
     }
 }
 
@@ -472,6 +487,13 @@ impl LlmProvider for OpenAiCompatProvider {
                 if profile.chat_strict_unsupported {
                     self.strict_unsupported.store(true, Ordering::Relaxed);
                 }
+                if profile.history_exclude {
+                    self.session_history_exclude.store(true, Ordering::Relaxed);
+                }
+                if profile.prompt_cache_ttl_unsupported {
+                    self.prompt_cache_ttl_unsupported
+                        .store(true, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -515,21 +537,35 @@ impl LlmProvider for OpenAiCompatProvider {
             && !super::load_replay_policy_override(&scope)
                 .as_deref()
                 .is_some_and(super::reasoning_compat::policy_requires_foreign_strip);
+        let has_foreign_or_cross_model =
+            super::has_foreign_or_cross_model_reasoning(messages, &scope, None);
+        let global_strict_unsupported = super::load_strict_unsupported_override(&scope);
+        let mut send_prompt_cache_ttl = self
+            .cfg
+            .prompt_cache_ttl
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some()
+            && !self.prompt_cache_ttl_unsupported.load(Ordering::Relaxed);
         let mut adaptive_tries = 0u8;
         let mut effort_wire_retried = false;
         let mut history_reasoning_retried = false;
         let mut assistant_field_retried = false;
-        let mut learned_history_exclude = false;
+        let mut pending_history_reject_action: Option<
+            super::reasoning_compat::HistoryRejectAction,
+        > = None;
         let mut learned_require_assistant_field = false;
         let mut off_wire_override = super::load_off_wire_override(&scope);
         let resp = loop {
             let overrides = AdaptiveWireOverrides {
                 max_tokens_field_override: self.max_tokens_field_override.load(Ordering::Relaxed),
                 stream_usage_unsupported: self.stream_usage_unsupported.load(Ordering::Relaxed),
-                strict_unsupported: self.strict_unsupported.load(Ordering::Relaxed),
+                strict_unsupported: self.strict_unsupported.load(Ordering::Relaxed)
+                    || global_strict_unsupported,
                 downgrade_same_host_raw: !allow_same_host_raw,
                 reasoning_effort_off: off_wire_override.clone(),
                 require_assistant_field,
+                send_prompt_cache_ttl,
             };
             let body = build_request_body_with_overrides(
                 &self.cfg.model,
@@ -551,6 +587,8 @@ impl LlmProvider for OpenAiCompatProvider {
                     })
                 }
             };
+            super::record_wire_prefix_probe(&scope, &session_id, &body_bytes);
+
             match open_stream(
                 &client,
                 &url,
@@ -566,8 +604,23 @@ impl LlmProvider for OpenAiCompatProvider {
             .await
             {
                 Ok(r) => {
-                    if learned_history_exclude {
-                        super::store_history_echo_override(&scope, "exclude");
+                    if let Some(action) = pending_history_reject_action {
+                        match action {
+                            super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                                super::store_history_echo_override(&scope, "exclude");
+                            }
+                            super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                            }
+                            super::reasoning_compat::HistoryRejectAction::RejectForeignBlocksOnly => {}
+                        }
                     }
                     if learned_require_assistant_field {
                         super::store_require_assistant_field_override(&scope);
@@ -578,13 +631,27 @@ impl LlmProvider for OpenAiCompatProvider {
                     if !history_reasoning_retried
                         && history_policy == ReasoningPolicy::Include
                         && super::messages_have_reasoning_payload(messages)
-                        && super::reasoning_compat::is_reasoning_history_rejection(&e) =>
+                        && matches!(
+                            super::reasoning_compat::classify_history_rejection(
+                                &e,
+                                has_foreign_or_cross_model,
+                            ),
+                            Some(
+                                super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly
+                                    | super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude
+                            )
+                        ) =>
                 {
+                    let action = super::reasoning_compat::classify_history_rejection(
+                        &e,
+                        has_foreign_or_cross_model,
+                    );
                     history_policy = ReasoningPolicy::Exclude;
                     history_reasoning_retried = true;
-                    learned_history_exclude = true;
+                    pending_history_reject_action = action;
                     tracing::info!(
                         scope = %scope,
+                        action = ?action,
                         "reasoning compat: provider rejected historical reasoning; retrying with history excluded"
                     );
                     continue;
@@ -684,7 +751,7 @@ impl LlmProvider for OpenAiCompatProvider {
                         });
                         adjusted = true;
                     }
-                    // 3. tools[].function.strict 遭 400 拒绝 -> 会话内禁用
+                    // 3. tools[].function.strict 遭 400 拒绝 -> 会话内禁用 + 全局 TTL 记忆
                     if !adjusted
                         && !tools.is_empty()
                         && !overrides.strict_unsupported
@@ -695,6 +762,20 @@ impl LlmProvider for OpenAiCompatProvider {
                         super::update_session_compat(&session_id, &scope, |p| {
                             p.chat_strict_unsupported = true;
                         });
+                        super::store_strict_unsupported_override(&scope);
+                        adjusted = true;
+                    }
+                    // 3.5 prompt_cache_retention / prompt_cache_options 遭 400 拒绝 -> 会话内禁用
+                    if !adjusted
+                        && send_prompt_cache_ttl
+                        && super::reasoning_compat::is_prompt_cache_ttl_rejected(&e)
+                    {
+                        self.prompt_cache_ttl_unsupported
+                            .store(true, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.prompt_cache_ttl_unsupported = true;
+                        });
+                        send_prompt_cache_ttl = false;
                         adjusted = true;
                     }
                     // 4. 同协议同 Host 跨模型盲捕报文遭 400/422 拒绝 -> 降级为通用字段转译
@@ -708,7 +789,6 @@ impl LlmProvider for OpenAiCompatProvider {
                         super::update_session_compat(&session_id, &scope, |p| {
                             p.same_host_raw_downgraded = true;
                         });
-                        super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                         adjusted = true;
                     }
                     if adjusted {
@@ -1003,6 +1083,7 @@ struct AdaptiveWireOverrides {
     downgrade_same_host_raw: bool,
     reasoning_effort_off: Option<String>,
     require_assistant_field: bool,
+    send_prompt_cache_ttl: bool,
 }
 
 fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
@@ -1466,6 +1547,9 @@ fn build_request_body_with_overrides(
     body.insert("stream".into(), json!(true));
     if cfg.stream_usage && !overrides.stream_usage_unsupported {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    if overrides.send_prompt_cache_ttl {
+        super::apply_openai_request_ttl(cfg.prompt_cache_ttl.as_deref(), &mut body);
     }
 
     let is_reasoning_series = is_openai_reasoning_series(model);

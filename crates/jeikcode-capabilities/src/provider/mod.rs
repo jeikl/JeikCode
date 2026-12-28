@@ -187,6 +187,117 @@ pub(crate) fn wire_dump_request(model: &str, body: &Value) {
     );
 }
 
+#[derive(Default)]
+struct WirePrefixState {
+    bytes: Vec<u8>,
+    sent_at_ms: u64,
+}
+
+fn wire_prefix_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("JEIKCODE_PERF_TRACE").ok().as_deref() == Some("1")
+            || std::env::var("JEIKCODE_WIRE_DUMP").ok().as_deref() == Some("1")
+    })
+}
+
+fn wire_prefix_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, WirePrefixState>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, WirePrefixState>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn compute_common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn excerpt_around(bytes: &[u8], offset: usize) -> String {
+    let start = offset.saturating_sub(24);
+    let end = (offset + 48).min(bytes.len());
+    String::from_utf8_lossy(&bytes[start..end]).replace('\n', "\\n")
+}
+
+/// Opt-in byte-prefix divergence probe (`JEIKCODE_PERF_TRACE=1` or `JEIKCODE_WIRE_DUMP=1`).
+/// Zero allocations/locks when disabled; bounded to 4 sessions and 512 KiB per snapshot.
+pub(crate) fn record_wire_prefix_probe(scope: &str, session_id: &str, body_bytes: &[u8]) {
+    if !wire_prefix_probe_enabled() {
+        return;
+    }
+    const MAX_SESSIONS: usize = 4;
+    const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
+    let key = format!("{session_id}|{scope}");
+    let now_ms = now_epoch_ms();
+    let keep_len = body_bytes.len().min(MAX_SNAPSHOT_BYTES);
+    let curr = &body_bytes[..keep_len];
+    let Ok(mut guard) = wire_prefix_cache().lock() else {
+        return;
+    };
+    if let Some(prev) = guard.get(&key) {
+        let common = compute_common_prefix_len(&prev.bytes, curr);
+        let delta_ms = now_ms.saturating_sub(prev.sent_at_ms);
+        if common < prev.bytes.len() && common + 64 < curr.len() {
+            tracing::info!(
+                target: "jeikcode_perf",
+                scope = scope,
+                session_id = session_id,
+                common_prefix_len = common,
+                prev_len = prev.bytes.len(),
+                curr_len = body_bytes.len(),
+                delta_ms = delta_ms,
+                prev_excerpt = %excerpt_around(&prev.bytes, common),
+                curr_excerpt = %excerpt_around(curr, common),
+                "wire prefix diverged"
+            );
+        } else {
+            tracing::info!(
+                target: "jeikcode_perf",
+                scope = scope,
+                session_id = session_id,
+                common_prefix_len = common,
+                prev_len = prev.bytes.len(),
+                curr_len = body_bytes.len(),
+                delta_ms = delta_ms,
+                "wire prefix stable"
+            );
+        }
+    }
+    if guard.len() >= MAX_SESSIONS && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(
+        key,
+        WirePrefixState {
+            bytes: curr.to_vec(),
+            sent_at_ms: now_ms,
+        },
+    );
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Insert OpenAI request-level cache TTL (`prompt_cache_retention` for `"24h"`,
+/// else `prompt_cache_options.ttl`). Omitted entirely when `ttl` is `None`/empty.
+pub(crate) fn apply_openai_request_ttl(
+    ttl: Option<&str>,
+    body: &mut serde_json::Map<String, Value>,
+) {
+    let Some(ttl) = ttl.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if ttl == "24h" {
+        body.insert("prompt_cache_retention".into(), json!(ttl));
+    } else {
+        body.insert("prompt_cache_options".into(), json!({ "ttl": ttl }));
+    }
+}
+
 const MAX_WIRE_DUMP_FILES: usize = 200;
 
 fn prune_wire_dump_dir(dir: &std::path::Path, max_files: usize) {
@@ -558,6 +669,9 @@ fn merge_missing_profile_fields(
     if dst.require_assistant_field.is_none() {
         dst.require_assistant_field = src.require_assistant_field;
     }
+    if dst.strict_unsupported.is_none() {
+        dst.strict_unsupported = src.strict_unsupported;
+    }
     if dst.source.is_none() {
         dst.source = src.source.clone();
     }
@@ -570,10 +684,14 @@ fn load_learned_reasoning_compat_profile(
     scope: &str,
 ) -> Option<reasoning_compat::ReasoningCompatProfile> {
     let guard = provider_capability_store().lock().ok()?;
-    let exact = guard.get(scope).cloned();
+    let now_ms = now_epoch_ms();
+    let fresh = |p: reasoning_compat::ReasoningCompatProfile| {
+        (!reasoning_compat::is_probe_profile_expired(&p, now_ms)).then_some(p)
+    };
+    let exact = guard.get(scope).cloned().and_then(fresh);
     let legacy_key = provider_capability_key(scope);
     let legacy = (legacy_key != scope)
-        .then(|| guard.get(&legacy_key).cloned())
+        .then(|| guard.get(&legacy_key).cloned().and_then(fresh))
         .flatten();
     match (exact, legacy) {
         (Some(mut profile), Some(legacy)) => {
@@ -750,7 +868,20 @@ pub(crate) fn store_require_assistant_field_override(scope: &str) {
     });
 }
 
-/// 统一 resolved 历史回传策略：显式 config override > learned profile > 协议默认。
+pub(crate) fn load_strict_unsupported_override(scope: &str) -> bool {
+    load_reasoning_compat_profile(scope)
+        .and_then(|profile| profile.strict_unsupported)
+        .unwrap_or(false)
+}
+
+pub(crate) fn store_strict_unsupported_override(scope: &str) {
+    update_reasoning_compat_profile(scope, |profile| {
+        profile.strict_unsupported = Some(true);
+        profile.touched_by_probe();
+    });
+}
+
+/// 统一 resolved 历史回传策略：显式 config override > 会话级排除 > 全局 learned profile > 协议默认。
 pub(crate) fn resolve_effective_history_policy(
     scope: &str,
     explicit: Option<ReasoningPolicy>,
@@ -760,6 +891,36 @@ pub(crate) fn resolve_effective_history_policy(
         return policy;
     }
     load_history_echo_override(scope).unwrap_or(default_policy)
+}
+
+/// 判断历史中是否混入了非 `target_scope` 来源（跨协议或跨模型）的未拒绝思考块。
+/// 未携带 `provider` 标记的历史旧字段（如早期快照或纯单模型测试夹具）不视为异源块，
+/// 避免把原生不支持回放的陌生模型误归类为外来污染。
+pub(crate) fn has_foreign_or_cross_model_reasoning(
+    messages: &[jeikcode_kernel::message::Message],
+    target_scope: &str,
+    legacy_same_provider: Option<&str>,
+) -> bool {
+    messages.iter().any(|m| {
+        if m.role != jeikcode_kernel::message::Role::Assistant {
+            return false;
+        }
+        let foreign_block = m.reasoning_blocks.iter().any(|b| {
+            !b.is_rejected_for(target_scope)
+                && b.provider.as_deref().is_some_and(|p| {
+                    p != target_scope && legacy_same_provider.is_none_or(|legacy| p != legacy)
+                })
+        });
+        if foreign_block {
+            return true;
+        }
+        let has_flat = m.reasoning.as_deref().is_some_and(|s| !s.is_empty());
+        has_flat
+            && !m.reasoning_rejected_for.iter().any(|s| s == target_scope)
+            && m.reasoning_provider.as_deref().is_some_and(|p| {
+                p != target_scope && legacy_same_provider.is_none_or(|legacy| p != legacy)
+            })
+    })
 }
 
 pub(crate) fn messages_have_reasoning_payload(
@@ -861,6 +1022,12 @@ pub struct SessionCompatProfile {
     pub chat_stream_usage_unsupported: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub chat_strict_unsupported: bool,
+    /// 会话级历史推理排除（用于模糊 400 报错，不污染全局 `provider-capabilities.json`）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_exclude: bool,
+    /// 会话级 `prompt_cache_retention` / `prompt_cache_options` 禁用位。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prompt_cache_ttl_unsupported: bool,
     /// 预留给新增厂商/定制适配器的通用扩展槽，按自定义键持久化任意兼容偏好。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_flags: BTreeMap<String, Value>,
@@ -2127,6 +2294,40 @@ mod l1_shared_compat_tests {
             build_provider_scope("chat", None, "https://API.Example.com/v1/", "gpt-5"),
             "chat:https://api.example.com/v1::gpt-5"
         );
+    }
+
+    #[test]
+    fn foreign_or_cross_model_reasoning_ignores_unattributed_legacy_and_catches_other_scopes() {
+        let mut legacy = Message::assistant("ok", vec![]);
+        legacy.reasoning = Some("legacy thought".into());
+        assert!(!has_foreign_or_cross_model_reasoning(
+            &[legacy],
+            "chat:a::m2",
+            None
+        ));
+
+        let mut foreign = Message::assistant("ok", vec![]);
+        foreign
+            .reasoning_blocks
+            .push(jeikcode_kernel::message::ReasoningBlock {
+                text: "other".into(),
+                opaque: None,
+                provider: Some("anthropic:a::claude".into()),
+                id: None,
+                raw_item: None,
+                rejected_for: Vec::new(),
+            });
+        assert!(has_foreign_or_cross_model_reasoning(
+            &[foreign.clone()],
+            "responses:b::gpt",
+            Some("openai-responses")
+        ));
+        foreign.mark_foreign_reasoning_rejected("responses:b::gpt");
+        assert!(!has_foreign_or_cross_model_reasoning(
+            &[foreign],
+            "responses:b::gpt",
+            Some("openai-responses")
+        ));
     }
 
     #[test]

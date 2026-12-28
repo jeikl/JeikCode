@@ -101,5 +101,6 @@ extra_body = { provider = { order = ["openai"] } }
 | `auth_mode` | Anthropic 鉴权头格式，`x-api-key` / `bearer` / `both` / `none` |
 | `tool_schema_sanitizer` | 工具参数 Schema 方言，`default` / `gemini` / `moonshot` / `none` |
 | `full_url` | 将 `base_url` 作为完整请求 URL 原样使用，不自动补全协议路径或版本前缀（启用后无法拉取上游 `/models` 列表，需手动录入模型 ID） |
+| `prompt_cache_ttl` | 可选请求级缓存 TTL（默认不发送）：`"24h"` 写入 `prompt_cache_retention`，其余值（如 `"12h"`）写入 `prompt_cache_options.ttl` |
 | `extra_headers` | 附加自定义 HTTP Header |
 | `extra_body` | 合并到请求体顶层的自定义字段 |

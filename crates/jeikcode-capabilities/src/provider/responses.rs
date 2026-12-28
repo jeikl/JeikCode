@@ -76,6 +76,8 @@ pub struct ResponsesConfig {
     pub http_policy: crate::http_pool::ProviderHttpPolicy,
     /// 为 true 时原样使用 `base_url` 作为完整请求 URL，不再自动补全 `/responses`。
     pub full_url: bool,
+    /// 可选请求级提示词缓存 TTL（`"24h"` 写入 `prompt_cache_retention`，其余值写入 `prompt_cache_options.ttl`）。
+    pub prompt_cache_ttl: Option<String>,
 }
 
 impl ResponsesConfig {
@@ -110,6 +112,7 @@ impl ResponsesConfig {
             extra_body: None,
             http_policy: Default::default(),
             full_url: false,
+            prompt_cache_ttl: None,
         }
     }
 }
@@ -126,6 +129,10 @@ pub struct ResponsesProvider {
     foreign_sig_passthrough: AtomicBool,
     /// 同协议同 Host 跨模型：若优先转译盲捕报文被 400/422 拒收，降级为通用字段转译。
     same_host_raw_downgraded: AtomicBool,
+    /// 会话级历史推理排除（用于模糊 400 报错，不污染全局 `provider-capabilities.json`）。
+    session_history_exclude: AtomicBool,
+    /// 会话级自适应位：当网关拒收 `prompt_cache_retention` / `prompt_cache_options` 时自动省略。
+    prompt_cache_ttl_unsupported: AtomicBool,
 }
 
 impl ResponsesProvider {
@@ -164,6 +171,8 @@ impl ResponsesProvider {
             strict_unsupported: AtomicBool::new(false),
             foreign_sig_passthrough: AtomicBool::new(false),
             same_host_raw_downgraded: AtomicBool::new(false),
+            session_history_exclude: AtomicBool::new(false),
+            prompt_cache_ttl_unsupported: AtomicBool::new(false),
         })
     }
 
@@ -172,7 +181,13 @@ impl ResponsesProvider {
     }
 
     fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
-        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+        if let Some(explicit) = self.cfg.reasoning_policy {
+            return explicit;
+        }
+        if self.session_history_exclude.load(Ordering::Relaxed) {
+            return ReasoningPolicy::Exclude;
+        }
+        super::resolve_effective_history_policy(scope, None, self.policy)
     }
 }
 
@@ -233,6 +248,13 @@ impl LlmProvider for ResponsesProvider {
                 if profile.same_host_raw_downgraded {
                     self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
                 }
+                if profile.history_exclude {
+                    self.session_history_exclude.store(true, Ordering::Relaxed);
+                }
+                if profile.prompt_cache_ttl_unsupported {
+                    self.prompt_cache_ttl_unsupported
+                        .store(true, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -255,8 +277,16 @@ impl LlmProvider for ResponsesProvider {
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
         let extra_headers = self.cfg.extra_headers.clone();
 
-        let mut send_strict =
-            self.cfg.supports_strict_mode && !self.strict_unsupported.load(Ordering::Relaxed);
+        let mut send_strict = self.cfg.supports_strict_mode
+            && !self.strict_unsupported.load(Ordering::Relaxed)
+            && !super::load_strict_unsupported_override(&scope);
+        let mut send_prompt_cache_ttl = self
+            .cfg
+            .prompt_cache_ttl
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some()
+            && !self.prompt_cache_ttl_unsupported.load(Ordering::Relaxed);
         let mut history_policy = self.effective_history_policy(&scope);
         let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed)
             && !super::load_replay_policy_override(&scope)
@@ -273,10 +303,17 @@ impl LlmProvider for ResponsesProvider {
             &self.cfg.base_url,
             history_policy == ReasoningPolicy::Include,
         );
+        let has_foreign_or_cross_model = super::has_foreign_or_cross_model_reasoning(
+            messages,
+            &scope,
+            Some(LEGACY_RESPONSES_PROVIDER),
+        );
         let mut retried_foreign_sig = false;
         let mut effort_wire_retried = false;
         let mut history_reasoning_retried = false;
-        let mut learned_history_exclude = false;
+        let mut pending_history_reject_action: Option<
+            super::reasoning_compat::HistoryRejectAction,
+        > = None;
         let mut off_wire_override = super::load_off_wire_override(&scope);
 
         // 先在建流前完成 HTTP OPEN：支持 `strict` 降级、同协议同 Host 跨模型
@@ -294,6 +331,7 @@ impl LlmProvider for ResponsesProvider {
                 foreign_sig,
                 allow_same_host_raw,
                 off_wire_override.as_deref(),
+                send_prompt_cache_ttl,
             );
             super::wire_dump_request(&self.cfg.model, &body);
             let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
@@ -301,6 +339,7 @@ impl LlmProvider for ResponsesProvider {
                 message: format!("request body serialization failed: {e}"),
                 ..Default::default()
             })?;
+            super::record_wire_prefix_probe(&scope, &session_id, &body_bytes);
 
             match open_responses_stream(
                 &client,
@@ -322,13 +361,24 @@ impl LlmProvider for ResponsesProvider {
                         super::update_session_compat(&session_id, &scope, |p| {
                             p.responses_foreign_sig_passthrough = true;
                         });
-                        super::store_replay_policy_override(
-                            &scope,
-                            "foreign_optimistic_then_strip",
-                        );
                     }
-                    if learned_history_exclude {
-                        super::store_history_echo_override(&scope, "exclude");
+                    if let Some(action) = pending_history_reject_action {
+                        match action {
+                            super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                                super::store_history_echo_override(&scope, "exclude");
+                            }
+                            super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                            }
+                            super::reasoning_compat::HistoryRejectAction::RejectForeignBlocksOnly => {}
+                        }
                     }
                     break resp;
                 }
@@ -337,7 +387,19 @@ impl LlmProvider for ResponsesProvider {
                     super::update_session_compat(&session_id, &scope, |p| {
                         p.responses_strict_unsupported = true;
                     });
+                    super::store_strict_unsupported_override(&scope);
                     send_strict = false;
+                }
+                Err(err)
+                    if send_prompt_cache_ttl
+                        && super::reasoning_compat::is_prompt_cache_ttl_rejected(&err) =>
+                {
+                    self.prompt_cache_ttl_unsupported
+                        .store(true, Ordering::Relaxed);
+                    super::update_session_compat(&session_id, &scope, |p| {
+                        p.prompt_cache_ttl_unsupported = true;
+                    });
+                    send_prompt_cache_ttl = false;
                 }
                 Err(err)
                     if allow_same_host_raw
@@ -348,7 +410,6 @@ impl LlmProvider for ResponsesProvider {
                     super::update_session_compat(&session_id, &scope, |p| {
                         p.same_host_raw_downgraded = true;
                     });
-                    super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                     allow_same_host_raw = false;
                 }
                 Err(err)
@@ -363,13 +424,27 @@ impl LlmProvider for ResponsesProvider {
                     if !history_reasoning_retried
                         && history_policy == ReasoningPolicy::Include
                         && super::messages_have_reasoning_payload(messages)
-                        && super::reasoning_compat::is_reasoning_history_rejection(&err) =>
+                        && matches!(
+                            super::reasoning_compat::classify_history_rejection(
+                                &err,
+                                has_foreign_or_cross_model,
+                            ),
+                            Some(
+                                super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly
+                                    | super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude
+                            )
+                        ) =>
                 {
+                    let action = super::reasoning_compat::classify_history_rejection(
+                        &err,
+                        has_foreign_or_cross_model,
+                    );
                     history_policy = ReasoningPolicy::Exclude;
                     history_reasoning_retried = true;
-                    learned_history_exclude = true;
+                    pending_history_reject_action = action;
                     tracing::info!(
                         scope = %scope,
+                        action = ?action,
                         "reasoning compat: Responses rejected historical reasoning; retrying with history excluded"
                     );
                     continue;
@@ -619,6 +694,7 @@ fn build_request_body_with_strict(
         false,
         true,
         None,
+        cfg.prompt_cache_ttl.is_some(),
     )
 }
 
@@ -635,6 +711,7 @@ fn build_request_body_full(
     include_foreign_opaque: bool,
     allow_same_host_raw: bool,
     off_wire_override: Option<&str>,
+    send_prompt_cache_ttl: bool,
 ) -> Value {
     let mut body = Map::new();
     let target_scope = responses_provider_scope(cfg);
@@ -663,6 +740,9 @@ fn build_request_body_full(
             "prompt_cache_key".into(),
             json!(super::truncate_unicode_chars(session_id, 64)),
         );
+    }
+    if send_prompt_cache_ttl {
+        super::apply_openai_request_ttl(cfg.prompt_cache_ttl.as_deref(), &mut body);
     }
     let is_effort_off = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
         || cfg.thinking_enabled == Some(false)
@@ -3073,6 +3153,63 @@ mod tests {
         isolated.bind_session_id("sess-other-resp");
         assert!(!isolated.strict_unsupported.load(Ordering::Relaxed));
         assert!(!isolated.foreign_sig_passthrough.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn responses_keeps_strict_false_default_and_maps_prompt_cache_ttl() {
+        let mut cfg = ResponsesConfig::new("k", "https://api.openai.com/v1", "gpt-5.4");
+        let td = ToolDef {
+            name: "todo_write".into(),
+            description: "update todos".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "items": { "type": "array" } }
+            }),
+        };
+        let b_default = build_request_body(
+            &cfg.model,
+            &[Message::user("hi")],
+            std::slice::from_ref(&td),
+            &ChatOptions::default(),
+            &cfg,
+            ReasoningPolicy::Include,
+            "sess-ttl",
+        );
+        assert_eq!(b_default["tools"][0]["strict"], json!(false));
+        assert!(b_default.get("prompt_cache_retention").is_none());
+        assert!(b_default.get("prompt_cache_options").is_none());
+
+        cfg.prompt_cache_ttl = Some("24h".into());
+        let b_24h = build_request_body(
+            &cfg.model,
+            &[Message::user("hi")],
+            std::slice::from_ref(&td),
+            &ChatOptions::default(),
+            &cfg,
+            ReasoningPolicy::Include,
+            "sess-ttl",
+        );
+        assert_eq!(b_24h["prompt_cache_retention"], json!("24h"));
+        assert!(b_24h.get("prompt_cache_options").is_none());
+
+        cfg.prompt_cache_ttl = Some("12h".into());
+        let b_12h = build_request_body(
+            &cfg.model,
+            &[Message::user("hi")],
+            std::slice::from_ref(&td),
+            &ChatOptions::default(),
+            &cfg,
+            ReasoningPolicy::Include,
+            "sess-ttl",
+        );
+        assert!(b_12h.get("prompt_cache_retention").is_none());
+        assert_eq!(b_12h["prompt_cache_options"], json!({ "ttl": "12h" }));
+
+        assert!(!is_strict_field_rejected(&ProviderError {
+            http_status: Some(400),
+            message: "invalid reasoning.summary".into(),
+            ..Default::default()
+        }));
     }
 
     #[test]

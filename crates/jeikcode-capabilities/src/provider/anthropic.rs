@@ -167,6 +167,8 @@ pub struct AnthropicProvider {
     session_id: std::sync::OnceLock<String>,
     /// 同协议同 Host 跨模型：若优先转译盲捕报文被 400/422 拒收，降级为通用字段转译。
     same_host_raw_downgraded: AtomicBool,
+    /// 会话级历史推理排除（用于模糊 400 报错，不污染全局 `provider-capabilities.json`）。
+    session_history_exclude: AtomicBool,
 }
 
 fn anthropic_provider_scope(cfg: &AnthropicConfig) -> String {
@@ -216,6 +218,7 @@ impl AnthropicProvider {
             url,
             session_id: std::sync::OnceLock::new(),
             same_host_raw_downgraded: AtomicBool::new(false),
+            session_history_exclude: AtomicBool::new(false),
         })
     }
 
@@ -224,7 +227,13 @@ impl AnthropicProvider {
     }
 
     fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
-        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+        if let Some(explicit) = self.cfg.reasoning_policy {
+            return explicit;
+        }
+        if self.session_history_exclude.load(Ordering::Relaxed) {
+            return ReasoningPolicy::Exclude;
+        }
+        super::resolve_effective_history_policy(scope, None, self.policy)
     }
 }
 
@@ -255,6 +264,9 @@ impl LlmProvider for AnthropicProvider {
             if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
                 if profile.same_host_raw_downgraded {
                     self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                }
+                if profile.history_exclude {
+                    self.session_history_exclude.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -287,9 +299,13 @@ impl LlmProvider for AnthropicProvider {
             super::load_off_wire_override(&scope).as_deref() == Some("omit");
         let mut thinking_fallback_retried = false;
         let mut history_reasoning_retried = false;
-        let mut learned_history_exclude = false;
+        let mut pending_history_reject_action: Option<
+            super::reasoning_compat::HistoryRejectAction,
+        > = None;
         let has_same_host_raw = history_policy == ReasoningPolicy::Include
             && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
+        let has_foreign_or_cross_model =
+            super::has_foreign_or_cross_model_reasoning(messages, &scope, None);
 
         let resp = loop {
             let body = build_request_body_full(
@@ -319,8 +335,23 @@ impl LlmProvider for AnthropicProvider {
             .await
             {
                 Ok(resp) => {
-                    if learned_history_exclude {
-                        super::store_history_echo_override(&scope, "exclude");
+                    if let Some(action) = pending_history_reject_action {
+                        match action {
+                            super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                                super::store_history_echo_override(&scope, "exclude");
+                            }
+                            super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                            }
+                            super::reasoning_compat::HistoryRejectAction::RejectForeignBlocksOnly => {}
+                        }
                     }
                     break resp;
                 }
@@ -333,20 +364,33 @@ impl LlmProvider for AnthropicProvider {
                     super::update_session_compat(&session_id, &scope, |p| {
                         p.same_host_raw_downgraded = true;
                     });
-                    super::store_replay_policy_override(&scope, "strip_foreign_signatures");
                     allow_same_host_raw = false;
                 }
                 Err(err)
                     if !history_reasoning_retried
                         && history_policy == ReasoningPolicy::Include
                         && super::messages_have_reasoning_payload(messages)
-                        && super::reasoning_compat::is_reasoning_history_rejection(&err) =>
+                        && matches!(
+                            super::reasoning_compat::classify_history_rejection(
+                                &err,
+                                has_foreign_or_cross_model,
+                            ),
+                            Some(
+                                super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly
+                                    | super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude
+                            )
+                        ) =>
                 {
+                    let action = super::reasoning_compat::classify_history_rejection(
+                        &err,
+                        has_foreign_or_cross_model,
+                    );
                     history_policy = ReasoningPolicy::Exclude;
                     history_reasoning_retried = true;
-                    learned_history_exclude = true;
+                    pending_history_reject_action = action;
                     tracing::info!(
                         scope = %scope,
+                        action = ?action,
                         "reasoning compat: Anthropic rejected historical thinking; retrying with history excluded"
                     );
                     continue;

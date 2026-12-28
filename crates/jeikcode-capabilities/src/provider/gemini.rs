@@ -118,6 +118,8 @@ pub struct GeminiProvider {
     tool_sig_bypass: AtomicU8,
     /// 会话级自适应降级：当旧版端点拒收 `functionCall.id`/`functionResponse.id` 时置 true。
     omit_call_ids_override: AtomicBool,
+    /// 会话级历史推理排除（用于模糊 400 报错，不污染全局 `provider-capabilities.json`）。
+    session_history_exclude: AtomicBool,
 }
 
 impl GeminiProvider {
@@ -164,6 +166,7 @@ impl GeminiProvider {
             session_id: std::sync::OnceLock::new(),
             tool_sig_bypass: AtomicU8::new(initial_bypass as u8),
             omit_call_ids_override: AtomicBool::new(false),
+            session_history_exclude: AtomicBool::new(false),
         })
     }
 
@@ -172,7 +175,13 @@ impl GeminiProvider {
     }
 
     fn effective_history_policy(&self, scope: &str) -> ReasoningPolicy {
-        super::resolve_effective_history_policy(scope, self.cfg.reasoning_policy, self.policy)
+        if let Some(explicit) = self.cfg.reasoning_policy {
+            return explicit;
+        }
+        if self.session_history_exclude.load(Ordering::Relaxed) {
+            return ReasoningPolicy::Exclude;
+        }
+        super::resolve_effective_history_policy(scope, None, self.policy)
     }
 }
 
@@ -280,6 +289,9 @@ impl LlmProvider for GeminiProvider {
                 if let Some(mode) = profile.gemini_tool_sig_bypass {
                     self.tool_sig_bypass.store(mode as u8, Ordering::Relaxed);
                 }
+                if profile.history_exclude {
+                    self.session_history_exclude.store(true, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -320,7 +332,11 @@ impl LlmProvider for GeminiProvider {
         let mut bypass_retried = false;
         let mut thinking_recovery_retried = false;
         let mut history_reasoning_retried = false;
-        let mut learned_history_exclude = false;
+        let mut pending_history_reject_action: Option<
+            super::reasoning_compat::HistoryRejectAction,
+        > = None;
+        let has_foreign_or_cross_model =
+            super::has_foreign_or_cross_model_reasoning(messages, &scope, None);
 
         // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与瞬时故障作为 `Err(ProviderError)`
         // 返回给内核；同时支持 `Unknown name "id"`、双哨兵与 thinking 能力原地自适应重试。
@@ -353,8 +369,23 @@ impl LlmProvider for GeminiProvider {
             .await
             {
                 Ok(resp) => {
-                    if learned_history_exclude {
-                        super::store_history_echo_override(&scope, "exclude");
+                    if let Some(action) = pending_history_reject_action {
+                        match action {
+                            super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                                super::store_history_echo_override(&scope, "exclude");
+                            }
+                            super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly => {
+                                self.session_history_exclude.store(true, Ordering::Relaxed);
+                                super::update_session_compat(&session_id, &scope, |p| {
+                                    p.history_exclude = true;
+                                });
+                            }
+                            super::reasoning_compat::HistoryRejectAction::RejectForeignBlocksOnly => {}
+                        }
                     }
                     break resp;
                 }
@@ -405,13 +436,27 @@ impl LlmProvider for GeminiProvider {
                     if !history_reasoning_retried
                         && history_policy == ReasoningPolicy::Include
                         && super::messages_have_reasoning_payload(messages)
-                        && super::reasoning_compat::is_reasoning_history_rejection(&err) =>
+                        && matches!(
+                            super::reasoning_compat::classify_history_rejection(
+                                &err,
+                                has_foreign_or_cross_model,
+                            ),
+                            Some(
+                                super::reasoning_compat::HistoryRejectAction::SessionExcludeOnly
+                                    | super::reasoning_compat::HistoryRejectAction::PromoteGlobalExclude
+                            )
+                        ) =>
                 {
+                    let action = super::reasoning_compat::classify_history_rejection(
+                        &err,
+                        has_foreign_or_cross_model,
+                    );
                     history_policy = ReasoningPolicy::Exclude;
                     history_reasoning_retried = true;
-                    learned_history_exclude = true;
+                    pending_history_reject_action = action;
                     tracing::info!(
                         scope = %scope,
+                        action = ?action,
                         "reasoning compat: Gemini rejected historical reasoning; retrying with history excluded"
                     );
                     continue;

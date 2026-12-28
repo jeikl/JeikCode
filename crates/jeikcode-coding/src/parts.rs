@@ -208,6 +208,93 @@ impl Drop for McpWorkGuard {
     }
 }
 
+struct PendingMcpCatalog {
+    tool_registry: ToolRegistry,
+    selected: Vec<String>,
+    discovered: Vec<String>,
+    catalog_publisher: MountedToolsPublisher,
+    mcp_tool_names: Arc<std::sync::RwLock<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct McpPrefixFreezeState {
+    frozen: std::sync::atomic::AtomicBool,
+    last_request_at_ms: std::sync::atomic::AtomicU64,
+    pending: std::sync::Mutex<Option<PendingMcpCatalog>>,
+}
+
+struct McpPrefixFreezeHook {
+    freeze: Arc<McpPrefixFreezeState>,
+    publish_lock: Arc<tokio::sync::Mutex<()>>,
+    publication_enabled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl LifecycleHooks for McpPrefixFreezeHook {
+    async fn turn_start(&self, _convo: &mut jeikcode_kernel::message::Conversation) {
+        let last_ms = self
+            .freeze
+            .last_request_at_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let now_ms = jeikcode_capabilities::session::now_ms().max(0) as u64;
+        let is_cold = last_ms > 0
+            && now_ms.saturating_sub(last_ms)
+                >= jeikcode_capabilities::compaction::COLD_CACHE_IDLE_MS;
+        if !is_cold {
+            return;
+        }
+        let has_pending = self
+            .freeze
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !has_pending {
+            return;
+        }
+        let _publish_guard = self.publish_lock.lock().await;
+        if !self
+            .publication_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let pending = self
+            .freeze
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(pending) = pending {
+            match pending.mcp_tool_names.write() {
+                Ok(mut names) => *names = pending.discovered,
+                Err(poisoned) => *poisoned.into_inner() = pending.discovered,
+            }
+            let refs: Vec<&str> = pending.selected.iter().map(String::as_str).collect();
+            pending
+                .catalog_publisher
+                .publish(&pending.tool_registry, &refs);
+            tracing::info!("flushed deferred MCP tool catalog on cold cache boundary");
+        }
+    }
+
+    async fn on_request(
+        &self,
+        _messages: &[jeikcode_kernel::message::Message],
+        _tools: &[jeikcode_kernel::tool::ToolDef],
+        _options: &jeikcode_kernel::provider::ChatOptions,
+        _ctx: &jeikcode_kernel::hook::TurnCtx,
+    ) {
+        self.freeze
+            .frozen
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.freeze.last_request_at_ms.store(
+            jeikcode_capabilities::session::now_ms().max(0) as u64,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
 /// Everything `assemble` composes — and everything a respawn must REUSE so state
 /// survives (approval grants, hook state, session identity).
 pub struct CodingParts {
@@ -225,6 +312,7 @@ pub struct CodingParts {
     mounted_tools_publisher: Option<MountedToolsPublisher>,
     mcp_publish_lock: Arc<tokio::sync::Mutex<()>>,
     mcp_publication_enabled: Arc<std::sync::atomic::AtomicBool>,
+    mcp_prefix_freeze: Arc<McpPrefixFreezeState>,
     /// True only after the publisher has reconciled every initial connection into
     /// the mounted kernel catalog. This is distinct from transport readiness.
     mcp_catalog_ready: tokio::sync::watch::Sender<bool>,
@@ -773,12 +861,22 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // match. `None` (no skills) makes the hook a no-op. Reconciles in place on resume.
     hooks.push(Arc::new(SkillCatalogHook::new(skill_catalog)));
     let code_explore_mounted = names.iter().any(|n| n == "code_explore");
+    let mcp_publish_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let mcp_publication_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mcp_prefix_freeze = Arc::new(McpPrefixFreezeState::default());
     let mcp_registries: Vec<_> = mcp_registry
         .iter()
         .chain(session_mcp_registry.iter())
         .cloned()
         .collect();
     if !mcp_registries.is_empty() {
+        // Must run before McpInstructionsHook so cold-cache MCP flush updates
+        // `mcp_tool_names` before instructions render on the same turn.
+        hooks.push(Arc::new(McpPrefixFreezeHook {
+            freeze: Arc::clone(&mcp_prefix_freeze),
+            publish_lock: Arc::clone(&mcp_publish_lock),
+            publication_enabled: Arc::clone(&mcp_publication_enabled),
+        }));
         hooks.push(Arc::new(McpInstructionsHook::new(
             mcp_registries,
             Arc::clone(&mcp_tool_names),
@@ -875,7 +973,6 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             Some(cc)
         }
     };
-    let mcp_publication_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mcp_work_guard = McpWorkGuard {
         registry: mcp_registry.clone(),
         owns_registry: owns_mcp_registry,
@@ -910,8 +1007,9 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         mcp_tool_names,
         mounted_tools: None,
         mounted_tools_publisher: None,
-        mcp_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
+        mcp_publish_lock,
         mcp_publication_enabled,
+        mcp_prefix_freeze,
         mcp_catalog_ready: tokio::sync::watch::channel(
             mcp_registry.is_none() && session_mcp_registry.is_none(),
         )
@@ -1184,6 +1282,7 @@ impl CodingParts {
             let catalog_publisher = publisher.clone();
             let publish_lock = Arc::clone(&self.mcp_publish_lock);
             let publication_enabled = Arc::clone(&self.mcp_publication_enabled);
+            let prefix_freeze = Arc::clone(&self.mcp_prefix_freeze);
             let catalog_ready = self.mcp_catalog_ready.clone();
             tokio::spawn(async move {
                 // Project and session registries become one model-visible catalog.
@@ -1211,6 +1310,7 @@ impl CodingParts {
                         catalog_publisher,
                         publish_lock,
                         publication_enabled,
+                        prefix_freeze,
                     )
                     .await;
                     catalog_ready.send_replace(true);
@@ -1269,6 +1369,12 @@ impl CodingParts {
             }
         }
         let _publish_guard = self.mcp_publish_lock.lock().await;
+        if let Ok(mut pending) = self.mcp_prefix_freeze.pending.lock() {
+            *pending = None;
+        }
+        self.mcp_prefix_freeze
+            .frozen
+            .store(false, std::sync::atomic::Ordering::Release);
         match self.mcp_tool_names.write() {
             Ok(mut names) => names.clear(),
             Err(poisoned) => poisoned.into_inner().clear(),
@@ -1328,6 +1434,7 @@ async fn publish_ready_mcp_tools(
     catalog_publisher: MountedToolsPublisher,
     publish_lock: Arc<tokio::sync::Mutex<()>>,
     publication_enabled: Arc<std::sync::atomic::AtomicBool>,
+    prefix_freeze: Arc<McpPrefixFreezeState>,
 ) {
     if !publication_enabled.load(std::sync::atomic::Ordering::Acquire) {
         return;
@@ -1363,12 +1470,32 @@ async fn publish_ready_mcp_tools(
         return;
     }
     let discovered = mcp::register_mcp_tools(&mut tool_registry, adapters);
-    match mcp_tool_names.write() {
-        Ok(mut names) => *names = discovered.clone(),
-        Err(poisoned) => *poisoned.into_inner() = discovered.clone(),
-    }
     let mut selected = base_names;
-    selected.extend(discovered);
+    selected.extend(discovered.iter().cloned());
+    if prefix_freeze
+        .frozen
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        // Keep `tools[]` byte-stable while the provider prefix cache is warm;
+        // defer publication until cold cache (>= 5 min idle) or explicit reload.
+        if let Ok(mut pending) = prefix_freeze.pending.lock() {
+            *pending = Some(PendingMcpCatalog {
+                tool_registry,
+                selected,
+                discovered,
+                catalog_publisher,
+                mcp_tool_names,
+            });
+        }
+        tracing::info!(
+            "MCP tools discovered after prefix freeze; deferred until cold cache or reload"
+        );
+        return;
+    }
+    match mcp_tool_names.write() {
+        Ok(mut names) => *names = discovered,
+        Err(poisoned) => *poisoned.into_inner() = discovered,
+    }
     let refs: Vec<&str> = selected.iter().map(String::as_str).collect();
     catalog_publisher.publish(&tool_registry, &refs);
 }
@@ -2634,6 +2761,58 @@ mod tests {
 
         assert!(mounted.get("mcp__test__echo").is_none());
         assert!(parts.mcp_tool_names.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_prefix_freeze_defers_warm_publication_and_flushes_when_cold() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(TestMcpTool));
+        let (mounted, publisher) = reg.mount_updatable(&[]);
+        let mcp_tool_names = Arc::new(std::sync::RwLock::new(Vec::new()));
+        let publish_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let publication_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let freeze = Arc::new(McpPrefixFreezeState::default());
+        let hook = McpPrefixFreezeHook {
+            freeze: Arc::clone(&freeze),
+            publish_lock: Arc::clone(&publish_lock),
+            publication_enabled: Arc::clone(&publication_enabled),
+        };
+        let ctx = jeikcode_kernel::hook::TurnCtx::default();
+        hook.on_request(&[], &[], &Default::default(), &ctx).await;
+
+        // Simulate late MCP discovery arriving after Turn 1 already sent.
+        {
+            let mut pending = freeze.pending.lock().unwrap();
+            *pending = Some(PendingMcpCatalog {
+                tool_registry: reg.clone(),
+                selected: vec!["mcp__test__echo".into()],
+                discovered: vec!["mcp__test__echo".into()],
+                catalog_publisher: publisher,
+                mcp_tool_names: Arc::clone(&mcp_tool_names),
+            });
+        }
+        let mut convo = jeikcode_kernel::message::Conversation::new();
+        hook.turn_start(&mut convo).await;
+        assert!(
+            mounted.get("mcp__test__echo").is_none(),
+            "warm session must keep tools[] frozen"
+        );
+
+        // Advance past COLD_CACHE_IDLE_MS (5 min) and trigger next turn.
+        let cold_ts = (jeikcode_capabilities::session::now_ms().max(0) as u64)
+            .saturating_sub(jeikcode_capabilities::compaction::COLD_CACHE_IDLE_MS + 1_000);
+        freeze
+            .last_request_at_ms
+            .store(cold_ts, std::sync::atomic::Ordering::Release);
+        hook.turn_start(&mut convo).await;
+        assert!(
+            mounted.get("mcp__test__echo").is_some(),
+            "cold cache boundary must flush deferred MCP tools"
+        );
+        assert_eq!(
+            *mcp_tool_names.read().unwrap(),
+            vec!["mcp__test__echo".to_string()]
+        );
     }
 
     #[tokio::test]
