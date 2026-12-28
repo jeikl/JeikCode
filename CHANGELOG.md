@@ -21,6 +21,80 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0-beta.0 (2026-12-29)
+
+- **[Storage Architecture] Full SQLite Migration, Dynamic Sharding & 12x Faster Cutover**:
+  - Migrated session persistence from loose JSON files to a sharded SQLite architecture (`catalog.db` + dynamically sized shards of `1 | 4 | 8`, or up to `16` via `JEIKCODE_SQLITE_SHARDS`), paired with a global content-addressed media pool (`data/blobs/`), unified `telemetry.db`, and automatic cleanup of legacy clutter.
+  - Indexed full session history and structured runtime notices (`compaction`, `retry`, `error`, `warning`, `truncation`, `rate_limit`, `timeout`) plus tool arguments and outputs in FTS5 with accurate sequence ordering, lossless one-click rollback export, and `.tar.zst` archive backup.
+  - Rebuilt the migration experience with an instant non-blocking popup, background session scanning, linear streaming progress across all phases, dynamic shard-count display, and quit-warning confirmation across window close and tray exit paths while allowing safe background migration when minimized to tray.
+  - Accelerated legacy-to-SQLite migration with single-pass display parsing, batched transactions, deferred FTS5 index rebuilds, parallel multi-shard workers, and multi-threaded `zstdmt` archiving overlapping verification (cut a real 1,092-session / 2.28 GB migration from ~13 minutes to ~1 minute).
+
+- **[Memory & Low-RAM Optimization] ~25 MB Cold Start & Full-Stack Footprint Reduction**:
+  - Switched the default Windows global allocator to native Windows `System` (`HeapAlloc`), tuned Tokio worker counts, and enabled memory-adaptive SQLite shard sizing and POSIX `mmap` thresholds for smoother operation on low-RAM devices.
+  - Moved the `models.dev` catalog into SQLite for on-demand lookups instead of full in-memory loads, flattened code-intelligence graph structures, compacted symbol storage, and added idle eviction/sleep tiers across model metadata, graph indexes, display caches, and SQLite page caches.
+  - Optimized WebUI memory and responsiveness with chunked IndexedDB persistence, a metadata store replacing full eviction scans, bounded caches, deferred code-highlight spans, and throttled background refreshes, bringing memory down to ~25 MB on cold start, ~16–50 MB while idle, and ~170 MB during active conversations.
+
+- **[Compaction & Precompaction] Tool-Free Fallback, Budget Gating & Model Downshift**:
+  - Switched compaction summary requests to `ToolChoice::Auto` with automatic fallback to tool-free plain transcripts on deterministic HTTP 400 / schema errors or repeated tool calls, and fixed classification of SSE-wrapped 400 errors so precompaction no longer gets stuck failing.
+  - Added smarter turn-boundary chunking, a minimum summary window-budget gate, single-shot HTTP 413 payload-stripped retries, cross-model downshift compaction when switching to smaller windows, scoped reasoning-effort fallback, and optional cache TTL configuration.
+
+- **[Models & Providers] Redesigned Multi-Endpoint UI & 337 Built-in Providers**:
+  - Redesigned the model and provider configuration workflow around a decoupled Provider / Protocol / Account / Endpoint model supporting credential reuse, cloning, multimodal capability flags, searchable provider dropdowns, and `None` display for disabled reasoning effort.
+  - Bundled a shared catalog of **337 built-in providers** with one-click setup, smart ordering (current selection, newly added, frequency, and recency), cached model-selector seeding to stop remount flicker, and persistent first-turn model settings.
+
+- **[Tools, Code Intelligence & PTY] Graph Accuracy, Safer Edits & Smoother PTY**:
+  - Fixed dirty code-graph cache syncing, scoped cross-stack flow edges properly, blocked weak-term false-positive matches, deduplicated file capsule symbols, fixed test-path scoring, improved CJK thesaurus matching and config-file recall, stripped noisy emojis from `code_explore` output, and resolved `rayon` deadlocks.
+  - Enhanced `edit` and shell tools by isolating concurrent edit calls, improving mismatch line hints, spilling oversized shell scripts to temporary files, and capping task-list previews.
+  - Throttled PTY update bursts, dropped empty or stale notices, preferred non-interactive CLI defaults, and fixed session lease deadlocks after queued model switches and shutdown.
+
+- **[System Prompts] Balanced Thoroughness Without Over-Engineering**:
+  - Added two concise rules to `System Rules.md` covering entry-point/state/concurrency/retry consistency checks (without adding defensive fallbacks outside the contract) and a final-pass verification matching branches, event payloads, status codes, and error labels to their real trigger conditions.
+
+- **[Streaming, Canvas, Desktop & WebUI] Issue #137 Fixes & Interaction Polish**:
+  - Resolved issue `#137` by removing legacy pre-7.5 content-based streaming deduplication heuristics across backend, WebUI, and canvas rendering paths in favor of unified `(message_id, part_id, part_rev)` identity/revision tracking, fixing dropped repeated text, punctuation, newlines, and backend-driven canvas rendering glitches.
+  - Normalized portal dropdown zoom, `visualViewport`, mobile layout, and context-details popover positioning; eliminated turn-end chat scroll flashes; added streaming tool-call preparation progress, internal scrolling on task-log command headers, clearer code-exploration status labels, and coalesced Git refreshes without forcing graph reloads; simplified the system tray hover tooltip to `JeikCode`.
+
+- **[Remote Access, Auth & Compat API] Hardened Access Control & Protocol Alignment**:
+  - Added CIDR listen rules, token TTL, atomic token rotation, busy-aware restarts, IPv6 loopback links, and NIC checks; exempted the trusted desktop shell from token TTL while locking automatically on external token changes; added opt-in multi-instance desktop launch.
+  - Aligned OpenAI Chat, Responses, and Anthropic compatible API usage accounting, terminal error reporting, streaming tool-call deduplication, and runtime event streams, and permanently unmounted `request_user_input` for API-created sessions.
+
+---
+
+- **[存储架构] 全面重构至分片 SQLite、动态分片与 12 倍迁移提速**：
+  - 将会话存储由分散 JSON 文件重构为分片 SQLite 架构（`catalog.db` + 按配置与内存自动选择 `1 | 4 | 8` 分片，可通过 `JEIKCODE_SQLITE_SHARDS` 指定最高 `16` 分片），配套全局内容寻址媒体池（`data/blobs/`）、统一 `telemetry.db` 与旧版残留自动清理。
+  - 将全部历史会话与结构化事件（`compaction`、`retry`、`error`、`warning`、`truncation`、`rate_limit`、`timeout`）、工具参数与输出完整接入 FTS5 索引并修正增量排序，支持 `.tar.zst` 归档备份与无损一键回滚。
+  - 重构迁移弹窗体验：启动秒开提示、后台异步统计、全阶段线性流式进度、动态分片数显示；迁移期间拦截点 `X`（`ask` 与直接退出模式）及托盘右键退出并弹出风险提醒，最小化到托盘仍可在后台安全继续。
+  - 全面优化迁移算法（单遍解析、批量事务、延迟 FTS5 重建、多分片并发流水线及 `zstdmt` 多线程归档与校验并行），实测 1,092 个会话 / 2.28 GB 快照由约 13 分钟缩短至约 1 分钟。
+
+- **[内存与低配兼容] 冷启动约 25 MB，全链路大幅瘦身**：
+  - Windows 默认分配器切换为原生 `System`（`HeapAlloc`），收紧 Tokio 工作线程上限，并按内存自动调整 SQLite 分片数与 POSIX `mmap` 策略，显著提升低内存设备兼容性。
+  - 将 `models.dev` 目录迁入 SQLite 实现按需查询与闲置驱逐，扁平化代码图谱结构、精简符号节点，并为模型元数据、图谱索引、显示缓存和 SQLite 页缓存引入分级闲置回收与休眠机制。
+  - 前端落地分块 IndexedDB 持久化、独立元数据索引、缓存上限与延迟代码高亮，使内存降至冷启动约 25 MB、闲时约 16–50 MB、热对话约 170 MB。
+
+- **[压缩与预压缩] 忽略强制工具约束、预算门禁与跨模型降档**：
+  - 将压缩摘要请求改为 `ToolChoice::Auto`，在遇到确定性 400 / schema 错误或连续调用工具时自动退档至无工具纯文本转录，并修复 SSE 包裹的 400 错误分类，彻底解决预压缩卡死与反复失败问题。
+  - 新增按回合边界分块、摘要窗口最小预算门禁、413 剥离载荷单次重试、切小窗口模型时借用原大模型完成降档压缩、思考档位回退收敛及可选缓存 TTL 配置。
+
+- **[模型与提供商] 全面重构配置界面，内置 337 家提供商**：
+  - 基于解耦的 Provider / Protocol / Account / Endpoint 模型重构模型与提供商配置界面，支持凭据复用、克隆、多模态能力标记、可搜索下拉框，并将关闭思考档位统一显示为 `None`。
+  - 内置 **337 家提供商**公共目录与一键配置，支持按选中项、新增、使用频次与最近使用时间智能排序，缓存预热模型选择器消除挂载闪烁，并稳定首轮模型设置生效。
+
+- **[工具、图谱与 PTY] 图谱精度修复、编辑增强与 PTY 稳定化**：
+  - 修复图谱脏缓存同步与跨栈调用边串库问题，拦截弱词假阳性命中，去重文件胶囊符号，修正测试路径扣分，完善中文词林与配置文件召回，移除 `code_explore` 输出中的噪声 emoji，并修复 `rayon` 死锁。
+  - 增强 `edit` 与 shell 工具：隔离并发编辑调用、优化未命中行号提示、超长脚本自动落盘执行，并限制任务列表预览长度。
+  - 节流 PTY 更新突发、丢弃空或过期通知、优先选用非交互 CLI 默认参数，并修复排队切模型与关停后的会话租约死锁。
+
+- **[系统提示词] 编程更全面但不过度防御**：
+  - 在 `System Rules.md` 新增两条精简规则：沿真实入口核查读写、共享状态、并发/多实例及重试一致性（同时避免为契约外假想输入堆叠防御代码），以及结束前逐条核对分支、事件载荷、状态码与错误标签的最终校验规则。
+
+- **[流式渲染、画板、桌面端与界面交互] 修复 Issue #137 及多项体验打磨**：
+  - 修复 `#137`，彻底移除后端、WebUI 与画板路径中旧版基于内容的流式去重启发式逻辑，统一切换至 `(message_id, part_id, part_rev)` 身份与版本契约，解决重复字符、标点、换行丢失及后端导致的画板渲染异常。
+  - 统一门户下拉框缩放、`visualViewport`、移动端布局与上下文详情弹窗定位；修复回合结束聊天面板上闪回弹；新增流式工具准备进度、任务日志头部命令行内部滚动、代码探索状态区分及无强制重载的 Git 刷新合并；系统托盘悬浮文案精简为 `JeikCode`。
+
+- **[远程访问、鉴权与兼容接口] 安全增强与协议对齐**：
+  - 新增 CIDR 监听规则、Token TTL、原子轮换、忙碌感知重启、IPv6 回环链接与网卡检测；桌面壳免除自身 Token TTL 过期，并在外部修改 Token 时自动锁定；支持通过环境变量按需多开桌面端。
+  - 对齐 OpenAI Chat、Responses 与 Anthropic 兼容接口的用量统计、终态错误、流式工具去重与运行期事件流，并为 API 创建的会话永久卸载 `request_user_input`。
+
 ## v7.7.0-beta.1 (2026-12-23)
 
 - **[Search & Sensitive Path Protection] Explicit Sensitive Directory Rejection & Nested Ignore Support**:
