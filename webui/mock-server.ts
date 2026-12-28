@@ -172,7 +172,10 @@ function mockShareableHostsForRule(hostRule: string): string[] {
     if (ipMatchesAnyCidr(ip6, cidrs) && !matched.includes(ip6)) matched.push(ip6);
   }
   if (matched.length === 0 && isLoopbackOnlyCidrs(cidrs)) {
-    return ['127.0.0.1'];
+    const lo: string[] = [];
+    if (ipMatchesAnyCidr('127.0.0.1', cidrs)) lo.push('127.0.0.1');
+    if (ipMatchesAnyCidr('::1', cidrs)) lo.push('::1');
+    return lo;
   }
   return matched;
 }

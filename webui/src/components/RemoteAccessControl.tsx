@@ -167,8 +167,21 @@ export function RemoteAccessControl() {
     const resolvedHost = (status.next_host && status.next_host.trim()) || status.host || '127.0.0.1';
     setHost(resolvedHost);
     setListenHost(status.host || '127.0.0.1');
-    setDetectedIpv4(Array.isArray(status.detected_ipv4) ? status.detected_ipv4 : []);
-    setDetectedIpv6(Array.isArray(status.detected_ipv6) ? status.detected_ipv6 : []);
+    const normalizeDetectedList = (items?: string[] | null): string[] => {
+      if (!Array.isArray(items)) return [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const raw of items) {
+        const canonical = normalizeCidrEntry(raw).cidr;
+        if (canonical && !seen.has(canonical)) {
+          seen.add(canonical);
+          out.push(canonical);
+        }
+      }
+      return out;
+    };
+    setDetectedIpv4(normalizeDetectedList(status.detected_ipv4));
+    setDetectedIpv6(normalizeDetectedList(status.detected_ipv6));
     setListenPort(livePort);
     setNoToken(!!status.no_token);
     setSavedPort(pending);
@@ -365,16 +378,21 @@ export function RemoteAccessControl() {
     const vv = window.visualViewport;
     vv?.addEventListener('resize', updatePos);
     vv?.addEventListener('scroll', updatePos);
-    const ro = typeof ResizeObserver !== 'undefined' && hostBoxRef.current
+    const ro = typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver(updatePos)
       : null;
-    if (ro && hostBoxRef.current) ro.observe(hostBoxRef.current);
+    if (ro && hostBoxRef.current) {
+      ro.observe(hostBoxRef.current);
+      const modalCard = hostBoxRef.current.closest('.remote-access-modal-card');
+      if (modalCard) ro.observe(modalCard);
+    }
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (hostBoxRef.current?.contains(target) || hostPopoverRef.current?.contains(target)) return;
       setHostMenuOpen(false);
     };
-    window.addEventListener('mousedown', onDown);
+    // Capture 阶段监听：避免 .remote-access-modal-card 的 stopPropagation 吞掉弹窗内其他区域的点击。
+    document.addEventListener('mousedown', onDown, true);
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', updatePos);
@@ -383,9 +401,9 @@ export function RemoteAccessControl() {
       vv?.removeEventListener('resize', updatePos);
       vv?.removeEventListener('scroll', updatePos);
       ro?.disconnect();
-      window.removeEventListener('mousedown', onDown);
+      document.removeEventListener('mousedown', onDown, true);
     };
-  }, [hostMenuOpen, open, hostEntries.length]);
+  }, [hostMenuOpen, open, hostEntries.length, accessMode, tlsMode, hostError, clientOutsideScope]);
 
   const setHostEntries = (next: string[]) => {
     setHost(next.join(','));
@@ -752,11 +770,20 @@ export function RemoteAccessControl() {
 
   const displayedLinks = (() => {
     const activePort = port.trim() || listenPort || '13457';
-    const listeningLoopback = isLoopbackOnlyCidrs(parseHostCidrList(listenHost));
+    const listeningEntries = parseHostCidrList(listenHost);
+    const listeningLoopback = isLoopbackOnlyCidrs(listeningEntries);
     const sourceLanLinks = lanLinks.length > 0 ? lanLinks : links;
+    const loopbackLinks = (scheme: 'http' | 'https') => {
+      const out: string[] = [];
+      const allowV4 = listeningEntries.length === 0 || ipMatchesAnyCidr('127.0.0.1', listeningEntries);
+      const allowV6 = listeningEntries.length === 0 || ipMatchesAnyCidr('::1', listeningEntries);
+      if (allowV4) out.push(rewriteLinkScheme(`${scheme}://127.0.0.1/`, scheme, activePort, token, noToken));
+      if (allowV6) out.push(rewriteLinkScheme(`${scheme}://[::1]/`, scheme, activePort, token, noToken));
+      return out;
+    };
     if (accessMode === 'http') {
-      if (sourceLanLinks.length === 0 && listeningLoopback) {
-        return [rewriteLinkScheme('http://127.0.0.1/', 'http', activePort, token, noToken)];
+      if (listeningLoopback) {
+        return loopbackLinks('http');
       }
       const seen = new Set<string>();
       const result: string[] = [];
@@ -786,9 +813,9 @@ export function RemoteAccessControl() {
       );
     }
 
-    // 局域网自签：显示局域网 IP 链接；仅本机模式补回环链接方便复制
-    if (sourceLanLinks.length === 0 && listeningLoopback) {
-      return [rewriteLinkScheme('https://127.0.0.1/', 'https', activePort, token, noToken)];
+    // 局域网自签：显示局域网 IP 链接；仅本机模式补 IPv4/IPv6 回环链接方便复制
+    if (listeningLoopback) {
+      return loopbackLinks('https');
     }
     const seen = new Set<string>();
     const result: string[] = [];
@@ -866,14 +893,20 @@ export function RemoteAccessControl() {
               <button
                 type="button"
                 class={'remote-access-seg-btn' + (accessMode === 'http' ? ' is-active' : '')}
-                onClick={() => setAccessMode('http')}
+                onClick={() => {
+                  setHostMenuOpen(false);
+                  setAccessMode('http');
+                }}
               >
                 {t('remote.http')}
               </button>
               <button
                 type="button"
                 class={'remote-access-seg-btn' + (accessMode === 'https' ? ' is-active' : '')}
-                onClick={() => setAccessMode('https')}
+                onClick={() => {
+                  setHostMenuOpen(false);
+                  setAccessMode('https');
+                }}
               >
                 {t('remote.https')}
               </button>
@@ -901,6 +934,7 @@ export function RemoteAccessControl() {
                       <span
                         key={cidr}
                         class={'remote-access-chip ' + (cidrFamily(cidr) === 'v6' ? 'is-v6' : 'is-v4')}
+                        title={cidr}
                       >
                         <span class="remote-access-chip-cidr">{cidr}</span>
                         <button
@@ -923,7 +957,15 @@ export function RemoteAccessControl() {
                       id="remote-host-input"
                       ref={hostInputRef}
                       name="jeikcode_listen_cidr_filter"
-                      class="remote-access-chip-input"
+                      class={'remote-access-chip-input' + (hostEntries.length === 0 ? ' is-empty' : '')}
+                      style={
+                        hostDraft
+                          ? {
+                              width: `${Math.max(3, hostDraft.length + 1.5)}ch`,
+                              minWidth: `${Math.min(220, Math.max(32, (hostDraft.length + 2) * 7.5))}px`,
+                            }
+                          : undefined
+                      }
                       value={hostDraft}
                       autoComplete="off"
                       autoCorrect="off"
@@ -1590,17 +1632,19 @@ export function RemoteAccessControl() {
             <>
               <div class="remote-access-dual-subhead">{t('remote.cidrDetected')}</div>
               {detectedIpv4.map((cidr) => {
-                const selected = hostEntries.includes(cidr);
+                const canonical = normalizeCidrEntry(cidr).cidr ?? cidr;
+                const selected = hostEntries.includes(canonical);
                 return (
                   <button
-                    key={cidr}
+                    key={canonical}
                     type="button"
+                    title={canonical}
                     class={'remote-access-dual-opt' + (selected ? ' is-selected' : '')}
-                    onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, cidr))}
+                    onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, canonical))}
                   >
                     <span class="remote-access-dual-opt-main">
-                      <span class="remote-access-dual-opt-cidr">{cidr}</span>
-                      <span class="remote-access-dual-opt-desc">{cidrPresetDesc(cidr)}</span>
+                      <span class="remote-access-dual-opt-cidr">{canonical}</span>
+                      <span class="remote-access-dual-opt-desc">{cidrPresetDesc(canonical)}</span>
                     </span>
                     <span class="remote-access-dual-opt-check" aria-hidden="true">
                       {selected && (
@@ -1647,17 +1691,19 @@ export function RemoteAccessControl() {
             <>
               <div class="remote-access-dual-subhead">{t('remote.cidrDetected')}</div>
               {detectedIpv6.map((cidr) => {
-                const selected = hostEntries.includes(cidr);
+                const canonical = normalizeCidrEntry(cidr).cidr ?? cidr;
+                const selected = hostEntries.includes(canonical);
                 return (
                   <button
-                    key={cidr}
+                    key={canonical}
                     type="button"
+                    title={canonical}
                     class={'remote-access-dual-opt is-v6' + (selected ? ' is-selected' : '')}
-                    onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, cidr))}
+                    onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, canonical))}
                   >
                     <span class="remote-access-dual-opt-main">
-                      <span class="remote-access-dual-opt-cidr">{cidr}</span>
-                      <span class="remote-access-dual-opt-desc">{cidrPresetDesc(cidr)}</span>
+                      <span class="remote-access-dual-opt-cidr">{canonical}</span>
+                      <span class="remote-access-dual-opt-desc">{cidrPresetDesc(canonical)}</span>
                     </span>
                     <span class="remote-access-dual-opt-check" aria-hidden="true">
                       {selected && (

@@ -686,8 +686,6 @@ fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool)
 pub(crate) fn access_hosts_for_bind(host: &str) -> Vec<String> {
     if is_unspecified_host(host) {
         shareable_network_addrs()
-    } else if is_loopback_host(host) {
-        vec!["127.0.0.1".to_string()]
     } else if let Ok(spec) = crate::cidr_host::HostBindSpec::parse(host) {
         if spec.has_cidr_filter() {
             let mut matched: Vec<String> = shareable_network_addrs()
@@ -697,14 +695,31 @@ pub(crate) fn access_hosts_for_bind(host: &str) -> Vec<String> {
                         .is_ok_and(|ip| spec.allows_ip(ip))
                 })
                 .collect();
-            if matched.is_empty()
-                && spec.allows_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-            {
-                matched.push("127.0.0.1".to_string());
+            if matched.is_empty() {
+                if spec.allows_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) {
+                    matched.push("127.0.0.1".to_string());
+                }
+                if spec.allows_ip(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)) {
+                    matched.push("::1".to_string());
+                }
             }
             matched
+        } else if is_loopback_host(host) {
+            let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+            if trimmed == "::1" {
+                vec!["::1".to_string()]
+            } else {
+                vec!["127.0.0.1".to_string()]
+            }
         } else {
             vec![host.to_string()]
+        }
+    } else if is_loopback_host(host) {
+        let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if trimmed == "::1" {
+            vec!["::1".to_string()]
+        } else {
+            vec!["127.0.0.1".to_string()]
         }
     } else {
         vec![host.to_string()]
@@ -3210,6 +3225,28 @@ mod tests {
     fn access_urls_formats_ipv6_with_brackets() {
         let url = format_access_url("2409:8a00:1::1", 13457, Some("anhuang"), false);
         assert_eq!(url, "http://[2409:8a00:1::1]:13457/?token=anhuang");
+    }
+
+    #[test]
+    fn access_hosts_for_bind_returns_ipv6_loopback_when_allowed() {
+        assert_eq!(
+            access_hosts_for_bind("127.0.0.1/32,::1/128"),
+            vec!["127.0.0.1".to_string(), "::1".to_string()]
+        );
+        assert_eq!(access_hosts_for_bind("::1/128"), vec!["::1".to_string()]);
+        assert_eq!(
+            access_hosts_for_bind("127.0.0.1/32"),
+            vec!["127.0.0.1".to_string()]
+        );
+        assert_eq!(access_hosts_for_bind("::1"), vec!["::1".to_string()]);
+        assert_eq!(access_hosts_for_bind("[::1]"), vec!["::1".to_string()]);
+        assert_eq!(
+            access_urls("127.0.0.1/32,::1/128", 13461, Some("tok"), false),
+            vec![
+                "http://127.0.0.1:13461/?token=tok".to_string(),
+                "http://[::1]:13461/?token=tok".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

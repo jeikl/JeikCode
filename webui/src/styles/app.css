@@ -20017,8 +20017,8 @@ html[data-keyboard-open] .chat-landing {
   opacity: 1 !important;
 }
 .remote-access-modal-card {
-  width: min(560px, 95vw);
-  max-width: 560px;
+  width: min(620px, 95vw);
+  max-width: 620px;
   border-radius: 14px;
   overflow: hidden;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
@@ -31621,15 +31621,16 @@ input.task-log-input-field {
 .remote-access-chip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   max-width: 100%;
-  padding: 2px 4px 2px 7px;
+  padding: 2px 3px 2px 6px;
   border-radius: 6px;
   border: 1px solid transparent;
   font-family: var(--app-monospace-font-family);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .remote-access-chip.is-v4 {
   background: color-mix(in srgb, var(--app-brand) 14%, transparent);
@@ -31677,10 +31678,15 @@ input.task-log-input-field {
   color: var(--app-input-foreground);
   font-family: var(--app-monospace-font-family);
   font-size: 12px;
-  min-width: 72px;
-  flex: 1 1 72px;
+  min-width: 6px;
+  width: 6px;
+  flex: 1 1 6px;
   height: 22px;
-  padding: 0 3px !important;
+  padding: 0 2px !important;
+}
+.remote-access-chip-input.is-empty {
+  min-width: 140px;
+  flex: 1 1 140px;
 }
 .remote-access-chip-input::placeholder {
   color: var(--app-input-placeholder-foreground);
