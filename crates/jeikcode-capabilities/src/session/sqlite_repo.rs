@@ -2077,9 +2077,9 @@ impl SqliteSessionStore {
                 std::collections::HashSet::new()
             };
             {
-                let mut stmt_has_item = tx
+                let mut stmt_item_seq = tx
                     .prepare_cached(
-                        "SELECT 1 FROM timeline_items WHERE id = ?1 AND session_id = ?2",
+                        "SELECT seq FROM timeline_items WHERE id = ?1 AND session_id = ?2",
                     )
                     .map_err(io_err)?;
                 // 仅在至少一个字段实际变化时执行 UPDATE，避免无变更行触发
@@ -2134,50 +2134,88 @@ impl SqliteSessionStore {
                     )
                     .map_err(io_err)?;
 
+                let mut resolved: Vec<(String, Option<i64>, TimelineIndexRow)> =
+                    Vec::with_capacity(parsed.len());
                 for (idx, rec) in parsed.into_iter().enumerate() {
                     // Namespace `DisplayRecord.id` by `session_id` because `timeline_items.id` is
                     // UNIQUE shard-wide and forked sessions preserve parent `DisplayRecord.id` values.
                     // Reuse pre-namespaced `raw_id` rows belonging to this exact session so existing
                     // v2/pre-fix shards update in place without cascade-deleting `timeline_parts`.
-                    let (item_id, exists) = match rec.id {
+                    let (item_id, existing_seq) = match &rec.id {
                         Some(raw_id) => {
                             let namespaced = format!("{sid}:{raw_id}");
-                            let has_namespaced = stmt_has_item
-                                .query_row(params![namespaced, sid], |_| Ok(()))
+                            let ns_seq = stmt_item_seq
+                                .query_row(params![namespaced, sid], |r| r.get::<_, i64>(0))
                                 .optional()
-                                .map_err(io_err)?
-                                .is_some();
-                            if has_namespaced {
-                                (namespaced, true)
+                                .map_err(io_err)?;
+                            if ns_seq.is_some() {
+                                (namespaced, ns_seq)
                             } else {
-                                let has_legacy = stmt_has_item
-                                    .query_row(params![raw_id, sid], |_| Ok(()))
+                                let legacy_seq = stmt_item_seq
+                                    .query_row(params![raw_id, sid], |r| r.get::<_, i64>(0))
                                     .optional()
-                                    .map_err(io_err)?
-                                    .is_some();
-                                if has_legacy {
-                                    (raw_id, true)
+                                    .map_err(io_err)?;
+                                if legacy_seq.is_some() {
+                                    (raw_id.clone(), legacy_seq)
                                 } else {
-                                    (namespaced, false)
+                                    (namespaced, None)
                                 }
                             }
                         }
                         None => {
                             let fallback =
                                 format!("{sid}-d-{}-{}", rec.turn_id, rec.index.max(idx as u32));
-                            let has_fallback = stmt_has_item
-                                .query_row(params![fallback, sid], |_| Ok(()))
+                            let fb_seq = stmt_item_seq
+                                .query_row(params![fallback, sid], |r| r.get::<_, i64>(0))
                                 .optional()
-                                .map_err(io_err)?
-                                .is_some();
-                            (fallback, has_fallback)
+                                .map_err(io_err)?;
+                            (fallback, fb_seq)
                         }
                     };
                     if replace_all {
                         retained_ids.insert(item_id.clone());
                     }
+                    resolved.push((item_id, existing_seq, rec));
+                }
+
+                // 增量在已落盘尾部消息之前插入通知时（例如冷折叠紫线插在用户消息 "OK" 上方），
+                // 先通过负区间中转把锚点及之后的 `seq` 整体顺移，再把新行填入腾出的空位，
+                // 全程不触碰 FTS5 列，避免触发 `timeline_au` 重建且保证 `UNIQUE(session_id, seq)` 安全。
+                let delta_insert_anchor: Option<(usize, i64)> =
+                    if !replace_all && resolved.len() > 1 && resolved[0].1.is_none() {
+                        resolved[1..]
+                            .iter()
+                            .enumerate()
+                            .find_map(|(offset, (_, seq, _))| {
+                                (*seq).filter(|&s| s >= 0).map(|s| (offset + 1, s))
+                            })
+                    } else {
+                        None
+                    };
+                if let Some((shift_count, anchor_seq)) = delta_insert_anchor {
+                    let shift = shift_count as i64;
+                    tx.execute(
+                        "UPDATE timeline_items SET seq = -(seq + 1) WHERE session_id = ?1 AND seq >= ?2",
+                        params![sid, anchor_seq],
+                    )
+                    .map_err(io_err)?;
+                    tx.execute(
+                        "UPDATE timeline_items SET seq = -seq + ?2 WHERE session_id = ?1 AND seq < 0",
+                        params![sid, shift - 1],
+                    )
+                    .map_err(io_err)?;
+                    tx.execute(
+                        "UPDATE session_heads
+                         SET next_seq = MAX(next_seq, (SELECT COALESCE(MAX(seq), 0) + 1 FROM timeline_items WHERE session_id = ?1))
+                         WHERE id = ?1",
+                        params![sid],
+                    )
+                    .map_err(io_err)?;
+                }
+
+                for (pos, (item_id, existing_seq, rec)) in resolved.into_iter().enumerate() {
                     let stop_reason: Option<String> = None;
-                    if exists {
+                    if existing_seq.is_some() {
                         stmt_update_item
                             .execute(params![
                                 item_id,
@@ -2195,9 +2233,14 @@ impl SqliteSessionStore {
                             ])
                             .map_err(io_err)?;
                     } else {
-                        let allocated: i64 = stmt_alloc_seq
-                            .query_row(params![sid], |row| row.get(0))
-                            .map_err(io_err)?;
+                        let allocated: i64 = match delta_insert_anchor {
+                            Some((shift_count, anchor_seq)) if pos < shift_count => {
+                                anchor_seq + pos as i64
+                            }
+                            _ => stmt_alloc_seq
+                                .query_row(params![sid], |row| row.get(0))
+                                .map_err(io_err)?,
+                        };
                         stmt_insert_item
                             .execute(params![
                                 item_id,
@@ -3020,6 +3063,138 @@ mod tests {
             })
             .unwrap();
         assert_eq!(final_counts, (4, 1));
+        engine.graceful_shutdown();
+    }
+
+    #[test]
+    fn index_timeline_rows_delta_insert_before_existing_tail_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(ShardedSqliteEngine::open(dir.path(), Some(1)).unwrap());
+        let blobs = Arc::new(GlobalBlobStore::open(dir.path().join("blobs")).unwrap());
+        let store = SqliteSessionStore::new(Arc::clone(&engine), blobs);
+        let sid = "s-tl-insert-order";
+        engine
+            .shard(sid)
+            .write_immediate(move |tx| {
+                tx.execute(
+                    "INSERT INTO session_heads (id, generation, next_seq, cache_epoch, turn_counter, request_counter, meta_json, updated_at_ms)
+                     VALUES (?1, 1, 1, 0, 0, 0, '{}', 1)",
+                    params![sid],
+                )
+                .map_err(io_err)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let make_row =
+            |id: &str, role: &str, content: &str, turn_id: u64, created_at: u64| TimelineIndexRow {
+                id: Some(id.to_string()),
+                turn_id,
+                index: turn_id as u32,
+                role: role.to_string(),
+                content: content.to_string(),
+                reasoning: None,
+                tool_name: None,
+                tool_args: None,
+                tool_output_idx: None,
+                synthetic: false,
+                is_steer: false,
+                is_error: false,
+                elapsed_ms: None,
+                notice_kind: None,
+                severity: None,
+                created_at,
+            };
+
+        store
+            .index_timeline_rows(
+                sid,
+                vec![
+                    make_row("u1", "user", "first_prompt", 1, 100),
+                    make_row("a1", "assistant", "first_reply", 1, 200),
+                    make_row("u2", "user", "ok_followup_token", 2, 300),
+                ],
+                true,
+            )
+            .unwrap();
+
+        // 模拟冷折叠通知插在已落盘的 "OK"（seq=3）之前：delta 同时携带 [notice, u2]。
+        let mut notice = make_row(
+            "compact:epoch:7",
+            "assistant",
+            "cold_fold_notice_token",
+            2,
+            250,
+        );
+        notice.notice_kind = Some("compaction".to_string());
+        store
+            .index_timeline_rows(
+                sid,
+                vec![notice, make_row("u2", "user", "ok_followup_token", 2, 300)],
+                false,
+            )
+            .unwrap();
+
+        // 之后再追加一条新消息，验证 `next_seq` 已同步推进且无 UNIQUE 冲突。
+        store
+            .index_timeline_rows(
+                sid,
+                vec![make_row("a2", "assistant", "second_reply", 2, 350)],
+                false,
+            )
+            .unwrap();
+
+        let (ordered, fts_ok, fts_notice, next_seq) = engine
+            .shard(sid)
+            .with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, seq FROM timeline_items WHERE session_id = ?1 ORDER BY seq ASC",
+                    )
+                    .map_err(io_err)?;
+                let rows: Vec<(String, i64)> = stmt
+                    .query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(io_err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(io_err)?;
+                let fts_ok: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timeline_fts WHERE timeline_fts MATCH 'ok_followup_token'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                let fts_notice: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timeline_fts WHERE timeline_fts MATCH 'cold_fold_notice_token'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                let next_seq: i64 = conn
+                    .query_row(
+                        "SELECT next_seq FROM session_heads WHERE id = ?1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(io_err)?;
+                Ok((rows, fts_ok, fts_notice, next_seq))
+            })
+            .unwrap();
+
+        assert_eq!(
+            ordered,
+            vec![
+                (format!("{sid}:u1"), 1),
+                (format!("{sid}:a1"), 2),
+                (format!("{sid}:compact:epoch:7"), 3),
+                (format!("{sid}:u2"), 4),
+                (format!("{sid}:a2"), 5),
+            ]
+        );
+        assert_eq!(fts_ok, 1);
+        assert_eq!(fts_notice, 1);
+        assert_eq!(next_seq, 6);
         engine.graceful_shutdown();
     }
 

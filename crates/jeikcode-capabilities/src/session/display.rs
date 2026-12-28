@@ -2559,15 +2559,19 @@ impl SessionManager {
         self.write_display_meta(id, &incomplete)?;
         let path = self.display_path(id)?;
         #[cfg(feature = "codeintel")]
-        let timeline_delta_idx = timeline_delta_op
-            .map(|(idx, _)| idx)
-            .filter(|&idx| records.get(idx).is_some_and(|record| record.id.is_some()));
+        let timeline_delta = timeline_delta_op
+            .filter(|&(idx, _)| records.get(idx).is_some_and(|record| record.id.is_some()));
         #[cfg(feature = "codeintel")]
-        if let (Some((splice_offset, mut prefix_index)), Some(target_idx)) =
-            (tail_splice_plan, timeline_delta_idx)
+        if let (Some((splice_offset, mut prefix_index)), Some((target_idx, is_insert))) =
+            (tail_splice_plan, timeline_delta)
         {
             let mut tail_bytes = Vec::with_capacity((records.len() - target_idx) * 512);
-            let mut timeline_rows = Vec::with_capacity(1);
+            let timeline_cap = if is_insert {
+                records.len() - target_idx
+            } else {
+                1
+            };
+            let mut timeline_rows = Vec::with_capacity(timeline_cap);
             let mut next_seq = target_idx as u64;
             for (rel_idx, record) in records[target_idx..].iter().enumerate() {
                 next_seq = next_seq.saturating_add(1);
@@ -2597,7 +2601,9 @@ impl SessionManager {
                         String::new()
                     },
                 });
-                if rel_idx == 0 {
+                // 插入通知时必须把后续记录一并送入 delta 索引，好让 SQLite `timeline_items.seq`
+                // 识别锚点并把已落盘的尾部用户消息顺移到通知之后，保持搜索表与 `display_log` 同序。
+                if (rel_idx == 0 || is_insert) && record.id.is_some() {
                     timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
                         &record,
                     ));
@@ -2623,13 +2629,15 @@ impl SessionManager {
         let mut bytes = Vec::with_capacity(records.len() * 512);
         let mut index_rows = Vec::with_capacity(records.len());
         #[cfg(feature = "codeintel")]
-        let timeline_replace_all = timeline_delta_idx.is_none();
+        let timeline_replace_all = timeline_delta.is_none();
         #[cfg(feature = "codeintel")]
-        let mut timeline_rows = Vec::with_capacity(if timeline_replace_all {
-            records.len()
-        } else {
-            1
-        });
+        let timeline_cap = match timeline_delta {
+            None => records.len(),
+            Some((idx, true)) => records.len().saturating_sub(idx),
+            Some((_, false)) => 1,
+        };
+        #[cfg(feature = "codeintel")]
+        let mut timeline_rows = Vec::with_capacity(timeline_cap);
         let mut next_seq = 0u64;
         for (record_idx, record) in records.iter().enumerate() {
             next_seq = next_seq.saturating_add(1);
@@ -2660,7 +2668,13 @@ impl SessionManager {
                 },
             });
             #[cfg(feature = "codeintel")]
-            if timeline_replace_all || timeline_delta_idx == Some(record_idx) {
+            let include_timeline = match timeline_delta {
+                None => true,
+                Some((idx, true)) => record_idx >= idx && record.id.is_some(),
+                Some((idx, false)) => record_idx == idx,
+            };
+            #[cfg(feature = "codeintel")]
+            if include_timeline {
                 timeline_rows.push(super::sqlite_repo::TimelineIndexRow::from_display_record(
                     &record,
                 ));
