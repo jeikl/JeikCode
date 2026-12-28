@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use jeikcode_capabilities::session::{
     clean_legacy_archives, collect_storage_status, execute_legacy_to_sqlite_migration,
     execute_rollback_to_legacy, set_migration_dismissed, set_progress, take_reset_client_cache,
-    try_begin_migration_operation,
+    try_begin_migration_operation, MigrationBusyMarkerGuard,
 };
 use jeikcode_config::Config;
 
@@ -63,7 +63,10 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-    let _ = tokio::task::spawn_blocking(|| {
+    let home = Config::config_dir();
+    let marker_guard = MigrationBusyMarkerGuard::acquire(&home);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _marker_guard = marker_guard;
         struct BusyResetGuard(bool);
         impl Drop for BusyResetGuard {
             fn drop(&mut self) {
@@ -79,7 +82,6 @@ async fn start_storage_migration(State(state): State<AppState>) -> Response {
             }
         }
         let mut guard = BusyResetGuard(false);
-        let home = Config::config_dir();
         if let Err(err) = execute_legacy_to_sqlite_migration(&home) {
             tracing::error!(
                 target: "jeikcode::storage_migration",
@@ -116,7 +118,9 @@ async fn start_storage_rollback(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-    let res = spawn_blocking_isolated(|| execute_rollback_to_legacy(&Config::config_dir())).await;
+    let home = Config::config_dir();
+    let _marker_guard = MigrationBusyMarkerGuard::acquire(&home);
+    let res = spawn_blocking_isolated(move || execute_rollback_to_legacy(&home)).await;
     match res {
         Ok(Ok(())) => (
             StatusCode::OK,

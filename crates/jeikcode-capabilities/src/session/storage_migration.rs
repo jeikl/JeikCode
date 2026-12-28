@@ -295,6 +295,35 @@ pub fn is_migration_busy() -> bool {
     MIGRATION_BUSY.load(Ordering::Acquire) || progress_cell().lock().is_ok_and(|g| g.busy)
 }
 
+/// Marker file written while a storage migration or rollback is actively running,
+/// allowing the desktop shell to detect busy state in sub-millisecond time without HTTP auth.
+pub fn migration_busy_marker_path(home: &Path) -> PathBuf {
+    home.join("data").join(".migration-busy")
+}
+
+/// RAII guard that publishes the current daemon PID to `data/.migration-busy`
+/// and deletes it automatically on normal completion, error, or panic unwind.
+pub struct MigrationBusyMarkerGuard {
+    path: PathBuf,
+}
+
+impl MigrationBusyMarkerGuard {
+    pub fn acquire(home: &Path) -> Self {
+        let path = migration_busy_marker_path(home);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let pid = std::process::id().to_string();
+        let _ = write_atomic(&path, pid.as_bytes());
+        Self { path }
+    }
+}
+
+impl Drop for MigrationBusyMarkerGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 fn pref_path(home: &Path) -> PathBuf {
     home.join("data").join("storage-migration-pref.json")
@@ -362,12 +391,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove interrupted `.migrate-staging` or `.rollback-staging` directories on startup.
+/// Remove interrupted `.migrate-staging`, `.rollback-staging`, and stale `.migration-busy` markers on startup.
 pub fn cleanup_interrupted_staging(home: &Path) {
-    for rel in [".migrate-staging", ".rollback-staging"] {
+    for rel in [".migrate-staging", ".rollback-staging", ".migration-busy"] {
         let path = home.join("data").join(rel);
-        if path.exists() {
+        if !path.exists() {
+            continue;
+        }
+        if path.is_dir() {
             let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
         }
     }
 }
@@ -2044,4 +2078,25 @@ mod tests {
         assert!(home.join("schedules/job.json").exists());
     }
 
+    #[test]
+    fn migration_busy_marker_guard_and_startup_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let marker = migration_busy_marker_path(home);
+        assert!(!marker.exists());
+        {
+            let _guard = MigrationBusyMarkerGuard::acquire(home);
+            assert!(marker.exists());
+            let pid_text = fs::read_to_string(&marker).unwrap();
+            assert_eq!(pid_text.trim(), std::process::id().to_string());
+        }
+        assert!(!marker.exists());
+
+        // Simulate a crashed daemon leaving a stale marker and staging dir behind.
+        fs::create_dir_all(home.join("data/.migrate-staging")).unwrap();
+        fs::write(&marker, b"999999").unwrap();
+        cleanup_interrupted_staging(home);
+        assert!(!marker.exists());
+        assert!(!home.join("data/.migrate-staging").exists());
+    }
 }

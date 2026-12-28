@@ -107,6 +107,15 @@ export function LegacyMigrationModal({
     return () => stopPolling();
   }, [stage, status.scanning]);
 
+  useEffect(() => {
+    if (stage !== 'running') return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [stage]);
 
   const handleStart = async () => {
     setSubmitting(true);

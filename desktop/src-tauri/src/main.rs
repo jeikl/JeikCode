@@ -24,6 +24,7 @@ use tauri_plugin_updater::UpdaterExt;
 mod windows_autostart;
 
 static DESKTOP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static MIGRATION_QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// 与 `jeikcode_updater::RESTART_REQUESTED_EXIT_CODE` 对齐的显式重启退出码。
 /// 仅当子进程因「软件更新」或「小地球更换端口/地址立即重启」主动以该退出码退出时，
@@ -275,6 +276,261 @@ fn send_desktop_shutdown(port: u16, token: Option<&str>) {
         "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     let _ = stream.write_all(req.as_bytes());
+}
+
+fn decode_chunked_http_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let rest = raw.get(pos..)?;
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += line_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(size)?;
+        let chunk = raw.get(pos..end)?;
+        out.extend_from_slice(chunk);
+        pos = end;
+        if raw.get(pos..pos + 2) != Some(b"\r\n") {
+            return None;
+        }
+        pos += 2;
+    }
+}
+
+fn extract_storage_busy_from_http_response(raw: &[u8]) -> bool {
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let first_line = headers.lines().next().unwrap_or("");
+    if !first_line.starts_with("HTTP/1.1 200") && !first_line.starts_with("HTTP/1.0 200") {
+        return false;
+    }
+    let body_raw = &raw[header_end + 4..];
+    let is_chunked = headers.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let owned;
+    let body = if is_chunked {
+        let Some(decoded) = decode_chunked_http_body(body_raw) else {
+            return false;
+        };
+        owned = decoded;
+        owned.as_slice()
+    } else {
+        body_raw
+    };
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("progress")
+                .and_then(|p| p.get("busy"))
+                .and_then(|b| b.as_bool())
+        })
+        .unwrap_or(false)
+}
+
+fn query_storage_migration_busy_http(port: u16, token: Option<&str>) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let auth_header = match token {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
+    let req = format!(
+        "GET /api/system/storage-status HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Connection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    const MAX_BYTES: usize = 64 * 1024;
+    while buf.len() < MAX_BYTES {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    extract_storage_busy_from_http_response(&buf)
+}
+
+fn is_migration_busy_for_desktop(app: &tauri::AppHandle) -> bool {
+    let marker_path = jeikcode_dir().join("data").join(".migration-busy");
+    if let Ok(text) = std::fs::read_to_string(&marker_path) {
+        if let Ok(marker_pid) = text.trim().parse::<u32>() {
+            let child_pid = app.try_state::<ChildSlot>().and_then(|slot| {
+                slot.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(std::process::Child::id)
+            });
+            if child_pid == Some(marker_pid) {
+                return true;
+            }
+        }
+    }
+    let live_origin = app
+        .try_state::<WebuiOriginSlot>()
+        .and_then(|slot| slot.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let (_host, cfg_port, cfg_token) = saved_webui_listen();
+    let (port, token) = match live_origin {
+        Some(origin) if origin.port > 0 => (origin.port, cfg_token.or(origin.token)),
+        _ => (cfg_port, cfg_token),
+    };
+    query_storage_migration_busy_http(port, token.as_deref())
+}
+
+struct MigrationQuitTexts {
+    title: &'static str,
+    body: &'static str,
+}
+
+fn resolve_migration_quit_texts(lang_raw: &str) -> MigrationQuitTexts {
+    let lang = lang_raw.trim().to_ascii_lowercase();
+    if lang.starts_with("zh-tw")
+        || lang.starts_with("zh-hk")
+        || lang.starts_with("zh-mo")
+        || lang.starts_with("zh-hant")
+    {
+        MigrationQuitTexts {
+            title: "正在遷移工作階段，請勿退出",
+            body: "目前正在遷移工作階段，如果退出可能會中斷升級或導致資料遺失。\n\n點擊「是」仍要退出，點擊「否」繼續在背景遷移。",
+        }
+    } else if lang.starts_with("zh") {
+        MigrationQuitTexts {
+            title: "正在迁移会话，请勿退出",
+            body: "当前正在迁移会话，如果退出可能会中断升级或导致数据丢失。\n\n点击「是」仍要退出，点击「否」继续在后台迁移。",
+        }
+    } else if lang.starts_with("vi") {
+        MigrationQuitTexts {
+            title: "Đang di chuyển phiên, vui lòng không thoát",
+            body: "Hiện đang di chuyển phiên. Nếu thoát ngay bây giờ có thể làm gián đoạn quá trình nâng cấp hoặc mất dữ liệu.\n\nChọn «Có» để vẫn thoát, hoặc «Không» để tiếp tục chạy nền.",
+        }
+    } else if lang.starts_with("ja") {
+        MigrationQuitTexts {
+            title: "セッション移行中です。終了しないでください",
+            body: "現在セッションを移行しています。今終了するとアップグレードが中断されたり、データが失われたりする恐れがあります。\n\n「はい」で強制終了、「いいえ」で移行を続行します。",
+        }
+    } else if lang.starts_with("ko") {
+        MigrationQuitTexts {
+            title: "세션 마이그레이션 중입니다. 종료하지 마세요",
+            body: "현재 세션을 마이그레이션하고 있습니다. 지금 종료하면 업그레이드가 중단되거나 데이터가 손실될 수 있습니다.\n\n「예」를 누르면 강제 종료하고, 「아니요」를 누르면 계속 진행합니다.",
+        }
+    } else if lang.starts_with("ru") {
+        MigrationQuitTexts {
+            title: "Выполняется перенос сессий, не выходите",
+            body: "Сейчас выполняется перенос сессий. Выход может прервать обновление или привести к потере данных.\n\nНажмите «Да», чтобы выйти всё равно, или «Нет», чтобы продолжить перенос.",
+        }
+    } else if lang.starts_with("fr") {
+        MigrationQuitTexts {
+            title: "Migration des sessions en cours",
+            body: "Une migration des sessions est en cours. Quitter maintenant risque d’interrompre la mise à niveau ou d’entraîner une perte de données.\n\nCliquez sur « Oui » pour quitter quand même, ou sur « Non » pour continuer.",
+        }
+    } else if lang.starts_with("es") {
+        MigrationQuitTexts {
+            title: "Migración de sesiones en curso",
+            body: "Actualmente hay una migración de sesiones en curso. Salir ahora puede interrumpir la actualización o provocar pérdida de datos.\n\nHaz clic en «Sí» para salir de todos modos o en «No» para continuar.",
+        }
+    } else if lang.starts_with("de") {
+        MigrationQuitTexts {
+            title: "Sitzungsmigration läuft",
+            body: "Eine Sitzungsmigration läuft derzeit. Ein Beenden kann das Upgrade unterbrechen oder zu Datenverlust führen.\n\nWählen Sie „Ja“, um trotzdem zu beenden, oder „Nein“, um fortzufahren.",
+        }
+    } else if lang.starts_with("ar") {
+        MigrationQuitTexts {
+            title: "جاري نقل الجلسات، يُرجى عدم الإغلاق",
+            body: "يتم حالياً نقل الجلسات. قد يؤدي الإغلاق الآن إلى مقاطعة الترقية أو فقدان البيانات.\n\nاختر «نعم» للإغلاق على أي حال، أو «لا» لمواصلة النقل.",
+        }
+    } else {
+        MigrationQuitTexts {
+            title: "Session migration in progress",
+            body: "A session migration is currently running. Quitting now may interrupt the upgrade or cause data loss.\n\nClick Yes to quit anyway, or No to keep migrating in the background.",
+        }
+    }
+}
+
+fn confirm_quit_during_migration(app: &tauri::AppHandle, window: Option<&tauri::WebviewWindow>) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window;
+        if MIGRATION_QUIT_PROMPT_OPEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let texts = resolve_migration_quit_texts(&detect_user_language());
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            use std::os::windows::ffi::OsStrExt;
+
+            #[link(name = "user32")]
+            extern "system" {
+                fn MessageBoxW(
+                    hWnd: *mut std::ffi::c_void,
+                    lpText: *const u16,
+                    lpCaption: *const u16,
+                    uType: u32,
+                ) -> i32;
+            }
+
+            const MB_YESNO: u32 = 0x0000_0004;
+            const MB_ICONWARNING: u32 = 0x0000_0030;
+            const MB_DEFBUTTON2: u32 = 0x0000_0100;
+            const MB_SETFOREGROUND: u32 = 0x0001_0000;
+            const MB_TOPMOST: u32 = 0x0004_0000;
+            const IDYES: i32 = 6;
+
+            let wide_body: Vec<u16> = std::ffi::OsStr::new(texts.body)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let wide_title: Vec<u16> = std::ffi::OsStr::new(texts.title)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let result = unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    wide_body.as_ptr(),
+                    wide_title.as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+                )
+            };
+            MIGRATION_QUIT_PROMPT_OPEN.store(false, Ordering::Release);
+            if result == IDYES {
+                terminate_managed_child(&app_clone);
+                app_clone.exit(0);
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = MIGRATION_QUIT_PROMPT_OPEN;
+        let target = window.cloned().or_else(|| app.get_webview_window("main"));
+        if let Some(win) = target {
+            show_main_window(&win);
+            let _ = win.eval(
+                "window.dispatchEvent(new CustomEvent('jeikcode:desktop:close_prompt', { detail: { migrationBusy: true } }));",
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1278,7 +1534,15 @@ fn main() {
                             hide_window_to_tray(&close_window);
                         }
                         "quit" => {
-                            terminate_managed_child(&app_handle_for_close);
+                            if is_migration_busy_for_desktop(&app_handle_for_close) {
+                                api.prevent_close();
+                                confirm_quit_during_migration(
+                                    &app_handle_for_close,
+                                    Some(&close_window),
+                                );
+                            } else {
+                                terminate_managed_child(&app_handle_for_close);
+                            }
                         }
                         _ => {
                             api.prevent_close();
@@ -1292,9 +1556,10 @@ fn main() {
                                 hide_window_to_tray(&close_window);
                             } else {
                                 *last = now;
-                                let _ = close_window.eval(
-                                    "window.dispatchEvent(new CustomEvent('jeikcode:desktop:close_prompt'));",
-                                );
+                                let busy = is_migration_busy_for_desktop(&app_handle_for_close);
+                                let _ = close_window.eval(format!(
+                                    "window.dispatchEvent(new CustomEvent('jeikcode:desktop:close_prompt', {{ detail: {{ migrationBusy: {busy} }} }}));"
+                                ));
                             }
                         }
                     }
@@ -1492,8 +1757,13 @@ fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
                 }
             }
             "quit" => {
-                terminate_managed_child(app);
-                app.exit(0);
+                if is_migration_busy_for_desktop(app) {
+                    let win = app.get_webview_window("main");
+                    confirm_quit_during_migration(app, win.as_ref());
+                } else {
+                    terminate_managed_child(app);
+                    app.exit(0);
+                }
             }
             _ => {}
         })
@@ -3425,5 +3695,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn extract_storage_busy_handles_plain_and_chunked_responses() {
+        let busy_json = r#"{"mode":"legacy","progress":{"phase":"import","busy":true}}"#;
+        let plain = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            busy_json.len(),
+            busy_json
+        );
+        assert!(super::extract_storage_busy_from_http_response(
+            plain.as_bytes()
+        ));
+
+        let idle_json = r#"{"mode":"sqlite","progress":{"phase":"idle","busy":false}}"#;
+        let idle = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            idle_json.len(),
+            idle_json
+        );
+        assert!(!super::extract_storage_busy_from_http_response(
+            idle.as_bytes()
+        ));
+
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            busy_json.len(),
+            busy_json
+        );
+        assert!(super::extract_storage_busy_from_http_response(
+            chunked.as_bytes()
+        ));
+
+        assert!(!super::extract_storage_busy_from_http_response(
+            b"HTTP/1.1 401 Unauthorized\r\n\r\n{\"progress\":{\"busy\":true}}"
+        ));
+    }
+
+    #[test]
+    fn migration_quit_texts_cover_all_locales() {
+        for lang in [
+            "zh", "zh-CN", "zh-TW", "vi", "ja", "ko", "ru", "fr", "es", "de", "ar", "en",
+        ] {
+            let texts = super::resolve_migration_quit_texts(lang);
+            assert!(!texts.title.is_empty());
+            assert!(!texts.body.is_empty());
+        }
+        assert!(super::resolve_migration_quit_texts("zh-CN")
+            .title
+            .contains("迁移"));
+        assert!(super::resolve_migration_quit_texts("zh-TW")
+            .title
+            .contains("遷移"));
+        assert!(super::resolve_migration_quit_texts("en")
+            .title
+            .contains("migration"));
     }
 }
