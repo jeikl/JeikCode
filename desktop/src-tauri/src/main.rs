@@ -1663,19 +1663,19 @@ fn resolve_tray_texts() -> TrayTexts {
     let lang = detect_user_language();
     if lang.starts_with("zh") {
         TrayTexts {
-            tooltip: "JeikCode Desktop - AI 编程助手",
+            tooltip: "JeikCode",
             show_window: "显示主界面",
             quit: "退出",
         }
     } else if lang.starts_with("vi") {
         TrayTexts {
-            tooltip: "JeikCode Desktop - Trợ lý lập trình AI",
+            tooltip: "JeikCode",
             show_window: "Hiển thị giao diện",
             quit: "Thoát",
         }
     } else {
         TrayTexts {
-            tooltip: "JeikCode Desktop - AI Coding Agent",
+            tooltip: "JeikCode",
             show_window: "Show Window",
             quit: "Quit",
         }
