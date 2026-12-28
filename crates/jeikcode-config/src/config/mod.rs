@@ -2117,6 +2117,10 @@ fn render_security_section(cfg: &SecurityConfig) -> String {
     let mut out = String::new();
     out.push_str("\n# Outbound network & SSRF security policies (cloud metadata endpoints are always blocked).\n");
     out.push_str("# Modes: local | intranet_https | strict | custom\n");
+    out.push_str(&format!(
+        "[security.network]\nwebui_token_ttl_secs = {}\n\n",
+        net.webui_token_ttl_secs
+    ));
     render_network_policy_block(&mut out, "[security.network.web_fetch]\n", &net.web_fetch);
     render_network_policy_block(
         &mut out,
@@ -3016,12 +3020,14 @@ model = "missing-type"
     #[test]
     fn render_security_section_emits_and_round_trips_defaults() {
         let rendered = render_security_section(&SecurityConfig::default());
+        assert!(rendered.contains("[security.network]\nwebui_token_ttl_secs = 604800"));
         assert!(rendered.contains("[security.network.web_fetch]"));
         assert!(rendered.contains("mode = \"strict\""));
         assert!(rendered.contains("[security.network.upstream_models]"));
         assert!(rendered.contains("mode = \"local\""));
 
         let mut cfg = Config::default();
+        cfg.security.network.webui_token_ttl_secs = 3600;
         cfg.security.network.web_fetch = crate::security::NetworkPolicyConfig {
             mode: crate::security::NetworkSecurityMode::Custom,
             allow_loopback: true,

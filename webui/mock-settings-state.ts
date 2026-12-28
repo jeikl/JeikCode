@@ -420,6 +420,7 @@ export class MockSettingsStore {
       require_intranet_https: false,
       require_public_https: false,
     },
+    webui_token_ttl_secs: 7 * 86400,
   };
 
   /** 常规项与辅助模型角色 Mock 状态。 */

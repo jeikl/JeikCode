@@ -1658,7 +1658,7 @@ where
         }
 
         if let Some(h) = new_host {
-            if arg_str == "--host" {
+            if arg_str == "--host" || arg_str == "--hosts" {
                 out.push(arg.clone());
                 out.push(std::ffi::OsString::from(h));
                 host_patched = true;
@@ -1668,6 +1668,11 @@ where
                 }
             } else if arg_str.starts_with("--host=") {
                 out.push(std::ffi::OsString::from(format!("--host={h}")));
+                host_patched = true;
+                i += 1;
+                continue;
+            } else if arg_str.starts_with("--hosts=") {
+                out.push(std::ffi::OsString::from(format!("--hosts={h}")));
                 host_patched = true;
                 i += 1;
                 continue;

@@ -356,7 +356,7 @@ fn terminate_managed_child(app: &tauri::AppHandle) {
         .and_then(|slot| slot.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let (_host, cfg_port, cfg_token) = saved_webui_listen();
     let (port, token) = match live_origin {
-        Some(origin) if origin.port > 0 => (origin.port, origin.token.or(cfg_token)),
+        Some(origin) if origin.port > 0 => (origin.port, cfg_token.or(origin.token)),
         _ => (cfg_port, cfg_token),
     };
     if port > 0 {

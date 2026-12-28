@@ -333,7 +333,7 @@ fn resolve_serve_workdir(dir: Option<PathBuf>) -> Result<PathBuf, String> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    jeikcode_daemon::auth_token::is_loopback_bind_host(host)
 }
 
 /// Print serve listen / client / attach hints.
@@ -352,20 +352,30 @@ fn format_serve_banner(
     token: Option<&str>,
     no_token: bool,
 ) -> String {
-    let display_host = if host == "0.0.0.0" || host == "::" {
+    let spec = jeikcode_daemon::cidr_host::HostBindSpec::parse(host).ok();
+    let is_cidr = spec.as_ref().is_some_and(|s| s.has_cidr_filter());
+    let display_host = if host == "0.0.0.0" || host == "::" || is_cidr {
         "127.0.0.1"
     } else {
         host
     };
     let base_local = format!("http://{display_host}:{port}");
-    let remote_host = if host == "0.0.0.0" || host == "::" {
-        jeikcode_daemon::primary_lan_ipv4()
+    let remote_host = if host == "0.0.0.0" || host == "::" || is_cidr {
+        jeikcode_daemon::access_hosts_for_bind(host)
+            .into_iter()
+            .find(|h| !is_loopback_host(h))
     } else if !is_loopback_host(host) {
         Some(host.to_string())
     } else {
         None
     };
-    let base_remote = remote_host.as_ref().map(|h| format!("http://{h}:{port}"));
+    let base_remote = remote_host.as_ref().map(|h| {
+        if h.contains(':') && !h.starts_with('[') {
+            format!("http://[{h}]:{port}")
+        } else {
+            format!("http://{h}:{port}")
+        }
+    });
 
     let with_token = |base: &str| -> String {
         match token {
@@ -386,7 +396,11 @@ fn format_serve_banner(
         .or_else(|| project_raw.strip_prefix("//?/"))
         .unwrap_or(project_raw.as_str());
     let _ = writeln!(out, "  project : {project_display}");
-    let _ = writeln!(out, "  listen  : http://{host}:{port}");
+    if is_cidr {
+        let _ = writeln!(out, "  listen  : {host} (port {port})");
+    } else {
+        let _ = writeln!(out, "  listen  : http://{host}:{port}");
+    }
     if host == "0.0.0.0" {
         let _ = writeln!(out, "           (IPv4 0.0.0.0 + try IPv6 [::] dual-stack)");
     }
@@ -612,6 +626,13 @@ async fn run_serve_mode(
     yolo: bool,
     idle_timeout: u64,
 ) -> i32 {
+    let host = match jeikcode_daemon::cidr_host::HostBindSpec::parse(&host) {
+        Ok(spec) => spec.canonical_string(),
+        Err(e) => {
+            eprintln!("serve: {e}");
+            return 1;
+        }
+    };
     let workdir = match resolve_serve_workdir(dir) {
         Ok(p) => p,
         Err(e) => {
@@ -1264,10 +1285,11 @@ struct Cli {
     )]
     pub dangerously_skip_permissions: bool,
 
-    /// Headless serve: bind address (alias: `--hosts`). When set without a
-    /// subcommand (or with top-level `--port` / `--token` / `--no-token`), starts serve
-    /// instead of the TUI.
-    /// Example: `jeikcode --host 0.0.0.0 --port 4096 --token sk-my-secret`
+    /// Headless serve: bind address or comma-separated IP/CIDR allowlist
+    /// (alias: `--hosts`). Bare IPv4 defaults to `/32`, bare IPv6 to `/128`.
+    /// When set without a subcommand (or with top-level `--port` / `--token` /
+    /// `--no-token`), starts serve instead of the TUI.
+    /// Example: `jeikcode --host 0.0.0.0/0,::/0 --port 4096 --token sk-my-secret`
     #[arg(long = "host", visible_alias = "hosts")]
     pub host: Option<String>,
 
@@ -2042,8 +2064,8 @@ async fn async_main() {
         if let Some(port) = jeikcode_updater::restart_listen_port_from_env() {
             launch.port = port;
         }
-        if launch.token.is_none() {
-            launch.token = inherited_token.clone();
+        if let Some(tok) = inherited_token.clone() {
+            launch.token = Some(tok);
         }
         let msg = jeikcode_daemon::ensure_webui(
             &launch.host,
@@ -2331,7 +2353,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 if let Some(inherited) = jeikcode_updater::restart_listen_port_from_env() {
                     port = inherited;
                 }
-                let token = token.or_else(|| inherited_token.clone());
+                let token = inherited_token.clone().or(token);
                 let webui_tokens = match jeikcode_daemon::auth_token::standalone_daemon_tokens(
                     &host,
                     token.as_deref(),
@@ -2389,7 +2411,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 if let Some(inherited) = jeikcode_updater::restart_listen_port_from_env() {
                     port = inherited;
                 }
-                let token = token.or_else(|| inherited_token.clone());
+                let token = inherited_token.clone().or(token);
                 let msg =
                     jeikcode_daemon::ensure_webui(&host, port, !no_open, token.as_deref(), None)
                         .await;
@@ -2420,7 +2442,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 let token = if no_token {
                     None
                 } else {
-                    token.or_else(|| inherited_token.clone())
+                    inherited_token.clone().or(token)
                 };
                 let code =
                     run_serve_mode(host, port, dir, no_token, token, yolo, idle_timeout).await;
@@ -2550,7 +2572,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
         let token = if no_token {
             None
         } else {
-            cli.token.clone().or_else(|| inherited_token.clone())
+            inherited_token.clone().or_else(|| cli.token.clone())
         };
         let code = run_serve_mode(host, port, cli.dir.clone(), no_token, token, cli.yolo, 0).await;
         return Ok(code);

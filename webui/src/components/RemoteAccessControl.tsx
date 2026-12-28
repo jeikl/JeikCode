@@ -2,9 +2,10 @@
 // port and the startup token. A token edit on the same port applies now.
 // A different port is saved for the next launch. "No token" is not saved.
 
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import {
+  adoptActiveWebuiToken,
   getRemoteAccess,
   getToken,
   postRemoteAccess,
@@ -17,6 +18,22 @@ import {
   type RemoteTlsStatus,
   type RemoteTlsTextEntry,
 } from '../api';
+import {
+  CIDR_SCENARIOS,
+  IPV4_PRESET_CIDRS,
+  IPV6_PRESET_CIDRS,
+  addCidrWithExclusivity,
+  cidrFamily,
+  ipMatchesAnyCidr,
+  ipv6Prefix64,
+  isIpLiteralHost,
+  isLoopbackOnlyCidrs,
+  isValidIpv6,
+  normalizeCidrEntry,
+  parseHostCidrList,
+  sameCidrSet,
+  toggleCidrWithExclusivity,
+} from '../lib/cidrHost';
 import { type MsgKey } from '../i18n';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { onGlobalEvent } from '../lib/globalEvents';
@@ -80,6 +97,19 @@ export function RemoteAccessControl() {
   const [host, setHost] = useState(
     typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : '127.0.0.1'
   );
+  const [hostDraft, setHostDraft] = useState('');
+  const [hostError, setHostError] = useState<string | null>(null);
+  const [hostMenuOpen, setHostMenuOpen] = useState(false);
+  const [detectedIpv4, setDetectedIpv4] = useState<string[]>([]);
+  const [detectedIpv6, setDetectedIpv6] = useState<string[]>([]);
+  const [hostPopoverPos, setHostPopoverPos] = useState<{ top: number; left: number; width: number }>({
+    top: 180,
+    left: 180,
+    width: 480,
+  });
+  const hostBoxRef = useRef<HTMLDivElement | null>(null);
+  const hostInputRef = useRef<HTMLInputElement | null>(null);
+  const hostPopoverRef = useRef<HTMLDivElement | null>(null);
   const currentUrlPort = (typeof window !== 'undefined' && window.location.port) ? window.location.port : '13457';
   const [port, setPort] = useState(currentUrlPort);
   const [token, setToken] = useState('');
@@ -99,6 +129,8 @@ export function RemoteAccessControl() {
   const [, setSavedPort] = useState(0);
   const [showRestartModal, setShowRestartModal] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [activeSessionCount, setActiveSessionCount] = useState(0);
+  const [pendingRestart, setPendingRestart] = useState(false);
   const [showLogModal, setShowLogModal] = useState(false);
   const [tlsActionBusy, setTlsActionBusy] = useState(false);
   const applyingRef = useRef(false);
@@ -133,6 +165,8 @@ export function RemoteAccessControl() {
     const resolvedHost = (status.next_host && status.next_host.trim()) || status.host || '127.0.0.1';
     setHost(resolvedHost);
     setListenHost(status.host || '127.0.0.1');
+    setDetectedIpv4(Array.isArray(status.detected_ipv4) ? status.detected_ipv4 : []);
+    setDetectedIpv6(Array.isArray(status.detected_ipv6) ? status.detected_ipv6 : []);
     setListenPort(livePort);
     setNoToken(!!status.no_token);
     setSavedPort(pending);
@@ -149,6 +183,8 @@ export function RemoteAccessControl() {
       setAppliedTls(null);
     }
     if (status.token) setToken(status.token);
+    setActiveSessionCount(status.active_session_count ?? 0);
+    setPendingRestart(Boolean(status.pending_restart));
     setPort(pending ? String(pending) : livePort);
     const urls = (status.urls && status.urls.length > 0 ? status.urls : status.url ? [status.url] : [])
       .filter((item): item is string => !!item);
@@ -231,7 +267,9 @@ export function RemoteAccessControl() {
     if (!open && !showRestartModal && !showLogModal) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (showLogModal) {
+        if (hostMenuOpen) {
+          setHostMenuOpen(false);
+        } else if (showLogModal) {
           dismissLogModal(appliedTls?.provisioning?.job_id ?? null);
         } else if (showRestartModal && !restarting) {
           setShowRestartModal(false);
@@ -242,10 +280,15 @@ export function RemoteAccessControl() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, showRestartModal, showLogModal, restarting, appliedTls?.provisioning?.job_id]);
+  }, [open, showRestartModal, showLogModal, restarting, hostMenuOpen, appliedTls?.provisioning?.job_id]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setHostMenuOpen(false);
+      setHostDraft('');
+      setHostError(null);
+      return;
+    }
     const seen = revision.current;
     let cancelled = false;
     getRemoteAccess()
@@ -258,6 +301,101 @@ export function RemoteAccessControl() {
       cancelled = true;
     };
   }, [open]);
+
+  const hostEntries = useMemo(() => parseHostCidrList(host), [host]);
+  const loopbackOnly = useMemo(() => isLoopbackOnlyCidrs(hostEntries), [hostEntries]);
+  const bareIpv6Candidate = useMemo(() => {
+    const trimmed = hostDraft.trim().replace(/^\[|\]$/g, '');
+    if (!trimmed.includes(':') || trimmed.includes('/') || !isValidIpv6(trimmed)) return null;
+    return { raw: trimmed, subnet64: ipv6Prefix64(trimmed) };
+  }, [hostDraft]);
+  const currentClientIp = typeof window !== 'undefined' ? window.location.hostname || '' : '';
+  const clientOutsideScope = useMemo(() => {
+    if (hostEntries.length === 0 || !isIpLiteralHost(currentClientIp)) return false;
+    return !ipMatchesAnyCidr(currentClientIp, hostEntries);
+  }, [hostEntries, currentClientIp]);
+
+  useEffect(() => {
+    if (!hostMenuOpen || !open) return;
+    const updatePos = () => {
+      const el = hostBoxRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const width = Math.min(Math.max(rect.width, 460), window.innerWidth - 24);
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+      const estHeight = 360;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const top =
+        spaceBelow >= 250 || spaceBelow >= rect.top
+          ? rect.bottom + 6
+          : Math.max(12, rect.top - estHeight - 6);
+      setHostPopoverPos({ top, left, width });
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', updatePos, true);
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (hostBoxRef.current?.contains(target) || hostPopoverRef.current?.contains(target)) return;
+      setHostMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
+      window.removeEventListener('mousedown', onDown);
+    };
+  }, [hostMenuOpen, open, hostEntries.length]);
+
+  const setHostEntries = (next: string[]) => {
+    setHost(next.join(','));
+    setHostError(null);
+  };
+
+  const commitHostDraft = (override?: string) => {
+    const raw = (override ?? hostDraft).trim();
+    if (!raw) return;
+    let next = hostEntries;
+    for (const piece of raw.split(',')) {
+      const part = piece.trim();
+      if (!part) continue;
+      if (part.toLowerCase() === 'localhost') {
+        next = addCidrWithExclusivity(addCidrWithExclusivity(next, '127.0.0.1/32'), '::1/128');
+        continue;
+      }
+      const norm = normalizeCidrEntry(part);
+      if (!norm.cidr) {
+        setHostError(
+          norm.invalidReason === 'prefix_v4'
+            ? t('remote.cidrErrPrefixV4')
+            : norm.invalidReason === 'prefix_v6'
+              ? t('remote.cidrErrPrefixV6')
+              : norm.invalidReason === 'ipv6'
+                ? t('remote.cidrErrIpv6', { value: part })
+                : t('remote.cidrErrInvalid', { value: part }),
+        );
+        return;
+      }
+      next = addCidrWithExclusivity(next, norm.cidr);
+    }
+    setHostEntries(next);
+    setHostDraft('');
+  };
+
+  const cidrPresetDesc = (cidr: string): string => {
+    if (cidr === '0.0.0.0/0') return t('remote.cidrDescAllV4');
+    if (cidr === '127.0.0.1/32') return t('remote.cidrDescLoopback');
+    if (cidr === '192.168.0.0/16') return t('remote.cidrDescPrivate192');
+    if (cidr === '10.0.0.0/8') return t('remote.cidrDescPrivate10');
+    if (cidr === '172.16.0.0/12') return t('remote.cidrDescPrivate172');
+    if (cidr === '::/0') return t('remote.cidrDescAllV6');
+    if (cidr === '::1/128') return t('remote.cidrDescLoopback');
+    if (cidr === 'fc00::/7') return t('remote.cidrDescV6Ula');
+    if (cidr === 'fe80::/10') return t('remote.cidrDescV6LinkLocal');
+    if (cidr.endsWith('/64')) return t('remote.cidrDescDetectedSubnet');
+    if (cidr.endsWith('/24')) return t('remote.cidrDescDetectedSubnet');
+    return t('remote.cidrDescDetectedHost');
+  };
 
   function clearPreviousLogsOptimistic() {
     setAppliedTls((prev) =>
@@ -279,7 +417,10 @@ export function RemoteAccessControl() {
     );
   }
 
-  async function apply(shouldRestart: boolean = false): Promise<boolean> {
+  async function apply(
+    shouldRestart: boolean = false,
+    opts?: { restartWhenIdle?: boolean; cancelPendingRestart?: boolean },
+  ): Promise<boolean> {
     if (ephemeral) return false;
     revision.current += 1;
     const seen = revision.current;
@@ -287,16 +428,22 @@ export function RemoteAccessControl() {
     applyingRef.current = true;
     setApplying(true);
     setCopied(false);
-    if (accessMode === 'https' && !httpsCertReady) {
+    const restartWhenIdle = Boolean(opts?.restartWhenIdle);
+    const cancelPendingRestart = Boolean(opts?.cancelPendingRestart);
+    if (accessMode === 'https' && !httpsCertReady && !cancelPendingRestart) {
       clearPreviousLogsOptimistic();
     }
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => ctrl.abort(), 12000);
     const targetHost = host.trim() || '127.0.0.1';
+    const targetPortNum = Number(port) || 13457;
+    const sameEndpoint =
+      targetHost.toLowerCase() === listenHost.toLowerCase() &&
+      targetPortNum === (Number(listenPort) || 13457);
     try {
       const status = await postRemoteAccess({
         host: targetHost,
-        port: Number(port) || 13457,
+        port: targetPortNum,
         protocol: accessMode,
         ...(accessMode === 'https'
           ? {
@@ -308,11 +455,25 @@ export function RemoteAccessControl() {
           : {}),
         token: noToken ? '' : token,
         no_token: noToken,
-        apply_launch: true,
+        apply_launch: !cancelPendingRestart,
         restart: shouldRestart,
+        restart_when_idle: restartWhenIdle,
+        cancel_pending_restart: cancelPendingRestart,
       }, ctrl.signal);
+      if (
+        !cancelPendingRestart &&
+        !shouldRestart &&
+        !restartWhenIdle &&
+        sameEndpoint &&
+        !noToken &&
+        status.token
+      ) {
+        // 发起 Token 热更新的当前窗口/标签页立即接管新凭据，避免把自己锁死；
+        // 其他所有设备/旧标签页仍会立即收到 401 并全屏锁定。
+        adoptActiveWebuiToken(status.token);
+      }
       showStatus(status);
-      if (!shouldRestart && accessMode === 'http') {
+      if (!shouldRestart && !restartWhenIdle && !cancelPendingRestart && accessMode === 'http') {
         setOpen(false);
       }
       return true;
@@ -369,6 +530,18 @@ export function RemoteAccessControl() {
 
   function handleApplyClick() {
     if (ephemeral) return;
+    if (hostDraft.trim()) {
+      commitHostDraft();
+      return;
+    }
+    if (hostEntries.length === 0) {
+      setHostError(t('remote.cidrErrEmpty'));
+      return;
+    }
+    if (noToken && !loopbackOnly) {
+      setHostError(t('remote.cidrErrTokenRequired'));
+      return;
+    }
     if (accessMode === 'https' && !httpsCertReady) {
       dismissedLogJobRef.current = null;
       void apply(false);
@@ -376,12 +549,27 @@ export function RemoteAccessControl() {
     }
     const currentHost = listenHost;
     const currentPort = Number(listenPort) || 13457;
-    const targetHost = host.trim() || '127.0.0.1';
+    const targetHost = hostEntries.join(',');
     const targetPort = Number(port) || 13457;
     const hostChanged = targetHost.toLowerCase() !== currentHost.toLowerCase();
     const portChanged = targetPort !== currentPort;
     if (hostChanged || portChanged) {
-      setShowRestartModal(true);
+      void (async () => {
+        let liveCount = activeSessionCount;
+        try {
+          const fresh = await getRemoteAccess();
+          liveCount = fresh.active_session_count ?? 0;
+          setActiveSessionCount(liveCount);
+          setPendingRestart(Boolean(fresh.pending_restart));
+        } catch {
+          /* fall back to last known count */
+        }
+        if (liveCount === 0) {
+          void triggerImmediateRestart();
+        } else {
+          setShowRestartModal(true);
+        }
+      })();
     } else {
       void apply(false);
     }
@@ -645,28 +833,119 @@ export function RemoteAccessControl() {
             </div>
           </div>
 
-          <div class="remote-access-row">
+          <div class="remote-access-row remote-access-host-row">
             <label class="remote-access-label-col" for="remote-host-input">{t('remote.host')}</label>
-            <div class="remote-access-row-controls remote-access-host-port">
-              <div class="remote-access-host-group">
-                <input
-                  id="remote-host-input"
-                  class="remote-access-host-inner-input"
-                  value={host}
-                  spellcheck={false}
-                  placeholder="127.0.0.1 / 0.0.0.0"
-                  onInput={(e) => setHost((e.target as HTMLInputElement).value.trim())}
-                />
-                <button
-                  type="button"
-                  class="remote-access-host-chip"
-                  onClick={() => setHost(host === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0')}
-                  title="127.0.0.1 / 0.0.0.0"
+            <div class="remote-access-row-controls remote-access-host-port-chips">
+              <div class="remote-access-chip-field">
+                <div
+                  ref={hostBoxRef}
+                  class={
+                    'remote-access-chip-box' +
+                    (hostMenuOpen ? ' is-open' : '') +
+                    (hostError ? ' has-error' : '')
+                  }
+                  onClick={() => {
+                    hostInputRef.current?.focus();
+                    setHostMenuOpen(true);
+                  }}
                 >
-                  {host === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0'}
-                </button>
+                  <div class="remote-access-chip-list">
+                    {hostEntries.map((cidr) => (
+                      <span
+                        key={cidr}
+                        class={'remote-access-chip ' + (cidrFamily(cidr) === 'v6' ? 'is-v6' : 'is-v4')}
+                      >
+                        <span class="remote-access-chip-cidr">{cidr}</span>
+                        <button
+                          type="button"
+                          class="remote-access-chip-remove"
+                          aria-label={cidr}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setHostEntries(hostEntries.filter((item) => item !== cidr));
+                          }}
+                        >
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </button>
+                      </span>
+                    ))}
+                    <input
+                      id="remote-host-input"
+                      ref={hostInputRef}
+                      class="remote-access-chip-input"
+                      value={hostDraft}
+                      spellcheck={false}
+                      placeholder={hostEntries.length === 0 ? '0.0.0.0/0 · 192.168.0.0/16' : ''}
+                      onFocus={() => setHostMenuOpen(true)}
+                      onInput={(e) => {
+                        setHostDraft((e.target as HTMLInputElement).value);
+                        if (hostError) setHostError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ',') {
+                          e.preventDefault();
+                          commitHostDraft();
+                        } else if (e.key === 'Backspace' && !hostDraft && hostEntries.length > 0) {
+                          setHostEntries(hostEntries.slice(0, -1));
+                        }
+                      }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    class={'remote-access-chip-toggle' + (hostMenuOpen ? ' is-open' : '')}
+                    aria-label={t('remote.cidrToggleMenu')}
+                    aria-expanded={hostMenuOpen}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHostMenuOpen((v) => !v);
+                    }}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="6 9 12 15 18 9" />
+                    </svg>
+                  </button>
+                </div>
+
+                {bareIpv6Candidate && (
+                  <div class="remote-access-v6-assist">
+                    <span>{t('remote.cidrV6Assist')}</span>
+                    <button
+                      type="button"
+                      class="remote-access-v6-assist-btn"
+                      onClick={() => commitHostDraft(`${bareIpv6Candidate.raw}/128`)}
+                    >
+                      {t('remote.cidrV6Single')}
+                    </button>
+                    {bareIpv6Candidate.subnet64 && (
+                      <button
+                        type="button"
+                        class="remote-access-v6-assist-btn"
+                        onClick={() => commitHostDraft(bareIpv6Candidate.subnet64!)}
+                      >
+                        {t('remote.cidrV6Subnet', { subnet: bareIpv6Candidate.subnet64 })}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {hostError && (
+                  <div class="remote-access-cidr-summary is-error">
+                    {hostError}
+                  </div>
+                )}
+
+                {clientOutsideScope && !hostError && (
+                  <div class="remote-access-cidr-warn">
+                    {t('remote.cidrSelfLockoutWarn', { ip: currentClientIp })}
+                  </div>
+                )}
               </div>
-              <div class="remote-access-port-group">
+
+              <div class="remote-access-port-group remote-access-port-top">
                 <label class="remote-access-inline-sublabel" for="remote-port-input">{t('remote.port')}</label>
                 <input
                   id="remote-port-input"
@@ -757,6 +1036,9 @@ export function RemoteAccessControl() {
                   <div class="remote-access-tls-hint-row">
                     <span class="remote-access-tls-hint-text">{t('remote.tlsAcmeHint')}</span>
                   </div>
+                  {!hostEntries.includes('0.0.0.0/0') && !hostEntries.includes('::/0') && (
+                    <div class="remote-access-cidr-warn">{t('remote.tlsAcmeLanWarn')}</div>
+                  )}
                 </>
               )}
 
@@ -785,6 +1067,19 @@ export function RemoteAccessControl() {
                     />
                   </div>
                 </>
+              )}
+
+              {pendingRestart && (
+                <div class="remote-access-cidr-warn" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                  <span>{t('remote.pendingRestartBanner', { count: activeSessionCount })}</span>
+                  <button
+                    type="button"
+                    class="remote-access-bare-btn"
+                    onClick={() => void apply(false, { cancelPendingRestart: true })}
+                  >
+                    {t('remote.pendingRestartCancel')}
+                  </button>
+                </div>
               )}
 
               {provisioning &&
@@ -975,13 +1270,10 @@ export function RemoteAccessControl() {
             </svg>
           </div>
           <h3 style={{ margin: '0 0 8px', fontSize: '18px', fontWeight: 600 }}>
-            {t('remote.restartPromptTitle')}
+            {t('remote.restartBusyTitle')}
           </h3>
           <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--text-muted, #9ca3af)', lineHeight: '1.5' }}>
-            {t('remote.restartPromptDesc', {
-              from: `${listenHost}:${listenPort}`,
-              to: `${host.trim() || '127.0.0.1'}:${port.trim() || '13457'}`,
-            })}
+            {t('remote.restartBusyDesc', { count: activeSessionCount })}
           </p>
         </div>
 
@@ -1012,30 +1304,38 @@ export function RemoteAccessControl() {
             {t('remote.restarting')}
           </div>
         ) : (
-          <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
+          <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onClick={() => setShowRestartModal(false)}
+              style={{ padding: '9px 12px' }}
+            >
+              {t('remote.restartCancel')}
+            </button>
             <button
               type="button"
               class="btn btn-secondary"
               onClick={() => {
                 setShowRestartModal(false);
-                void apply(false);
+                void apply(false, { restartWhenIdle: true });
               }}
-              style={{ flex: 1, padding: '9px 12px' }}
+              style={{ flex: 1, padding: '9px 12px', whiteSpace: 'nowrap' }}
             >
-              {t('remote.restartLater')}
+              {t('remote.restartWhenIdle')}
             </button>
             <button
               type="button"
               class="btn btn-primary"
               onClick={triggerImmediateRestart}
               style={{
-                flex: 1,
                 padding: '9px 12px',
+                whiteSpace: 'nowrap',
                 background: 'linear-gradient(135deg, #2563eb, #1d4ed8)',
                 boxShadow: '0 4px 14px rgba(37, 99, 235, 0.35)',
               }}
             >
-              {t('remote.restartNow')}
+              {t('remote.restartForce')}
             </button>
           </div>
         )}
@@ -1162,6 +1462,175 @@ export function RemoteAccessControl() {
     </div>
   );
 
+  const hostPopoverDialog = open && hostMenuOpen && (
+    <div
+      ref={hostPopoverRef}
+      class="remote-access-dual-popover"
+      style={{
+        top: `${hostPopoverPos.top}px`,
+        left: `${hostPopoverPos.left}px`,
+        width: `${hostPopoverPos.width}px`,
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <div class="remote-access-preset-bar">
+        <span class="remote-access-preset-label">{t('remote.cidrPresets')}</span>
+        {(
+          [
+            ['loopback', 'remote.cidrPresetLoopback', false],
+            ['lan', 'remote.cidrPresetLan', false],
+            ['all', 'remote.cidrPresetAll', true],
+          ] as const
+        ).map(([id, labelKey, warn]) => {
+          const cidrs = CIDR_SCENARIOS[id];
+          const isMatch = sameCidrSet(hostEntries, cidrs);
+          return (
+            <button
+              key={id}
+              type="button"
+              class={
+                'remote-access-preset-btn' +
+                (isMatch ? ' is-active' : '') +
+                (warn ? ' is-warn' : '')
+              }
+              onClick={() => setHostEntries([...cidrs])}
+            >
+              {t(labelKey)}
+            </button>
+          );
+        })}
+      </div>
+
+      <div class="remote-access-dual-grid">
+        <div class="remote-access-dual-col">
+          <div class="remote-access-dual-col-head">
+            <span>IPv4</span>
+          </div>
+          {IPV4_PRESET_CIDRS.map((cidr) => {
+            const selected = hostEntries.includes(cidr);
+            return (
+              <button
+                key={cidr}
+                type="button"
+                class={'remote-access-dual-opt' + (selected ? ' is-selected' : '')}
+                onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, cidr))}
+              >
+                <span class="remote-access-dual-opt-main">
+                  <span class="remote-access-dual-opt-cidr">{cidr}</span>
+                  <span class="remote-access-dual-opt-desc">{cidrPresetDesc(cidr)}</span>
+                </span>
+                <span class="remote-access-dual-opt-check" aria-hidden="true">
+                  {selected && (
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+          {detectedIpv4.length > 0 && (
+            <>
+              <div class="remote-access-dual-subhead">{t('remote.cidrDetected')}</div>
+              {detectedIpv4.map((cidr) => {
+                const selected = hostEntries.includes(cidr);
+                return (
+                  <button
+                    key={cidr}
+                    type="button"
+                    class={'remote-access-dual-opt' + (selected ? ' is-selected' : '')}
+                    onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, cidr))}
+                  >
+                    <span class="remote-access-dual-opt-main">
+                      <span class="remote-access-dual-opt-cidr">{cidr}</span>
+                      <span class="remote-access-dual-opt-desc">{cidrPresetDesc(cidr)}</span>
+                    </span>
+                    <span class="remote-access-dual-opt-check" aria-hidden="true">
+                      {selected && (
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+
+        <div class="remote-access-dual-col">
+          <div class="remote-access-dual-col-head">
+            <span>IPv6</span>
+          </div>
+          {IPV6_PRESET_CIDRS.map((cidr) => {
+            const selected = hostEntries.includes(cidr);
+            return (
+              <button
+                key={cidr}
+                type="button"
+                class={'remote-access-dual-opt is-v6' + (selected ? ' is-selected' : '')}
+                onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, cidr))}
+              >
+                <span class="remote-access-dual-opt-main">
+                  <span class="remote-access-dual-opt-cidr">{cidr}</span>
+                  <span class="remote-access-dual-opt-desc">{cidrPresetDesc(cidr)}</span>
+                </span>
+                <span class="remote-access-dual-opt-check" aria-hidden="true">
+                  {selected && (
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+          {detectedIpv6.length > 0 && (
+            <>
+              <div class="remote-access-dual-subhead">{t('remote.cidrDetected')}</div>
+              {detectedIpv6.map((cidr) => {
+                const selected = hostEntries.includes(cidr);
+                return (
+                  <button
+                    key={cidr}
+                    type="button"
+                    class={'remote-access-dual-opt is-v6' + (selected ? ' is-selected' : '')}
+                    onClick={() => setHostEntries(toggleCidrWithExclusivity(hostEntries, cidr))}
+                  >
+                    <span class="remote-access-dual-opt-main">
+                      <span class="remote-access-dual-opt-cidr">{cidr}</span>
+                      <span class="remote-access-dual-opt-desc">{cidrPresetDesc(cidr)}</span>
+                    </span>
+                    <span class="remote-access-dual-opt-check" aria-hidden="true">
+                      {selected && (
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+      </div>
+
+      <div class="remote-access-dual-foot">
+        <span>{t('remote.cidrManualHint')}</span>
+        <button
+          type="button"
+          class="remote-access-dual-done"
+          onClick={() => setHostMenuOpen(false)}
+        >
+          {t('remote.cidrDone')}
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div class="remote-access">
       <button
@@ -1182,6 +1651,7 @@ export function RemoteAccessControl() {
         <span class="remote-access-label">{t('remote.bindTitle')}</span>
       </button>
       {modalDialog && (typeof document !== 'undefined' ? createPortal(modalDialog, document.body) : modalDialog)}
+      {hostPopoverDialog && (typeof document !== 'undefined' ? createPortal(hostPopoverDialog, document.body) : hostPopoverDialog)}
       {restartModalDialog && (typeof document !== 'undefined' ? createPortal(restartModalDialog, document.body) : restartModalDialog)}
       {tlsLogModalDialog && (typeof document !== 'undefined' ? createPortal(tlsLogModalDialog, document.body) : tlsLogModalDialog)}
     </div>

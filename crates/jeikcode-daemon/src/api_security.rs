@@ -13,6 +13,7 @@ use crate::json_error;
 pub(crate) struct NetworkSecurityPayload {
     pub web_fetch: NetworkPolicyConfig,
     pub upstream_models: NetworkPolicyConfig,
+    pub webui_token_ttl_secs: u64,
 }
 
 impl From<NetworkSecurityConfig> for NetworkSecurityPayload {
@@ -21,6 +22,7 @@ impl From<NetworkSecurityConfig> for NetworkSecurityPayload {
         Self {
             web_fetch: normalized.web_fetch,
             upstream_models: normalized.upstream_models,
+            webui_token_ttl_secs: normalized.webui_token_ttl_secs,
         }
     }
 }
@@ -31,6 +33,8 @@ pub(crate) struct NetworkSecurityPatch {
     pub web_fetch: Option<NetworkPolicyPatch>,
     #[serde(default)]
     pub upstream_models: Option<NetworkPolicyPatch>,
+    #[serde(default)]
+    pub webui_token_ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -114,6 +118,9 @@ pub(crate) async fn post_network_security(
             cfg.security.network.upstream_models =
                 apply_policy_patch(&cfg.security.network.upstream_models, um);
         }
+        if let Some(ttl) = patch.webui_token_ttl_secs {
+            cfg.security.network.webui_token_ttl_secs = ttl;
+        }
         cfg.security.network = cfg.security.network.normalized();
         Ok(())
     }) {
@@ -122,6 +129,7 @@ pub(crate) async fn post_network_security(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
         }
     };
+    crate::auth_token::set_webui_token_ttl_secs(config.security.network.webui_token_ttl_secs);
     Json(NetworkSecurityPayload::from(config.security.network)).into_response()
 }
 
@@ -162,11 +170,13 @@ mod tests {
                 allow_loopback: Some(true), // normalized away under Strict
                 ..Default::default()
             }),
+            webui_token_ttl_secs: Some(3600),
         }))
         .await
         .into_response();
         assert_eq!(updated.status(), StatusCode::OK);
         let updated_json = json_body(updated).await;
+        assert_eq!(updated_json["webui_token_ttl_secs"], 3600);
         assert_eq!(updated_json["web_fetch"]["mode"], "custom");
         assert_eq!(updated_json["web_fetch"]["allow_loopback"], true);
         assert_eq!(updated_json["web_fetch"]["allow_private"], false);
@@ -192,6 +202,7 @@ mod tests {
                 mode: Some(NetworkSecurityMode::IntranetHttps),
                 ..Default::default()
             }),
+            webui_token_ttl_secs: None,
         }))
         .await
         .into_response();
@@ -219,6 +230,7 @@ mod tests {
                 whitelist: Some(Vec::new()),
                 ..Default::default()
             }),
+            webui_token_ttl_secs: Some(jeikcode_config::security::DEFAULT_WEBUI_TOKEN_TTL_SECS),
         }))
         .await
         .into_response();

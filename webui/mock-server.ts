@@ -14,6 +14,13 @@ import {
 } from './src/lib/contextCompaction.ts';
 import { extractSessionSearchMatches } from './src/lib/canvasSearch.ts';
 import { clonePolicyShape } from './src/lib/networkSecurityState.ts';
+import {
+  DEFAULT_WEBUI_TOKEN_TTL_SECS,
+  ipMatchesAnyCidr,
+  ipv6Prefix64,
+  isLoopbackOnlyCidrs,
+  parseHostCidrList,
+} from './src/lib/cidrHost.ts';
 
 const mockSettingsStore = new MockSettingsStore();
 const mockProviderStore = new MockProviderStore();
@@ -97,6 +104,78 @@ type MockProjectTask = {
 };
 
 const MOCK_LAN_IPS = ['192.168.5.100', '10.126.126.8', '172.19.64.1', '192.168.5.60'];
+const MOCK_LAN_IPV6 = ['240e:3b1:a820:10::50'];
+
+function mockDetectedSubnets(): { ipv4: string[]; ipv6: string[]; hostV4: string[]; hostV6: string[] } {
+  const hostV4: string[] = [];
+  const hostV6: string[] = [];
+  const ipv4: string[] = [];
+  const ipv6: string[] = [];
+  const pushUnique = (list: string[], value: string) => {
+    if (value && !list.includes(value)) list.push(value);
+  };
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const items of Object.values(ifaces)) {
+      for (const info of items ?? []) {
+        if (!info || info.internal) continue;
+        if (info.family === 'IPv4' || (info.family as unknown) === 4) {
+          const octets = info.address.split('.');
+          // 排除 255 广播与链路本地 169.254.x.x
+          if (octets.length === 4 && octets[3] !== '255' && !(octets[0] === '169' && octets[1] === '254')) {
+            pushUnique(hostV4, info.address);
+            pushUnique(ipv4, `${octets[0]}.${octets[1]}.${octets[2]}.0/24`);
+            pushUnique(ipv4, `${info.address}/32`);
+          }
+        } else if (info.family === 'IPv6' || (info.family as unknown) === 6) {
+          const lower = info.address.toLowerCase();
+          if (!lower.startsWith('fe80:') && lower !== '::1') {
+            pushUnique(hostV6, lower);
+            const p64 = ipv6Prefix64(lower);
+            if (p64) pushUnique(ipv6, p64);
+            pushUnique(ipv6, `${lower}/128`);
+          }
+        }
+      }
+    }
+  } catch {
+    /* fallback below */
+  }
+  if (hostV4.length === 0) {
+    for (const ip of MOCK_LAN_IPS) {
+      const octets = ip.split('.');
+      pushUnique(hostV4, ip);
+      pushUnique(ipv4, `${octets[0]}.${octets[1]}.${octets[2]}.0/24`);
+      pushUnique(ipv4, `${ip}/32`);
+    }
+  }
+  if (hostV6.length === 0) {
+    for (const ip6 of MOCK_LAN_IPV6) {
+      pushUnique(hostV6, ip6);
+      const p64 = ipv6Prefix64(ip6);
+      if (p64) pushUnique(ipv6, p64);
+      pushUnique(ipv6, `${ip6}/128`);
+    }
+  }
+  return { ipv4, ipv6, hostV4, hostV6 };
+}
+
+function mockShareableHostsForRule(hostRule: string): string[] {
+  const cidrs = parseHostCidrList(hostRule);
+  if (cidrs.length === 0) return [];
+  const { hostV4, hostV6 } = mockDetectedSubnets();
+  const matched: string[] = [];
+  for (const ip of hostV4) {
+    if (ipMatchesAnyCidr(ip, cidrs) && !matched.includes(ip)) matched.push(ip);
+  }
+  for (const ip6 of hostV6) {
+    if (ipMatchesAnyCidr(ip6, cidrs) && !matched.includes(ip6)) matched.push(ip6);
+  }
+  if (matched.length === 0 && isLoopbackOnlyCidrs(cidrs)) {
+    return ['127.0.0.1'];
+  }
+  return matched;
+}
 const MOCK_REMOTE_STATE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-remote-access.json');
 const MOCK_UPDATE_SOURCE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-update-source.json');
 const mockGlobalEventSubscribers = new Set<{ write: (chunk: string) => void }>();
@@ -419,7 +498,7 @@ function mockTlsEntry(
 
 function createDefaultMockRemoteState(): MockRemoteAccessState {
   return {
-    host: '0.0.0.0',
+    host: '0.0.0.0/0,::/0',
     port: 13461,
     protocol: 'http',
     token: 'sk-6310-18de5b5a3e2a9050',
@@ -545,18 +624,19 @@ function broadcastMockRemoteUpdate() {
 function buildMockRemotePayload() {
   const { host, port, protocol, token, no_token, tls } = mockRemoteAccessState;
   const q = !no_token && token ? `/?token=${encodeURIComponent(token)}` : '/';
-  const baseHosts = host === '0.0.0.0' ? MOCK_LAN_IPS : [host];
+  const baseHosts = mockShareableHostsForRule(host);
+  const detected = mockDetectedSubnets();
   let urls: string[] = [];
 
   if (protocol === 'http') {
-    urls = baseHosts.map((h) => `http://${h}:${port}${q}`);
+    urls = baseHosts.map((h) => `http://${h.includes(':') && !h.startsWith('[') ? `[${h}]` : h}:${port}${q}`);
   } else if (tls.ready) {
     if (tls.mode === 'acme' && tls.domain) {
       urls = [`https://${tls.domain}:${port}${q}`];
     } else if (tls.mode === 'custom' && tls.hosts.length > 0) {
-      urls = tls.hosts.map((h) => `https://${h}:${port}${q}`);
+      urls = tls.hosts.map((h) => `https://${h.includes(':') && !h.startsWith('[') ? `[${h}]` : h}:${port}${q}`);
     } else if (tls.mode === 'self_signed') {
-      urls = baseHosts.map((h) => `https://${h}:${port}${q}`);
+      urls = baseHosts.map((h) => `https://${h.includes(':') && !h.startsWith('[') ? `[${h}]` : h}:${port}${q}`);
     }
   }
 
@@ -568,6 +648,10 @@ function buildMockRemotePayload() {
     token: no_token ? '' : token,
     no_token,
     urls,
+    detected_ipv4: detected.ipv4,
+    detected_ipv6: detected.ipv6,
+    active_session_count: Number((mockRemoteAccessState as Record<string, any>).active_session_count ?? 0),
+    pending_restart: Boolean((mockRemoteAccessState as Record<string, any>).pending_restart),
     tls: {
       ...tls,
       provisioning: tls.provisioning
@@ -582,7 +666,7 @@ function buildMockRemotePayload() {
 }
 
 function getProvisioningPlan(mode: MockTlsMode, host: string, domain: string, certPath: string, keyPath: string) {
-  const baseHosts = host === '0.0.0.0' ? MOCK_LAN_IPS : [host];
+  const baseHosts = mockShareableHostsForRule(host);
   if (mode === 'acme') {
     if (!domain || !domain.includes('.')) {
       const errEntry = mockTlsEntry(
@@ -907,7 +991,12 @@ function retryMockTlsProvisioning() {
 }
 
 function applyMockRemoteAccessUpdate(body: Record<string, any>) {
-  const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '0.0.0.0';
+  if (body.cancel_pending_restart) {
+    (mockRemoteAccessState as Record<string, any>).pending_restart = false;
+    broadcastMockRemoteUpdate();
+    return buildMockRemotePayload();
+  }
+  const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '0.0.0.0/0,::/0';
   const port = Number(body.port) || 13461;
   const noToken = Boolean(body.no_token);
   const token = noToken
@@ -937,6 +1026,12 @@ function applyMockRemoteAccessUpdate(body: Record<string, any>) {
   mockRemoteAccessState.no_token = noToken;
   mockRemoteAccessState.token = noToken ? '' : token;
   mockRemoteAccessState.protocol = protocol;
+  if (body.restart_when_idle) {
+    const activeCount = Number((mockRemoteAccessState as Record<string, any>).active_session_count ?? 0);
+    (mockRemoteAccessState as Record<string, any>).pending_restart = activeCount > 0;
+  } else if (body.restart) {
+    (mockRemoteAccessState as Record<string, any>).pending_restart = false;
+  }
 
   if (protocol === 'http') {
     clearMockTlsTimers();
@@ -958,9 +1053,7 @@ function applyMockRemoteAccessUpdate(body: Record<string, any>) {
     key_path: keyPath,
     hosts: sameCertTarget
       ? tlsMode === 'self_signed'
-        ? host === '0.0.0.0'
-          ? MOCK_LAN_IPS
-          : [host]
+        ? mockShareableHostsForRule(host)
         : prevTls.hosts
       : [],
     error: undefined,
@@ -3801,6 +3894,14 @@ export function mockApiPlugin(): Plugin {
                   { ...mockSettingsStore.networkSecurity.upstream_models, ...body.upstream_models },
                   mockSettingsStore.networkSecurity.upstream_models,
                 );
+              }
+              if (typeof body?.webui_token_ttl_secs === 'number' && Number.isFinite(body.webui_token_ttl_secs)) {
+                mockSettingsStore.networkSecurity.webui_token_ttl_secs = Math.max(
+                  0,
+                  Math.min(9999 * 365 * 86400, Math.round(body.webui_token_ttl_secs)),
+                );
+              } else if (mockSettingsStore.networkSecurity.webui_token_ttl_secs === undefined) {
+                mockSettingsStore.networkSecurity.webui_token_ttl_secs = DEFAULT_WEBUI_TOKEN_TTL_SECS;
               }
               broadcastMockGlobalEvent({ type: 'config_reloaded' });
               sendJson(mockSettingsStore.networkSecurity);

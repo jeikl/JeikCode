@@ -20,6 +20,7 @@ import { onGlobalEvent, startGlobalEventStream } from './lib/globalEvents';
 import { notificationLocaleForLang } from './lib/notifications';
 import { clearCompletedBadgeIds, isUserDrivenScroll, nextCompletedBadgeIds } from './lib/completedBadge';
 import { RemoteAccessControl } from './components/RemoteAccessControl';
+import { isAuthExpired, onAuthExpiredChange } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { ToastHost, showToast } from './components/Toast';
 import { ConfirmModalHost } from './components/ConfirmDialog';
@@ -1766,6 +1767,14 @@ export function App() {
       : rememberedNavSession?.id === sessionId
         ? rememberedNavSession.project_hash
         : undefined;
+
+  const [authLocked, setAuthLocked] = useState(isAuthExpired);
+  useEffect(() => onAuthExpiredChange(setAuthLocked), []);
+
+  // 认证失效后彻底卸载主工作区，避免会话标题、列表与消息正文残留在 DOM 中。
+  if (authLocked) {
+    return null;
+  }
 
   return (
     <div class="app">

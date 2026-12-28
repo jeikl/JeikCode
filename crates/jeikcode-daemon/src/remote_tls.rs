@@ -1240,6 +1240,9 @@ fn collect_san_ips(bind_host: &str) -> Vec<IpAddr> {
         }
     };
 
+    let parsed_spec = crate::cidr_host::HostBindSpec::parse(bind_host).ok();
+    let cidr_filter = parsed_spec.as_ref().filter(|spec| spec.has_cidr_filter());
+
     let trimmed = bind_host
         .trim()
         .trim_start_matches('[')
@@ -1251,11 +1254,19 @@ fn collect_san_ips(bind_host: &str) -> Vec<IpAddr> {
     }
     for s in crate::api_config::shareable_network_addrs() {
         if let Ok(ip) = s.parse::<IpAddr>() {
-            push_unique(ip);
+            if cidr_filter.is_none_or(|spec| spec.allows_ip(ip)) {
+                push_unique(ip);
+            }
         }
     }
-    push_unique(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    push_unique(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    let v4_lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    if cidr_filter.is_none_or(|spec| spec.allows_ip(v4_lo)) {
+        push_unique(v4_lo);
+    }
+    let v6_lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    if cidr_filter.is_none_or(|spec| spec.allows_ip(v6_lo)) {
+        push_unique(v6_lo);
+    }
     result
 }
 

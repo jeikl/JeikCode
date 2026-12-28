@@ -39,6 +39,7 @@ mod api_settings;
 mod api_storage_migration;
 mod api_update;
 pub mod approval_mode;
+pub mod cidr_host;
 mod commands;
 mod compat_api;
 mod fs_upload;
@@ -63,6 +64,11 @@ mod shell_open;
 mod sidebar_projects;
 mod steer_prompt;
 pub mod tls_server;
+
+/// 返回当前监听地址/CIDR 规则下可供其他设备打开的本机共享地址列表。
+pub fn access_hosts_for_bind(host: &str) -> Vec<String> {
+    api_config::access_hosts_for_bind(host)
+}
 mod watchdog;
 /// File-sink diagnostic trace (`ctrace!` macro), enabled via `JEIKCODE_TUIX_LOG`.
 /// Moved here from the retired `jeikcode-core` (daemon is its only consumer;
@@ -7200,17 +7206,33 @@ where
 ///
 /// The first frame is `{"type":"sync"}` so a connecting client performs one
 /// cold-start alignment; afterwards only real changes are pushed.
-async fn global_events_stream() -> axum::response::Response {
+async fn global_events_stream(
+    tokens: Option<axum::Extension<auth_token::WebuiTokenStore>>,
+) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures::StreamExt as _;
     use std::convert::Infallible;
 
     let mut rx = global_wire_frames().subscribe();
+    let mut token_gen_rx = tokens.map(|ext| ext.0.subscribe_generation());
     let (tx, out_rx) = mpsc::channel::<Arc<str>>(256);
     let _ = tx.try_send(Arc::<str>::from(r#"{"type":"sync"}"#));
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            let recv_result = if let Some(ref mut gen_rx) = token_gen_rx {
+                tokio::select! {
+                    changed = gen_rx.changed() => {
+                        if changed.is_ok() {
+                            tracing::info!("closing /events SSE subscriber after token rotation");
+                        }
+                        break;
+                    }
+                    msg = rx.recv() => msg,
+                }
+            } else {
+                rx.recv().await
+            };
+            match recv_result {
                 Ok(frame) => match tx.try_send(Arc::clone(&frame.event_json)) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -11021,17 +11043,10 @@ async fn serve_webui_index(
                     // SameSite=Lax: set on top-level navigations (QR / shared
                     // link / chat app open) and sent on same-site fetches.
                     // Strict blocked some in-app WebView → LAN flows.
-                    let cookie = if is_tls {
-                        format!(
-                            "{}={}; Path=/; HttpOnly; SameSite=Lax; Secure",
-                            state.webui_cookie_name, token
-                        )
-                    } else {
-                        format!(
-                            "{}={}; Path=/; HttpOnly; SameSite=Lax",
-                            state.webui_cookie_name, token
-                        )
-                    };
+                    // Issue an opaque TTL-scoped browser session ID (separate from
+                    // the raw `--token`); `ttl == 0` disables persistent cookies so
+                    // refreshing behaves like opening in incognito.
+                    let cookie = auth_token::build_browser_session_cookie(&state, &token, is_tls);
                     let mut response = webui::serve_webui(uri).await;
                     if let Ok(value) = HeaderValue::from_str(&cookie) {
                         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -12042,6 +12057,7 @@ async fn session_view_stream(
     let (snapshot, mut rx) = auth.subscribe_with_snapshot(&session_id);
     let snapshot_json = format_session_view_frame_json("view_snapshot", &snapshot);
     let (sse_tx, sse_rx) = mpsc::channel::<Arc<str>>(256);
+    let mut token_gen_rx = state.webui_tokens.subscribe_generation();
     let watch_session_id = session_id.clone();
     tokio::spawn(async move {
         let (watcher_manager, mut watcher_sig) =
@@ -12050,6 +12066,12 @@ async fn session_view_stream(
         telemetry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                changed = token_gen_rx.changed() => {
+                    if changed.is_ok() {
+                        tracing::info!(%session_id, "closing session view SSE after token rotation");
+                    }
+                    break;
+                }
                 delta = rx.recv() => match delta {
                     Ok(delta) => {
                         if delta.session_id != session_id {
@@ -33325,6 +33347,62 @@ async fn bind_scanning_ports(
         let Some(port) = start_port.checked_add(offset) else {
             break; // 触及 u16 上限
         };
+        if let Ok(cidr_host::HostBindSpec::Cidrs(cidrs)) = cidr_host::HostBindSpec::parse(host) {
+            let targets = cidr_host::HostBindSpec::Cidrs(cidrs).bind_targets();
+            if targets.v4 == Some(std::net::Ipv4Addr::UNSPECIFIED) {
+                let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+                if std::net::TcpStream::connect_timeout(
+                    &loopback,
+                    std::time::Duration::from_millis(25),
+                )
+                .is_ok()
+                {
+                    last_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("127.0.0.1:{port} is actively occupied"),
+                    ));
+                    continue;
+                }
+            }
+            if let (Some(v4_ip), v6_opt) = (targets.v4, targets.v6) {
+                let v4 = std::net::SocketAddr::from((v4_ip, port));
+                let primary = match api_config::bind_listener(v4, false) {
+                    Ok(listener) => listener,
+                    Err(e) if is_bind_in_use_error(&e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let actual_port = primary.local_addr()?.port();
+                let secondary = if let Some(v6_ip) = v6_opt {
+                    let v6 = std::net::SocketAddr::from((v6_ip, actual_port));
+                    match api_config::bind_listener(v6, true) {
+                        Ok(listener) => Some(listener),
+                        Err(err) => {
+                            tracing::warn!(%v6, %err, "webui cidr dual-stack: IPv6 bind failed");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                return Ok((primary, secondary, actual_port));
+            }
+            if let Some(v6_ip) = targets.v6 {
+                let v6 = std::net::SocketAddr::from((v6_ip, port));
+                let primary = match api_config::bind_listener(v6, true) {
+                    Ok(listener) => listener,
+                    Err(e) if is_bind_in_use_error(&e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let actual_port = primary.local_addr()?.port();
+                return Ok((primary, None, actual_port));
+            }
+        }
         if host == "0.0.0.0" {
             // 在 Windows 等系统上，若已有其它进程（例如 TUI 的 /webui）绑定了 127.0.0.1:port，
             // 直接 bind 0.0.0.0:port 并不会报错（不会触发 AddrInUse）。
@@ -33542,6 +33620,28 @@ pub async fn ensure_webui(
 /// `persist_listen_pref == false` 时启动一个完全临时的进程内实例：
 /// - 不写 `webui-listen.json`（不覆盖桌面端持久化的 host/port/token）；
 /// - 不加载/回写 `certs/state.json`（不覆盖持久化的 HTTP/HTTPS 远程配置）。
+fn resolve_webui_open_host(bound_host: &str, lan_ip: Option<&str>) -> String {
+    let is_wildcard = bound_host == "0.0.0.0" || bound_host == "::" || bound_host == "[::]";
+    if is_loopback_authority(bound_host) || auth_token::is_loopback_bind_host(bound_host) {
+        "127.0.0.1".to_string()
+    } else if matches!(
+        cidr_host::HostBindSpec::parse(bound_host),
+        Ok(cidr_host::HostBindSpec::Cidrs(_))
+    ) {
+        api_config::access_hosts_for_bind(bound_host)
+            .into_iter()
+            .find(|h| !auth_token::is_loopback_bind_host(h))
+            .or_else(|| lan_ip.map(str::to_string))
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    } else if let Some(ip) = lan_ip {
+        ip.to_string()
+    } else if is_wildcard {
+        "127.0.0.1".to_string()
+    } else {
+        bound_host.to_string()
+    }
+}
+
 async fn ensure_webui_inner(
     host: &str,
     port: u16,
@@ -33657,15 +33757,7 @@ async fn ensure_webui_inner(
     //   契合 `--host 0.0.0.0` 暴露到网络的意图；用 127.0.0.1 只在本机有效、对远端
     //   设备（手机/另一台机器）打开就是连接被拒。探测不到局域网 IP 时才回退 127.0.0.1。
     // - 绑定具体非回环地址（如 Tailscale 100.x）：socket 只监听该地址，必须用它。
-    let open_host: String = if is_loopback_authority(&bound_host) {
-        "127.0.0.1".to_string()
-    } else if let Some(ip) = lan_ip.clone() {
-        ip
-    } else if is_wildcard {
-        "127.0.0.1".to_string()
-    } else {
-        bound_host.clone()
-    };
+    let open_host = resolve_webui_open_host(&bound_host, lan_ip.as_deref());
     let display_host = if open_host.contains(':') && !open_host.starts_with('[') {
         format!("[{open_host}]")
     } else {
@@ -35027,6 +35119,9 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
 
     let inherited_no_token = jeikcode_updater::take_restart_no_token() == Some(true);
     let initial_enforce_token = webui_tokens.is_some() && !inherited_no_token;
+    if let Ok(cfg) = api_config::load_config() {
+        auth_token::set_webui_token_ttl_secs(cfg.security.network.webui_token_ttl_secs);
+    }
     let daemon_boot_id = kernel_runtime::init_daemon_boot_id(&uuid::Uuid::new_v4().to_string());
     let session_bash_runtimes = kernel_runtime::shared_session_bash_runtimes().clone();
     let state = AppState {
@@ -35488,7 +35583,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/config/auto-git-sync", post(api_config::set_auto_git_sync))
         .route(
             "/api/remote-access",
-            get(api_config::get_remote_access).post(api_config::post_remote_access),
+            get(api_config::get_remote_access).post(api_config::post_remote_access_route),
         )
         .route(
             "/api/remote-access/tls/cancel",
@@ -35625,6 +35720,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(activity_tracker_middleware))
         .layer(axum::middleware::from_fn(add_noindex_header))
         .layer(axum::Extension(last_activity.clone()))
+        .layer(axum::Extension(state.webui_tokens.clone()))
         .layer(cors_layer())
         .layer(compression_layer());
     let _ = router_slot.set(app.clone());
@@ -35679,7 +35775,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let addr = format!("{host}:{port}");
     // 非 loopback 的安全警告即便在 quiet 模式也应输出（仅独立二进制可能触发，
     // 进程内 webui 恒为 127.0.0.1）。
-    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+    if !auth_token::is_loopback_bind_host(&host) {
         eprintln!(
             "Warning: binding to non-loopback address '{}'. \
             The daemon exposes sensitive endpoints (chat, file-edit, tool-execution). \
@@ -35763,56 +35859,111 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // When the requested host is IPv4 unspecified (`0.0.0.0`), also try to bind
     // `[::]:port` so dual-stack hosts accept both v4 and v6 clients (IPv4-only
     // `0.0.0.0` does not cover IPv6). Failure to bind v6 is non-fatal.
+    let allowed_cidrs = cidr_host::compile_allowlist(&host).map(Arc::new);
     let (listener, dual_stack_v6) = match prebound_listener {
         Some(l) => (l, prebound_dual_stack_v6),
         None => {
-            let primary = match bind_restart_listener(&addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("Fatal: failed to bind to {}: {}", addr, e);
+            if let Ok(cidr_host::HostBindSpec::Cidrs(cidrs)) = cidr_host::HostBindSpec::parse(&host)
+            {
+                let targets = cidr_host::HostBindSpec::Cidrs(cidrs).bind_targets();
+                if let Some(v4_ip) = targets.v4 {
+                    let v4_addr = std::net::SocketAddr::from((v4_ip, port));
+                    let primary = match bind_restart_listener(&v4_addr.to_string()).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("Fatal: failed to bind to {v4_addr} for {host}: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let secondary = if let Some(v6_ip) = targets.v6 {
+                        let v6_addr = std::net::SocketAddr::from((v6_ip, port));
+                        match api_config::bind_listener(v6_addr, true) {
+                            Ok(l) => {
+                                if !quiet {
+                                    println!("Also listening on http://[{v6_ip}]:{port} (IPv6 CIDR dual-stack)");
+                                }
+                                Some(l)
+                            }
+                            Err(e) => {
+                                if !quiet {
+                                    eprintln!(
+                                        "Note: IPv6 bind on [{v6_ip}]:{port} failed ({e}); serving IPv4 only"
+                                    );
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    (primary, secondary)
+                } else if let Some(v6_ip) = targets.v6 {
+                    let v6_addr = std::net::SocketAddr::from((v6_ip, port));
+                    let primary = match api_config::bind_listener(v6_addr, true) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("Fatal: failed to bind to {v6_addr} for {host}: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    (primary, None)
+                } else {
+                    eprintln!("Fatal: invalid CIDR host '{host}'");
                     std::process::exit(1);
                 }
-            };
-            let secondary = if host == "0.0.0.0" {
-                let v6_addr = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
-                match api_config::bind_listener(v6_addr, true) {
-                    Ok(l) => {
-                        if !quiet {
-                            println!("Also listening on http://[::]:{port} (IPv6 dual-stack)");
-                        }
-                        Some(l)
-                    }
+            } else {
+                let primary = match bind_restart_listener(&addr).await {
+                    Ok(l) => l,
                     Err(e) => {
-                        if !quiet {
-                            eprintln!(
+                        eprintln!("Fatal: failed to bind to {}: {}", addr, e);
+                        std::process::exit(1);
+                    }
+                };
+                let secondary = if host == "0.0.0.0" {
+                    let v6_addr =
+                        std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+                    match api_config::bind_listener(v6_addr, true) {
+                        Ok(l) => {
+                            if !quiet {
+                                println!("Also listening on http://[::]:{port} (IPv6 dual-stack)");
+                            }
+                            Some(l)
+                        }
+                        Err(e) => {
+                            if !quiet {
+                                eprintln!(
                                 "Note: IPv6 bind on [::]:{port} failed ({e}); serving IPv4 only"
                             );
+                            }
+                            None
                         }
-                        None
                     }
-                }
-            } else if host == "::" || host == "[::]" {
-                let v4_addr = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
-                match api_config::bind_listener(v4_addr, false) {
-                    Ok(l) => {
-                        if !quiet {
-                            println!("Also listening on http://0.0.0.0:{port} (IPv4 dual-stack)");
+                } else if host == "::" || host == "[::]" {
+                    let v4_addr =
+                        std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+                    match api_config::bind_listener(v4_addr, false) {
+                        Ok(l) => {
+                            if !quiet {
+                                println!(
+                                    "Also listening on http://0.0.0.0:{port} (IPv4 dual-stack)"
+                                );
+                            }
+                            Some(l)
                         }
-                        Some(l)
-                    }
-                    Err(e) => {
-                        if !quiet {
-                            eprintln!(
+                        Err(e) => {
+                            if !quiet {
+                                eprintln!(
                                 "Note: IPv4 bind on 0.0.0.0:{port} failed ({e}); serving IPv6 only"
                             );
+                            }
+                            None
                         }
-                        None
                     }
-                }
-            } else {
-                None
-            };
-            (primary, secondary)
+                } else {
+                    None
+                };
+                (primary, secondary)
+            }
         }
     };
 
@@ -35850,12 +36001,14 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         let app_v6 = app.clone();
         let tls_v6 = state.live_tls.clone();
         let shutdown_rx_v6 = shutdown_rx.clone();
+        let cidrs_v6 = allowed_cidrs.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = tls_server::serve_listener_with_tls(
+            if let Err(e) = tls_server::serve_listener_with_tls_and_cidrs(
                 v6_listener,
                 app_v6,
                 tls_v6,
                 Some(shutdown_rx_v6),
+                cidrs_v6,
             )
             .await
             {
@@ -35865,9 +36018,15 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     } else {
         None
     };
-    tls_server::serve_listener_with_tls(listener, app, state.live_tls.clone(), Some(shutdown_rx))
-        .await
-        .unwrap_or_else(|e| tracing::error!(?e, "tls/http serve error"));
+    tls_server::serve_listener_with_tls_and_cidrs(
+        listener,
+        app,
+        state.live_tls.clone(),
+        Some(shutdown_rx),
+        allowed_cidrs,
+    )
+    .await
+    .unwrap_or_else(|e| tracing::error!(?e, "tls/http serve error"));
 
     if let Some(handle) = v6_task {
         handle.abort();
@@ -36735,6 +36894,122 @@ mod tests {
         assert_eq!(body["service"], "jeikcode-daemon");
         assert_eq!(body["instance_id"], "chat-test-instance");
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn webui_open_host_handles_cidr_rules_without_malformed_urls() {
+        assert_eq!(resolve_webui_open_host("127.0.0.1/32", None), "127.0.0.1");
+        assert_eq!(resolve_webui_open_host("::1/128", None), "127.0.0.1");
+        assert_eq!(
+            resolve_webui_open_host("127.0.0.0/8,::1/128", Some("192.168.5.10")),
+            "127.0.0.1"
+        );
+        let cidr_open = resolve_webui_open_host("0.0.0.0/0,::/0", Some("192.168.5.10"));
+        assert!(
+            !cidr_open.contains('/'),
+            "unexpected CIDR in URL: {cidr_open}"
+        );
+        assert!(
+            !cidr_open.contains(','),
+            "unexpected comma in URL: {cidr_open}"
+        );
+        assert_eq!(
+            resolve_webui_open_host("0.0.0.0", Some("192.168.5.10")),
+            "192.168.5.10"
+        );
+        assert_eq!(resolve_webui_open_host("0.0.0.0", None), "127.0.0.1");
+        assert_eq!(resolve_webui_open_host("10.0.0.5", None), "10.0.0.5");
+    }
+
+    #[tokio::test]
+    async fn protected_ai_and_internal_routes_require_token_while_health_is_public() {
+        use axum::body::Body;
+        use axum::http::{header::AUTHORIZATION, Method, Request};
+        use tower::ServiceExt as _;
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        state.webui_tokens.replace("secret-token");
+        state
+            .enforce_token
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let public = Router::new().route("/health", get(health));
+        let ok_stub = || async { StatusCode::OK };
+        let protected = Router::new()
+            .route("/chat", post(ok_stub))
+            .route("/v1/chat/completions", post(ok_stub))
+            .route("/v1/responses", post(ok_stub))
+            .route("/v1/messages", post(ok_stub))
+            .route("/v1/models", get(ok_stub))
+            .route("/sessions", get(ok_stub))
+            .route("/api/remote-access", get(ok_stub).post(ok_stub))
+            .route("/api/config/security/network", get(ok_stub).post(ok_stub))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ));
+        let app = public.merge(protected).with_state(state);
+
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        for (method, uri) in [
+            (Method::POST, "/chat"),
+            (Method::POST, "/v1/chat/completions"),
+            (Method::POST, "/v1/responses"),
+            (Method::POST, "/v1/messages"),
+            (Method::GET, "/v1/models"),
+            (Method::GET, "/sessions"),
+            (Method::GET, "/api/remote-access"),
+            (Method::POST, "/api/remote-access"),
+            (Method::GET, "/api/config/security/network"),
+            (Method::POST, "/api/config/security/network"),
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri} must reject unauthenticated calls with 401"
+            );
+
+            let authed = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .header(AUTHORIZATION, "Bearer secret-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                authed.status(),
+                StatusCode::OK,
+                "{method} {uri} must accept valid Bearer token"
+            );
+        }
     }
 
     fn encode_query_val(s: &str) -> String {

@@ -39,15 +39,89 @@ export { canUseStreamMux, isMuxFallbackActive, type TaskLogPushFrame };
 // fetches still authenticate.
 /** Shared storage key for the webui access token (api + RemoteAccessControl). */
 export const WEBUI_TOKEN_STORAGE_KEY = 'jeikcode_webui_token';
+export const WEBUI_TOKEN_ISSUED_AT_KEY = 'jeikcode_webui_token_issued_at';
+export const WEBUI_TOKEN_TTL_SECS_KEY = 'jeikcode_webui_token_ttl_secs';
+const DEFAULT_CLIENT_WEBUI_TOKEN_TTL_SECS = 7 * 24 * 60 * 60;
+
+// 仅在「不缓存」(ttl === 0) 时保存在当前标签页内存中，刷新即清空。
+let inMemoryWebuiToken = '';
+
+function getClientWebuiTokenTtlSecs(): number {
+  try {
+    const raw = localStorage.getItem(WEBUI_TOKEN_TTL_SECS_KEY);
+    if (raw != null && raw !== '') {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+    }
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_CLIENT_WEBUI_TOKEN_TTL_SECS;
+}
+
+function clearPersistedWebuiToken() {
+  try {
+    sessionStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
+  } catch {
+    /* ignore */
+  }
+  try {
+    localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function setClientWebuiTokenTtlSecs(secs: number): void {
+  const normalized = Number.isFinite(secs) ? Math.max(0, Math.round(secs)) : DEFAULT_CLIENT_WEBUI_TOKEN_TTL_SECS;
+  const active =
+    inMemoryWebuiToken ||
+    (() => {
+      try {
+        return localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) || sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) || '';
+      } catch {
+        return '';
+      }
+    })();
+  try {
+    localStorage.setItem(WEBUI_TOKEN_TTL_SECS_KEY, String(normalized));
+  } catch {
+    /* ignore */
+  }
+  if (normalized === 0) {
+    // 切换为「不缓存」时保留当前标签页内存凭据，避免操作中途被踢出；刷新后等同无痕重输。
+    if (active) inMemoryWebuiToken = active;
+    clearPersistedWebuiToken();
+  } else if (active) {
+    persistWebuiToken(active);
+  }
+}
+
+export function adoptActiveWebuiToken(token: string): void {
+  const clean = token.trim();
+  if (!clean) return;
+  persistWebuiToken(clean);
+  clearAuthExpired();
+}
 
 function persistWebuiToken(value: string) {
+  inMemoryWebuiToken = value;
+  if (getClientWebuiTokenTtlSecs() === 0) {
+    clearPersistedWebuiToken();
+    return;
+  }
+  const issuedAt = String(Date.now());
   try {
     sessionStorage.setItem(WEBUI_TOKEN_STORAGE_KEY, value);
+    sessionStorage.setItem(WEBUI_TOKEN_ISSUED_AT_KEY, issuedAt);
   } catch {
     /* private mode / quota */
   }
   try {
     localStorage.setItem(WEBUI_TOKEN_STORAGE_KEY, value);
+    localStorage.setItem(WEBUI_TOKEN_ISSUED_AT_KEY, issuedAt);
   } catch {
     /* private mode / quota */
   }
@@ -59,17 +133,46 @@ function persistWebuiToken(value: string) {
  * sessionStorage，旧标签页会永远回放刷新前就该淘汰的旧 token（刷新也无效）。
  */
 function storedWebuiToken(): string {
+  const ttlSecs = getClientWebuiTokenTtlSecs();
+  if (ttlSecs === 0) {
+    return inMemoryWebuiToken;
+  }
+  let token = '';
+  let issuedRaw = '';
   try {
-    const shared = localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY);
-    if (shared) return shared;
+    token = localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '';
+    issuedRaw = localStorage.getItem(WEBUI_TOKEN_ISSUED_AT_KEY) ?? '';
   } catch {
     /* ignore */
   }
-  try {
-    return sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '';
-  } catch {
-    return '';
+  if (!token) {
+    try {
+      token = sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '';
+      issuedRaw = sessionStorage.getItem(WEBUI_TOKEN_ISSUED_AT_KEY) ?? '';
+    } catch {
+      /* ignore */
+    }
   }
+  if (!token) return inMemoryWebuiToken;
+  const issuedAt = Number(issuedRaw);
+  if (Number.isFinite(issuedAt) && issuedAt > 0) {
+    if (Date.now() - issuedAt >= ttlSecs * 1000) {
+      // 超过保留周期：清空本地凭据，等效无痕重新打开要求重输 Token。
+      inMemoryWebuiToken = '';
+      clearPersistedWebuiToken();
+      return '';
+    }
+  } else {
+    // 兼容旧版本已保存但尚未记录签发时间的缓存：从本次读取开始计时。
+    const now = String(Date.now());
+    try {
+      localStorage.setItem(WEBUI_TOKEN_ISSUED_AT_KEY, now);
+    } catch {
+      /* ignore */
+    }
+  }
+  inMemoryWebuiToken = token;
+  return token;
 }
 
 function tokenFromUrl(): string {
@@ -140,9 +243,13 @@ function setTokenInAddressBar(token: string) {
 function forgetWebuiToken(value: string) {
   const token = value.trim();
   if (!token) return;
+  if (inMemoryWebuiToken === token) {
+    inMemoryWebuiToken = '';
+  }
   try {
     if (sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) === token) {
       sessionStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
     }
   } catch {
     /* ignore */
@@ -150,6 +257,7 @@ function forgetWebuiToken(value: string) {
   try {
     if (localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) === token) {
       localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
+      localStorage.removeItem(WEBUI_TOKEN_ISSUED_AT_KEY);
     }
   } catch {
     /* ignore */
@@ -251,8 +359,8 @@ function confirmWebuiToken(value: string) {
   const token = value.trim();
   if (!token) return;
   persistWebuiToken(token);
-  // 存储不可用（桌面 WebView / 隐私模式）时保留地址栏 token，否则后续请求会 401。
-  if (storedWebuiToken() === token) stripTokenFromAddressBar();
+  // 「不缓存」模式已在内存持有凭据，同样剥离 URL 上的 ?token=，刷新即清空。
+  if (storedWebuiToken() === token || inMemoryWebuiToken === token) stripTokenFromAddressBar();
   clearAuthExpired();
 }
 
@@ -273,16 +381,7 @@ function tokenCandidates(rejected: string): string[] {
     out.push(token);
   };
   push(tokenFromUrl());
-  try {
-    push(localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '');
-  } catch {
-    /* ignore */
-  }
-  try {
-    push(sessionStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) ?? '');
-  } catch {
-    /* ignore */
-  }
+  push(storedWebuiToken());
   push(tokenFromDocumentCookie());
   return out;
 }
@@ -393,18 +492,9 @@ export async function applyWebuiToken(raw: string): Promise<void> {
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
   // 清掉所有被拒绝的旧值，再写入已验证的新 token（两端存储都覆盖）。
-  try {
-    sessionStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
-  } catch {
-    /* ignore */
-  }
-  try {
-    localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY);
-  } catch {
-    /* ignore */
-  }
+  clearPersistedWebuiToken();
   persistWebuiToken(token);
-  if (storedWebuiToken() === token) {
+  if (storedWebuiToken() === token || inMemoryWebuiToken === token) {
     stripTokenFromAddressBar();
   } else {
     // 存储被禁用（隐私模式 / 受限 WebView）：把已验证的 token 留在地址栏，
@@ -2842,6 +2932,14 @@ export interface RemoteAccessStatus {
   next_port?: number | null;
   /** Saved host that differs from the socket listening now. */
   next_host?: string | null;
+  /** Detected local unicast IPv4 CIDR entries (excluding broadcast). */
+  detected_ipv4?: string[] | null;
+  /** Detected local unicast IPv6 CIDR entries (`/64` subnet and `/128` host). */
+  detected_ipv6?: string[] | null;
+  /** Number of chat sessions currently executing a turn. */
+  active_session_count?: number;
+  /** True when an idle-triggered restart is queued and waiting for tasks to finish. */
+  pending_restart?: boolean;
   /** `desktop` | `systemd` | `procd` | `launchd` | `windows-logon` | `foreground` */
   launch_mode?: string;
   /** Temporary WebUI window (TUI `/webui`): settings are preview-only and cannot be saved. */
@@ -2883,6 +2981,10 @@ export async function postRemoteAccess(
     apply_launch?: boolean;
     /** Immediately restart the daemon process to apply new host/port. */
     restart?: boolean;
+    /** Queue a restart once active chat tasks drop to zero. */
+    restart_when_idle?: boolean;
+    /** Cancel any queued idle restart. */
+    cancel_pending_restart?: boolean;
   },
   signal?: AbortSignal,
 ): Promise<RemoteAccessStatus> {
@@ -3150,6 +3252,8 @@ export interface NetworkPolicyConfig {
 export interface NetworkSecurityConfig {
   web_fetch: NetworkPolicyConfig;
   upstream_models: NetworkPolicyConfig;
+  /** WebUI 浏览器登录态 / Token 缓存有效期（秒；0 表示不缓存，默认 604800 = 7 天）。 */
+  webui_token_ttl_secs?: number;
 }
 
 export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
@@ -3157,7 +3261,11 @@ export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
   if (!resp.ok) {
     throw new Error(`failed to load network security policy: ${resp.status}`);
   }
-  return resp.json();
+  const data: NetworkSecurityConfig = await resp.json();
+  if (typeof data.webui_token_ttl_secs === 'number') {
+    setClientWebuiTokenTtlSecs(data.webui_token_ttl_secs);
+  }
+  return data;
 }
 
 export async function postNetworkSecurity(
@@ -3173,7 +3281,11 @@ export async function postNetworkSecurity(
     throw new Error(text || `failed to save network security policy: ${resp.status}`);
   }
   invalidateConfigCache();
-  return resp.json();
+  const data: NetworkSecurityConfig = await resp.json();
+  if (typeof data.webui_token_ttl_secs === 'number') {
+    setClientWebuiTokenTtlSecs(data.webui_token_ttl_secs);
+  }
+  return data;
 }
 
 // --- Extended System Config Modules (Processes/Tools, Network, Notifications/Logs, General) ---
