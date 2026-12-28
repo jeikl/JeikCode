@@ -267,7 +267,7 @@ impl Tool for BashTool {
                     "type": "string",
                     "enum": ["one_shot", "service", "handoff", "pty"],
                     "default": "one_shot",
-                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': suitable for long-lived processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input, suitable for interactive programs, interactive scripts, and prompting users for keys/secrets; can be automated by you via CLI or receive input directly from the user."
+                    "description": "Lifetime and interaction intent. 'one_shot' (default): normal command, runs in the foreground; long-running commands are automatically moved to the background and periodically send progress/completion notifications. 'service': suitable for long-lived processes (dev/mock servers, watchers, workers, daemons); non-interactive resident background, not for builds, log streams, or interactive terminals. 'handoff': ONLY when a non-PTY program cannot be completed automatically through CLI/silent flags and requires user manual interaction/authorization (e.g. a GUI installer wizard, UAC prompt, or device confirmation that can only be operated manually by the user). 'pty': persistent PTY terminal that accepts input. When either interactive or non-interactive execution works, prefer direct non-interactive CLI commands (e.g. one-shot SSH commands or scripts); use 'pty' ONLY when non-interactive execution is not viable (e.g. interactive programs, interactive scripts, or prompting users for keys/secrets). Can be automated by you via CLI or receive input directly from the user."
                 },
                 "summary": {
                     "type": "string",
@@ -2052,6 +2052,11 @@ async fn launch_pty_background(
     result
 }
 
+fn pty_update_cooldown_ms(burst_step: usize) -> u64 {
+    const PTY_UPDATE_COOLDOWN_LADDER_MS: [u64; 5] = [0, 1500, 5000, 15000, 30000];
+    PTY_UPDATE_COOLDOWN_LADDER_MS[burst_step.min(PTY_UPDATE_COOLDOWN_LADDER_MS.len() - 1)]
+}
+
 fn spawn_pty_monitor(
     session: Arc<crate::tools::bash_pty::PtySession>,
     live: Arc<LiveBash>,
@@ -2063,8 +2068,12 @@ fn spawn_pty_monitor(
         let mut seen_input_seq = session.input_seq();
         let mut pending_update_since: Option<Instant> = None;
         let mut update_output_changed_at = Instant::now();
+        let mut output_burst_step: usize = 0;
+        let mut next_allowed_update_at: Option<Instant> = None;
+        let mut closed_without_exit_since: Option<Instant> = None;
         const PTY_UPDATE_QUIET_MS: u64 = 350;
         const PTY_UPDATE_MAX_WAIT_MS: u64 = 1600;
+        const PTY_EOF_EXIT_GRACE_MS: u64 = 2000;
         loop {
             if live.kill.is_cancelled() {
                 session.kill();
@@ -2085,6 +2094,8 @@ fn spawn_pty_monitor(
             if !session.pulse_baseline_ready() {
                 seen_input_seq = session.input_seq();
                 pending_update_since = None;
+                output_burst_step = 0;
+                next_allowed_update_at = None;
             } else {
                 let is_handoff = live
                     .background_kind()
@@ -2093,24 +2104,24 @@ fn spawn_pty_monitor(
                 let new_events = session.input_events_since(seen_input_seq);
                 let current_seq = session.input_seq();
                 let mut arm_update = false;
-                let mut had_real_activity = output_changed;
                 if current_seq > seen_input_seq {
-                    if !new_events.is_empty() {
-                        had_real_activity = true;
-                    }
                     // 用户接管期默认连续输入，不在单次输入后自动交还或打扰 Agent；
-                    // 仅在用户主动交还（`Ctrl+Enter` / 按钮 / `F2`）或进程退出时统一上报。
-                    if !user_owned {
-                        arm_update = !new_events.is_empty();
+                    // Agent 新输入仅重置输出节流冷却以保持交互响应，不单独触发空更新卡，
+                    // 也不在无新输出时重置 ProgressPulse 退避。
+                    if !user_owned && !new_events.is_empty() {
+                        output_burst_step = 0;
+                        next_allowed_update_at = None;
                     }
                     seen_input_seq = current_seq;
                 }
                 if user_owned {
                     pending_update_since = None;
+                    output_burst_step = 0;
+                    next_allowed_update_at = None;
                 } else if output_changed {
                     arm_update = true;
                 }
-                if had_real_activity {
+                if output_changed {
                     if let Some(coord) = runtime.coordinator() {
                         coord.note_pty_activity(&live.task_id);
                     }
@@ -2123,41 +2134,62 @@ fn spawn_pty_monitor(
                     if output_changed {
                         update_output_changed_at = Instant::now();
                     }
+                    let now = Instant::now();
+                    let cooldown_ready = next_allowed_update_at.map_or(true, |t| now >= t);
                     let quiet = update_output_changed_at.elapsed()
                         >= Duration::from_millis(PTY_UPDATE_QUIET_MS);
                     let max_wait =
                         pending_since.elapsed() >= Duration::from_millis(PTY_UPDATE_MAX_WAIT_MS);
-                    if quiet || max_wait {
-                        let task_kind = live.background_kind().unwrap_or(TaskKind::DetachedService);
-                        let elapsed = live.started_at.elapsed().as_secs();
-                        let log_path = live.log_path();
-                        if let Some((progress_summary, summary_text, _)) = runtime
-                            .sample_pty_progress_summary(
+                    if cooldown_ready && (quiet || max_wait) {
+                        let still_running = matches!(
+                            session.exit_state(),
+                            crate::tools::bash_pty::PtyExitState::Running
+                        ) && !session.is_closed();
+                        if still_running
+                            && runtime.has_unreported_pty_output(
                                 &live.task_id,
-                                task_kind,
-                                elapsed,
-                                live.pid,
-                                log_path.as_deref(),
-                                None,
+                                session.output_end_offset(),
                             )
                         {
-                            if let Some(coord) = runtime.coordinator() {
-                                let event = jeikcode_kernel::task_coordinator::InterruptEvent {
-                                    task_id: live.task_id.clone(),
-                                    kind: task_kind,
-                                    pty: true,
-                                    input_owner: Some("agent".to_string()),
-                                    event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
-                                    command: live.command.clone(),
-                                    exit_code: None,
-                                    duration_secs: elapsed,
-                                    log_path,
-                                    summary_text,
-                                    error_snippet: None,
-                                    progress_summary: Some(progress_summary),
-                                    is_terminal: false,
+                            let task_kind =
+                                live.background_kind().unwrap_or(TaskKind::DetachedService);
+                            let elapsed = live.started_at.elapsed().as_secs();
+                            let log_path = live.log_path();
+                            if let Some((progress_summary, summary_text, _)) = runtime
+                                .sample_pty_progress_summary(
+                                    &live.task_id,
+                                    task_kind,
+                                    elapsed,
+                                    live.pid,
+                                    log_path.as_deref(),
+                                    None,
+                                )
+                            {
+                                if let Some(coord) = runtime.coordinator() {
+                                    let event = jeikcode_kernel::task_coordinator::InterruptEvent {
+                                        task_id: live.task_id.clone(),
+                                        kind: task_kind,
+                                        pty: true,
+                                        input_owner: Some("agent".to_string()),
+                                        event_kind: jeikcode_kernel::task_coordinator::SystemEventKind::TaskUpdate,
+                                        command: live.command.clone(),
+                                        exit_code: None,
+                                        duration_secs: elapsed,
+                                        log_path,
+                                        summary_text,
+                                        error_snippet: None,
+                                        progress_summary: Some(progress_summary),
+                                        is_terminal: false,
+                                    };
+                                    coord.push_task_update(vec![event]).await;
+                                }
+                                let cooldown_ms = pty_update_cooldown_ms(output_burst_step);
+                                output_burst_step = output_burst_step.saturating_add(1).min(4);
+                                next_allowed_update_at = if cooldown_ms > 0 {
+                                    Some(Instant::now() + Duration::from_millis(cooldown_ms))
+                                } else {
+                                    None
                                 };
-                                coord.push_task_update(vec![event]).await;
                             }
                         }
                         pending_update_since = None;
@@ -2169,6 +2201,15 @@ fn spawn_pty_monitor(
                 crate::tools::bash_pty::PtyExitState::Exited { .. }
             ) {
                 break;
+            }
+            // reader 已 EOF 但 child.wait() 仍未返回时给予短暂宽限获取真实 exit_code，超时后收尾避免永久 running。
+            if session.is_closed() {
+                let since = closed_without_exit_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(PTY_EOF_EXIT_GRACE_MS) {
+                    break;
+                }
+            } else {
+                closed_without_exit_since = None;
             }
             // 有新 PTY 输出时毫秒级唤醒并刷盘推送；保留 80ms 超时以驱动安静期定时状态。
             session.wait_for_update(cursor, 80).await;
@@ -8187,6 +8228,30 @@ mod tests {
         );
         let _ = crate::tools::bash_pty::lookup(&task_id).map(|s| s.kill());
         crate::tools::bash_pty::remove(&task_id);
+    }
+
+    #[test]
+    fn pty_schema_prefers_noninteractive_and_cooldown_backs_off() {
+        use crate::tools::bash_runtime::BashRuntimeState;
+        let tool = BashTool::with_runtime_state(Arc::new(BashRuntimeState::new()));
+        let schema = tool.parameters_schema();
+        let desc = schema["properties"]["run_mode"]["description"]
+            .as_str()
+            .expect("run_mode description");
+        assert!(
+            desc.contains("prefer direct non-interactive CLI commands"),
+            "missing non-interactive guidance: {desc}"
+        );
+        assert!(
+            desc.contains("ONLY when non-interactive execution is not viable"),
+            "missing PTY restriction: {desc}"
+        );
+        assert_eq!(pty_update_cooldown_ms(0), 0);
+        assert_eq!(pty_update_cooldown_ms(1), 1500);
+        assert_eq!(pty_update_cooldown_ms(2), 5000);
+        assert_eq!(pty_update_cooldown_ms(3), 15000);
+        assert_eq!(pty_update_cooldown_ms(4), 30000);
+        assert_eq!(pty_update_cooldown_ms(99), 30000);
     }
 
     #[cfg(target_os = "windows")]
