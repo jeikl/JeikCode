@@ -48,6 +48,8 @@ PATCH 部分更新 = patch, partial_update
 ## 前端通信与缓存
 异步请求, AJAX = ajax, xhr, xmlhttprequest, fetch
 axios 请求 = axios, http_client, request_util
+Vite 代理, 开发代理, 代理配置 = vite, proxy, dev_server, rewrite, target
+前端组件, 页面组件 = vue, tsx, jsx, component, page, view, list
 缓存, 缓存策略 = cache, caching, cache_control, etag, max_age
 强制缓存, 协商缓存 = cache_control, etag, last_modified, if_none_match
 Cookie 管理 = cookie, set_cookie, cookie_jar, session_cookie

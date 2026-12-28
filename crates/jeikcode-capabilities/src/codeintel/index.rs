@@ -515,6 +515,65 @@ fn parse_file(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<RawCall
         })
         .collect();
 
+    // `vite.config.ts` / `next.config.mjs` 等 `export default defineConfig({...})`
+    // 配置文件没有常规声明节点；兜底生成模块节点，让注释、字符串与代理等配置词可被检索。
+    if nodes.is_empty() {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_js_ts_config = matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+            && (fname.contains(".config.") || fname == "config.ts" || fname == "config.js");
+        if is_js_ts_config && !source.trim().is_empty() {
+            let line_count = source.lines().count().max(1);
+            let stem = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config");
+            nodes.push(SymbolNode {
+                id: CodeGraph::make_id(path, stem, 1),
+                name: Arc::from(stem),
+                kind: SymbolKind::ConfigProperty,
+                visibility: Visibility::Public,
+                file: Arc::from(path),
+                start_line: 1,
+                end_line: line_count,
+                docstring: Some(
+                    source
+                        .lines()
+                        .take(20)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .into(),
+                ),
+                ..Default::default()
+            });
+            for (idx, line) in source.lines().enumerate() {
+                let trimmed = line.trim();
+                if let Some(colon) = trimmed.find(':') {
+                    let key = trimmed[..colon].trim().trim_matches('"').trim_matches('\'');
+                    if matches!(
+                        key,
+                        "server" | "proxy" | "build" | "resolve" | "alias" | "plugins" | "define"
+                    ) {
+                        nodes.push(SymbolNode {
+                            id: CodeGraph::make_id(path, key, idx + 1),
+                            name: Arc::from(key),
+                            kind: SymbolKind::ConfigProperty,
+                            visibility: Visibility::Public,
+                            file: Arc::from(path),
+                            start_line: idx + 1,
+                            end_line: (idx + 6).min(line_count),
+                            signature: Some(trimmed.chars().take(120).collect::<String>().into()),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // Extract comment blocks and bind to symbol nodes by physical line proximity with source inspection
     let comment_blocks = super::comment_index::extract_comment_blocks(source);
     super::comment_index::bind_comments_to_symbols_with_source(&mut nodes, &comment_blocks, source);

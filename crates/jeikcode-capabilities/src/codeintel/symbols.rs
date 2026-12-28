@@ -129,6 +129,8 @@ pub(crate) fn extract_symbols_from_tree(
         let mut cursor = QueryCursor::new();
         let mut symbols = Vec::new();
         let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        let mut seen_name_line: std::collections::HashSet<(String, usize)> =
+            std::collections::HashSet::new();
 
         let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
         loop {
@@ -156,7 +158,10 @@ pub(crate) fn extract_symbols_from_tree(
                 }
             }
             if let (Some(name), true) = (name, has_def) {
-                if seen.insert((ds, de)) {
+                let is_jsx = kind.starts_with("jsx_");
+                // TS/JS/TSX 同时匹配 bare 声明与 `export_statement`，按 `(name, line)` 去重避免双节点。
+                let name_line_ok = is_jsx || seen_name_line.insert((name.clone(), dsr));
+                if seen.insert((ds, de)) && name_line_ok {
                     symbols.push(Symbol {
                         name,
                         kind: kind.to_string(),

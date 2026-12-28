@@ -8174,9 +8174,11 @@ mod tests {
         assert!(pty_pulse.1.contains("Input Since Last Check: no new input"));
         assert!(pty_pulse.1.contains("Output Since Last Check"));
         assert!(!pty_pulse.1.contains("Command:"));
-        let combined = crate::tools::bash_pty::lookup(&task_id)
-            .map(|session| session.output_since(None, 65_536).data)
-            .unwrap_or_default();
+        let mut pty_cursor = 0u64;
+        let combined = poll_pty_session_output(&task_id, &mut pty_cursor, 80, |s| {
+            s.contains("pty-integration-ok")
+        })
+        .await;
         assert!(
             combined.contains("pty-integration-ok") || res.content.contains("pty-integration-ok"),
             "pty output not observable: initial={:?} session={:?}",
@@ -8372,7 +8374,7 @@ mod tests {
         let ctl = TaskCtlTool::with_runtime_state(Arc::clone(&runtime));
         let mut cursor = 0u64;
         let seen =
-            poll_pty_session_output(&task_id, &mut cursor, 20, |s| s.contains("Name:")).await;
+            poll_pty_session_output(&task_id, &mut cursor, 80, |s| s.contains("Name:")).await;
         assert!(seen.contains("PTY simulation ready"), "seen={seen:?}");
         assert!(seen.contains("tty=yes"), "PTY must be a real TTY: {seen:?}");
         assert!(seen.contains("Name:"), "seen={seen:?}");

@@ -88,7 +88,7 @@ struct QueryCacheKey {
     candidates_enabled: bool,
 }
 
-const QUERY_CACHE_SCHEMA: u16 = 3;
+const QUERY_CACHE_SCHEMA: u16 = 4;
 
 /// Process-wide query-result cache, keyed by [`QueryCacheKey`]. Stores the
 /// **body only** — never the Index Status line. That line is rewritten on
@@ -879,7 +879,7 @@ impl CodeExploreTool {
                         &stats,
                         &query_tokens,
                         scope_path.as_deref(),
-                        64,
+                        128,
                         candidate_ids.as_ref(),
                     )
                     .into_iter()
@@ -1883,10 +1883,10 @@ fn score_workspace_symbols_multi(
                         0.0
                     };
 
-                    // RRF-style BM25 fusion
+                    // RRF-style BM25 fusion (stronger than path priors so lexical hits lead)
                     let bm25_bonus = if bm25_max > 0.0 {
                         let norm = bm25_scores.get(&node.id).copied().unwrap_or(0.0) / bm25_max;
-                        norm * 25.0
+                        norm * 35.0
                     } else {
                         0.0
                     };
@@ -1962,10 +1962,8 @@ fn score_workspace_symbols_multi(
         syms.sort_by(|a, b| b.total_score.partial_cmp(&a.total_score).unwrap());
         let top_score = syms.first().map(|s| s.total_score).unwrap_or(0.0);
         let path_str = file.to_string_lossy().to_ascii_lowercase();
-        let is_test = path_str.contains("test")
-            || path_str.contains("mock")
-            || path_str.contains("spec")
-            || path_str.contains("fixture");
+        let is_test = is_test_path(&file);
+        let has_exact_symbol_hit = syms.iter().any(|s| s.name_score >= 70.0);
         let is_generated = path_str.contains(".g.")
             || path_str.contains(".generated.")
             || path_str.contains(".min.")
@@ -1989,18 +1987,21 @@ fn score_workspace_symbols_multi(
             || path_str.contains("/lib/")
             || path_str.contains(r"\lib\");
 
+        // 使用受限乘性微调，避免固定 +35/-30 魔法分反压 BM25 与精确符号命中。
         let adjusted_score = if is_generated {
             (top_score * 0.10).max(1.0)
         } else if is_test {
-            // Heavily penalize test code so production files always rank first
-            (top_score * 0.20 - 30.0).max(1.0)
+            if has_exact_symbol_hit {
+                (top_score * 0.85).max(1.0)
+            } else {
+                (top_score * 0.25).max(1.0)
+            }
         } else if is_peripheral {
-            // Heavily penalize peripheral maintenance scripts and helper scripts
-            (top_score * 0.30 - 15.0).max(1.0)
+            (top_score * 0.40).max(1.0)
         } else if is_core_src {
-            top_score + 35.0 // Core production source boost!
+            top_score + (top_score * 0.12).min(12.0)
         } else {
-            top_score + 15.0
+            top_score + (top_score * 0.04).min(5.0)
         };
 
         candidates.push(FileCandidate {
@@ -2040,8 +2041,8 @@ fn score_workspace_symbols_multi(
             || file_name_lower.contains("calculator")
             || file_name_lower.contains("handler");
 
-        if is_strategy_or_sql_class && cand.top_score >= 25.0 {
-            cand.top_score += 20.0; // Algorithmic strategy class boost!
+        if is_strategy_or_sql_class && cand.top_score >= 30.0 {
+            cand.top_score += (cand.top_score * 0.10).min(10.0);
         }
 
         if let Some(parent) = cand.file.parent() {
@@ -2054,12 +2055,69 @@ fn score_workspace_symbols_multi(
                         s.name_score >= 40.0 || s.inline_score >= 25.0 || s.doc_score >= 25.0
                     });
                     if own_anchor {
-                        let boost_factor = if count >= 2 { 1.50 } else { 1.25 };
+                        let boost_factor = if count >= 2 { 1.30 } else { 1.15 };
                         if cand.top_score < top {
-                            cand.top_score = (cand.top_score * boost_factor).min(top * 0.98);
+                            cand.top_score = (cand.top_score * boost_factor).min(top * 0.96);
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 跨目录 1-hop 调用图邻居温和加成（仅作用于已有候选，受 Top 3 高置信种子门控）。
+    candidates.sort_by(|a, b| {
+        b.top_score
+            .partial_cmp(&a.top_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut neighbor_files: HashSet<PathBuf> = HashSet::new();
+    for seed in candidates.iter().take(3) {
+        if seed.top_score < 45.0 {
+            break;
+        }
+        let mut added_for_seed = 0usize;
+        for sym in seed.symbols.iter().take(4) {
+            if let Some(edges) = graph.callees(sym.node.id) {
+                for e in edges.iter().take(16) {
+                    if let Some(target) = graph.node(e.to) {
+                        if target.file.as_ref() != seed.file.as_path()
+                            && neighbor_files.insert(target.file.to_path_buf())
+                        {
+                            added_for_seed += 1;
+                            if added_for_seed >= 16 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if added_for_seed >= 16 {
+                break;
+            }
+            if let Some(edges) = graph.callers(sym.node.id) {
+                for e in edges.iter().take(16) {
+                    if let Some(caller) = graph.node(e.to) {
+                        if caller.file.as_ref() != seed.file.as_path()
+                            && neighbor_files.insert(caller.file.to_path_buf())
+                        {
+                            added_for_seed += 1;
+                            if added_for_seed >= 16 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if added_for_seed >= 16 {
+                break;
+            }
+        }
+    }
+    if !neighbor_files.is_empty() {
+        for cand in candidates.iter_mut().skip(1) {
+            if neighbor_files.contains(&cand.file) {
+                cand.top_score += (cand.top_score * 0.15).min(15.0);
             }
         }
     }
@@ -2070,7 +2128,83 @@ fn score_workspace_symbols_multi(
             .partial_cmp(&a.top_score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+
+    // 精确符号查询若已有精确定义命中，裁掉 `< top_score * 0.40` 的拆词弱噪音（保留 1-hop 邻居）。
+    if is_exact_code_query && !candidates.is_empty() {
+        let query_trimmed = tokens.raw_query.trim();
+        let has_exact_file = candidates.iter().any(|c| {
+            c.symbols
+                .iter()
+                .any(|s| s.node.name.eq_ignore_ascii_case(query_trimmed))
+        });
+        if has_exact_file {
+            let floor = candidates[0].top_score * 0.40;
+            candidates.retain(|c| {
+                c.top_score >= floor
+                    || neighbor_files.contains(&c.file)
+                    || c.symbols
+                        .iter()
+                        .any(|s| s.node.name.eq_ignore_ascii_case(query_trimmed))
+            });
+        }
+    }
     candidates
+}
+
+/// 严格按路径段/文件名模式判定测试文件，避免 `testfull` / `inspect` / `contest` 被裸子串误杀。
+fn is_test_path(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    let mut parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let file_name = parts.pop().unwrap_or("");
+    for dir in parts {
+        if matches!(
+            dir,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "__mocks__"
+                | "spec"
+                | "specs"
+                | "fixture"
+                | "fixtures"
+                | "testing"
+                | "testdata"
+                | "mock"
+                | "mocks"
+        ) {
+            return true;
+        }
+    }
+    if file_name.starts_with("test_")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.contains(".mock.")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.py")
+        || file_name.ends_with("_test.js")
+        || file_name.ends_with("_test.ts")
+        || file_name.ends_with("_test.tsx")
+        || file_name.ends_with("_spec.rb")
+        || file_name.ends_with("_spec.js")
+        || file_name.ends_with("_spec.ts")
+    {
+        return true;
+    }
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
+    (stem.ends_with("test") || stem.ends_with("tests") || stem.ends_with("spec"))
+        && file_name.contains('.')
+        && stem.len() > 4
+        && matches!(
+            file_name.rsplit('.').next().unwrap_or(""),
+            "java" | "kt" | "cs" | "scala" | "groovy" | "ts" | "tsx" | "js" | "jsx" | "py" | "rb"
+        )
 }
 
 /// Trace flow spine bidirectionally from the scored seed symbols.
@@ -3304,9 +3438,11 @@ fn render_explore_output(
             .first()
             .map(|s| classify_layer(&fc.file, s).label())
             .unwrap_or("CORE");
+        let mut seen_syms: HashSet<(&str, usize)> = HashSet::new();
         let sym_summary: Vec<String> = fc
             .symbols
             .iter()
+            .filter(|s| seen_syms.insert((s.node.name.as_ref(), s.node.start_line)))
             .take(4)
             .map(|s| {
                 format!(
@@ -3348,6 +3484,7 @@ fn render_explore_output(
         .collect();
 
     out.push("### EVIDENCE (budgeted, layer-diverse)".to_string());
+    let mut printed_capsules: HashSet<&Path> = HashSet::new();
     for e in &evidence {
         if evidence_chars >= EVIDENCE_BUDGET_CHARS {
             let rel = rel_disp(&e.fc.file, root);
@@ -3364,13 +3501,15 @@ fn render_explore_output(
             e.sym.node.name,
             e.sym.node.start_line
         ));
-        let capsule = graph.file_capsule(&e.fc.file);
-        if !capsule.is_empty() {
-            out.push("> 📋 **File Capability Capsule**:".to_string());
-            for cap_line in capsule.iter().take(3) {
-                out.push(format!("> - {cap_line}"));
+        if printed_capsules.insert(e.fc.file.as_path()) {
+            let capsule = graph.file_capsule(&e.fc.file);
+            if !capsule.is_empty() {
+                out.push("> 📋 **File Capability Capsule**:".to_string());
+                for cap_line in capsule.iter().take(3) {
+                    out.push(format!("> - {cap_line}"));
+                }
+                out.push("".to_string());
             }
-            out.push("".to_string());
         }
         if let Some(content) = evidence_text.get(&e.fc.file) {
             let lines: Vec<&str> = content.lines().collect();
@@ -3423,9 +3562,11 @@ fn render_explore_output(
                 .first()
                 .map(|s| classify_layer(&c.file, s).label())
                 .unwrap_or("CORE");
+            let mut seen_syms: HashSet<(&str, usize)> = HashSet::new();
             let sym_summary: Vec<String> = c
                 .symbols
                 .iter()
+                .filter(|s| seen_syms.insert((s.node.name.as_ref(), s.node.start_line)))
                 .take(3)
                 .map(|s| format!("{}:L{}", s.node.name, s.node.start_line))
                 .collect();
@@ -5759,6 +5900,129 @@ mod tests {
             result.content.contains("offline_secure_function"),
             "result must contain local symbol:\n{}",
             result.content
+        );
+    }
+
+    #[test]
+    fn is_test_path_avoids_substring_false_positives() {
+        assert!(!is_test_path(Path::new(
+            "testfull/backend/src/main/java/com/jeikcode/testfull/TestfullApplication.java"
+        )));
+        assert!(!is_test_path(Path::new("crates/foo/src/inspect.rs")));
+        assert!(!is_test_path(Path::new("src/contest/mod.rs")));
+        assert!(is_test_path(Path::new(
+            "src/test/java/com/example/UserServiceTest.java"
+        )));
+        assert!(is_test_path(Path::new("crates/foo/tests/integration.rs")));
+        assert!(is_test_path(Path::new("crates/foo/src/bar_test.rs")));
+        assert!(is_test_path(Path::new("webui/src/lib/perf.test.ts")));
+        assert!(is_test_path(Path::new("webui/src/__mocks__/api.ts")));
+    }
+
+    #[test]
+    fn exact_code_query_ranks_definition_first_and_prunes_subword_noise() {
+        let mut graph = CodeGraph::new();
+        let target_file = Path::new(
+            "testfull/backend/src/main/java/com/jeikcode/testfull/TestfullApplication.java",
+        );
+        graph.add_symbol(SymbolNode {
+            id: 1,
+            name: Arc::from("TestfullApplication"),
+            kind: SymbolKind::Class,
+            visibility: super::super::graph::Visibility::Public,
+            file: Arc::from(target_file),
+            start_line: 7,
+            end_line: 13,
+            signature: Some("public class TestfullApplication".into()),
+            ..Default::default()
+        });
+        graph.add_symbol(SymbolNode {
+            id: 2,
+            name: Arc::from("2. Manual Desktop Application Installation"),
+            kind: SymbolKind::Module,
+            visibility: super::super::graph::Visibility::Public,
+            file: Arc::from(Path::new("README.md")),
+            start_line: 66,
+            end_line: 70,
+            docstring: Some("Desktop Application Installation".into()),
+            ..Default::default()
+        });
+        graph.add_symbol(SymbolNode {
+            id: 3,
+            name: Arc::from("build_update_check_http_response"),
+            kind: SymbolKind::Function,
+            visibility: super::super::graph::Visibility::Public,
+            file: Arc::from(Path::new("crates/jeikcode-daemon/src/api_update.rs")),
+            start_line: 521,
+            end_line: 560,
+            docstring: Some("application update response".into()),
+            ..Default::default()
+        });
+
+        let dt = super::super::bilingual_nlp::DynamicThesaurus::default();
+        let tokens = super::super::bilingual_nlp::parse_bilingual_query_with_thesaurus(
+            "TestfullApplication",
+            &dt,
+        );
+        let parsed_query =
+            super::super::bilingual_nlp::parse_field_qualified_query("TestfullApplication");
+        let candidates = score_workspace_symbols(
+            &graph,
+            &tokens,
+            &parsed_query,
+            &HashSet::new(),
+            None,
+            &HashMap::new(),
+            &[],
+            None,
+        );
+        assert_eq!(
+            candidates.len(),
+            1,
+            "weak subword noise must be pruned: {:?}",
+            candidates
+                .iter()
+                .map(|c| (&c.file, c.top_score))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(candidates[0].file.as_path(), target_file);
+        assert!(
+            candidates[0].top_score > 100.0,
+            "exact hit must not be crushed to 1.0: {}",
+            candidates[0].top_score
+        );
+    }
+
+    #[test]
+    fn ts_export_dedup_and_vite_config_proxy_fallback() {
+        let ts_src =
+            "export function fetchUsers() { return []; }\nexport interface User { id: number }\n";
+        let syms =
+            super::super::symbols::extract_symbols(ts_src, super::super::lang::Lang::TypeScript)
+                .expect("ts symbols");
+        assert_eq!(
+            syms.iter().filter(|s| s.name == "fetchUsers").count(),
+            1,
+            "exported TS function must not be duplicated: {syms:?}"
+        );
+        assert_eq!(
+            syms.iter().filter(|s| s.name == "User").count(),
+            1,
+            "exported TS interface must not be duplicated: {syms:?}"
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("vite.config.ts"),
+            "import { defineConfig } from 'vite'\n// /api 代理到后端\nexport default defineConfig({\n  server: {\n    port: 5173,\n    proxy: {\n      '/api': { target: 'http://localhost:8080' },\n    },\n  },\n})\n",
+        )
+        .unwrap();
+        let idx = Arc::new(CodeIndex::new());
+        let g = idx.build(d.path());
+        let names: Vec<String> = g.nodes.values().map(|n| n.name.to_string()).collect();
+        assert!(
+            names.iter().any(|n| n == "proxy") && names.iter().any(|n| n == "server"),
+            "vite.config.ts must expose server/proxy config nodes: {names:?}"
         );
     }
 }
