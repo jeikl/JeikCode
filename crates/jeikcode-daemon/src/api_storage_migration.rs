@@ -45,18 +45,7 @@ async fn get_storage_status() -> Response {
 }
 
 async fn start_storage_migration(State(state): State<AppState>) -> Response {
-    let status = collect_storage_status(&Config::config_dir());
-    if !status.runtime_ready {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "code": "RUNTIME_NOT_READY",
-                "error": "SQLite runtime storage adapter is not enabled in this build",
-            })),
-        )
-            .into_response();
-    }
-    if !try_begin_migration_operation("scan", 5, "Starting migration") {
+    if !try_begin_migration_operation("scan", 1, "Starting migration") {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": "migration already in progress" })),

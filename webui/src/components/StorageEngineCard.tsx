@@ -41,6 +41,14 @@ export function StorageEngineCard({ onStorageChanged }: StorageEngineCardProps) 
     load();
   }, [load]);
 
+  useEffect(() => {
+    if (!status || status.mode !== 'legacy' || !status.scanning) return;
+    const timer = window.setInterval(() => {
+      void load();
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [status?.mode, status?.scanning, load]);
+
   const handleRollback = async () => {
     setConfirmRollback(false);
     setBusy(true);
@@ -119,6 +127,7 @@ export function StorageEngineCard({ onStorageChanged }: StorageEngineCardProps) 
                   count: status.legacy_session_count,
                   size: formatStorageBytes(status.legacy_total_bytes),
                 })}
+                {status.scanning ? ` · ${t('storage.scanning')}` : ''}
               </span>
             </div>
           )}

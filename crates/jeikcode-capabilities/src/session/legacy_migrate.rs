@@ -117,6 +117,14 @@ pub fn spawn_legacy_data_migration(home: PathBuf) {
 
 /// Execute one idempotent Stage 4B migration pass against `home`.
 pub fn run_legacy_data_migration(home: &Path) -> LegacyMigrationReport {
+    run_legacy_data_migration_with_progress(home, |_, _| {})
+}
+
+/// Execute one idempotent Stage 4B migration pass against `home`, reporting `(done, total)` sessions.
+pub fn run_legacy_data_migration_with_progress(
+    home: &Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> LegacyMigrationReport {
     let mut report = LegacyMigrationReport::default();
     let data_dir = home.join("data");
     let db_path = data_dir.join("telemetry.db");
@@ -155,99 +163,117 @@ pub fn run_legacy_data_migration(home: &Path) -> LegacyMigrationReport {
     let mut remaining_trace_files = false;
     let mut image_budget = MAX_IMAGE_MIGRATE_SESSIONS_PER_PASS;
 
+    let mut bucket_targets: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut total_sessions = 0u64;
     if let Ok(buckets) = fs::read_dir(&sessions_root) {
         for bucket in buckets.flatten() {
             let bucket_path = bucket.path();
             if !bucket_path.is_dir() {
                 continue;
             }
-            let mgr = SessionManager::with_root(&bucket_path);
             let session_ids = collect_candidate_session_ids(&bucket_path);
-            for sid in session_ids {
-                let needs_telemetry = bucket_path.join(format!("{sid}.telemetry.json")).is_file();
-                let needs_metrics = bucket_path
-                    .join(format!("{sid}.toolmetrics.jsonl"))
-                    .is_file();
-                let needs_switches = bucket_path
-                    .join(format!("{sid}.model-switches.jsonl"))
-                    .is_file();
-                let trace_old = bucket_path.join(format!("{sid}.trace.jsonl.old"));
-                let trace_cur = bucket_path.join(format!("{sid}.trace.jsonl"));
-                let needs_trace = trace_old.is_file() || trace_cur.is_file();
-                let snap_path = bucket_path.join(format!("{sid}.snapshot"));
-                let disp_path = bucket_path.join(format!("{sid}.display.jsonl"));
-                let maybe_snap_img = image_budget > 0 && file_may_have_images(&snap_path);
-                let maybe_disp_img = image_budget > 0 && file_may_have_images(&disp_path);
+            total_sessions = total_sessions.saturating_add(session_ids.len() as u64);
+            bucket_targets.push((bucket_path, session_ids));
+        }
+    }
+    let mut processed_sessions = 0u64;
+    if total_sessions > 0 {
+        on_progress(0, total_sessions);
+    }
 
-                if !needs_telemetry
-                    && !needs_metrics
-                    && !needs_switches
-                    && !needs_trace
-                    && !maybe_snap_img
-                    && !maybe_disp_img
-                {
-                    continue;
-                }
+    for (bucket_path, session_ids) in bucket_targets {
+        let mgr = SessionManager::with_root(&bucket_path);
+        for sid in session_ids {
+            processed_sessions = processed_sessions.saturating_add(1);
+            let needs_telemetry = bucket_path.join(format!("{sid}.telemetry.json")).is_file();
+            let needs_metrics = bucket_path
+                .join(format!("{sid}.toolmetrics.jsonl"))
+                .is_file();
+            let needs_switches = bucket_path
+                .join(format!("{sid}.model-switches.jsonl"))
+                .is_file();
+            let trace_old = bucket_path.join(format!("{sid}.trace.jsonl.old"));
+            let trace_cur = bucket_path.join(format!("{sid}.trace.jsonl"));
+            let needs_trace = trace_old.is_file() || trace_cur.is_file();
+            let snap_path = bucket_path.join(format!("{sid}.snapshot"));
+            let disp_path = bucket_path.join(format!("{sid}.display.jsonl"));
+            let maybe_snap_img = image_budget > 0 && file_may_have_images(&snap_path);
+            let maybe_disp_img = image_budget > 0 && file_may_have_images(&disp_path);
 
-                let _lease = match mgr.acquire_lease(&sid) {
-                    Ok(lease) => lease,
-                    Err(SessionStoreError::SessionInUse { .. }) => {
-                        report.skipped_leased = report.skipped_leased.saturating_add(1);
-                        if needs_trace {
-                            remaining_trace_files = true;
-                        }
-                        continue;
-                    }
-                    Err(_) => {
-                        if needs_trace {
-                            remaining_trace_files = true;
-                        }
-                        continue;
-                    }
-                };
+            if !needs_telemetry
+                && !needs_metrics
+                && !needs_switches
+                && !needs_trace
+                && !maybe_snap_img
+                && !maybe_disp_img
+            {
+                if processed_sessions % 16 == 0 || processed_sessions == total_sessions {
+                    on_progress(processed_sessions, total_sessions);
+                }
+                continue;
+            }
 
-                if needs_telemetry {
-                    migrate_session_telemetry(&db, &bucket_path, &sid, &mut report);
-                }
-                if needs_metrics {
-                    migrate_tool_metrics(&db, &bucket_path, &sid, &mut report);
-                }
-                if needs_switches {
-                    migrate_model_switches(&db, &bucket_path, &sid, &mut report);
-                }
-                if needs_trace {
-                    let ok = migrate_trace_files(
-                        &db,
-                        &blobs,
-                        &eval_bundles_dir,
-                        &mut bundle_cache,
-                        &sid,
-                        &trace_old,
-                        &trace_cur,
-                        &mut report,
-                    );
-                    if !ok {
+            let _lease = match mgr.acquire_lease(&sid) {
+                Ok(lease) => lease,
+                Err(SessionStoreError::SessionInUse { .. }) => {
+                    report.skipped_leased = report.skipped_leased.saturating_add(1);
+                    if needs_trace {
                         remaining_trace_files = true;
                     }
+                    on_progress(processed_sessions, total_sessions);
+                    continue;
                 }
-                let mut touched_image = false;
-                if maybe_snap_img && dehydrate_snapshot_file(&blobs, &snap_path, &sid) {
-                    report.snapshots_dehydrated = report.snapshots_dehydrated.saturating_add(1);
-                    touched_image = true;
-                }
-                if maybe_disp_img {
-                    if let Ok(true) = mgr.dehydrate_display_images_on_disk(&sid) {
-                        report.displays_dehydrated = report.displays_dehydrated.saturating_add(1);
-                        touched_image = true;
+                Err(_) => {
+                    if needs_trace {
+                        remaining_trace_files = true;
                     }
+                    on_progress(processed_sessions, total_sessions);
+                    continue;
                 }
-                if touched_image {
-                    image_budget = image_budget.saturating_sub(1);
-                    if image_budget == 0 {
-                        report.has_more_images = true;
-                    }
+            };
+
+            if needs_telemetry {
+                migrate_session_telemetry(&db, &bucket_path, &sid, &mut report);
+            }
+            if needs_metrics {
+                migrate_tool_metrics(&db, &bucket_path, &sid, &mut report);
+            }
+            if needs_switches {
+                migrate_model_switches(&db, &bucket_path, &sid, &mut report);
+            }
+            if needs_trace {
+                let ok = migrate_trace_files(
+                    &db,
+                    &blobs,
+                    &eval_bundles_dir,
+                    &mut bundle_cache,
+                    &sid,
+                    &trace_old,
+                    &trace_cur,
+                    &mut report,
+                );
+                if !ok {
+                    remaining_trace_files = true;
                 }
             }
+            let mut touched_image = false;
+            if maybe_snap_img && dehydrate_snapshot_file(&blobs, &snap_path, &sid) {
+                report.snapshots_dehydrated = report.snapshots_dehydrated.saturating_add(1);
+                touched_image = true;
+            }
+            if maybe_disp_img {
+                if let Ok(true) = mgr.dehydrate_display_images_on_disk(&sid) {
+                    report.displays_dehydrated = report.displays_dehydrated.saturating_add(1);
+                    touched_image = true;
+                }
+            }
+            if touched_image {
+                image_budget = image_budget.saturating_sub(1);
+                if image_budget == 0 {
+                    report.has_more_images = true;
+                }
+            }
+            on_progress(processed_sessions, total_sessions);
         }
     }
 

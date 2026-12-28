@@ -891,6 +891,8 @@ export const vi: Record<keyof typeof en, string> = {
   'storage.rowSessionsVal': '{count} phiên ({size})',
   'storage.rowEstimate': 'Thời gian ước tính',
   'storage.rowEstimateVal': 'Khoảng {min}–{max} giây',
+  'storage.scanning': 'Đang thống kê…',
+  'storage.waitingScan': 'Đang chờ quét xong để tự động bắt đầu',
   'storage.rowSafety': 'Bảo đảm an toàn',
   'storage.rowSafetyVal': 'Tự động nén lưu trữ và hỗ trợ quay lại bất cứ lúc nào',
   'storage.dismissLabel': 'Không nhắc lại nữa',

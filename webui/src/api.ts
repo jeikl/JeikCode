@@ -6113,6 +6113,9 @@ export function blobUrl(sha256: string): string {
 export interface StorageMigrationProgress {
   phase: string;
   percent: number;
+  percent_exact?: number;
+  current?: number;
+  total?: number;
   message: string;
   error?: string | null;
   busy: boolean;
@@ -6125,6 +6128,9 @@ export interface StorageStatusSnapshot {
   shard_count: number;
   legacy_session_count: number;
   legacy_total_bytes: number;
+  scanning?: boolean;
+  scan_done?: boolean;
+  has_legacy_files?: boolean;
   estimated_seconds_min: number;
   estimated_seconds_max: number;
   dismissed: boolean;

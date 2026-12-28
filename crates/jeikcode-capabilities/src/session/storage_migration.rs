@@ -10,11 +10,13 @@
 //! - Rollback gracefully shuts down `ShardedSqliteEngine` handles before moving files (Windows)
 //!   and persists `done: false` + `dismissed: true` so the user is never re-prompted.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,10 +51,16 @@ pub struct NewSessionDoneMarker {
     pub archive_file: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StorageMigrationProgress {
     pub phase: String,
     pub percent: u8,
+    #[serde(default)]
+    pub percent_exact: f32,
+    #[serde(default)]
+    pub current: u64,
+    #[serde(default)]
+    pub total: u64,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -67,6 +75,12 @@ pub struct StorageStatusSnapshot {
     pub shard_count: usize,
     pub legacy_session_count: u64,
     pub legacy_total_bytes: u64,
+    #[serde(default)]
+    pub scanning: bool,
+    #[serde(default)]
+    pub scan_done: bool,
+    #[serde(default)]
+    pub has_legacy_files: bool,
     pub estimated_seconds_min: u64,
     pub estimated_seconds_max: u64,
     pub dismissed: bool,
@@ -76,14 +90,122 @@ pub struct StorageStatusSnapshot {
     pub progress: StorageMigrationProgress,
 }
 
+#[derive(Default)]
+struct LegacyScanSlot {
+    running: AtomicBool,
+    done: AtomicBool,
+    has_files: AtomicBool,
+    session_count: AtomicU64,
+    total_bytes: AtomicU64,
+}
+
 static PROGRESS_STATE: OnceLock<Mutex<StorageMigrationProgress>> = OnceLock::new();
 static MIGRATION_BUSY: AtomicBool = AtomicBool::new(false);
+static LEGACY_SCAN_STATES: OnceLock<Mutex<HashMap<PathBuf, Arc<LegacyScanSlot>>>> = OnceLock::new();
+
+fn scan_slot_for(home: &Path) -> Arc<LegacyScanSlot> {
+    let map = LEGACY_SCAN_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(home.to_path_buf())
+            .or_insert_with(|| Arc::new(LegacyScanSlot::default())),
+    )
+}
+
+fn reset_legacy_scan_state(home: &Path) {
+    if let Some(map) = LEGACY_SCAN_STATES.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(home);
+        }
+    }
+}
+
+fn has_any_legacy_session_meta(home: &Path) -> bool {
+    let sessions_dir = home.join("sessions");
+    let Ok(buckets) = fs::read_dir(&sessions_dir) else {
+        return false;
+    };
+    for bucket in buckets.flatten() {
+        let bpath = bucket.path();
+        if !bpath.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&bpath) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".meta") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Kick off a non-blocking background scan of `sessions/` once per `home`.
+/// Updates atomic counters continuously so HTTP status polls stay sub-millisecond.
+fn ensure_legacy_scan_started(home: &Path) -> Arc<LegacyScanSlot> {
+    let slot = scan_slot_for(home);
+    if slot.done.load(Ordering::Acquire) {
+        return slot;
+    }
+    if slot
+        .running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        slot.has_files
+            .store(has_any_legacy_session_meta(home), Ordering::Release);
+        slot.session_count.store(0, Ordering::Release);
+        slot.total_bytes.store(0, Ordering::Release);
+        let home_owned = home.to_path_buf();
+        let slot_bg = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("jeikcode-legacy-scan".into())
+            .spawn(move || {
+                scan_legacy_stats_into(&home_owned, &slot_bg);
+                slot_bg.done.store(true, Ordering::Release);
+                slot_bg.running.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            scan_legacy_stats_into(home, &slot);
+            slot.done.store(true, Ordering::Release);
+            slot.running.store(false, Ordering::Release);
+        }
+    }
+    slot
+}
+
+fn wait_for_legacy_scan(home: &Path) -> (u64, u64) {
+    let slot = ensure_legacy_scan_started(home);
+    while slot.running.load(Ordering::Acquire) && !slot.done.load(Ordering::Acquire) {
+        let count = slot.session_count.load(Ordering::Acquire);
+        set_progress_detail(
+            "scan",
+            2.0,
+            count,
+            0,
+            "Scanning legacy sessions",
+            true,
+            None,
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (
+        slot.session_count.load(Ordering::Acquire),
+        slot.total_bytes.load(Ordering::Acquire),
+    )
+}
 
 fn progress_cell() -> &'static Mutex<StorageMigrationProgress> {
     PROGRESS_STATE.get_or_init(|| {
         Mutex::new(StorageMigrationProgress {
             phase: "idle".into(),
             percent: 0,
+            percent_exact: 0.0,
+            current: 0,
+            total: 0,
             message: String::new(),
             error: None,
             busy: false,
@@ -103,6 +225,9 @@ pub fn try_begin_migration_operation(phase: &str, percent: u8, message: &str) ->
     if let Ok(mut guard) = progress_cell().lock() {
         guard.phase = phase.to_string();
         guard.percent = percent;
+        guard.percent_exact = percent as f32;
+        guard.current = 0;
+        guard.total = 0;
         guard.message = message.to_string();
         guard.busy = true;
         guard.error = None;
@@ -111,10 +236,31 @@ pub fn try_begin_migration_operation(phase: &str, percent: u8, message: &str) ->
 }
 
 pub fn set_progress(phase: &str, percent: u8, message: &str, busy: bool, error: Option<String>) {
+    set_progress_detail(phase, percent as f32, 0, 0, message, busy, error);
+}
+
+pub fn set_progress_detail(
+    phase: &str,
+    percent_exact: f32,
+    current: u64,
+    total: u64,
+    message: &str,
+    busy: bool,
+    error: Option<String>,
+) {
+    let clamped = if percent_exact.is_finite() {
+        percent_exact.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let rounded = clamped.round() as u8;
     MIGRATION_BUSY.store(busy, Ordering::Release);
     if let Ok(mut guard) = progress_cell().lock() {
         guard.phase = phase.to_string();
-        guard.percent = percent;
+        guard.percent = rounded;
+        guard.percent_exact = clamped;
+        guard.current = current;
+        guard.total = total;
         guard.message = message.to_string();
         guard.busy = busy;
         guard.error = error;
@@ -148,6 +294,7 @@ pub fn current_progress() -> StorageMigrationProgress {
 pub fn is_migration_busy() -> bool {
     MIGRATION_BUSY.load(Ordering::Acquire) || progress_cell().lock().is_ok_and(|g| g.busy)
 }
+
 
 fn pref_path(home: &Path) -> PathBuf {
     home.join("data").join("storage-migration-pref.json")
@@ -248,10 +395,11 @@ fn latest_archive_info(home: &Path) -> Option<(String, u64)> {
     best.map(|(_, name, len)| (name, len))
 }
 
-fn scan_legacy_stats(home: &Path) -> (u64, u64) {
+fn scan_legacy_stats_into(home: &Path, slot: &LegacyScanSlot) {
     let sessions_dir = home.join("sessions");
     let mut session_count = 0u64;
     let mut total_bytes = 0u64;
+    let mut seen_files = 0u64;
     if let Ok(buckets) = fs::read_dir(&sessions_dir) {
         for bucket in buckets.flatten() {
             let bpath = bucket.path();
@@ -265,27 +413,43 @@ fn scan_legacy_stats(home: &Path) -> (u64, u64) {
                     if let Ok(meta) = entry.metadata() {
                         if meta.is_file() {
                             total_bytes = total_bytes.saturating_add(meta.len());
+                            seen_files = seen_files.saturating_add(1);
                             if name_str.ends_with(".meta") {
                                 session_count = session_count.saturating_add(1);
+                                slot.has_files.store(true, Ordering::Release);
+                            }
+                            if seen_files % 32 == 0 {
+                                slot.session_count.store(session_count, Ordering::Release);
+                                slot.total_bytes.store(total_bytes, Ordering::Release);
                             }
                         }
                     }
                 }
             }
+            slot.session_count.store(session_count, Ordering::Release);
+            slot.total_bytes.store(total_bytes, Ordering::Release);
         }
     }
-    (session_count, total_bytes)
+    slot.session_count.store(session_count, Ordering::Release);
+    slot.total_bytes.store(total_bytes, Ordering::Release);
 }
 
 pub fn collect_storage_status(home: &Path) -> StorageStatusSnapshot {
     let mode = active_storage_engine_mode(home);
     let marker = read_done_marker(home);
     let pref = read_pref(home);
-    let (legacy_session_count, legacy_total_bytes) = if mode == StorageEngineMode::Legacy {
-        scan_legacy_stats(home)
-    } else {
-        (0, 0)
-    };
+    let (legacy_session_count, legacy_total_bytes, scanning, scan_done, has_legacy_files) =
+        if mode == StorageEngineMode::Legacy {
+            let slot = ensure_legacy_scan_started(home);
+            let sessions = slot.session_count.load(Ordering::Acquire);
+            let bytes = slot.total_bytes.load(Ordering::Acquire);
+            let scanning = slot.running.load(Ordering::Acquire);
+            let scan_done = slot.done.load(Ordering::Acquire);
+            let has_files = slot.has_files.load(Ordering::Acquire) || sessions > 0;
+            (sessions, bytes, scanning, scan_done, has_files)
+        } else {
+            (0, 0, false, true, false)
+        };
     let est_mb = (legacy_total_bytes / (1024 * 1024)).max(1);
     let estimated_seconds_min = (est_mb / 80).max(5);
     let estimated_seconds_max = (est_mb / 30).max(estimated_seconds_min + 5);
@@ -305,6 +469,9 @@ pub fn collect_storage_status(home: &Path) -> StorageStatusSnapshot {
         shard_count,
         legacy_session_count,
         legacy_total_bytes,
+        scanning,
+        scan_done,
+        has_legacy_files,
         estimated_seconds_min,
         estimated_seconds_max,
         dismissed: pref.dismissed,
@@ -341,17 +508,35 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging)?;
 
-    set_progress(
+    let _ = wait_for_legacy_scan(home);
+
+    set_progress_detail(
         "scan",
-        10,
+        4.0,
+        0,
+        0,
         "Migrating telemetry and media bundles",
         true,
         None,
     );
     // Run Stage 4B synchronously before archiving/deleting `sessions/` and `eval/` so telemetry,
     // model switches, tool metrics, traces, and eval bundles are never stranded inside `.tar.zst`.
-    for _ in 0..64 {
-        let report = super::legacy_migrate::run_legacy_data_migration(home);
+    for pass in 0..64 {
+        let report =
+            super::legacy_migrate::run_legacy_data_migration_with_progress(home, |done, total| {
+                if pass == 0 && total > 0 {
+                    let pct = 4.0 + 10.0 * (done as f32 / total as f32);
+                    set_progress_detail(
+                        "scan",
+                        pct,
+                        done,
+                        total,
+                        "Migrating telemetry and media bundles",
+                        true,
+                        None,
+                    );
+                }
+            });
         let progressed = report.provider_activity_rows > 0
             || report.telemetry_kv_migrated > 0
             || report.tool_metrics_migrated > 0
@@ -366,7 +551,7 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
         }
     }
 
-    set_progress("scan", 20, "Scanning legacy sessions", true, None);
+    set_progress_detail("scan", 14.0, 0, 0, "Preparing session import", true, None);
     let shard_count = parse_requested_shard_count().unwrap_or_else(recommended_shard_count);
     let engine = std::sync::Arc::new(ShardedSqliteEngine::open(&staging, Some(shard_count))?);
     let blobs = GlobalBlobStore::open_shared(data_dir.join("blobs"))?;
@@ -375,9 +560,8 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
         std::sync::Arc::clone(&blobs),
     );
 
-    set_progress("import", 35, "Importing sessions and images", true, None);
-    let mut imported_sessions = 0u64;
     let sessions_root = home.join("sessions");
+    let mut session_targets: Vec<(String, PathBuf, String)> = Vec::new();
     if let Ok(buckets) = fs::read_dir(&sessions_root) {
         for bucket in buckets.flatten() {
             let bpath = bucket.path();
@@ -385,7 +569,6 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                 continue;
             }
             let bucket_name = bucket.file_name().to_string_lossy().to_string();
-            let mgr = SessionManager::with_root(&bpath);
             let Ok(entries) = fs::read_dir(&bpath) else {
                 continue;
             };
@@ -401,98 +584,148 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
                 if validate_session_id(&sid).is_err() {
                     continue;
                 }
-                let Ok(meta): Result<SessionMeta, _> = mgr.read_meta(&sid) else {
-                    continue;
-                };
-                let created = meta.created_at.max(0) as u64;
-                let updated = meta.updated_at.max(0) as u64;
-                let summary = SqliteSessionSummary {
-                    id: sid.clone(),
-                    shard_id: engine.shard_idx(&sid),
-                    project_bucket: bucket_name.clone(),
-                    working_dir: meta.working_dir.clone(),
-                    name: meta.name.clone(),
-                    origin: format!("{:?}", meta.origin).to_ascii_lowercase(),
-                    parent_id: meta.parent_session_id.clone(),
-                    turn_count: u64::from(meta.turn_count).max(meta.turn_stats.len() as u64),
-                    message_count: u64::from(meta.message_count),
-                    has_error: false,
-                    generation: 1,
-                    created_at_ms: created,
-                    last_sent_at_ms: updated.max(created),
-                    updated_at_ms: updated.max(created),
-                };
-                let meta_json = serde_json::to_string_pretty(&meta).map_err(io::Error::other)?;
-                store.upsert_raw_meta_json(
-                    &summary,
-                    &meta_json,
-                    meta.protocol_key.as_deref(),
-                    meta.parent_call_id.as_deref(),
-                    meta.preferred_model.as_deref(),
-                    meta.approval_mode.as_deref(),
-                )?;
-                if let Ok(snap) = mgr.load_snapshot(&sid) {
-                    store.save_context_snapshot(&sid, &snap)?;
+                session_targets.push((bucket_name.clone(), bpath.clone(), sid));
+            }
+        }
+    }
+    let total_sessions = session_targets.len() as u64;
+    set_progress_detail(
+        "import",
+        15.0,
+        0,
+        total_sessions,
+        "Importing sessions and images",
+        true,
+        None,
+    );
+    let mut imported_sessions = 0u64;
+    let mut seen_sessions = 0u64;
+    let mut last_import_emit = Instant::now();
+    for (bucket_name, bpath, sid) in session_targets {
+        seen_sessions = seen_sessions.saturating_add(1);
+        let mgr = SessionManager::with_root(&bpath);
+        let Ok(meta): Result<SessionMeta, _> = mgr.read_meta(&sid) else {
+            if total_sessions > 0
+                && (seen_sessions == total_sessions
+                    || last_import_emit.elapsed() >= Duration::from_millis(40))
+            {
+                let pct = 15.0 + 60.0 * (seen_sessions as f32 / total_sessions as f32);
+                set_progress_detail(
+                    "import",
+                    pct,
+                    seen_sessions,
+                    total_sessions,
+                    "Importing sessions and images",
+                    true,
+                    None,
+                );
+                last_import_emit = Instant::now();
+            }
+            continue;
+        };
+        let created = meta.created_at.max(0) as u64;
+        let updated = meta.updated_at.max(0) as u64;
+        let summary = SqliteSessionSummary {
+            id: sid.clone(),
+            shard_id: engine.shard_idx(&sid),
+            project_bucket: bucket_name,
+            working_dir: meta.working_dir.clone(),
+            name: meta.name.clone(),
+            origin: format!("{:?}", meta.origin).to_ascii_lowercase(),
+            parent_id: meta.parent_session_id.clone(),
+            turn_count: u64::from(meta.turn_count).max(meta.turn_stats.len() as u64),
+            message_count: u64::from(meta.message_count),
+            has_error: false,
+            generation: 1,
+            created_at_ms: created,
+            last_sent_at_ms: updated.max(created),
+            updated_at_ms: updated.max(created),
+        };
+        let meta_json = serde_json::to_string_pretty(&meta).map_err(io::Error::other)?;
+        store.upsert_raw_meta_json(
+            &summary,
+            &meta_json,
+            meta.protocol_key.as_deref(),
+            meta.parent_call_id.as_deref(),
+            meta.preferred_model.as_deref(),
+            meta.approval_mode.as_deref(),
+        )?;
+        if let Ok(snap) = mgr.load_snapshot(&sid) {
+            store.save_context_snapshot(&sid, &snap)?;
+        }
+        let mut wrote_presentation = false;
+        for (suffix, doc_kind) in [
+            (".ui.json", "presentation"),
+            (".jsonl", "transcript"),
+            (".display.meta.json", "display_meta"),
+            (".images.json", "images"),
+            (".request.json", "request"),
+            (".rewind.json", "rewind"),
+            (".rewind.txn.json", "rewind_txn"),
+            (".todo", "todo"),
+            (".tasks.json", "tasks"),
+            (".precompact.json", "precompact"),
+            (".snapshot.inflight", "snapshot_inflight"),
+            (".pending_permission.json", "pending_permission"),
+        ] {
+            let sidecar = bpath.join(format!("{sid}{suffix}"));
+            match fs::read(&sidecar) {
+                Ok(bytes) => {
+                    store.save_session_doc(&sid, doc_kind, &bytes)?;
+                    if doc_kind == "presentation" {
+                        wrote_presentation = true;
+                    }
                 }
-                let mut wrote_presentation = false;
-                for (suffix, doc_kind) in [
-                    (".ui.json", "presentation"),
-                    (".jsonl", "transcript"),
-                    (".display.meta.json", "display_meta"),
-                    (".images.json", "images"),
-                    (".request.json", "request"),
-                    (".rewind.json", "rewind"),
-                    (".rewind.txn.json", "rewind_txn"),
-                    (".todo", "todo"),
-                    (".tasks.json", "tasks"),
-                    (".precompact.json", "precompact"),
-                    (".snapshot.inflight", "snapshot_inflight"),
-                    (".pending_permission.json", "pending_permission"),
-                ] {
-                    let sidecar = bpath.join(format!("{sid}{suffix}"));
-                    match fs::read(&sidecar) {
-                        Ok(bytes) => {
-                            store.save_session_doc(&sid, doc_kind, &bytes)?;
-                            if doc_kind == "presentation" {
-                                wrote_presentation = true;
-                            }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if !wrote_presentation {
+            let empty_pres = serde_json::to_vec(&super::presentation::PresentationFile::default())
+                .map_err(io::Error::other)?;
+            store.save_session_doc(&sid, "presentation", &empty_pres)?;
+        }
+        let display_path = bpath.join(format!("{sid}.display.jsonl"));
+        match fs::read(&display_path) {
+            Ok(raw_display) => {
+                let (stored_display, changed) =
+                    dehydrate_display_bytes_for_migration(&blobs, &sid, &raw_display);
+                store.save_session_doc(&sid, "display_log", &stored_display)?;
+                if !changed {
+                    let idx_path = bpath.join(format!("{sid}.display.idx.jsonl"));
+                    match fs::read(&idx_path) {
+                        Ok(idx_bytes) => {
+                            store.save_session_doc(&sid, "display_index", &idx_bytes)?;
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                         Err(err) => return Err(err),
                     }
                 }
-                if !wrote_presentation {
-                    let empty_pres =
-                        serde_json::to_vec(&super::presentation::PresentationFile::default())
-                            .map_err(io::Error::other)?;
-                    store.save_session_doc(&sid, "presentation", &empty_pres)?;
-                }
-                let display_path = bpath.join(format!("{sid}.display.jsonl"));
-                match fs::read(&display_path) {
-                    Ok(raw_display) => {
-                        let (stored_display, changed) =
-                            dehydrate_display_bytes_for_migration(&blobs, &sid, &raw_display);
-                        store.save_session_doc(&sid, "display_log", &stored_display)?;
-                        if !changed {
-                            let idx_path = bpath.join(format!("{sid}.display.idx.jsonl"));
-                            match fs::read(&idx_path) {
-                                Ok(idx_bytes) => {
-                                    store.save_session_doc(&sid, "display_index", &idx_bytes)?;
-                                }
-                                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                                Err(err) => return Err(err),
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-                import_display_rows(&store, &mgr, &sid)?;
-                // `append_timeline_item` asynchronously increments `sessions.message_count`;
-                // overwrite with the authoritative pre-migration count queued strictly after it.
-                store.set_catalog_message_count(&sid, u64::from(meta.message_count))?;
-                imported_sessions = imported_sessions.saturating_add(1);
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        import_display_rows(&store, &mgr, &sid)?;
+        // `append_timeline_item` asynchronously increments `sessions.message_count`;
+        // overwrite with the authoritative pre-migration count queued strictly after it.
+        store.set_catalog_message_count(&sid, u64::from(meta.message_count))?;
+        imported_sessions = imported_sessions.saturating_add(1);
+        if total_sessions > 0
+            && (seen_sessions == total_sessions
+                || seen_sessions == 1
+                || last_import_emit.elapsed() >= Duration::from_millis(40))
+        {
+            let pct = 15.0 + 60.0 * (seen_sessions as f32 / total_sessions as f32);
+            set_progress_detail(
+                "import",
+                pct,
+                seen_sessions,
+                total_sessions,
+                "Importing sessions and images",
+                true,
+                None,
+            );
+            last_import_emit = Instant::now();
         }
     }
 
@@ -542,9 +775,42 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
         }
     }
 
-    set_progress("verify", 70, "Running quick_check verification", true, None);
-    engine.quick_check_all()?;
-    engine.checkpoint_and_optimize_all()?;
+    let total_verify_steps = (1 + shard_count) as u64;
+    set_progress_detail(
+        "verify",
+        75.0,
+        0,
+        total_verify_steps * 2,
+        "Running quick_check verification",
+        true,
+        None,
+    );
+    engine.quick_check_all_with_progress(|step, total| {
+        let pct = 75.0 + 5.0 * (step as f32 / total.max(1) as f32);
+        set_progress_detail(
+            "verify",
+            pct,
+            step as u64,
+            (total * 2) as u64,
+            "Running quick_check verification",
+            true,
+            None,
+        );
+    })?;
+    engine.checkpoint_and_optimize_all_with_progress(|step, total| {
+        let combined = total + step;
+        let combined_total = total * 2;
+        let pct = 80.0 + 5.0 * (step as f32 / total.max(1) as f32);
+        set_progress_detail(
+            "verify",
+            pct,
+            combined as u64,
+            combined_total as u64,
+            "Optimizing SQLite shards",
+            true,
+            None,
+        );
+    })?;
     engine.graceful_shutdown();
     drop(store);
     drop(engine);
@@ -565,9 +831,12 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     }
     let _ = fs::remove_dir_all(&staging);
 
-    set_progress(
+    let archive_total_bytes = total_dir_bytes(home, ARCHIVE_DIRS);
+    set_progress_detail(
         "archive",
-        85,
+        85.0,
+        0,
+        archive_total_bytes,
         "Archiving legacy files to .tar.zst",
         true,
         None,
@@ -576,7 +845,29 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
     let archive_dir = data_dir.join("archive");
     fs::create_dir_all(&archive_dir)?;
     let archive_path = archive_dir.join(&archive_name);
-    let archived = create_tar_zst_archive(home, ARCHIVE_DIRS, &archive_path)?;
+    let mut last_arch_emit = Instant::now();
+    let archived = create_tar_zst_archive_with_progress(
+        home,
+        ARCHIVE_DIRS,
+        &archive_path,
+        |done_b, tot_b| {
+            if tot_b > 0
+                && (done_b >= tot_b || last_arch_emit.elapsed() >= Duration::from_millis(50))
+            {
+                let pct = 85.0 + 14.0 * (done_b as f32 / tot_b as f32).min(1.0);
+                set_progress_detail(
+                    "archive",
+                    pct,
+                    done_b.min(tot_b),
+                    tot_b,
+                    "Archiving legacy files to .tar.zst",
+                    true,
+                    None,
+                );
+                last_arch_emit = Instant::now();
+            }
+        },
+    )?;
 
     let marker = NewSessionDoneMarker {
         done: true,
@@ -597,8 +888,17 @@ pub fn execute_legacy_to_sqlite_migration(home: &Path) -> io::Result<NewSessionD
         }
     }
 
+    reset_legacy_scan_state(home);
     mark_reset_client_cache();
-    set_progress("done", 100, "Migration complete", false, None);
+    set_progress_detail(
+        "done",
+        100.0,
+        imported_sessions,
+        imported_sessions,
+        "Migration complete",
+        false,
+        None,
+    );
     Ok(marker)
 }
 
@@ -1307,6 +1607,7 @@ pub fn execute_rollback_to_legacy(home: &Path) -> io::Result<()> {
     drop(undo);
     let _ = fs::remove_dir_all(&staging);
     set_migration_dismissed(home, true)?;
+    reset_legacy_scan_state(home);
     mark_reset_client_cache();
     set_progress("idle", 100, "Rollback complete", false, None);
     Ok(())
@@ -1366,18 +1667,55 @@ fn write_tar_entry(out: &mut impl Write, rel_path: &str, data: &[u8]) -> io::Res
     Ok(())
 }
 
+fn dir_bytes_recursive(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                total = total.saturating_add(dir_bytes_recursive(&entry.path()));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn total_dir_bytes(home: &Path, rel_dirs: &[&str]) -> u64 {
+    rel_dirs
+        .iter()
+        .map(|rel| home.join(rel))
+        .filter(|dir| dir.is_dir())
+        .map(|dir| dir_bytes_recursive(&dir))
+        .fold(0u64, u64::saturating_add)
+}
+
 fn append_dir_to_tar(
     out: &mut impl Write,
     home: &Path,
     dir: &Path,
     count: &mut u64,
+    bytes_written: &mut u64,
+    total_bytes: u64,
+    on_bytes: &mut impl FnMut(u64, u64),
 ) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let meta = entry.metadata()?;
         if meta.is_dir() {
-            append_dir_to_tar(out, home, &path, count)?;
+            append_dir_to_tar(
+                out,
+                home,
+                &path,
+                count,
+                bytes_written,
+                total_bytes,
+                on_bytes,
+            )?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(home)
@@ -1387,20 +1725,41 @@ fn append_dir_to_tar(
             let bytes = fs::read(&path)?;
             write_tar_entry(out, &rel, &bytes)?;
             *count = count.saturating_add(1);
+            *bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+            on_bytes(*bytes_written, total_bytes);
         }
     }
     Ok(())
 }
 
 pub fn create_tar_zst_archive(home: &Path, rel_dirs: &[&str], dest: &Path) -> io::Result<bool> {
+    create_tar_zst_archive_with_progress(home, rel_dirs, dest, |_, _| {})
+}
+
+pub fn create_tar_zst_archive_with_progress(
+    home: &Path,
+    rel_dirs: &[&str],
+    dest: &Path,
+    mut on_bytes: impl FnMut(u64, u64),
+) -> io::Result<bool> {
+    let total_bytes = total_dir_bytes(home, rel_dirs);
     let tmp = dest.with_extension("tar.zst.tmp");
     let file = File::create(&tmp)?;
     let mut encoder = zstd::stream::Encoder::new(file, 3).map_err(io::Error::other)?;
     let mut count = 0u64;
+    let mut bytes_written = 0u64;
     for rel in rel_dirs {
         let dir = home.join(rel);
         if dir.is_dir() {
-            append_dir_to_tar(&mut encoder, home, &dir, &mut count)?;
+            append_dir_to_tar(
+                &mut encoder,
+                home,
+                &dir,
+                &mut count,
+                &mut bytes_written,
+                total_bytes,
+                &mut on_bytes,
+            )?;
         }
     }
     if count == 0 {
@@ -1408,6 +1767,7 @@ pub fn create_tar_zst_archive(home: &Path, rel_dirs: &[&str], dest: &Path) -> io
         let _ = fs::remove_file(&tmp);
         return Ok(false);
     }
+    on_bytes(total_bytes, total_bytes);
     // Two 512-byte zero blocks mark end-of-archive.
     encoder.write_all(&[0u8; 1024])?;
     let inner = encoder.finish().map_err(io::Error::other)?;
@@ -1683,4 +2043,5 @@ mod tests {
         assert!(home.join("desktop-settings.json").exists());
         assert!(home.join("schedules/job.json").exists());
     }
+
 }

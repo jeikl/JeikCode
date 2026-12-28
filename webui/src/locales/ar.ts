@@ -935,6 +935,8 @@ export const ar: Record<keyof typeof en, string> = {
   'storage.rowSessionsVal': '{count} جلسات ({size})',
   'storage.rowEstimate': 'المدة المتوقعة',
   'storage.rowEstimateVal': 'حوالي {min}–{max} ثوانٍ',
+  'storage.scanning': 'جارٍ الإحصاء…',
+  'storage.waitingScan': 'في انتظار اكتمال الفحص للبدء تلقائياً',
   'storage.rowSafety': 'ضمان الأمان',
   'storage.rowSafetyVal': 'أرشفة مضغوطة تلقائية مع إمكانية التراجع بنقرة واحدة',
   'storage.dismissLabel': 'عدم التذكير مجددًا',

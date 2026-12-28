@@ -935,6 +935,8 @@ export const ja: Record<keyof typeof en, string> = {
   'storage.rowSessionsVal': '{count} 件（{size}）',
   'storage.rowEstimate': '推定所要時間',
   'storage.rowEstimateVal': '約 {min}–{max} 秒',
+  'storage.scanning': '集計中…',
+  'storage.waitingScan': '集計完了後に自動開始します',
   'storage.rowSafety': '安全保証',
   'storage.rowSafetyVal': '自動圧縮アーカイブとワンクリック復元に対応',
   'storage.dismissLabel': '今後この通知を表示しない',

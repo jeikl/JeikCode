@@ -71,33 +71,42 @@ export function LegacyMigrationModal({
     }
   };
 
-  const startPolling = () => {
+  const startPolling = (intervalMs = 200) => {
     stopPolling();
     pollRef.current = window.setInterval(async () => {
       try {
         const snap = await getStorageStatus();
         setStatus(snap);
         await applyResetCacheIfRequested(snap);
-        if (snap.progress.phase === 'error') {
+        if (stage === 'running') {
+          if (snap.progress.phase === 'error') {
+            stopPolling();
+            setErrorMsg(snap.progress.error || t('storage.errorTitle'));
+            setStage('error');
+          } else if (!snap.progress.busy && (snap.progress.phase === 'done' || snap.mode === 'sqlite')) {
+            stopPolling();
+            setStage('done');
+          }
+        } else if (!snap.scanning) {
           stopPolling();
-          setErrorMsg(snap.progress.error || t('storage.errorTitle'));
-          setStage('error');
-        } else if (!snap.progress.busy && (snap.progress.phase === 'done' || snap.mode === 'sqlite')) {
-          stopPolling();
-          setStage('done');
         }
       } catch {
         /* transient poll error — keep waiting for next tick */
       }
-    }, 600);
+    }, intervalMs);
   };
 
   useEffect(() => {
     if (stage === 'running') {
-      startPolling();
+      startPolling(180);
+    } else if (stage === 'overview' && status.scanning) {
+      startPolling(220);
+    } else {
+      stopPolling();
     }
     return () => stopPolling();
-  }, [stage]);
+  }, [stage, status.scanning]);
+
 
   const handleStart = async () => {
     setSubmitting(true);
@@ -107,7 +116,16 @@ export function LegacyMigrationModal({
       await startStorageMigration();
       setStatus((prev) => ({
         ...prev,
-        progress: { ...prev.progress, phase: 'scan', percent: 5, busy: true, error: null },
+        progress: {
+          ...prev.progress,
+          phase: 'scan',
+          percent: 1,
+          percent_exact: 1,
+          current: prev.scanning ? prev.legacy_session_count : 0,
+          total: 0,
+          busy: true,
+          error: null,
+        },
       }));
       setStage('running');
     } catch (err) {
@@ -145,7 +163,29 @@ export function LegacyMigrationModal({
     0,
     PHASES.findIndex((p) => p.id === status.progress.phase),
   );
-  const percent = Math.max(0, Math.min(100, status.progress.percent || 0));
+  const rawPct =
+    typeof status.progress.percent_exact === 'number' && Number.isFinite(status.progress.percent_exact)
+      ? status.progress.percent_exact
+      : (status.progress.percent || 0);
+  const exactPercent = Math.max(0, Math.min(100, rawPct));
+  const displayPercent =
+    exactPercent > 0 && exactPercent < 100 && status.progress.phase !== 'done'
+      ? `${exactPercent.toFixed(1)}%`
+      : `${Math.round(exactPercent)}%`;
+  const progCurrent = status.progress.current ?? 0;
+  const progTotal = status.progress.total ?? 0;
+  const phaseCounter =
+    status.progress.phase === 'archive' && progTotal > 0
+      ? `${formatStorageBytes(progCurrent)} / ${formatStorageBytes(progTotal)}`
+      : progTotal > 0
+        ? `${progCurrent} / ${progTotal}`
+        : status.progress.phase === 'scan' && progCurrent > 0
+          ? `${progCurrent}`
+          : null;
+  const activePhaseLabel =
+    status.progress.phase === 'scan' && status.scanning
+      ? t('storage.waitingScan')
+      : t(PHASES[activePhaseIdx].labelKey);
 
   const modal = (
     <div class="modal-overlay" role="presentation">
@@ -171,20 +211,23 @@ export function LegacyMigrationModal({
               <div class="storage-mig-summary-list">
                 <div class="storage-mig-summary-row">
                   <span class="storage-mig-row-label">{t('storage.rowSessions')}</span>
-                  <span class="storage-mig-row-val">
+                  <span class="storage-mig-row-val storage-mig-tabular">
                     {t('storage.rowSessionsVal', {
                       count: status.legacy_session_count,
                       size: formatStorageBytes(status.legacy_total_bytes),
                     })}
+                    {status.scanning ? ` · ${t('storage.scanning')}` : ''}
                   </span>
                 </div>
                 <div class="storage-mig-summary-row">
                   <span class="storage-mig-row-label">{t('storage.rowEstimate')}</span>
                   <span class="storage-mig-row-val">
-                    {t('storage.rowEstimateVal', {
-                      min: status.estimated_seconds_min,
-                      max: status.estimated_seconds_max,
-                    })}
+                    {status.scanning
+                      ? t('storage.scanning')
+                      : t('storage.rowEstimateVal', {
+                          min: status.estimated_seconds_min,
+                          max: status.estimated_seconds_max,
+                        })}
                   </span>
                 </div>
                 <div class="storage-mig-summary-row">
@@ -211,11 +254,22 @@ export function LegacyMigrationModal({
           {stage === 'running' && (
             <div class="storage-mig-progress-wrap">
               <div class="storage-mig-progress-head">
-                <span>{t(PHASES[activePhaseIdx].labelKey)}</span>
-                <span class="storage-mig-percent">{percent}%</span>
+                <span class="storage-mig-phase-title">
+                  <span>{activePhaseLabel}</span>
+                  {phaseCounter && (
+                    <span class="storage-mig-phase-meta storage-mig-tabular">{phaseCounter}</span>
+                  )}
+                </span>
+                <span class="storage-mig-percent storage-mig-tabular">{displayPercent}</span>
               </div>
-              <div class="storage-mig-progress-track" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
-                <div class="storage-mig-progress-fill" style={{ width: `${percent}%` }} />
+              <div
+                class="storage-mig-progress-track"
+                role="progressbar"
+                aria-valuenow={Math.round(exactPercent)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div class="storage-mig-progress-fill" style={{ width: `${exactPercent}%` }} />
               </div>
               <div class="storage-mig-steps">
                 {PHASES.map((phase, idx) => {
@@ -274,8 +328,8 @@ export function LegacyMigrationModal({
             </>
           )}
           {stage === 'running' && (
-            <button type="button" class="btn btn-secondary" disabled>
-              {percent}%
+            <button type="button" class="btn btn-secondary storage-mig-tabular" disabled>
+              {displayPercent}
             </button>
           )}
           {stage === 'done' && (

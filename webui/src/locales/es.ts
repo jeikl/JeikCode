@@ -935,6 +935,8 @@ export const es: Record<keyof typeof en, string> = {
   'storage.rowSessionsVal': '{count} sesiones ({size})',
   'storage.rowEstimate': 'Tiempo estimado',
   'storage.rowEstimateVal': 'Aprox. {min}–{max} s',
+  'storage.scanning': 'Calculando…',
+  'storage.waitingScan': 'Esperando a que termine el análisis',
   'storage.rowSafety': 'Garantía de seguridad',
   'storage.rowSafetyVal': 'Archivo comprimido automático con reversión en un clic',
   'storage.dismissLabel': 'No volver a recordar',

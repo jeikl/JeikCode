@@ -935,6 +935,8 @@ export const ru: Record<keyof typeof en, string> = {
   'storage.rowSessionsVal': '{count} сессий ({size})',
   'storage.rowEstimate': 'Ожидаемое время',
   'storage.rowEstimateVal': 'Около {min}–{max} с',
+  'storage.scanning': 'Подсчёт…',
+  'storage.waitingScan': 'Ожидание завершения подсчёта',
   'storage.rowSafety': 'Гарантия безопасности',
   'storage.rowSafetyVal': 'Автоматический сжатый архив и откат в один клик',
   'storage.dismissLabel': 'Больше не напоминать',

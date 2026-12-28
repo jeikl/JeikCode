@@ -935,6 +935,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'storage.rowSessionsVal': '{count} 個工作階段（{size}）',
   'storage.rowEstimate': '預估耗時',
   'storage.rowEstimateVal': '約 {min}–{max} 秒',
+  'storage.scanning': '統計中…',
+  'storage.waitingScan': '等待統計完成後自動開始',
   'storage.rowSafety': '安全保障',
   'storage.rowSafetyVal': '自動壓縮封存並支援隨時一鍵回滾',
   'storage.dismissLabel': '不再提示此遷移提醒',

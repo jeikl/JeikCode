@@ -31446,11 +31446,26 @@ input.task-log-input-field {
   background: var(--app-input-secondary-background);
   overflow: hidden;
 }
+.storage-mig-tabular {
+  font-variant-numeric: tabular-nums;
+}
+.storage-mig-phase-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.storage-mig-phase-meta {
+  font-family: var(--app-monospace-font-family);
+  font-size: 12px;
+  color: var(--app-secondary-foreground);
+  white-space: nowrap;
+}
 .storage-mig-progress-fill {
   height: 100%;
   border-radius: 999px;
   background: var(--app-brand);
-  transition: width 0.25s ease;
+  transition: width 0.16s linear;
 }
 .storage-mig-steps {
   display: grid;

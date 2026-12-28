@@ -935,6 +935,8 @@ export const ko: Record<keyof typeof en, string> = {
   'storage.rowSessionsVal': '{count}개 세션 ({size})',
   'storage.rowEstimate': '예상 소요 시간',
   'storage.rowEstimateVal': '약 {min}–{max}초',
+  'storage.scanning': '집계 중…',
+  'storage.waitingScan': '집계 완료 후 자동 시작',
   'storage.rowSafety': '안전 보장',
   'storage.rowSafetyVal': '자동 압축 보관 및 언제든 원클릭 복원 지원',
   'storage.dismissLabel': '다시 표시하지 않기',

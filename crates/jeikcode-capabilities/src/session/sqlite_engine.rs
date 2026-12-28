@@ -1619,17 +1619,37 @@ impl ShardedSqliteEngine {
     }
 
     pub fn quick_check_all(&self) -> io::Result<()> {
+        self.quick_check_all_with_progress(|_, _| {})
+    }
+
+    pub fn quick_check_all_with_progress(
+        &self,
+        mut on_step: impl FnMut(usize, usize),
+    ) -> io::Result<()> {
+        let total = 1 + self.shards.len();
         self.catalog.quick_check()?;
-        for shard in &self.shards {
+        on_step(1, total);
+        for (idx, shard) in self.shards.iter().enumerate() {
             shard.quick_check()?;
+            on_step(idx + 2, total);
         }
         Ok(())
     }
 
     pub fn checkpoint_and_optimize_all(&self) -> io::Result<()> {
+        self.checkpoint_and_optimize_all_with_progress(|_, _| {})
+    }
+
+    pub fn checkpoint_and_optimize_all_with_progress(
+        &self,
+        mut on_step: impl FnMut(usize, usize),
+    ) -> io::Result<()> {
+        let total = 1 + self.shards.len();
         self.catalog.maintain()?;
-        for shard in &self.shards {
+        on_step(1, total);
+        for (idx, shard) in self.shards.iter().enumerate() {
             shard.maintain()?;
+            on_step(idx + 2, total);
         }
         Ok(())
     }

@@ -1399,7 +1399,7 @@ export function App() {
             snap.runtime_ready &&
             snap.mode === 'legacy' &&
             !snap.dismissed &&
-            snap.legacy_session_count > 0
+            (snap.has_legacy_files || snap.legacy_session_count > 0)
           ) {
             setShowMigrationModal(true);
           }
@@ -1407,7 +1407,7 @@ export function App() {
         .catch(() => {
           /* older daemon without Stage 5C routes */
         });
-    }, 3500);
+    }, 200);
     return () => window.clearTimeout(timer);
   }, [
     showUpdateDialog,
