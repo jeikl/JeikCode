@@ -1,5 +1,5 @@
-//! Global SHA-256 content-addressed blob pool (`data/blobs/`) with `zstd` framing
-//! and a SQLite `blobs_meta` LRU/TTL index.
+//! Global SHA-256 content-addressed blob pool (`data/blobs/`) storing raw uncompressed bytes
+//! and a SQLite `blobs_meta` LRU/TTL index (legacy `JEIKCODE-ZSTD-V1\0` blobs remain readable).
 //!
 //! Converges oversized tool outputs (`tool_artifact`), deduplicated display images (`image`),
 //! and static evaluation context bundles (`eval_bundle`) into a single 256-bucket shard tree:
@@ -145,7 +145,7 @@ pub fn compress_zstd_bytes(bytes: &[u8]) -> Vec<u8> {
     bytes.to_vec()
 }
 
-/// Decode a payload written by [`compress_zstd_bytes`] or raw uncompressed bytes.
+/// Return raw uncompressed bytes directly, or decode a legacy `JEIKCODE-ZSTD-V1\0`-framed payload.
 pub fn decompress_zstd_bytes(raw: &[u8]) -> io::Result<Vec<u8>> {
     if raw.len() >= BLOB_ZSTD_HEADER_LEN && raw.starts_with(BLOB_ZSTD_MAGIC) {
         let expected = u64::from_le_bytes(
@@ -458,7 +458,7 @@ impl GlobalBlobStore {
         let _ = tx.commit();
     }
 
-    /// Read full logical bytes for `sha256`, transparently decoding `JEIKCODE-ZSTD-V1\0`.
+    /// Read full logical bytes for `sha256`, transparently decoding legacy `JEIKCODE-ZSTD-V1\0` frames.
     pub fn get_bytes(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         if !is_valid_sha256(sha256) {
             return Ok(None);
@@ -474,7 +474,7 @@ impl GlobalBlobStore {
         Ok(Some(decoded))
     }
 
-    /// Read raw decompressed bytes together with the stored MIME type for HTTP serving.
+    /// Read raw bytes together with the stored MIME type for HTTP serving (decoding legacy zstd frames if present).
     pub fn get_typed(&self, sha256: &str) -> io::Result<Option<(Vec<u8>, Option<String>)>> {
         let Some(bytes) = self.get_bytes(sha256)? else {
             return Ok(None);
@@ -506,7 +506,7 @@ impl GlobalBlobStore {
         Ok(Some(bytes[start..end].to_vec()))
     }
 
-    /// Return the logical uncompressed byte size of `sha256`, or `None` if absent or invalid.
+    /// Return the logical byte size of `sha256`, or `None` if absent or invalid.
     pub fn size(&self, sha256: &str) -> io::Result<Option<u64>> {
         if !is_valid_sha256(sha256) {
             return Ok(None);
