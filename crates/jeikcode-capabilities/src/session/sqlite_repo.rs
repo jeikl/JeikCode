@@ -25,7 +25,7 @@ use super::blob_store::{
 use super::now_ms;
 use super::sqlite_engine::ShardedSqliteEngine;
 
-const MAX_FTS_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_FTS_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 const CONTEXT_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(10);
 const CONTEXT_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 2;
 const CONTEXT_SNAPSHOT_CACHE_MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
@@ -363,7 +363,7 @@ pub struct TimelineSearchHit {
     pub created_at_ms: u64,
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }

@@ -2784,6 +2784,119 @@ impl SessionManager {
         Ok(Some(records))
     }
 
+    /// Single-pass migration helper: dehydrate inline base64 images into `blobs` while parsing
+    /// `DisplayRecord`s for `timeline_items` with exact `parse_display_records_bytes` semantics,
+    /// avoiding double disk reads, double JSON parses, and blob hydrate→re-decode round-trips.
+    #[cfg(feature = "codeintel")]
+    pub(crate) fn dehydrate_and_parse_display_bytes(
+        blobs: &super::blob_store::GlobalBlobStore,
+        sid: &str,
+        meta: Option<&DisplayMeta>,
+        bytes: &[u8],
+    ) -> (Vec<u8>, bool, Option<Vec<DisplayRecord>>) {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut changed = false;
+        let mut valid_timeline =
+            meta.is_some_and(|m| m.complete && matches!(m.v, 2 | 3 | 4 | DISPLAY_VERSION));
+        let mut records = if valid_timeline {
+            Vec::new()
+        } else {
+            Vec::new()
+        };
+        let mut last_seq = 0u64;
+        let mut lines = bytes.split(|byte| *byte == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            let is_last = lines.peek().is_none();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<DisplayRecord>(line) {
+                Ok(mut record) => {
+                    let has_inline = record.images.iter().any(|img| {
+                        !img.data.is_empty()
+                            && !img
+                                .data
+                                .starts_with(super::blob_store::IMAGE_BLOB_REF_PREFIX)
+                    });
+                    if has_inline {
+                        let before: Vec<String> =
+                            record.images.iter().map(|i| i.data.clone()).collect();
+                        blobs.dehydrate_display_images(&mut record.images);
+                        blobs.record_image_refs_from_display("session", sid, &record.images);
+                        let rec_changed = record
+                            .images
+                            .iter()
+                            .zip(before.iter())
+                            .any(|(img, prev)| img.data != *prev);
+                        if rec_changed {
+                            changed = true;
+                            if let Ok(encoded) = serde_json::to_vec(&record) {
+                                out.extend_from_slice(&encoded);
+                                out.push(b'\n');
+                            } else {
+                                out.extend_from_slice(line);
+                                out.push(b'\n');
+                            }
+                        } else {
+                            out.extend_from_slice(line);
+                            out.push(b'\n');
+                        }
+                    } else {
+                        if !record.images.is_empty() {
+                            blobs.record_image_refs_from_display("session", sid, &record.images);
+                        }
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    }
+                    if valid_timeline {
+                        if records.len() >= MAX_DISPLAY_LINES
+                            || !matches!(record.v, 2 | 3 | 4 | DISPLAY_VERSION)
+                        {
+                            valid_timeline = false;
+                            records.clear();
+                        } else {
+                            if matches!(record.v, 4 | DISPLAY_VERSION) {
+                                if record.seq == 0 || record.seq <= last_seq {
+                                    valid_timeline = false;
+                                    records.clear();
+                                    continue;
+                                }
+                                last_seq = record.seq;
+                            }
+                            if record.v == 4 {
+                                normalize_v4_record(&mut record);
+                            }
+                            records.push(record);
+                        }
+                    }
+                }
+                Err(_) => {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                    if valid_timeline {
+                        if is_last {
+                            break;
+                        }
+                        valid_timeline = false;
+                        records.clear();
+                    }
+                }
+            }
+        }
+        if valid_timeline {
+            if let Some(m) = meta {
+                if matches!(m.v, 4 | DISPLAY_VERSION) && m.last_seq != last_seq {
+                    return (out, changed, None);
+                }
+                if m.v == 4 {
+                    records = normalize_v4_unanchored_notices(records);
+                }
+                return (out, changed, Some(records));
+            }
+        }
+        (out, changed, None)
+    }
+
     /// Read a complete display log without hydrating `blob:<sha256>` images into base64.
     /// Internal rewrite/upsert callers use this to avoid multi-megabyte base64 churn.
     pub fn read_display_raw(

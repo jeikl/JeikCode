@@ -392,6 +392,206 @@ fn mmap_pragma_sql() -> &'static str {
     )
 }
 
+pub(crate) const CATALOG_FTS_TRIGGERS_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS sessions_ai AFTER INSERT ON sessions BEGIN
+    INSERT INTO sessions_fts(rowid, name, working_dir)
+    VALUES (new.doc_id, new.name, new.working_dir);
+END;
+CREATE TRIGGER IF NOT EXISTS sessions_ad AFTER DELETE ON sessions BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, name, working_dir)
+    VALUES ('delete', old.doc_id, old.name, old.working_dir);
+END;
+CREATE TRIGGER IF NOT EXISTS sessions_au AFTER UPDATE OF name, working_dir ON sessions BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, name, working_dir)
+    VALUES ('delete', old.doc_id, old.name, old.working_dir);
+    INSERT INTO sessions_fts(rowid, name, working_dir)
+    VALUES (new.doc_id, new.name, new.working_dir);
+END;";
+
+const DROP_CATALOG_FTS_TRIGGERS_SQL: &str = "
+DROP TRIGGER IF EXISTS sessions_ai;
+DROP TRIGGER IF EXISTS sessions_ad;
+DROP TRIGGER IF EXISTS sessions_au;";
+
+pub(crate) const SHARD_FTS_TRIGGERS_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS timeline_ai AFTER INSERT ON timeline_items BEGIN
+    INSERT INTO timeline_fts(
+        rowid, content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
+    ) VALUES (
+        new.doc_id, new.content_text, COALESCE(new.reasoning_text, ''),
+        COALESCE(new.tool_name, ''), COALESCE(new.tool_args_idx, ''),
+        COALESCE(new.tool_output_idx, '')
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS timeline_ad AFTER DELETE ON timeline_items BEGIN
+    INSERT INTO timeline_fts(
+        timeline_fts, rowid, content_text, reasoning_text, tool_name,
+        tool_args_idx, tool_output_idx
+    ) VALUES (
+        'delete', old.doc_id, old.content_text, COALESCE(old.reasoning_text, ''),
+        COALESCE(old.tool_name, ''), COALESCE(old.tool_args_idx, ''),
+        COALESCE(old.tool_output_idx, '')
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS timeline_au AFTER UPDATE OF
+    content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
+    ON timeline_items
+BEGIN
+    INSERT INTO timeline_fts(
+        timeline_fts, rowid, content_text, reasoning_text, tool_name,
+        tool_args_idx, tool_output_idx
+    ) VALUES (
+        'delete', old.doc_id, old.content_text, COALESCE(old.reasoning_text, ''),
+        COALESCE(old.tool_name, ''), COALESCE(old.tool_args_idx, ''),
+        COALESCE(old.tool_output_idx, '')
+    );
+    INSERT INTO timeline_fts(
+        rowid, content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
+    ) VALUES (
+        new.doc_id, new.content_text, COALESCE(new.reasoning_text, ''),
+        COALESCE(new.tool_name, ''), COALESCE(new.tool_args_idx, ''),
+        COALESCE(new.tool_output_idx, '')
+    );
+END;";
+
+const DROP_SHARD_FTS_TRIGGERS_SQL: &str = "
+DROP TRIGGER IF EXISTS timeline_ai;
+DROP TRIGGER IF EXISTS timeline_ad;
+DROP TRIGGER IF EXISTS timeline_au;";
+
+/// Dynamically budget per-shard SQLite page cache for isolated staging bulk load
+/// across any configured `shard_count` (`1 | 4 | 8 | 16`) and host RAM.
+pub(crate) fn staging_cache_kib_per_shard(shard_count: usize) -> i64 {
+    let effective_ram = crate::sys_mem::detect_effective_memory_bytes().unwrap_or(4 * GIB);
+    let total_budget_bytes = (effective_ram / 16).clamp(32 * MIB, 512 * MIB);
+    let per_shard_bytes = (total_budget_bytes / shard_count.max(1) as u64).clamp(4 * MIB, 64 * MIB);
+    (per_shard_bytes / 1024) as i64
+}
+
+fn configure_staging_conn(conn: &Connection, cache_kib: i64) -> io::Result<()> {
+    conn.execute_batch(&format!(
+        "PRAGMA auto_vacuum = INCREMENTAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA locking_mode = EXCLUSIVE;
+         PRAGMA journal_mode = OFF;
+         PRAGMA synchronous = OFF;
+         PRAGMA cache_size = -{cache_kib};"
+    ))
+    .map_err(io_err)
+}
+
+fn finalize_staging_conn(
+    conn: &Connection,
+    fts_rebuild_sql: &str,
+    triggers_sql: &str,
+    durability: SyncDurability,
+) -> io::Result<()> {
+    conn.execute_batch(fts_rebuild_sql).map_err(io_err)?;
+    conn.execute_batch(triggers_sql).map_err(io_err)?;
+    conn.execute_batch(
+        "PRAGMA locking_mode = NORMAL;
+         PRAGMA journal_mode = WAL;
+         PRAGMA cache_size = -2048;
+         PRAGMA wal_autocheckpoint = 500;
+         PRAGMA journal_size_limit = 67108864;",
+    )
+    .map_err(io_err)?;
+    conn.execute_batch(mmap_pragma_sql()).map_err(io_err)?;
+    conn.execute_batch(durability.pragma_sql())
+        .map_err(io_err)?;
+    let msg: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(io_err)?;
+    if !msg.eq_ignore_ascii_case("ok") {
+        return Err(io_err(format!("quick_check failed: {msg}")));
+    }
+    conn.execute_batch(
+        "PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA optimize;",
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
+/// Open an isolated staging `catalog.db` with bulk-load PRAGMAs and FTS triggers deferred.
+pub(crate) fn open_staging_catalog_conn(
+    path: &Path,
+    shard_count: usize,
+    cache_kib: i64,
+) -> io::Result<Connection> {
+    if !ALLOWED_SHARD_COUNTS.contains(&shard_count) {
+        return Err(io_err(format!(
+            "invalid shard_count {shard_count}; expected one of {ALLOWED_SHARD_COUNTS:?}"
+        )));
+    }
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(io_err)?;
+    configure_staging_conn(&conn, cache_kib)?;
+    migrate_catalog(&mut conn)?;
+    let ts = now_ms().max(0);
+    conn.execute(
+        "INSERT INTO kv_state (namespace, key, value_json, updated_at_ms)
+         VALUES ('app', 'shard_count', ?1, ?2)
+         ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json",
+        params![shard_count.to_string(), ts],
+    )
+    .map_err(io_err)?;
+    conn.execute_batch(DROP_CATALOG_FTS_TRIGGERS_SQL)
+        .map_err(io_err)?;
+    Ok(conn)
+}
+
+/// Open an isolated staging shard DB with bulk-load PRAGMAs and FTS triggers deferred.
+pub(crate) fn open_staging_shard_conn(path: &Path, cache_kib: i64) -> io::Result<Connection> {
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(io_err)?;
+    configure_staging_conn(&conn, cache_kib)?;
+    migrate_shard(&mut conn)?;
+    conn.execute_batch(DROP_SHARD_FTS_TRIGGERS_SQL)
+        .map_err(io_err)?;
+    Ok(conn)
+}
+
+/// Rebuild `sessions_fts`, restore triggers and production WAL PRAGMAs, verify `quick_check`,
+/// and truncate the WAL cleanly on a staging `catalog.db`.
+pub(crate) fn finalize_staging_catalog_conn(
+    conn: &Connection,
+    durability: SyncDurability,
+) -> io::Result<()> {
+    finalize_staging_conn(
+        conn,
+        "INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild');",
+        CATALOG_FTS_TRIGGERS_SQL,
+        durability,
+    )
+}
+
+/// Rebuild `timeline_fts`, restore triggers and production WAL PRAGMAs, verify `quick_check`,
+/// and truncate the WAL cleanly on a staging shard DB.
+pub(crate) fn finalize_staging_shard_conn(
+    conn: &Connection,
+    durability: SyncDurability,
+) -> io::Result<()> {
+    finalize_staging_conn(
+        conn,
+        "INSERT INTO timeline_fts(timeline_fts) VALUES('rebuild');",
+        SHARD_FTS_TRIGGERS_SQL,
+        durability,
+    )
+}
+
 fn configure_writer_conn(conn: &Connection, durability: SyncDurability) -> io::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -514,20 +714,6 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
              content_rowid='doc_id',
              tokenize='trigram'
          );
-         CREATE TRIGGER IF NOT EXISTS sessions_ai AFTER INSERT ON sessions BEGIN
-             INSERT INTO sessions_fts(rowid, name, working_dir)
-             VALUES (new.doc_id, new.name, new.working_dir);
-         END;
-         CREATE TRIGGER IF NOT EXISTS sessions_ad AFTER DELETE ON sessions BEGIN
-             INSERT INTO sessions_fts(sessions_fts, rowid, name, working_dir)
-             VALUES ('delete', old.doc_id, old.name, old.working_dir);
-         END;
-         CREATE TRIGGER IF NOT EXISTS sessions_au AFTER UPDATE OF name, working_dir ON sessions BEGIN
-             INSERT INTO sessions_fts(sessions_fts, rowid, name, working_dir)
-             VALUES ('delete', old.doc_id, old.name, old.working_dir);
-             INSERT INTO sessions_fts(rowid, name, working_dir)
-             VALUES (new.doc_id, new.name, new.working_dir);
-         END;
 
          CREATE TABLE IF NOT EXISTS session_leases (
              session_id      TEXT PRIMARY KEY,
@@ -547,6 +733,7 @@ fn migrate_catalog(conn: &mut Connection) -> io::Result<()> {
          ) STRICT, WITHOUT ROWID;",
     )
     .map_err(io_err)?;
+    tx.execute_batch(CATALOG_FTS_TRIGGERS_SQL).map_err(io_err)?;
     if version < 3 {
         let rows: Vec<(String, String)> = {
             let mut stmt = tx
@@ -683,45 +870,6 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              content_rowid='doc_id',
              tokenize='trigram'
          );
-         CREATE TRIGGER IF NOT EXISTS timeline_ai AFTER INSERT ON timeline_items BEGIN
-             INSERT INTO timeline_fts(
-                 rowid, content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
-             ) VALUES (
-                 new.doc_id, new.content_text, COALESCE(new.reasoning_text, ''),
-                 COALESCE(new.tool_name, ''), COALESCE(new.tool_args_idx, ''),
-                 COALESCE(new.tool_output_idx, '')
-             );
-         END;
-         CREATE TRIGGER IF NOT EXISTS timeline_ad AFTER DELETE ON timeline_items BEGIN
-             INSERT INTO timeline_fts(
-                 timeline_fts, rowid, content_text, reasoning_text, tool_name,
-                 tool_args_idx, tool_output_idx
-             ) VALUES (
-                 'delete', old.doc_id, old.content_text, COALESCE(old.reasoning_text, ''),
-                 COALESCE(old.tool_name, ''), COALESCE(old.tool_args_idx, ''),
-                 COALESCE(old.tool_output_idx, '')
-             );
-         END;
-         CREATE TRIGGER IF NOT EXISTS timeline_au AFTER UPDATE OF
-             content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
-             ON timeline_items
-         BEGIN
-             INSERT INTO timeline_fts(
-                 timeline_fts, rowid, content_text, reasoning_text, tool_name,
-                 tool_args_idx, tool_output_idx
-             ) VALUES (
-                 'delete', old.doc_id, old.content_text, COALESCE(old.reasoning_text, ''),
-                 COALESCE(old.tool_name, ''), COALESCE(old.tool_args_idx, ''),
-                 COALESCE(old.tool_output_idx, '')
-             );
-             INSERT INTO timeline_fts(
-                 rowid, content_text, reasoning_text, tool_name, tool_args_idx, tool_output_idx
-             ) VALUES (
-                 new.doc_id, new.content_text, COALESCE(new.reasoning_text, ''),
-                 COALESCE(new.tool_name, ''), COALESCE(new.tool_args_idx, ''),
-                 COALESCE(new.tool_output_idx, '')
-             );
-         END;
 
          CREATE TABLE IF NOT EXISTS timeline_parts (
              part_id       TEXT PRIMARY KEY,
@@ -779,6 +927,7 @@ fn migrate_shard(conn: &mut Connection) -> io::Result<()> {
              ON session_doc_chunks(session_id, doc_kind, byte_offset);",
     )
     .map_err(io_err)?;
+    tx.execute_batch(SHARD_FTS_TRIGGERS_SQL).map_err(io_err)?;
     if version < 3 {
         let cols: Vec<String> = {
             let mut stmt = tx

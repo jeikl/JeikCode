@@ -39,6 +39,35 @@ const META_VERSION_KEY: &str = "legacy_migrate_schema_version";
 const META_PROVIDER_INIT_KEY: &str = "provider_activity_initialized";
 
 static MIGRATE_SPAWNED: AtomicBool = AtomicBool::new(false);
+static STAGE4B_RUN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+pub(crate) fn acquire_stage4b_lock() -> std::sync::MutexGuard<'static, ()> {
+    STAGE4B_RUN_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn try_acquire_stage4b_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    STAGE4B_RUN_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .try_lock()
+        .ok()
+}
+
+fn migration_taking_over(home: &Path) -> bool {
+    #[cfg(feature = "codeintel")]
+    {
+        if super::storage_migration::is_migration_busy()
+            || super::sqlite_engine::active_storage_engine_mode(home)
+                == super::sqlite_engine::StorageEngineMode::Sqlite
+        {
+            return true;
+        }
+    }
+    let _ = home;
+    false
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LegacyMigrationReport {
@@ -83,7 +112,16 @@ pub fn spawn_legacy_data_migration(home: PathBuf) {
         .name("jeikcode-legacy-migrate".into())
         .spawn(move || {
             std::thread::sleep(STARTUP_DELAY);
-            let report = run_legacy_data_migration(&home);
+            if migration_taking_over(&home) {
+                return;
+            }
+            let Some(_guard) = try_acquire_stage4b_lock() else {
+                return;
+            };
+            if migration_taking_over(&home) {
+                return;
+            }
+            let report = run_legacy_data_migration_inner(&home, false, true, |_, _| {});
             let total_work = report.provider_activity_rows
                 + report.telemetry_kv_migrated
                 + report.tool_metrics_migrated
@@ -123,6 +161,58 @@ pub fn run_legacy_data_migration(home: &Path) -> LegacyMigrationReport {
 /// Execute one idempotent Stage 4B migration pass against `home`, reporting `(done, total)` sessions.
 pub fn run_legacy_data_migration_with_progress(
     home: &Path,
+    on_progress: impl FnMut(u64, u64),
+) -> LegacyMigrationReport {
+    let _guard = acquire_stage4b_lock();
+    run_legacy_data_migration_inner(home, false, false, on_progress)
+}
+
+/// Execute Stage 4B telemetry/trace/activity migration without rewriting inline images on disk.
+/// Caller MUST already hold [`acquire_stage4b_lock`] for the entire cutover so the delayed
+/// background Stage 4B thread cannot concurrently mutate `sessions/` or `eval/`.
+pub(crate) fn run_legacy_telemetry_migration_unlocked_with_progress(
+    home: &Path,
+    on_progress: impl FnMut(u64, u64),
+) -> LegacyMigrationReport {
+    run_legacy_data_migration_inner(home, true, false, on_progress)
+}
+
+/// Record `legacy_migrate_schema_version` after a full SQLite cutover commits cleanly.
+pub(crate) fn mark_legacy_migrate_done(home: &Path) {
+    let db_path = home.join("data").join("telemetry.db");
+    if let Ok(db) = TelemetryDb::open_shared(db_path) {
+        db.set_meta_value(META_VERSION_KEY, &LEGACY_MIGRATE_SCHEMA_VERSION.to_string());
+        db.flush();
+    }
+}
+
+fn flush_and_remove_sidecars(
+    db: &TelemetryDb,
+    pending_removals: &mut Vec<(PathBuf, bool)>,
+    dirty_since_flush: &mut usize,
+    report: &mut LegacyMigrationReport,
+) -> bool {
+    if *dirty_since_flush > 0 {
+        db.flush();
+        *dirty_since_flush = 0;
+    }
+    let mut trace_remove_failed = false;
+    for (path, is_trace) in pending_removals.drain(..) {
+        if path.is_file() {
+            if fs::remove_file(&path).is_ok() {
+                report.sidecars_removed = report.sidecars_removed.saturating_add(1);
+            } else if is_trace {
+                trace_remove_failed = true;
+            }
+        }
+    }
+    !trace_remove_failed
+}
+
+fn run_legacy_data_migration_inner(
+    home: &Path,
+    skip_inline_images: bool,
+    yield_to_foreground_migration: bool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> LegacyMigrationReport {
     let mut report = LegacyMigrationReport::default();
@@ -161,7 +251,14 @@ pub fn run_legacy_data_migration_with_progress(
 
     let mut bundle_cache: HashMap<String, String> = HashMap::new();
     let mut remaining_trace_files = false;
-    let mut image_budget = MAX_IMAGE_MIGRATE_SESSIONS_PER_PASS;
+    let mut image_budget = if skip_inline_images {
+        0
+    } else {
+        MAX_IMAGE_MIGRATE_SESSIONS_PER_PASS
+    };
+    let mut pending_removals: Vec<(PathBuf, bool)> = Vec::new();
+    let mut dirty_since_flush: usize = 0;
+    const FLUSH_BATCH_SIDECARS: usize = 128;
 
     let mut bucket_targets: Vec<(PathBuf, Vec<String>)> = Vec::new();
     let mut total_sessions = 0u64;
@@ -182,8 +279,15 @@ pub fn run_legacy_data_migration_with_progress(
     }
 
     for (bucket_path, session_ids) in bucket_targets {
+        if yield_to_foreground_migration && migration_taking_over(home) {
+            break;
+        }
         let mgr = SessionManager::with_root(&bucket_path);
         for sid in session_ids {
+            if yield_to_foreground_migration && migration_taking_over(home) {
+                remaining_trace_files = true;
+                break;
+            }
             processed_sessions = processed_sessions.saturating_add(1);
             let needs_telemetry = bucket_path.join(format!("{sid}.telemetry.json")).is_file();
             let needs_metrics = bucket_path
@@ -233,13 +337,34 @@ pub fn run_legacy_data_migration_with_progress(
             };
 
             if needs_telemetry {
-                migrate_session_telemetry(&db, &bucket_path, &sid, &mut report);
+                migrate_session_telemetry(
+                    &db,
+                    &bucket_path,
+                    &sid,
+                    &mut pending_removals,
+                    &mut dirty_since_flush,
+                    &mut report,
+                );
             }
             if needs_metrics {
-                migrate_tool_metrics(&db, &bucket_path, &sid, &mut report);
+                migrate_tool_metrics(
+                    &db,
+                    &bucket_path,
+                    &sid,
+                    &mut pending_removals,
+                    &mut dirty_since_flush,
+                    &mut report,
+                );
             }
             if needs_switches {
-                migrate_model_switches(&db, &bucket_path, &sid, &mut report);
+                migrate_model_switches(
+                    &db,
+                    &bucket_path,
+                    &sid,
+                    &mut pending_removals,
+                    &mut dirty_since_flush,
+                    &mut report,
+                );
             }
             if needs_trace {
                 let ok = migrate_trace_files(
@@ -250,6 +375,8 @@ pub fn run_legacy_data_migration_with_progress(
                     &sid,
                     &trace_old,
                     &trace_cur,
+                    &mut pending_removals,
+                    &mut dirty_since_flush,
                     &mut report,
                 );
                 if !ok {
@@ -273,7 +400,25 @@ pub fn run_legacy_data_migration_with_progress(
                     report.has_more_images = true;
                 }
             }
+            if pending_removals.len() >= FLUSH_BATCH_SIDECARS {
+                if !flush_and_remove_sidecars(
+                    &db,
+                    &mut pending_removals,
+                    &mut dirty_since_flush,
+                    &mut report,
+                ) {
+                    remaining_trace_files = true;
+                }
+            }
             on_progress(processed_sessions, total_sessions);
+        }
+        if !flush_and_remove_sidecars(
+            &db,
+            &mut pending_removals,
+            &mut dirty_since_flush,
+            &mut report,
+        ) {
+            remaining_trace_files = true;
         }
     }
 
@@ -307,12 +452,39 @@ pub fn run_legacy_data_migration_with_progress(
         }
     }
 
-    if !remaining_trace_files && report.skipped_leased == 0 && eval_bundles_dir.is_dir() {
+    if !flush_and_remove_sidecars(
+        &db,
+        &mut pending_removals,
+        &mut dirty_since_flush,
+        &mut report,
+    ) {
+        remaining_trace_files = true;
+    }
+
+    if !yield_to_foreground_migration
+        && !remaining_trace_files
+        && report.skipped_leased == 0
+        && eval_bundles_dir.is_dir()
+    {
+        remove_legacy_eval_bundles(&eval_bundles_dir, &mut report);
+    } else if yield_to_foreground_migration
+        && !migration_taking_over(home)
+        && !remaining_trace_files
+        && report.skipped_leased == 0
+        && eval_bundles_dir.is_dir()
+    {
         remove_legacy_eval_bundles(&eval_bundles_dir, &mut report);
     }
 
-    db.flush();
-    if report.skipped_leased == 0 && !report.has_more_images && !remaining_trace_files {
+    if dirty_since_flush > 0 {
+        db.flush();
+    }
+    if !skip_inline_images
+        && !(yield_to_foreground_migration && migration_taking_over(home))
+        && report.skipped_leased == 0
+        && !report.has_more_images
+        && !remaining_trace_files
+    {
         db.set_meta_value(META_VERSION_KEY, &LEGACY_MIGRATE_SCHEMA_VERSION.to_string());
         db.flush();
     }
@@ -384,6 +556,8 @@ fn migrate_session_telemetry(
     db: &TelemetryDb,
     bucket_path: &Path,
     sid: &str,
+    pending_removals: &mut Vec<(PathBuf, bool)>,
+    dirty_since_flush: &mut usize,
     report: &mut LegacyMigrationReport,
 ) {
     let path = bucket_path.join(format!("{sid}.telemetry.json"));
@@ -393,21 +567,21 @@ fn migrate_session_telemetry(
         };
         if let Ok(parsed) = serde_json::from_str::<SessionTelemetry>(&raw) {
             db.upsert_session_telemetry(sid, raw, parsed.rev, parsed.updated_at_ms);
-            db.flush();
+            *dirty_since_flush = dirty_since_flush.saturating_add(1);
             report.telemetry_kv_migrated = report.telemetry_kv_migrated.saturating_add(1);
         } else {
             return;
         }
     }
-    if fs::remove_file(&path).is_ok() {
-        report.sidecars_removed = report.sidecars_removed.saturating_add(1);
-    }
+    pending_removals.push((path, false));
 }
 
 fn migrate_tool_metrics(
     db: &TelemetryDb,
     bucket_path: &Path,
     sid: &str,
+    pending_removals: &mut Vec<(PathBuf, bool)>,
+    dirty_since_flush: &mut usize,
     report: &mut LegacyMigrationReport,
 ) {
     let path = bucket_path.join(format!("{sid}.toolmetrics.jsonl"));
@@ -429,19 +603,19 @@ fn migrate_tool_metrics(
             }
         }
         if count > 0 {
-            db.flush();
+            *dirty_since_flush = dirty_since_flush.saturating_add(1);
             report.tool_metrics_migrated = report.tool_metrics_migrated.saturating_add(count);
         }
     }
-    if fs::remove_file(&path).is_ok() {
-        report.sidecars_removed = report.sidecars_removed.saturating_add(1);
-    }
+    pending_removals.push((path, false));
 }
 
 fn migrate_model_switches(
     db: &TelemetryDb,
     bucket_path: &Path,
     sid: &str,
+    pending_removals: &mut Vec<(PathBuf, bool)>,
+    dirty_since_flush: &mut usize,
     report: &mut LegacyMigrationReport,
 ) {
     let path = bucket_path.join(format!("{sid}.model-switches.jsonl"));
@@ -461,13 +635,11 @@ fn migrate_model_switches(
             }
         }
         if count > 0 {
-            db.flush();
+            *dirty_since_flush = dirty_since_flush.saturating_add(1);
             report.model_switches_migrated = report.model_switches_migrated.saturating_add(count);
         }
     }
-    if fs::remove_file(&path).is_ok() {
-        report.sidecars_removed = report.sidecars_removed.saturating_add(1);
-    }
+    pending_removals.push((path, false));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -479,6 +651,8 @@ fn migrate_trace_files(
     sid: &str,
     trace_old: &Path,
     trace_cur: &Path,
+    pending_removals: &mut Vec<(PathBuf, bool)>,
+    dirty_since_flush: &mut usize,
     report: &mut LegacyMigrationReport,
 ) -> bool {
     if db.read_trace_records(sid).is_empty() {
@@ -586,21 +760,16 @@ fn migrate_trace_files(
             }
         }
         if imported > 0 {
-            db.flush();
+            *dirty_since_flush = dirty_since_flush.saturating_add(1);
             report.trace_sessions_migrated = report.trace_sessions_migrated.saturating_add(1);
         }
     }
-    let mut all_removed = true;
     for candidate in [trace_old, trace_cur] {
         if candidate.is_file() {
-            if fs::remove_file(candidate).is_ok() {
-                report.sidecars_removed = report.sidecars_removed.saturating_add(1);
-            } else {
-                all_removed = false;
-            }
+            pending_removals.push((candidate.to_path_buf(), true));
         }
     }
-    all_removed
+    true
 }
 
 fn resolve_legacy_bundle_sha(

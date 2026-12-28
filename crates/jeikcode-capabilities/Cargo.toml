@@ -135,7 +135,7 @@ sysinfo = { version = "0.32", default-features = false, features = ["system"], o
 # `setup` dùng lại tracing nền đã được khai báo cho utility tiến trình.
 # `setup` seeds.rs decompresses/unpacks the embedded tar.zst seed archive at first
 # run. Same crates as the build-dependencies packer (separate dep trees). Optional.
-zstd = { version = "0.13", optional = true }
+zstd = { version = "0.13", optional = true, features = ["zstdmt"] }
 bincode = { version = "1", optional = true }
 rayon = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
