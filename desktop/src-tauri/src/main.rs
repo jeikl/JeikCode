@@ -116,22 +116,38 @@ fn new_window_action(url: &tauri::Url) -> LinkAction {
 }
 
 fn remember_webui_origin(slot: &Mutex<Option<WebuiOrigin>>, url: &str) {
+    remember_webui_origin_with_lock(slot, url, false);
+}
+
+fn remember_webui_origin_with_lock(
+    slot: &Mutex<Option<WebuiOrigin>>,
+    url: &str,
+    clear_token: bool,
+) {
     let Ok(parsed) = url.parse::<tauri::Url>() else {
         return;
     };
     let (Some(host), Some(port)) = (parsed.host_str(), parsed.port()) else {
         return;
     };
-    let token = parsed
-        .query_pairs()
-        .find(|(k, _)| k == "token")
-        .map(|(_, v)| v.into_owned())
-        .filter(|v| !v.is_empty());
+    let token = if clear_token {
+        None
+    } else {
+        parsed
+            .query_pairs()
+            .find(|(k, _)| k == "token")
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty())
+    };
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let preserved_token = guard
-        .as_ref()
-        .filter(|prev| prev.port == port && prev.host.eq_ignore_ascii_case(host))
-        .and_then(|prev| prev.token.clone());
+    let preserved_token = if clear_token {
+        None
+    } else {
+        guard
+            .as_ref()
+            .filter(|prev| prev.port == port && prev.host.eq_ignore_ascii_case(host))
+            .and_then(|prev| prev.token.clone())
+    };
     *guard = Some(WebuiOrigin {
         host: host.to_string(),
         port,
@@ -1109,6 +1125,7 @@ fn main() {
 
     let child = Mutex::new(None);
     let webui_origin_slot = Arc::new(Mutex::new(None));
+    let desktop_trust_slot = Arc::new(Mutex::new(DesktopTrustRuntime::default()));
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1127,9 +1144,14 @@ fn main() {
         )
         .manage(ChildSlot(child))
         .manage(WebuiOriginSlot(Arc::clone(&webui_origin_slot)))
+        .manage(DesktopTrustSlot(Arc::clone(&desktop_trust_slot)))
         .manage(PendingDesktopUpdate(tokio::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             desktop_shell_info,
+            desktop_get_trusted_token,
+            desktop_prepare_token_trust,
+            desktop_commit_token_trust,
+            desktop_revert_token_trust,
             terminal_check_status,
             terminal_install_cli,
             terminal_uninstall_cli,
@@ -1320,9 +1342,22 @@ fn main() {
                             *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
                         }
                         // 必须先记下地址再导航，否则这次 WebUI 会被当成外链弹出浏览器。
-                        remember_webui_origin(&webui_origin, &url);
+                        // 若 Token 已被外部修改，则保留后台服务运行，但剥离 ?token= 强制停留在验证页。
+                        let trust_path = desktop_trust_path();
+                        let preparing = handle
+                            .try_state::<DesktopTrustSlot>()
+                            .and_then(|s| {
+                                s.0.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .preparing_sha256
+                                    .clone()
+                            });
+                        let (launch_url, locked) =
+                            resolve_desktop_launch_url(&url, &trust_path, preparing.as_deref());
+                        remember_webui_origin_with_lock(&webui_origin, &launch_url, locked);
                         let _ = window.navigate(
-                            url.parse()
+                            launch_url
+                                .parse()
                                 .unwrap_or_else(|_| "about:blank".parse().expect("about:blank")),
                         );
                         supervise_webui(
@@ -1481,6 +1516,372 @@ fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
 struct ChildSlot(Mutex<Option<std::process::Child>>);
 
 struct WebuiOriginSlot(Arc<Mutex<Option<WebuiOrigin>>>);
+
+#[derive(Default)]
+struct DesktopTrustRuntime {
+    preparing_sha256: Option<String>,
+}
+
+struct DesktopTrustSlot(Arc<Mutex<DesktopTrustRuntime>>);
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct DesktopTokenTrust {
+    #[serde(default)]
+    trusted_token_sha256: Option<String>,
+    #[serde(default)]
+    pending_verify: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopTokenStatus {
+    token: Option<String>,
+    locked: bool,
+    reason: Option<String>,
+}
+
+fn sha256_hex(input: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = input.as_bytes().to_vec();
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let off = i * 4;
+            w[i] = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn desktop_trust_path() -> PathBuf {
+    jeikcode_dir()
+        .join("runtime")
+        .join("desktop-token-trust.json")
+}
+
+fn load_desktop_token_trust(path: &Path) -> Option<DesktopTokenTrust> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_desktop_token_trust_atomic(path: &Path, trust: &DesktopTokenTrust) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(body) = serde_json::to_string_pretty(trust) else {
+        return;
+    };
+    let tmp = path.with_file_name(format!(".desktop-token-trust.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        use std::io::Write as _;
+        file.write_all(body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.sync_data()
+    })();
+    if write_res.is_ok() {
+        #[cfg(windows)]
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::rename(&tmp, path);
+        }
+        #[cfg(not(windows))]
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn is_token_trusted_against(
+    trust: &DesktopTokenTrust,
+    preparing_sha256: Option<&str>,
+    candidate_token: &str,
+) -> bool {
+    let cand = sha256_hex(candidate_token.trim());
+    if preparing_sha256 == Some(cand.as_str()) {
+        return true;
+    }
+    if trust.pending_verify {
+        return false;
+    }
+    trust.trusted_token_sha256.as_deref() == Some(cand.as_str())
+}
+
+fn strip_token_query_param(url: &str) -> String {
+    let Ok(mut parsed) = url.parse::<tauri::Url>() else {
+        return url.to_string();
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "token")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn resolve_desktop_launch_url(
+    url: &str,
+    trust_path: &Path,
+    preparing_sha256: Option<&str>,
+) -> (String, bool) {
+    let token = url
+        .parse::<tauri::Url>()
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.into_owned())
+        })
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let Some(token) = token else {
+        return (url.to_string(), false);
+    };
+    match load_desktop_token_trust(trust_path) {
+        None => {
+            let trust = DesktopTokenTrust {
+                trusted_token_sha256: Some(sha256_hex(&token)),
+                pending_verify: false,
+            };
+            save_desktop_token_trust_atomic(trust_path, &trust);
+            (url.to_string(), false)
+        }
+        Some(mut trust) => {
+            if is_token_trusted_against(&trust, preparing_sha256, &token) {
+                (url.to_string(), false)
+            } else {
+                trust.pending_verify = true;
+                save_desktop_token_trust_atomic(trust_path, &trust);
+                (strip_token_query_param(url), true)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn desktop_get_trusted_token(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<DesktopTokenStatus, String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let (_, _, saved_token) = saved_webui_listen();
+    let origin_slot = app.state::<WebuiOriginSlot>();
+    let fallback_token = origin_slot
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|o| o.token.clone());
+    let active_token = saved_token.or(fallback_token);
+    let Some(active_token) = active_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(DesktopTokenStatus {
+            token: None,
+            locked: false,
+            reason: None,
+        });
+    };
+    let trust_path = desktop_trust_path();
+    let preparing = app
+        .state::<DesktopTrustSlot>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .preparing_sha256
+        .clone();
+    let mut trust = load_desktop_token_trust(&trust_path).unwrap_or_else(|| {
+        let initial = DesktopTokenTrust {
+            trusted_token_sha256: Some(sha256_hex(&active_token)),
+            pending_verify: false,
+        };
+        save_desktop_token_trust_atomic(&trust_path, &initial);
+        initial
+    });
+    if is_token_trusted_against(&trust, preparing.as_deref(), &active_token) {
+        if let Some(ref mut origin) = *origin_slot.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            origin.token = Some(active_token.clone());
+        }
+        Ok(DesktopTokenStatus {
+            token: Some(active_token),
+            locked: false,
+            reason: None,
+        })
+    } else {
+        if !trust.pending_verify {
+            trust.pending_verify = true;
+            save_desktop_token_trust_atomic(&trust_path, &trust);
+        }
+        if let Some(ref mut origin) = *origin_slot.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            origin.token = None;
+        }
+        Ok(DesktopTokenStatus {
+            token: None,
+            locked: true,
+            reason: Some("external_change".to_string()),
+        })
+    }
+}
+
+#[tauri::command]
+fn desktop_prepare_token_trust(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    token: String,
+) -> Result<(), String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Err("token is empty".to_string());
+    }
+    let trust_path = desktop_trust_path();
+    if load_desktop_token_trust(&trust_path).is_some_and(|t| t.pending_verify) {
+        return Err("desktop token verification required".to_string());
+    }
+    let trust_slot = app.state::<DesktopTrustSlot>();
+    let mut guard = trust_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+    guard.preparing_sha256 = Some(sha256_hex(clean));
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_commit_token_trust(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    token: String,
+) -> Result<(), String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Err("token is empty".to_string());
+    }
+    let cand_hash = sha256_hex(clean);
+    let (_, _, saved_token) = saved_webui_listen();
+    let matches_saved = saved_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .is_some_and(|t| sha256_hex(t) == cand_hash);
+    let trust_slot = app.state::<DesktopTrustSlot>();
+    let matches_preparing = {
+        let mut guard = trust_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = guard.preparing_sha256.as_deref() == Some(cand_hash.as_str());
+        if ok || matches_saved {
+            guard.preparing_sha256 = None;
+        }
+        ok
+    };
+    if !matches_saved && !matches_preparing {
+        return Err("token does not match active desktop service".to_string());
+    }
+    let trust = DesktopTokenTrust {
+        trusted_token_sha256: Some(cand_hash),
+        pending_verify: false,
+    };
+    save_desktop_token_trust_atomic(&desktop_trust_path(), &trust);
+    if let Some(ref mut origin) = *app
+        .state::<WebuiOriginSlot>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        origin.token = Some(clean.to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_revert_token_trust(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<(), String> {
+    ensure_authorized_webview(&webview, &app)?;
+    let trust_slot = app.state::<DesktopTrustSlot>();
+    trust_slot
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .preparing_sha256 = None;
+    Ok(())
+}
 
 struct PendingDesktopUpdate(tokio::sync::Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>);
 
@@ -2252,7 +2653,7 @@ fn supervise_webui(
                         *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
                     }
                     eof_rx = next_eof_rx;
-                    open_webui_in_shell(&window, &origin, &next_url);
+                    open_webui_in_shell(&app, &window, &origin, &next_url);
                 }
                 Err(err) => {
                     let text =
@@ -2296,12 +2697,21 @@ fn wait_until_health(port: u16, budget: Duration) -> bool {
 }
 
 fn open_webui_in_shell(
+    app: &tauri::AppHandle,
     window: &tauri::WebviewWindow,
     origin: &Mutex<Option<WebuiOrigin>>,
     url: &str,
 ) {
-    remember_webui_origin(origin, url);
-    if let Ok(parsed) = url.parse() {
+    let preparing = app.try_state::<DesktopTrustSlot>().and_then(|s| {
+        s.0.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preparing_sha256
+            .clone()
+    });
+    let (launch_url, locked) =
+        resolve_desktop_launch_url(url, &desktop_trust_path(), preparing.as_deref());
+    remember_webui_origin_with_lock(origin, &launch_url, locked);
+    if let Ok(parsed) = launch_url.parse() {
         let _ = window.navigate(parsed);
     }
 }
@@ -2596,7 +3006,8 @@ fn jeikcode_dir() -> PathBuf {
 
 fn home_dir() -> PathBuf {
     #[cfg(unix)]
-    if let Some(sudo_user) = std::env::var_os("SUDO_USER").filter(|u| !u.is_empty() && u != "root") {
+    if let Some(sudo_user) = std::env::var_os("SUDO_USER").filter(|u| !u.is_empty() && u != "root")
+    {
         let user = sudo_user.to_string_lossy();
         #[cfg(target_os = "macos")]
         let candidate = PathBuf::from("/Users").join(user.as_ref());
@@ -2944,5 +3355,75 @@ mod tests {
             &parse_url("http://localhost:3000/"),
             Some(&launched)
         ));
+    }
+
+    #[test]
+    fn sha256_hex_matches_fips_vectors() {
+        use super::sha256_hex;
+        assert_eq!(
+            sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn desktop_token_trust_locks_across_restart_until_verified() {
+        use super::{
+            is_token_trusted_against, load_desktop_token_trust, remember_webui_origin_with_lock,
+            resolve_desktop_launch_url, strip_token_query_param, DesktopTokenTrust,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "jeikcode-desktop-trust-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // 1. First launch seeds trust and keeps ?token=
+        let (u1, locked1) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokA&desktop=1", &path, None);
+        assert!(!locked1);
+        assert_eq!(u1, "http://127.0.0.1:13457/?token=tokA&desktop=1");
+
+        // 2. Same token stays trusted
+        let (u2, locked2) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokA&desktop=1", &path, None);
+        assert!(!locked2);
+        assert_eq!(u2, "http://127.0.0.1:13457/?token=tokA&desktop=1");
+
+        // 3. External change to tokB strips ?token= and persists pending_verify=true
+        let (u3, locked3) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokB&desktop=1", &path, None);
+        assert!(locked3);
+        assert_eq!(u3, "http://127.0.0.1:13457/?desktop=1");
+        assert!(load_desktop_token_trust(&path).unwrap().pending_verify);
+
+        // 4. Restart stays locked even if token reverted to tokA
+        let (u4, locked4) =
+            resolve_desktop_launch_url("http://127.0.0.1:13457/?token=tokA&desktop=1", &path, None);
+        assert!(locked4);
+        assert_eq!(u4, "http://127.0.0.1:13457/?desktop=1");
+
+        // 5. Locked navigation clears stale preserved token on WebuiOrigin
+        let slot = std::sync::Mutex::new(Some(origin("127.0.0.1", 13457)));
+        remember_webui_origin_with_lock(&slot, &u4, true);
+        assert_eq!(slot.lock().unwrap().as_ref().unwrap().token, None);
+
+        // 6. Preparing hash allows in-flight Desktop-initiated rotation
+        let trust = DesktopTokenTrust {
+            trusted_token_sha256: Some(super::sha256_hex("tokA")),
+            pending_verify: false,
+        };
+        let prep = super::sha256_hex("tokC");
+        assert!(is_token_trusted_against(&trust, Some(&prep), "tokC"));
+        assert_eq!(
+            strip_token_query_param("http://127.0.0.1:13457/?token=abc"),
+            "http://127.0.0.1:13457/"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

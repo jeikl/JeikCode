@@ -36,6 +36,13 @@ import {
 } from '../lib/cidrHost';
 import { type MsgKey } from '../i18n';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { copyTextToClipboard } from '../lib/clipboard';
+import {
+  commitDesktopTokenTrust,
+  isDesktopShell,
+  prepareDesktopTokenTrust,
+  revertDesktopTokenTrust,
+} from '../lib/desktopTrust';
 import { onGlobalEvent } from '../lib/globalEvents';
 import { getPageZoom } from '../lib/pageZoom';
 import { useT } from '../settings';
@@ -115,6 +122,8 @@ export function RemoteAccessControl() {
   const currentUrlPort = (typeof window !== 'undefined' && window.location.port) ? window.location.port : '13457';
   const [port, setPort] = useState(currentUrlPort);
   const [token, setToken] = useState('');
+  const [appliedToken, setAppliedToken] = useState('');
+  const [launchMode, setLaunchMode] = useState('');
   const [noToken, setNoToken] = useState(false);
   const [applying, setApplying] = useState(false);
   const [note, setNote] = useState('');
@@ -130,6 +139,10 @@ export function RemoteAccessControl() {
   const [ephemeral, setEphemeral] = useState(false);
   const [, setSavedPort] = useState(0);
   const [showRestartModal, setShowRestartModal] = useState(false);
+  const [restartShowsDesktopLock, setRestartShowsDesktopLock] = useState(false);
+  const [showDesktopLockModal, setShowDesktopLockModal] = useState(false);
+  const [pendingLockAction, setPendingLockAction] = useState<'apply' | 'restart'>('apply');
+  const [lockTokenCopied, setLockTokenCopied] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [activeSessionCount, setActiveSessionCount] = useState(0);
   const [pendingRestart, setPendingRestart] = useState(false);
@@ -137,6 +150,7 @@ export function RemoteAccessControl() {
   const [tlsActionBusy, setTlsActionBusy] = useState(false);
   const applyingRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
+  const lockCopiedTimerRef = useRef<number | null>(null);
   const autoApplyTimerRef = useRef<number | null>(null);
   const logListRef = useRef<HTMLDivElement | null>(null);
   const lastProvStatusRef = useRef<Map<string, RemoteTlsProvisioningStatus>>(new Map());
@@ -146,7 +160,13 @@ export function RemoteAccessControl() {
   // 遮罩空白处点击关闭：仅在「按下」与「松开」都落在遮罩本身时生效，避免拖拽划词误关。
   const backdropDismiss = useBackdropDismiss(() => setOpen(false), { stopPropagation: true });
   const restartBackdropDismiss = useBackdropDismiss(() => {
-    if (!restarting) setShowRestartModal(false);
+    if (!restarting) {
+      setShowRestartModal(false);
+      setRestartShowsDesktopLock(false);
+    }
+  }, { stopPropagation: true });
+  const desktopLockBackdropDismiss = useBackdropDismiss(() => {
+    setShowDesktopLockModal(false);
   }, { stopPropagation: true });
   const logBackdropDismiss = useBackdropDismiss(() => {
     dismissLogModal(appliedTls?.provisioning?.job_id ?? null);
@@ -198,6 +218,8 @@ export function RemoteAccessControl() {
       setAppliedTls(null);
     }
     if (status.token) setToken(status.token);
+    if (typeof status.token === 'string') setAppliedToken(status.token);
+    setLaunchMode(status.launch_mode || '');
     setActiveSessionCount(status.active_session_count ?? 0);
     setPendingRestart(Boolean(status.pending_restart));
     setPort(pending ? String(pending) : livePort);
@@ -498,7 +520,14 @@ export function RemoteAccessControl() {
     const sameEndpoint =
       targetHost.toLowerCase() === listenHost.toLowerCase() &&
       targetPortNum === (Number(listenPort) || 13457);
+    const desktopInitiated = isDesktopShell();
+    const preparedDesktopToken =
+      desktopInitiated && !cancelPendingRestart && !noToken ? token.trim() : '';
+    let preparedTrust = false;
     try {
+      if (preparedDesktopToken) {
+        preparedTrust = await prepareDesktopTokenTrust(preparedDesktopToken);
+      }
       const status = await postRemoteAccess({
         host: targetHost,
         port: targetPortNum,
@@ -518,6 +547,11 @@ export function RemoteAccessControl() {
         restart_when_idle: restartWhenIdle,
         cancel_pending_restart: cancelPendingRestart,
       }, ctrl.signal);
+      if (desktopInitiated && !cancelPendingRestart && !noToken && status.token) {
+        await commitDesktopTokenTrust(status.token);
+      } else if (preparedTrust) {
+        await revertDesktopTokenTrust();
+      }
       if (
         !cancelPendingRestart &&
         !shouldRestart &&
@@ -536,6 +570,9 @@ export function RemoteAccessControl() {
       }
       return true;
     } catch (err) {
+      if (preparedTrust) {
+        await revertDesktopTokenTrust();
+      }
       const aborted = err instanceof Error && err.name === 'AbortError';
       const message = err instanceof Error && !aborted ? err.message : t('remote.applyFailed');
       try {
@@ -611,6 +648,13 @@ export function RemoteAccessControl() {
     const targetPort = Number(port) || 13457;
     const hostChanged = targetHost.toLowerCase() !== currentHost.toLowerCase();
     const portChanged = targetPort !== currentPort;
+    const nextToken = token.trim();
+    const willLockDesktop =
+      launchMode === 'desktop' &&
+      !isDesktopShell() &&
+      !noToken &&
+      Boolean(nextToken) &&
+      nextToken !== appliedToken.trim();
     if (hostChanged || portChanged) {
       void (async () => {
         let liveCount = activeSessionCount;
@@ -623,11 +667,23 @@ export function RemoteAccessControl() {
           /* fall back to last known count */
         }
         if (liveCount === 0) {
-          void triggerImmediateRestart();
+          if (willLockDesktop) {
+            setLockTokenCopied(false);
+            setPendingLockAction('restart');
+            setShowDesktopLockModal(true);
+          } else {
+            void triggerImmediateRestart();
+          }
         } else {
+          setLockTokenCopied(false);
+          setRestartShowsDesktopLock(willLockDesktop);
           setShowRestartModal(true);
         }
       })();
+    } else if (willLockDesktop) {
+      setLockTokenCopied(false);
+      setPendingLockAction('apply');
+      setShowDesktopLockModal(true);
     } else {
       void apply(false);
     }
@@ -721,29 +777,26 @@ export function RemoteAccessControl() {
     if (typeof index === 'number') {
       setFocusedIndex(index);
     }
-    try {
-      await navigator.clipboard?.writeText(text);
-    } catch {
-      /* fallback below */
-      try {
-        const el = document.createElement('textarea');
-        el.value = text;
-        el.style.position = 'fixed';
-        el.style.opacity = '0';
-        document.body.appendChild(el);
-        el.select();
-        document.execCommand('copy');
-        document.body.removeChild(el);
-      } catch {
-        /* ignore */
-      }
-    }
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
     setCopied(true);
     setCopiedIndex(typeof index === 'number' ? index : null);
     if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = window.setTimeout(() => {
       setCopied(false);
       setCopiedIndex(null);
+    }, 1500);
+  }
+
+  async function copyPendingLockToken() {
+    const clean = token.trim();
+    if (!clean) return;
+    const ok = await copyTextToClipboard(clean);
+    if (!ok) return;
+    setLockTokenCopied(true);
+    if (lockCopiedTimerRef.current) window.clearTimeout(lockCopiedTimerRef.current);
+    lockCopiedTimerRef.current = window.setTimeout(() => {
+      setLockTokenCopied(false);
     }, 1500);
   }
 
@@ -1292,6 +1345,115 @@ export function RemoteAccessControl() {
     </div>
   );
 
+  const desktopLockWarningBlock = (
+    <div
+      style={{
+        marginBottom: '16px',
+        padding: '12px',
+        borderRadius: '10px',
+        background: 'rgba(245, 158, 11, 0.1)',
+        border: '1px solid rgba(245, 158, 11, 0.35)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+      }}
+    >
+      <div
+        style={{
+          fontSize: '12.5px',
+          lineHeight: '1.5',
+          color: '#fbbf24',
+        }}
+      >
+        {t('remote.desktopLockWarning')}
+      </div>
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+        <input
+          type="text"
+          readOnly
+          value={token.trim()}
+          onFocus={(e) => (e.target as HTMLInputElement).select()}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            padding: '6px 10px',
+            borderRadius: '8px',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            background: 'rgba(0, 0, 0, 0.25)',
+            color: 'var(--text-primary, #f3f4f6)',
+            fontFamily: 'monospace',
+            fontSize: '12.5px',
+          }}
+        />
+        <button
+          type="button"
+          class="btn btn-secondary"
+          onClick={() => void copyPendingLockToken()}
+          style={{ whiteSpace: 'nowrap', padding: '6px 10px' }}
+        >
+          {lockTokenCopied ? t('remote.copied') : t('remote.copyToken')}
+        </button>
+      </div>
+    </div>
+  );
+
+  const desktopLockModalDialog = showDesktopLockModal && (
+    <div
+      class="modal-overlay remote-access-restart-overlay"
+      {...desktopLockBackdropDismiss}
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('remote.desktopLockTitle')}
+      style={{ zIndex: 10001 }}
+    >
+      <div
+        class="modal-card remote-access-restart-card"
+        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+        style={{
+          position: 'relative',
+          maxWidth: '440px',
+          padding: '22px 24px',
+          borderRadius: '16px',
+          background: 'var(--bg-modal, rgba(28, 30, 36, 0.95))',
+          backdropFilter: 'blur(16px)',
+          WebkitBackdropFilter: 'blur(16px)',
+          boxShadow: '0 20px 40px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.1)',
+        }}
+      >
+        <h3 style={{ margin: '0 0 14px', fontSize: '16.5px', fontWeight: 600 }}>
+          {t('remote.desktopLockTitle')}
+        </h3>
+        {desktopLockWarningBlock}
+        <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            onClick={() => setShowDesktopLockModal(false)}
+          >
+            {t('remote.restartCancel')}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            onClick={() => {
+              const action = pendingLockAction;
+              setShowDesktopLockModal(false);
+              if (action === 'restart') {
+                void triggerImmediateRestart();
+              } else {
+                void apply(false);
+              }
+            }}
+          >
+            {t('remote.desktopLockConfirm')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
   const restartModalDialog = showRestartModal && (
     <div
       class="modal-overlay remote-access-restart-overlay"
@@ -1396,6 +1558,8 @@ export function RemoteAccessControl() {
           </span>
         </div>
 
+        {restartShowsDesktopLock && desktopLockWarningBlock}
+
         {restarting ? (
           <div style={{ textAlign: 'center', padding: '10px 0', color: 'var(--accent-color, #3b82f6)', fontSize: '14px', fontWeight: 500 }}>
             {t('remote.restarting')}
@@ -1405,7 +1569,10 @@ export function RemoteAccessControl() {
             <button
               type="button"
               class="btn btn-secondary"
-              onClick={() => setShowRestartModal(false)}
+              onClick={() => {
+                setShowRestartModal(false);
+                setRestartShowsDesktopLock(false);
+              }}
               style={{ padding: '9px 12px' }}
             >
               {t('remote.restartCancel')}
@@ -1415,6 +1582,7 @@ export function RemoteAccessControl() {
               class="btn btn-secondary"
               onClick={() => {
                 setShowRestartModal(false);
+                setRestartShowsDesktopLock(false);
                 void apply(false, { restartWhenIdle: true });
               }}
               style={{ flex: 1, padding: '9px 12px', whiteSpace: 'nowrap' }}
@@ -1424,7 +1592,10 @@ export function RemoteAccessControl() {
             <button
               type="button"
               class="btn btn-primary"
-              onClick={triggerImmediateRestart}
+              onClick={() => {
+                setRestartShowsDesktopLock(false);
+                void triggerImmediateRestart();
+              }}
               style={{
                 padding: '9px 12px',
                 whiteSpace: 'nowrap',
@@ -1755,6 +1926,7 @@ export function RemoteAccessControl() {
       {modalDialog && (typeof document !== 'undefined' ? createPortal(modalDialog, document.body) : modalDialog)}
       {hostPopoverDialog && (typeof document !== 'undefined' ? createPortal(hostPopoverDialog, document.body) : hostPopoverDialog)}
       {restartModalDialog && (typeof document !== 'undefined' ? createPortal(restartModalDialog, document.body) : restartModalDialog)}
+      {desktopLockModalDialog && (typeof document !== 'undefined' ? createPortal(desktopLockModalDialog, document.body) : desktopLockModalDialog)}
       {tlsLogModalDialog && (typeof document !== 'undefined' ? createPortal(tlsLogModalDialog, document.body) : tlsLogModalDialog)}
     </div>
   );

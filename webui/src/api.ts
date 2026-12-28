@@ -18,6 +18,11 @@ import type { SessionViewDelta, SessionViewSnapshot } from './lib/sessionViewSto
 import { observeServerTime } from './lib/serverClock.ts';
 import { normalizeSessionTodoSnapshot } from './lib/todoWire.ts';
 import {
+  commitDesktopTokenTrust,
+  getDesktopTrustedToken,
+  isDesktopShell,
+} from './lib/desktopTrust.ts';
+import {
   canUseStreamMux,
   isMuxFallbackActive,
   muxStreamGlobalEvents,
@@ -299,13 +304,20 @@ function authHeaders(): Record<string, string> {
 }
 
 export type AuthExpiredListener = (expired: boolean) => void;
+export type AuthLockReason = 'expired' | 'external_change' | null;
 
 let authExpired = false;
+let authLockReason: AuthLockReason = null;
 const authExpiredListeners = new Set<AuthExpiredListener>();
 
 /** 当前页面已知的全部凭据均被服务端拒绝——必须让用户提供新令牌。 */
 export function isAuthExpired(): boolean {
   return authExpired;
+}
+
+/** 返回当前全屏锁定的原因（供桌面端区分外部修改锁定与普通失效）。 */
+export function getAuthLockReason(): AuthLockReason {
+  return authLockReason;
 }
 
 /** 订阅认证失效状态变化；返回取消订阅函数。 */
@@ -316,7 +328,14 @@ export function onAuthExpiredChange(listener: AuthExpiredListener): () => void {
   };
 }
 
-function setAuthExpired(next: boolean) {
+function setAuthExpired(next: boolean, reason: AuthLockReason = null) {
+  if (!next) {
+    authLockReason = null;
+  } else if (reason) {
+    authLockReason = reason;
+  } else if (!authLockReason) {
+    authLockReason = 'expired';
+  }
   if (authExpired === next) return;
   authExpired = next;
   for (const listener of [...authExpiredListeners]) {
@@ -329,12 +348,12 @@ function setAuthExpired(next: boolean) {
 }
 
 function clearAuthExpired() {
-  setAuthExpired(false);
+  setAuthExpired(false, null);
 }
 
 /** 测试/重连用的复位入口：清除“凭据已全部失效”的锁存状态。 */
 export function resetAuthExpired(): void {
-  setAuthExpired(false);
+  setAuthExpired(false, null);
 }
 
 // 另一个标签页完成 token 轮换后，localStorage 的 storage 事件会在本标签页触发。
@@ -431,6 +450,36 @@ let recoveringUnauthorized = false;
  * 标签页可能已经轮换成功）→ 最后用 HttpOnly cookie 重试一次。全部失败才
  * 锁存“认证失效”，交由 UI 让用户粘贴新访问链接/token。
  */
+async function tryDesktopShellRecovery(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  rejectedToken: string,
+  unauthorized: Response,
+): Promise<{ handled: true; response: Response } | { handled: false; reason: AuthLockReason }> {
+  if (!isDesktopShell()) return { handled: false, reason: null };
+  const status = await getDesktopTrustedToken();
+  if (!status) return { handled: false, reason: null };
+  if (status.locked) {
+    return {
+      handled: false,
+      reason: status.reason === 'external_change' ? 'external_change' : 'expired',
+    };
+  }
+  const desktopToken = status.token?.trim() || '';
+  if (!desktopToken || desktopToken === rejectedToken) {
+    return { handled: false, reason: null };
+  }
+  const retry = await sendWithToken(input, init, desktopToken);
+  if (retry.ok) {
+    confirmWebuiToken(desktopToken);
+    return { handled: true, response: retry };
+  }
+  if (retry.status !== 401) {
+    return { handled: true, response: retry };
+  }
+  return { handled: false, reason: 'expired' };
+}
+
 async function recoverUnauthorized(
   input: RequestInfo | URL,
   init: RequestInit,
@@ -457,7 +506,9 @@ async function recoverUnauthorized(
     // 在中间件里优先于 Cookie，把它遮蔽掉；去掉 Bearer 才能让新 Cookie 生效。
     // 原本就没带 Bearer 说明 Cookie 已经被试过，无需重复请求。
     if (!rejectedToken) {
-      setAuthExpired(true);
+      const desktop = await tryDesktopShellRecovery(input, init, rejectedToken, unauthorized);
+      if (desktop.handled) return desktop.response;
+      setAuthExpired(true, desktop.reason);
       return unauthorized;
     }
     const cookieRetry = await sendWithToken(input, init, null);
@@ -467,7 +518,9 @@ async function recoverUnauthorized(
     }
     if (cookieRetry.status !== 401) return cookieRetry;
 
-    setAuthExpired(true);
+    const desktop = await tryDesktopShellRecovery(input, init, rejectedToken, unauthorized);
+    if (desktop.handled) return desktop.response;
+    setAuthExpired(true, desktop.reason);
     return unauthorized;
   } finally {
     recoveringUnauthorized = false;
@@ -491,6 +544,10 @@ export async function applyWebuiToken(raw: string): Promise<void> {
   if (resp.status === 401 || resp.status === 403) throw new Error('invalid token');
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
+  // 桌面壳验证通过后同步持久化信任哈希，解除重启锁定并恢复免 TTL 自动续期。
+  if (isDesktopShell()) {
+    await commitDesktopTokenTrust(token);
+  }
   // 清掉所有被拒绝的旧值，再写入已验证的新 token（两端存储都覆盖）。
   clearPersistedWebuiToken();
   persistWebuiToken(token);

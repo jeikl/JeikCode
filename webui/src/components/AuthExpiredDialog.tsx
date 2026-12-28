@@ -4,11 +4,12 @@
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useT } from '../settings';
-import { applyWebuiToken, isAuthExpired, onAuthExpiredChange } from '../api';
+import { applyWebuiToken, getAuthLockReason, isAuthExpired, onAuthExpiredChange } from '../api';
 
 export function AuthExpiredDialog() {
   const t = useT();
   const [expired, setExpired] = useState(isAuthExpired);
+  const [lockReason, setLockReason] = useState(getAuthLockReason);
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -18,6 +19,7 @@ export function AuthExpiredDialog() {
     () =>
       onAuthExpiredChange((next) => {
         setExpired(next);
+        setLockReason(getAuthLockReason());
         if (next) {
           setBusy(false);
           setError(null);
@@ -66,7 +68,9 @@ export function AuthExpiredDialog() {
           </span>
           <div>
             <h3 class="auth-locked-title">{t('auth.expiredTitle')}</h3>
-            <p class="auth-locked-subtitle">{t('auth.expiredBody')}</p>
+            <p class="auth-locked-subtitle">
+              {lockReason === 'external_change' ? t('auth.externalChangedBody') : t('auth.expiredBody')}
+            </p>
           </div>
         </div>
         <div class="modal-input-wrap">

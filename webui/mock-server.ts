@@ -655,6 +655,7 @@ function buildMockRemotePayload() {
     detected_ipv6: detected.ipv6,
     active_session_count: Number((mockRemoteAccessState as Record<string, any>).active_session_count ?? 0),
     pending_restart: Boolean((mockRemoteAccessState as Record<string, any>).pending_restart),
+    launch_mode: String((mockRemoteAccessState as Record<string, any>).launch_mode ?? 'desktop'),
     tls: {
       ...tls,
       provisioning: tls.provisioning
