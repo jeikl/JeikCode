@@ -14,7 +14,7 @@ Cette préversion majeure offre **une réactivité accrue et une empreinte maté
 | Conversation active | **env. `170 Mo`** |
 
 - **Gains multiplateformes** : interrogation à la demande du catalogue `models.dev` via SQLite, aplatissement du graphe de code et symboles compacts, mise en veille et éviction progressives des caches inactifs, caches de pages SQLite allégés, IndexedDB fragmenté et coloration syntaxique différée pour une bien meilleure compatibilité sur les machines disposant de peu de RAM.
-- **Réglages dédiés par OS** : Windows bascule par défaut sur l’allocateur natif `System` (`HeapAlloc`) afin d’éliminer la rétention de segments ; macOS et Linux conservent `mimalloc` optimisé avec `mmap` automatique à partir de 1,5 Gio de RAM disponible.
+- **Réglages dédiés par OS** : toutes les plateformes utilisent par défaut l’allocateur natif `System` du système (Windows bascule sur `HeapAlloc` pour éliminer la rétention de segments tout en conservant `JEIKCODE_ALLOCATOR=mimalloc` en option) ; macOS et Linux activent automatiquement `mmap` pour SQLite à partir de 1,5 Gio de RAM disponible.
 
 ### 2. Refonte du stockage : SQLite partitionné et migration 12 fois plus rapide
 

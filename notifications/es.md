@@ -14,7 +14,7 @@ Esta versión preliminar clave ofrece **mayor velocidad de respuesta y menor con
 | Conversación activa | **aprox. `170 MB`** |
 
 - **Mejoras multiplataforma**: consultas bajo demanda a `models.dev` en SQLite, grafos de código aplanados y símbolos compactos, suspensión y desalojo escalonado de cachés inactivas, cachés de páginas SQLite más ligeras, IndexedDB en bloques y resaltado diferido, mejorando notablemente la compatibilidad en equipos con poca RAM.
-- **Ajustes por sistema operativo**: Windows usa por defecto el asignador nativo `System` (`HeapAlloc`) para evitar retención excesiva de segmentos; macOS y Linux mantienen `mimalloc` ajustado y activan `mmap` automáticamente con ≥ 1,5 GiB de RAM disponible.
+- **Ajustes por sistema operativo**: todas las plataformas usan por defecto el asignador nativo `System` del sistema (Windows cambia a `HeapAlloc` para evitar la retención de segmentos y mantiene `JEIKCODE_ALLOCATOR=mimalloc` como opción); macOS y Linux activan automáticamente `mmap` para SQLite con ≥ 1,5 GiB de RAM disponible.
 
 ### 2. Renovación del almacenamiento: SQLite fragmentado y migración 12 veces más rápida
 

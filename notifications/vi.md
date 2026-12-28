@@ -14,7 +14,7 @@ Bản thử nghiệm cột mốc này mang lại **tốc độ phản hồi nhan
 | Đang hội thoại tích cực | **Khoảng `170 MB`** |
 
 - **Chia sẻ đa nền tảng**: tra cứu `models.dev` theo yêu cầu qua SQLite, làm phẳng đồ thị mã nguồn và tinh gọn ký hiệu, cơ chế ngủ/thu hồi bộ nhớ đệm theo tầng khi nhàn rỗi, giảm bộ nhớ đệm trang SQLite, IndexedDB phân đoạn và trì hoãn tô sáng cú pháp — nâng cao rõ rệt khả năng tương thích cho thiết bị ít RAM.
-- **Tinh chỉnh theo hệ điều hành**: Windows mặc định chuyển về bộ cấp phát gốc `System` (`HeapAlloc`) để loại bỏ tình trạng giữ đoạn bộ nhớ phình to; macOS và Linux tiếp tục dùng `mimalloc` đã tinh chỉnh và tự động bật `mmap` khi RAM khả dụng ≥ 1.5 GiB.
+- **Tinh chỉnh theo hệ điều hành**: Mọi nền tảng đều mặc định dùng bộ cấp phát gốc `System` của hệ điều hành (Windows chuyển về `HeapAlloc` gốc để loại bỏ tình trạng giữ đoạn bộ nhớ phình to, vẫn giữ tùy chọn `JEIKCODE_ALLOCATOR=mimalloc`); macOS và Linux tự động bật `mmap` cho SQLite khi RAM khả dụng ≥ 1.5 GiB.
 
 ### 2. Tái cấu trúc lưu trữ: SQLite phân mảnh và di chuyển nhanh hơn 12 lần
 

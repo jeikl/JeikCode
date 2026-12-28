@@ -14,7 +14,7 @@
 | 活跃热对话 | **约 `170 MB`** |
 
 - **全平台共享**：`models.dev` 目录迁入 SQLite 按需查询、代码图谱扁平化与符号精简、分级闲置休眠与缓存回收、SQLite 页缓存瘦身、WebUI 分块 IndexedDB 与延迟高亮，低内存设备兼容性大幅提升。
-- **平台专项调优**：Windows 默认切回原生 `System`（`HeapAlloc`）分配器消除段滞留膨胀；macOS 与 Linux 保持已调优回收的 `mimalloc`，并在可用内存 ≥ 1.5 GiB 时自动启用 `mmap` 加速。
+- **平台专项调优**：全平台均默认使用各系统原生 `System` 分配器（Windows 切回原生 `HeapAlloc` 消除段滞留膨胀，并保留 `JEIKCODE_ALLOCATOR=mimalloc` 可选开关）；macOS 与 Linux 在可用内存 ≥ 1.5 GiB 时自动启用 SQLite `mmap` 加速。
 
 ### 2. 存储架构全面重构：分片 SQLite 与 12 倍迁移提速
 

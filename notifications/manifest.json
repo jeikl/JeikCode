@@ -18,16 +18,16 @@
     "ar": "JeikCode v7.8.0-beta.0: استهلاك ذاكرة ~20 ميغابايت، وSQLite مجزأ، و337 مزوداً"
   },
   "locales": {
-    "zh-CN": { "file": "zh-CN.md", "rev": "3" },
-    "zh-TW": { "file": "zh-TW.md", "rev": "3" },
-    "en": { "file": "en.md", "rev": "3" },
-    "vi": { "file": "vi.md", "rev": "3" },
-    "ja": { "file": "ja.md", "rev": "3" },
-    "ko": { "file": "ko.md", "rev": "3" },
-    "ru": { "file": "ru.md", "rev": "3" },
-    "fr": { "file": "fr.md", "rev": "3" },
-    "es": { "file": "es.md", "rev": "3" },
-    "de": { "file": "de.md", "rev": "3" },
-    "ar": { "file": "ar.md", "rev": "3" }
+    "zh-CN": { "file": "zh-CN.md", "rev": "4" },
+    "zh-TW": { "file": "zh-TW.md", "rev": "4" },
+    "en": { "file": "en.md", "rev": "4" },
+    "vi": { "file": "vi.md", "rev": "4" },
+    "ja": { "file": "ja.md", "rev": "4" },
+    "ko": { "file": "ko.md", "rev": "4" },
+    "ru": { "file": "ru.md", "rev": "4" },
+    "fr": { "file": "fr.md", "rev": "4" },
+    "es": { "file": "es.md", "rev": "4" },
+    "de": { "file": "de.md", "rev": "4" },
+    "ar": { "file": "ar.md", "rev": "4" }
   }
 }

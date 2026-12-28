@@ -14,7 +14,7 @@ This milestone prerelease delivers **faster responsiveness and lower resource us
 | Active hot conversation | **~`170 MB`** |
 
 - **Cross-platform wins**: On-demand SQLite `models.dev` catalog lookups, flattened code-intelligence graphs and compact symbols, tiered idle cache eviction/sleep, slimmer SQLite page caches, chunked IndexedDB, and deferred syntax-highlight spans dramatically improve low-RAM device compatibility.
-- **Per-OS tuning**: Windows defaults to the native `System` (`HeapAlloc`) allocator to eliminate segment retention bloat; macOS and Linux keep tuned `mimalloc` and enable adaptive `mmap` when effective RAM is ≥ 1.5 GiB.
+- **Per-OS tuning**: All platforms default to their native OS `System` allocator (Windows switches to native `HeapAlloc` to eliminate segment retention bloat while keeping `JEIKCODE_ALLOCATOR=mimalloc` opt-in); macOS and Linux automatically enable SQLite `mmap` when effective RAM is ≥ 1.5 GiB.
 
 ### 2. Storage Overhaul: Sharded SQLite & 12x Faster Migration
 

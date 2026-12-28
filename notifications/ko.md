@@ -14,7 +14,7 @@
 | 활성 대화 중 | **약 `170 MB`** |
 
 - **전 플랫폼 공통**: SQLite 기반 `models.dev` 온디맨드 조회, 코드 그래프 평탄화 및 심볼 경량화, 단계별 유휴 절전/캐시 회수, SQLite 페이지 캐시 축소, WebUI 분할 IndexedDB 및 지연 하이라이트로 저사양 메모리 환경 호환성을 크게 개선했습니다.
-- **OS별 최적화**: Windows는 세그먼트 잔류 팽창을 줄이기 위해 네이티브 `System` (`HeapAlloc`) 할당자를 기본값으로 사용하며, macOS 및 Linux는 조정된 `mimalloc`을 유지하고 가용 메모리 1.5 GiB 이상에서 `mmap`을 자동 활성화합니다.
+- **OS별 최적화**: 모든 플랫폼이 각 OS의 네이티브 `System` 할당자를 기본값으로 사용합니다(Windows는 세그먼트 잔류 팽창을 줄이기 위해 네이티브 `HeapAlloc`으로 전환하며 `JEIKCODE_ALLOCATOR=mimalloc` 옵션을 유지). macOS 및 Linux는 가용 메모리 1.5 GiB 이상에서 SQLite `mmap`을 자동 활성화합니다.
 
 ### 2. 스토리지 전면 개편: 샤딩 SQLite 및 12배 빠른 마이그레이션
 

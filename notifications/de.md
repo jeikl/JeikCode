@@ -14,7 +14,7 @@ Dieses Meilenstein-Release sorgt für **schnellere Reaktionszeiten und geringere
 | Aktives Gespräch | **ca. `170 MB`** |
 
 - **Plattformübergreifend**: Abruf des `models.dev`-Katalogs nach Bedarf aus SQLite, abgeflachte Code-Graphen und kompakte Symbole, gestufte Leerlauf-Bereinigung für Caches, schlankere SQLite-Seiten-Caches, segmentiertes IndexedDB und verzögertes Syntax-Highlighting sorgen für deutlich bessere Kompatibilität auf Geräten mit wenig RAM.
-- **OS-spezifische Feinabstimmung**: Windows nutzt standardmäßig den nativen `System`-Allocator (`HeapAlloc`), um Segment-Retention zu vermeiden; macOS und Linux behalten abgestimmtes `mimalloc` und aktivieren `mmap` automatisch ab 1,5 GiB verfügbarem Arbeitsspeicher.
+- **OS-spezifische Feinabstimmung**: Alle Plattformen nutzen standardmäßig den nativen `System`-Allocator des Betriebssystems (Windows wechselt auf `HeapAlloc`, um Segment-Retention zu vermeiden, und behält `JEIKCODE_ALLOCATOR=mimalloc` optional bei); macOS und Linux aktivieren `mmap` für SQLite automatisch ab 1,5 GiB verfügbarem Arbeitsspeicher.
 
 ### 2. Speicherumbau: Geshardetes SQLite & 12-mal schnellere Migration
 
