@@ -21,6 +21,32 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0-beta.1 (2026-12-29)
+
+- **[TUI Providers & Models] Multi-Endpoint Provider Management & Unified `/models`**:
+  - Redesigned `/provider` into a two-tab layout (`Providers | Models`) supporting multi-endpoint editing, editable provider names with automatic reference migration, smart name prefill with `-n` deduplication, dynamic `Base URL` / `Base URL1..n` numbering, horizontal `Left`/`Right` sub-field navigation (`URL`, `custom`, `protocol`), vertical `Up`/`Down` protocol cycling (`Enter`/`Tab` advances to the next row), `Ctrl+N` to add endpoints, and `Ctrl+D` to delete endpoints without conflicting with terminal zoom shortcuts.
+  - Fixed protocol-switching URL behavior: switches the entire configured or preset endpoint URL when available (e.g., OpenCode Go Gemini `/google/v1beta`), falls back to local `/v1` ↔ `/v1beta` patching with lossless revert only when unconfigured, and leaves custom full URLs untouched.
+  - Replaced `/modelsadd` (and aliases) with `/models` reusing `/model`'s compact search box, clean two-column display (model ID on the left, provider name on the right), and WebUI-parity dynamic activity sorting; added a `+ Add new model` row, `Enter` to edit, `Ctrl+A` to add (defaulting to the current session model's provider and endpoint), and `Ctrl+D` deletion with confirmation modal.
+  - Enabled protocol/URL switching via `Left`/`Right` even for single-endpoint accounts in `/models` without writing redundant endpoint entries when staying on defaults, expanded `/model` search to match model ID, provider name, provider type/catalog name, and protocol, and synced TUI model usage with WebUI activity ordering.
+
+- **[TUI Polish, Fixes & CI] Cleaner Forms, Blank-Gap Fix & macOS Release CI**:
+  - Removed redundant placeholder modality rows, duplicate protocol names in the endpoint picker, repeated auto-recommended/checkbox labels, and redundant key-hint text; merged upstream model count into the candidate header line, allowed `Up`/`Down` to exit the candidate list at its boundaries, updated `Enter` prompts to `Enter search`, and synchronized all 11 locales.
+  - Fixed intermittent blank vertical gaps above the welcome/transcript content after resizing or returning from modal pickers.
+  - Updated macOS release packaging to cross-compile `darwin-x64` on `macos-latest` with a shared deployment target.
+
+---
+
+- **[TUI 提供商与模型] 多端点管理与统一 `/models` 命令**：
+  - 将 `/provider` 重构为双标签页（`提供商 | 模型`），支持多端点编辑、修改提供商名称并自动迁移关联引用、名称自动预填与 `-n` 去重、`Base URL` / `Base URL1..n` 动态编号、行内 `Left`/`Right` 切换（`URL` / `自定义` / `协议`）、协议框内 `Up`/`Down` 切换协议（`Enter`/`Tab` 跳到下一行），使用 `Ctrl+N` 新增端点、`Ctrl+D` 删除端点（避开终端缩放快捷键冲突）。
+  - 修复协议切换时的地址处理：若已配置或目录预设声明了对应协议端点则整条替换 URL（如 OpenCode Go 切到 Gemini 使用 `/google/v1beta`）；未配置且无预设时做局部 `/v1` ↔ `/v1beta` 修补并支持无损还原；勾选自定义完整 URL 时跳过全部改写。
+  - 移除 `/modelsadd` 及别名，统一为 `/models` 模型管理命令，复用 `/model` 的紧凑搜索框、干净两列展示（左侧模型 ID、右侧提供商名）与对齐 WebUI 的动态活跃度排序；加入 `+ 添加新模型` 行，支持 `Enter` 编辑、`Ctrl+A` 添加（默认预选当前会话模型的提供商与端点）及 `Ctrl+D` 弹窗确认删除。
+  - 单端点账号在 `/models` 中也可通过 `Left`/`Right` 切换协议并联动地址（保持默认值时不写入多余端点）；`/model` 搜索覆盖模型 ID、提供商名、提供商类型/目录显示名及协议，并将 TUI 使用记录与 WebUI 活跃度排序同步。
+
+- **[TUI 体验、修复与 CI] 界面精简、留白修复与 macOS 构建调整**：
+  - 隐藏视频/音频/多媒体占位行，去掉端点选择器重复协议名、多余的勾选与自动推荐提示及重复快捷键说明；将上游模型数量合并到列表标题行，支持在推荐列表首尾用 `Up`/`Down` 跳出，提示文案改为 `Enter 搜索` 并同步全部 11 种语言。
+  - 修复缩放窗口或从弹窗返回聊天页时正文上方偶发大块空白的问题。
+  - 调整 macOS 发布流水线，在 `macos-latest` 上使用统一 deployment target 交叉编译 `darwin-x64`。
+
 ## v7.8.0-beta.0 (2026-12-29)
 
 - **[Storage Architecture] Full SQLite Migration, Dynamic Sharding & 12x Faster Cutover**:
