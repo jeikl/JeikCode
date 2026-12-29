@@ -1,10 +1,11 @@
 //! Opt-in global allocation size-histogram and optional call-stack profiler.
 //!
-//! Also hosts the zero-alloc allocator backend selector (Windows and Linux musl):
-//! defaults to OS `std::alloc::System` (`HeapAlloc` on Windows to avoid `mimalloc`
-//! v2 segment-retention bloat; musl `mallocng` on Linux musl until A/B tested),
-//! with `JEIKCODE_ALLOCATOR=mimalloc` as an opt-in escape hatch locked from the
-//! very first allocation in the process.
+//! Also hosts the zero-alloc Windows allocator backend selector: defaults to
+//! the OS `std::alloc::System` (`HeapAlloc`) allocator to avoid `mimalloc` v2
+//! segment-retention bloat on Windows, with `JEIKCODE_ALLOCATOR=mimalloc` as an
+//! opt-in escape hatch locked from the very first allocation in the process.
+//! (Linux musl stays on `std::alloc::System` / `mallocng`, which beat `mimalloc`
+//! across boot, burst, and idle in HK A/B testing.)
 //!
 //! Strictly inert when `JEIKCODE_PERF_TRACE=1` is unset: every `alloc`/`dealloc`
 //! executes only a relaxed atomic load before forwarding straight to the chosen
@@ -20,10 +21,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 static ALLOC_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=uninit, 1=mimalloc, 2=system
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 #[inline]
 fn parse_is_mimalloc_ascii(raw: &[u8]) -> bool {
     let mut ascii = [0u8; 32];
@@ -86,19 +87,7 @@ fn read_env_is_mimalloc() -> bool {
     parse_is_mimalloc_ascii(&ascii[..n])
 }
 
-#[cfg(all(target_os = "linux", target_env = "musl"))]
-#[inline]
-fn read_env_is_mimalloc() -> bool {
-    // musl `getenv` scans `environ` directly without heap allocations.
-    let ptr = unsafe { libc::getenv(c"JEIKCODE_ALLOCATOR".as_ptr()) };
-    if ptr.is_null() {
-        return false;
-    }
-    let bytes = unsafe { core::ffi::CStr::from_ptr(ptr).to_bytes() };
-    parse_is_mimalloc_ascii(bytes)
-}
-
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 #[inline]
 fn resolve_allocator_backend() -> u8 {
     let cached = ALLOC_BACKEND.load(Ordering::Relaxed);
@@ -113,13 +102,13 @@ fn resolve_allocator_backend() -> u8 {
     }
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 #[inline]
 pub fn is_system_allocator() -> bool {
     resolve_allocator_backend() == 2
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "musl"))))]
+#[cfg(not(target_os = "windows"))]
 #[inline]
 #[allow(dead_code)]
 pub fn is_system_allocator() -> bool {
@@ -127,7 +116,7 @@ pub fn is_system_allocator() -> bool {
 }
 
 pub fn active_allocator_name() -> &'static str {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+    #[cfg(target_os = "windows")]
     {
         if is_system_allocator() {
             "system"
@@ -135,7 +124,7 @@ pub fn active_allocator_name() -> &'static str {
             "mimalloc"
         }
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "musl"))))]
+    #[cfg(not(target_os = "windows"))]
     {
         "system"
     }
@@ -143,7 +132,7 @@ pub fn active_allocator_name() -> &'static str {
 
 #[inline]
 unsafe fn backend_alloc(layout: Layout) -> *mut u8 {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+    #[cfg(target_os = "windows")]
     {
         if is_system_allocator() {
             std::alloc::System.alloc(layout)
@@ -151,7 +140,7 @@ unsafe fn backend_alloc(layout: Layout) -> *mut u8 {
             mimalloc::MiMalloc.alloc(layout)
         }
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "musl"))))]
+    #[cfg(not(target_os = "windows"))]
     {
         std::alloc::System.alloc(layout)
     }
@@ -159,7 +148,7 @@ unsafe fn backend_alloc(layout: Layout) -> *mut u8 {
 
 #[inline]
 unsafe fn backend_dealloc(ptr: *mut u8, layout: Layout) {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+    #[cfg(target_os = "windows")]
     {
         if is_system_allocator() {
             std::alloc::System.dealloc(ptr, layout);
@@ -167,7 +156,7 @@ unsafe fn backend_dealloc(ptr: *mut u8, layout: Layout) {
             mimalloc::MiMalloc.dealloc(ptr, layout);
         }
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "musl"))))]
+    #[cfg(not(target_os = "windows"))]
     {
         std::alloc::System.dealloc(ptr, layout);
     }
@@ -175,7 +164,7 @@ unsafe fn backend_dealloc(ptr: *mut u8, layout: Layout) {
 
 #[inline]
 unsafe fn backend_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+    #[cfg(target_os = "windows")]
     {
         if is_system_allocator() {
             std::alloc::System.realloc(ptr, layout, new_size)
@@ -183,7 +172,7 @@ unsafe fn backend_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut
             mimalloc::MiMalloc.realloc(ptr, layout, new_size)
         }
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "musl"))))]
+    #[cfg(not(target_os = "windows"))]
     {
         std::alloc::System.realloc(ptr, layout, new_size)
     }

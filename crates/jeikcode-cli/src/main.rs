@@ -3,22 +3,18 @@ mod alloc_prof;
 #[global_allocator]
 static GLOBAL: alloc_prof::TrackingAllocator = alloc_prof::TrackingAllocator;
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 const MI_OPTION_EAGER_COMMIT: core::ffi::c_int = 3;
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
-const MI_OPTION_ARENA_EAGER_COMMIT: core::ffi::c_int = 4;
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
-const MI_OPTION_PURGE_DECOMMITS: core::ffi::c_int = 5;
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 const MI_OPTION_ABANDONED_PAGE_PURGE: core::ffi::c_int = 12;
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 const MI_OPTION_PURGE_DELAY: core::ffi::c_int = 15;
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 const MI_OPTION_MAX_SEGMENT_RECLAIM: core::ffi::c_int = 21;
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 const MI_OPTION_ARENA_PURGE_MULT: core::ffi::c_int = 24;
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 fn configure_mimalloc_defaults() {
     if alloc_prof::is_system_allocator() {
         return;
@@ -27,22 +23,19 @@ fn configure_mimalloc_defaults() {
         fn mi_option_set_default(option: core::ffi::c_int, value: core::ffi::c_long);
     }
     // Use `set_default` so explicit user `MIMALLOC_*` env vars always win.
-    // Disable eager full-segment and eager arena commits (Linux overcommit
-    // defaults to eager arenas), ensure purges decommit (`MADV_DONTNEED` on
-    // Linux), immediately purge abandoned thread segments, allow reclaiming up
-    // to 100% of abandoned segments on collect, and drop the 10x arena purge
-    // delay multiplier while keeping `purge_delay` at 10 ms.
+    // Disable eager full-segment commits, immediately purge abandoned thread
+    // segments, allow reclaiming up to 100% of abandoned segments on collect,
+    // and drop the 10x arena purge delay multiplier while keeping `purge_delay`
+    // at 10 ms to avoid immediate commit/decommit thrashing.
     unsafe {
         mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
-        mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
-        mi_option_set_default(MI_OPTION_PURGE_DECOMMITS, 1);
         mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
         mi_option_set_default(MI_OPTION_MAX_SEGMENT_RECLAIM, 100);
         mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
     }
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 fn mimalloc_collect(force: bool) {
     if alloc_prof::is_system_allocator() {
         return;
@@ -55,7 +48,7 @@ fn mimalloc_collect(force: bool) {
     }
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 fn mimalloc_commit_bytes() -> u64 {
     if alloc_prof::is_system_allocator() {
         return 0;
@@ -99,7 +92,7 @@ fn mimalloc_commit_bytes() -> u64 {
     commit as u64
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "windows")]
 fn mimalloc_stats_json() -> serde_json::Value {
     type MiOutputFun =
         Option<unsafe extern "C" fn(msg: *const core::ffi::c_char, arg: *mut core::ffi::c_void)>;
@@ -1557,6 +1550,14 @@ enum Commands {
     Storage(storage_cmd::StorageCli),
     /// Generate a shell completion script on stdout.
     Completion(CompletionCommand),
+    /// Internal: one-shot Stage 4B legacy-to-SQLite migration worker spawned by the daemon
+    /// so all migration heap/fragmentation is reclaimed immediately on process exit.
+    #[command(name = "__migrate_storage", hide = true)]
+    MigrateStorage {
+        /// Target JeikCode home directory to migrate.
+        #[arg(long)]
+        home: PathBuf,
+    },
     /// Internal: askpass helper invoked by sudo/ssh via SUDO_ASKPASS / SSH_ASKPASS.
     /// Not intended for direct user invocation.
     #[command(name = "__askpass", hide = true)]
@@ -1932,7 +1933,7 @@ fn main() {
     // 在任何线程/子进程创建前收走启动方式标记，避免 bash 工具里的子 jeikcode 继承后误判。
     jeikcode_updater::capture_launch_markers();
 
-    #[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+    #[cfg(target_os = "windows")]
     {
         if !alloc_prof::is_system_allocator() {
             configure_mimalloc_defaults();
@@ -2187,7 +2188,9 @@ async fn async_main() {
         }
     }
     let skip_pending = std::env::var("JEIKCODE_SKIP_PENDING_UPGRADE").is_ok()
-        || std::env::args().any(|a| a == "__sync_config" || a == "upgrade" || a == "update");
+        || std::env::args().any(|a| {
+            a == "__sync_config" || a == "__migrate_storage" || a == "upgrade" || a == "update"
+        });
     if !is_backup && !dev_mode && auto_update_cfg && !source_build && !skip_pending {
         let stage_start = std::time::Instant::now();
         // Capture current version BEFORE applying upgrade, so we can pass it to the re-exec'd child
@@ -2304,6 +2307,46 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
             .get_matches(),
     )
     .unwrap_or_else(|e| e.exit());
+
+    // ── One-shot Stage 4B storage migration worker ────────────────────────────
+    // Spawned by the daemon so OS exit immediately reclaims all `rayon`, `zstd`,
+    // SQLite staging cache, and allocator fragmentation pages on every platform.
+    if let Some(Commands::MigrateStorage { home }) = &cli.command {
+        use std::io::Write;
+        jeikcode_capabilities::session::storage_migration::set_progress_hook(Some(
+            std::sync::Arc::new(|snap| {
+                if let Ok(line) = serde_json::to_string(snap) {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+            }),
+        ));
+        let res = jeikcode_capabilities::session::execute_legacy_to_sqlite_migration(home);
+        jeikcode_capabilities::session::storage_migration::set_progress_hook(None);
+        match res {
+            Ok(_) => return Ok(0),
+            Err(err) => {
+                let err_prog = jeikcode_capabilities::session::StorageMigrationProgress {
+                    phase: "error".into(),
+                    percent: 0,
+                    percent_exact: 0.0,
+                    current: 0,
+                    total: 0,
+                    message: "Migration failed".into(),
+                    busy: false,
+                    error: Some(err.to_string()),
+                    reset_client_cache: false,
+                };
+                if let Ok(line) = serde_json::to_string(&err_prog) {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+                return Ok(1);
+            }
+        }
+    }
 
     // ── Askpass early exit ────────────────────────────────────────────────────
     // Handle `jeikcode __askpass <prompt>` before ANY TUI/telemetry setup.
@@ -4230,6 +4273,9 @@ async fn handle_command(cmd: Commands) -> Result<()> {
         }
         Commands::Storage(_) => {
             unreachable!("Storage is handled inline in run() before runtime startup")
+        }
+        Commands::MigrateStorage { .. } => {
+            unreachable!("__migrate_storage is handled early in run() before handle_command")
         }
         Commands::Askpass { .. } => {
             unreachable!("__askpass is handled early in run() before handle_command")

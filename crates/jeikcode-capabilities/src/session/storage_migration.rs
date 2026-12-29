@@ -244,6 +244,21 @@ pub fn set_progress(phase: &str, percent: u8, message: &str, busy: bool, error: 
     set_progress_detail(phase, percent as f32, 0, 0, message, busy, error);
 }
 
+type ProgressHook = std::sync::Arc<dyn Fn(&StorageMigrationProgress) + Send + Sync>;
+
+fn progress_hook_cell() -> &'static Mutex<Option<ProgressHook>> {
+    static HOOK: OnceLock<Mutex<Option<ProgressHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Register (or clear) a live progress callback fired outside the progress mutex.
+/// Used by the one-shot `jeikcode __migrate_storage` child process to stream JSONL updates.
+pub fn set_progress_hook(hook: Option<ProgressHook>) {
+    if let Ok(mut guard) = progress_hook_cell().lock() {
+        *guard = hook;
+    }
+}
+
 pub fn set_progress_detail(
     phase: &str,
     percent_exact: f32,
@@ -260,7 +275,7 @@ pub fn set_progress_detail(
     };
     let rounded = clamped.round() as u8;
     MIGRATION_BUSY.store(busy, Ordering::Release);
-    if let Ok(mut guard) = progress_cell().lock() {
+    let snapshot = if let Ok(mut guard) = progress_cell().lock() {
         guard.phase = phase.to_string();
         guard.percent = rounded;
         guard.percent_exact = clamped;
@@ -269,6 +284,15 @@ pub fn set_progress_detail(
         guard.message = message.to_string();
         guard.busy = busy;
         guard.error = error;
+        Some(guard.clone())
+    } else {
+        None
+    };
+    if let Some(snap) = snapshot {
+        let hook = progress_hook_cell().lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = hook {
+            cb(&snap);
+        }
     }
 }
 

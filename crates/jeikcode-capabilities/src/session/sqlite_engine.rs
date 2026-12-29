@@ -35,7 +35,7 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const LOW_RAM_SHARD_THRESHOLD: u64 = 512 * MIB;
 const MID_RAM_SHARD_THRESHOLD: u64 = 4 * GIB;
-const MMAP_MIN_RAM_THRESHOLD: u64 = 1536 * MIB;
+const MMAP_MIN_RAM_THRESHOLD: u64 = 4 * GIB;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 512;
 const DEFAULT_READ_POOL_SIZE: usize = 2;
@@ -376,9 +376,10 @@ fn is_likely_network_path(path: &Path) -> bool {
 
 fn mmap_pragma_sql_for(is_windows: bool, total_bytes: Option<u64>) -> &'static str {
     // Disable mmap on Windows so WAL readers never observe stale mapped views or hold
-    // section locks during Stage 5C rollback renames, and on POSIX systems with < 1.5 GiB
-    // effective RAM to avoid page-cache churn on routers, NAS boxes, and small containers.
-    if is_windows || matches!(total_bytes, Some(bytes) if bytes < MMAP_MIN_RAM_THRESHOLD) {
+    // section locks during Stage 5C rollback renames, and on POSIX systems with <= 4 GiB
+    // effective RAM to avoid mapping shard DBs into `RssFile` on routers, NAS boxes, and
+    // small containers/VPS hosts.
+    if is_windows || matches!(total_bytes, Some(bytes) if bytes <= MMAP_MIN_RAM_THRESHOLD) {
         "PRAGMA mmap_size = 0;"
     } else {
         "PRAGMA mmap_size = 268435456;"
@@ -2350,11 +2351,11 @@ mod tests {
             "PRAGMA mmap_size = 0;"
         );
         assert_eq!(
-            mmap_pragma_sql_for(false, Some(1536 * MIB - 1)),
+            mmap_pragma_sql_for(false, Some(4 * GIB)),
             "PRAGMA mmap_size = 0;"
         );
         assert_eq!(
-            mmap_pragma_sql_for(false, Some(1536 * MIB)),
+            mmap_pragma_sql_for(false, Some(4 * GIB + 1)),
             "PRAGMA mmap_size = 268435456;"
         );
         assert_eq!(

@@ -191,19 +191,44 @@ fn load_session_doc_from_offset_in_conn(
     doc_kind: &str,
     byte_offset: u64,
 ) -> io::Result<Option<Vec<u8>>> {
-    let row: Option<(Vec<u8>, i64)> = conn
+    let Some(sql_offset) = byte_offset
+        .checked_add(1)
+        .and_then(|v| i64::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
+    let magic = super::blob_store::BLOB_ZSTD_MAGIC;
+    let magic_len = magic.len() as i64;
+    let hdr_len = super::blob_store::BLOB_ZSTD_HEADER_LEN as i64;
+    // Slice uncompressed single-row blobs inside SQLite via `substr()` so tail reads
+    // never copy multi-megabyte `display_log` payloads into Rust heap just to discard the prefix.
+    let row: Option<(Vec<u8>, i64, i64)> = conn
         .query_row(
-            "SELECT payload_blob, raw_len FROM session_docs
+            "SELECT
+                 CASE
+                     WHEN length(payload_blob) = 0 THEN payload_blob
+                     WHEN length(payload_blob) >= ?3 AND substr(payload_blob, 1, ?4) = ?5
+                         THEN payload_blob
+                     ELSE substr(payload_blob, ?6)
+                 END,
+                 raw_len,
+                 CASE
+                     WHEN length(payload_blob) >= ?3 AND substr(payload_blob, 1, ?4) = ?5
+                         THEN 1
+                     ELSE 0
+                 END
+             FROM session_docs
              WHERE session_id = ?1 AND doc_kind = ?2",
-            params![session_id, doc_kind],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            params![session_id, doc_kind, hdr_len, magic_len, magic, sql_offset],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(io_err)?;
-    let Some((blob, raw_len)) = row else {
+    let Some((blob, raw_len, is_zstd)) = row else {
         return Ok(None);
     };
-    if !blob.is_empty() || raw_len <= 0 {
+    let total = raw_len.max(0) as u64;
+    if is_zstd != 0 {
         let decoded = decompress_zstd_bytes(&blob)?;
         let off = match usize::try_from(byte_offset) {
             Ok(v) => v,
@@ -211,12 +236,14 @@ fn load_session_doc_from_offset_in_conn(
         };
         return Ok(decoded.get(off..).map(|slice| slice.to_vec()));
     }
-    let total = raw_len.max(0) as u64;
-    if byte_offset > total {
-        return Ok(None);
-    }
-    if byte_offset == total {
-        return Ok(Some(Vec::new()));
+    if !(blob.is_empty() && raw_len > 0 && byte_offset < total) {
+        if byte_offset > total {
+            return Ok(None);
+        }
+        if byte_offset == total {
+            return Ok(Some(Vec::new()));
+        }
+        return Ok(Some(blob));
     }
     let start_idx: Option<i64> = conn
         .query_row(

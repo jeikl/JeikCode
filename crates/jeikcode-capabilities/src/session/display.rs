@@ -1421,6 +1421,9 @@ impl SessionManager {
             return Ok(Some((meta, rows)));
         }
         let _ = self.with_display_lock(id, || self.ensure_v5_display_unlocked(id));
+        if let Some((meta, rows)) = self.read_display_index(id)? {
+            return Ok(Some((meta, rows)));
+        }
         let Some(meta) = self.read_complete_display_meta(id)? else {
             return Ok(None);
         };
@@ -1433,7 +1436,11 @@ impl SessionManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut rows = Vec::new();
+        let mut rows = if raw_bytes.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity((raw_bytes.len() / 1024).clamp(16, 4096))
+        };
         let mut last_seq = 0u64;
         let mut offset = 0u64;
         let mut lines = raw_bytes.split(|byte| *byte == b'\n').peekable();
@@ -1535,7 +1542,7 @@ impl SessionManager {
         if !meta.complete || !matches!(meta.v, 2 | 3 | 4) {
             return Ok(());
         }
-        let Some((_, mut records)) = self.read_display(id)? else {
+        let Some((_, mut records)) = self.read_display_raw(id)? else {
             return Ok(());
         };
         let completed_turns = if meta.completed_turns.is_empty() && meta.v < 4 {
