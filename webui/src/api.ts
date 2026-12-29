@@ -1557,6 +1557,13 @@ export async function openFileWithOs(path: string, cwd?: string): Promise<{ succ
   return postShellPath('/fs/open', path, cwd);
 }
 
+export async function downloadDesktopInstaller(payload: {
+  channel?: string;
+  version?: string;
+}): Promise<{ success: boolean; message: string }> {
+  return executeUpdate({ ...payload, mode: 'desktop_installer', force: true });
+}
+
 export function getFsRawUrl(filePath: string): string {
   return `/fs/raw?path=${encodeURIComponent(filePath)}`;
 }
@@ -5856,6 +5863,8 @@ export interface UpdateStatus {
   error?: string | null;
   /** Stable backend failure code; the dialog localizes `update.error.<code>`. */
   error_code?: string | null;
+  /** 已完成校验的桌面安装包绝对路径 */
+  installer_path?: string | null;
 }
 
 export interface ConfigDiffItem {

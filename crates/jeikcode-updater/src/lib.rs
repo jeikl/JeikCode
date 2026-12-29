@@ -2522,6 +2522,48 @@ pub fn staged_desktop_dir() -> PathBuf {
     staged_dir().join("desktop")
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedDesktopInstallerMetadata {
+    path: String,
+}
+
+fn prepared_desktop_installer_metadata_path() -> PathBuf {
+    staged_desktop_dir().join("prepared-installer.json")
+}
+
+/// 记录已完成校验的桌面安装包，便于应用重启后继续手动安装
+pub fn persist_prepared_desktop_installer(path: &Path) -> Result<()> {
+    let dir = staged_desktop_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let metadata = PreparedDesktopInstallerMetadata {
+        path: path.to_string_lossy().into_owned(),
+    };
+    let target = prepared_desktop_installer_metadata_path();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = target.with_file_name(format!(
+        ".prepared-installer-{}-{}.json.tmp",
+        std::process::id(),
+        stamp
+    ));
+    std::fs::write(&temp, serde_json::to_vec_pretty(&metadata)?)?;
+    let result = atomic_copy_replace(&temp, &target)
+        .with_context(|| format!("replacing {}", target.display()));
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
+/// 读取仍然存在且已校验完成的桌面安装包路径
+pub fn prepared_desktop_installer_path() -> Option<PathBuf> {
+    let path = std::fs::read(prepared_desktop_installer_metadata_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PreparedDesktopInstallerMetadata>(&bytes).ok())
+        .map(|metadata| PathBuf::from(metadata.path))?;
+    path.is_file().then_some(path)
+}
+
 /// 下载并校验桌面端安装包（用于存量旧壳或未配置 minisign 公钥时的 SHA256 兜底安装链路）。
 pub async fn download_desktop_installer_verified(
     url: &str,
@@ -2586,15 +2628,26 @@ pub fn launch_desktop_installer(installer_path: &Path, desktop_pid: Option<u32>)
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let _ = desktop_pid;
         let mut cmd = std::process::Command::new(installer_path);
         cmd.args(["/P", "/UPDATE", "/R"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-        cmd.spawn()
+        let child = cmd
+            .spawn()
             .with_context(|| format!("spawning desktop installer {}", installer_path.display()))?;
+        // 安装器已脱离当前 Job 后，先终止桌面壳，避免 supervisor 抢先重拉旧 daemon
+        drop(child);
+        if let Some(pid) = desktop_pid.filter(|pid| *pid > 0) {
+            let status = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .status()
+                .with_context(|| format!("stopping desktop shell process {pid}"))?;
+            if !status.success() {
+                eprintln!("desktop shell process {pid} did not stop cleanly: {status}");
+            }
+        }
         return Ok(());
     }
 

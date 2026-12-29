@@ -113,7 +113,6 @@ export function resolvePathBEngine(input: {
     return 'tauri_native';
   }
   if (
-    desktopHost.native_updater_supported &&
     Boolean(desktopHost.installer_url) &&
     Boolean(desktopHost.installer_sha256)
   ) {

@@ -2569,10 +2569,8 @@ async fn install_desktop_shell_update(
         .install(&bytes)
         .map_err(|e| format!("安装桌面端更新失败: {e}"))?;
 
-    #[cfg(not(windows))]
+    // Windows 也必须由 Tauri 壳主动重启；仅返回 Ok 会让窗口关闭后没有新实例接管
     app.restart();
-
-    #[cfg(windows)]
     Ok(())
 }
 

@@ -170,6 +170,9 @@ pub struct UpdateStatus {
     /// `update.error.<code>` and keeps `error` as the raw diagnostic detail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    /// 已完成校验的桌面安装包绝对路径，自动安装失败后仍可手动处理
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_path: Option<String>,
 }
 
 static CURRENT_UPDATE_STATUS: Mutex<Option<UpdateStatus>> = Mutex::new(None);
@@ -237,13 +240,23 @@ fn get_update_status() -> UpdateStatus {
         .lock()
         .unwrap()
         .clone()
-        .unwrap_or(UpdateStatus {
-            status: "idle".to_string(),
-            progress: 0,
-            bytes: 0,
-            total: 0,
-            error: None,
-            error_code: None,
+        .unwrap_or_else(|| {
+            let installer_path = jeikcode_updater::prepared_desktop_installer_path()
+                .map(|path| path.to_string_lossy().into_owned());
+            UpdateStatus {
+                status: if installer_path.is_some() {
+                    "ready"
+                } else {
+                    "idle"
+                }
+                .to_string(),
+                progress: if installer_path.is_some() { 100 } else { 0 },
+                bytes: 0,
+                total: 0,
+                error: None,
+                error_code: None,
+                installer_path,
+            }
         })
 }
 
@@ -1075,6 +1088,7 @@ pub async fn execute_update(
         total: 0,
         error: None,
         error_code: None,
+        installer_path: None,
     });
 
     let listen_host = state.bind_host.clone();
@@ -1099,6 +1113,7 @@ pub async fn execute_update(
                         total: 0,
                         error: Some(format!("{:#}", failure.error)),
                         error_code: Some(failure.kind.as_str().to_string()),
+                        installer_path: None,
                     });
                 }
             }
@@ -1133,6 +1148,7 @@ pub async fn execute_update(
                             .as_str()
                             .to_string(),
                     ),
+                    installer_path: None,
                 });
             }
             clear_update_slot_if_gen(generation);
@@ -1229,6 +1245,7 @@ async fn run_desktop_installer_download(
                     total,
                     error: None,
                     error_code: None,
+                    installer_path: None,
                 });
             }
             jeikcode_updater::UpgradeEvent::Verifying => {
@@ -1239,6 +1256,7 @@ async fn run_desktop_installer_download(
                     total: 0,
                     error: None,
                     error_code: None,
+                    installer_path: None,
                 });
             }
             _ => {}
@@ -1256,6 +1274,13 @@ async fn run_desktop_installer_download(
         }
     };
 
+    jeikcode_updater::persist_prepared_desktop_installer(&path).map_err(|err| {
+        jeikcode_updater::UpgradeFailure::new(
+            jeikcode_updater::UpgradeFailureKind::Other,
+            err.context("persisting prepared desktop installer metadata"),
+        )
+    })?;
+    let installer_path = path.to_string_lossy().into_owned();
     *PREPARED_DESKTOP_INSTALLER.lock().unwrap() = Some(path);
     set_update_status(UpdateStatus {
         status: "ready".to_string(),
@@ -1264,6 +1289,7 @@ async fn run_desktop_installer_download(
         total: 0,
         error: None,
         error_code: None,
+        installer_path: Some(installer_path),
     });
     Ok(())
 }
@@ -1285,7 +1311,11 @@ pub async fn install_prepared_desktop(
         );
     }
 
-    let prepared = PREPARED_DESKTOP_INSTALLER.lock().unwrap().take();
+    let prepared = PREPARED_DESKTOP_INSTALLER
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(jeikcode_updater::prepared_desktop_installer_path);
     let Some(installer_path) = prepared else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1299,16 +1329,28 @@ pub async fn install_prepared_desktop(
     let shutdown_tx = state.shutdown_tx.clone();
     let desktop_pid = rt.desktop_pid;
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let _ = shutdown_tx.send(true);
-        crate::stop_server();
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        // 先创建安装器进程，确认它已经脱离当前 daemon 后再关闭服务，避免“旧进程已退、安装器尚未启动”的竞态
         if let Err(err) = jeikcode_updater::launch_desktop_installer(&installer_path, desktop_pid) {
             tracing::error!("failed to launch prepared desktop installer: {err:#}");
+            set_update_status(UpdateStatus {
+                status: "error".to_string(),
+                progress: 100,
+                bytes: 0,
+                total: 0,
+                error: Some(format!("启动桌面安装程序失败: {err:#}")),
+                error_code: Some(
+                    jeikcode_updater::UpgradeFailureKind::Other
+                        .as_str()
+                        .to_string(),
+                ),
+                installer_path: Some(installer_path.to_string_lossy().into_owned()),
+            });
             return;
         }
-        // 给外部 NSIS/脚本预留短暂窗口完成父壳清理，避免旧壳误判意外退出并重拉内核
-        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        *PREPARED_DESKTOP_INSTALLER.lock().unwrap() = None;
+        let _ = shutdown_tx.send(true);
+        crate::stop_server();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         std::process::exit(0);
     });
 
@@ -1388,6 +1430,7 @@ async fn run_cli_update(
                     total,
                     error: None,
                     error_code: None,
+                    installer_path: None,
                 });
             }
             jeikcode_updater::UpgradeEvent::Verifying
@@ -1399,6 +1442,7 @@ async fn run_cli_update(
                     total: 0,
                     error: None,
                     error_code: None,
+                    installer_path: None,
                 });
             }
             jeikcode_updater::UpgradeEvent::Done { exe, .. } => {
@@ -1409,6 +1453,7 @@ async fn run_cli_update(
                     total: 0,
                     error: None,
                     error_code: None,
+                    installer_path: None,
                 });
                 // File is already swapped in place. Restart so remote WebUI /
                 // serve picks up the new image (Unix exec; Windows delayed spawn).
@@ -1450,6 +1495,7 @@ async fn run_cli_update(
                                 .as_str()
                                 .to_string(),
                         ),
+                        installer_path: None,
                     });
                     clear_update_slot_if_gen(generation);
                 });
@@ -1462,6 +1508,7 @@ async fn run_cli_update(
                     total: 0,
                     error: Some(err),
                     error_code: None,
+                    installer_path: None,
                 });
             }
             _ => {}
@@ -1488,6 +1535,7 @@ async fn run_cli_update(
                 total: 0,
                 error: Some(format!("{:#}", failure.error)),
                 error_code: Some(failure.kind.as_str().to_string()),
+                installer_path: None,
             });
         }
     }
@@ -1510,6 +1558,7 @@ pub async fn cancel_update() -> impl IntoResponse {
         total: 0,
         error: None,
         error_code: None,
+        installer_path: None,
     });
     tokio::task::yield_now().await;
     let _ = tokio::task::spawn_blocking(jeikcode_updater::cleanup_staged_downloads).await;
