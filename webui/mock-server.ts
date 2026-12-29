@@ -3790,6 +3790,7 @@ export function mockApiPlugin(): Plugin {
               cur.header_fold_enabled = Boolean(cur.header_fold_enabled);
               cur.github_coauthor = typeof cur.github_coauthor === 'boolean' ? cur.github_coauthor : true;
               cur.runtime_model_switch = Boolean(cur.runtime_model_switch);
+              cur.show_provider_in_model_label = Boolean(cur.show_provider_in_model_label);
               cur.autostart = Boolean(cur.autostart);
               cur.hide_taskbar_icon = Boolean(cur.hide_taskbar_icon);
               cur.hide_taskbar_icon_supported = true;

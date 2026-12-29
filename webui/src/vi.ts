@@ -784,6 +784,8 @@ export const vi: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'Đổi mô hình giữa lượt, áp dụng ở vòng tiếp theo',
   'settings.runtimeModelSwitchLabel': 'Cho phép chuyển mô hình khi đang chạy',
   'settings.runtimeModelSwitchHint': 'Áp dụng ở ranh giới vòng tiếp theo',
+  'settings.showProviderInModelLabelTitle': 'Hiển thị nhà cung cấp trong nhãn mô hình',
+  'settings.showProviderInModelLabelDesc': 'Hiển thị mã lựa chọn nhà cung cấp/mô hình trong nhãn mô hình hiện tại ở trên cùng, ví dụ liulanggu/gpt-6.2-sol',
   'settings.shortcutBehaviorTitle': 'Hành vi phím tắt',
   'settings.escUndoLabel': 'ESC hoàn tác nhanh',
   'settings.escUndoDesc': 'Hủy thẻ chờ, dừng phản hồi hoặc thoát chỉnh sửa',

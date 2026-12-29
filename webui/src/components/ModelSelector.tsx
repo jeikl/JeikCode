@@ -15,7 +15,7 @@ import {
 } from '../api';
 import { useT } from '../settings';
 import { MsgKey } from '../i18n';
-import { modelAliasLabel } from '../lib/modelLabel';
+import { modelAliasLabel, modelSelectionLabel } from '../lib/modelLabel';
 import { resolveModelSelection } from '../lib/modelSelection';
 import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import { sortReasoningLevels, STANDARD_REASONING_LEVELS } from '../lib/reasoningLevels';
@@ -200,6 +200,7 @@ export function ModelSelector({
   >(new Map());
   // 允许运行中切换模型（与系统设置共享并全局持久化/广播）
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
+  const [showProviderInModelLabel, setShowProviderInModelLabel] = useState(false);
   const [savingRuntimeSwitch, setSavingRuntimeSwitch] = useState(false);
 
   // 执行单个模型探活，供单行点击测活与提供商一键批量测试共用，并用计数避免并发释放状态冲突
@@ -510,6 +511,9 @@ export function ModelSelector({
         if (!cancelled && typeof settings.runtime_model_switch === 'boolean') {
           setRuntimeModelSwitch(settings.runtime_model_switch);
         }
+        if (!cancelled && typeof settings.show_provider_in_model_label === 'boolean') {
+          setShowProviderInModelLabel(settings.show_provider_in_model_label);
+        }
       })
       .catch(() => {});
     return () => {
@@ -526,12 +530,18 @@ export function ModelSelector({
         if (active && typeof settings.runtime_model_switch === 'boolean') {
           setRuntimeModelSwitch(settings.runtime_model_switch);
         }
+        if (active && typeof settings.show_provider_in_model_label === 'boolean') {
+          setShowProviderInModelLabel(settings.show_provider_in_model_label);
+        }
       })
       .catch(() => {});
     const onDesktopSettingsChanged = (event: Event) => {
       const settings = (event as CustomEvent<{ settings?: Partial<DesktopSettings> }>).detail?.settings;
       if (typeof settings?.runtime_model_switch === 'boolean') {
         setRuntimeModelSwitch(settings.runtime_model_switch);
+      }
+      if (typeof settings?.show_provider_in_model_label === 'boolean') {
+        setShowProviderInModelLabel(settings.show_provider_in_model_label);
       }
     };
     window.addEventListener('jeikcode:desktop_settings_changed', onDesktopSettingsChanged);
@@ -1126,6 +1136,8 @@ export function ModelSelector({
     </div>
   );
 
+  const qualifyModelLabel = isComposer && showProviderInModelLabel;
+  const currentModelLabel = current ? modelSelectionLabel(current, qualifyModelLabel) : '';
   const modelTriggerBlock = (
     <div class={`model-selector ${direction === 'down' ? 'model-selector-down' : 'model-selector-up'}`} ref={ref}>
       <button
@@ -1141,7 +1153,7 @@ export function ModelSelector({
         type="button"
         title={
           current
-            ? `${modelAliasLabel(current)} (${getProviderGroup(current)})`
+            ? (qualifyModelLabel ? currentModelLabel : `${currentModelLabel} (${getProviderGroup(current)})`)
             : missingModelName
             ? `${missingModelName} — ${t('model.unavailable')}`
             : loadingModelName || t('model.label')
@@ -1154,7 +1166,7 @@ export function ModelSelector({
         </span>
         {current ? (
           <div class="model-capsule-content">
-            <span class="model-capsule-name">{modelAliasLabel(current)}</span>
+            <span class="model-capsule-name">{currentModelLabel}</span>
             <span class="model-capsule-provider-badge">{getProviderGroup(current)}</span>
           </div>
         ) : missingModelName ? (

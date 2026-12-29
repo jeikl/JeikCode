@@ -5,6 +5,16 @@ export function modelAliasLabel(m: Pick<ModelInfo, 'provider' | 'model' | 'displ
   return m.model?.trim() || m.provider.trim() || 'model';
 }
 
+/** 聊天输入栏按需显示 provider/model 选择标识 */
+export function modelSelectionLabel(
+  m: Pick<ModelInfo, 'provider' | 'model'>,
+  showProvider: boolean,
+): string {
+  const label = m.model?.trim() || m.provider.trim() || 'model';
+  if (!showProvider) return label;
+  return m.provider.trim() || label;
+}
+
 /** Model management labels use the wire model id, never the legacy alias. */
 export function providerDisplayName(p: Pick<ProviderInfo, 'name' | 'model' | 'display_name'>): string {
   return p.model?.trim() || p.name.trim();

@@ -828,6 +828,8 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': '실행 중 모델을 변경하면 다음 모델 라운드에 반영됩니다',
   'settings.runtimeModelSwitchLabel': '실행 중 모델 전환 허용',
   'settings.runtimeModelSwitchHint': '다음 모델 라운드 경계에서 전환',
+  'settings.showProviderInModelLabelTitle': '모델 이름에 공급자 표시',
+  'settings.showProviderInModelLabelDesc': '상단의 현재 모델 이름에 공급자/모델 선택 ID를 표시합니다(예: liulanggu/gpt-6.2-sol)',
   'settings.shortcutBehaviorTitle': '단축키 동작',
   'settings.escUndoLabel': 'ESC 빠른 실행 취소',
   'settings.escUndoDesc': '대기 카드 취소, 생성 중지 또는 편집 종료',

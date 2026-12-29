@@ -828,6 +828,8 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'التبديل إلى نموذج جديد في الجولة التالية أثناء التشغيل',
   'settings.runtimeModelSwitchLabel': 'السماح بتبديل النموذج أثناء التشغيل',
   'settings.runtimeModelSwitchHint': 'يُطبّق عند حد الجولة التالية',
+  'settings.showProviderInModelLabelTitle': 'إظهار المزوّد في تسمية النموذج',
+  'settings.showProviderInModelLabelDesc': 'إظهار معرّف اختيار المزوّد/النموذج في تسمية النموذج الحالي أعلى الصفحة، مثل liulanggu/gpt-6.2-sol',
   'settings.shortcutBehaviorTitle': 'سلوك الاختصارات',
   'settings.escUndoLabel': 'تراجع سريع بزر ESC',
   'settings.escUndoDesc': 'إلغاء البطاقات المعلقة أو إيقاف التوليد أو إنهاء التحرير',

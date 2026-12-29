@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { modelAliasLabel, modelSourceLabel, providerDisplayName } from './modelLabel.ts';
+import { modelAliasLabel, modelSelectionLabel, modelSourceLabel, providerDisplayName } from './modelLabel.ts';
 
 test('labels ignore legacy display_name and use the wire model id', () => {
   assert.equal(
@@ -16,6 +16,16 @@ test('labels ignore legacy display_name and use the wire model id', () => {
     'gpt-4o',
   );
   assert.equal(providerDisplayName({ name: 'legacy-alias', model: '' }), 'legacy-alias');
+});
+
+test('composer label shows the provider selection id when enabled', () => {
+  const model = { provider: 'liulanggu/gpt-6.2-sol', model: 'gpt-6.2-sol' };
+  assert.equal(modelSelectionLabel(model, false), 'gpt-6.2-sol');
+  assert.equal(modelSelectionLabel(model, true), 'liulanggu/gpt-6.2-sol');
+});
+
+test('composer label falls back to the wire model when the provider id is empty', () => {
+  assert.equal(modelSelectionLabel({ provider: '', model: 'gpt-6.2-sol' }, true), 'gpt-6.2-sol');
 });
 
 test('source is account/modelId', () => {

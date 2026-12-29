@@ -828,6 +828,8 @@ export const de: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'Wechselt während der Antwort zum nächsten Schritt',
   'settings.runtimeModelSwitchLabel': 'Modellwechsel während der Ausführung erlauben',
   'settings.runtimeModelSwitchHint': 'Greift an der nächsten Modellrunde',
+  'settings.showProviderInModelLabelTitle': 'Anbieter im Modellnamen anzeigen',
+  'settings.showProviderInModelLabelDesc': 'Die Anbieter-/Modellauswahl-ID im aktuellen Modellnamen oben anzeigen, z. B. liulanggu/gpt-6.2-sol',
   'settings.shortcutBehaviorTitle': 'Tastenkürzel-Verhalten',
   'settings.escUndoLabel': 'ESC Schnell-Rückgängig',
   'settings.escUndoDesc': 'Wartende Karten abbrechen, Ausgabe stoppen oder Bearbeitung beenden',

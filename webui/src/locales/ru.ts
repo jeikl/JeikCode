@@ -828,6 +828,8 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'Переключает модель на следующем раунде внутри хода',
   'settings.runtimeModelSwitchLabel': 'Разрешить смену модели во время выполнения',
   'settings.runtimeModelSwitchHint': 'Применяется в следующем раунде модели',
+  'settings.showProviderInModelLabelTitle': 'Показывать провайдера в названии модели',
+  'settings.showProviderInModelLabelDesc': 'Показывать идентификатор выбора провайдера/модели в названии текущей модели сверху, например liulanggu/gpt-6.2-sol',
   'settings.shortcutBehaviorTitle': 'Поведение сочетаний клавиш',
   'settings.escUndoLabel': 'Быстрая отмена по ESC',
   'settings.escUndoDesc': 'Отмена очереди, остановка генерации или выход из правки',

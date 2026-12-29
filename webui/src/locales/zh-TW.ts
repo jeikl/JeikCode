@@ -828,6 +828,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': '生成過程中切換模型，下一輪次生效',
   'settings.runtimeModelSwitchLabel': '允許執行中切換模型',
   'settings.runtimeModelSwitchHint': '於模型輪次邊界無縫切換',
+  'settings.showProviderInModelLabelTitle': '在模型名稱中顯示提供商',
+  'settings.showProviderInModelLabelDesc': '在頂部目前模型標籤中顯示提供商/模型選擇識別，例如 liulanggu/gpt-6.2-sol',
   'settings.shortcutBehaviorTitle': '快速鍵行為',
   'settings.escUndoLabel': 'ESC 快捷復原',
   'settings.escUndoDesc': '取消待發卡片、停止生成或退出編輯',

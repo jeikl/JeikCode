@@ -828,6 +828,8 @@ export const es: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'Cambia de modelo en la siguiente ronda del turno',
   'settings.runtimeModelSwitchLabel': 'Permitir cambiar de modelo durante la ejecución',
   'settings.runtimeModelSwitchHint': 'Se aplica en la siguiente ronda del modelo',
+  'settings.showProviderInModelLabelTitle': 'Mostrar el proveedor en la etiqueta del modelo',
+  'settings.showProviderInModelLabelDesc': 'Mostrar el identificador de selección proveedor/modelo en la etiqueta superior del modelo actual, como liulanggu/gpt-6.2-sol',
   'settings.shortcutBehaviorTitle': 'Comportamiento de atajos',
   'settings.escUndoLabel': 'Deshacer rápido con ESC',
   'settings.escUndoDesc': 'Cancelar tarjetas pendientes, detener generación o salir de edición',
