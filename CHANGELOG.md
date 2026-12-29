@@ -34,6 +34,14 @@
   - Distinguished non-compacted display-only read-only rows from genuine pre-compaction history across all 11 WebUI locales (`Display only · read-only` instead of falsely showing `Pre-compaction history read-only`).
   - Fixed TUI scrollback rows being dropped when command output arrived while an inline slash-completion menu was still open, while keeping modal menu scroll protection intact.
 
+- **[Memory & Storage] Lower Linux, OpenWrt, and macOS Footprint & Isolated Migration**:
+  - Optimized memory reclamation and footprint across Linux, OpenWrt, and macOS (native idle heap release on macOS and Linux glibc, keeping Linux musl on its system allocator after A/B benchmarking, lowering SQLite cache budgets with idle shrinking for `telemetry.db`, tightening idle WAL checkpoints to `4 MiB`, disabling `256 MiB` SQLite memory-mapping on devices with `<= 4 GiB` RAM, and raising the 8-shard threshold from `3 GiB` to `4 GiB` so ~3.75 GiB routers use 4 shards on new or re-migrated stores).
+  - Isolated legacy-to-SQLite migration into a one-shot helper process with memory-aware worker and compression limits so migration memory is fully returned to the OS upon completion, and eliminated redundant reads, writes, and full-transcript cloning during paginated and lazy-upgrade session loads.
+  - On a real 37-session Linux server workload, cold-start memory dropped to `~5.6 MB` private / `~31.8 MB` total RSS, and post-burst idle memory dropped from `~148–157 MB` private / `~208 MB` total RSS down to `~58.3 MB` private / `~91.0 MB` total RSS (`~98.5 MB` peak total RSS).
+
+- **[CI] Beta Linux x64 Test Build**:
+  - Added a beta-branch workflow to automatically build and upload a static `linux-x64` CLI artifact for faster pre-release verification.
+
 ---
 
 - **[工具结果与兼容 API] 拦截与未启动调用保留真实元数据**：
@@ -46,6 +54,14 @@
   - 删除、编辑或截断消息后保持回合编号单调递增，避免后续回合号回绕并与展示账本错位撞车。
   - 在全部 11 种 WebUI 语言中区分未压缩的「仅展示 只读」行与真实的「压缩前历史 只读」，避免从未压缩的会话误报为压缩历史。
   - 修复 TUI 非模态斜杠补全菜单仍打开时输出命令结果导致被顶出的 scrollback 正文行丢失的问题，同时保留模态菜单的防空白保护。
+
+- **[内存与存储] 优化 OpenWrt、Linux 与 macOS 内存管理并隔离迁移峰值**：
+  - 优化 Linux、OpenWrt 与 macOS 的闲时内存回收与占用（为 macOS 与 Linux glibc 接入系统原生闲时堆归还，Linux musl 经 A/B 实测后保留系统分配器，为 `telemetry.db` 限制缓存并接入闲时收缩，闲时 WAL 回收阈值降至 `4 MiB`，在 `<= 4 GiB` 内存设备上关闭 `256 MiB` SQLite 内存映射，并将 8 分片门槛从 `3 GiB` 提高至 `4 GiB`，使约 3.75 GiB 路由设备在新建或重迁移库时落到 4 分片）。
+  - 将旧版会话向 SQLite 迁移隔离为一次性子进程执行并按可用内存收紧并发与归档缓存上限，迁移结束退出即由操作系统全额回收内存；同时消除分页会话读取与历史版本懒升级时的重复读写和全量克隆开销。
+  - 在 37 个真实会话的 Linux 服务器复测中，冷启动降至约 `5.6 MB` 私有 / `31.8 MB` 总内存；高并发读取突发后闲置内存从旧版约 `148–157 MB` 私有 / `208 MB` 总内存降至约 `58.3 MB` 私有 / `91.0 MB` 总内存（全程峰值总内存约 `98.5 MB`）。
+
+- **[CI] 新增 beta 分支 Linux x64 构建**：
+  - 新增 `beta` 推送自动构建并上传静态 `linux-x64` 测试包的流水线，便于发版前真机验证。
 
 ## v7.8.0-beta.1 (2026-12-29)
 
