@@ -47,6 +47,19 @@ const DROP_WARN_EVERY: u64 = 256;
 static SHARED_TELEMETRY_DBS: OnceLock<Mutex<HashMap<PathBuf, Arc<TelemetryDb>>>> = OnceLock::new();
 
 /// Non-blocking count of open shared telemetry DB handles.
+/// Non-blocking `PRAGMA shrink_memory` across all cached `telemetry.db` writer actors.
+pub fn shrink_memory_shared_telemetry_dbs() {
+    let Some(map) = SHARED_TELEMETRY_DBS.get() else {
+        return;
+    };
+    let Ok(guard) = map.try_lock() else {
+        return;
+    };
+    for db in guard.values() {
+        db.try_shrink_memory();
+    }
+}
+
 pub fn shared_telemetry_dbs_stats() -> serde_json::Value {
     let Some(map) = SHARED_TELEMETRY_DBS.get() else {
         return serde_json::json!({ "count": 0 });
@@ -358,6 +371,7 @@ enum TelemetryWriteCmd {
         max_age_ms: u64,
         ack: SyncSender<usize>,
     },
+    ShrinkMemory,
 }
 
 impl TelemetryWriteCmd {
@@ -376,7 +390,7 @@ impl TelemetryWriteCmd {
             | Self::DeleteSession { seq, .. }
             | Self::MarkRewound { seq, .. }
             | Self::SetMeta { seq, .. } => Some(*seq),
-            Self::Flush { .. } | Self::Prune { .. } => None,
+            Self::Flush { .. } | Self::Prune { .. } | Self::ShrinkMemory => None,
         }
     }
 }
@@ -407,6 +421,7 @@ fn open_writer_conn(db_path: &Path) -> Result<Connection, rusqlite::Error> {
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -1024;
          PRAGMA journal_size_limit = 67108864;
          PRAGMA wal_autocheckpoint = 1000;",
     )?;
@@ -1352,7 +1367,9 @@ fn apply_command(tx: &Transaction<'_>, cmd: TelemetryWriteCmd) -> Result<(), rus
             )?;
             Ok(())
         }
-        TelemetryWriteCmd::Flush { .. } | TelemetryWriteCmd::Prune { .. } => Ok(()),
+        TelemetryWriteCmd::Flush { .. }
+        | TelemetryWriteCmd::Prune { .. }
+        | TelemetryWriteCmd::ShrinkMemory => Ok(()),
     }
 }
 
@@ -1524,6 +1541,7 @@ fn run_writer_loop(
     let mut batch: Vec<TelemetryWriteCmd> = Vec::with_capacity(MAX_BATCH_SIZE);
     let mut flush_acks: Vec<SyncSender<()>> = Vec::new();
     let mut prune_reqs: Vec<(u64, SyncSender<usize>)> = Vec::new();
+    let mut shrink_requested = false;
     let mut last_prune = Instant::now();
 
     loop {
@@ -1539,6 +1557,10 @@ fn run_writer_loop(
             }
             TelemetryWriteCmd::Prune { max_age_ms, ack } => {
                 prune_reqs.push((max_age_ms, ack));
+                commit_now = true;
+            }
+            TelemetryWriteCmd::ShrinkMemory => {
+                shrink_requested = true;
                 commit_now = true;
             }
             other => batch.push(other),
@@ -1559,6 +1581,10 @@ fn run_writer_loop(
                         prune_reqs.push((max_age_ms, ack));
                         break;
                     }
+                    Ok(TelemetryWriteCmd::ShrinkMemory) => {
+                        shrink_requested = true;
+                        break;
+                    }
                     Ok(other) => batch.push(other),
                     Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -1573,6 +1599,14 @@ fn run_writer_loop(
             &mut flush_acks,
             &mut prune_reqs,
         );
+
+        if shrink_requested && batch.is_empty() {
+            shrink_requested = false;
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            unsafe {
+                rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
+            }
+        }
 
         if last_prune.elapsed() >= AUTO_PRUNE_INTERVAL {
             last_prune = Instant::now();
@@ -1676,6 +1710,11 @@ impl TelemetryDb {
         if enqueued > committed {
             self.flush();
         }
+    }
+
+    /// Non-blocking idle memory trim for the dedicated `telemetry.db` writer connection.
+    pub fn try_shrink_memory(&self) {
+        let _ = self.tx.try_send(TelemetryWriteCmd::ShrinkMemory);
     }
 
     /// Run TTL pruning synchronously via the writer actor and return deleted row count.
@@ -2509,7 +2548,7 @@ impl TelemetryDb {
             &self.db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024;")?;
         Ok(conn)
     }
 

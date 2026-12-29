@@ -2731,7 +2731,11 @@ impl SessionManager {
         if !meta.complete || !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
             return Ok(None);
         }
-        let mut records = Vec::new();
+        let mut records = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity((bytes.len() / 1024).clamp(16, 4096))
+        };
         let mut last_seq = 0u64;
         let mut lines = bytes.split(|byte| *byte == b'\n').peekable();
         while let Some(line) = lines.next() {
@@ -2966,7 +2970,11 @@ impl SessionManager {
             else {
                 return Ok(false);
             };
-            let mut records = Vec::new();
+            let mut records = if bytes.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity((bytes.len() / 1024).clamp(16, 4096))
+            };
             let mut changed = false;
             for line in bytes.split(|byte| *byte == b'\n') {
                 if line.is_empty() {

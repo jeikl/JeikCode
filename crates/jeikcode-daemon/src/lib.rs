@@ -2637,6 +2637,84 @@ fn display_covers_completed_user_rows(
 
 /// 把快照里「display 最后一条共享行之后」的未落盘内容投影到画布与大纲。
 ///
+/// Return true when `snapshot` has newer identified rows beyond the last shared id in `records`.
+fn snapshot_has_unflushed_tail(
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+    snapshot: &[jeikcode_kernel::message::Message],
+) -> bool {
+    if snapshot.is_empty() || records.is_empty() {
+        return false;
+    }
+    let display_ids: std::collections::HashSet<&str> = records
+        .iter()
+        .filter_map(|record| record.id.as_deref())
+        .collect();
+    let Some(anchor) = snapshot.iter().rposition(|message| {
+        message
+            .id
+            .as_deref()
+            .is_some_and(|id| display_ids.contains(id))
+    }) else {
+        return false;
+    };
+    snapshot.iter().skip(anchor + 1).any(|message| {
+        message
+            .id
+            .as_deref()
+            .is_some_and(|id| !display_ids.contains(id))
+    })
+}
+
+/// Convert only the requested settled `display` page to `MessageInfo` so paginated
+/// reads avoid cloning and allocating the entire transcript before slicing.
+fn build_settled_display_page(
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+    elapsed: &std::collections::HashMap<usize, u64>,
+    snapshot_ids: &std::collections::HashSet<&str>,
+    snapshot_last_turn: u64,
+    allow_display_only_archive: bool,
+    has_compaction: bool,
+    query: &SessionDetailQuery,
+) -> (usize, usize, Vec<MessageInfo>, Option<usize>) {
+    let (total, offset, start, end, pinned) = resolve_page_indices(
+        records,
+        |r| is_visible_user_turn_start_content(&r.role, r.synthetic, &r.content),
+        query,
+    );
+    let convert = |index: usize| {
+        let mut message = display_record_to_message_info(&records[index]);
+        if let Some(duration) = elapsed.get(&index) {
+            message.elapsed_ms = Some(*duration);
+        }
+        message
+    };
+    let mut window = Vec::with_capacity(end.saturating_sub(start) + usize::from(pinned.is_some()));
+    if let Some(pinned_idx) = pinned {
+        window.push(convert(pinned_idx));
+        mark_display_only_archive_rows(
+            &records[pinned_idx..=pinned_idx],
+            &mut window[..1],
+            snapshot_ids,
+            snapshot_last_turn,
+            allow_display_only_archive,
+            has_compaction,
+        );
+    }
+    let body_start = window.len();
+    for index in start..end {
+        window.push(convert(index));
+    }
+    mark_display_only_archive_rows(
+        &records[start..end],
+        &mut window[body_start..],
+        snapshot_ids,
+        snapshot_last_turn,
+        allow_display_only_archive,
+        has_compaction,
+    );
+    (total, offset, window, pinned)
+}
+
 /// 这是运行中/刚停止但尚未 flush 的唯一尾巴来源：display 日志要等
 /// `turn_complete`，而 inflight 快照已经有序、带 id。只追加共享锚点之后的
 /// 行，绝不猜测锚点之前的位置；没有共享锚点的旧日志交给 snapshot 回退路径。
@@ -12982,14 +13060,18 @@ fn build_session_detail_response(
                         t
                     }));
 
-                    let mut full_messages = prefix;
-                    full_messages.extend(records.iter().enumerate().map(|(index, record)| {
-                        let mut message = display_record_to_message_info(record);
-                        if let Some(duration) = elapsed.get(&index) {
-                            message.elapsed_ms = Some(*duration);
-                        }
-                        message
-                    }));
+                    let can_slice_before_convert = already_prefixed
+                        && display_is_v4
+                        && !turn_running
+                        && current_operation.is_none()
+                        && query.after_seq.is_none()
+                        && query.before_seq.is_none()
+                        && query.around.is_none()
+                        && (query.tail.is_some_and(|n| n > 0) || query.limit.is_some())
+                        && !snapshot_has_unflushed_tail(
+                            records.as_slice(),
+                            &session.snapshot.messages,
+                        );
                     let snapshot_ids: std::collections::HashSet<&str> = session
                         .snapshot
                         .messages
@@ -13001,66 +13083,107 @@ fn build_session_detail_response(
                         &meta,
                         records.as_slice(),
                     );
-                    mark_display_only_archive_rows(
-                        records.as_slice(),
-                        &mut full_messages[prefix_len..],
-                        &snapshot_ids,
-                        snapshot_last_turn,
-                        !turn_running && meta.last_turn_id <= snapshot_last_turn,
-                        has_compaction,
-                    );
-                    // 展示日志在 turn_complete 才落盘。运行中/刚停止/硬杀死的尾巴只存在于
-                    // inflight 快照：按最后一条共享 id 之后整段投影，画布与大纲共用
-                    // 同一套绝对下标，刷新后与直播看到的完全一致。
-                    // The append is idempotent (only rows after the last shared id), so
-                    // a fully settled v4 log is untouched; an idle crashed turn (no
-                    // completed `turn_stat`, so `v4_display_covers...` cannot see it)
-                    // still gets its checkpointed tail back.
-                    append_snapshot_tail(
-                        &mut full_messages,
-                        &mut turns,
-                        &session.snapshot.messages,
-                        std::path::Path::new(&session.meta.working_dir),
-                    );
-                    if !display_is_v4 && !turn_running && !full_messages.is_empty() {
-                        // Lazy v3 -> v4 migration: the current merged projection is
-                        // complete enough to become the v4 source of truth. The next
-                        // read never re-enters this branch.
-                        let records: Vec<_> = full_messages
-                            .iter()
-                            .enumerate()
-                            .map(|(index, message)| {
-                                display_record_from_message_info(&session.meta.id, index, message)
-                            })
-                            .collect();
-                        let _ = display_manager.write_display_backfill(
+                    if can_slice_before_convert {
+                        let (message_count, offset, mut window, pinned) =
+                            build_settled_display_page(
+                                records.as_slice(),
+                                &elapsed,
+                                &snapshot_ids,
+                                snapshot_last_turn,
+                                meta.last_turn_id <= snapshot_last_turn,
+                                has_compaction,
+                                query,
+                            );
+                        append_streaming_before_pending(
+                            &mut window,
+                            &mut turns,
                             &session.meta.id,
-                            &records,
-                            snapshot_last_turn,
+                            current_operation.as_deref(),
+                            std::path::Path::new(&session.meta.working_dir),
+                            offset,
                         );
+                        annotate_client_input_ids(&mut window, &session.meta.id);
+                        attach_display_images(
+                            &mut window,
+                            std::path::Path::new(&session.meta.working_dir),
+                            &session.meta.id,
+                        );
+                        repair_display_clock(&mut window);
+                        (turns, message_count, offset, window, pinned)
+                    } else {
+                        let mut full_messages = prefix;
+                        full_messages.extend(records.iter().enumerate().map(|(index, record)| {
+                            let mut message = display_record_to_message_info(record);
+                            if let Some(duration) = elapsed.get(&index) {
+                                message.elapsed_ms = Some(*duration);
+                            }
+                            message
+                        }));
+                        mark_display_only_archive_rows(
+                            records.as_slice(),
+                            &mut full_messages[prefix_len..],
+                            &snapshot_ids,
+                            snapshot_last_turn,
+                            !turn_running && meta.last_turn_id <= snapshot_last_turn,
+                            has_compaction,
+                        );
+                        // 展示日志在 turn_complete 才落盘。运行中/刚停止/硬杀死的尾巴只存在于
+                        // inflight 快照：按最后一条共享 id 之后整段投影，画布与大纲共用
+                        // 同一套绝对下标，刷新后与直播看到的完全一致。
+                        // The append is idempotent (only rows after the last shared id), so
+                        // a fully settled v4 log is untouched; an idle crashed turn (no
+                        // completed `turn_stat`, so `v4_display_covers...` cannot see it)
+                        // still gets its checkpointed tail back.
+                        append_snapshot_tail(
+                            &mut full_messages,
+                            &mut turns,
+                            &session.snapshot.messages,
+                            std::path::Path::new(&session.meta.working_dir),
+                        );
+                        if !display_is_v4 && !turn_running && !full_messages.is_empty() {
+                            // Lazy v3 -> v4 migration: the current merged projection is
+                            // complete enough to become the v4 source of truth. The next
+                            // read never re-enters this branch.
+                            let records: Vec<_> = full_messages
+                                .iter()
+                                .enumerate()
+                                .map(|(index, message)| {
+                                    display_record_from_message_info(
+                                        &session.meta.id,
+                                        index,
+                                        message,
+                                    )
+                                })
+                                .collect();
+                            let _ = display_manager.write_display_backfill(
+                                &session.meta.id,
+                                &records,
+                                snapshot_last_turn,
+                            );
+                        }
+                        append_streaming_before_pending(
+                            &mut full_messages,
+                            &mut turns,
+                            &session.meta.id,
+                            current_operation.as_deref(),
+                            std::path::Path::new(&session.meta.working_dir),
+                            0,
+                        );
+                        annotate_client_input_ids(&mut full_messages, &session.meta.id);
+                        attach_display_images(
+                            &mut full_messages,
+                            std::path::Path::new(&session.meta.working_dir),
+                            &session.meta.id,
+                        );
+                        repair_display_clock(&mut full_messages);
+                        let (message_count, offset, window, pinned) =
+                            if let Some(after_seq) = query.after_seq {
+                                take_session_after(full_messages, after_seq)
+                            } else {
+                                take_session_page(full_messages, &query)
+                            };
+                        (turns, message_count, offset, window, pinned)
                     }
-                    append_streaming_before_pending(
-                        &mut full_messages,
-                        &mut turns,
-                        &session.meta.id,
-                        current_operation.as_deref(),
-                        std::path::Path::new(&session.meta.working_dir),
-                        0,
-                    );
-                    annotate_client_input_ids(&mut full_messages, &session.meta.id);
-                    attach_display_images(
-                        &mut full_messages,
-                        std::path::Path::new(&session.meta.working_dir),
-                        &session.meta.id,
-                    );
-                    repair_display_clock(&mut full_messages);
-                    let (message_count, offset, window, pinned) =
-                        if let Some(after_seq) = query.after_seq {
-                            take_session_after(full_messages, after_seq)
-                        } else {
-                            take_session_page(full_messages, &query)
-                        };
-                    (turns, message_count, offset, window, pinned)
                 } else {
                     // v4 missing/incomplete: one-time migration or explicit-mutation
                     // rebuild. This branch writes v4 before returning; a normal
@@ -35409,12 +35532,20 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                     );
                 }
                 let mut sqlite_trimmed = false;
+                let mut evicted_sc = 0usize;
                 if idle_no_active {
-                    let _ = jeikcode_capabilities::session::sweep_idle_session_caches(
+                    evicted_sc = jeikcode_capabilities::session::sweep_idle_session_caches(
                         std::time::Duration::from_secs(10 * 60),
                     );
                     jeikcode_capabilities::codeintel::shrink_idle_codeintel_db();
                     sqlite_trimmed = true;
+                }
+                if evicted_dc == 0
+                    && !models_evicted
+                    && !ci_tier2
+                    && (evicted_dtc > 0 || bash_evicted > 0 || evicted_sc > 0)
+                {
+                    perf_os::compact_process_heap();
                 }
                 if has_collect_hook
                     && (ci_tier2 || models_evicted || evicted_dc > 0 || idle_no_active)

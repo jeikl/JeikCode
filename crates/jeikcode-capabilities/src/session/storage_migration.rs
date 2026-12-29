@@ -670,16 +670,43 @@ enum ShardJob {
     },
 }
 
+fn migration_byte_budget_for(ram_bytes: u64) -> usize {
+    (ram_bytes / 64).clamp(16 * MIGRATION_MIB, 128 * MIGRATION_MIB) as usize
+}
+
 fn migration_byte_budget() -> usize {
     let ram = crate::sys_mem::detect_effective_memory_bytes().unwrap_or(4 * MIGRATION_GIB);
-    (ram / 32).clamp(32 * MIGRATION_MIB, 128 * MIGRATION_MIB) as usize
+    migration_byte_budget_for(ram)
+}
+
+fn migration_worker_threads_for(ram_bytes: u64, cores: usize) -> usize {
+    let cap = if ram_bytes <= 2 * MIGRATION_GIB {
+        2
+    } else if ram_bytes <= 4 * MIGRATION_GIB {
+        4
+    } else {
+        12
+    };
+    cores.clamp(2, cap)
 }
 
 fn migration_worker_threads() -> usize {
-    std::thread::available_parallelism()
+    let ram = crate::sys_mem::detect_effective_memory_bytes().unwrap_or(4 * MIGRATION_GIB);
+    let cores = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 12)
+        .unwrap_or(4);
+    migration_worker_threads_for(ram, cores)
+}
+
+fn archive_zstd_threads_for(ram_bytes: u64, cores: usize) -> u32 {
+    let cap = if ram_bytes <= 2 * MIGRATION_GIB {
+        1
+    } else if ram_bytes <= 4 * MIGRATION_GIB {
+        2
+    } else {
+        8
+    };
+    cores.clamp(1, cap) as u32
 }
 
 fn build_prepared_timeline_rows(
@@ -2673,9 +2700,11 @@ fn create_tar_zst_archive_with_progress_cancel(
     let tmp = dest.with_extension("tar.zst.tmp");
     let file = File::create(&tmp)?;
     let mut encoder = zstd::stream::Encoder::new(file, 3).map_err(io::Error::other)?;
-    let zstd_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8) as u32)
+    let ram = crate::sys_mem::detect_effective_memory_bytes().unwrap_or(4 * MIGRATION_GIB);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
         .unwrap_or(1);
+    let zstd_threads = archive_zstd_threads_for(ram, cores);
     if zstd_threads > 1 {
         let _ = encoder.multithread(zstd_threads);
     }

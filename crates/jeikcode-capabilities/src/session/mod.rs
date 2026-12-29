@@ -213,11 +213,12 @@ pub fn memory_stats_json() -> serde_json::Value {
 pub fn sweep_idle_session_caches(snapshot_ttl: std::time::Duration) -> usize {
     #[cfg(feature = "codeintel")]
     {
-        const IDLE_WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+        const IDLE_WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
         let evicted = sqlite_repo::sweep_idle_context_snapshot_cache(snapshot_ttl);
         let inputs_evicted = inputs::sweep_idle_inputs_cache();
         sqlite_engine::shrink_memory_shared_engines();
         sqlite_engine::passive_checkpoint_shared_engines(IDLE_WAL_CHECKPOINT_THRESHOLD_BYTES);
+        telemetry_db::shrink_memory_shared_telemetry_dbs();
         evicted.saturating_add(inputs_evicted)
     }
     #[cfg(not(feature = "codeintel"))]

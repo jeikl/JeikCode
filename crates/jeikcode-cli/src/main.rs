@@ -3,18 +3,22 @@ mod alloc_prof;
 #[global_allocator]
 static GLOBAL: alloc_prof::TrackingAllocator = alloc_prof::TrackingAllocator;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 const MI_OPTION_EAGER_COMMIT: core::ffi::c_int = 3;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+const MI_OPTION_ARENA_EAGER_COMMIT: core::ffi::c_int = 4;
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
+const MI_OPTION_PURGE_DECOMMITS: core::ffi::c_int = 5;
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 const MI_OPTION_ABANDONED_PAGE_PURGE: core::ffi::c_int = 12;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 const MI_OPTION_PURGE_DELAY: core::ffi::c_int = 15;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 const MI_OPTION_MAX_SEGMENT_RECLAIM: core::ffi::c_int = 21;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 const MI_OPTION_ARENA_PURGE_MULT: core::ffi::c_int = 24;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 fn configure_mimalloc_defaults() {
     if alloc_prof::is_system_allocator() {
         return;
@@ -23,19 +27,22 @@ fn configure_mimalloc_defaults() {
         fn mi_option_set_default(option: core::ffi::c_int, value: core::ffi::c_long);
     }
     // Use `set_default` so explicit user `MIMALLOC_*` env vars always win.
-    // Disable eager full-segment commits, immediately purge abandoned thread
-    // segments, allow reclaiming up to 100% of abandoned segments on collect,
-    // and drop the 10x arena purge delay multiplier while keeping `purge_delay`
-    // at 10 ms to avoid immediate commit/decommit thrashing.
+    // Disable eager full-segment and eager arena commits (Linux overcommit
+    // defaults to eager arenas), ensure purges decommit (`MADV_DONTNEED` on
+    // Linux), immediately purge abandoned thread segments, allow reclaiming up
+    // to 100% of abandoned segments on collect, and drop the 10x arena purge
+    // delay multiplier while keeping `purge_delay` at 10 ms.
     unsafe {
         mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
+        mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        mi_option_set_default(MI_OPTION_PURGE_DECOMMITS, 1);
         mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
         mi_option_set_default(MI_OPTION_MAX_SEGMENT_RECLAIM, 100);
         mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 fn mimalloc_collect(force: bool) {
     if alloc_prof::is_system_allocator() {
         return;
@@ -48,7 +55,7 @@ fn mimalloc_collect(force: bool) {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 fn mimalloc_commit_bytes() -> u64 {
     if alloc_prof::is_system_allocator() {
         return 0;
@@ -92,7 +99,7 @@ fn mimalloc_commit_bytes() -> u64 {
     commit as u64
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
 fn mimalloc_stats_json() -> serde_json::Value {
     type MiOutputFun =
         Option<unsafe extern "C" fn(msg: *const core::ffi::c_char, arg: *mut core::ffi::c_void)>;
@@ -1925,7 +1932,7 @@ fn main() {
     // 在任何线程/子进程创建前收走启动方式标记，避免 bash 工具里的子 jeikcode 继承后误判。
     jeikcode_updater::capture_launch_markers();
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", target_env = "musl")))]
     {
         if !alloc_prof::is_system_allocator() {
             configure_mimalloc_defaults();

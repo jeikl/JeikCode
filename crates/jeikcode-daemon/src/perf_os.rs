@@ -52,8 +52,9 @@ pub fn collect_allocator(force: bool) {
     }
 }
 
-/// Best-effort Windows process heap compaction invoked strictly after major idle evictions
-/// (e.g. `ci_tier2_evict`). No-op on non-Windows targets.
+/// Best-effort OS heap trim/compaction invoked strictly after major idle evictions
+/// (e.g. `ci_tier2_evict`). No-op on musl (which has no `malloc_trim`; use the
+/// opt-in `JEIKCODE_ALLOCATOR=mimalloc` collect hook there instead).
 #[cfg(target_os = "windows")]
 pub fn compact_process_heap() {
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
@@ -65,7 +66,31 @@ pub fn compact_process_heap() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub fn compact_process_heap() {
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let _ = malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn compact_process_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> core::ffi::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+)))]
 pub fn compact_process_heap() {}
 
 /// Opt-in Windows Win32 heap walk gated strictly on `JEIKCODE_HEAP_WALK=1`

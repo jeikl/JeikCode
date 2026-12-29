@@ -34,7 +34,7 @@ pub const WAL_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const LOW_RAM_SHARD_THRESHOLD: u64 = 512 * MIB;
-const MID_RAM_SHARD_THRESHOLD: u64 = 3 * GIB;
+const MID_RAM_SHARD_THRESHOLD: u64 = 4 * GIB;
 const MMAP_MIN_RAM_THRESHOLD: u64 = 1536 * MIB;
 const STREAM_GROUP_WINDOW: Duration = Duration::from_millis(8);
 const WRITER_QUEUE_CAPACITY: usize = 512;
@@ -463,7 +463,7 @@ DROP TRIGGER IF EXISTS timeline_au;";
 /// across any configured `shard_count` (`1 | 4 | 8 | 16`) and host RAM.
 pub(crate) fn staging_cache_kib_per_shard(shard_count: usize) -> i64 {
     let effective_ram = crate::sys_mem::detect_effective_memory_bytes().unwrap_or(4 * GIB);
-    let total_budget_bytes = (effective_ram / 16).clamp(32 * MIB, 512 * MIB);
+    let total_budget_bytes = (effective_ram / 32).clamp(16 * MIB, 256 * MIB);
     let per_shard_bytes = (total_budget_bytes / shard_count.max(1) as u64).clamp(4 * MIB, 64 * MIB);
     (per_shard_bytes / 1024) as i64
 }
@@ -2336,7 +2336,8 @@ mod tests {
         assert_eq!(recommended_shard_count_for(Some(512 * MIB)), 4);
         assert_eq!(recommended_shard_count_for(Some(1024 * MIB)), 4);
         assert_eq!(recommended_shard_count_for(Some(3 * GIB)), 4);
-        assert_eq!(recommended_shard_count_for(Some(3 * GIB + 1)), 8);
+        assert_eq!(recommended_shard_count_for(Some(4 * GIB)), 4);
+        assert_eq!(recommended_shard_count_for(Some(4 * GIB + 1)), 8);
         assert_eq!(recommended_shard_count_for(Some(16 * GIB)), 8);
 
         assert_eq!(mmap_pragma_sql_for(true, None), "PRAGMA mmap_size = 0;");
