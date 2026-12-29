@@ -32,6 +32,7 @@
   - Preserved original message IDs during legitimate resume replays and context-bearing submissions so recovered prompts never duplicate or orphan earlier messages.
   - Kept turn numbering monotonic after deleting, editing, or truncating messages so later turns no longer wrap around and collide with the display log.
   - Distinguished non-compacted display-only read-only rows from genuine pre-compaction history across all 11 WebUI locales (`Display only · read-only` instead of falsely showing `Pre-compaction history read-only`).
+  - Fixed TUI scrollback rows being dropped when command output arrived while an inline slash-completion menu was still open, while keeping modal menu scroll protection intact.
 
 ---
 
@@ -44,6 +45,7 @@
   - 正常恢复重放与带上下文提交均保留原始消息 ID，防止恢复时生成重复记录并将原消息变成孤儿行。
   - 删除、编辑或截断消息后保持回合编号单调递增，避免后续回合号回绕并与展示账本错位撞车。
   - 在全部 11 种 WebUI 语言中区分未压缩的「仅展示 只读」行与真实的「压缩前历史 只读」，避免从未压缩的会话误报为压缩历史。
+  - 修复 TUI 非模态斜杠补全菜单仍打开时输出命令结果导致被顶出的 scrollback 正文行丢失的问题，同时保留模态菜单的防空白保护。
 
 ## v7.8.0-beta.1 (2026-12-29)
 

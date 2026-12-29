@@ -187,21 +187,26 @@ impl<W: Write + Send> RetainedRenderer<W> {
         self.scrolled_off > 0
     }
 
+    fn menu_hides_input_box(&self) -> bool {
+        matches!(
+            self.menu.as_ref().map(|m| m.kind),
+            Some(
+                crate::render::MenuKind::Plugin
+                    | crate::render::MenuKind::Marketplace
+                    | crate::render::MenuKind::PluginInfo
+                    | crate::render::MenuKind::ProviderEndpoints
+                    | crate::render::MenuKind::ModelPicker
+                    | crate::render::MenuKind::SessionList
+                    | crate::render::MenuKind::DirectoryList
+            )
+        )
+    }
+
     /// Number of logical rows that participate in the body projection. Modal
     /// footers that replace the composer ignore a trailing blank design row.
     fn body_display_total(&self) -> usize {
         let total = self.body_lines.len();
-        let menu_kind = self.menu.as_ref().map(|m| m.kind).unwrap_or_default();
-        let hide_input_box = matches!(
-            menu_kind,
-            crate::render::MenuKind::Plugin
-                | crate::render::MenuKind::Marketplace
-                | crate::render::MenuKind::PluginInfo
-                | crate::render::MenuKind::ProviderEndpoints
-                | crate::render::MenuKind::ModelPicker
-                | crate::render::MenuKind::SessionList
-                | crate::render::MenuKind::DirectoryList
-        );
+        let hide_input_box = self.menu_hides_input_box();
         let has_trailing_empty = total > 0 && self.body_lines[total - 1].is_empty();
         if hide_input_box && has_trailing_empty {
             total - 1
@@ -365,12 +370,16 @@ impl<W: Write + Send> RetainedRenderer<W> {
         // A legacy-conhost resize first rebuilds the retained model without
         // terminal I/O. A bounded physical-row suffix is emitted once after
         // the semantic replay completes.
+        // 仅在弹窗或替换输入框的模态菜单打开时延后物理换行/scrollback 推进；
+        // 非模态底部补全菜单（如斜杠命令执行 `/whoami` 时仍停留在 state 中）必须继续推进 scrollback，
+        // 避免被顶出的正文行丢失。
+        let modal_menu_open = self.menu_hides_input_box();
         if (self.replaying && (self.caps.legacy_conhost || self.history_replay_max_rows.is_some()))
             || self.initial_history_replay_active
             || self.modal_overlay.is_some()
-            || self.menu.is_some()
+            || modal_menu_open
         {
-            if self.modal_overlay.is_some() || self.menu.is_some() {
+            if self.modal_overlay.is_some() || modal_menu_open {
                 self.body_screen_synced = false;
                 self.dirty = true;
             }
