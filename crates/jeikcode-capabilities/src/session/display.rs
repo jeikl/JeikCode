@@ -1337,7 +1337,7 @@ impl SessionManager {
         self.write_bytes_atomic(&path, &bytes, "display index", MAX_DISPLAY_BYTES)
     }
 
-    fn read_display_meta(&self, id: &str) -> SessionResult<Option<DisplayMeta>> {
+    pub fn read_display_meta(&self, id: &str) -> SessionResult<Option<DisplayMeta>> {
         #[cfg(feature = "codeintel")]
         if let Some((data_dir, _bucket)) =
             super::sqlite_engine::sqlite_context_for_bucket(self.root())

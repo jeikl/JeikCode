@@ -83,6 +83,7 @@ pub fn native_prepare_options(
         rate_limit_source: Some(crate::coding_plan_rate_limit_source()),
         reuse_bash_runtime,
         daemon_boot_id: Some(daemon_boot_id()),
+        replay_pending_resume_prompt: true,
     }
 }
 
@@ -237,6 +238,7 @@ async fn start_native_runtime_with_session_bootstrap(
 ) -> Result<(jeikcode_coding::CodingRuntime, CodingAgentConfig), jeikcode_coding::RuntimeStartError>
 {
     let coding_cfg = coding_config_from_runtime(&cfg);
+    let allow_inflight_replay = !matches!(&session, SessionMode::ExternalSnapshot { .. });
     let (session, imported_lease) = match session {
         SessionMode::Resume(id) => {
             let manager = jeikcode_capabilities::session::SessionManager::for_project(
@@ -336,7 +338,7 @@ async fn start_native_runtime_with_session_bootstrap(
         | SessionMode::ExternalSnapshot { id, .. } => Some(get_or_create_shared_bash_runtime(id)),
         SessionMode::Fresh | SessionMode::Disabled => None,
     };
-    let prepare = native_prepare_options(
+    let mut prepare = native_prepare_options(
         session,
         &cfg.working_dir,
         cfg.mcp,
@@ -344,6 +346,7 @@ async fn start_native_runtime_with_session_bootstrap(
         reuse_bash_runtime,
         true,
     );
+    prepare.replay_pending_resume_prompt = allow_inflight_replay;
     let start = jeikcode_coding::CodingRuntimeStart {
         agent: coding_cfg.clone(),
         prepare,

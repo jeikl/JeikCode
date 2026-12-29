@@ -117,6 +117,8 @@ export const ko: Record<keyof typeof en, string> = {
   'chat.steerRecovered': 'The turn ended before the steer was confirmed. Its content was restored to the input.',
   'chat.readOnlyArchive': '압축 전 기록 읽기 전용',
   'chat.readOnlyArchiveHint': '이 행은 표시 로그에만 남아 있으며 모델 컨텍스트에는 없습니다. 편집, 삭제, 재생성이 비활성화됩니다.',
+  'chat.readOnlyDisplayOnly': '표시 전용 읽기 전용',
+  'chat.readOnlyDisplayOnlyHint': '이 행은 표시 로그에만 저장되어 있으며 활성 모델 컨텍스트에는 없습니다. 편집, 삭제, 재생성이 비활성화됩니다.',
   'chat.messageCompacted': '이 메시지는 활성 컨텍스트에서 압축되어 더 이상 편집하거나 삭제할 수 없습니다.',
   'chat.steered': '전환 대기 중',
   'chat.steering': '전환 중…',

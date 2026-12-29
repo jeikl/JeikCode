@@ -483,6 +483,8 @@ export const vi: Record<keyof typeof en, string> = {
   'chat.steerRecovered': 'Lượt đã kết thúc trước khi điều hướng được xác nhận. Nội dung đã được khôi phục vào ô nhập.',
   'chat.readOnlyArchive': 'Lịch sử trước khi nén chỉ đọc',
   'chat.readOnlyArchiveHint': 'Dòng này chỉ còn trong nhật ký hiển thị, không còn trong ngữ cảnh mô hình; không thể sửa, xóa hoặc tạo lại.',
+  'chat.readOnlyDisplayOnly': 'Chỉ hiển thị · chỉ đọc',
+  'chat.readOnlyDisplayOnlyHint': 'Dòng này chỉ được lưu trong nhật ký hiển thị và không nằm trong ngữ cảnh mô hình hiện tại; không thể sửa, xóa hoặc tạo lại.',
   'chat.messageCompacted': 'Tin nhắn này đã bị nén khỏi ngữ cảnh hoạt động và không thể chỉnh sửa hoặc xóa.',
   'chat.removeQueued': 'Bỏ',
   'chat.jumpToBottom': 'Đến cuối',

@@ -1186,6 +1186,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
         livePausedAtMs={livePausedAtMs}
         livePausedOffsetMs={livePausedOffsetMs}
         readOnly={isLastInTurn && footerEntry.msg.readOnly === true}
+        readOnlyReason={footerEntry.msg.readOnlyReason}
         copyBtn={copyBtn}
       />
     </div>

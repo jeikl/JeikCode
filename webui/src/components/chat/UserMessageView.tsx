@@ -225,8 +225,11 @@ export const UserMessageView = memo(function UserMessageView({
       <div class="msg-footer-row user-footer-row">
         {timeLabel && <span class="msg-time msg-time-user" title={timeFull}>{timeLabel}</span>}
         {msg.readOnly === true && (
-          <span class="msg-readonly-badge" title={t('chat.readOnlyArchiveHint')}>
-            {t('chat.readOnlyArchive')}
+          <span
+            class="msg-readonly-badge"
+            title={msg.readOnlyReason === 'display_only' ? t('chat.readOnlyDisplayOnlyHint') : t('chat.readOnlyArchiveHint')}
+          >
+            {msg.readOnlyReason === 'display_only' ? t('chat.readOnlyDisplayOnly') : t('chat.readOnlyArchive')}
           </span>
         )}
         <div class="user-footer-actions">

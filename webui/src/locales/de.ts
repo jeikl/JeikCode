@@ -117,6 +117,8 @@ export const de: Record<keyof typeof en, string> = {
   'chat.steerRecovered': 'The turn ended before the steer was confirmed. Its content was restored to the input.',
   'chat.readOnlyArchive': 'Verlauf vor der Komprimierung schreibgeschützt',
   'chat.readOnlyArchiveHint': 'Diese Zeile ist nur im Anzeigeprotokoll erhalten und nicht mehr im Modellkontext; Bearbeiten, Löschen und Neugenerieren sind deaktiviert.',
+  'chat.readOnlyDisplayOnly': 'Nur Anzeige · schreibgeschützt',
+  'chat.readOnlyDisplayOnlyHint': 'Diese Zeile ist nur im Anzeigeprotokoll gespeichert und nicht im aktiven Modellkontext enthalten; Bearbeiten, Löschen und Neugenerieren sind deaktiviert.',
   'chat.messageCompacted': 'Diese Nachricht wurde aus dem aktiven Kontext komprimiert und kann nicht mehr bearbeitet oder gelöscht werden.',
   'chat.steered': 'Umlenkung eingereiht',
   'chat.steering': 'Wird umgelenkt…',

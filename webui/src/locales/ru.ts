@@ -117,6 +117,8 @@ export const ru: Record<keyof typeof en, string> = {
   'chat.steerRecovered': 'The turn ended before the steer was confirmed. Its content was restored to the input.',
   'chat.readOnlyArchive': 'История до сжатия только чтение',
   'chat.readOnlyArchiveHint': 'Эта строка сохранена только в журнале отображения и отсутствует в контексте модели; редактирование, удаление и повторная генерация отключены.',
+  'chat.readOnlyDisplayOnly': 'Только отображение · только чтение',
+  'chat.readOnlyDisplayOnlyHint': 'Эта строка сохранена только в журнале отображения и не входит в активный контекст модели; редактирование, удаление и повторная генерация отключены.',
   'chat.messageCompacted': 'Это сообщение было сжато и удалено из активного контекста; редактирование и удаление недоступны.',
   'chat.steered': 'Смена курса в очереди',
   'chat.steering': 'Смена курса…',

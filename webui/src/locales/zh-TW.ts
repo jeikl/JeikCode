@@ -117,6 +117,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'chat.steerRecovered': '当前回合在插话確認前结束，内容已恢复到輸入框，请確認後重發。',
   'chat.readOnlyArchive': '壓縮前歷史 唯讀',
   'chat.readOnlyArchiveHint': '這段內容只保留在顯示帳本中，已不在模型上下文中，不能編輯、刪除或重新生成。',
+  'chat.readOnlyDisplayOnly': '僅顯示 唯讀',
+  'chat.readOnlyDisplayOnlyHint': '這段內容僅儲存在顯示帳本中，未進入目前模型上下文，不能編輯、刪除或重新生成。',
   'chat.messageCompacted': '此訊息已被壓縮出目前上下文，無法再編輯或刪除。',
   'chat.steered': '轉向已排隊',
   'chat.steering': '正在轉向…',

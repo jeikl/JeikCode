@@ -8281,6 +8281,9 @@ export function Chat({
         : sourceOffset + (pinned ? rawIndex - 1 : rawIndex);
       const displayOrigin = msg.internal_origin ?? msg.internalOrigin;
       const readOnly = resolveEditable(msg) === false ? true : undefined;
+      const readOnlyReason = readOnly
+        ? (displayOrigin === 'display_only' ? 'display_only' : 'archive')
+        : undefined;
       if (msg.role === 'user') {
         const internal = resolveInternal(msg);
         if (!internal && !msg.system_event) closeCompletedTurnTodos();
@@ -8327,6 +8330,7 @@ export function Chat({
           id: msg.id,
           clientInputId: msg.client_input_id,
           readOnly,
+          readOnlyReason,
           pendingInput: displayOrigin === 'pending_input' || undefined,
           ...(msg.system_event ? { systemEvent: msg.system_event } : {}),
           ...(msg.turn_root_message_id ? { turnRootMessageId: msg.turn_root_message_id } : {}),
@@ -8456,6 +8460,7 @@ export function Chat({
           turnId: msg.turn_id,
           id: msg.id,
           readOnly,
+          readOnlyReason,
           ...(msg.switch_to ? { switchTo: msg.switch_to } : {}),
           ...(msg.switch_effort ? { switchEffort: msg.switch_effort } : {}),
         });

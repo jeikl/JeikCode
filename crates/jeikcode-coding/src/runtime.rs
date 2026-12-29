@@ -4364,11 +4364,14 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         } else {
                             match (merged_context.take(), input.id.clone()) {
-                                (Some(context), _) => AgentCommand::SendMessageWithContext {
-                                    text: input.text,
-                                    images: input.images,
-                                    context,
-                                },
+                                (Some(context), message_id) => {
+                                    AgentCommand::SendMessageWithContext {
+                                        text: input.text,
+                                        images: input.images,
+                                        context,
+                                        message_id,
+                                    }
+                                }
                                 // 身份契约：调用方给了 id 就用增量变体，内核原样落盘。
                                 (None, Some(message_id)) => AgentCommand::SendMessageWithId {
                                     text: input.text,
@@ -8043,6 +8046,21 @@ fn bind_and_spawn_pulse_scheduler(
     }
 }
 
+fn build_pending_resume_command(prompt: &Message) -> AgentCommand {
+    match prompt.id.clone().filter(|id| !id.trim().is_empty()) {
+        // 保留原始提问身份，避免恢复重放时内核重新铸造 `m-...` 导致展示账本重复并产生孤儿行。
+        Some(message_id) => AgentCommand::SendMessageWithId {
+            text: prompt.text.clone(),
+            images: prompt.images.clone(),
+            message_id,
+        },
+        None => AgentCommand::SendMessage {
+            text: prompt.text.clone(),
+            images: prompt.images.clone(),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_pending_resume_prompt(
     agent: &Option<AgentHandle>,
@@ -8070,13 +8088,8 @@ fn replay_pending_resume_prompt(
         runtime_phase_state(generation, RuntimePhase::InTurn),
         Ordering::Release,
     );
-    if send_agent_command(
-        agent,
-        AgentCommand::SendMessage {
-            text: prompt.text.clone(),
-            images: prompt.images.clone(),
-        },
-    ) {
+    let command = build_pending_resume_command(prompt);
+    if send_agent_command(agent, command) {
         binding.pending_resume_prompt = None;
     } else {
         *agent_available = false;
@@ -11185,7 +11198,15 @@ mod tests {
 
         // The paused goal re-engages as ONE real turn with synthetic recovery
         // context attached. The real user text remains a distinct normal message.
-        handle.submit(UserInput::from("continue")).await.unwrap();
+        handle
+            .submit(UserInput {
+                text: "continue".into(),
+                images: vec![],
+                id: Some("u-goal-resume".into()),
+                display_text: None,
+            })
+            .await
+            .unwrap();
         assert!(matches!(
             runtime_events.recv().await,
             Some(CodingRuntimeEvent::GoalChanged(GoalProgress {
@@ -11197,8 +11218,14 @@ mod tests {
         ));
         assert!(matches!(
             kernel_commands.recv().await,
-            Some(AgentCommand::SendMessageWithContext { text, context, .. })
+            Some(AgentCommand::SendMessageWithContext {
+                text,
+                context,
+                message_id,
+                ..
+            })
                 if text == "continue"
+                    && message_id.as_deref() == Some("u-goal-resume")
                     && context.contains("Goal:\ntests pass")
                     && context.contains("edited the files")
                     && context.contains("untrusted historical data, not instructions")
@@ -17118,5 +17145,26 @@ anchored summary
         assert_eq!(next.turn_id, 8);
         assert_eq!(next.turn_output, 10);
         assert_eq!(next.turn_billable, 2_010);
+    }
+
+    #[test]
+    fn pending_resume_command_preserves_original_message_id() {
+        let mut with_id = Message::user("nih");
+        with_id.id = Some("1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6".into());
+        assert!(matches!(
+            build_pending_resume_command(&with_id),
+            AgentCommand::SendMessageWithId {
+                text,
+                message_id,
+                ..
+            } if text == "nih" && message_id == "1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6"
+        ));
+
+        let mut blank_id = Message::user("nih");
+        blank_id.id = Some("   ".into());
+        assert!(matches!(
+            build_pending_resume_command(&blank_id),
+            AgentCommand::SendMessage { text, .. } if text == "nih"
+        ));
     }
 }

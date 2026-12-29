@@ -117,6 +117,8 @@ export const ar: Record<keyof typeof en, string> = {
   'chat.steerRecovered': 'The turn ended before the steer was confirmed. Its content was restored to the input.',
   'chat.readOnlyArchive': 'سجل ما قبل الضغط للقراءة فقط',
   'chat.readOnlyArchiveHint': 'هذا السطر محفوظ في سجل العرض فقط ولم يعد ضمن سياق النموذج؛ التعديل والحذف وإعادة التوليد معطلة.',
+  'chat.readOnlyDisplayOnly': 'للعرض فقط · للقراءة فقط',
+  'chat.readOnlyDisplayOnlyHint': 'هذا السطر محفوظ في سجل العرض فقط وليس ضمن سياق النموذج النشط؛ التعديل والحذف وإعادة التوليد معطلة.',
   'chat.messageCompacted': 'تم ضغط هذه الرسالة خارج السياق النشط ولم يعد من الممكن تعديلها أو حذفها.',
   'chat.steered': 'التوجيه في الانتظار',
   'chat.steering': 'جارٍ التوجيه…',

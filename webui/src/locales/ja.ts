@@ -117,6 +117,8 @@ export const ja: Record<keyof typeof en, string> = {
   'chat.steerRecovered': 'The turn ended before the steer was confirmed. Its content was restored to the input.',
   'chat.readOnlyArchive': '圧縮前の履歴 読み取り専用',
   'chat.readOnlyArchiveHint': 'この行は表示ログにのみ残っており、モデルのコンテキストには含まれません。編集・削除・再生成はできません。',
+  'chat.readOnlyDisplayOnly': '表示のみ 読み取り専用',
+  'chat.readOnlyDisplayOnlyHint': 'この行は表示ログにのみ保存されており、現在のモデルコンテキストには含まれません。編集・削除・再生成はできません。',
   'chat.messageCompacted': 'このメッセージは有効なコンテキストから圧縮されたため、編集・削除できません。',
   'chat.steered': '方向修正キュー済み',
   'chat.steering': '方向修正中…',

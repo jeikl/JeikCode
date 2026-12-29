@@ -117,6 +117,8 @@ export const es: Record<keyof typeof en, string> = {
   'chat.steerRecovered': 'The turn ended before the steer was confirmed. Its content was restored to the input.',
   'chat.readOnlyArchive': 'Historial anterior a la compactación solo lectura',
   'chat.readOnlyArchiveHint': 'Esta fila solo se conserva en el registro de visualización y ya no está en el contexto del modelo; editar, eliminar y regenerar están desactivados.',
+  'chat.readOnlyDisplayOnly': 'Solo visualización · solo lectura',
+  'chat.readOnlyDisplayOnlyHint': 'Esta fila solo se conserva en el registro de visualización y no está en el contexto activo del modelo; editar, eliminar y regenerar están desactivados.',
   'chat.messageCompacted': 'Este mensaje se compactó fuera del contexto activo y ya no se puede editar ni eliminar.',
   'chat.steered': 'Redirección en cola',
   'chat.steering': 'Redirigiendo…',

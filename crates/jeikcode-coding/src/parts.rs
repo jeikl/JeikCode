@@ -131,6 +131,10 @@ pub struct PrepareOptions {
     pub reuse_bash_runtime: Option<Arc<BashRuntimeState>>,
     /// Daemon 进程级启动标识，用于写入 `.tasks.json` 并在重启后按 `boot_id != current` 对账。
     pub daemon_boot_id: Option<String>,
+    /// 是否允许 `SessionMode::Resume` 自动重放上次崩溃遗留的单条 `replay_safe` 用户提问。
+    /// 外部快照接入路径（WebUI/compat `/chat`、实时附着与切会话）关闭该标志，
+    /// 避免新提问与陈旧重放撞车并制造重复消息。
+    pub replay_pending_resume_prompt: bool,
 }
 
 impl std::fmt::Debug for PrepareOptions {
@@ -148,6 +152,10 @@ impl std::fmt::Debug for PrepareOptions {
             .field("rate_limit_source", &self.rate_limit_source.is_some())
             .field("reuse_bash_runtime", &self.reuse_bash_runtime.is_some())
             .field("daemon_boot_id", &self.daemon_boot_id)
+            .field(
+                "replay_pending_resume_prompt",
+                &self.replay_pending_resume_prompt,
+            )
             .finish()
     }
 }
@@ -167,6 +175,7 @@ impl Default for PrepareOptions {
             rate_limit_source: None,
             reuse_bash_runtime: None,
             daemon_boot_id: None,
+            replay_pending_resume_prompt: true,
         }
     }
 }
@@ -748,6 +757,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             let (loaded, pending_resume_prompt) = manager
                 .load_native_session_for_resume(&lease)
                 .map_err(io::Error::from)?;
+            let pending_resume_prompt = opts
+                .replay_pending_resume_prompt
+                .then_some(pending_resume_prompt)
+                .flatten();
             // A version-mismatched snapshot must FAIL here, not fall through to the
             // kernel's empty-start seam — that would silently fresh-start under the
             // SAME session id and corrupt on-disk state.
@@ -4055,5 +4068,72 @@ mod tests {
         isolated.bind_session("parent-session-should-ignore");
         assert!(isolated.coordinator().is_none());
         assert!(isolated.session_id().is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    async fn resume_respects_replay_pending_resume_prompt_option() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let cfg = CodingAgentConfig::new("k", "http://localhost", "m", project.path());
+        let manager = SessionManager::for_project(project.path());
+        let id = "resume-replay-flag";
+        let base_user = Message::user("hello");
+        let canonical = SessionSnapshot::new(vec![base_user.clone()]);
+        let mut meta = SessionMeta::new(id, project.path().to_string_lossy(), 1);
+        meta.owner = StorageOwner::Native;
+        let lease = manager.acquire_lease(id).unwrap();
+        manager
+            .commit_native_import(
+                &lease,
+                Some(&canonical),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        let mut interrupted = Message::user("nih");
+        interrupted.id = Some("1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6".into());
+        let mut inflight_convo = jeikcode_kernel::message::Conversation {
+            messages: vec![base_user, interrupted],
+            cache_epoch: 0,
+            compaction_baseline_tokens: None,
+        };
+        let hook = SnapshotHook::new(
+            Arc::new(SessionManager::for_project(project.path())),
+            id,
+            project.path().to_string_lossy().to_string(),
+        )
+        .with_lease(lease);
+        jeikcode_kernel::hook::LifecycleHooks::turn_start(&hook, &mut inflight_convo).await;
+        hook.drain_inflight_jobs().await;
+        drop(hook);
+
+        let mut opts_no_replay = io_free_opts();
+        opts_no_replay.session = SessionMode::Resume(id.into());
+        opts_no_replay.replay_pending_resume_prompt = false;
+        let parts_no_replay = prepare(&cfg, opts_no_replay).await.unwrap();
+        assert!(parts_no_replay
+            .session
+            .as_ref()
+            .unwrap()
+            .pending_resume_prompt
+            .is_none());
+        drop(parts_no_replay);
+
+        let mut opts_replay = io_free_opts();
+        opts_replay.session = SessionMode::Resume(id.into());
+        opts_replay.replay_pending_resume_prompt = true;
+        let parts_replay = prepare(&cfg, opts_replay).await.unwrap();
+        assert_eq!(
+            parts_replay
+                .session
+                .as_ref()
+                .unwrap()
+                .pending_resume_prompt
+                .as_ref()
+                .and_then(|m| m.id.as_deref()),
+            Some("1df1b6a0-2a7b-4db7-9f16-3c79e6beb8d6")
+        );
     }
 }

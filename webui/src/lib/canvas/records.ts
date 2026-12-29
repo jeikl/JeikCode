@@ -64,8 +64,10 @@ export interface CanvasRecord {
   switchTo?: string;
   /** Display-only reasoning effort paired with `switchTo`. */
   switchEffort?: string;
-  /** Rebuilt from the append-only JSONL after compaction: edit/delete disabled. */
+  /** Rebuilt from the append-only JSONL after compaction or orphaned from model context: edit/delete disabled. */
   readOnly?: boolean;
+  /** Distinguishes genuine pre-compaction archive rows from non-compacted display-only rows. */
+  readOnlyReason?: 'archive' | 'display_only';
   /** 后台调度产生的强类型系统事件卡元数据（严禁文本猜想）。 */
   systemEvent?: SystemEventMeta;
   /** 同场用户提问根消息 UUID（与内核 turn_id 完全独立）。 */

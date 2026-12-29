@@ -262,6 +262,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
           livePausedOffsetMs={livePausedOffsetMs}
           liveElapsedMs={liveElapsedMs}
           readOnly={msg.readOnly === true}
+          readOnlyReason={msg.readOnlyReason}
           copyBtn={copyBtn}
         />
       )}
@@ -281,6 +282,7 @@ export function AssistantTurnFooter({
   livePausedOffsetMs,
   liveElapsedMs,
   readOnly,
+  readOnlyReason,
   copyBtn,
 }: {
   showDoneTime: boolean;
@@ -294,6 +296,7 @@ export function AssistantTurnFooter({
   livePausedOffsetMs?: number;
   liveElapsedMs?: number;
   readOnly?: boolean;
+  readOnlyReason?: 'archive' | 'display_only';
   copyBtn?: VNode | null;
 }) {
   const t = useT();
@@ -339,8 +342,11 @@ export function AssistantTurnFooter({
         )
       )}
       {readOnly === true && (
-        <span class="msg-readonly-badge" title={t('chat.readOnlyArchiveHint')}>
-          {t('chat.readOnlyArchive')}
+        <span
+          class="msg-readonly-badge"
+          title={readOnlyReason === 'display_only' ? t('chat.readOnlyDisplayOnlyHint') : t('chat.readOnlyArchiveHint')}
+        >
+          {readOnlyReason === 'display_only' ? t('chat.readOnlyDisplayOnly') : t('chat.readOnlyArchive')}
         </span>
       )}
       {copyBtn}

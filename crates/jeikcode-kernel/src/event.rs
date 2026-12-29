@@ -114,6 +114,8 @@ pub enum AgentCommand {
         #[serde(default)]
         images: Vec<ImageContent>,
         context: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     /// User prompt carrying optional caller identity, synthetic context, and
     /// pre-wrap raw `display_text` so UI projections stay isolated from hooks
@@ -613,17 +615,39 @@ mod tests {
 
     #[test]
     fn send_message_with_context_serde_roundtrip() {
+        let legacy: AgentCommand = serde_json::from_str(
+            r#"{"SendMessageWithContext":{"text":"continue","images":[],"context":"hidden recovery"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            AgentCommand::SendMessageWithContext {
+                text,
+                context,
+                images,
+                message_id: None,
+            } if text == "continue" && context == "hidden recovery" && images.is_empty()
+        ));
+
         let cmd = AgentCommand::SendMessageWithContext {
             text: "continue".into(),
             images: vec![],
             context: "hidden recovery".into(),
+            message_id: Some("u-123".into()),
         };
         let json = serde_json::to_string(&cmd).unwrap();
         let back: AgentCommand = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             back,
-            AgentCommand::SendMessageWithContext { text, context, images }
-                if text == "continue" && context == "hidden recovery" && images.is_empty()
+            AgentCommand::SendMessageWithContext {
+                text,
+                context,
+                images,
+                message_id,
+            } if text == "continue"
+                && context == "hidden recovery"
+                && images.is_empty()
+                && message_id.as_deref() == Some("u-123")
         ));
     }
 

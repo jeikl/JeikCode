@@ -3192,6 +3192,7 @@ impl RunningAgent {
                     text,
                     images,
                     context,
+                    message_id,
                 } => {
                     let shutdown = self
                         .process_send_message(
@@ -3203,7 +3204,7 @@ impl RunningAgent {
                                 kind: PromptKind::User,
                                 text,
                                 images,
-                                message_id: None,
+                                message_id,
                                 synthetic_context: Some(context),
                                 context_system_event: None,
                                 extra_context_system_events: Vec::new(),
@@ -3950,6 +3951,7 @@ impl RunningAgent {
                     text,
                     images,
                     context,
+                    message_id,
                 } => {
                     if self
                         .process_send_message(
@@ -3961,7 +3963,7 @@ impl RunningAgent {
                                 kind: PromptKind::User,
                                 text,
                                 images,
-                                message_id: None,
+                                message_id,
                                 synthetic_context: Some(context),
                                 context_system_event: None,
                                 extra_context_system_events: Vec::new(),
@@ -12068,6 +12070,7 @@ mod synthetic_send_tests {
                 text: "continue".into(),
                 images: vec![],
                 context: "recovery facts".into(),
+                message_id: None,
             })
             .unwrap();
         let mut terminals = 0;

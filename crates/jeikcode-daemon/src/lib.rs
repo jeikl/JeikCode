@@ -715,12 +715,14 @@ fn read_display_tail_view(
         .iter()
         .filter_map(|message| message.id.as_deref())
         .collect();
+    let has_compaction = session_has_compaction_evidence(&session.snapshot, &meta, &records);
     mark_display_only_archive_rows(
         &records,
         &mut window,
         &snapshot_ids,
         snapshot_last_turn,
         meta.last_turn_id <= snapshot_last_turn,
+        has_compaction,
     );
     let offset = if start == 0 { 0 } else { prefix_len + start };
     let mut messages = if start == 0 { prefix } else { Vec::new() };
@@ -8882,7 +8884,10 @@ impl MessageInfo {
                 && msg.system_event.is_none()
                 && !matches!(
                     msg.internal_origin.as_deref(),
-                    Some("transcript_archive") | Some("presentation") | Some("pending_input")
+                    Some("transcript_archive")
+                        | Some("display_only")
+                        | Some("presentation")
+                        | Some("pending_input")
                 )
         });
         Self {
@@ -12991,12 +12996,18 @@ fn build_session_detail_response(
                         .iter()
                         .filter_map(|message| message.id.as_deref())
                         .collect();
+                    let has_compaction = session_has_compaction_evidence(
+                        &session.snapshot,
+                        &meta,
+                        records.as_slice(),
+                    );
                     mark_display_only_archive_rows(
                         records.as_slice(),
                         &mut full_messages[prefix_len..],
                         &snapshot_ids,
                         snapshot_last_turn,
                         !turn_running && meta.last_turn_id <= snapshot_last_turn,
+                        has_compaction,
                     );
                     // 展示日志在 turn_complete 才落盘。运行中/刚停止/硬杀死的尾巴只存在于
                     // inflight 快照：按最后一条共享 id 之后整段投影，画布与大纲共用
@@ -15177,17 +15188,78 @@ fn annotate_client_input_ids(messages: &mut [MessageInfo], session_id: &str) {
     annotate_client_input_ids_with(messages, &by_message);
 }
 
+/// 判断当前会话是否存在真实的上下文压缩证据，避免把未压缩的孤儿展示行误标为「压缩前历史」。
+fn session_has_compaction_evidence(
+    snapshot: &jeikcode_kernel::message::SessionSnapshot,
+    display_meta: &jeikcode_capabilities::session::DisplayMeta,
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+) -> bool {
+    display_meta.backfilled
+        || snapshot.compaction_baseline_tokens.is_some()
+        || snapshot.messages.iter().any(|message| {
+            message.synthetic
+                && jeikcode_capabilities::compaction::is_compaction_anchor_text(&message.text)
+        })
+        || records.iter().any(|record| {
+            record.notice_kind == Some(jeikcode_kernel::event::NoticeKind::Compaction)
+                || record
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("compact:"))
+        })
+}
+
+/// 删除/截断/回写消息后保持 `turn_counter` 单调不回绕，避免后续回合与只增展示账本 `turn_id` 撞车。
+fn clamped_mutation_turn_counter_from(
+    derived_turn: u64,
+    prev_turn_counter: u64,
+    prev_meta_high_turn: u64,
+    display_last_turn: u64,
+) -> u64 {
+    derived_turn
+        .max(prev_turn_counter)
+        .max(prev_meta_high_turn)
+        .max(display_last_turn)
+}
+
+fn clamped_mutation_turn_counter(
+    derived_turn: u64,
+    prev_turn_counter: u64,
+    prev_meta_high_turn: u64,
+    manager: &NativeSessionManager,
+    session_id: &str,
+) -> u64 {
+    let display_last_turn = manager
+        .read_display_meta(session_id)
+        .ok()
+        .flatten()
+        .map(|meta| meta.last_turn_id)
+        .unwrap_or(0);
+    clamped_mutation_turn_counter_from(
+        derived_turn,
+        prev_turn_counter,
+        prev_meta_high_turn,
+        display_last_turn,
+    )
+}
+
 /// Mark display-log rows that no longer exist in the kernel snapshot as
-/// display-only/read-only. Compaction drains model context while the display
-/// log stays append-only; editing such a row by id would return "message not
-/// found". The WebUI already renders `transcript_archive` rows as read-only.
+/// display-only/read-only. Genuine compaction drains model context while the
+/// display log stays append-only (`transcript_archive`); non-compacted orphan
+/// rows are labeled `display_only` so the UI does not falsely claim compaction.
 fn mark_display_only_archive_rows(
     records: &[jeikcode_capabilities::session::DisplayRecord],
     messages: &mut [MessageInfo],
     snapshot_ids: &std::collections::HashSet<&str>,
     persisted_last_turn: u64,
     mark_latest: bool,
+    has_compaction: bool,
 ) {
+    let origin = if has_compaction {
+        "transcript_archive"
+    } else {
+        "display_only"
+    };
     for (record, message) in records.iter().zip(messages.iter_mut()) {
         // A turn beyond the persisted boundary is ahead of the snapshot; the
         // latest turn may also race a snapshot save. Only mark it when the
@@ -15205,7 +15277,7 @@ fn mark_display_only_archive_rows(
             continue;
         };
         if !snapshot_ids.contains(id) {
-            message.internal_origin = Some("transcript_archive".to_string());
+            message.internal_origin = Some(origin.to_string());
             message.editable = Some(false);
         }
     }
@@ -17546,14 +17618,28 @@ async fn patch_session_message(
         }
         let truncate_after = req.truncate_after.unwrap_or(false);
         let prev_turn_counter = snapshot.turn_counter;
+        let prev_request_counter = snapshot.request_counter;
+        let prev_meta_high_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
         let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
         if truncate_after {
             let keep_count = real_index + 1;
             snapshot.messages.truncate(keep_count);
             let (turn_c, req_c) =
                 jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-            snapshot.turn_counter = turn_c;
-            snapshot.request_counter = req_c;
+            snapshot.turn_counter = clamped_mutation_turn_counter(
+                turn_c,
+                prev_turn_counter,
+                prev_meta_high_turn,
+                &manager,
+                &id_bg,
+            );
+            snapshot.request_counter = req_c.max(prev_request_counter);
             derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
         }
         snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
@@ -17585,11 +17671,18 @@ async fn patch_session_message(
                 &id_bg,
                 &surviving_ids,
             );
-            if snapshot.turn_counter < prev_turn_counter {
+            let surviving_last_turn = meta
+                .turn_stats
+                .iter()
+                .filter(|stat| stat.position_valid && stat.turn_id != 0)
+                .map(|stat| stat.turn_id)
+                .max()
+                .unwrap_or(0);
+            if surviving_last_turn < prev_turn_counter {
                 mark_session_telemetry_rewound(
                     manager.root(),
                     &id_bg,
-                    snapshot.turn_counter.saturating_add(1),
+                    surviving_last_turn.saturating_add(1),
                 );
             }
         }
@@ -17616,13 +17709,13 @@ async fn patch_session_message(
                     .collect()
             })
             .unwrap_or_default();
-        let surviving_last_turn = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid)
-            .map(|stat| stat.turn_id)
-            .max()
-            .unwrap_or(0);
+        let display_last_turn = clamped_mutation_turn_counter(
+            snapshot.turn_counter,
+            prev_turn_counter,
+            prev_meta_high_turn,
+            &manager,
+            &id_bg,
+        );
         let completed_turns: Vec<u64> = meta
             .turn_stats
             .iter()
@@ -17638,7 +17731,7 @@ async fn patch_session_message(
                 images: &display_images,
                 truncate_after,
             },
-            surviving_last_turn,
+            display_last_turn,
             &completed_turns,
         );
         if !rewritten {
@@ -17891,12 +17984,26 @@ async fn delete_session_message(
         }
 
         let prev_turn_counter = snapshot.turn_counter;
+        let prev_request_counter = snapshot.request_counter;
+        let prev_meta_high_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
         let removed_count = before_len.saturating_sub(snapshot.messages.len());
         let derived_turns = prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
         let (turn_c, req_c) =
             jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-        snapshot.turn_counter = turn_c;
-        snapshot.request_counter = req_c;
+        snapshot.turn_counter = clamped_mutation_turn_counter(
+            turn_c,
+            prev_turn_counter,
+            prev_meta_high_turn,
+            &manager,
+            &id_bg,
+        );
+        snapshot.request_counter = req_c.max(prev_request_counter);
         snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
         meta.compacted_context_tokens = None;
         meta.mutation_revision = meta.mutation_revision.saturating_add(1);
@@ -17925,26 +18032,24 @@ async fn delete_session_message(
         );
         jeikcode_capabilities::session::partial::clear_global(&id_bg);
         jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
-        if snapshot.turn_counter < prev_turn_counter {
+        let surviving_last_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        if surviving_last_turn < prev_turn_counter || delete_turn {
             mark_session_telemetry_rewound(
                 manager.root(),
                 &id_bg,
-                snapshot.turn_counter.saturating_add(1),
+                surviving_last_turn.saturating_add(1),
             );
-        } else if delete_turn {
-            mark_session_telemetry_rewound(manager.root(), &id_bg, snapshot.turn_counter);
         }
         clear_session_telemetry_on_mutation(&manager, &id_bg);
         if let Some(surviving) = derived_turns.as_ref() {
             prune_derived_turns(&manager, &id_bg, surviving);
         }
-        let surviving_last_turn = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid)
-            .map(|stat| stat.turn_id)
-            .max()
-            .unwrap_or(0);
         let completed_turns: Vec<u64> = meta
             .turn_stats
             .iter()
@@ -17958,7 +18063,7 @@ async fn delete_session_message(
                 target_id: display_target_id.as_deref(),
                 delete_turn,
             },
-            surviving_last_turn,
+            snapshot.turn_counter,
             &completed_turns,
         );
         if !rewritten {
@@ -18179,12 +18284,26 @@ async fn truncate_session(
 
         let _ = real_index;
         let prev_turn_counter = snapshot.turn_counter;
+        let prev_request_counter = snapshot.request_counter;
+        let prev_meta_high_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
         snapshot.messages.truncate(keep_count);
         let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
         let (turn_c, req_c) =
             jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-        snapshot.turn_counter = turn_c;
-        snapshot.request_counter = req_c;
+        snapshot.turn_counter = clamped_mutation_turn_counter(
+            turn_c,
+            prev_turn_counter,
+            prev_meta_high_turn,
+            &manager,
+            &id_bg,
+        );
+        snapshot.request_counter = req_c.max(prev_request_counter);
         snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
         meta.compacted_context_tokens = None;
         meta.mutation_revision = meta.mutation_revision.saturating_add(1);
@@ -18213,11 +18332,18 @@ async fn truncate_session(
         );
         jeikcode_capabilities::session::partial::clear_global(&id_bg);
         jeikcode_capabilities::session::partial::clear_archived_global(&id_bg);
-        if snapshot.turn_counter < prev_turn_counter {
+        let surviving_last_turn = meta
+            .turn_stats
+            .iter()
+            .filter(|stat| stat.position_valid && stat.turn_id != 0)
+            .map(|stat| stat.turn_id)
+            .max()
+            .unwrap_or(0);
+        if surviving_last_turn < prev_turn_counter {
             mark_session_telemetry_rewound(
                 manager.root(),
                 &id_bg,
-                snapshot.turn_counter.saturating_add(1),
+                surviving_last_turn.saturating_add(1),
             );
         }
         if let Err(error) = manager.write_meta(&meta) {
@@ -18227,13 +18353,6 @@ async fn truncate_session(
         if let Some(surviving) = derived_turns.as_ref() {
             prune_derived_turns(&manager, &id_bg, surviving);
         }
-        let surviving_last_turn = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid)
-            .map(|stat| stat.turn_id)
-            .max()
-            .unwrap_or(0);
         let completed_turns: Vec<u64> = meta
             .turn_stats
             .iter()
@@ -18247,7 +18366,7 @@ async fn truncate_session(
                 target_id: display_target_id.as_deref(),
                 inclusive: req.inclusive.unwrap_or(false),
             },
-            surviving_last_turn,
+            snapshot.turn_counter,
             &completed_turns,
         );
         if !rewritten {
@@ -41021,7 +41140,7 @@ mod tests {
             .collect::<Vec<_>>();
         let snapshot_ids = std::collections::HashSet::from(["m-current"]);
 
-        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, false);
+        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, false, true);
 
         // Drained by compaction, absent from the snapshot -> read-only.
         assert_eq!(
@@ -41035,7 +41154,7 @@ mod tests {
 
         // Once the caller proves the session is idle and the log is not ahead,
         // a missing id on the last turn is genuinely drained: mark it too.
-        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, true);
+        mark_display_only_archive_rows(&records, &mut messages, &snapshot_ids, 2, true, true);
         assert_eq!(
             messages[2].internal_origin.as_deref(),
             Some("transcript_archive")
@@ -45038,7 +45157,7 @@ mod session_b95e_regression_tests {
         let mut snapshot_ids = std::collections::HashSet::new();
         snapshot_ids.insert("u1");
 
-        mark_display_only_archive_rows(&records, &mut infos, &snapshot_ids, 2, true);
+        mark_display_only_archive_rows(&records, &mut infos, &snapshot_ids, 2, true, true);
 
         assert_eq!(infos[0].internal_origin, None);
         assert_eq!(infos[0].editable, Some(true));
@@ -45052,6 +45171,88 @@ mod session_b95e_regression_tests {
             Some("transcript_archive")
         );
         assert_eq!(infos[2].editable, Some(false));
+    }
+
+    #[test]
+    fn non_compacted_missing_display_rows_are_marked_display_only() {
+        use jeikcode_capabilities::session::{DisplayMeta, DisplayRecord, DISPLAY_VERSION};
+        use jeikcode_kernel::message::{Message, SessionSnapshot};
+
+        let records = vec![
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 1,
+                role: "user".into(),
+                id: Some("u1".into()),
+                content: "kept".into(),
+                ..DisplayRecord::default()
+            },
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 2,
+                role: "user".into(),
+                id: Some("u-orphan".into()),
+                content: "orphaned".into(),
+                ..DisplayRecord::default()
+            },
+        ];
+        let mut infos: Vec<MessageInfo> =
+            records.iter().map(display_record_to_message_info).collect();
+        let snapshot_ids = std::collections::HashSet::from(["u1"]);
+        let snapshot = SessionSnapshot::new(vec![Message::user("kept")]);
+        let meta = DisplayMeta::default();
+
+        assert!(!session_has_compaction_evidence(&snapshot, &meta, &records));
+        mark_display_only_archive_rows(
+            &records,
+            &mut infos,
+            &snapshot_ids,
+            2,
+            true,
+            session_has_compaction_evidence(&snapshot, &meta, &records),
+        );
+        assert_eq!(infos[0].internal_origin, None);
+        assert_eq!(infos[0].editable, Some(true));
+        assert_eq!(infos[1].internal_origin.as_deref(), Some("display_only"));
+        assert_eq!(infos[1].editable, Some(false));
+
+        let mut compact_meta = DisplayMeta::default();
+        compact_meta.backfilled = true;
+        assert!(session_has_compaction_evidence(
+            &snapshot,
+            &compact_meta,
+            &records
+        ));
+
+        let mut compact_snap = snapshot.clone();
+        compact_snap.compaction_baseline_tokens = Some(1234);
+        assert!(session_has_compaction_evidence(
+            &compact_snap,
+            &meta,
+            &records
+        ));
+
+        let mut compact_records = records.clone();
+        compact_records.push(DisplayRecord {
+            v: DISPLAY_VERSION,
+            session_id: "s1".into(),
+            turn_id: 2,
+            role: "assistant".into(),
+            id: Some("compact:epoch:1".into()),
+            notice_kind: Some(jeikcode_kernel::event::NoticeKind::Compaction),
+            ..DisplayRecord::default()
+        });
+        assert!(session_has_compaction_evidence(
+            &snapshot,
+            &meta,
+            &compact_records
+        ));
+
+        assert_eq!(clamped_mutation_turn_counter_from(1, 4, 3, 7), 7);
+        assert_eq!(clamped_mutation_turn_counter_from(5, 4, 3, 2), 5);
+        assert_eq!(clamped_mutation_turn_counter_from(1, 4, 2, 0), 4);
     }
 
     #[test]
