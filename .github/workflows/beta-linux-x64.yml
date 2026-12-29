@@ -1,0 +1,104 @@
+name: Beta linux x64
+
+# Beta-only, standalone packaging job: build the static Linux x86_64 musl CLI
+# binary on every beta push. No tags, no GitHub Release — the artifact is
+# uploaded to the workflow run for verification and A/B benchmarking.
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - 'crates/**'
+      - 'webui/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'package.json'
+      - 'scripts/**'
+      - '.github/workflows/beta-linux-x64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta-linux-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux-x64-musl:
+    name: Linux x64 musl CLI
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: Build WebUI
+        working-directory: webui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Resolve pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: x86_64-unknown-linux-musl
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-musl
+          shared-key: "build-target-x86_64-unknown-linux-musl"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          cache: "pip"
+
+      - name: Install cross-compilation tools
+        run: |
+          pip install cargo-zigbuild==0.23.4 ziglang==0.16.0
+
+      - name: Build Linux x64 musl CLI
+        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p jeikcode
+
+      - name: Verify Linux x64 artifact
+        run: >
+          python3 scripts/check_binary.py
+          --format elf --machine x64 --static
+          --min-page-size 4096
+          target/x86_64-unknown-linux-musl/release/jeikcode
+
+      - name: Prepare and Strip Linux x64 binary
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/jeikcode dist/jeikcode-beta-linux-x64
+          chmod +x dist/jeikcode-beta-linux-x64
+          strip dist/jeikcode-beta-linux-x64 || true
+
+      - name: Upload Linux x64 CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jeikcode-beta-linux-x64
+          path: dist/jeikcode-beta-linux-x64
+          if-no-files-found: error
+          retention-days: 7
