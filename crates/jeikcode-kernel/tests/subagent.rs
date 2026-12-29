@@ -102,7 +102,7 @@ async fn subagent_composition_parent_runs_child_and_gets_result() {
         let mut child_result: Option<String> = None;
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => child_result = Some(result.content),
+                AgentEvent::ToolResult { result, .. } => child_result = Some(result.content),
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -315,7 +315,7 @@ async fn subagent_working_dir_isolation() {
             match ev {
                 // The parent's tool result carries the child's Outcome.text, which is
                 // the child probe tool's content = the child's working_dir.
-                AgentEvent::ToolResult { result } => probe_result = Some(result.content),
+                AgentEvent::ToolResult { result, .. } => probe_result = Some(result.content),
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }

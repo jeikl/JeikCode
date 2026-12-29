@@ -315,7 +315,7 @@ async fn request_timeout_degrades_to_null_and_unblocks_turn() {
             match ev {
                 // Deliberately do NOT respond — model a crashed/silent driver.
                 AgentEvent::Request { .. } => saw_request = true,
-                AgentEvent::ToolResult { result } => blocked_result = Some(result.content),
+                AgentEvent::ToolResult { result, .. } => blocked_result = Some(result.content),
                 AgentEvent::TurnComplete { .. } => {
                     completed = true;
                     break;

@@ -390,7 +390,14 @@ async fn drive_turn(
                     crate::tool_hint(&call.name, &call.arguments)
                 );
             }
-            CodingRuntimeEvent::Agent(AgentEvent::ToolResult { result }) => {
+            CodingRuntimeEvent::Agent(AgentEvent::ToolResult { result, call }) => {
+                if let Some(call) = call {
+                    eprintln!(
+                        "  → {} {}",
+                        call.name,
+                        crate::tool_hint(&call.name, &call.arguments)
+                    );
+                }
                 let mark = if result.is_error { "✗" } else { "✓" };
                 eprintln!("    {mark} ({} chars)", result.content.chars().count());
             }

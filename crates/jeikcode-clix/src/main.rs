@@ -601,11 +601,22 @@ impl ReviewRun {
                     tool_hint(&call.name, &call.arguments)
                 );
             }
-            AgentEvent::ToolResult { result } => {
-                let name = call_names
-                    .get(&result.call_id)
-                    .map(String::as_str)
-                    .unwrap_or("tool");
+            AgentEvent::ToolResult { result, call } => {
+                let name = match (
+                    call_names.get(&result.call_id).map(String::as_str),
+                    call.as_ref(),
+                ) {
+                    (Some(started_name), _) => started_name,
+                    (None, Some(call)) => {
+                        eprintln!(
+                            "  → {} {}",
+                            call.name,
+                            tool_hint(&call.name, &call.arguments)
+                        );
+                        call.name.as_str()
+                    }
+                    (None, None) => "tool",
+                };
                 let mark = if result.is_error { "✗" } else { "✓" };
                 eprintln!(
                     "    {mark} {name} ({} chars)",

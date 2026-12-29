@@ -147,7 +147,7 @@ async fn full_assembly_approval_sees_the_repaired_arguments_that_execute() {
                         })
                         .unwrap();
                 }
-                AgentEvent::ToolResult { result } if result.call_id == "write-1" => {
+                AgentEvent::ToolResult { result, .. } if result.call_id == "write-1" => {
                     assert!(
                         !result.is_error,
                         "approved repaired arguments must execute successfully: {result:?}"

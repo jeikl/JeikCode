@@ -87,7 +87,7 @@ fn tool_results_for<'a>(
     events
         .iter()
         .filter_map(|e| match e {
-            AgentEvent::ToolResult { result } if result.call_id == id => Some(result),
+            AgentEvent::ToolResult { result, .. } if result.call_id == id => Some(result),
             _ => None,
         })
         .collect()

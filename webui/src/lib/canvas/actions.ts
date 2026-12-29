@@ -161,6 +161,7 @@ export type CanvasEventAction =
       type: 'tool_result';
       id: string;
       name: string;
+      arguments?: string;
       output: string;
       success: boolean;
       durationMs?: number;
@@ -948,7 +949,7 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
         next = upsertToolRow(rows, {
           id: action.id,
           name: action.name,
-          args: '',
+          args: action.arguments ?? '',
           status,
           duration_ms: action.durationMs,
           output: action.output,

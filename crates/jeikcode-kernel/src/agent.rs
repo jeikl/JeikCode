@@ -1367,6 +1367,7 @@ enum CallPlan {
     /// A ready-to-apply result: mode-B stub, middleware `blocked:` error, or an
     /// unknown/unmounted-tool error. Applied verbatim in Phase ③ (no execute).
     Result {
+        call: crate::tool::ToolCall,
         result: ToolResult,
         terminate_turn: bool,
         priority: i32,
@@ -2177,7 +2178,7 @@ impl Agent {
         while let Some(ev) = handle.events.recv().await {
             match ev {
                 AgentEvent::TextDelta(t) => outcome.text.push_str(&t),
-                AgentEvent::ToolResult { result } => outcome.tool_results.push(result),
+                AgentEvent::ToolResult { result, .. } => outcome.tool_results.push(result),
                 AgentEvent::Request { id, kind, payload } => {
                     let value = policy.decide(&kind, &payload);
                     let _ = handle.commands.send(AgentCommand::Respond { id, value });
@@ -7585,6 +7586,7 @@ impl RunningAgent {
                     };
                     self.rt.emit(AgentEvent::ToolResult {
                         result: result.clone(),
+                        call: Some(call.clone()),
                     });
                     convo.push(Message::tool_result(call.id.clone(), result.content, true));
                 }
@@ -7730,10 +7732,12 @@ impl RunningAgent {
                 // model-emitted batch. Pair each id with an explicit result, but
                 // do not allow sibling side effects to run before termination.
                 if terminal_policy_denial_seen {
-                    result_ids.insert(call.id.clone());
+                    let call_id = call.id.clone();
+                    result_ids.insert(call_id.clone());
                     plans.push(CallPlan::Result {
+                        call,
                         result: ToolResult {
-                            call_id: call.id,
+                            call_id,
                             content:
                                 "blocked: another call in this batch terminated the turn by policy"
                                     .into(),
@@ -7767,6 +7771,7 @@ impl RunningAgent {
                     };
                     result_ids.insert(call.id.clone());
                     plans.push(CallPlan::Result {
+                        call,
                         result,
                         terminate_turn: false,
                         priority: 0,
@@ -7790,6 +7795,7 @@ impl RunningAgent {
                                 exit_status: None,
                                 background_meta: None,
                             },
+                            call,
                             terminate_turn: false,
                             priority: 0,
                             is_terminal_wave: false,
@@ -7853,6 +7859,7 @@ impl RunningAgent {
                                     exit_status: None,
                                     background_meta: None,
                                 },
+                                call,
                                 terminate_turn,
                                 priority: blocked_priority,
                                 is_terminal_wave,
@@ -7867,10 +7874,12 @@ impl RunningAgent {
                                         ..
                                     } = prior
                                     {
+                                        let call = call.clone();
                                         let call_id = call.id.clone();
                                         let priority = *priority;
                                         let is_terminal_wave = *is_terminal_wave;
                                         *prior = CallPlan::Result {
+                                            call,
                                             result: ToolResult {
                                                 call_id,
                                                 content: "blocked: another call in this batch terminated the turn by policy"
@@ -8382,6 +8391,7 @@ impl RunningAgent {
                 // cwd, and the post-middleware, size-capped result. Success/failure
                 // is part of the identity: the same failed Bash call is also no
                 // progress. Image and post-blocked calls remain excluded.
+                let was_executed = effective_cwd.is_some();
                 if loop_candidate && result.images.is_empty() && post_block.is_none() {
                     if let (CallPlan::Execute { tool, call, .. }, Some(effective_cwd)) =
                         (plan, effective_cwd)
@@ -8425,8 +8435,16 @@ impl RunningAgent {
                 if !result.images.is_empty() {
                     turn_images.append(&mut result.images);
                 }
+                let unstarted_call = match plan {
+                    CallPlan::Result { call, .. } => Some(call.clone()),
+                    CallPlan::CoalesceInto { call, .. } if !was_executed => Some(call.clone()),
+                    CallPlan::Execute { .. } | CallPlan::CoalesceInto { .. } | CallPlan::Skip => {
+                        None
+                    }
+                };
                 self.rt.emit(AgentEvent::ToolResult {
                     result: result.clone(),
+                    call: unstarted_call,
                 });
                 if !echo_status.is_empty() {
                     echo_status.push('\u{6}');

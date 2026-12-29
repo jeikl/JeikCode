@@ -2767,6 +2767,8 @@ pub(crate) enum LiveWireEvent {
     ToolResult {
         id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
         output: String,
         success: bool,
         duration_ms: u64,
@@ -3138,11 +3140,15 @@ impl NativeLiveWireProjector {
                         }
                     }
                 }
-                Kernel::ToolResult { result } => {
-                    let (name, started) = self
-                        .tools
-                        .remove(&result.call_id)
-                        .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
+                Kernel::ToolResult { result, call } => {
+                    let (name, arguments, duration_ms) =
+                        match (self.tools.remove(&result.call_id), call) {
+                            (Some((name, started)), _) => {
+                                (name, None, started.elapsed().as_millis() as u64)
+                            }
+                            (None, Some(call)) => (call.name, Some(call.arguments), 0),
+                            (None, None) => ("tool".into(), None, 0),
+                        };
                     let (task_id, background_kind) = match result.background_meta {
                         Some(meta) => {
                             crate::publish_tasks_changed(&self.session_id);
@@ -3153,9 +3159,10 @@ impl NativeLiveWireProjector {
                     LiveWireEvent::ToolResult {
                         id: result.call_id,
                         name,
+                        arguments,
                         output: result.content,
                         success: !result.is_error,
-                        duration_ms: started.elapsed().as_millis() as u64,
+                        duration_ms,
                         task_id,
                         background_kind,
                     }

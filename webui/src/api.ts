@@ -1040,6 +1040,7 @@ export type SSEEvent =
       type: 'tool_result';
       id: string;
       name: string;
+      arguments?: string;
       output: string;
       success: boolean;
       duration_ms: number;

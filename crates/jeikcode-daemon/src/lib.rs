@@ -19870,6 +19870,8 @@ pub enum ChatEvent {
     ToolCallResult {
         id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
         output: String,
         success: bool,
         duration_ms: u64,
@@ -21160,6 +21162,7 @@ mod chat_event_type_tests {
                     exit_status: None,
                     background_meta: None,
                 },
+                call: None,
             },
             "sess-timing",
         );
@@ -21174,6 +21177,56 @@ mod chat_event_type_tests {
         assert!(!result
             .iter()
             .any(|event| matches!(event, ChatEvent::ToolTiming { .. })));
+    }
+
+    #[test]
+    fn unstarted_blocked_tool_result_preserves_name_and_arguments() {
+        use jeikcode_kernel::{
+            event::AgentEvent,
+            tool::{ToolCall, ToolResult},
+        };
+        let mut projector = ChatRuntimeProjector::default();
+        let events = projector.project_agent(
+            AgentEvent::ToolResult {
+                result: ToolResult {
+                    call_id: "call-glob-1".into(),
+                    content: "blocked: searching a sensitive path with `glob` is not supported"
+                        .into(),
+                    is_error: true,
+                    images: Vec::new(),
+                    exit_status: None,
+                    background_meta: None,
+                },
+                call: Some(ToolCall {
+                    id: "call-glob-1".into(),
+                    name: "glob".into(),
+                    arguments: r#"{"path":"/root/.ssh","pattern":"*"}"#.into(),
+                }),
+            },
+            "sess-blocked",
+        );
+        let ChatEvent::ToolCallResult {
+            id,
+            name,
+            arguments,
+            success,
+            duration_ms,
+            ..
+        } = events
+            .iter()
+            .find(|event| matches!(event, ChatEvent::ToolCallResult { .. }))
+            .expect("tool result")
+        else {
+            unreachable!()
+        };
+        assert_eq!(id, "call-glob-1");
+        assert_eq!(name, "glob");
+        assert_eq!(
+            arguments.as_deref(),
+            Some(r#"{"path":"/root/.ssh","pattern":"*"}"#)
+        );
+        assert!(!success);
+        assert_eq!(*duration_ms, 0);
     }
 
     #[test]
@@ -23811,20 +23864,23 @@ impl ChatRuntimeProjector {
                 }
                 events
             }
-            Agent::ToolResult { result } => {
+            Agent::ToolResult { result, call } => {
                 let metric = self.live_tools.remove(&result.call_id);
-                let (name, duration_ms) = match &metric {
-                    Some(metric) => (
+                let (name, arguments, duration_ms) = match (&metric, &call) {
+                    (Some(metric), _) => (
                         metric.name.clone(),
+                        None,
                         metric
                             .duration_ms
                             .unwrap_or_else(|| metric.started.elapsed().as_millis() as u64),
                     ),
-                    None => ("tool".into(), 0),
+                    (None, Some(call)) => (call.name.clone(), Some(call.arguments.clone()), 0),
+                    (None, None) => ("tool".into(), None, 0),
                 };
                 let mut events = vec![ChatEvent::ToolCallResult {
                     id: result.call_id.clone(),
                     name: name.clone(),
+                    arguments,
                     output: result.content,
                     success: !result.is_error,
                     duration_ms,
@@ -42839,6 +42895,7 @@ mod channel_mode_tests {
             ChatEvent::ToolCallResult {
                 id: "c1".into(),
                 name: "bash".into(),
+                arguments: None,
                 success: true,
                 output: "ok".into(),
                 duration_ms: 1,
@@ -42913,6 +42970,7 @@ mod channel_mode_tests {
             ChatEvent::ToolCallResult {
                 id: "call-7".into(),
                 name: "request_user_input".into(),
+                arguments: None,
                 success: true,
                 output: "User skipped this question; no answer was given. This means the user chose not to answer for now; it does not authorize you to decide or act on their behalf.".into(),
                 duration_ms: 1,
@@ -45500,6 +45558,7 @@ mod adaptive_sentry_phase3_tests {
                         command: None,
                     }),
                 },
+                call: None,
             },
             "sess-p3",
         );

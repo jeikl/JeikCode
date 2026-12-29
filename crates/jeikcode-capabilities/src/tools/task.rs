@@ -1792,7 +1792,7 @@ async fn run_child_to_completion(
                     l.record_tool_started(&call);
                 }
             }
-            AgentEvent::ToolResult { result } => {
+            AgentEvent::ToolResult { result, .. } => {
                 progress.tool_finished(&result);
                 if let Ok(mut l) = ledger.lock() {
                     l.record_tool_result(&result);

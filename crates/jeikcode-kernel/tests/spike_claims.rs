@@ -48,7 +48,9 @@ async fn neutral_turn_runs_without_persona_or_middleware() {
     let (mut echoed, mut completed, mut requested) = (false, false, false);
     while let Some(ev) = events.recv().await {
         match ev {
-            AgentEvent::ToolResult { result } if result.content.contains("echo: ") => echoed = true,
+            AgentEvent::ToolResult { result, .. } if result.content.contains("echo: ") => {
+                echoed = true
+            }
             AgentEvent::Request { .. } => requested = true,
             AgentEvent::TurnComplete { .. } => {
                 completed = true;
@@ -112,7 +114,9 @@ async fn approval_middleware_gates_risky_tool_via_id_roundtrip() {
                     })
                     .unwrap();
             }
-            AgentEvent::ToolResult { result } if result.content.contains("wrote: ") => wrote = true,
+            AgentEvent::ToolResult { result, .. } if result.content.contains("wrote: ") => {
+                wrote = true
+            }
             AgentEvent::TurnComplete { .. } => break,
             _ => {}
         }
@@ -226,7 +230,9 @@ async fn lifecycle_hook_injects_and_continues_loop() {
     while let Some(ev) = events.recv().await {
         match ev {
             AgentEvent::TurnStarted => turn_started = true,
-            AgentEvent::ToolResult { result } if result.content.contains("echo: ") => echoed = true,
+            AgentEvent::ToolResult { result, .. } if result.content.contains("echo: ") => {
+                echoed = true
+            }
             AgentEvent::TurnComplete { .. } => {
                 completed = true;
                 break;
@@ -701,7 +707,7 @@ async fn tool_middleware_rewrites_blocks_and_transforms() {
         let mut echoed = String::new();
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => echoed = result.content,
+                AgentEvent::ToolResult { result, .. } => echoed = result.content,
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -749,7 +755,7 @@ async fn tool_middleware_rewrites_blocks_and_transforms() {
         while let Some(ev) = handle.events.recv().await {
             match ev {
                 AgentEvent::ToolStarted { .. } => started = true,
-                AgentEvent::ToolResult { result } => {
+                AgentEvent::ToolResult { result, .. } => {
                     if result.content.contains("blocked") {
                         blocked = true;
                     }
@@ -800,7 +806,7 @@ async fn tool_middleware_rewrites_blocks_and_transforms() {
         let mut content = String::new();
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => content = result.content,
+                AgentEvent::ToolResult { result, .. } => content = result.content,
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -855,7 +861,7 @@ async fn dangerous_command_requires_approval_safe_does_not_and_grant_is_cached()
         while let Some(ev) = handle.events.recv().await {
             match ev {
                 AgentEvent::Request { kind, .. } if kind == "approval" => asked += 1,
-                AgentEvent::ToolResult { result } if result.content.starts_with("ran:") => {
+                AgentEvent::ToolResult { result, .. } if result.content.starts_with("ran:") => {
                     ran = true
                 }
                 AgentEvent::TurnComplete { .. } => break,
@@ -927,7 +933,9 @@ async fn dangerous_command_requires_approval_safe_does_not_and_grant_is_cached()
                         })
                         .unwrap();
                 }
-                AgentEvent::ToolResult { result } if result.content.starts_with("ran:") => ran += 1,
+                AgentEvent::ToolResult { result, .. } if result.content.starts_with("ran:") => {
+                    ran += 1
+                }
                 AgentEvent::TurnComplete { .. } => {
                     turns_done += 1;
                     if turns_done == 1 && !sent_second {

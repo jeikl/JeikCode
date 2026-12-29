@@ -80,7 +80,7 @@ async fn tool_results_land_in_emission_order() {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => order.push(result.content.clone()),
+                AgentEvent::ToolResult { result, .. } => order.push(result.content.clone()),
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -607,7 +607,7 @@ async fn non_read_only_bash_shaped_call_serializes() {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => results.push(result.content.clone()),
+                AgentEvent::ToolResult { result, .. } => results.push(result.content.clone()),
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -714,7 +714,7 @@ async fn same_key_calls_are_merged_and_fan_out_results() {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => {
+                AgentEvent::ToolResult { result, .. } => {
                     results.push((result.call_id.clone(), result.content.clone()));
                 }
                 AgentEvent::TurnComplete { .. } => break,
@@ -832,7 +832,7 @@ async fn fast_call_finishes_before_the_slow_sibling_result() {
         while let Some(ev) = handle.events.recv().await {
             match ev {
                 AgentEvent::ToolFinished { call_id, .. } => seq.push(("finished", call_id)),
-                AgentEvent::ToolResult { result } => seq.push(("result", result.call_id)),
+                AgentEvent::ToolResult { result, .. } => seq.push(("result", result.call_id)),
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -978,7 +978,7 @@ async fn priority_waves_run_high_to_low_and_preserve_emission_order() {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => result_order.push(result.content),
+                AgentEvent::ToolResult { result, .. } => result_order.push(result.content),
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -1062,7 +1062,7 @@ async fn higher_wave_failure_respects_require_prior_success_flag() {
                 AgentEvent::ToolFinished {
                     call_id, is_error, ..
                 } => lifecycle.push(format!("finished:{call_id}:{is_error}")),
-                AgentEvent::ToolResult { result } => {
+                AgentEvent::ToolResult { result, .. } => {
                     results.push((result.call_id, result.is_error, result.content))
                 }
                 AgentEvent::TurnComplete { .. } => break,
@@ -1148,7 +1148,9 @@ async fn wave_failure_without_any_skipped_downstream_leaves_error_output_clean()
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => results.push((result.call_id, result.content)),
+                AgentEvent::ToolResult { result, .. } => {
+                    results.push((result.call_id, result.content))
+                }
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -1210,7 +1212,9 @@ async fn long_call_id_uses_short_unique_paired_tail_on_wave_skip() {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolResult { result } => results.push((result.call_id, result.content)),
+                AgentEvent::ToolResult { result, .. } => {
+                    results.push((result.call_id, result.content))
+                }
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }
@@ -1294,7 +1298,7 @@ async fn structured_exit_status_failure_gates_lower_waves() {
                 AgentEvent::ToolFinished {
                     call_id, is_error, ..
                 } => lifecycle.push(format!("finished:{call_id}:{is_error}")),
-                AgentEvent::ToolResult { result } => {
+                AgentEvent::ToolResult { result, .. } => {
                     results.push((result.call_id, result.is_error, result.content))
                 }
                 AgentEvent::TurnComplete { .. } => break,
@@ -1460,7 +1464,7 @@ async fn higher_wave_middleware_deny_skips_lower_when_require_prior_success() {
                         })
                         .unwrap();
                 }
-                AgentEvent::ToolResult { result } => {
+                AgentEvent::ToolResult { result, .. } => {
                     results.push((result.call_id, result.is_error, result.content))
                 }
                 AgentEvent::TurnComplete { .. } => break,
@@ -1940,7 +1944,7 @@ async fn negative_priority_middleware_deny_still_gates_lower_negative_wave() {
                         })
                         .unwrap();
                 }
-                AgentEvent::ToolResult { result } => results.push(result),
+                AgentEvent::ToolResult { result, .. } => results.push(result),
                 AgentEvent::TurnComplete { .. } => break,
                 _ => {}
             }

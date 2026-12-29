@@ -44,7 +44,7 @@ pub fn event_to_update(ev: &AgentEvent) -> Option<SessionUpdate> {
                 .status(ToolCallStatus::InProgress)
                 .raw_input(serde_json::from_str::<serde_json::Value>(&call.arguments).ok()),
         )),
-        AgentEvent::ToolResult { result } => {
+        AgentEvent::ToolResult { result, call } => {
             let status = if result.is_error {
                 ToolCallStatus::Failed
             } else {
@@ -66,6 +66,11 @@ pub fn event_to_update(ev: &AgentEvent) -> Option<SessionUpdate> {
                 .content(vec![content]);
             if let Some(ref meta) = result.background_meta {
                 fields = fields.title(format!("{} ({})", meta.kind.as_str(), meta.task_id));
+            } else if let Some(call) = call {
+                fields = fields
+                    .title(call.name.clone())
+                    .kind(tool_kind(&call.name))
+                    .raw_input(serde_json::from_str::<serde_json::Value>(&call.arguments).ok());
             }
             Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 ToolCallId::new(result.call_id.clone()),
@@ -175,11 +180,41 @@ mod tests {
             exit_status: None,
             background_meta: None,
         };
-        let u = event_to_update(&AgentEvent::ToolResult { result }).unwrap();
+        let u = event_to_update(&AgentEvent::ToolResult { result, call: None }).unwrap();
         let v = serde_json::to_value(&u).unwrap();
         assert_eq!(v["sessionUpdate"], "tool_call_update");
         assert_eq!(v["toolCallId"], "c1");
         assert_eq!(v["status"], "completed");
+    }
+
+    #[test]
+    fn unstarted_tool_result_carries_call_metadata() {
+        use jeikcode_kernel::tool::{ToolCall, ToolResult};
+        let result = ToolResult {
+            call_id: "c-blocked".into(),
+            content: "blocked: sensitive".into(),
+            is_error: true,
+            images: vec![],
+            exit_status: None,
+            background_meta: None,
+        };
+        let call = ToolCall {
+            id: "c-blocked".into(),
+            name: "glob".into(),
+            arguments: r#"{"path":"/root/.ssh","pattern":"*"}"#.into(),
+        };
+        let u = event_to_update(&AgentEvent::ToolResult {
+            result,
+            call: Some(call),
+        })
+        .unwrap();
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["sessionUpdate"], "tool_call_update");
+        assert_eq!(v["toolCallId"], "c-blocked");
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["title"], "glob");
+        assert_eq!(v["kind"], "search");
+        assert_eq!(v["rawInput"]["path"], "/root/.ssh");
     }
 
     #[test]
@@ -203,7 +238,7 @@ mod tests {
                 command: None,
             }),
         };
-        let u = event_to_update(&AgentEvent::ToolResult { result }).unwrap();
+        let u = event_to_update(&AgentEvent::ToolResult { result, call: None }).unwrap();
         let v = serde_json::to_value(&u).unwrap();
         assert_eq!(v["sessionUpdate"], "tool_call_update");
         assert_eq!(v["title"], "promoted_foreground (job_42)");

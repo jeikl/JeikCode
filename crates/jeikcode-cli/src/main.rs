@@ -3402,13 +3402,20 @@ pub(crate) async fn run_native_headless(
                     );
                 }
             }
-            CodingRuntimeEvent::Agent(KernelEvent::ToolResult { result })
+            CodingRuntimeEvent::Agent(KernelEvent::ToolResult { result, call })
                 if verbose || result.background_meta.is_some() =>
             {
                 close_native_thinking(&mut thinking_line_open);
                 if let Some(ref meta) = result.background_meta {
                     eprintln!("[tool← {}] task_id={}", meta.kind.as_str(), meta.task_id);
                 } else {
+                    if let Some(call) = call {
+                        eprintln!(
+                            "[tool→ {}] {}",
+                            call.name,
+                            truncate_log_line(&call.arguments, 120)
+                        );
+                    }
                     eprintln!(
                         "[tool← {}] {} chars",
                         if result.is_error { "error" } else { "ok" },

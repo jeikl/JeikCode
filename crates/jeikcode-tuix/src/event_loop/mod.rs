@@ -19355,17 +19355,18 @@ fn project_kernel_event(
             success: !is_error,
             preview_output,
         }),
-        Kernel::ToolResult { result } => {
-            let (name, started) = ctx
-                .native_tools
-                .remove(&result.call_id)
-                .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
+        Kernel::ToolResult { result, call } => {
+            let (name, duration) = match (ctx.native_tools.remove(&result.call_id), call) {
+                (Some((name, started)), _) => (name, started.elapsed()),
+                (None, Some(call)) => (call.name, std::time::Duration::ZERO),
+                (None, None) => ("tool".into(), std::time::Duration::ZERO),
+            };
             Some(AgentEvent::ToolCallResult {
                 call_id: result.call_id,
                 name,
                 output: result.content,
                 success: !result.is_error,
-                duration: started.elapsed(),
+                duration,
                 background_meta: result.background_meta,
             })
         }
@@ -25611,7 +25612,10 @@ pub(crate) fn mirror_live_kernel_event(
         Kernel::ToolStarted { call } => {
             mirror_live_attach_tool_call(session, call.clone());
         }
-        Kernel::ToolResult { result } => {
+        Kernel::ToolResult { result, call } => {
+            if let Some(call) = call {
+                mirror_live_attach_tool_call(session, call.clone());
+            }
             let already = session.messages.iter().rev().take(16).any(|m| {
                 m.role == Role::Tool && m.tool_call_id.as_deref() == Some(result.call_id.as_str())
             });
@@ -25857,6 +25861,7 @@ mod session_naming_tests {
                     is_error: false,
                     ..Default::default()
                 },
+                call: None,
             },
         );
         let roles: Vec<_> = session.messages.iter().map(|m| m.role.clone()).collect();
@@ -25872,6 +25877,38 @@ mod session_naming_tests {
         assert_eq!(session.messages[1].tool_calls.len(), 1);
         assert_eq!(session.messages[1].tool_calls[0].id, "c-1");
         assert_eq!(session.messages[2].tool_call_id.as_deref(), Some("c-1"));
+    }
+
+    #[test]
+    fn mirror_live_kernel_event_attaches_unstarted_blocked_call() {
+        let mut session = Session::default_session(std::path::PathBuf::from("/tmp/project"));
+        mirror_live_kernel_event(
+            &mut session,
+            &jeikcode_kernel::event::AgentEvent::ToolResult {
+                result: jeikcode_kernel::tool::ToolResult {
+                    call_id: "c-glob".into(),
+                    content: "blocked: searching a sensitive path with `glob` is not supported"
+                        .into(),
+                    is_error: true,
+                    ..Default::default()
+                },
+                call: Some(jeikcode_kernel::tool::ToolCall {
+                    id: "c-glob".into(),
+                    name: "glob".into(),
+                    arguments: r#"{"path":"/root/.ssh","pattern":"*"}"#.into(),
+                }),
+            },
+        );
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].role, Role::Assistant);
+        assert_eq!(session.messages[0].tool_calls.len(), 1);
+        assert_eq!(session.messages[0].tool_calls[0].name, "glob");
+        assert_eq!(
+            session.messages[0].tool_calls[0].arguments,
+            r#"{"path":"/root/.ssh","pattern":"*"}"#
+        );
+        assert_eq!(session.messages[1].role, Role::Tool);
+        assert_eq!(session.messages[1].tool_call_id.as_deref(), Some("c-glob"));
     }
 
     #[test]

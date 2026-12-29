@@ -1550,6 +1550,7 @@ async fn collect_compat_response_with_guard(
     let mut elapsed_ms: Option<u64> = None;
     let mut tokens = 0usize;
     let mut last_tool_is_todo = false;
+    let mut started_tool_ids = std::collections::HashSet::new();
     let mut artifact_open = std::collections::HashMap::new();
 
     while let Some(event) = rx.recv().await {
@@ -1585,6 +1586,7 @@ async fn collect_compat_response_with_guard(
                     .iter()
                     .any(|c| jeikcode_capabilities::tools::is_todo_tool_name(&c.name));
                 for c in calls {
+                    started_tool_ids.insert(c.id.clone());
                     tool_trace.push_str(&format!(
                         "\n[tool_start] {} ({}) parallel\n{}\n",
                         c.name, c.id, c.arguments
@@ -1600,6 +1602,7 @@ async fn collect_compat_response_with_guard(
                 if !current_block.is_empty() {
                     text_blocks.push(std::mem::take(&mut current_block));
                 }
+                started_tool_ids.insert(id.clone());
                 last_tool_is_todo = jeikcode_capabilities::tools::is_todo_tool_name(&name);
                 tool_trace.push_str(&format!("\n[tool_start] {name} ({id})\n{arguments}\n"));
             }
@@ -1612,12 +1615,17 @@ async fn collect_compat_response_with_guard(
             ChatEvent::ToolCallResult {
                 id,
                 name,
+                arguments,
                 output,
                 success,
                 ..
             } => {
                 if !current_block.is_empty() {
                     text_blocks.push(std::mem::take(&mut current_block));
+                }
+                if started_tool_ids.insert(id.clone()) {
+                    let args = arguments.as_deref().unwrap_or("");
+                    tool_trace.push_str(&format!("\n[tool_start] {name} ({id})\n{args}\n"));
                 }
                 tool_trace.push_str(&format!(
                     "\n[tool_result] {name} ({id}) success={success}\n{output}\n"
@@ -2192,6 +2200,7 @@ mod tests {
         let done = p.project(ChatEvent::ToolCallResult {
             id: "call_1".into(),
             name: "bash".into(),
+            arguments: None,
             output: "a\n".into(),
             success: true,
             duration_ms: 3,

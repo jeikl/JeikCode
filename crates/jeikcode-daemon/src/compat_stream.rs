@@ -2077,12 +2077,19 @@ impl CompatProjector {
             ChatEvent::ToolCallResult {
                 id,
                 name,
+                arguments,
                 output,
                 success,
                 duration_ms,
             } => {
                 self.ensure_openai_started(&mut out);
                 self.remember_tool(&id, &name);
+                let first_seen = self.started_tool_ids.insert(id.clone());
+                let item_args = if first_seen {
+                    arguments.as_deref().unwrap_or("")
+                } else {
+                    ""
+                };
                 let status = if success { "完成" } else { "失败" };
                 let extra = if duration_ms > 0 {
                     format!(" ({duration_ms}ms)")
@@ -2094,7 +2101,7 @@ impl CompatProjector {
                     &id,
                     Some(&name),
                     if success { "completed" } else { "failed" },
-                    Some(""),
+                    Some(item_args),
                     None,
                     Some(&output),
                     Some(success),
@@ -2302,10 +2309,18 @@ impl CompatProjector {
             ChatEvent::ToolCallResult {
                 id,
                 name,
+                arguments,
                 output,
                 success,
                 duration_ms,
             } => {
+                if self.started_tool_ids.insert(id.clone()) {
+                    out.extend(self.responses_tool_started(
+                        &id,
+                        &name,
+                        arguments.as_deref().unwrap_or(""),
+                    ));
+                }
                 self.remember_tool(&id, &name);
                 let index = self.tool_index_for(&id);
                 let item_id = self.fc_item_id(&id);
@@ -2649,10 +2664,21 @@ impl CompatProjector {
             ChatEvent::ToolCallResult {
                 id,
                 name,
+                arguments,
                 output,
                 success,
                 duration_ms,
             } => {
+                // 执行前被拦截的单次调用不会发出 ToolStarted / ToolBatchStarted；
+                // 这里补发对应的 tool_use 起始块，避免 Anthropic 流静默丢弃报错结果。
+                if !self.tool_blocks.contains_key(&id) && self.started_tool_ids.insert(id.clone()) {
+                    self.close_open_anthropic_blocks(&mut out);
+                    out.extend(self.anthropic_tool_started(
+                        &id,
+                        &name,
+                        arguments.as_deref().unwrap_or(""),
+                    ));
+                }
                 if let Some(idx) = self.tool_blocks.remove(&id) {
                     out.push(SseChunk {
                         event: Some("content_block_delta".into()),
@@ -3692,6 +3718,7 @@ mod tests {
         let _ = p.project(ChatEvent::ToolCallResult {
             id: "todo_1".into(),
             name: "todo_write".into(),
+            arguments: None,
             output: "ok".into(),
             success: true,
             duration_ms: 2,
@@ -3719,6 +3746,7 @@ mod tests {
         all.extend(p.project(ChatEvent::ToolCallResult {
             id: "call_1".into(),
             name: "bash".into(),
+            arguments: None,
             output: "ok".into(),
             success: true,
             duration_ms: 5,
@@ -4038,6 +4066,7 @@ mod tests {
             all.extend(p.project(ChatEvent::ToolCallResult {
                 id: "call_a".into(),
                 name: "read".into(),
+                arguments: None,
                 output: "fn a()\n".into(),
                 success: true,
                 duration_ms: 4,
@@ -4045,6 +4074,7 @@ mod tests {
             all.extend(p.project(ChatEvent::ToolCallResult {
                 id: "call_b".into(),
                 name: "grep".into(),
+                arguments: None,
                 output: "hit\n".into(),
                 success: true,
                 duration_ms: 2,
@@ -4122,6 +4152,79 @@ mod tests {
                     assert_eq!(starts, 2, "must open exactly 2 tool_use blocks");
                     assert_eq!(stops, 2, "must close both tool_use blocks with no orphans");
                     assert_eq!(results, 2, "both parallel calls must receive tool_result");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unstarted_blocked_single_tool_result_preserves_call_across_all_three_formats() {
+        let args = r#"{"path":"/root/.ssh","pattern":"*"}"#;
+        let output = "blocked: searching a sensitive path with `glob` is not supported";
+        for format in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::Anthropic,
+        ] {
+            let mut p = CompatProjector::new(format, "r-blocked".into(), "m".into(), 1, None);
+            let mut all = Vec::new();
+            all.extend(p.project(ChatEvent::ToolCallResult {
+                id: "call-glob-1".into(),
+                name: "glob".into(),
+                arguments: Some(args.into()),
+                output: output.into(),
+                success: false,
+                duration_ms: 0,
+            }));
+            all.extend(p.project(sample_done(Some("stopped"), None)));
+            let joined = all
+                .iter()
+                .map(|c| c.data.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains("\"glob\""),
+                "{format:?}: must preserve real tool name"
+            );
+            assert!(
+                joined.contains(".ssh"),
+                "{format:?}: must preserve blocked arguments"
+            );
+            assert!(
+                joined.contains("sensitive path"),
+                "{format:?}: must preserve blocked error message"
+            );
+            match format {
+                WireFormat::OpenAiChat => {
+                    assert!(joined.contains("\"status\":\"failed\""));
+                }
+                WireFormat::OpenAiResponses => {
+                    assert!(all
+                        .iter()
+                        .any(|c| c.event.as_deref() == Some("response.output_item.added")));
+                    assert!(all.iter().any(
+                        |c| c.event.as_deref() == Some("response.function_call_arguments.done")
+                    ));
+                    assert!(all
+                        .iter()
+                        .any(|c| c.event.as_deref() == Some("response.function_call_output.done")));
+                }
+                WireFormat::Anthropic => {
+                    let starts = all
+                        .iter()
+                        .filter(|c| c.event.as_deref() == Some("content_block_start"))
+                        .count();
+                    let stops = all
+                        .iter()
+                        .filter(|c| c.event.as_deref() == Some("content_block_stop"))
+                        .count();
+                    let results = all
+                        .iter()
+                        .filter(|c| c.data.contains("\"type\":\"tool_result\""))
+                        .count();
+                    assert_eq!(starts, 1, "must open tool_use block for blocked call");
+                    assert_eq!(results, 1, "must not silently drop blocked tool_result");
+                    assert_eq!(stops, 1, "must close synthesized tool_use block");
                 }
             }
         }
