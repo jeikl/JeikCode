@@ -11179,7 +11179,22 @@ async fn robots_txt() -> impl IntoResponse {
 }
 
 /// SPA 静态资源回退：同时纠正用户误输入的 `/token=<value>` 路径，重定向为 `/?token=<value>` 触发正常交接鉴权。
-async fn serve_webui_fallback(uri: axum::http::Uri) -> axum::response::Response {
+async fn serve_webui_fallback(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({
+                "error": {
+                    "message": format!("No route for {method} {}", uri.path()),
+                    "type": "not_found_error"
+                }
+            })),
+        )
+            .into_response();
+    }
     if let Some(raw_token) = uri.path().strip_prefix("/token=") {
         let trimmed = raw_token.trim().trim_matches('/');
         if !trimmed.is_empty()
@@ -44433,13 +44448,29 @@ mod client_identity_tests {
     #[tokio::test]
     async fn token_path_fallback_redirects_to_query_token() {
         let uri: axum::http::Uri = "/token=abc-123-xyz".parse().unwrap();
-        let resp = serve_webui_fallback(uri).await;
+        let resp = serve_webui_fallback(axum::http::Method::GET, uri).await;
         assert!(resp.status().is_redirection());
         assert_eq!(
             resp.headers()
                 .get(axum::http::header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
             Some("/?token=abc-123-xyz")
+        );
+    }
+
+    #[tokio::test]
+    async fn post_fallback_returns_json_404_not_html() {
+        let uri: axum::http::Uri = "/chat/completions".parse().unwrap();
+        let resp = serve_webui_fallback(axum::http::Method::POST, uri).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("application/json"),
+            "unexpected content-type: {ct}"
         );
     }
 
