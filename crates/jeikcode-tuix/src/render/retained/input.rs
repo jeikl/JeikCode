@@ -110,7 +110,11 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     return natural.min(cap);
                 }
                 let base = m.kind.max_visible_rows(h, m.items.len());
-                if m.kind == crate::render::MenuKind::ProviderEndpoints {
+                if matches!(
+                    m.kind,
+                    crate::render::MenuKind::ProviderEndpoints
+                        | crate::render::MenuKind::ModelPicker
+                ) {
                     return base;
                 }
                 let has_hint = m
@@ -851,13 +855,15 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 }
             }
             kind @ (crate::render::MenuKind::TwoColumn { .. }
+            | crate::render::MenuKind::ModelPicker
             | crate::render::MenuKind::DirectoryList) => {
                 let (row_prefix, selected_marker) = match kind {
                     crate::render::MenuKind::TwoColumn {
                         row_prefix,
                         selected_marker,
                     } => (row_prefix, selected_marker),
-                    crate::render::MenuKind::DirectoryList => ("", "▸"),
+                    crate::render::MenuKind::ModelPicker
+                    | crate::render::MenuKind::DirectoryList => ("", "▸"),
                     _ => unreachable!(),
                 };
                 // Name left-aligned, desc right-aligned. Rows fill the
@@ -953,6 +959,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 | crate::render::MenuKind::Marketplace
                 | crate::render::MenuKind::PluginInfo
                 | crate::render::MenuKind::ProviderEndpoints
+                | crate::render::MenuKind::ModelPicker
                 | crate::render::MenuKind::SessionList
                 | crate::render::MenuKind::DirectoryList
         );

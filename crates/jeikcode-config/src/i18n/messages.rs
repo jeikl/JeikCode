@@ -270,6 +270,14 @@ pub enum Msg<'a> {
     ProviderPanelFieldProvider,
     ProviderPanelFieldAccount,
     ProviderPanelFieldEndpoint,
+    ProviderPanelFieldEndpoints {
+        count: usize,
+    },
+    ProviderPanelEndpointCount {
+        count: usize,
+    },
+    ProviderPanelEndpointFullUrl,
+    ProviderPanelSaveButton,
     ProviderPanelFieldName,
     ProviderPanelFieldProtocol,
     ProviderPanelRequired,
@@ -311,6 +319,7 @@ pub enum Msg<'a> {
     ProviderPanelPickAccountTitle,
     ProviderPanelPickEndpointTitle,
     ProviderPanelSelectHint,
+    ProviderPanelEnterSearch,
     ProviderPanelNoMatches,
     ProviderPanelEnvHint {
         env: &'a str,
@@ -341,6 +350,18 @@ pub enum Msg<'a> {
     },
     ProviderPanelUpstreamNoUrl,
     // ── Model picker ──
+    ModelPickerTitle,
+    ModelPickerSearchPlaceholder,
+    ModelsManagerTitle,
+    ModelsManagerHint,
+    ModelsAddNewRow,
+    ModelsDeleteConfirmTitle,
+    ModelsDeleteConfirmBody {
+        provider: &'a str,
+        model: &'a str,
+    },
+    ModelsDeleteConfirmYes,
+    ModelsDeleteConfirmNo,
     ModelPickerNoModelsConfigured,
     ModelPickerNoModelsMatch,
     ModelPickerNoModelsMatchQuery {
@@ -525,6 +546,7 @@ pub enum Msg<'a> {
     WelcomeTipsHeading,
     /// Welcome tip: /provider command description.
     WelcomeTipProvider,
+    WelcomeTipModels,
     /// Welcome tip: /model command description.
     WelcomeTipModel,
     /// Welcome tip: /resume command description.

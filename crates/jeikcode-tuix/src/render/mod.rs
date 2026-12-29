@@ -609,6 +609,9 @@ pub enum MenuKind {
     /// Provider endpoint list: compact single-line rows with a tab header and
     /// sticky hint. Grows with endpoint count and paginates on short screens.
     ProviderEndpoints,
+    /// `/model` picker: compact bordered search box + two-column rows
+    /// (model id left-aligned, clean provider name right-aligned) with sticky hint.
+    ModelPicker,
     /// `/resume` session picker: same chrome as `Plugin` (bordered search box,
     /// hidden composer, title + bottom hint), but each session row is 2 lines —
     /// row 1 = bright session title, row 2 = gray metadata. Mirrors `Plugin`
@@ -647,7 +650,7 @@ impl MenuKind {
                 let visible_mps = mp_count.min(max_mps);
                 5 + visible_mps * 4
             }
-            MenuKind::ProviderEndpoints => {
+            MenuKind::ProviderEndpoints | MenuKind::ModelPicker => {
                 // The search item renders as three physical rows instead of one.
                 // Keep one row each for the surrounding footer rule and body.
                 item_count
@@ -671,7 +674,7 @@ impl MenuKind {
         match self {
             MenuKind::Plugin | MenuKind::SessionList => 6,
             MenuKind::DirectoryList => 7,
-            MenuKind::ProviderEndpoints => 4,
+            MenuKind::ProviderEndpoints | MenuKind::ModelPicker => 4,
             _ => 2,
         }
     }
@@ -680,7 +683,7 @@ impl MenuKind {
     pub fn search_item_index(&self) -> Option<usize> {
         match self {
             MenuKind::Plugin | MenuKind::SessionList | MenuKind::DirectoryList => Some(2),
-            MenuKind::ProviderEndpoints => Some(1),
+            MenuKind::ProviderEndpoints | MenuKind::ModelPicker => Some(1),
             _ => None,
         }
     }

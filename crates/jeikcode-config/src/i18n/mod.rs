@@ -1148,9 +1148,9 @@ mod tests {
             t_with(Locale::ZhCn, Msg::ProviderPanelTabAccounts),
             t_with(Locale::ZhCn, Msg::ProviderPanelTabModels),
         );
-        assert_eq!(en_tabs.0, "Accounts");
+        assert_eq!(en_tabs.0, "Providers");
         assert_eq!(en_tabs.1, "Models");
-        assert_eq!(zh_tabs.0, "账号");
+        assert_eq!(zh_tabs.0, "提供商");
         assert_eq!(zh_tabs.1, "模型");
 
         let en_hint = t_with(Locale::En, Msg::ProviderPanelAccountsHint);

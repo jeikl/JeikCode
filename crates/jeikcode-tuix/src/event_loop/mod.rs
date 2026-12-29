@@ -5544,25 +5544,17 @@ mod menu_tests {
         assert_eq!(
             names,
             vec![
-                "webui",
-                "provider",
-                "modelsadd",
-                "model",
-                "new",
-                "sessions",
-                "init",
-                "tokens",
-                "tasks",
-                "setup"
+                "webui", "provider", "models", "model", "new", "sessions", "init", "tokens",
+                "tasks", "setup"
             ]
         );
         assert!(reg.find("app").is_none(), "/app command must be removed");
         assert!(!names.contains(&"app"));
-        assert_eq!(
-            reg.find("modeladd").map(|c| c.name),
-            Some("modelsadd"),
-            "modeladd stays as an alias of /modelsadd"
+        assert!(
+            reg.find("modelsadd").is_none(),
+            "/modelsadd command must be replaced by /models"
         );
+        assert_eq!(reg.find("models").map(|c| c.name), Some("models"));
     }
 
     #[test]
@@ -15083,7 +15075,16 @@ pub(crate) fn apply_session_model_switch(
             .update_meta(&ctx.current_session.id, |meta| {
                 meta.preferred_model = Some(provider_name.to_string());
             });
-        select_provider_and_reload(ctx, provider_name, renderer)
+        let switched = select_provider_and_reload(ctx, provider_name, renderer);
+        if switched {
+            let account_id = ctx
+                .config
+                .logical_models()
+                .get(provider_name)
+                .map(|m| m.account.clone());
+            jeikcode_daemon::record_model_used(account_id.as_deref(), provider_name);
+        }
+        switched
     }
 }
 
@@ -15097,6 +15098,12 @@ pub(crate) fn promote_pending_first_turn_default_model(ctx: &mut LoopCtx) {
     if ctx.config.resolve_model(Some(&provider_name)).is_err() {
         return;
     }
+    let account_id = ctx
+        .config
+        .logical_models()
+        .get(&provider_name)
+        .map(|m| m.account.clone());
+    jeikcode_daemon::record_model_used(account_id.as_deref(), &provider_name);
     let store = ctx.config_store.clone();
     match store.update(|config| {
         if config.resolve_model(Some(&provider_name)).is_err() {

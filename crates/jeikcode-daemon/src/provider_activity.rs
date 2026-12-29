@@ -14,7 +14,7 @@ use std::{
 const ACTIVITY_FILE_NAME: &str = "provider-activity.json";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ActivityRecord {
+pub struct ActivityRecord {
     #[serde(default)]
     pub last_used_at: i64,
     #[serde(default)]
@@ -24,7 +24,7 @@ pub(crate) struct ActivityRecord {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct ProviderActivityState {
+pub struct ProviderActivityState {
     #[serde(default)]
     pub accounts: HashMap<String, ActivityRecord>,
     #[serde(default)]
@@ -111,8 +111,22 @@ fn db_handle() -> Option<std::sync::Arc<jeikcode_capabilities::session::Telemetr
 }
 
 /// 读取当前 `$JEIKCODE_HOME/data/telemetry.db`（兼容回退旧 `provider-activity.json`）的活跃与创建快照。
-pub(crate) fn snapshot() -> ProviderActivityState {
+pub fn snapshot() -> ProviderActivityState {
     with_store(|store| store.state.clone())
+}
+
+/// 强制从磁盘 / `telemetry.db` 重新加载最新活跃快照并刷新缓存（用于跨进程如 WebUI 与 TUI 共享排序）。
+pub fn refresh_snapshot() -> ProviderActivityState {
+    let path = activity_path();
+    let fresh = load_from_disk(&path);
+    let mut map = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        path,
+        CachedStore {
+            state: fresh.clone(),
+        },
+    );
+    fresh
 }
 
 /// 记录新增提供商账号的创建时间。
@@ -186,7 +200,7 @@ pub(crate) fn record_model_created(account_id: Option<&str>, model_id: &str) {
 }
 
 /// 记录模型与其所属提供商的最近活跃时间与使用次数。
-pub(crate) fn record_model_used(account_id: Option<&str>, model_id: &str) {
+pub fn record_model_used(account_id: Option<&str>, model_id: &str) {
     let clean_model = model_id.trim();
     if clean_model.is_empty() {
         return;
@@ -280,7 +294,7 @@ pub(crate) fn rename_model(old_id: &str, new_id: &str, account_id: Option<&str>)
 }
 
 /// 提供商重命名时迁移活跃与创建时间记录。
-pub(crate) fn rename_account(old_id: &str, new_id: &str) {
+pub fn rename_account(old_id: &str, new_id: &str) {
     with_store(|store| {
         if let Some(entry) = store.state.accounts.remove(old_id) {
             store.state.accounts.insert(new_id.to_string(), entry);
@@ -292,7 +306,7 @@ pub(crate) fn rename_account(old_id: &str, new_id: &str) {
 }
 
 /// 模型删除后清理残留记录。
-pub(crate) fn remove_model(model_id: &str) {
+pub fn remove_model(model_id: &str) {
     with_store(|store| {
         store.state.models.remove(model_id);
     });
@@ -312,7 +326,7 @@ pub(crate) fn remove_account(account_id: &str) {
 }
 
 /// 提取单个模型的 `(last_used_at, created_at, use_count)`。
-pub(crate) fn model_activity(
+pub fn model_activity(
     state: &ProviderActivityState,
     model_id: &str,
 ) -> (Option<i64>, Option<i64>, Option<u64>) {
@@ -325,7 +339,7 @@ pub(crate) fn model_activity(
 }
 
 /// 聚合账号及其名下所有模型的 `(last_used_at, created_at, use_count)`。
-pub(crate) fn effective_account_activity(
+pub fn effective_account_activity(
     state: &ProviderActivityState,
     account_id: &str,
     model_ids: &[&str],
@@ -357,7 +371,7 @@ pub(crate) fn effective_account_activity(
 /// 5. 最近添加时间（`created_at`）降序；
 /// 6. 名称字典序稳定兜底。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compare_activity_order(
+pub fn compare_activity_order(
     a_selected: bool,
     a_use_count: Option<u64>,
     a_used: Option<i64>,

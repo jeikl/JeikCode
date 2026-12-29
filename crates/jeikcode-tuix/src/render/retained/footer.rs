@@ -511,6 +511,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     | crate::render::MenuKind::Marketplace
                     | crate::render::MenuKind::PluginInfo
                     | crate::render::MenuKind::ProviderEndpoints
+                    | crate::render::MenuKind::ModelPicker
                     | crate::render::MenuKind::SessionList
                     | crate::render::MenuKind::DirectoryList
             )
@@ -1667,6 +1668,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     | crate::render::MenuKind::Marketplace
                     | crate::render::MenuKind::PluginInfo
                     | crate::render::MenuKind::ProviderEndpoints
+                    | crate::render::MenuKind::ModelPicker
                     | crate::render::MenuKind::SessionList
                     | crate::render::MenuKind::DirectoryList
             ) {
@@ -1858,6 +1860,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     | crate::render::MenuKind::Marketplace
                     | crate::render::MenuKind::PluginInfo
                     | crate::render::MenuKind::ProviderEndpoints
+                    | crate::render::MenuKind::ModelPicker
                     | crate::render::MenuKind::SessionList
                     | crate::render::MenuKind::DirectoryList
             );
@@ -1887,8 +1890,11 @@ impl<W: Write + Send> RetainedRenderer<W> {
                             1
                         }
                     } else if (plugin_like && orig_idx == 2)
-                        || (menu_kind == crate::render::MenuKind::ProviderEndpoints
-                            && orig_idx == 1)
+                        || (matches!(
+                            menu_kind,
+                            crate::render::MenuKind::ProviderEndpoints
+                                | crate::render::MenuKind::ModelPicker
+                        ) && orig_idx == 1)
                     {
                         3
                     } else if menu_kind == crate::render::MenuKind::SessionList
@@ -1912,7 +1918,13 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     }
                 })
                 .sum::<usize>();
-            if has_hint_at_end && menu_kind != crate::render::MenuKind::ProviderEndpoints {
+            if has_hint_at_end
+                && !matches!(
+                    menu_kind,
+                    crate::render::MenuKind::ProviderEndpoints
+                        | crate::render::MenuKind::ModelPicker
+                )
+            {
                 let prev_is_empty =
                     menu_items.len() > 1 && menu_items[menu_items.len() - 2].0.is_empty();
                 if !prev_is_empty {
@@ -2000,6 +2012,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 | crate::render::MenuKind::Marketplace
                 | crate::render::MenuKind::PluginInfo
                 | crate::render::MenuKind::ProviderEndpoints
+                | crate::render::MenuKind::ModelPicker
                 | crate::render::MenuKind::SessionList
                 | crate::render::MenuKind::DirectoryList
         );
@@ -2143,6 +2156,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 | crate::render::MenuKind::Marketplace
                 | crate::render::MenuKind::PluginInfo
                 | crate::render::MenuKind::ProviderEndpoints
+                | crate::render::MenuKind::ModelPicker
                 | crate::render::MenuKind::SessionList
                 | crate::render::MenuKind::DirectoryList
         );
@@ -2163,7 +2177,13 @@ impl<W: Write + Send> RetainedRenderer<W> {
 
             if has_hint_at_end && i == menu_items.len() - 1 {
                 let prev_is_empty = i > 0 && menu_items[i - 1].0.is_empty();
-                if !prev_is_empty && menu_kind != crate::render::MenuKind::ProviderEndpoints {
+                if !prev_is_empty
+                    && !matches!(
+                        menu_kind,
+                        crate::render::MenuKind::ProviderEndpoints
+                            | crate::render::MenuKind::ModelPicker
+                    )
+                {
                     // Prepend a blank line BEFORE the bottom hint row!
                     menu_cells.push(Vec::new());
                 }
@@ -2181,9 +2201,14 @@ impl<W: Write + Send> RetainedRenderer<W> {
                     menu_cells.push(Vec::new());
                 }
             } else if (plugin_like && orig_idx == 2)
-                || (menu_kind == crate::render::MenuKind::ProviderEndpoints && orig_idx == 1)
+                || (matches!(
+                    menu_kind,
+                    crate::render::MenuKind::ProviderEndpoints
+                        | crate::render::MenuKind::ModelPicker
+                ) && orig_idx == 1)
             {
-                let border_style = if selected {
+                let is_model_picker = menu_kind == crate::render::MenuKind::ModelPicker;
+                let border_style = if selected || is_model_picker {
                     self.style_bold(Role::Brand)
                 } else {
                     self.style_for(Role::Muted)
@@ -2232,17 +2257,30 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 // cursor caret and drop the placeholder, so the user can see
                 // that typing edits THIS field.
                 let box_focused = menu_kind == crate::render::MenuKind::DirectoryList
+                    || is_model_picker
                     || (selected && menu_kind == crate::render::MenuKind::SessionList)
                     || (selected
                         && menu_kind == crate::render::MenuKind::ProviderEndpoints
                         && orig_idx == 1);
-                if name.is_empty() && !box_focused {
+                if name.is_empty() && (!box_focused || is_model_picker) {
                     let muted = self.style_for(Role::Muted);
+                    if is_model_picker {
+                        content_row.push(Cell {
+                            ch: '▏',
+                            style: self.session_highlight_style(),
+                            width: 1,
+                        });
+                    }
                     // Locale-aware, menu-neutral: `Plugin` is shared by the plugin
                     // manager AND the provider panel, so the placeholder must not
                     // say "plugins". Both are type-to-filter boxes.
                     let zh = matches!(crate::i18n::current_locale(), crate::i18n::Locale::ZhCn);
-                    let placeholder = if crate::i18n::current_locale() == crate::i18n::Locale::Vi {
+                    let placeholder_owned;
+                    let placeholder = if is_model_picker {
+                        placeholder_owned =
+                            crate::i18n::t(crate::i18n::Msg::ModelPickerSearchPlaceholder);
+                        placeholder_owned.as_ref()
+                    } else if crate::i18n::current_locale() == crate::i18n::Locale::Vi {
                         match menu_kind {
                             crate::render::MenuKind::SessionList => "Tìm phiên…",
                             crate::render::MenuKind::DirectoryList => {
@@ -2594,7 +2632,8 @@ impl<W: Write + Send> RetainedRenderer<W> {
         let is_search_box_focused = self.menu.as_ref().is_some_and(|m| {
             m.selected < m.items.len()
                 && (menu_kind.search_item_index() == Some(m.selected)
-                    || (menu_kind == crate::render::MenuKind::DirectoryList && m.items.len() >= 3))
+                    || (menu_kind == crate::render::MenuKind::DirectoryList && m.items.len() >= 3)
+                    || (menu_kind == crate::render::MenuKind::ModelPicker && m.items.len() >= 2))
         });
         if is_add_url {
             let input_row_idx = menu_cells
@@ -2614,7 +2653,10 @@ impl<W: Write + Send> RetainedRenderer<W> {
             let cursor_abs_col = (4 + prefix_w + 1) as u16;
             self.screen.set_cursor(cursor_abs_row, cursor_abs_col);
         } else if is_search_box_focused {
-            let compact_search = menu_kind == crate::render::MenuKind::ProviderEndpoints;
+            let compact_search = matches!(
+                menu_kind,
+                crate::render::MenuKind::ProviderEndpoints | crate::render::MenuKind::ModelPicker
+            );
             let cursor_abs_row = (menu_top + if compact_search { 2 } else { 3 } + 1) as u16;
             let query = self
                 .menu
@@ -2837,6 +2879,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 | crate::render::MenuKind::Marketplace
                 | crate::render::MenuKind::PluginInfo
                 | crate::render::MenuKind::ProviderEndpoints
+                | crate::render::MenuKind::ModelPicker
                 | crate::render::MenuKind::SessionList
                 | crate::render::MenuKind::DirectoryList
         );

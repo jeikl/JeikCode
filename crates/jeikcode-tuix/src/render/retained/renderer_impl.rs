@@ -2115,12 +2115,16 @@ impl<W: Write + Send> Renderer for RetainedRenderer<W> {
         // re-render from source. The replay also re-promotes the proper
         // overflow into scrollback at the new width via its append-only
         // LFs, completing the `\x1b[3J` rebuild above.
+        // 缩放时临时摘下弹窗/菜单，按空闲底部高度重排正文与 scrollback；
+        // 否则弹窗打开期间缩放会把欢迎页/正文提前顶出视口，关闭弹窗后顶部多出一大块空白。
+        let saved_menu = self.menu.take();
         self.reflow_body_to_current_width();
         if let Some(max_rows) = self.history_replay_max_rows {
             self.replay_bounded_scrollback(max_rows);
         } else if self.caps.legacy_conhost {
             self.replay_legacy_conhost_scrollback();
         }
+        self.menu = saved_menu;
 
         // ── Restore saved state so subsequent streaming events continue
         // correctly after the reflow ──

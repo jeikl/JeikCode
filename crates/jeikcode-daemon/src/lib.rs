@@ -57,6 +57,13 @@ pub mod logging;
 pub mod native_live;
 pub mod protocol;
 mod provider_activity;
+pub use provider_activity::{
+    compare_activity_order, effective_account_activity, model_activity, record_model_used,
+    refresh_snapshot as refresh_provider_activity_snapshot,
+    remove_model as remove_provider_activity_model,
+    rename_account as rename_provider_activity_account, snapshot as provider_activity_snapshot,
+    ActivityRecord, ProviderActivityState,
+};
 pub mod remote_tls;
 mod runtime_host;
 mod session_search;

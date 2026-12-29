@@ -14021,7 +14021,7 @@ fn welcome_wide_uses_multi_tip_columns_with_curated_recommendations() {
     let joined = rows.join("\n");
     for cmd in [
         "/provider",
-        "/modelsadd",
+        "/models",
         "/tokens",
         "/webui",
         "/new",
@@ -14051,15 +14051,15 @@ fn welcome_wide_uses_multi_tip_columns_with_curated_recommendations() {
     );
     let models_row = rows
         .iter()
-        .find(|row| row.contains("/modelsadd"))
-        .expect("modelsadd tip row");
+        .find(|row| row.contains("/models"))
+        .expect("models tip row");
     assert!(
         models_row.contains("/sessions"),
-        "second tip column should share the /modelsadd row: {models_row:?}"
+        "second tip column should share the /models row: {models_row:?}"
     );
     assert!(
         models_row.contains("Ctrl+PgUp/PgDn"),
-        "third tip column second row should share the /modelsadd row: {models_row:?}"
+        "third tip column second row should share the /models row: {models_row:?}"
     );
     let tokens_row = rows
         .iter()

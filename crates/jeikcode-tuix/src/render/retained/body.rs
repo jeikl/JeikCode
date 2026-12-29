@@ -198,6 +198,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 | crate::render::MenuKind::Marketplace
                 | crate::render::MenuKind::PluginInfo
                 | crate::render::MenuKind::ProviderEndpoints
+                | crate::render::MenuKind::ModelPicker
                 | crate::render::MenuKind::SessionList
                 | crate::render::MenuKind::DirectoryList
         );
@@ -367,8 +368,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
         if (self.replaying && (self.caps.legacy_conhost || self.history_replay_max_rows.is_some()))
             || self.initial_history_replay_active
             || self.modal_overlay.is_some()
+            || self.menu.is_some()
         {
-            if self.modal_overlay.is_some() {
+            if self.modal_overlay.is_some() || self.menu.is_some() {
                 self.body_screen_synced = false;
                 self.dirty = true;
             }

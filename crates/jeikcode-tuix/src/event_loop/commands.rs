@@ -1974,10 +1974,17 @@ fn execute_slash_command_impl(
         "session" if arg.trim().is_empty() => {
             reset_to_new_session(ctx, state, renderer);
         }
-        "model" | "models" => {
+        "model" => {
             if arg == "add" || arg == "new" {
+                let (preferred_account, preferred_endpoint) =
+                    active_model_provider_and_endpoint(ctx);
                 let mut panel = crate::modals::ProviderPanel::open();
-                panel.open_add_model(&ctx.config, ctx.wake_tx.clone());
+                panel.open_add_model(
+                    &ctx.config,
+                    preferred_account.as_deref(),
+                    preferred_endpoint.as_deref(),
+                    ctx.wake_tx.clone(),
+                );
                 *active_modal = Some(Box::new(panel));
             } else if !crate::modals::model_picker::has_selectable_models(&ctx.config) {
                 renderer.render(UiLine::CommandOutput(t(Msg::CmdNoProviders).into_owned()));
@@ -2045,10 +2052,8 @@ fn execute_slash_command_impl(
         "provider" => {
             *active_modal = Some(Box::new(crate::modals::ProviderPanel::open()));
         }
-        "modelsadd" | "modeladd" | "model-add" | "models-add" => {
-            let mut panel = crate::modals::ProviderPanel::open();
-            panel.open_add_model(&ctx.config, ctx.wake_tx.clone());
-            *active_modal = Some(Box::new(panel));
+        "models" => {
+            *active_modal = Some(Box::new(ModelPicker::open_manager(&ctx.config)));
         }
         "proxy" => {
             *active_modal = Some(Box::new(ProxyPicker::open(&ctx.config)));
@@ -5871,6 +5876,30 @@ pub(crate) enum McpSub {
 
 /// Parse the argument string following `/mcp` into a known subcommand.
 /// Returns `None` for unrecognised inputs (which fall through to status display).
+/// 解析当前会话生效模型对应的 `(account_id, endpoint_id)`，供添加模型时预选。
+pub(crate) fn active_model_provider_and_endpoint(
+    ctx: &LoopCtx,
+) -> (Option<String>, Option<String>) {
+    let selection = ctx
+        .pending_first_turn_default_model
+        .clone()
+        .or_else(|| ctx.config.effective_model_selection());
+    let Some(sel) = selection else {
+        return (None, None);
+    };
+    let account = ctx
+        .config
+        .resolve_model(Some(&sel))
+        .ok()
+        .map(|resolved| resolved.account_id);
+    let endpoint = ctx
+        .config
+        .logical_models()
+        .get(&sel)
+        .and_then(|model| model.endpoint.clone());
+    (account, endpoint)
+}
+
 pub(crate) fn parse_mcp_subcommand(sub: &str) -> Option<McpSub> {
     let s = sub.trim();
     if s.eq_ignore_ascii_case("reload") {
