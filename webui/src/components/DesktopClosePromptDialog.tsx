@@ -157,7 +157,7 @@ export function DesktopClosePromptDialog() {
               background: migrationBusy
                 ? 'rgba(245, 158, 11, 0.16)'
                 : 'linear-gradient(135deg, rgba(59, 130, 246, 0.2), rgba(16, 185, 129, 0.2))',
-              color: migrationBusy ? '#f59e0b' : 'inherit',
+              color: migrationBusy ? 'var(--app-warning-accent)' : 'inherit',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -195,7 +195,7 @@ export function DesktopClosePromptDialog() {
             style={{
               flex: 1,
               padding: '9px 12px',
-              ...(migrationBusy ? { color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.35)' } : {}),
+              ...(migrationBusy ? { color: 'var(--app-error-foreground)', borderColor: 'rgba(239, 68, 68, 0.35)' } : {}),
             }}
           >
             {migrationBusy ? t('storage.quitWarnConfirm') : t('desktop.actionQuit') || '退出程序'}

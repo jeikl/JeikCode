@@ -1104,7 +1104,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                 style={{
                   fontSize: '11px',
                   fontWeight: 600,
-                  color: '#fbbf24',
+                  color: 'var(--app-warning-accent)',
                   background: 'rgba(245, 158, 11, 0.15)',
                   border: '1px solid rgba(245, 158, 11, 0.35)',
                   borderRadius: '4px',
@@ -1131,7 +1131,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                 margin: '6px 0 12px 0',
                 fontSize: '12px',
                 lineHeight: '1.5',
-                color: '#fbbf24',
+                color: 'var(--app-warning-accent)',
                 wordBreak: 'break-word',
               }}
             >
@@ -1145,7 +1145,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                   {/* GitHub 仓库全名 */}
                   <div class="git-form-item">
                     <label class="git-form-label">
-                      {t(activeChannelMeta.repoLabelKey as any)} <span style={{ color: '#ef4444' }}>*</span>
+                      {t(activeChannelMeta.repoLabelKey as any)} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                     </label>
                     <input
                       type="text"
@@ -1164,7 +1164,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                   {/* GitHub App ID */}
                   <div class="git-form-item">
                     <label class="git-form-label">
-                      {t('gitWebhook.appIdLabel')} <span style={{ color: '#ef4444' }}>*</span>
+                      {t('gitWebhook.appIdLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                     </label>
                     <input
                       type="text"
@@ -1183,7 +1183,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                 {/* GitHub App 私钥文件 (.pem) */}
                 <div class="git-form-item">
                   <label class="git-form-label">
-                    {t('gitWebhook.privateKeyLabel')} <span style={{ color: '#ef4444' }}>*</span>
+                    {t('gitWebhook.privateKeyLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                   </label>
                   <input
                     type="file"
@@ -1251,7 +1251,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                 {/* 动态 Label、Placeholder 与 Hint */}
                 <div class="git-form-item">
                   <label class="git-form-label">
-                    {t(activeChannelMeta.repoLabelKey as any)} <span style={{ color: '#ef4444' }}>*</span>
+                    {t(activeChannelMeta.repoLabelKey as any)} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                   </label>
                   <input
                     type="text"
@@ -1270,7 +1270,7 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
                 {/* 动态 Token Name、Placeholder 与 Hint */}
                 <div class="git-form-item">
                   <label class="git-form-label">
-                    {t(activeChannelMeta.tokenNameKey as any)} <span style={{ color: '#ef4444' }}>*</span>
+                    {t(activeChannelMeta.tokenNameKey as any)} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                   </label>
                   <div class="git-input-with-actions">
                     <input
