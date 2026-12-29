@@ -21,6 +21,30 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0-beta.2 (2026-12-29)
+
+- **[Tool Results & Compatible APIs] Accurate Metadata for Blocked and Unstarted Calls**:
+  - Preserved the original tool name and arguments when a tool call is blocked or rejected before execution across WebUI, TUI, CLI (verbose and ACP), and OpenAI Chat, OpenAI Responses, and Anthropic Messages endpoints instead of falling back to a generic `tool` placeholder.
+  - Fixed Anthropic Messages streaming silently dropping single blocked tool-result errors when no tool-use block had opened yet, and kept non-streaming call traces aligned.
+
+- **[Session Resume, History & Read-Only Labels] Cleaner Recovery and Accurate Status Badges**:
+  - Prevented stale interrupted user prompts from automatically replaying and duplicating when opening or sending a new message to an existing session via WebUI, live attach, compatible APIs, or session switching.
+  - Preserved original message IDs during legitimate resume replays and context-bearing submissions so recovered prompts never duplicate or orphan earlier messages.
+  - Kept turn numbering monotonic after deleting, editing, or truncating messages so later turns no longer wrap around and collide with the display log.
+  - Distinguished non-compacted display-only read-only rows from genuine pre-compaction history across all 11 WebUI locales (`Display only · read-only` instead of falsely showing `Pre-compaction history read-only`).
+
+---
+
+- **[工具结果与兼容 API] 拦截与未启动调用保留真实元数据**：
+  - 工具在执行前被拦截、拒绝或直接返回错误时，在 WebUI、TUI、CLI（含 verbose 与 ACP）以及 OpenAI Chat、OpenAI Responses、Anthropic Messages 三个兼容端点统一保留真实工具名与参数，不再回退为占位的 `tool` 标签。
+  - 修复 Anthropic Messages 流式响应在单次拦截且未打开工具块时静默丢弃报错结果的问题，并同步补齐非流式调用追踪。
+
+- **[会话恢复、历史与只读标识] 消除重复重放并修正只读提示**：
+  - 通过 WebUI、实时附着、兼容 API 或切换会话接入已有会话并发送新消息时，不再自动重放此前中断的旧提问，避免与新回合冲突或产生重复消息。
+  - 正常恢复重放与带上下文提交均保留原始消息 ID，防止恢复时生成重复记录并将原消息变成孤儿行。
+  - 删除、编辑或截断消息后保持回合编号单调递增，避免后续回合号回绕并与展示账本错位撞车。
+  - 在全部 11 种 WebUI 语言中区分未压缩的「仅展示 只读」行与真实的「压缩前历史 只读」，避免从未压缩的会话误报为压缩历史。
+
 ## v7.8.0-beta.1 (2026-12-29)
 
 - **[TUI Providers & Models] Multi-Endpoint Provider Management & Unified `/models`**:
