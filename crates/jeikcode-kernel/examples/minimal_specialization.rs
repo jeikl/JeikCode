@@ -72,7 +72,7 @@ async fn main() {
         match ev {
             AgentEvent::TextDelta(t) => print!("{t}"),
             AgentEvent::ToolStarted { call } => println!("[tool→ {}]", call.name),
-            AgentEvent::ToolResult { result } => println!("[result: {}]", result.content),
+            AgentEvent::ToolResult { result, .. } => println!("[result: {}]", result.content),
             AgentEvent::Request { id, kind, payload } => {
                 println!("[{kind} for {}]", payload["tool"]);
                 commands
