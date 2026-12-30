@@ -75,7 +75,11 @@ jeikcode mcp logout github
 ### 1.4 Common Fields
 
 - `description`: Optional. Summarize the MCP server's overall purpose in one short, concise sentence so the agent can understand and configure it correctly; describe only its purpose, not internal implementation details. When omitted, only the server name is shown, followed by all discovered tool names.
-- `scope`: Process sharing scope. `"global"` shares across all projects (default in `~/.jeikcode/mcp.json`); `"project"` shares within a project (default in `<workspace>/.mcp.json` / `<workspace>/.jeikcode/mcp.json`); `"session"` spawns one process per session with `JEIKCODE_SESSION_ID` injected. All scopes cache metadata via short-lived probes, connect lazily on first tool call, and share idle cleanup controlled by `[mcp.session] idle_ttl_secs`.
+- `scope`: Process sharing boundary. The default when omitted depends on which config file declares the server:
+  - `"global"`: Shares one process across all projects; default in `~/.jeikcode/mcp.json`. Best for stateless, workspace-independent tools (such as search, docs lookup, or general analysis utilities). If a server in `~/.jeikcode/mcp.json` depends on the workspace working directory, relative paths, or repository-specific environment variables, set `"scope": "project"` explicitly.
+  - `"project"`: Isolated per workspace and shared across sessions within that project; default in `<workspace>/.jeikcode/mcp.json` or `<workspace>/.mcp.json`. Best for tools bound to a repository path or workspace context.
+  - `"session"`: Spawns one isolated process per session with `JEIKCODE_SESSION_ID` injected; must be set explicitly. Best for stateful tools (such as browser automation) whose state must not leak across sessions.
+  - Note: All scopes support idle reclamation controlled by `[mcp.session] idle_ttl_secs` in `config.toml` (default `600` seconds; `0` disables it) and start on demand on the first tool call. If upgrading from earlier versions (where omitting `scope` in `~/.jeikcode/mcp.json` defaulted to `"project"`), review any workspace-dependent servers there and set `"scope": "project"` explicitly.
 - `maxConcurrentCalls`: Concurrency cap per server, range `1 ~ 64`, default `8`; set `1` for stateful or single-threaded servers.
 - `disabled`: Set `true` to disable a server without deleting it.
 
