@@ -280,7 +280,7 @@ test('staged publish supports primary-first creation and secondary manifest merg
     fs.mkdirSync(primaryDist);
     fs.mkdirSync(secondaryDist);
 
-    const primaryTargets = ['darwin-arm64', 'linux-arm64', 'linux-x64', 'windows-x64'];
+    const primaryTargets = ['linux-arm64', 'linux-x64', 'windows-x64'];
     for (const target of primaryTargets) {
       fs.writeFileSync(path.join(primaryDist, assetName(tag, target)), target);
     }
@@ -308,7 +308,7 @@ test('staged publish supports primary-first creation and secondary manifest merg
     const mergedPath = path.join(secondaryDist, 'latest.json');
     const merged = JSON.parse(fs.readFileSync(mergedPath, 'utf8'));
     assert.equal(merged.released_at, '2026-12-30');
-    assert.equal(Object.keys(merged.binaries).length, 5);
+    assert.equal(Object.keys(merged.binaries).length, 4);
     assert.equal(merged.binaries['windows-x64'].size, Buffer.byteLength('windows-x64'));
     assert.equal(merged.binaries['windows-arm64'].size, Buffer.byteLength('windows-arm64'));
   } finally {

@@ -545,6 +545,28 @@ function githubMatrices() {
   matrices.desktop = { include: DESKTOP_BUILDS };
   matrices.primary_targets = primaryTargets.join(',');
   matrices.secondary_targets = secondaryTargets.join(',');
+  for (const entry of CLI) {
+    if ((entry.tier || 'primary') === 'secondary') {
+      const key = entry.id.replace(/-/g, '_');
+      const desktop = desktopByCli.get(entry.id);
+      matrices[key] = {
+        include: [
+          {
+            target: entry.triple,
+            arch: entry.arch,
+            runner: entry.runner,
+            cli_id: entry.id,
+            ext: entry.ext,
+            tier: 'secondary',
+            desktop_key: desktop ? desktop.key : '',
+            desktop_bundles: desktop ? desktop.bundles : '',
+            desktop_rust_target: desktop ? desktop.rust_target : '',
+            desktop_mac_arch: desktop ? desktop.mac_arch : '',
+          },
+        ],
+      };
+    }
+  }
   return matrices;
 }
 

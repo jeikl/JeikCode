@@ -22,7 +22,7 @@
   "cli": [
     {
       "id": "darwin-arm64",
-      "tier": "primary",
+      "tier": "secondary",
       "buildFamily": "macos",
       "os": "darwin",
       "arch": "arm64",

@@ -71,13 +71,16 @@ test('githubMatrices attach runner and desktop bundle fields for runner reuse', 
   assert.equal(macX64.desktop_rust_target, 'x86_64-apple-darwin');
   assert.equal(macX64.desktop_mac_arch, 'x64');
 
-  assert.equal(matrices.primary_targets, 'darwin-arm64,linux-arm64,linux-x64,windows-x64');
-  assert.equal(matrices.secondary_targets, 'darwin-x64,windows-arm64');
+  assert.equal(matrices.primary_targets, 'linux-arm64,linux-x64,windows-x64');
+  assert.equal(matrices.secondary_targets, 'darwin-arm64,darwin-x64,windows-arm64');
   assert.equal(matrices.windows_primary.include.length, 1);
   assert.equal(matrices.windows_secondary.include.length, 1);
   assert.equal(matrices.linux_primary.include.length, 2);
-  assert.equal(matrices.macos_primary.include.length, 1);
-  assert.equal(matrices.macos_secondary.include.length, 1);
+  assert.equal(matrices.macos_primary, undefined);
+  assert.equal(matrices.macos_secondary.include.length, 2);
+  assert.equal(matrices.darwin_arm64.include.length, 1);
+  assert.equal(matrices.darwin_x64.include.length, 1);
+  assert.equal(matrices.windows_arm64.include.length, 1);
 });
 
 test('installer rejects 32-bit and MIPS with explicit messages', { skip: process.platform === 'win32' }, () => {

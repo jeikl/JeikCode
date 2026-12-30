@@ -52,8 +52,10 @@ jobs:
       windows_primary: ${{ steps.matrix.outputs.windows_primary }}
       windows_secondary: ${{ steps.matrix.outputs.windows_secondary }}
       linux_primary: ${{ steps.matrix.outputs.linux_primary }}
-      macos_primary: ${{ steps.matrix.outputs.macos_primary }}
       macos_secondary: ${{ steps.matrix.outputs.macos_secondary }}
+      darwin_arm64: ${{ steps.matrix.outputs.darwin_arm64 }}
+      darwin_x64: ${{ steps.matrix.outputs.darwin_x64 }}
+      windows_arm64: ${{ steps.matrix.outputs.windows_arm64 }}
       primary_targets: ${{ steps.matrix.outputs.primary_targets }}
       secondary_targets: ${{ steps.matrix.outputs.secondary_targets }}
     steps:
@@ -104,7 +106,7 @@ jobs:
           path: webui/dist/
           if-no-files-found: error
 
-  # --- Stage 1（主力先发）：Windows x64（含 NSIS）、Linux x64/ARM64（含 deb/AppImage）、macOS ARM64（含 dmg/app） ---
+  # --- Stage 1（主力先发）：Windows x64（含 NSIS）、Linux x64/ARM64（含 deb/AppImage） ---
   build-windows:
     needs: [plan, build-webui]
     if: always() && needs.build-webui.result == 'success' && needs.plan.result == 'success'
@@ -336,8 +338,8 @@ jobs:
           path: desktop-release-files/*
           if-no-files-found: warn
 
-  # --- macOS 主力构建：Apple Silicon (macos-latest，复用同台 runner 顺带打 dmg/app) ---
-  build-macos:
+  # --- Stage 2（独立补发）：macOS Apple Silicon CLI + dmg/app，不阻塞 Win/Linux 主发版 ---
+  build-macos-arm64:
     needs: [plan, build-webui]
     if: always() && needs.build-webui.result == 'success' && needs.plan.result == 'success'
     runs-on: ${{ matrix.runner }}
@@ -347,7 +349,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.macos_primary) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.darwin_arm64) }}
 
     steps:
       - name: Checkout
@@ -447,11 +449,11 @@ jobs:
           path: desktop-release-files/*
           if-no-files-found: warn
 
-  # 第一阶段发布：主力 4 个 CLI + 对应 3 个桌面安装包齐了立即创建 Release，不被次要平台阻塞。
+  # 第一阶段发布：Win x64 + Linux x64/ARM64（含 Win/Linux 桌面包）齐了立即创建 Release，不被 macOS 或 Win ARM64 阻塞。
   # 清单只随 Release 资产上传与合并更新，不回写 git 分支。
   publish:
     name: Publish release (primary)
-    needs: [plan, build-windows, build-linux, build-macos]
+    needs: [plan, build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -492,12 +494,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: cli-linux-arm64
-          path: dist
-
-      - name: Download macOS arm64 CLI artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: cli-macos-arm64
           path: dist
 
       # 发布门禁：验证“发布出去的那个二进制”能启动并响应 /health。
@@ -580,13 +576,6 @@ jobs:
           name: desktop-assets-linux-x64
           path: desktop-dist
 
-      - name: Download primary macOS arm64 desktop artifact
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: desktop-assets-macos-arm64
-          path: desktop-dist
-
       - name: Build and upload primary desktop installers & manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -609,7 +598,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.windows_secondary) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.windows_arm64) }}
 
     steps:
       - name: Checkout
@@ -723,7 +712,61 @@ jobs:
           node scripts/publish-release.js --tag "$TAG_NAME" --dist dist --root . --require-targets windows-arm64 --merge-manifest existing-manifest/latest.json
           gh release upload "$TAG_NAME" dist/jeikcode-* dist/latest.json --clobber
 
-  # --- Stage 2（次要独立补发）：macOS x86_64 CLI + Intel 桌面包，完成后追加进同一个 Release 并合并清单 ---
+  publish-macos-arm64:
+    name: Publish secondary (darwin-arm64)
+    needs: [publish, build-macos-arm64]
+    if: always() && needs.publish.result == 'success' && needs.build-macos-arm64.result == 'success' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-assets-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Download macOS arm64 CLI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-macos-arm64
+          path: dist
+
+      - name: Download macOS arm64 desktop artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-assets-macos-arm64
+          path: desktop-dist
+
+      - name: Merge manifests and append macOS arm64 assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p existing-manifest
+          gh release download "$TAG_NAME" --pattern "latest.json" --dir existing-manifest --clobber
+          node scripts/publish-release.js --tag "$TAG_NAME" --dist dist --root . --require-targets darwin-arm64 --merge-manifest existing-manifest/latest.json
+          gh release upload "$TAG_NAME" dist/jeikcode-* dist/latest.json --clobber
+          if find desktop-dist -maxdepth 1 -type f 2>/dev/null | grep -q .; then
+            gh release download "$TAG_NAME" --pattern "desktop-updater.json" --dir existing-manifest --clobber || true
+            if [ -f existing-manifest/desktop-updater.json ]; then
+              node scripts/publish-desktop-manifest.js --tag "$TAG_NAME" --dist desktop-dist --repo "$REPO" --merge-manifest existing-manifest/desktop-updater.json
+            else
+              node scripts/publish-desktop-manifest.js --tag "$TAG_NAME" --dist desktop-dist --repo "$REPO"
+            fi
+            cat desktop-dist/desktop-updater.json
+            gh release upload "$TAG_NAME" desktop-dist/* --clobber
+          fi
+
+  # --- Stage 2（独立补发）：macOS x86_64 CLI + Intel 桌面包，完成后追加进同一个 Release 并合并清单 ---
   build-macos-secondary:
     needs: [plan, build-webui]
     if: always() && needs.build-webui.result == 'success' && needs.plan.result == 'success'
@@ -733,7 +776,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.macos_secondary) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.darwin_x64) }}
 
     steps:
       - name: Checkout
