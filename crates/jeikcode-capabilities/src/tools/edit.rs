@@ -575,16 +575,25 @@ fn format_edit_index_list(indices: &[usize]) -> String {
     format!("edits[{}]", parts.join(", "))
 }
 
-/// Locate all 0-based half-open line spans `[start, end)` touched by `hunk`.
-/// Uses literal substring search first (handles inline `replace_all`), then
-/// falls back to line-trimmed matching when literal search finds nothing.
-fn locate_all_hunk_spans(
+fn compute_line_starts(content: &str) -> Vec<usize> {
+    let mut line_starts = Vec::new();
+    let mut byte_cursor = 0usize;
+    for seg in content.split('\n') {
+        line_starts.push(byte_cursor);
+        byte_cursor += seg.len() + 1;
+    }
+    line_starts
+}
+
+/// Locate all 0-based half-open line spans `[start, end)` for literal substring
+/// occurrences of `needle` in `content`.
+fn find_literal_match_spans(
     content: &str,
-    content_lines: &[&str],
     line_starts: &[usize],
-    hunk: &EditHunk,
+    line_count: usize,
+    needle: &str,
 ) -> Vec<(usize, usize)> {
-    if hunk.old_string.is_empty() || content_lines.is_empty() {
+    if needle.is_empty() || line_count == 0 {
         return Vec::new();
     }
     let byte_to_line = |byte_pos: usize| -> usize {
@@ -593,53 +602,142 @@ fn locate_all_hunk_spans(
             Err(i) => i.saturating_sub(1),
         }
     };
-    let collect_literal = |needle: &str| -> Vec<(usize, usize)> {
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let mut spans = Vec::new();
-        let mut from = 0usize;
-        while let Some(rel) = content[from..].find(needle) {
-            let start_b = from + rel;
-            let end_b = start_b + needle.len();
-            let start_line = byte_to_line(start_b);
-            let last_b = end_b.saturating_sub(1).max(start_b);
-            let end_line = (byte_to_line(last_b) + 1).min(content_lines.len());
-            spans.push((start_line, end_line.max(start_line + 1)));
-            from = start_b + needle.len().max(1);
-        }
-        spans
-    };
-
-    let mut spans = collect_literal(&hunk.old_string);
-    if spans.is_empty() {
-        let file_eol = if content.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let coerced = coerce_eol(&hunk.old_string, file_eol);
-        if coerced != hunk.old_string {
-            spans = collect_literal(&coerced);
-        }
-    }
-    if spans.is_empty() {
-        let old_trimmed: Vec<&str> = hunk.old_string.lines().map(|l| l.trim()).collect();
-        if !old_trimmed.is_empty() && old_trimmed.len() <= content_lines.len() {
-            let content_trimmed: Vec<&str> = content_lines.iter().map(|l| l.trim()).collect();
-            let n = old_trimmed.len();
-            for i in 0..=content_trimmed.len() - n {
-                if content_trimmed[i..i + n] == old_trimmed[..] {
-                    spans.push((i, i + n));
-                }
-            }
-        }
-    }
-    if !hunk.replace_all && hunk.occurrence >= 1 {
-        let idx = hunk.occurrence as usize - 1;
-        return spans.get(idx).copied().into_iter().collect();
+    let mut spans = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = content[from..].find(needle) {
+        let start_b = from + rel;
+        let end_b = start_b + needle.len();
+        let start_line = byte_to_line(start_b).min(line_count - 1);
+        let last_b = end_b.saturating_sub(1).max(start_b);
+        let end_line = (byte_to_line(last_b) + 1).min(line_count);
+        spans.push((start_line, end_line.max(start_line + 1)));
+        from = start_b + needle.len().max(1);
     }
     spans
+}
+
+fn diff_changed_original_line_spans(
+    old_content: &str,
+    new_content: &str,
+    orig_line_count: usize,
+) -> Vec<(usize, usize)> {
+    if orig_line_count == 0 {
+        return Vec::new();
+    }
+    let mut config = similar::TextDiff::configure();
+    config.timeout(Duration::from_millis(200));
+    let diff = config.diff_lines(old_content, new_content);
+    let mut spans = Vec::new();
+    for op in diff.ops() {
+        if op.tag() == similar::DiffTag::Equal {
+            continue;
+        }
+        let old_range = op.old_range();
+        if old_range.start < old_range.end {
+            spans.push((
+                old_range.start.min(orig_line_count - 1),
+                old_range
+                    .end
+                    .min(orig_line_count)
+                    .max(old_range.start.min(orig_line_count - 1) + 1),
+            ));
+        } else {
+            let anchor = old_range.start.min(orig_line_count - 1);
+            spans.push((anchor, anchor + 1));
+        }
+    }
+    spans
+}
+
+/// Probe all 0-based half-open line spans touched by `hunk` strictly in original
+/// `content` coordinates, covering every matcher tier used by `apply_text_hunk`
+/// (exact / EOL-coerced, stripped arrow prefix, line-trimmed fuzzy, token-normalized,
+/// comment-style, block-anchor, trimmed-boundary, and optional history rebase).
+fn probe_hunk_original_spans(
+    path: &std::path::Path,
+    content: &str,
+    orig_norm: &NormalizedFile<'_>,
+    line_starts: &[usize],
+    hunk: &EditHunk,
+    cancel: &tokio_util::sync::CancellationToken,
+    allow_rebase_probe: bool,
+) -> Vec<(usize, usize)> {
+    let line_count = orig_norm.lines.len();
+    if hunk.old_string.is_empty() || line_count == 0 {
+        return Vec::new();
+    }
+    let mut literal = find_literal_match_spans(content, line_starts, line_count, &hunk.old_string);
+    if literal.is_empty() {
+        let file_eol = if orig_norm.has_crlf { "\r\n" } else { "\n" };
+        let coerced = coerce_eol(&hunk.old_string, file_eol);
+        if coerced != hunk.old_string {
+            literal = find_literal_match_spans(content, line_starts, line_count, &coerced);
+        }
+    }
+    if !literal.is_empty() {
+        if !hunk.replace_all && hunk.occurrence >= 1 {
+            let idx = hunk.occurrence as usize - 1;
+            if let Some(&span) = literal.get(idx) {
+                return vec![span];
+            }
+        }
+        return literal;
+    }
+
+    if let Some(clean_old) = strip_line_prefix_hints(&hunk.old_string) {
+        let mut clean_hunk = hunk.clone();
+        clean_hunk.old_string = clean_old;
+        clean_hunk.new_string =
+            strip_line_prefix_hints(&hunk.new_string).unwrap_or_else(|| hunk.new_string.clone());
+        let nested = probe_hunk_original_spans(
+            path,
+            content,
+            orig_norm,
+            line_starts,
+            &clean_hunk,
+            cancel,
+            false,
+        );
+        if !nested.is_empty() {
+            return nested;
+        }
+    }
+
+    let fuzzy = find_fuzzy_spans(orig_norm, &hunk.old_string);
+    if !fuzzy.is_empty() {
+        return fuzzy;
+    }
+    let token = find_token_normalized_spans(orig_norm, &hunk.old_string);
+    if !token.is_empty() {
+        return token;
+    }
+    let comment = find_comment_style_spans(orig_norm, &hunk.old_string);
+    if !comment.is_empty() {
+        return comment;
+    }
+    let anchor = find_block_anchor_spans(orig_norm, &hunk.old_string);
+    if !anchor.is_empty() {
+        return anchor;
+    }
+    let boundary = find_trimmed_boundary_spans(orig_norm, &hunk.old_string, &hunk.new_string);
+    if !boundary.is_empty() {
+        return boundary;
+    }
+
+    if allow_rebase_probe {
+        if let Some(rebased) = crate::tools::edit_history::try_history_rebase_cancel(
+            path,
+            content,
+            &hunk.old_string,
+            &hunk.new_string,
+            hunk.replace_all,
+            Some(cancel),
+        ) {
+            return diff_changed_original_line_spans(content, &rebased.merged_content, line_count);
+        }
+    }
+
+    Vec::new()
 }
 
 fn spans_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -696,20 +794,12 @@ fn apply_hunks_cpu(
     let mut applied_json_indices: Vec<usize> = Vec::new();
     let mut failed_hunks: Vec<FailedHunkReport> = Vec::new();
 
-    let orig_lines: Vec<&str> = content.lines().collect();
-    let mut line_starts: Vec<usize> = Vec::with_capacity(orig_lines.len());
-    let mut byte_cursor = 0usize;
-    for seg in content.split('\n') {
-        line_starts.push(byte_cursor);
-        byte_cursor += seg.len() + 1;
-    }
+    let line_starts = compute_line_starts(&content);
 
     #[derive(Debug, Clone)]
     struct AppliedHunkInfo {
         original_index: usize,
         json_index: usize,
-        old_start_line: usize,
-        old_end_line: usize,
         new_string: String,
     }
     let mut applied_records: Vec<AppliedHunkInfo> = Vec::new();
@@ -742,20 +832,17 @@ fn apply_hunks_cpu(
             h.occurrence,
             workspace_root,
         ) {
-            Ok((next, n, kind, actual_matched)) => {
-                let (s, e) = locate_hunk_lines(&orig_lines, &h.old_string).unwrap_or((0, 0));
+            Ok(matched) => {
                 applied_records.push(AppliedHunkInfo {
                     original_index: orig_idx,
                     json_index: json_idx,
-                    old_start_line: s + 1,
-                    old_end_line: e,
                     new_string: h.new_string.clone(),
                 });
                 applied_json_indices.push(json_idx);
-                test_buf = next;
-                preflight_total += n;
-                preflight_kinds.push(kind);
-                if let Some(actual) = actual_matched {
+                test_buf = matched.updated;
+                preflight_total += matched.replacements;
+                preflight_kinds.push(matched.kind);
+                if let Some(actual) = matched.actual_matched {
                     preflight_healed.push(actual);
                 }
             }
@@ -768,12 +855,9 @@ fn apply_hunks_cpu(
                     h.replace_all,
                     Some(cancel),
                 ) {
-                    let (s, e) = locate_hunk_lines(&orig_lines, &h.old_string).unwrap_or((0, 0));
                     applied_records.push(AppliedHunkInfo {
                         original_index: orig_idx,
                         json_index: json_idx,
-                        old_start_line: s + 1,
-                        old_end_line: e,
                         new_string: h.new_string.clone(),
                     });
                     applied_json_indices.push(json_idx);
@@ -810,41 +894,91 @@ fn apply_hunks_cpu(
         });
     }
 
-    // 级联冲突识别：标记与失败 hunk 行区间重叠的已匹配项，供保守排除与诊断。
+    // Build conservative original-file spans across ALL matcher tiers before
+    // cascade conflict detection and Phase 2 exclusion propagation.
+    let failed_set: std::collections::HashSet<usize> =
+        failed_hunks.iter().map(|f| f.json_index).collect();
+    let orig_norm = NormalizedFile::new(&content);
+    let mut orig_spans: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut unlocated_succeeded: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
+    for h in &raw_hunks {
+        let json_idx = h.original_index.saturating_sub(1);
+        if skipped_json_indices.contains(&json_idx) {
+            continue;
+        }
+        let mut probe = h.clone();
+        if !failed_set.contains(&json_idx) {
+            if let Some(&occ) = working_occurrences.get(&json_idx) {
+                probe.occurrence = occ;
+            }
+        }
+        let mut spans = probe_hunk_original_spans(
+            path,
+            &content,
+            &orig_norm,
+            &line_starts,
+            &probe,
+            cancel,
+            true,
+        );
+        if spans.is_empty() {
+            if failed_set.contains(&json_idx) {
+                if let Some(diag) = locate_mismatch_diagnostic(&orig_norm, &h.old_string) {
+                    spans.push(diag.line_span);
+                }
+            } else {
+                // Never commit a succeeded hunk whose original-file span could not
+                // be verified (it cannot safely participate in overlap checks).
+                unlocated_succeeded.insert(json_idx);
+            }
+        }
+        orig_spans.insert(json_idx, spans);
+    }
+
+    // 级联冲突识别：使用原始文件坐标系下统一探测出的区间，覆盖精确与所有模糊/愈合层。
     let mut cascade_causes: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for failed in failed_hunks.iter_mut() {
         let victim_orig_idx = failed.json_index + 1;
-        if let Some(victim_hunk) = raw_hunks
+        let Some(victim_hunk) = raw_hunks
             .iter()
             .find(|h| h.original_index.saturating_sub(1) == failed.json_index)
-        {
-            if let Some((target_s, target_e)) =
-                locate_hunk_lines(&orig_lines, &victim_hunk.old_string)
-            {
-                let target_start = target_s + 1;
-                let target_end = target_e;
-                if let Some(cause) = applied_records.iter().find(|app| {
-                    let max_start = app.old_start_line.max(target_start);
-                    let min_end = app.old_end_line.min(target_end);
-                    max_start <= min_end && app.old_end_line > 0 && target_end > 0
-                }) {
-                    let inter_start = cause.old_start_line.max(target_start);
-                    let inter_end = cause.old_end_line.min(target_end);
-                    cascade_causes.insert(cause.json_index);
-                    failed.diagnostic = format_cascade_conflict_diagnostic(
-                        cause.original_index,
-                        victim_orig_idx,
-                        (cause.old_start_line, cause.old_end_line),
-                        (target_start, target_end),
-                        (inter_start, inter_end),
-                        &cause.new_string,
-                        &victim_hunk.old_string,
-                        &test_buf,
-                        Some(path),
-                        workspace_root,
-                    );
+        else {
+            continue;
+        };
+        let Some(v_spans) = orig_spans.get(&failed.json_index) else {
+            continue;
+        };
+        if v_spans.is_empty() {
+            continue;
+        }
+        let hit = applied_records.iter().find_map(|app| {
+            let a_spans = orig_spans.get(&app.json_index)?;
+            for &a in a_spans {
+                for &b in v_spans {
+                    if spans_overlap(a, b) {
+                        return Some((app, a, b));
+                    }
                 }
             }
+            None
+        });
+        if let Some((cause, a, b)) = hit {
+            let inter_start = a.0.max(b.0) + 1;
+            let inter_end = a.1.min(b.1);
+            cascade_causes.insert(cause.json_index);
+            failed.diagnostic = format_cascade_conflict_diagnostic(
+                cause.original_index,
+                victim_orig_idx,
+                (a.0 + 1, a.1),
+                (b.0 + 1, b.1),
+                (inter_start, inter_end),
+                &cause.new_string,
+                &victim_hunk.old_string,
+                &test_buf,
+                Some(path),
+                workspace_root,
+            );
         }
     }
 
@@ -873,34 +1007,11 @@ fn apply_hunks_cpu(
         return Err(report);
     }
 
-    // Phase 2: build conservative conflict spans on the original file, propagate
-    // exclusions to a fixed point, then cleanly replay the surviving subset.
-    let failed_set: std::collections::HashSet<usize> =
-        failed_hunks.iter().map(|f| f.json_index).collect();
-    let orig_norm = NormalizedFile::new(&content);
-    let mut orig_spans: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-    for h in &raw_hunks {
-        let json_idx = h.original_index.saturating_sub(1);
-        if skipped_json_indices.contains(&json_idx) {
-            continue;
-        }
-        let mut probe = h.clone();
-        if !failed_set.contains(&json_idx) {
-            if let Some(&occ) = working_occurrences.get(&json_idx) {
-                probe.occurrence = occ;
-            }
-        }
-        let mut spans = locate_all_hunk_spans(&content, &orig_lines, &line_starts, &probe);
-        if spans.is_empty() {
-            if let Some(diag) = locate_mismatch_diagnostic(&orig_norm, &h.old_string) {
-                spans.push(diag.line_span);
-            }
-        }
-        orig_spans.insert(json_idx, spans);
-    }
-
+    // Phase 2: propagate exclusions to a fixed point, then cleanly replay only
+    // the surviving subset from the original file content.
     let mut blocked: std::collections::HashSet<usize> = failed_set.clone();
     blocked.extend(cascade_causes.iter().copied());
+    blocked.extend(unlocated_succeeded.iter().copied());
     loop {
         let mut added = false;
         let blocked_snapshot: Vec<usize> = blocked.iter().copied().collect();
@@ -970,12 +1081,12 @@ fn apply_hunks_cpu(
                 h.occurrence,
                 workspace_root,
             ) {
-                Ok((next, n, kind, actual_matched)) => {
-                    clean_buf = next;
-                    clean_total += n;
-                    clean_kinds.push(kind);
+                Ok(matched) => {
+                    clean_buf = matched.updated;
+                    clean_total += matched.replacements;
+                    clean_kinds.push(matched.kind);
                     clean_applied_indices.push(json_idx);
-                    if let Some(actual) = actual_matched {
+                    if let Some(actual) = matched.actual_matched {
                         clean_healed.push(actual);
                     }
                 }
@@ -1185,6 +1296,15 @@ fn parse_edits_string(s: &str) -> Result<Vec<EditHunk>, String> {
     }
 }
 
+struct HunkMatchOutput {
+    updated: String,
+    replacements: usize,
+    kind: &'static str,
+    actual_matched: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    matched_spans: Vec<(usize, usize)>,
+}
+
 fn apply_hunk(
     path: Option<&std::path::Path>,
     content: &str,
@@ -1193,7 +1313,7 @@ fn apply_hunk(
     replace_all: bool,
     occurrence: u32,
     workspace_root: &std::path::Path,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
+) -> Result<HunkMatchOutput, String> {
     // User-facing path: heal, then diagnose at most once on the current file.
     apply_hunk_with(
         path,
@@ -1226,6 +1346,7 @@ pub(crate) fn apply_hunk_direct(
         false,
         std::path::Path::new(""),
     )
+    .map(|m| (m.updated, m.replacements, m.kind, m.actual_matched))
 }
 
 fn apply_hunk_with(
@@ -1237,7 +1358,7 @@ fn apply_hunk_with(
     occurrence: u32,
     diagnose: bool,
     workspace_root: &std::path::Path,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
+) -> Result<HunkMatchOutput, String> {
     if !old_string.is_empty() {
         return apply_text_hunk(
             path,
@@ -1597,7 +1718,7 @@ fn apply_text_hunk(
     occurrence: u32,
     diagnose: bool,
     workspace_root: &std::path::Path,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
+) -> Result<HunkMatchOutput, String> {
     if old_string == new_string {
         return Err("old_string and new_string are identical — nothing to change.".into());
     }
@@ -1632,62 +1753,83 @@ fn apply_text_hunk(
                 false,
                 workspace_root,
             ) {
-                let actual = res.3.unwrap_or(clean_old);
-                return Ok((res.0, res.1, "stripped-arrow prefix match", Some(actual)));
+                let actual = res.actual_matched.unwrap_or(clean_old);
+                return Ok(HunkMatchOutput {
+                    updated: res.updated,
+                    replacements: res.replacements,
+                    kind: "stripped-arrow prefix match",
+                    actual_matched: Some(actual),
+                    matched_spans: res.matched_spans,
+                });
             }
         }
         // One normalized view shared by every healer. Building this per matcher
         // used to re-tokenize the whole file 5× on every miss (and × history depth
         // on rebase probing).
         let file = NormalizedFile::new(content);
-        if let Some((fuzzy_result, fuzzy_count, actual)) =
+        if let Some((fuzzy_result, fuzzy_count, actual, matched_spans)) =
             try_fuzzy_replace(&file, old_string, new_string, replace_all)
         {
             if fuzzy_result != content {
-                return Ok((
-                    fuzzy_result,
-                    fuzzy_count,
-                    "line-trimmed whitespace match",
-                    Some(actual),
-                ));
+                return Ok(HunkMatchOutput {
+                    updated: fuzzy_result,
+                    replacements: fuzzy_count,
+                    kind: "line-trimmed whitespace match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((token_result, token_count, actual)) =
+        if let Some((token_result, token_count, actual, matched_spans)) =
             try_token_normalized_replace(&file, old_string, new_string, replace_all)
         {
             if token_result != content {
-                return Ok((
-                    token_result,
-                    token_count,
-                    "token-normalized match",
-                    Some(actual),
-                ));
+                return Ok(HunkMatchOutput {
+                    updated: token_result,
+                    replacements: token_count,
+                    kind: "token-normalized match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((comment_result, comment_count, actual)) =
+        if let Some((comment_result, comment_count, actual, matched_spans)) =
             try_comment_style_replace(&file, old_string, new_string, replace_all)
         {
             if comment_result != content {
-                return Ok((
-                    comment_result,
-                    comment_count,
-                    "comment-style match",
-                    Some(actual),
-                ));
+                return Ok(HunkMatchOutput {
+                    updated: comment_result,
+                    replacements: comment_count,
+                    kind: "comment-style match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((anchor_result, _, actual)) =
+        if let Some((anchor_result, _, actual, matched_spans)) =
             try_block_anchor_replace(&file, old_string, new_string)
         {
             if anchor_result != content {
-                return Ok((anchor_result, 1, "anchored block match", Some(actual)));
+                return Ok(HunkMatchOutput {
+                    updated: anchor_result,
+                    replacements: 1,
+                    kind: "anchored block match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
-        if let Some((bound_result, _, actual)) =
+        if let Some((bound_result, _, actual, matched_spans)) =
             try_trimmed_boundary_replace(&file, old_string, new_string)
         {
             if bound_result != content {
-                return Ok((bound_result, 1, "trimmed boundary match", Some(actual)));
+                return Ok(HunkMatchOutput {
+                    updated: bound_result,
+                    replacements: 1,
+                    kind: "trimmed boundary match",
+                    actual_matched: Some(actual),
+                    matched_spans,
+                });
             }
         }
         if diagnose {
@@ -1704,12 +1846,8 @@ fn apply_text_hunk(
             );
             return Err(match hint {
                 Some(h) if h.starts_with("Warning: old_string was NOT found in") => h,
-                Some(h) => format!(
-                    "Could not find old_string in {target_display}. It must match exactly, including whitespace and indentation.\n\n{h}"
-                ),
-                None => format!(
-                    "Could not find old_string in {target_display}. It must match exactly, including whitespace and indentation."
-                ),
+                Some(h) => format!("Could not find old_string in {target_display}.\n\n{h}"),
+                None => format!("Could not find old_string in {target_display}."),
             });
         }
         return Err("old_string not found in file.".into());
@@ -1722,8 +1860,22 @@ fn apply_text_hunk(
                     format_match_sites(content, &old_match)
                 ));
             }
+            let line_starts = compute_line_starts(content);
+            let line_count = content.lines().count();
+            let all_spans = find_literal_match_spans(content, &line_starts, line_count, &old_match);
+            let matched_spans = all_spans
+                .get(occurrence as usize - 1)
+                .copied()
+                .into_iter()
+                .collect();
             let updated = replace_nth(content, &old_match, &new_match, occurrence as usize);
-            return Ok((updated, 1, "exact-occurrence", None));
+            return Ok(HunkMatchOutput {
+                updated,
+                replacements: 1,
+                kind: "exact-occurrence",
+                actual_matched: None,
+                matched_spans,
+            });
         }
         return Err(format_match_sites(content, &old_match));
     }
@@ -1732,13 +1884,27 @@ fn apply_text_hunk(
             "old_string and new_string are identical after line-ending normalization.".into(),
         );
     }
+    let line_starts = compute_line_starts(content);
+    let line_count = content.lines().count();
+    let all_spans = find_literal_match_spans(content, &line_starts, line_count, &old_match);
+    let matched_spans = if replace_all {
+        all_spans
+    } else {
+        all_spans.into_iter().take(1).collect()
+    };
     let updated = if replace_all {
         content.replace(&old_match, &new_match)
     } else {
         content.replacen(&old_match, &new_match, 1)
     };
     let replaced = if replace_all { count } else { 1 };
-    Ok((updated, replaced, "exact", None))
+    Ok(HunkMatchOutput {
+        updated,
+        replacements: replaced,
+        kind: "exact",
+        actual_matched: None,
+        matched_spans,
+    })
 }
 
 fn replace_nth(content: &str, old: &str, new: &str, n: usize) -> String {
@@ -1967,7 +2133,7 @@ fn splice_normalized_windows(
     matches: &[(usize, usize)],
     replace_all: bool,
     new_string: &str,
-) -> (String, usize, String) {
+) -> (String, usize, String, Vec<(usize, usize)>) {
     let to_replace = if replace_all { matches } else { &matches[..1] };
     let actual = file.lines[to_replace[0].0..to_replace[0].1].join("\n");
     let new_lines: Vec<&str> = new_string.lines().collect();
@@ -1977,7 +2143,12 @@ fn splice_normalized_windows(
         result_lines.splice(start..end, replacement);
     }
     let count = if replace_all { matches.len() } else { 1 };
-    (join_normalized(file, result_lines), count, actual)
+    (
+        join_normalized(file, result_lines),
+        count,
+        actual,
+        to_replace.to_vec(),
+    )
 }
 
 fn find_exact_windows(hay: &[&str], needle: &[&str]) -> Vec<(usize, usize)> {
@@ -2009,12 +2180,7 @@ fn find_exact_windows(hay: &[&str], needle: &[&str]) -> Vec<(usize, usize)> {
 /// Returns `None` (caller falls back to the normal "not found" error) when: the old
 /// string is empty, its trimmed content totals < 10 chars (too short to match safely),
 /// no window matches, or `!replace_all` but more than one window matches (ambiguous).
-fn try_fuzzy_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Option<(String, usize, String)> {
+fn find_fuzzy_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let old_normalized: Vec<&str> = old_string.lines().map(|l| l.trim()).collect();
     let old_trimmed_core: Vec<&str> = {
         let start = old_normalized
@@ -2033,18 +2199,28 @@ fn try_fuzzy_replace(
         }
     };
     if old_trimmed_core.is_empty() || old_trimmed_core.iter().all(|l| l.is_empty()) {
-        return None;
+        return Vec::new();
     }
 
     let total_non_ws: usize = old_trimmed_core.iter().map(|l| l.len()).sum();
     if total_non_ws < 4 {
-        return None;
+        return Vec::new();
     }
 
     let mut matches = find_exact_windows(&file.trimmed, &old_normalized);
     if matches.is_empty() && old_trimmed_core.len() != old_normalized.len() {
         matches = find_exact_windows(&file.trimmed, &old_trimmed_core);
     }
+    matches
+}
+
+fn try_fuzzy_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_fuzzy_spans(file, old_string);
     if matches.is_empty() {
         return None;
     }
@@ -2074,11 +2250,7 @@ fn try_fuzzy_replace(
 /// a plain "≥ half" rule would degenerate to "anchors only" for n ≤ 4); and the anchored
 /// window must be UNIQUE (no `replace_all` at this tier — guessing which of several to
 /// rewrite is unsafe). Returns `None` on any miss so the caller falls back to not-found.
-fn try_block_anchor_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-) -> Option<(String, usize, String)> {
+fn find_block_anchor_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let raw_old_lines: Vec<&str> = old_string.lines().collect();
     let start_pos = raw_old_lines
         .iter()
@@ -2097,21 +2269,20 @@ fn try_block_anchor_replace(
 
     let n = old_lines.len();
     if n < 3 {
-        return None;
+        return Vec::new();
     }
     let old_tokens: Vec<String> = old_lines.iter().map(|l| clean_token_normalize(l)).collect();
     let first_norm = &old_tokens[0];
     let last_norm = &old_tokens[n - 1];
     if first_norm.chars().count() < 2 || last_norm.chars().count() < 2 {
-        return None;
+        return Vec::new();
     }
     if n > file.tokens.len() {
-        return None;
+        return Vec::new();
     }
 
     // First+last gates. A common pair (`</div>` … `}`) on a 3k-line React file
     // would otherwise score hundreds of 200-line windows with per-line Levenshtein.
-    // Unique-match is required anyway, so a flood of candidates cannot succeed.
     const MAX_ANCHOR_CANDIDATES: usize = 48;
     let mut candidates = Vec::new();
     let last = file.tokens.len() - n;
@@ -2119,12 +2290,12 @@ fn try_block_anchor_replace(
         if file.tokens[i] == *first_norm && file.tokens[i + n - 1] == *last_norm {
             candidates.push(i);
             if candidates.len() > MAX_ANCHOR_CANDIDATES {
-                return None;
+                return Vec::new();
             }
         }
     }
     if candidates.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let threshold = if n <= 4 {
@@ -2132,7 +2303,7 @@ fn try_block_anchor_replace(
     } else {
         (n as f32 * 0.65).ceil() as usize
     };
-    let mut matches: Vec<usize> = Vec::new();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
     for i in candidates {
         let matched = (0..n)
             .filter(|&k| {
@@ -2149,23 +2320,22 @@ fn try_block_anchor_replace(
             })
             .count();
         if matched >= threshold {
-            matches.push(i);
-            if matches.len() > 1 {
-                return None;
-            }
+            matches.push((i, i + n));
         }
     }
+    matches
+}
+
+fn try_block_anchor_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_block_anchor_spans(file, old_string);
     if matches.len() != 1 {
         return None;
     }
-
-    let start = matches[0];
-    Some(splice_normalized_windows(
-        file,
-        &[(start, start + n)],
-        false,
-        new_string,
-    ))
+    Some(splice_normalized_windows(file, &matches, false, new_string))
 }
 
 /// Filter invisible Unicode characters, normalize smart quotes/punctuation, and collapse whitespace.
@@ -2205,31 +2375,24 @@ fn clean_token_normalize(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Token & inline-whitespace normalized fallback: matches line-by-line after collapsing internal spaces,
-/// stripping zero-width characters, and normalizing unicode quotes/punctuation.
-fn try_token_normalized_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Option<(String, usize, String)> {
+fn find_token_normalized_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let old_normalized: Vec<String> = old_string
         .lines()
         .map(clean_token_normalize)
         .filter(|l| !l.is_empty())
         .collect();
     if old_normalized.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let total_chars: usize = old_normalized.iter().map(|l| l.len()).sum();
     if total_chars < 4 {
-        return None;
+        return Vec::new();
     }
 
     let n = old_normalized.len();
     if n > file.tokens.len() {
-        return None;
+        return Vec::new();
     }
 
     let mut matches: Vec<(usize, usize)> = Vec::new();
@@ -2242,7 +2405,18 @@ fn try_token_normalized_replace(
             i += 1;
         }
     }
+    matches
+}
 
+/// Token & inline-whitespace normalized fallback: matches line-by-line after collapsing internal spaces,
+/// stripping zero-width characters, and normalizing unicode quotes/punctuation.
+fn try_token_normalized_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_token_normalized_spans(file, old_string);
     if matches.is_empty() {
         return None;
     }
@@ -2257,12 +2431,49 @@ fn try_token_normalized_replace(
     ))
 }
 
+fn find_trimmed_boundary_spans(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+) -> Vec<(usize, usize)> {
+    let old_lines: Vec<&str> = old_string.lines().collect();
+    let new_lines: Vec<&str> = new_string.lines().collect();
+    if old_lines.len() < 3 || new_lines.len() < 3 {
+        return Vec::new();
+    }
+    if clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0]) {
+        let sub_old = old_lines[1..].join("\n");
+        let spans = find_fuzzy_spans(file, &sub_old);
+        if !spans.is_empty() {
+            return spans;
+        }
+        let spans = find_token_normalized_spans(file, &sub_old);
+        if !spans.is_empty() {
+            return spans;
+        }
+    }
+    if let (Some(last_o), Some(last_n)) = (old_lines.last(), new_lines.last()) {
+        if clean_token_normalize(last_o) == clean_token_normalize(last_n) {
+            let sub_old = old_lines[..old_lines.len() - 1].join("\n");
+            let spans = find_fuzzy_spans(file, &sub_old);
+            if !spans.is_empty() {
+                return spans;
+            }
+            let spans = find_token_normalized_spans(file, &sub_old);
+            if !spans.is_empty() {
+                return spans;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Boundary trimmed context match: when LLM emitted extra leading or trailing context lines.
 fn try_trimmed_boundary_replace(
     file: &NormalizedFile<'_>,
     old_string: &str,
     new_string: &str,
-) -> Option<(String, usize, String)> {
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
     let old_lines: Vec<&str> = old_string.lines().collect();
     let new_lines: Vec<&str> = new_string.lines().collect();
     if old_lines.len() < 3 || new_lines.len() < 3 {
@@ -2418,28 +2629,20 @@ fn collapse_comment_style_spans(lines: &[&str]) -> Vec<(String, usize, usize)> {
     out
 }
 
-/// Match `old_string` after collapsing javadoc wrapping. Does **not** drop
-/// annotations or unrelated identifiers — a model that tried to replace
-/// `createTime` with a different field must still fail.
-fn try_comment_style_replace(
-    file: &NormalizedFile<'_>,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Option<(String, usize, String)> {
+fn find_comment_style_spans(file: &NormalizedFile<'_>, old_string: &str) -> Vec<(usize, usize)> {
     let old_lines: Vec<&str> = old_string.lines().collect();
     let old_collapsed = collapse_comment_style_lines(&old_lines);
     if old_collapsed.len() < 2 {
-        return None;
+        return Vec::new();
     }
     let total: usize = old_collapsed.iter().map(|s| s.len()).sum();
     if total < 8 {
-        return None;
+        return Vec::new();
     }
 
     let content_spans = collapse_comment_style_spans(&file.lines);
     if content_spans.len() < old_collapsed.len() {
-        return None;
+        return Vec::new();
     }
 
     let n = old_collapsed.len();
@@ -2459,6 +2662,19 @@ fn try_comment_style_replace(
             i += 1;
         }
     }
+    matches
+}
+
+/// Match `old_string` after collapsing javadoc wrapping. Does **not** drop
+/// annotations or unrelated identifiers — a model that tried to replace
+/// `createTime` with a different field must still fail.
+fn try_comment_style_replace(
+    file: &NormalizedFile<'_>,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<(String, usize, String, Vec<(usize, usize)>)> {
+    let matches = find_comment_style_spans(file, old_string);
     if matches.is_empty() || (!replace_all && matches.len() > 1) {
         return None;
     }
@@ -6765,5 +6981,249 @@ fn b() { 2 }
             format_edit_index_list(&[0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
             "edits[0-2, 4-15]"
         );
+    }
+
+    #[tokio::test]
+    async fn partial_success_excludes_token_normalized_overlap_both_directions() {
+        // Subcase A: exact runs first (line 2), token-normalized `a\u{200b}bc();` fails;
+        // independent tail hunk still commits while competing line 2 edit is excluded.
+        let d = tempfile::tempdir().unwrap();
+        let path_a = d.path().join("tok_a.rs");
+        let initial_a = "fn keep() { 1 }\nabc();\nfn tail() { 2 }\n";
+        std::fs::write(&path_a, initial_a).unwrap();
+
+        let r_a = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "tok_a.rs",
+                    "edits": [
+                        { "old_string": "a\u{200b}bc();", "new_string": "token_new();" },
+                        { "old_string": "abc();", "new_string": "exact_new();" },
+                        { "old_string": "fn tail() { 2 }", "new_string": "fn tail() { 20 }" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r_a.is_error, "{}", r_a.content);
+        assert!(
+            r_a.content
+                .contains("Partially applied: 1/3 hunks succeeded. The file WAS modified."),
+            "{}",
+            r_a.content
+        );
+        assert!(r_a.content.contains("Applied: edits[2]"), "{}", r_a.content);
+        assert!(r_a.content.contains("Failed: edits[0]"), "{}", r_a.content);
+        assert!(
+            r_a.content
+                .contains("Excluded (overlaps/depends on failed): edits[1]"),
+            "{}",
+            r_a.content
+        );
+        assert!(
+            r_a.content.contains("Overlap conflict: edits[0]"),
+            "{}",
+            r_a.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_a).unwrap(),
+            "fn keep() { 1 }\nabc();\nfn tail() { 20 }\n"
+        );
+
+        // Subcase B: only competing token-normalized and exact hunks -> file untouched.
+        let path_b = d.path().join("tok_b.rs");
+        let initial_b = "fn keep() { 1 }\nabc();\n";
+        std::fs::write(&path_b, initial_b).unwrap();
+        let r_b = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "tok_b.rs",
+                    "edits": [
+                        { "old_string": "a\u{200b}bc();", "new_string": "token_new();" },
+                        { "old_string": "abc();", "new_string": "exact_new();" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r_b.is_error);
+        assert!(r_b.content.contains("NOT modified"), "{}", r_b.content);
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), initial_b);
+
+        // Subcase C: line 1 puts both hunks at read_start=0 so edits[0] (token-normalized)
+        // runs FIRST and succeeds, causing edits[1] (exact) to fail.
+        let path_c = d.path().join("tok_c.rs");
+        let initial_c = "abc();\nfn tail() { 2 }\n";
+        std::fs::write(&path_c, initial_c).unwrap();
+        let r_c = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "tok_c.rs",
+                    "edits": [
+                        { "old_string": "a\u{200b}bc();", "new_string": "token_new();" },
+                        { "old_string": "abc();", "new_string": "exact_new();" },
+                        { "old_string": "fn tail() { 2 }", "new_string": "fn tail() { 20 }" }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r_c.is_error, "{}", r_c.content);
+        assert!(
+            r_c.content
+                .contains("Partially applied: 1/3 hunks succeeded. The file WAS modified."),
+            "{}",
+            r_c.content
+        );
+        assert!(r_c.content.contains("Applied: edits[2]"), "{}", r_c.content);
+        assert!(r_c.content.contains("Failed: edits[1]"), "{}", r_c.content);
+        assert!(
+            r_c.content
+                .contains("Excluded (overlaps/depends on failed): edits[0]"),
+            "{}",
+            r_c.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_c).unwrap(),
+            "abc();\nfn tail() { 20 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_success_excludes_comment_style_block_anchor_and_boundary_overlaps() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("fuzzy_overlap.java");
+        let initial = [
+            "class Demo {",
+            "    /** 创建时间 */",
+            "    private String createTime;",
+            "    void work() {",
+            "        stepAlpha();",
+            "        stepBeta();",
+            "        stepGamma();",
+            "    }",
+            "    void boundary() {",
+            "        keepTop();",
+            "        targetMid();",
+            "        keepBot();",
+            "    }",
+            "    int independent = 1;",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &initial).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "fuzzy_overlap.java",
+                    "edits": [
+                        // comment-style overlap with edits[1]
+                        {
+                            "old_string": "    /**\n     * 创建时间\n     */\n    private String createTime;",
+                            "new_string": "    /** 创建时间 */\n    private String createdAt;"
+                        },
+                        {
+                            "old_string": "    private String createTime;",
+                            "new_string": "    private String ts;"
+                        },
+                        // block-anchor overlap with edits[3] (interior typo on stepBeta)
+                        {
+                            "old_string": "    void work() {\n        stepAlpha();\n        stepBetaTypo();\n        stepGamma();\n    }",
+                            "new_string": "    void work() {\n        rewritten();\n    }"
+                        },
+                        {
+                            "old_string": "        stepBeta();",
+                            "new_string": "        stepBetaOther();"
+                        },
+                        // trimmed-boundary overlap with edits[5] (extra matching first line;
+                        // dropping it lets try_fuzzy_replace match lines 10-12 directly)
+                        {
+                            "old_string": "        extraFake();\n        keepTop();\n        targetMid();\n        keepBot();",
+                            "new_string": "        extraFake();\n        keepTop();\n        boundaryNew();\n        keepBot();"
+                        },
+                        {
+                            "old_string": "        targetMid();",
+                            "new_string": "        targetOther();"
+                        },
+                        // independent hunk
+                        {
+                            "old_string": "    int independent = 1;",
+                            "new_string": "    int independent = 2;"
+                        }
+                    ]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error, "{}", r.content);
+        assert!(
+            r.content
+                .contains("Partially applied: 1/7 hunks succeeded. The file WAS modified."),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("Applied: edits[6]"), "{}", r.content);
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("private String createTime;"), "{updated}");
+        assert!(updated.contains("stepBeta();"), "{updated}");
+        assert!(updated.contains("targetMid();"), "{updated}");
+        assert!(updated.contains("int independent = 2;"), "{updated}");
+    }
+
+    #[tokio::test]
+    async fn miss_error_omits_outdated_exact_whitespace_claim() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("msg.rs"),
+            "fn demo() {\n    let alpha = 1;\n    let beta = 2;\n    let gamma = 3;\n}\n",
+        )
+        .unwrap();
+
+        let with_hint = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "msg.rs",
+                    "edits": [{
+                        "old_string": "    let alpha = 1;\n    let beta = WRONG;\n    let gamma = DIFFERENT;",
+                        "new_string": "    let ok = true;"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(with_hint.is_error);
+        assert!(with_hint.content.contains("Could not find old_string in"));
+        assert!(with_hint
+            .content
+            .contains("Current file content near old_string:"));
+        assert!(!with_hint.content.contains("It must match exactly"));
+
+        let without_hint = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "msg.rs",
+                    "edits": [{
+                        "old_string": "completely unrelated content that matches nothing at all",
+                        "new_string": "x"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(without_hint.is_error);
+        assert!(without_hint
+            .content
+            .contains("Could not find old_string in"));
+        assert!(!without_hint.content.contains("It must match exactly"));
     }
 }
