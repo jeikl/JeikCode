@@ -1557,13 +1557,6 @@ export async function openFileWithOs(path: string, cwd?: string): Promise<{ succ
   return postShellPath('/fs/open', path, cwd);
 }
 
-export async function downloadDesktopInstaller(payload: {
-  channel?: string;
-  version?: string;
-}): Promise<{ success: boolean; message: string }> {
-  return executeUpdate({ ...payload, mode: 'desktop_installer', force: true });
-}
-
 export function getFsRawUrl(filePath: string): string {
   return `/fs/raw?path=${encodeURIComponent(filePath)}`;
 }

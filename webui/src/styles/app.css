@@ -1402,7 +1402,7 @@ body pre {
   border: 0;
   padding: 0;
   background: transparent;
-  color: var(--app-primary-color, #60a5fa);
+  color: var(--app-link-color);
   cursor: pointer;
   font-size: 12px;
   text-decoration: underline;

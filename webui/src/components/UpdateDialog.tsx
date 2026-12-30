@@ -248,7 +248,12 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     doCheckUpdate(channel);
     void getUpdateStatus()
       .then((saved) => {
-        if (!cancelled && isMounted.current && saved.installer_path) {
+        if (
+          !cancelled &&
+          isMounted.current &&
+          saved.installer_path &&
+          (saved.status === 'ready' || saved.status === 'error')
+        ) {
           setStatus(saved);
           setInstallerPath(saved.installer_path);
           setActiveExecMode('desktop');
@@ -410,14 +415,16 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
           stopped = true;
           window.clearInterval(timer);
           setPollBackendStatus(false);
+          setInstallingDesktop(false);
           return;
         }
-        // 路径 B 后端辅助模式下载并校验完成后停在 ready，等待用户点击“安装并重启”
+        // 路径 B 后端辅助模式下载并校验完成后（或仅打开手动安装包后）停在 ready，等待用户操作
         if (activeExecModeRef.current === 'desktop' && activePathBEngineRef.current === 'backend_assisted') {
           if (s.status === 'ready') {
             stopped = true;
             window.clearInterval(timer);
             setPollBackendStatus(false);
+            setInstallingDesktop(false);
           }
           return;
         }
@@ -793,9 +800,13 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
         if (!res?.success) {
           throw new Error(res?.message || t('update.startFailed'));
         }
+        if (isMounted.current) {
+          setPollBackendStatus(true);
+        }
       }
     } catch (err: any) {
       if (isMounted.current) {
+        setPollBackendStatus(false);
         setInstallingDesktop(false);
         setStatus({
           status: 'error',
@@ -1251,6 +1262,17 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
             </>
           ) : status?.status === 'error' ? (
             <>
+              {isDesktopProgress && installerPath && (
+                <div class="update-installer-path" title={installerPath}>
+                  <span>{t('update.installerPath')}: {installerPath}</span>
+                  <button type="button" class="btn btn-secondary" onClick={() => void handleRevealInstaller()}>
+                    {t('update.openInstallerFolder')}
+                  </button>
+                  <button type="button" class="btn btn-secondary" onClick={() => void handleOpenInstaller()}>
+                    {t('update.openInstaller')}
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 class="btn btn-secondary"
