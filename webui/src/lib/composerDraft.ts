@@ -6,6 +6,12 @@ export interface ComposerDraft {
   images?: ImageData[];
 }
 
+/** 新建对话没有 session id 时，用项目身份隔离输入框草稿。 */
+export interface ComposerDraftScope {
+  projectHash?: string | null;
+  cwd?: string | null;
+}
+
 export interface BubbleEditDraft {
   sourceIndex: number;
   /** Stable persisted/user identity; edit/rewind targets must not rely on the
@@ -20,8 +26,34 @@ export const STORAGE_KEY_COMPOSER_DRAFT_PREFIX = 'jeikcode:composer_draft:';
 export const STORAGE_KEY_BUBBLE_EDIT_DRAFT_PREFIX = 'jeikcode:bubble_edit_draft:';
 export const NEW_SESSION_DRAFT_KEY = '__new__';
 
-export function getComposerDraftKey(sessionId: string | null | undefined): string {
-  return `${STORAGE_KEY_COMPOSER_DRAFT_PREFIX}${sessionId || NEW_SESSION_DRAFT_KEY}`;
+function normalizedDraftScope(scope?: ComposerDraftScope): string | null {
+  const projectHash = scope?.projectHash?.trim();
+  if (projectHash) return `project:${projectHash}`;
+  const cwd = scope?.cwd
+    ?.trim()
+    .replace(/^\\\\\?\\/, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  return cwd ? `cwd:${cwd}` : null;
+}
+
+export function getComposerDraftKey(
+  sessionId: string | null | undefined,
+  scope?: ComposerDraftScope,
+): string {
+  if (sessionId) return `${STORAGE_KEY_COMPOSER_DRAFT_PREFIX}${sessionId}`;
+  const normalized = normalizedDraftScope(scope);
+  return `${STORAGE_KEY_COMPOSER_DRAFT_PREFIX}${normalized ? `new:${encodeURIComponent(normalized)}` : NEW_SESSION_DRAFT_KEY}`;
+}
+
+function readComposerDraftValue(key: string): string | null {
+  return window.localStorage?.getItem(key) || window.sessionStorage?.getItem(key) || null;
+}
+
+function removeComposerDraftValue(key: string): void {
+  window.localStorage?.removeItem(key);
+  window.sessionStorage?.removeItem(key);
 }
 
 export function getBubbleEditDraftKey(sessionId: string | null | undefined): string | null {
@@ -33,11 +65,16 @@ export function getBubbleEditDraftKey(sessionId: string | null | undefined): str
  * 从本地存储加载主输入框草稿。
  * 跨页面刷新保留未发送的文字与图片附件。
  */
-export function loadComposerDraft(sessionId: string | null | undefined): ComposerDraft | null {
+export function loadComposerDraft(
+  sessionId: string | null | undefined,
+  scope?: ComposerDraftScope,
+): ComposerDraft | null {
   if (typeof window === 'undefined') return null;
   try {
-    const key = getComposerDraftKey(sessionId);
-    const raw = window.localStorage?.getItem(key) || window.sessionStorage?.getItem(key);
+    const key = getComposerDraftKey(sessionId, scope);
+    // 兼容升级前唯一的 __new__ 草稿键；一旦新键成功保存，旧键会被清理
+    const legacyKey = getComposerDraftKey(null);
+    const raw = readComposerDraftValue(key) || (!sessionId && key !== legacyKey ? readComposerDraftValue(legacyKey) : null);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
@@ -58,15 +95,18 @@ export function loadComposerDraft(sessionId: string | null | undefined): Compose
 export function saveComposerDraft(
   sessionId: string | null | undefined,
   draft: ComposerDraft | null,
+  scope?: ComposerDraftScope,
 ): void {
   if (typeof window === 'undefined') return;
-  const key = getComposerDraftKey(sessionId);
+  const key = getComposerDraftKey(sessionId, scope);
   const text = draft?.text ?? '';
   const images = draft?.images ?? [];
   if (!text.trim() && images.length === 0) {
     try {
-      window.localStorage?.removeItem(key);
-      window.sessionStorage?.removeItem(key);
+      removeComposerDraftValue(key);
+      if (!sessionId && key !== getComposerDraftKey(null)) {
+        removeComposerDraftValue(getComposerDraftKey(null));
+      }
     } catch {}
     return;
   }
@@ -79,12 +119,14 @@ export function saveComposerDraft(
     const serialized = JSON.stringify(payload);
     window.localStorage?.setItem(key, serialized);
     window.sessionStorage?.setItem(key, serialized);
+    if (!sessionId && key !== getComposerDraftKey(null)) removeComposerDraftValue(getComposerDraftKey(null));
   } catch {
     // 若因图片过多触发 LocalStorage QuotaExceededError，尝试仅保留文本草稿
     try {
       const textOnly = JSON.stringify({ text, references: draft?.references, images: undefined });
       window.localStorage?.setItem(key, textOnly);
       window.sessionStorage?.setItem(key, textOnly);
+      if (!sessionId && key !== getComposerDraftKey(null)) removeComposerDraftValue(getComposerDraftKey(null));
     } catch {}
   }
 }
@@ -92,12 +134,17 @@ export function saveComposerDraft(
 /**
  * 彻底清除指定会话的主输入框草稿。
  */
-export function clearComposerDraft(sessionId: string | null | undefined): void {
+export function clearComposerDraft(
+  sessionId: string | null | undefined,
+  scope?: ComposerDraftScope,
+): void {
   if (typeof window === 'undefined') return;
   try {
-    const key = getComposerDraftKey(sessionId);
-    window.localStorage?.removeItem(key);
-    window.sessionStorage?.removeItem(key);
+    const key = getComposerDraftKey(sessionId, scope);
+    removeComposerDraftValue(key);
+    if (!sessionId && key !== getComposerDraftKey(null)) {
+      removeComposerDraftValue(getComposerDraftKey(null));
+    }
   } catch {}
 }
 

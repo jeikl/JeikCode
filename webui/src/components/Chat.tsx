@@ -156,6 +156,7 @@ import {
   loadComposerDraft,
   saveComposerDraft,
   clearComposerDraft,
+  getComposerDraftKey,
   loadBubbleEditDraft,
   saveBubbleEditDraft,
   clearBubbleEditDraft,
@@ -537,6 +538,8 @@ interface ChatProps {
    *  （用户在 POST 飞行期间已切到别的会话时必须用这个模式，否则视图会被拽回）。 */
   onSessionId: (id: string, opts?: { claimView?: boolean }) => void;
   cwd: string;
+  /** 当前项目的稳定 hash，用于隔离尚未分配 session id 的新建草稿。 */
+  projectHash?: string;
   projects?: ProjectInfo[];
   onSelectSession?: (session: SessionMetaWithProject) => void;
   onPermission: (req: PermissionRequestEvent) => void;
@@ -613,6 +616,7 @@ export function Chat({
   liveRunning = false,
   onSessionId,
   cwd,
+  projectHash = '',
   projects = [],
   onSelectSession,
   onPermission,
@@ -685,7 +689,9 @@ export function Chat({
     },
     [],
   );
-  const initialDraft = loadComposerDraft(sessionId);
+  const composerDraftScope = { projectHash, cwd };
+  const composerDraftScopeRef = useRef(composerDraftScope);
+  const initialDraft = loadComposerDraft(sessionId, composerDraftScope);
   const [input, setInput] = useState(() => initialDraft?.text ?? '');
   const inputRef = useRef(input);
   inputRef.current = input;
@@ -3712,7 +3718,7 @@ export function Chat({
   // The /skills command opens a pure skills browser (no commands). Set while that
   // browser is showing; cleared as soon as the user types (normal mixed filtering).
   const [slashSkillsOnly, setSlashSkillsOnly] = useState(false);
-  const [hashReferences, setHashReferences] = useState<{ label: string; project_hash: string; session_id?: string }[]>(() => loadComposerDraft(sessionId)?.references ?? []);
+  const [hashReferences, setHashReferences] = useState<{ label: string; project_hash: string; session_id?: string }[]>(() => loadComposerDraft(sessionId, composerDraftScope)?.references ?? []);
   const hashReferencesRef = useRef(hashReferences);
   hashReferencesRef.current = hashReferences;
   const [hashOpen, setHashOpen] = useState(false);
@@ -3833,7 +3839,7 @@ export function Chat({
         text: input,
         references: hashReferences,
         images: pendingImageData(pendingAttach),
-      });
+      }, composerDraftScope);
     }
   }, [input, pendingAttach, sessionId, hashReferences]);
   const slashRef = useRef<HTMLDivElement>(null);
@@ -6416,15 +6422,19 @@ export function Chat({
     }
     setProvider(defaultProviderName());
     providerPinnedRef.current = false;
-  }, [sessionId]);
+  }, [sessionId, projectHash, cwd]);
 
   // 切换/恢复会话时重置画布并加载历史。依赖 project_hash：刷新后 sessionId 先于
   // 元数据就绪，此时只显示提示；待 App 从会话列表回填 project_hash，本 effect 因
   // 依赖变化重跑，再真正拉取历史。
   useEffect(() => {
-    // 会话 id 变化（外部切换 / 新建按钮）才重置画布。本 Chat 自建会话首条消息完成后
+    const previousDraftScope = composerDraftScopeRef.current;
+    const newDraftScopeChanged = sessionId === null &&
+      getComposerDraftKey(null, previousDraftScope) !== getComposerDraftKey(null, composerDraftScope);
+    composerDraftScopeRef.current = composerDraftScope;
+    // 会话 id 变化或新建页项目变化才重置画布。本 Chat 自建会话首条消息完成后
     // sessionId 变成自己的 id（activeIdRef 已同步），不重置，以免清空刚看到的对话。
-    if (sessionId !== activeIdRef.current) {
+    if (sessionId !== activeIdRef.current || newDraftScopeChanged) {
       blockQueueDrainRef.current = true;
       const prevId = activeIdRef.current;
       const providerResetInLayout = providerResetInLayoutRef.current;
@@ -6434,7 +6444,7 @@ export function Chat({
           text: inputRef.current,
           references: hashReferencesRef.current,
           images: pendingImageData(pendingAttachRef.current),
-        });
+        }, previousDraftScope);
       } else {
         isFirstMountRef.current = false;
       }
@@ -6611,8 +6621,8 @@ export function Chat({
         );
       }
 
-      // 恢复新会话的输入框草稿
-      const nextDraft = loadComposerDraft(sessionId);
+      // 恢复当前项目新会话的输入框草稿
+      const nextDraft = loadComposerDraft(sessionId, composerDraftScope);
       hashRequestRef.current++;
       setHashOpen(false);
       setHashProject(null);
@@ -7648,8 +7658,9 @@ export function Chat({
     return () => {
       loadAbort?.abort();
     };
+    // 新建页切换项目时也必须重跑该 effect，先保存旧项目草稿，再加载目标项目草稿
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, activeSession?.project_hash]);
+  }, [sessionId, activeSession?.project_hash, projectHash, cwd]);
 
   // 侧栏/标题栏全局运行圈与聊天发送态一致化：当全局标记仍在转圈但本地发送框处于停驻态时，
   // 短暂防抖后向服务端 `/chat/runtime` 核验真伪，仍在跑则接入观察流与忙碌态，已空闲则熄灭幽灵转圈。
@@ -14657,8 +14668,7 @@ export function Chat({
       if (parsed && slashCommandMap.has(parsed.name)) {
         setInput('');
         setPendingAttach([]);
-        clearComposerDraft(activeIdRef.current || sessionId);
-        clearComposerDraft(null);
+        clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
         collapseComposer(textareaRef.current);
         setSlashOpen(false);
         setHistoryHint(null);
@@ -14695,8 +14705,7 @@ export function Chat({
       setInput('');
       setHashReferences([]);
       setPendingAttach([]);
-      clearComposerDraft(activeIdRef.current || sessionId);
-      clearComposerDraft(null);
+      clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
       collapseComposer(textareaRef.current);
       // 立即发送（非排队）时把焦点还给输入框；排队/转向路径保持既有卡片焦点设计。
       if (!busy && !isCompacting) focusComposerSoon();
@@ -14710,7 +14719,7 @@ export function Chat({
         messageText = formatUserMessageWithAttachments(text, paths);
       } catch (error) {
         if ((activeIdRef.current ?? sessionId) !== sendSession) {
-          saveComposerDraft(sendSession, { text, references: referenceLabels, images });
+          saveComposerDraft(sendSession, { text, references: referenceLabels, images }, composerDraftScope);
           setUploading(false);
           setUploadProgress(null);
           return;
@@ -14730,15 +14739,14 @@ export function Chat({
       setUploading(false);
       setUploadProgress(null);
       if ((activeIdRef.current ?? sessionId) !== sendSession) {
-        saveComposerDraft(sendSession, { text: messageText, references: referenceLabels, images });
+        saveComposerDraft(sendSession, { text: messageText, references: referenceLabels, images }, composerDraftScope);
         return;
       }
     } else {
       // 清空输入框（无论立即发送还是排队）。有文件时已在上传开始时清过，避免覆盖用户新输入。
       setInput('');
       setPendingAttach([]);
-      clearComposerDraft(activeIdRef.current || sessionId);
-      clearComposerDraft(null);
+      clearComposerDraft(activeIdRef.current || sessionId, composerDraftScope);
       collapseComposer(textareaRef.current);
       // 立即发送（非排队）时把焦点还给输入框；排队/转向路径保持既有卡片焦点设计。
       if (!busy && !isCompacting) focusComposerSoon();
@@ -14798,7 +14806,7 @@ export function Chat({
             text: messageText,
             references: referenceLabels,
             images,
-          });
+          }, composerDraftScope);
         }
         return;
       }
