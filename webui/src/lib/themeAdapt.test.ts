@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { resolveEffectiveTheme } from './theme.ts';
+import { resolveEffectiveTheme, themeColorForEffectiveTheme } from './theme.ts';
 
 test('resolveEffectiveTheme handles light, dark and system preferences accurately', () => {
   assert.equal(resolveEffectiveTheme('light'), 'light');
@@ -61,6 +61,11 @@ test('app.css contains full light-theme adaptations for DiffViewer, tabs, previe
   assert.match(css, /select\s*option\s*\{\s*background-color:/);
   assert.match(css, /\.inline-bubble-mini-model-select\s+option/);
   assert.match(css, /:root\[data-theme=['"]light['"]\]\s+\.inline-bubble-mini-model-select\s+option/);
+});
+
+test('themeColorForEffectiveTheme matches light and dark app primary backgrounds', () => {
+  assert.equal(themeColorForEffectiveTheme('light'), '#ebedf0');
+  assert.equal(themeColorForEffectiveTheme('dark'), '#1b1c1e');
 });
 
 test('index.html initializes data-theme with prefers-color-scheme fallback for system preference', () => {

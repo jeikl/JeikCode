@@ -44,6 +44,22 @@ test('index.html, sw.js, and main.tsx wire up safe PWA installation without cach
   assert.match(html, /name=["']apple-mobile-web-app-capable["']\s+content=["']yes["']/);
   assert.match(html, /name=["']mobile-web-app-capable["']\s+content=["']yes["']/);
   assert.match(html, /name=["']theme-color["']/);
+  assert.equal(
+    (html.match(/<meta\s+name=["']theme-color["']/g) || []).length,
+    1,
+    'keep a single theme-color meta tag so manual theme overrides always win',
+  );
+  assert.ok(
+    html.indexOf('name="theme-color"') < html.indexOf("querySelector('meta[name=\"theme-color\"]')"),
+    'theme-color meta tag must exist before the inline head sync script runs',
+  );
+
+  const css = readFileSync(join(process.cwd(), 'src/styles/app.css'), 'utf8');
+  assert.match(css, /padding-top:\s*env\(safe-area-inset-top,\s*0px\);\s*padding-right:\s*env\(safe-area-inset-right,\s*0px\);\s*padding-left:\s*env\(safe-area-inset-left,\s*0px\);/);
+  assert.match(css, /padding-top:\s*env\(safe-area-inset-top,\s*0px\);\s*padding-bottom:\s*env\(safe-area-inset-bottom,\s*0px\);\s*padding-left:\s*env\(safe-area-inset-left,\s*0px\);/);
+
+  const settings = readFileSync(join(process.cwd(), 'src/settings.tsx'), 'utf8');
+  assert.match(settings, /syncDocumentThemeColor\(eff\)/);
 
   const sw = readFileSync(join(process.cwd(), 'public/sw.js'), 'utf8');
   assert.match(sw, /addEventListener\(['"]fetch['"]/);

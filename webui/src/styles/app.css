@@ -60,6 +60,8 @@ body pre {
   overflow: hidden;
   box-sizing: border-box;
   padding-top: env(safe-area-inset-top, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
 }
 
 .app {
@@ -17912,6 +17914,8 @@ html[data-keyboard-open] .chat-landing {
     width: 86vw;
     max-width: 320px;
     padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
     transform: translateX(-100%);
     transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
     border-right: 1px solid var(--app-primary-border-color);
