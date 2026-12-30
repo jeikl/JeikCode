@@ -3368,6 +3368,7 @@ export interface RuntimeSettingsConfig {
     fs_gate_secs: number;
   };
   mcp_session_idle_ttl_secs: number;
+  mcp_initial_connect_wait_secs: number;
   coding: {
     connect_timeout_secs: number;
     open_timeout_secs: number;
@@ -3409,6 +3410,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsConfig = {
     fs_gate_secs: 36,
   },
   mcp_session_idle_ttl_secs: 600,
+  mcp_initial_connect_wait_secs: 20,
   coding: {
     connect_timeout_secs: 10,
     open_timeout_secs: 240,

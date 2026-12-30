@@ -79,7 +79,7 @@ jeikcode mcp logout github
   - `"global"`：跨项目共享单个进程，是全局配置 `~/.jeikcode/mcp.json` 的默认值。适合无状态、与工作区路径无关的通用工具（如搜索、文档查询、通用分析工具）。若某服务写在 `~/.jeikcode/mcp.json` 中但依赖当前项目目录、相对路径或仓库专属环境变量，必须显式设为 `"project"`。
   - `"project"`：按项目隔离，同项目内多会话共享，是项目配置 `<workspace>/.jeikcode/mcp.json` 或 `<workspace>/.mcp.json` 的默认值。适合绑定仓库路径或项目专属上下文的工具。
   - `"session"`：每会话独立进程并注入 `JEIKCODE_SESSION_ID`，必须显式声明。适合浏览器自动化等有状态、不能跨会话串状态的 MCP 服务。
-  - 提示：各作用域均支持闲置自动回收（由 `config.toml` 的 `[mcp.session] idle_ttl_secs` 统一控制，默认 `600` 秒，`0` 禁用），并在首次实际调用工具时按需启动。若从旧版升级（旧版全局配置省略 `scope` 时默认为 `"project"`），请检查 `~/.jeikcode/mcp.json` 中依赖工作目录的服务并显式补充 `"scope": "project"`。
+  - 提示：各作用域均支持闲置自动回收（由 `config.toml` 的 `[mcp.session] idle_ttl_secs` 统一控制，默认 `600` 秒，`0` 禁用），并在首次实际调用工具时按需启动；首次冷启动发现等待上限由 `[mcp.session] initial_connect_wait_secs` 控制（默认 `20` 秒，支持调大至 `300` 秒，低于 `20` 秒的值会被强制抬升到 `20` 秒，可在 WebUI 运行时设置中同步修改）。若从旧版升级（旧版全局配置省略 `scope` 时默认为 `"project"`），请检查 `~/.jeikcode/mcp.json` 中依赖工作目录的服务并显式补充 `"scope": "project"`。
 - `maxConcurrentCalls`：单服务并发上限，范围 `1 ~ 64`，默认 `8`；有状态或单线程服务设为 `1`。
 - `disabled`：设为 `true` 临时停用该服务。
 

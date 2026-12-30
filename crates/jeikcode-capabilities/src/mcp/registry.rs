@@ -1194,6 +1194,7 @@ impl McpRegistry {
                 identities.insert(config.name.clone(), config.spawn_identity());
             }
         }
+        let has_pending = !configs.is_empty();
         {
             let mut pending = match registry.pending_configs.write() {
                 Ok(pending) => pending,
@@ -1203,7 +1204,11 @@ impl McpRegistry {
                 pending.insert(config.name.clone(), config);
             }
         }
-        registry.finish_initial_connections();
+        // Keep `initial_ready = false` when background schema hydration must run,
+        // so `mcp_search` waits up to `initial_connect_wait_secs` for cold probes.
+        if !has_pending {
+            registry.finish_initial_connections();
+        }
         registry
     }
 
@@ -2177,6 +2182,10 @@ impl McpRegistry {
     /// Whether every configured server has reached an initial terminal state.
     pub fn initial_connections_complete(&self) -> bool {
         *self.initial_ready.borrow()
+    }
+
+    pub(crate) fn mark_initial_connections_done(&self) {
+        self.finish_initial_connections();
     }
 
     fn finish_initial_connections(&self) {

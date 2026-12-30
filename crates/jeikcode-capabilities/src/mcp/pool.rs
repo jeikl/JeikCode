@@ -527,6 +527,7 @@ async fn shutdown_distinct(stale: Option<ProjectMcpSlot>, current: &Arc<McpRegis
 fn spawn_non_session_schema_hydration(registry: Arc<McpRegistry>, force_refresh: bool) {
     let configs = registry.pending_configs_snapshot();
     if configs.is_empty() {
+        registry.mark_initial_connections_done();
         return;
     }
     tokio::spawn(async move {
@@ -538,9 +539,13 @@ fn spawn_non_session_schema_hydration(registry: Arc<McpRegistry>, force_refresh:
                     super::schema_cache::ensure_non_session_mcp_schema(configs).await
                 }
             } => snapshot,
-            _ = registry.wait_for_cancellation() => return,
+            _ = registry.wait_for_cancellation() => {
+                registry.mark_initial_connections_done();
+                return;
+            }
         };
         registry.hydrate_session_schema(&snapshot).await;
+        registry.mark_initial_connections_done();
     });
 }
 

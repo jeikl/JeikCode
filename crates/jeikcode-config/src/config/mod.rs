@@ -475,21 +475,32 @@ impl McpClientConfig {
     }
 }
 
-/// `[mcp.session]` — lifecycle for `scope=session` MCP processes.
+pub const DEFAULT_MCP_INITIAL_CONNECT_WAIT_SECS: u64 = 20;
+pub const MIN_MCP_INITIAL_CONNECT_WAIT_SECS: u64 = 20;
+pub const MAX_MCP_INITIAL_CONNECT_WAIT_SECS: u64 = 300;
+
+/// `[mcp.session]` — lifecycle for MCP processes across scopes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpSessionConfig {
-    /// Sliding-window seconds since the last `call_tool` before a session-scoped
-    /// MCP transport is parked. The window refreshes on tool-call begin/end only
+    /// Sliding-window seconds since the last `call_tool` before an MCP
+    /// transport is parked. The window refreshes on tool-call begin/end only
     /// (not connect, `tools/list`, or schema probes). Entries still held by a
-    /// runtime lease are never parked. In-flight calls are never reaped.
+    /// session runtime lease are never parked. In-flight calls are never reaped.
     /// `0` disables idle reclaim. Default 600 (10 minutes).
     pub idle_ttl_secs: u64,
+    /// Cold-start wait timeout (seconds) for initial MCP schema discovery in
+    /// `mcp_search`. Defaults to 20s; values below 20s are clamped up to 20s
+    /// so cold third-party MCP starts do not time out prematurely.
+    pub initial_connect_wait_secs: u64,
 }
 
 impl Default for McpSessionConfig {
     fn default() -> Self {
-        Self { idle_ttl_secs: 600 }
+        Self {
+            idle_ttl_secs: 600,
+            initial_connect_wait_secs: DEFAULT_MCP_INITIAL_CONNECT_WAIT_SECS,
+        }
     }
 }
 
@@ -497,6 +508,10 @@ impl McpSessionConfig {
     pub fn sanitized(&self) -> Self {
         Self {
             idle_ttl_secs: self.idle_ttl_secs,
+            initial_connect_wait_secs: self.initial_connect_wait_secs.clamp(
+                MIN_MCP_INITIAL_CONNECT_WAIT_SECS,
+                MAX_MCP_INITIAL_CONNECT_WAIT_SECS,
+            ),
         }
     }
 }

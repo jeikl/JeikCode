@@ -13,7 +13,13 @@ use super::registry::McpRegistry;
 
 const SEARCH_LIMIT: usize = 3;
 const CANDIDATE_LIMIT: usize = 10;
-const INITIAL_CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn initial_connect_wait() -> std::time::Duration {
+    let secs = jeikcode_config::config::McpClientConfig::load_effective()
+        .session
+        .initial_connect_wait_secs;
+    std::time::Duration::from_secs(secs)
+}
 
 #[derive(Clone, Default)]
 struct DiscoveredSchemas {
@@ -199,6 +205,7 @@ impl Tool for McpToolSearch {
             }
         };
         // 慢启动 MCP 仍在后台 initialize() 时按需等待有界时间，避免首轮搜索误报无工具。
+        let wait_budget = initial_connect_wait();
         for registry in &self.registries {
             let should_wait = !registry.initial_connections_complete()
                 && (server.is_none()
@@ -209,7 +216,7 @@ impl Tool for McpToolSearch {
             if should_wait {
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return tool_error("mcp_search cancelled.".to_string()),
-                    _ = registry.wait_for_initial_connections(INITIAL_CONNECT_WAIT) => {}
+                    _ = registry.wait_for_initial_connections(wait_budget) => {}
                 }
             }
         }
