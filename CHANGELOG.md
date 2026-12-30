@@ -23,6 +23,10 @@
 
 ## v7.8.0-beta.4 (2026-12-30)
 
+- **[Autostart] Reliable Windows Task Scheduler Fallback & Honest Error Retention**:
+  - Added an automatic PowerShell `ScheduledTasks` fallback (`Get-ScheduledTask` / `Register-ScheduledTask` / `Unregister-ScheduledTask`) when `schtasks.exe` exits with `-1` (`0xffffffff`) or silent failures on Windows builds such as 26H1 Build 28000, preventing false startup autostart errors and ensuring elevated tasks can still be disabled cleanly.
+  - Only cleared `autostart_error` when the autostart toggle actually changes across Windows, macOS, and Linux so saving unrelated settings with `Ctrl+S` no longer hides unresolved autostart failures.
+
 - **[Desktop Installers] Restored Linux and macOS Desktop Builds**:
   - Fixed a non-Windows desktop compilation error that prevented Linux (`.deb`, `.AppImage`) and macOS (`.dmg`, `.app.tar.gz`) desktop installers from shipping in `v7.8.0-beta.3`.
 
@@ -30,6 +34,10 @@
   - Prevented secondary platform publish jobs (`darwin-arm64`, `darwin-x64`, `windows-arm64`) from cancelling each other when updating the same GitHub Release concurrently.
 
 ---
+
+- **[开机自启] Windows 计划任务自动回退与错误状态准确保留**：
+  - 当 `schtasks.exe` 在 Windows 26H1 Build 28000 等系统上静默返回 `-1`（`0xffffffff`）或无输出失败时，自动回退至 PowerShell `ScheduledTasks` 模块（`Get-ScheduledTask` / `Register-ScheduledTask` / `Unregister-ScheduledTask`），消除更新重启后的误报红字并保证高权限任务可正常查询与删除。
+  - 统一在 Windows、macOS、Linux 上改为仅当开机自启开关**实际变更**时才清除 `autostart_error`，避免按 `Ctrl+S` 保存其他设置时静默抹掉未解决的自启失败提示。
 
 - **[桌面端安装包] 恢复 Linux 与 macOS 桌面包构建**：
   - 修复非 Windows 平台桌面端编译错误，补齐 `v7.8.0-beta.3` 中缺失的 Linux（`.deb`、`.AppImage`）与 macOS（`.dmg`、`.app.tar.gz`）桌面安装包。

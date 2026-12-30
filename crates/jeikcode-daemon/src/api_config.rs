@@ -2721,9 +2721,14 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(enabled) = update.show_provider_in_model_label {
         current.show_provider_in_model_label = enabled;
     }
+    let autostart_changed = update
+        .autostart
+        .is_some_and(|enabled| enabled != current.autostart);
     if let Some(enabled) = update.autostart {
         current.autostart = enabled;
-        current.autostart_error = None;
+        if autostart_changed {
+            current.autostart_error = None;
+        }
     }
     if let Some(enabled) = update.hide_taskbar_icon {
         current.hide_taskbar_icon = enabled;
@@ -2732,7 +2737,7 @@ pub(crate) fn merge_desktop_settings_at(
         current.toggle_shortcut = shortcut.clone();
     }
     let normalized = normalize_desktop_settings(current);
-    if update.autostart.is_some() {
+    if autostart_changed {
         root.remove("autostart_error");
     }
     root.insert(
@@ -3767,6 +3772,17 @@ mod tests {
             },
         );
         assert_eq!(preserved.autostart_error, loaded.autostart_error);
+
+        // Saving with the same autostart value (e.g. pressing Ctrl+S on another tab)
+        // must not erase an unresolved autostart error without re-applying it.
+        let unchanged = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                autostart: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unchanged.autostart_error, loaded.autostart_error);
 
         // Toggling autostart clears any stale error so the host can report the new attempt cleanly.
         let cleared = super::merge_desktop_settings_at(
