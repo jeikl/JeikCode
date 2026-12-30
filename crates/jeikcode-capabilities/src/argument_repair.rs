@@ -1640,10 +1640,27 @@ const MAX_COMPLETE_EDITS_DEPTH: usize = 32;
 // Dùng chung giới hạn cho cả cây JSON và JSON nằm trong chuỗi; không đặt lại
 // độ sâu khi giải mã lớp chuỗi, nếu không dữ liệu lồng nhau có thể tràn stack.
 fn guard_complete_edits(depth: usize, bytes: usize) -> Result<(), String> {
-    if depth > MAX_COMPLETE_EDITS_DEPTH || bytes > MAX_REPAIR_BYTES {
-        return Err("incomplete edits: depth or byte limit exceeded".into());
+    if depth > MAX_COMPLETE_EDITS_DEPTH {
+        return Err(
+            "edits exceeded the nesting depth limit. Pass a flat JSON array of {old_string, new_string} objects."
+                .into(),
+        );
+    }
+    if bytes > MAX_REPAIR_BYTES {
+        return Err("incomplete edits: byte limit exceeded".into());
     }
     Ok(())
+}
+
+fn format_stringified_edits_parse_error(err: &serde_json::Error) -> String {
+    if err.is_eof() {
+        "edits JSON ended unexpectedly before closing. Retry with a complete JSON array of {old_string, new_string} objects."
+            .to_string()
+    } else {
+        format!(
+            "edits was sent as a string with invalid JSON syntax ({err}). Pass `edits` directly as a JSON array of {{old_string, new_string}} objects."
+        )
+    }
 }
 
 // Lexer sửa cấu trúc chỉ hiểu dấu nháy kép. Chuyển literal nháy đơn trước
@@ -1727,18 +1744,60 @@ pub(crate) fn parse_complete_edits_string(raw: &str) -> Result<serde_json::Value
 
 fn parse_complete_edits_at_depth(raw: &str, depth: usize) -> Result<serde_json::Value, String> {
     guard_complete_edits(depth, raw.len())?;
-    let normalized = normalize_complete_edit_quotes(raw)?;
+    let normalized = match normalize_complete_edit_quotes(raw) {
+        Ok(n) => n,
+        Err(e) => {
+            if e.contains("unclosed string") || e.contains("dangling escape") {
+                if let Err(je) = serde_json::from_str::<serde_json::Value>(raw) {
+                    if !je.is_eof() {
+                        return Err(format_stringified_edits_parse_error(&je));
+                    }
+                }
+                return Err(
+                    "edits JSON ended unexpectedly before closing. Retry with a complete JSON array of {old_string, new_string} objects."
+                        .into(),
+                );
+            }
+            return Err(e);
+        }
+    };
     // Stringified layers share the same depth budget as native containers.
-    if normalized.trim_start().starts_with(['{', '['])
-        && !complete_edit_envelope(&normalized, depth)
-    {
-        return Err("incomplete edits: incomplete envelope or depth limit".into());
+    if normalized.trim_start().starts_with(['{', '[']) {
+        match complete_edit_envelope_status(&normalized, depth) {
+            EditEnvelopeStatus::Complete => {}
+            EditEnvelopeStatus::DepthLimit => {
+                return Err(
+                    "edits exceeded the nesting depth limit. Pass a flat JSON array of {old_string, new_string} objects."
+                        .into(),
+                );
+            }
+            EditEnvelopeStatus::Truncated => {
+                let stripped = strip_complete_edit_trailing_commas(&normalized);
+                if let Err(e) = serde_json::from_str::<serde_json::Value>(&stripped) {
+                    return Err(format_stringified_edits_parse_error(&e));
+                }
+                return Err(
+                    "edits JSON ended unexpectedly before closing. Retry with a complete JSON array of {old_string, new_string} objects."
+                        .into(),
+                );
+            }
+            EditEnvelopeStatus::SyntaxError => {
+                let stripped = strip_complete_edit_trailing_commas(&normalized);
+                if let Err(e) = serde_json::from_str::<serde_json::Value>(&stripped) {
+                    return Err(format_stringified_edits_parse_error(&e));
+                }
+                return Err(
+                    "edits was sent as a string with invalid JSON syntax. Pass `edits` directly as a JSON array of {old_string, new_string} objects."
+                        .into(),
+                );
+            }
+        }
     }
     let normalized = strip_complete_edit_trailing_commas(&normalized);
     // Only the lossless quote/control-character transform is allowed here.
     // Generic repair can extract a complete prefix and lose later cut hunks.
     let value: serde_json::Value =
-        serde_json::from_str(&normalized).map_err(|e| format!("incomplete edits: {e}"))?;
+        serde_json::from_str(&normalized).map_err(|e| format_stringified_edits_parse_error(&e))?;
     if let serde_json::Value::String(inner) = &value {
         return parse_complete_edits_at_depth(inner, depth + 1);
     }
@@ -1796,9 +1855,17 @@ fn validate_complete_edits_at_depth(value: &serde_json::Value, depth: usize) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditEnvelopeStatus {
+    Complete,
+    DepthLimit,
+    Truncated,
+    SyntaxError,
+}
+
 // Iterative source scan before serde or generic prefix salvage. Quoted literals
 // have already been normalized, so braces inside replacement text are inert.
-fn complete_edit_envelope(raw: &str, depth: usize) -> bool {
+fn complete_edit_envelope_status(raw: &str, depth: usize) -> EditEnvelopeStatus {
     let mut stack = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -1818,34 +1885,38 @@ fn complete_edit_envelope(raw: &str, depth: usize) -> bool {
             continue;
         }
         if finished {
-            return false;
+            return EditEnvelopeStatus::SyntaxError;
         }
         match ch {
             '"' => quoted = true,
             '{' | '[' => {
                 stack.push(ch);
                 if depth + stack.len() > MAX_COMPLETE_EDITS_DEPTH {
-                    return false;
+                    return EditEnvelopeStatus::DepthLimit;
                 }
             }
             '}' | ']' => {
                 if stack.pop() != Some(if ch == '}' { '{' } else { '[' }) {
-                    return false;
+                    return EditEnvelopeStatus::SyntaxError;
                 }
                 finished = stack.is_empty();
             }
-            _ if stack.is_empty() => return false,
+            _ if stack.is_empty() => return EditEnvelopeStatus::SyntaxError,
             _ => {}
         }
     }
-    finished && !quoted && stack.is_empty()
+    if finished && !quoted && stack.is_empty() {
+        EditEnvelopeStatus::Complete
+    } else {
+        EditEnvelopeStatus::Truncated
+    }
 }
 
 fn original_edits_are_incomplete(args: &str) -> bool {
     let Ok(normalized) = normalize_complete_edit_quotes(args) else {
         return true;
     };
-    if !complete_edit_envelope(&normalized, 0) {
+    if complete_edit_envelope_status(&normalized, 0) != EditEnvelopeStatus::Complete {
         return true;
     }
     let normalized = strip_complete_edit_trailing_commas(&normalized);
@@ -2283,6 +2354,41 @@ mod tests {
         assert!(parse_complete_edits_string(&" ".repeat(MAX_REPAIR_BYTES + 1)).is_err());
         let oversized = serde_json::Value::String("x".repeat(MAX_REPAIR_BYTES + 1));
         assert!(validate_complete_edits(&oversized).is_err());
+    }
+
+    #[test]
+    fn stringified_edits_with_unescaped_raw_string_quote_reports_syntax_not_depth_limit() {
+        let broken = r##"[{"old_string": "search.execute(x)", "new_string": "search.execute(r#"{\"query\":\"chromosome\"}"#, &ctx)"}]"##;
+        let err = parse_complete_edits_string(broken).unwrap_err();
+        assert!(err.contains("invalid JSON syntax"), "got: {err}");
+        assert!(
+            err.contains("Pass `edits` directly as a JSON array"),
+            "got: {err}"
+        );
+        assert!(!err.contains("depth limit"), "got: {err}");
+        assert!(!err.contains("incomplete envelope"), "got: {err}");
+    }
+
+    #[test]
+    fn stringified_edits_truncated_reports_unexpected_end_not_depth_limit() {
+        let cut = r#"[{"old_string": "alpha", "new_string": "beta"#;
+        let err = parse_complete_edits_string(cut).unwrap_err();
+        assert!(
+            err.contains("ended unexpectedly before closing"),
+            "got: {err}"
+        );
+        assert!(!err.contains("depth limit"), "got: {err}");
+    }
+
+    #[test]
+    fn stringified_edits_deeply_nested_reports_depth_limit() {
+        let hunk = serde_json::json!({"old_string": "old", "new_string": "new"});
+        let mut nested = hunk;
+        for _ in 0..40 {
+            nested = serde_json::json!([nested]);
+        }
+        let err = parse_complete_edits_string(&nested.to_string()).unwrap_err();
+        assert!(err.contains("nesting depth limit"), "got: {err}");
     }
 
     #[test]

@@ -6,15 +6,14 @@
 //! hints. Weak-model quirks (stringified arrays, stale line numbers, CRLF /
 //! indent / blank-line drift) are repaired internally and are not advertised.
 //!
-//! # Match pipeline (heal vs diagnose vs rebase)
+//! # Match pipeline (heal vs diagnose)
 //!
 //! 1. **Exact** byte/EOL match (O(file + needle)).
 //! 2. **Heal** cascade (shared [`NormalizedFile`]: trim / token / comment / block-anchor /
 //!    boundary). Sliding windows compare precomputed slices — never allocate a window
 //!    `Vec` per line, never run character Levenshtein on a whole hunk.
-//! 3. **Diagnose** (user-facing miss only, once): rolling token-bag + tiny-hunk line
-//!    similarity, then one bounded `similar` TextDiff. History rebase probing uses
-//!    [`apply_hunk_direct`] and stops after (2).
+//! 3. **Diagnose** (user-facing miss only, once): cross-file exact-match hint against
+//!    recent files, then read-only mismatch-centered ≤5-line real-code hint with carets.
 
 pub(crate) use super::coerce_eol;
 use super::{err, ok, resolve_path};
@@ -101,7 +100,7 @@ impl Tool for EditFileTool {
                 "path": { "type": "string", "description": "Path of the file to edit (relative or absolute)." },
                 "edits": {
                     "type": "array",
-                    "description": "Series of replacement edits to apply in sequence.",
+                    "description": "JSON array of replacement edits to apply in sequence.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -616,51 +615,15 @@ fn find_literal_match_spans(
     spans
 }
 
-fn diff_changed_original_line_spans(
-    old_content: &str,
-    new_content: &str,
-    orig_line_count: usize,
-) -> Vec<(usize, usize)> {
-    if orig_line_count == 0 {
-        return Vec::new();
-    }
-    let mut config = similar::TextDiff::configure();
-    config.timeout(Duration::from_millis(200));
-    let diff = config.diff_lines(old_content, new_content);
-    let mut spans = Vec::new();
-    for op in diff.ops() {
-        if op.tag() == similar::DiffTag::Equal {
-            continue;
-        }
-        let old_range = op.old_range();
-        if old_range.start < old_range.end {
-            spans.push((
-                old_range.start.min(orig_line_count - 1),
-                old_range
-                    .end
-                    .min(orig_line_count)
-                    .max(old_range.start.min(orig_line_count - 1) + 1),
-            ));
-        } else {
-            let anchor = old_range.start.min(orig_line_count - 1);
-            spans.push((anchor, anchor + 1));
-        }
-    }
-    spans
-}
-
 /// Probe all 0-based half-open line spans touched by `hunk` strictly in original
 /// `content` coordinates, covering every matcher tier used by `apply_text_hunk`
 /// (exact / EOL-coerced, stripped arrow prefix, line-trimmed fuzzy, token-normalized,
-/// comment-style, block-anchor, trimmed-boundary, and optional history rebase).
+/// comment-style, block-anchor, and trimmed-boundary).
 fn probe_hunk_original_spans(
-    path: &std::path::Path,
     content: &str,
     orig_norm: &NormalizedFile<'_>,
     line_starts: &[usize],
     hunk: &EditHunk,
-    cancel: &tokio_util::sync::CancellationToken,
-    allow_rebase_probe: bool,
 ) -> Vec<(usize, usize)> {
     let line_count = orig_norm.lines.len();
     if hunk.old_string.is_empty() || line_count == 0 {
@@ -689,15 +652,7 @@ fn probe_hunk_original_spans(
         clean_hunk.old_string = clean_old;
         clean_hunk.new_string =
             strip_line_prefix_hints(&hunk.new_string).unwrap_or_else(|| hunk.new_string.clone());
-        let nested = probe_hunk_original_spans(
-            path,
-            content,
-            orig_norm,
-            line_starts,
-            &clean_hunk,
-            cancel,
-            false,
-        );
+        let nested = probe_hunk_original_spans(content, orig_norm, line_starts, &clean_hunk);
         if !nested.is_empty() {
             return nested;
         }
@@ -719,25 +674,7 @@ fn probe_hunk_original_spans(
     if !anchor.is_empty() {
         return anchor;
     }
-    let boundary = find_trimmed_boundary_spans(orig_norm, &hunk.old_string, &hunk.new_string);
-    if !boundary.is_empty() {
-        return boundary;
-    }
-
-    if allow_rebase_probe {
-        if let Some(rebased) = crate::tools::edit_history::try_history_rebase_cancel(
-            path,
-            content,
-            &hunk.old_string,
-            &hunk.new_string,
-            hunk.replace_all,
-            Some(cancel),
-        ) {
-            return diff_changed_original_line_spans(content, &rebased.merged_content, line_count);
-        }
-    }
-
-    Vec::new()
+    find_trimmed_boundary_spans(orig_norm, &hunk.old_string, &hunk.new_string)
 }
 
 fn spans_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -847,34 +784,13 @@ fn apply_hunks_cpu(
                 }
             }
             Err(e) => {
-                if let Some(rebased) = crate::tools::edit_history::try_history_rebase_cancel(
-                    path,
-                    &test_buf,
-                    &h.old_string,
-                    &h.new_string,
-                    h.replace_all,
-                    Some(cancel),
-                ) {
-                    applied_records.push(AppliedHunkInfo {
-                        original_index: orig_idx,
-                        json_index: json_idx,
-                        new_string: h.new_string.clone(),
-                    });
-                    applied_json_indices.push(json_idx);
-                    test_buf = rebased.merged_content;
-                    preflight_total += 1;
-                    preflight_kinds.push("historical 3-way rebase");
-                    if !rebased.actual_old_string.is_empty() {
-                        preflight_healed.push(rebased.actual_old_string);
-                    }
-                } else if cancel.is_cancelled() {
+                if cancel.is_cancelled() {
                     return Err("edit: cancelled.".into());
-                } else {
-                    failed_hunks.push(FailedHunkReport {
-                        json_index: json_idx,
-                        diagnostic: e,
-                    });
                 }
+                failed_hunks.push(FailedHunkReport {
+                    json_index: json_idx,
+                    diagnostic: e,
+                });
             }
         }
     }
@@ -913,15 +829,7 @@ fn apply_hunks_cpu(
                 probe.occurrence = occ;
             }
         }
-        let mut spans = probe_hunk_original_spans(
-            path,
-            &content,
-            &orig_norm,
-            &line_starts,
-            &probe,
-            cancel,
-            true,
-        );
+        let mut spans = probe_hunk_original_spans(&content, &orig_norm, &line_starts, &probe);
         if spans.is_empty() {
             if failed_set.contains(&json_idx) {
                 if let Some(diag) = locate_mismatch_diagnostic(&orig_norm, &h.old_string) {
@@ -1091,26 +999,10 @@ fn apply_hunks_cpu(
                     }
                 }
                 Err(_) => {
-                    if let Some(rebased) = crate::tools::edit_history::try_history_rebase_cancel(
-                        path,
-                        &clean_buf,
-                        &h.old_string,
-                        &h.new_string,
-                        h.replace_all,
-                        Some(cancel),
-                    ) {
-                        clean_buf = rebased.merged_content;
-                        clean_total += 1;
-                        clean_kinds.push("historical 3-way rebase");
-                        clean_applied_indices.push(json_idx);
-                        if !rebased.actual_old_string.is_empty() {
-                            clean_healed.push(rebased.actual_old_string);
-                        }
-                    } else if cancel.is_cancelled() {
+                    if cancel.is_cancelled() {
                         return Err("edit: cancelled.".into());
-                    } else {
-                        newly_blocked.push(json_idx);
                     }
+                    newly_blocked.push(json_idx);
                 }
             }
         }
@@ -1325,28 +1217,6 @@ fn apply_hunk(
         true,
         workspace_root,
     )
-}
-
-/// History-rebase probing path. Runs the same healing cascade as [`apply_hunk`]
-/// but NEVER builds a closest-match diagnostic. Diagnosing on every historical
-/// snapshot is what turned a missed 200-line hunk into a multi-minute hang.
-pub(crate) fn apply_hunk_direct(
-    content: &str,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-) -> Result<(String, usize, &'static str, Option<String>), String> {
-    apply_hunk_with(
-        None,
-        content,
-        old_string,
-        new_string,
-        replace_all,
-        0,
-        false,
-        std::path::Path::new(""),
-    )
-    .map(|m| (m.updated, m.replacements, m.kind, m.actual_matched))
 }
 
 fn apply_hunk_with(
@@ -2431,6 +2301,14 @@ fn try_token_normalized_replace(
     ))
 }
 
+/// Only allow trimming boundary context lines that carry substantive tokens.
+/// Structural delimiters (`],`, `}`, `},`, `);`, etc.) must never be dropped,
+/// otherwise a missing closing bracket silently passes and corrupts syntax.
+fn is_trimmable_boundary_line(line: &str) -> bool {
+    let norm = clean_token_normalize(line);
+    is_distinct_line(&norm)
+}
+
 fn find_trimmed_boundary_spans(
     file: &NormalizedFile<'_>,
     old_string: &str,
@@ -2441,7 +2319,9 @@ fn find_trimmed_boundary_spans(
     if old_lines.len() < 3 || new_lines.len() < 3 {
         return Vec::new();
     }
-    if clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0]) {
+    if is_trimmable_boundary_line(old_lines[0])
+        && clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0])
+    {
         let sub_old = old_lines[1..].join("\n");
         let spans = find_fuzzy_spans(file, &sub_old);
         if !spans.is_empty() {
@@ -2453,7 +2333,9 @@ fn find_trimmed_boundary_spans(
         }
     }
     if let (Some(last_o), Some(last_n)) = (old_lines.last(), new_lines.last()) {
-        if clean_token_normalize(last_o) == clean_token_normalize(last_n) {
+        if is_trimmable_boundary_line(last_o)
+            && clean_token_normalize(last_o) == clean_token_normalize(last_n)
+        {
             let sub_old = old_lines[..old_lines.len() - 1].join("\n");
             let spans = find_fuzzy_spans(file, &sub_old);
             if !spans.is_empty() {
@@ -2480,7 +2362,9 @@ fn try_trimmed_boundary_replace(
         return None;
     }
     // Case 1: Drop first line from old_string and new_string if they match
-    if clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0]) {
+    if is_trimmable_boundary_line(old_lines[0])
+        && clean_token_normalize(old_lines[0]) == clean_token_normalize(new_lines[0])
+    {
         let sub_old = old_lines[1..].join("\n");
         let sub_new = new_lines[1..].join("\n");
         if let Some(res) = try_fuzzy_replace(file, &sub_old, &sub_new, false) {
@@ -2492,7 +2376,9 @@ fn try_trimmed_boundary_replace(
     }
     // Case 2: Drop last line from old_string and new_string if they match
     if let (Some(last_o), Some(last_n)) = (old_lines.last(), new_lines.last()) {
-        if clean_token_normalize(last_o) == clean_token_normalize(last_n) {
+        if is_trimmable_boundary_line(last_o)
+            && clean_token_normalize(last_o) == clean_token_normalize(last_n)
+        {
             let sub_old = old_lines[..old_lines.len() - 1].join("\n");
             let sub_new = new_lines[..new_lines.len() - 1].join("\n");
             if let Some(res) = try_fuzzy_replace(file, &sub_old, &sub_new, false) {
@@ -5288,8 +5174,8 @@ fn b() { 2 }
             .await;
         assert!(!r2.is_error, "{}", r2.content);
 
-        // Turn 3: Model has attention time-travel and emits edit based on Turn 0 (before beta was modified):
-        // old_string includes the old `beta` as context
+        // Turn 3: Stale context from Turn 0 must fail safely instead of silently
+        // rebasing onto historical snapshots (which can merge into the wrong site).
         let args3 = serde_json::json!({
             "path": "calc.rs",
             "old_string": "fn beta() { 2 }\nfn gamma() { 3 }",
@@ -5299,20 +5185,20 @@ fn b() { 2 }
             .execute(&args3.to_string(), &ctx(d.path()))
             .await;
         assert!(
-            !r3.is_error,
-            "historical 3-way rebase must recover and succeed: {}",
+            r3.is_error,
+            "stale context must fail safely without historical rebase: {}",
             r3.content
         );
         assert!(
-            r3.content.contains("⚠️ **[Auto-heal Note]**:"),
-            "should emit auto-heal notice: {}",
+            r3.content.contains("Current file content near old_string:"),
+            "should guide model with current file content: {}",
             r3.content
         );
 
         let final_disk = std::fs::read_to_string(&file_path).unwrap();
         assert!(final_disk.contains("fn alpha() { 100 }"), "{}", final_disk);
         assert!(final_disk.contains("fn beta() { 200 }"), "{}", final_disk);
-        assert!(final_disk.contains("fn gamma() { 999 }"), "{}", final_disk);
+        assert!(final_disk.contains("fn gamma() { 3 }"), "{}", final_disk);
     }
 
     // =========================================================================
@@ -5489,7 +5375,10 @@ fn b() { 2 }
             .await;
         assert!(!r1.is_error, "{}", r1.content);
 
-        // Turn 2 (Stale context from V0)
+        // Turn 2 (Stale context from V0): historical 3-way rebase is retired,
+        // while trimming the unchanged substantive leading line `AAA_port = 8080`
+        // safely matches the unchanged `AAA_host` + `AAA_timeout` lines without
+        // overwriting Turn 1's `BBB_port = 9000`.
         let args2 = serde_json::json!({
             "path": "scenario3.txt",
             "old_string": "AAA_port = 8080\nAAA_host = \"127.0.0.1\"\nAAA_timeout = 30",
@@ -5498,14 +5387,15 @@ fn b() { 2 }
         let r2 = EditFileTool
             .execute(&args2.to_string(), &ctx(d.path()))
             .await;
+        assert!(!r2.is_error, "{}", r2.content);
         assert!(
-            !r2.is_error,
-            "stale context rebase must succeed: {}",
+            r2.content.contains("trimmed boundary match"),
+            "should resolve via trimmed boundary match, not 3-way rebase: {}",
             r2.content
         );
         assert!(
-            r2.content.contains("⚠️ **[Auto-heal Note]**:"),
-            "should emit auto-heal notice: {}",
+            !r2.content.contains("historical 3-way rebase"),
+            "{}",
             r2.content
         );
 
@@ -7225,5 +7115,120 @@ fn b() { 2 }
             .content
             .contains("Could not find old_string in"));
         assert!(!without_hint.content.contains("It must match exactly"));
+    }
+
+    #[tokio::test]
+    async fn multi_match_never_rewrites_wrong_site_via_history() {
+        // Regression for session 507d6a07 seq=1174 -> 1186 -> 1192:
+        // adding a second identical line must NOT allow an ambiguous single-line
+        // edit to bypass uniqueness by rebasing onto an earlier snapshot.
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("runtime.rs");
+        let v0 = [
+            "fn emit_tagged(tagged: Tagged) {",
+            "    let gen = tagged.generation;",
+            "    let _ = gen;",
+            "}",
+            "fn emit_direct(handle: Handle) {",
+            "    let envelope = SequencedRuntimeEvent {",
+            "        generation: handle.generation,",
+            "        event: CodingRuntimeEvent::Agent(event),",
+            "    };",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &v0).unwrap();
+
+        let r1 = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "runtime.rs",
+                    "edits": [{
+                        "old_string": "    let _ = gen;",
+                        "new_string": "    let envelope = SequencedRuntimeEvent {\n        generation: tagged.generation,\n        event: CodingRuntimeEvent::Agent(event),\n    };"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r1.is_error, "{}", r1.content);
+        let after_r1 = std::fs::read_to_string(&path).unwrap();
+
+        let r2 = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "runtime.rs",
+                    "edits": [{
+                        "old_string": "        event: CodingRuntimeEvent::Agent(event),",
+                        "new_string": "        event: unwrap_runtime_event_for_display(tagged.event),"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r2.is_error, "ambiguous edit must fail: {}", r2.content);
+        assert!(
+            r2.content.contains("old_string appears 2 times at lines"),
+            "{}",
+            r2.content
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after_r1);
+    }
+
+    #[tokio::test]
+    async fn trimmed_boundary_refuses_to_drop_structural_closing_delimiter() {
+        // Regression for session 507d6a07 seq=1554:
+        // when the file is missing `],`, boundary trimming must NOT silently drop
+        // the trailing `],` from old_string/new_string and report success.
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("registry.rs");
+        let initial = [
+            "Ok(ListToolsResult {",
+            "    tools: vec![",
+            "        McpToolDefinition {",
+            "            name: \"echo\".to_string(),",
+            "        },",
+            "})",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &initial).unwrap();
+
+        let r = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "path": "registry.rs",
+                    "edits": [{
+                        "old_string": "        McpToolDefinition {\n            name: \"echo\".to_string(),\n        },\n    ],",
+                        "new_string": "        McpToolDefinition {\n            name: \"echo\".to_string(),\n        },\n        McpToolDefinition {\n            name: \"update\".to_string(),\n        },\n    ],"
+                    }]
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+
+        assert!(r.is_error, "must not drop missing `],`: {}", r.content);
+        assert!(
+            r.content.contains("Current file content near old_string:"),
+            "{}",
+            r.content
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
+
+    #[test]
+    fn schema_describes_edits_as_json_array() {
+        let schema = EditFileTool.parameters_schema();
+        let desc = schema["properties"]["edits"]["description"]
+            .as_str()
+            .expect("edits description");
+        assert!(
+            desc.contains("JSON array"),
+            "unexpected description: {desc}"
+        );
     }
 }
