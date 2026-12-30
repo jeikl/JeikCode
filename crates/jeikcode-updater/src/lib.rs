@@ -4400,7 +4400,9 @@ mod tests {
     fn prepared_desktop_installer_metadata_checks_version_and_cleans_stale() {
         let dir = tempfile::tempdir().unwrap();
         let meta = dir.path().join("prepared-installer.json");
-        let installer = dir.path().join("JeikCode.Desktop_7.8.0-beta.3_x64-setup.exe");
+        let installer = dir
+            .path()
+            .join("JeikCode.Desktop_7.8.0-beta.3_x64-setup.exe");
         std::fs::write(&installer, b"stub").unwrap();
 
         persist_prepared_desktop_installer_at(&meta, &installer, "7.8.0-beta.3").unwrap();
