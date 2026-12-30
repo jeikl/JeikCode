@@ -265,6 +265,8 @@ pub(crate) struct McpServerConfigEntryDto {
     scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     /// Preserves unrecognized JSON fields per server (e.g. `cwd`, custom metadata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extra: Option<Map<String, Value>>,
@@ -371,6 +373,7 @@ fn entry_value_to_dto(name: &str, entry: &Value) -> McpServerConfigEntryDto {
             "max_concurrent_calls",
             "scope",
             "timeout_ms",
+            "description",
         ];
         let mut unknowns = Map::new();
         for (k, v) in obj {
@@ -398,6 +401,10 @@ fn entry_value_to_dto(name: &str, entry: &Value) -> McpServerConfigEntryDto {
         max_concurrent_calls,
         scope,
         timeout_ms: entry.get("timeout_ms").and_then(Value::as_u64),
+        description: entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         extra,
     }
 }
@@ -425,6 +432,7 @@ fn dto_to_entry_value(
         "max_concurrent_calls",
         "scope",
         "timeout_ms",
+        "description",
     ] {
         map.remove(k);
     }
@@ -532,6 +540,14 @@ fn dto_to_entry_value(
             "timeout_ms".to_string(),
             Value::Number(serde_json::Number::from(timeout_ms)),
         );
+    }
+    if let Some(desc) = entry
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("description".to_string(), Value::String(desc.to_string()));
     }
     Ok(Value::Object(map))
 }
@@ -2542,5 +2558,90 @@ mod tests {
         )
         .unwrap();
         assert_ne!(stamp_before_val["stamp"], stamp_after_val["stamp"]);
+    }
+
+    #[test]
+    fn mcp_entry_dto_round_trips_description_outside_extra() {
+        let raw = serde_json::json!({
+            "command": "npx",
+            "args": ["-y", "example-mcp"],
+            "description": "Reverse engineering tools"
+        });
+        let dto = entry_value_to_dto("rea", &raw);
+        assert_eq!(
+            dto.description.as_deref(),
+            Some("Reverse engineering tools")
+        );
+        assert!(
+            dto.extra
+                .as_ref()
+                .is_none_or(|extra| !extra.contains_key("description")),
+            "description must be a first-class field, not extra"
+        );
+        let written = dto_to_entry_value(&dto, Some(&raw)).unwrap();
+        assert_eq!(written["description"], "Reverse engineering tools");
+
+        let mut blank = dto.clone();
+        blank.description = Some("   ".to_string());
+        let cleaned = dto_to_entry_value(&blank, Some(&raw)).unwrap();
+        assert!(
+            cleaned.get("description").is_none(),
+            "blank description should be omitted"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn global_mcp_config_reuses_matching_project_slot_status() {
+        let home = ScopedChatHome::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = chat_test_state(&home);
+        state.project.write().await.working_dir = workspace.path().to_path_buf();
+        let app = register_settings_routes(Router::new()).with_state(state.clone());
+
+        let global_path = global_mcp_path();
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global_path,
+            serde_json::json!({
+                "mcpServers": {
+                    "reuse-me": {
+                        "url": "http://127.0.0.1:9/reuse",
+                        "scope": "project",
+                        "timeout_ms": 100
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 预先把同一配置塞进当前工作区槽位，验证 global 配置接口直接复用且不另起重复连接。
+        let global_cfg = jeikcode_capabilities::mcp::load_global_mcp_config()
+            .unwrap()
+            .into_iter()
+            .find(|cfg| cfg.name == "reuse-me")
+            .unwrap();
+        let proj_reg = std::sync::Arc::new(jeikcode_capabilities::mcp::McpRegistry::new());
+        let _ = proj_reg.add_server(global_cfg).await;
+        state.mcp_pool.replace(workspace.path(), proj_reg).await;
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mcp/config?scope=global")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body["statuses"].get("reuse-me").is_some());
     }
 }

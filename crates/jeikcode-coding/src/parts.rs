@@ -1254,8 +1254,8 @@ impl CodingParts {
         )
     }
 
-    /// Republish the built-in toolset after a capability cutover. MCP tools are
-    /// no longer model-mounted, but this also removes any legacy mounted aliases.
+    /// Republish the built-in toolset after a capability cutover, removing
+    /// `mcp_search` and `mcp_call` fail-closed along with any legacy aliases.
     pub(crate) async fn withdraw_mcp_tools(&mut self) {
         if let Some(strategy) = &self.compaction_strategy {
             strategy.cancel_precompute_for_capability_reload();
@@ -1265,6 +1265,8 @@ impl CodingParts {
                 registry.cancel_pending_work();
             }
         }
+        self.tool_names
+            .retain(|name| !matches!(name.as_str(), "mcp_search" | "mcp_call"));
         if let Some(publisher) = &self.mounted_tools_publisher {
             let refs: Vec<&str> = self.tool_names.iter().map(String::as_str).collect();
             publisher.publish(&self.registry, &refs);
@@ -2674,7 +2676,7 @@ mod tests {
         let mut opts = io_free_opts();
         opts.mcp = true;
         opts.shared_mcp_registry = Some(enabled);
-        let parts = prepare(&cfg, opts).await.unwrap();
+        let mut parts = prepare(&cfg, opts).await.unwrap();
         assert!(parts
             .selected_tool_names()
             .iter()
@@ -2683,6 +2685,13 @@ mod tests {
             .selected_tool_names()
             .iter()
             .any(|name| name == "mcp_call"));
+
+        let mounted = parts.mount();
+        assert!(mounted.get("mcp_search").is_some());
+        assert!(mounted.get("mcp_call").is_some());
+        parts.withdraw_mcp_tools().await;
+        assert!(mounted.get("mcp_search").is_none());
+        assert!(mounted.get("mcp_call").is_none());
     }
 
     #[tokio::test]

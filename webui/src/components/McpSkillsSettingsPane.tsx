@@ -134,6 +134,7 @@ const KNOWN_MCP_KEYS = new Set([
   'max_concurrent_calls',
   'scope',
   'timeout_ms',
+  'description',
 ]);
 
 function serializeServersToJson(servers: McpServerConfigEntry[]): string {
@@ -160,6 +161,7 @@ function serializeServersToJson(servers: McpServerConfigEntry[]): string {
       obj.maxConcurrentCalls = s.maxConcurrentCalls;
     }
     if (typeof s.timeout_ms === 'number' && s.timeout_ms > 0) obj.timeout_ms = s.timeout_ms;
+    if (s.description && s.description.trim()) obj.description = s.description.trim();
     if (s.trust) obj.trust = true;
     if (s.autoApprove && s.autoApprove.length > 0) obj.autoApprove = s.autoApprove;
     if (s.disabled) obj.disabled = true;
@@ -211,6 +213,7 @@ function parseJsoncToServers(raw: string): { servers: McpServerConfigEntry[]; er
             ? entry.scope
             : 'project',
         timeout_ms: typeof entry.timeout_ms === 'number' ? entry.timeout_ms : undefined,
+        description: typeof entry.description === 'string' ? entry.description : '',
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
       });
     }
@@ -1399,6 +1402,23 @@ export function McpSkillsSettingsPane({
                             </label>
                           )}
                         </div>
+
+                        {/* 单行紧凑描述输入（桌面与手机端均保持单行水平排布） */}
+                        <label class="mcp-field is-inline-row">
+                          <span>{t('settings.mcpDescription')}</span>
+                          <input
+                            type="text"
+                            class="mcp-field-input"
+                            value={srv.description || ''}
+                            placeholder={t('settings.mcpDescriptionPlaceholder')}
+                            onInput={(e) => {
+                              const val = (e.target as HTMLInputElement).value;
+                              updateMcpServers((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, description: val } : item)),
+                              );
+                            }}
+                          />
+                        </label>
 
                         {/* 短选项统一单行紧凑排布 */}
                         <div class="mcp-compact-row">

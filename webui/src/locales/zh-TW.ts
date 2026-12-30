@@ -1731,6 +1731,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.undoReset': '撤銷',
   'settings.enableToggle': '啟用/停用',
   'settings.mcpName': '服務名稱',
+  'settings.mcpDescription': '描述',
+  'settings.mcpDescriptionPlaceholder': '用一句話描述目前 MCP 的用途',
   'settings.mcpTransport': '傳輸方式',
   'settings.sourcePlugin': '外掛',
   'settings.sourceBuiltin': '內建',

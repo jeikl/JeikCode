@@ -55,9 +55,10 @@ pub use oauth::{
 pub use pool::{CachedMcpRegistry, ProjectMcpHandle, ProjectMcpPool, MCP_CACHE_MAX};
 pub use registry::{project_trust_key, McpConnectEvent, McpRegistry};
 pub use schema_cache::{
-    cached_global_session_mcp_schema, cached_session_mcp_schema, ensure_global_session_mcp_schema,
-    ensure_session_mcp_schema, invalidate_global_session_mcp_schema,
-    refresh_global_session_mcp_schema, refresh_session_mcp_schema, SessionMcpSchemaSnapshot,
+    cached_global_session_mcp_schema, cached_global_session_mcp_schema_status,
+    cached_session_mcp_schema, ensure_global_session_mcp_schema, ensure_session_mcp_schema,
+    invalidate_global_session_mcp_schema, refresh_global_session_mcp_schema,
+    refresh_session_mcp_schema, SessionMcpSchemaSnapshot,
 };
 pub use search_tool::{
     approval_display_identity, approval_persist_target, unwrap_mcp_call_event_for_display,

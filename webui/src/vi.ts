@@ -1745,6 +1745,8 @@ Vui lòng ưu tiên chú ý đến nhu cầu bình luận và danh tính của n
   'settings.undoReset': 'Hoàn tác',
   'settings.enableToggle': 'Bật/tắt',
   'settings.mcpName': 'Tên máy chủ',
+  'settings.mcpDescription': 'Mô tả',
+  'settings.mcpDescriptionPlaceholder': 'Mô tả ngắn gọn trong một câu chức năng của MCP này',
   'settings.mcpTransport': 'Giao thức truyền',
   'settings.sourcePlugin': 'Plugin',
   'settings.sourceBuiltin': 'Mặc định',

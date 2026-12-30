@@ -182,6 +182,8 @@ pub struct McpRegistry {
     global_pool_servers: Arc<std::sync::RwLock<HashSet<String>>>,
     /// Allowed configured servers, including those still inside initialize().
     configured_servers: Arc<std::sync::RwLock<HashSet<String>>>,
+    /// 已配置服务的启动身份指纹（`server_name -> spawn_identity()`），供全局/跨槽位状态复用精确比对。
+    configured_identities: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     /// Channel for connection status events (used by TUI to display in scrollback).
     connect_events: Option<mpsc::UnboundedSender<McpConnectEvent>>,
     /// Level-triggered, broadcast readiness for all initial connection attempts.
@@ -198,6 +200,8 @@ pub struct McpRegistry {
     /// Exact model-visible alias -> original MCP identity. This is authoritative
     /// for routing and persistent approval; sanitized names are not reversible.
     tool_aliases: Arc<std::sync::RwLock<BTreeMap<String, (String, String)>>>,
+    /// 已发现工具的同步元数据快照（key 为完整别名 `mcp__{server}__{tool}`），供同步策略方法查询。
+    discovered_tools: Arc<std::sync::RwLock<BTreeMap<String, McpToolInfo>>>,
     /// Current initialize-time instructions, keyed by the configured server name.
     /// This is live connection state: it is never copied into session persistence.
     server_instructions: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
@@ -248,12 +252,14 @@ impl McpRegistry {
             status_overrides: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             global_pool_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
             configured_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            configured_identities: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             connect_events: None,
             initial_ready: watch::channel(false).0,
             cancelled: watch::channel(false).0,
             trusted_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
             auto_approved_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
             tool_aliases: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            discovered_tools: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             server_instructions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             server_descriptions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             tool_cache: Arc::new(RwLock::new(BTreeMap::new())),
@@ -281,12 +287,14 @@ impl McpRegistry {
                 status_overrides: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
                 global_pool_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
                 configured_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
+                configured_identities: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
                 connect_events: Some(tx),
                 initial_ready: watch::channel(false).0,
                 cancelled: watch::channel(false).0,
                 trusted_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
                 auto_approved_tools: Arc::new(std::sync::RwLock::new(HashSet::new())),
                 tool_aliases: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+                discovered_tools: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
                 server_instructions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
                 server_descriptions: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
                 tool_cache: Arc::new(RwLock::new(BTreeMap::new())),
@@ -408,6 +416,43 @@ impl McpRegistry {
             .cloned()
     }
 
+    /// 同步读取已发现工具的元数据快照，供 `risk()` / `read_only_call()` / `mcp_call` 使用。
+    pub fn resolve_discovered_tool(&self, alias: &str) -> Option<McpToolInfo> {
+        self.discovered_tools
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(alias)
+            .cloned()
+    }
+
+    /// 精确核对某个服务是否以相同的启动身份指纹配置在当前注册表中。
+    pub fn has_matching_config(&self, server: &str, spawn_identity: &str) -> bool {
+        self.configured_identities
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(server)
+            .is_some_and(|identity| identity == spawn_identity)
+    }
+
+    /// 核对当前注册表的全部已配置服务身份指纹集合是否与目标完全一致。
+    pub fn matches_configured_identities(&self, expected: &BTreeMap<String, String>) -> bool {
+        let stored = self
+            .configured_identities
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        &*stored == expected
+    }
+
+    /// 非阻塞读取指定服务当前已缓存的工具列表。
+    pub async fn cached_tools_for_server_nonblocking(&self, server: &str) -> Vec<McpToolInfo> {
+        self.tool_cache
+            .read()
+            .await
+            .get(server)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Stable model-visible server summaries and fully-qualified tool names.
     /// Aliases come from background discovery without mounting kernel tools.
     pub async fn server_catalog(&self) -> Vec<(String, String, Vec<String>)> {
@@ -457,21 +502,45 @@ impl McpRegistry {
     /// Replace one server's discovered aliases atomically so search/call
     /// routing follows tools/list without mounting kernel tools.
     fn replace_discovered_tool_aliases(&self, server: &str, tools: &[McpToolInfo]) {
-        let mut aliases = self
-            .tool_aliases
+        let mut accepted = Vec::new();
+        {
+            let mut aliases = self
+                .tool_aliases
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            aliases.retain(|_, (owner, _)| owner != server);
+            for tool in tools.iter().filter(|tool| tool.server_name == server) {
+                let alias = super::tool::mcp_tool_full_name(server, &tool.tool_name);
+                if let Some(existing) = aliases.get(&alias) {
+                    if existing != &(server.to_string(), tool.tool_name.clone()) {
+                        eprintln!("[mcp] tool catalog alias collision skipped: {alias}");
+                        continue;
+                    }
+                }
+                aliases.insert(alias.clone(), (server.to_string(), tool.tool_name.clone()));
+                accepted.push((alias, tool.clone()));
+            }
+        }
+        // 与 tool_aliases 保持固定加锁顺序（先释放 aliases 再获取 discovered_tools），避免死锁。
+        let mut discovered = self
+            .discovered_tools
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aliases.retain(|_, (owner, _)| owner != server);
-        for tool in tools.iter().filter(|tool| tool.server_name == server) {
-            let alias = super::tool::mcp_tool_full_name(server, &tool.tool_name);
-            if let Some(existing) = aliases.get(&alias) {
-                if existing != &(server.to_string(), tool.tool_name.clone()) {
-                    eprintln!("[mcp] tool catalog alias collision skipped: {alias}");
-                    continue;
-                }
-            }
-            aliases.insert(alias, (server.to_string(), tool.tool_name.clone()));
+        discovered.retain(|_, info| info.server_name != server);
+        for (alias, tool) in accepted {
+            discovered.insert(alias, tool);
         }
+    }
+
+    fn clear_server_discovered_tools(&self, server: &str) {
+        self.tool_aliases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, (owner, _)| owner != server);
+        self.discovered_tools
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, info| info.server_name != server);
     }
 
     /// Return the currently known model-visible aliases for one original server.
@@ -684,13 +753,23 @@ impl McpRegistry {
         )
     }
 
-    /// 仅从 `$JEIKCODE_HOME/mcp.json` 构建用于探测 `scope = "session"` 的短生命周期注册表。
-    pub(crate) fn from_global_session_config_background() -> Self {
+    /// 使用指定的已过滤 `scope = "session"` 配置构建短生命周期探测注册表。
+    pub(crate) fn from_session_configs_background(configs: Vec<McpServerConfig>) -> Self {
         Self::from_loaded_configs_background(
-            load_global_mcp_config(),
+            Ok(configs),
             None,
             None,
             super::config::McpScope::Session,
+        )
+    }
+
+    /// 使用指定的非 session 配置集合构建后台连接注册表（供全局未命中服务按需补连）。
+    pub(crate) fn from_non_session_configs_background(configs: Vec<McpServerConfig>) -> Self {
+        Self::from_loaded_configs_background(
+            Ok(configs),
+            None,
+            None,
+            super::config::McpScope::Project,
         )
     }
 
@@ -768,6 +847,15 @@ impl McpRegistry {
                 Err(poisoned) => poisoned.into_inner(),
             };
             names.extend(configs.iter().map(|config| config.name.clone()));
+        }
+        {
+            let mut identities = registry
+                .configured_identities
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for config in &configs {
+                identities.insert(config.name.clone(), config.spawn_identity());
+            }
         }
 
         if !configs.is_empty() {
@@ -1032,6 +1120,15 @@ impl McpRegistry {
             names.extend(configs.iter().map(|config| config.name.clone()));
         }
         {
+            let mut identities = registry
+                .configured_identities
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for config in &configs {
+                identities.insert(config.name.clone(), config.spawn_identity());
+            }
+        }
+        {
             let mut pending = match registry.pending_configs.write() {
                 Ok(pending) => pending,
                 Err(poisoned) => poisoned.into_inner(),
@@ -1204,6 +1301,16 @@ impl McpRegistry {
             configured.clear();
             configured.extend(new_by_name.keys().cloned());
         }
+        {
+            let mut identities = self
+                .configured_identities
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            identities.clear();
+            for (name, config) in &new_by_name {
+                identities.insert(name.clone(), config.spawn_identity());
+            }
+        }
         for config in new_by_name.values() {
             self.apply_trust_from_config(config);
             self.record_server_description(&config.name, &config.description);
@@ -1244,10 +1351,7 @@ impl McpRegistry {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(name);
-        self.tool_aliases
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|_, (owner, _)| owner != name);
+        self.clear_server_discovered_tools(name);
         self.server_descriptions
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1258,6 +1362,10 @@ impl McpRegistry {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(name);
             self.configured_servers
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(name);
+            self.configured_identities
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(name);
@@ -1344,6 +1452,10 @@ impl McpRegistry {
                 poisoned.into_inner().insert(config.name.clone());
             }
         }
+        self.configured_identities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(config.name.clone(), config.spawn_identity());
         // Trust is config-based, not connection-based: record it up front so a tool's
         // risk() can consult it (and so a reconnect after a transient failure is still
         // trusted).
@@ -1586,6 +1698,7 @@ impl McpRegistry {
                 }
                 Err(e) => {
                     self.tool_cache.write().await.remove(&server_name);
+                    self.clear_server_discovered_tools(&server_name);
                     let message = format!("tools/list failed: {}", e);
                     self.status_overrides
                         .write()
@@ -1663,6 +1776,7 @@ impl McpRegistry {
             }
             Err(e) => {
                 self.tool_cache.write().await.remove(server_name);
+                self.clear_server_discovered_tools(server_name);
                 let message = format!("tools/list failed: {}", e);
                 self.status_overrides
                     .write()
@@ -2032,7 +2146,15 @@ impl McpRegistry {
         if let Ok(mut configured) = self.configured_servers.write() {
             configured.clear();
         }
+        self.configured_identities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.tool_aliases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.discovered_tools
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -2062,12 +2184,14 @@ impl McpRegistry {
             status_overrides: self.status_overrides.clone(),
             global_pool_servers: self.global_pool_servers.clone(),
             configured_servers: self.configured_servers.clone(),
+            configured_identities: self.configured_identities.clone(),
             connect_events: self.connect_events.clone(),
             initial_ready: self.initial_ready.clone(),
             cancelled: self.cancelled.clone(),
             trusted_servers: self.trusted_servers.clone(),
             auto_approved_tools: self.auto_approved_tools.clone(),
             tool_aliases: self.tool_aliases.clone(),
+            discovered_tools: self.discovered_tools.clone(),
             server_instructions: self.server_instructions.clone(),
             server_descriptions: self.server_descriptions.clone(),
             tool_cache: self.tool_cache.clone(),
@@ -2329,6 +2453,18 @@ mod tests {
                         annotations: None,
                     },
                     super::super::types::McpToolDefinition {
+                        name: "read_info".to_string(),
+                        description: "Read-only info lookup".to_string(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "key": { "type": "string" } }
+                        }),
+                        annotations: Some(super::super::types::McpToolAnnotations {
+                            read_only_hint: Some(true),
+                            destructive_hint: Some(false),
+                        }),
+                    },
+                    super::super::types::McpToolDefinition {
                         name: "update_record".to_string(),
                         description: "Update one domain record".to_string(),
                         input_schema: serde_json::json!({
@@ -2436,9 +2572,36 @@ mod tests {
         use jeikcode_kernel::tool::Tool;
 
         let rejected = call
-            .execute(r#"{"tool":"mcp__wrapper__echo","params":{}}"#, &ctx)
+            .execute(r#"{"tool":"mcp__wrapper__missing","params":{}}"#, &ctx)
             .await;
-        assert!(rejected.is_error, "calls require a prior schema search");
+        assert!(rejected.is_error, "unknown tools must be rejected");
+
+        // 模拟后台发现完成，验证方案 A：未先 mcp_search 也能直接调用并拥有准确策略/并发判定。
+        registry.finish_initial_connections();
+        let _ = registry.list_all_tools_cached().await;
+        assert_eq!(
+            call.call_target_name(r#"{"tool":"mcp__wrapper__read_info","params":{}}"#)
+                .as_deref(),
+            Some("mcp__wrapper__read_info")
+        );
+        assert_eq!(
+            call.read_only_call(r#"{"tool":"mcp__wrapper__read_info","params":{}}"#),
+            Some(true)
+        );
+        assert!(call.parallel_safe(r#"{"tool":"mcp__wrapper__read_info","params":{}}"#));
+        assert!(!call.parallel_safe(r#"{"tool":"mcp__wrapper__echo","params":{}}"#));
+        assert_eq!(
+            call.risk(r#"{"tool":"mcp__wrapper__read_info","params":{}}"#),
+            jeikcode_kernel::tool::RiskLevel::Safe
+        );
+        let direct_null_params = call
+            .execute(r#"{"tool":"mcp__wrapper__echo","params":null}"#, &ctx)
+            .await;
+        assert!(
+            !direct_null_params.is_error,
+            "{}",
+            direct_null_params.content
+        );
 
         let fuzzy_without_server = search.execute(r#"{"query":"echo input"}"#, &ctx).await;
         assert!(fuzzy_without_server.is_error);
@@ -2525,6 +2688,25 @@ mod tests {
             jeikcode_kernel::event::AgentEvent::ToolBatchStarted { calls, .. } => {
                 assert_eq!(calls[0].name, "mcp__wrapper__echo");
                 assert_eq!(calls[0].arguments, r#"{"value":"hello"}"#);
+            }
+            _ => panic!("unexpected event"),
+        }
+
+        let bad_batch = crate::mcp::search_tool::unwrap_mcp_call_event_for_display(
+            jeikcode_kernel::event::AgentEvent::ToolBatchStarted {
+                batch_id: "b2".into(),
+                calls: vec![jeikcode_kernel::event::ToolBatchCall {
+                    id: "c2".into(),
+                    name: "mcp_call".into(),
+                    arguments: "{bad".into(),
+                    parallel_safe: false,
+                }],
+            },
+        );
+        match bad_batch {
+            jeikcode_kernel::event::AgentEvent::ToolBatchStarted { calls, .. } => {
+                assert_eq!(calls[0].name, "mcp_call");
+                assert_eq!(calls[0].arguments, "{bad");
             }
             _ => panic!("unexpected event"),
         }

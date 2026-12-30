@@ -3982,6 +3982,7 @@ export interface McpServerConfigEntry {
   maxConcurrentCalls?: number;
   scope?: 'project' | 'session' | 'global';
   timeout_ms?: number;
+  description?: string;
   extra?: Record<string, unknown>;
 }
 

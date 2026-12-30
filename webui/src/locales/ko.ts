@@ -1731,6 +1731,8 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.undoReset': '되돌리기',
   'settings.enableToggle': '활성화/비활성화',
   'settings.mcpName': '서버 이름',
+  'settings.mcpDescription': '설명',
+  'settings.mcpDescriptionPlaceholder': '이 MCP의 용도를 한 문장으로 간단히 설명',
   'settings.mcpTransport': '전송 방식',
   'settings.sourcePlugin': '플러그인',
   'settings.sourceBuiltin': '기본 제공',

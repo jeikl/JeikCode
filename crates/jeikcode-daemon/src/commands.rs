@@ -767,7 +767,7 @@ async fn exec_compact(
     let preloaded_native = load_native_command_session(&working_dir, project_hash.as_deref(), sid);
     let skip_compacting_broadcast = match &preloaded_native {
         Ok(Some(native)) => {
-            is_zero_ms_precompute_ready_for_compact(native, &arg, provider.as_deref())
+            is_zero_ms_precompute_ready_for_compact(native, &working_dir, &arg, provider.as_deref())
         }
         _ => false,
     };
@@ -927,6 +927,7 @@ async fn exec_compact(
 /// `<id>.precompact.json` 侧文件时返回 `true`，使无参 `/compact` 0ms 跳过 `"compacting"` 状态防闪烁。
 fn is_zero_ms_precompute_ready_for_compact(
     session: &NativeCommandSession,
+    working_dir: &std::path::Path,
     arg: &str,
     provider_name: Option<&str>,
 ) -> bool {
@@ -976,9 +977,28 @@ fn is_zero_ms_precompute_ready_for_compact(
         return false;
     }
     let budget = jeikcode_kernel::agent::input_watermark_budget(raw_window);
-    session
-        .manager
-        .has_ready_precompact(sid, msgs, used_tokens, &rt_cfg, budget)
+    let mut mcp_servers: Vec<String> = jeikcode_capabilities::mcp::load_mcp_config(working_dir)
+        .ok()
+        .map(|configs| {
+            configs
+                .into_iter()
+                .filter(|cfg| !cfg.disabled)
+                .map(|cfg| cfg.name)
+                .collect()
+        })
+        .unwrap_or_default();
+    mcp_servers.sort();
+    mcp_servers.dedup();
+    let mcp_enabled = !mcp_servers.is_empty();
+    session.manager.has_ready_precompact(
+        sid,
+        msgs,
+        used_tokens,
+        &rt_cfg,
+        budget,
+        mcp_enabled,
+        &mcp_servers,
+    )
 }
 
 fn exec_config() -> anyhow::Result<CommandResult> {

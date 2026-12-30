@@ -32610,7 +32610,7 @@ async fn flush_pending_mcp_cache_reload(state: &AppState, project_dir: Option<&s
     }
     let daemon_dir = { state.project.read().await.working_dir.clone() };
     let target_dir = project_dir.unwrap_or(daemon_dir.as_path());
-    let _ = state.mcp_pool.reload_global().await;
+    let _ = state.mcp_pool.evict_global().await;
     let registry = state.mcp_pool.reload_all(target_dir).await;
     if target_dir == daemon_dir.as_path() {
         *state.mcp_registry.write().await = registry;
@@ -32619,37 +32619,62 @@ async fn flush_pending_mcp_cache_reload(state: &AppState, project_dir: Option<&s
 
 /// 构建纯全局 MCP 状态快照（仅读取 `$JEIKCODE_HOME/mcp.json`，不绑定工作目录，
 /// 也不受任意工作区 `.mcp.json` / `.jeikcode/mcp.json` 的 `disabled`、同名覆盖或信任门控干扰）。
+/// 优先按 `(name, spawn_identity)` 复用已有项目槽位与 `by_identity` 探测缓存，避免重复拉起进程。
 pub(crate) async fn build_global_mcp_status(state: &AppState) -> McpStatusResponse {
     flush_pending_mcp_cache_reload(state, None).await;
-    let registry = state.mcp_pool.global_registry().await;
     let all_cfgs = jeikcode_capabilities::mcp::load_global_mcp_config().unwrap_or_default();
+    let daemon_dir = { state.project.read().await.working_dir.clone() };
+    let mut statuses = Vec::new();
+    let mut tools = Vec::new();
+    let mut uncovered_non_session = Vec::new();
+    for cfg in &all_cfgs {
+        if cfg.scope == jeikcode_capabilities::mcp::McpScope::Session {
+            continue;
+        }
+        if let Some((status, server_tools)) = state
+            .mcp_pool
+            .find_cached_server_snapshot(Some(&daemon_dir), &cfg.name, &cfg.spawn_identity())
+            .await
+        {
+            statuses.push((cfg.name.clone(), status));
+            tools.extend(server_tools);
+        } else {
+            uncovered_non_session.push(cfg.clone());
+        }
+    }
+    if !uncovered_non_session.is_empty() {
+        let fallback_reg = state
+            .mcp_pool
+            .ensure_global_uncovered_registry(uncovered_non_session)
+            .await;
+        statuses.extend(fallback_reg.server_statuses().await);
+        tools.extend(fallback_reg.list_all_tools_cached().await);
+    }
     let has_session_servers = all_cfgs
         .iter()
         .any(|c| c.scope == jeikcode_capabilities::mcp::McpScope::Session);
-    let session_schema = match jeikcode_capabilities::mcp::cached_global_session_mcp_schema().await
-    {
-        Some(snapshot) => snapshot,
-        None => {
-            if has_session_servers {
-                tokio::spawn(async {
-                    let _ = jeikcode_capabilities::mcp::ensure_global_session_mcp_schema().await;
-                });
-            }
-            jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot::default()
+    let session_schema = if has_session_servers {
+        let (snapshot, complete) =
+            jeikcode_capabilities::mcp::cached_global_session_mcp_schema_status().await;
+        if !complete {
+            tokio::spawn(async {
+                let _ = jeikcode_capabilities::mcp::ensure_global_session_mcp_schema().await;
+            });
         }
+        snapshot
+    } else {
+        jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot::default()
     };
-    let mut statuses = registry.server_statuses().await;
     statuses.extend(session_schema.statuses.clone());
-    assemble_mcp_status_response(
-        registry,
-        None,
+    tools.extend(session_schema.tools.clone());
+    finalize_mcp_status_response(
         statuses,
+        tools,
         &all_cfgs,
         Vec::new(),
         true,
         &session_schema,
     )
-    .await
 }
 
 /// Build the full MCP status response for ONE project. Shared by `GET /mcp/status`
@@ -32714,6 +32739,24 @@ async fn assemble_mcp_status_response(
     trusted: bool,
     session_schema: &jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot,
 ) -> McpStatusResponse {
+    // Fetch the tool list once (was previously re-fetched per connected server).
+    let mut tools = registry.list_all_tools_cached().await;
+    if let Some(session_registry) = session_registry {
+        tools.extend(session_registry.list_all_tools_cached().await);
+    } else {
+        tools.extend(session_schema.tools.clone());
+    }
+    finalize_mcp_status_response(statuses, tools, all_cfgs, blocked, trusted, session_schema)
+}
+
+fn finalize_mcp_status_response(
+    statuses: Vec<(String, jeikcode_capabilities::mcp::ServerStatus)>,
+    tools: Vec<jeikcode_capabilities::mcp::McpToolInfo>,
+    all_cfgs: &[jeikcode_capabilities::mcp::McpServerConfig],
+    blocked: Vec<String>,
+    trusted: bool,
+    session_schema: &jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot,
+) -> McpStatusResponse {
     // Surface configured-but-not-yet-connected global/project servers as `connecting` so
     // a slow handshake (especially remote HTTP) renders as "connecting", not an empty
     // panel. Blocked (untrusted-project) servers are excluded because they already appear
@@ -32750,14 +32793,6 @@ async fn assemble_mcp_status_response(
         }
     }
     statuses.sort_by(|left, right| left.0.cmp(&right.0));
-
-    // Fetch the tool list once (was previously re-fetched per connected server).
-    let mut tools = registry.list_all_tools_cached().await;
-    if let Some(session_registry) = session_registry {
-        tools.extend(session_registry.list_all_tools_cached().await);
-    } else {
-        tools.extend(session_schema.tools.clone());
-    }
     let servers = build_mcp_server_rows(statuses, &tools);
     McpStatusResponse {
         servers,
@@ -32870,7 +32905,7 @@ pub(crate) async fn reload_capabilities_and_live_runtime_status(
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| daemon_dir.clone());
         let registry = if all_projects {
-            let _ = state.mcp_pool.reload_global().await;
+            state.mcp_pool.evict_global().await;
             state.mcp_pool.reload_all(&project_dir).await
         } else {
             state.mcp_pool.reload_full(&project_dir).await

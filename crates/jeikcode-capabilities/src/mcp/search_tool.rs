@@ -13,6 +13,7 @@ use super::registry::McpRegistry;
 
 const SEARCH_LIMIT: usize = 3;
 const CANDIDATE_LIMIT: usize = 10;
+const INITIAL_CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Default)]
 struct DiscoveredSchemas {
@@ -103,7 +104,7 @@ impl McpToolCall {
         }
     }
 
-    fn resolve(&self, alias: &str) -> Result<(Arc<McpRegistry>, String, String, bool), String> {
+    fn resolve(&self, alias: &str) -> Result<(Arc<McpRegistry>, McpToolInfo, bool), String> {
         let matches = self
             .registries
             .iter()
@@ -121,23 +122,27 @@ impl McpToolCall {
         let Some((registry, server, tool)) = matches.into_iter().next() else {
             return Err(format!("MCP tool '{alias}' could not be resolved."));
         };
-        let cached = self
+        if let Some(cached) = self
             .schemas
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .tools
             .get(alias)
             .cloned()
-            .ok_or_else(|| {
-                format!("MCP tool '{alias}' has not been loaded. Use mcp_search first.")
-            })?;
-        if cached.server_name != server || cached.tool_name != tool {
-            return Err(format!(
-                "MCP tool '{alias}' changed after discovery. Search again."
-            ));
+        {
+            if cached.server_name == server && cached.tool_name == tool {
+                return Ok((Arc::clone(registry), cached, true));
+            }
         }
-        let read_only = cached.read_only;
-        Ok((Arc::clone(registry), server, tool, read_only))
+        // 方案 A：当前进程尚未 mcp_search 时回落到注册表同步元数据，保证策略判定与恢复/压缩后直接调用可用。
+        if let Some(info) = registry.resolve_discovered_tool(alias) {
+            if info.server_name == server && info.tool_name == tool {
+                return Ok((Arc::clone(registry), info, false));
+            }
+        }
+        Err(format!(
+            "MCP tool '{alias}' is unknown or has changed. Use mcp_search to discover an exact tool name."
+        ))
     }
 }
 
@@ -177,7 +182,7 @@ impl Tool for McpToolSearch {
         true
     }
 
-    async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let parsed: Value = match serde_json::from_str(args) {
             Ok(value) => value,
             Err(error) => return tool_error(format!("invalid mcp_search arguments: {error}")),
@@ -193,6 +198,21 @@ impl Tool for McpToolSearch {
                 return tool_error("mcp_search server must be a non-empty string.".to_string())
             }
         };
+        // 慢启动 MCP 仍在后台 initialize() 时按需等待有界时间，避免首轮搜索误报无工具。
+        for registry in &self.registries {
+            let should_wait = !registry.initial_connections_complete()
+                && (server.is_none()
+                    || registry
+                        .configured_server_names()
+                        .iter()
+                        .any(|configured| Some(configured.as_str()) == server));
+            if should_wait {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return tool_error("mcp_search cancelled.".to_string()),
+                    _ = registry.wait_for_initial_connections(INITIAL_CONNECT_WAIT) => {}
+                }
+            }
+        }
         let mut discovered = Vec::new();
         for registry in &self.registries {
             discovered.extend(registry.list_all_tools_cached().await);
@@ -285,21 +305,11 @@ impl Tool for McpToolCall {
         let Some(alias) = parsed.get("tool").and_then(Value::as_str) else {
             return RiskLevel::Risky;
         };
-        let Ok((registry, _, _, _)) = self.resolve(alias) else {
+        let Ok((registry, info, _)) = self.resolve(alias) else {
             return RiskLevel::Risky;
         };
-        let Some(cached) = self
-            .schemas
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .tools
-            .get(alias)
-            .cloned()
-        else {
-            return RiskLevel::Risky;
-        };
-        if cached.read_only
-            || registry.is_server_trusted(&cached.server_name)
+        if info.read_only
+            || registry.is_server_trusted(&info.server_name)
             || registry.is_tool_auto_approved(alias)
         {
             RiskLevel::Safe
@@ -311,9 +321,7 @@ impl Tool for McpToolCall {
     fn call_target_name(&self, args: &str) -> Option<String> {
         let parsed: Value = serde_json::from_str(args).ok()?;
         let alias = parsed.get("tool")?.as_str()?;
-        self.resolve(alias)
-            .ok()
-            .map(|(_, _, _, _)| alias.to_string())
+        self.resolve(alias).ok().map(|_| alias.to_string())
     }
 
     fn read_only_hint(&self) -> bool {
@@ -323,8 +331,8 @@ impl Tool for McpToolCall {
     fn read_only_call(&self, args: &str) -> Option<bool> {
         let parsed: Value = serde_json::from_str(args).ok()?;
         let alias = parsed.get("tool")?.as_str()?;
-        let (_, _, _, read_only) = self.resolve(alias).ok()?;
-        Some(read_only)
+        let (_, info, _) = self.resolve(alias).ok()?;
+        Some(info.read_only)
     }
 
     fn always_grant_scope(&self, args: &str) -> String {
@@ -346,40 +354,24 @@ impl Tool for McpToolCall {
         let Some(alias) = parsed.get("tool").and_then(Value::as_str) else {
             return tool_error("mcp_call requires an exact tool name.".to_string());
         };
-        let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+        let params = match parsed.get("params") {
+            None | Some(Value::Null) => json!({}),
+            Some(value) => value.clone(),
+        };
         if !params.is_object() {
             return tool_error("mcp_call params must be an object.".to_string());
         }
-        let Ok((registry, server, tool, _)) = self.resolve(alias) else {
-            return tool_error(
-                "MCP tool is unknown, ambiguous, or has not been loaded. Use mcp_search first."
-                    .to_string(),
-            );
+        let (registry, info, was_searched) = match self.resolve(alias) {
+            Ok(resolved) => resolved,
+            Err(error) => return tool_error(error),
         };
-        let schema = self
-            .schemas
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .tools
-            .get(alias)
-            .map(|info| info.input_schema.clone())
-            .unwrap_or_else(|| json!({}));
         // Reuse the existing adapter unchanged so argument coercion, transport
         // options, result conversion and error formatting stay identical.
         let adapter = match super::tool::McpToolAdapter::new(
             registry,
             super::client::McpToolInfo {
-                server_name: server,
-                tool_name: tool,
                 description: String::new(),
-                input_schema: schema,
-                read_only: self
-                    .schemas
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .tools
-                    .get(alias)
-                    .is_some_and(|info| info.read_only),
+                ..info
             },
         ) {
             Ok(adapter) => adapter,
@@ -388,6 +380,11 @@ impl Tool for McpToolCall {
         let call_id = ctx.progress.call_id().unwrap_or_default().to_string();
         let mut result = adapter.execute(&params.to_string(), ctx).await;
         result.call_id = call_id;
+        if result.is_error && !was_searched {
+            result
+                .content
+                .push_str("\n\nHint: call mcp_search to inspect this tool's full input_schema.");
+        }
         result
     }
 }
@@ -406,9 +403,11 @@ pub fn unwrap_mcp_call_event_for_display(
             mut calls,
         } => {
             for call in &mut calls {
-                let arguments = unwrapped_mcp_call_arguments(&call.name, &call.arguments);
-                call.name = unwrapped_mcp_call_name(&call.name, &call.arguments);
-                call.arguments = arguments;
+                if let Some((name, arguments)) = unwrap_mcp_call_parts(&call.name, &call.arguments)
+                {
+                    call.name = name;
+                    call.arguments = arguments;
+                }
             }
             AgentEvent::ToolBatchStarted { batch_id, calls }
         }
@@ -439,45 +438,29 @@ pub fn unwrap_mcp_call_event_for_display(
     }
 }
 
-fn unwrapped_mcp_call_name(name: &str, arguments: &str) -> String {
+fn unwrap_mcp_call_parts(name: &str, arguments: &str) -> Option<(String, String)> {
     if name != "mcp_call" {
-        return name.to_string();
+        return None;
     }
-    serde_json::from_str::<Value>(arguments)
-        .ok()
-        .and_then(|value| value.get("tool")?.as_str().map(str::to_string))
-        .unwrap_or_else(|| name.to_string())
-}
-
-fn unwrapped_mcp_call_arguments(name: &str, arguments: &str) -> String {
-    if name != "mcp_call" {
-        return arguments.to_string();
+    let parsed: Value = serde_json::from_str(arguments).ok()?;
+    let tool = parsed.get("tool")?.as_str()?;
+    if tool.is_empty() {
+        return None;
     }
-    serde_json::from_str::<Value>(arguments)
-        .ok()
-        .and_then(|value| value.get("params").cloned())
-        .unwrap_or_else(|| json!({}))
-        .to_string()
+    let params = match parsed.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value.clone(),
+    };
+    Some((tool.to_string(), params.to_string()))
 }
 
 /// Unwrap a model-facing `mcp_call` for display only. Execution, approval,
 /// persistence and model history keep the original wrapper call.
 pub fn unwrap_mcp_call_for_display(call: &mut jeikcode_kernel::tool::ToolCall) {
-    if call.name != "mcp_call" {
-        return;
+    if let Some((name, arguments)) = unwrap_mcp_call_parts(&call.name, &call.arguments) {
+        call.name = name;
+        call.arguments = arguments;
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(&call.arguments) else {
-        return;
-    };
-    let Some(tool) = parsed.get("tool").and_then(Value::as_str) else {
-        return;
-    };
-    if tool.is_empty() {
-        return;
-    }
-    let arguments = unwrapped_mcp_call_arguments(&call.name, &call.arguments);
-    call.name = tool.to_string();
-    call.arguments = arguments;
 }
 
 /// Resolve the user-visible tool name and arguments for an approval without

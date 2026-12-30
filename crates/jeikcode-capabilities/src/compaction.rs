@@ -1227,12 +1227,17 @@ impl OverflowCompaction {
         if view.raw_ctx_window == 0 {
             return None;
         }
+        let mcp_ctx = McpSummaryContext {
+            enabled: compaction_summary::compaction_has_mcp_tools(view.tools),
+            had_prior_context: has_prior_mcp_context(None, view.messages),
+            active_servers: extract_active_mcp_servers(view.messages),
+        };
         let Err((base_overhead, usable_budget)) = compaction_summary::check_summary_window_budget(
             view.raw_ctx_window,
             view.tools,
             None,
             None,
-            compaction_summary::compaction_has_mcp_tools(view.tools),
+            &mcp_ctx,
         ) else {
             return None;
         };
@@ -1660,6 +1665,7 @@ impl OverflowCompaction {
             let Some(sc) = g.saved.as_ref() else {
                 return None;
             };
+            let mcp_servers = extract_active_mcp_servers(view.messages);
             match compaction_precompute::evaluate_sidecar_compatibility(
                 sc,
                 view.messages,
@@ -1668,6 +1674,7 @@ impl OverflowCompaction {
                 view.ctx_window,
                 is_cold,
                 compaction_summary::compaction_has_mcp_tools(view.tools),
+                &mcp_servers,
             ) {
                 compaction_precompute::SidecarCompatibility::Compatible => None,
                 compaction_precompute::SidecarCompatibility::Discard { reason } => {
@@ -3225,51 +3232,127 @@ Output strictly in the following Markdown section order and structure; keep ever
 
 /// Appended to the summary template only when the live mounted toolset contains MCP wrappers.
 pub(super) const MCP_SUMMARY_SECTION: &str = "\
-## 4. MCP 工具
+## 4. MCP Tools
 
-仅记录实际使用过或下一步很可能使用、且与当前任务相关的 MCP 工具。检索到但相关度不高的工具不记录。
+Reconcile this section against the latest `<mcp_server_instructions>` server/tool catalog in context.
+- Record ONLY currently mounted MCP tools that were actually used or are very likely to be used next and are relevant to the active task; omit low-relevance search hits.
+- For tools that remain mounted (including ones from the previous summary), keep and merge their latest conclusions and complete `inputSchema`.
+- For MCP tools that have been uninstalled, disabled, or are no longer in the latest catalog, REMOVE them from this section (do NOT keep their schemas or plan to call them next; keep still-useful objective findings in Section 2 only).
 
-每个工具记录：
-- 完整工具名
-- 用途
-- 当前结论：用该工具分析、执行过什么，得出了什么结果
-- 后续用法（如需要）
-- 完整 inputSchema：取历史对话或当前工具上下文中已出现的完整版本";
+For each recorded tool, include:
+- Full tool name
+- Purpose
+- Current findings: what was analyzed or executed with this tool and what result it produced
+- Next use (if needed)
+- Complete `inputSchema` (copy the full version already present in conversation history or current context)";
+
+/// Appended only when MCP is currently disabled AND history/prior summary referenced MCP.
+pub(super) const MCP_DISABLED_NOTICE: &str = "\
+MCP state change: All MCP servers are currently uninstalled or disabled. Output ONLY sections 1-3, omit and remove any previous MCP Tools section, do NOT retain uninstalled MCP tool names, usage instructions, or `inputSchema`, and do NOT plan to call any MCP tools in next steps (keep still-useful objective findings in Section 2 only).";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct McpSummaryContext {
+    pub(super) enabled: bool,
+    pub(super) had_prior_context: bool,
+    pub(super) active_servers: Vec<String>,
+}
+
+const MCP_SUMMARY_HEADINGS: &[&str] = &["## 4. MCP Tools", "## 4. MCP 工具"];
+
+pub(super) fn has_mcp_summary_section(text: &str) -> bool {
+    MCP_SUMMARY_HEADINGS
+        .iter()
+        .any(|heading| text.contains(heading))
+}
+
+pub(super) fn strip_mcp_summary_section(anchor: &str) -> String {
+    let mut current = anchor.to_string();
+    for heading in MCP_SUMMARY_HEADINGS {
+        while let Some(start) = current.find(heading) {
+            let content_start = start + heading.len();
+            let section_end = current[content_start..]
+                .find("\n## ")
+                .map(|offset| content_start + offset + 1)
+                .unwrap_or(current.len());
+            let mut out = String::with_capacity(current.len());
+            out.push_str(&current[..start]);
+            out.push_str(&current[section_end..]);
+            current = out.trim_end().to_string();
+        }
+    }
+    current
+}
+
+pub(super) fn has_prior_mcp_context(previous_anchor: Option<&str>, messages: &[Message]) -> bool {
+    if previous_anchor.is_some_and(has_mcp_summary_section) {
+        return true;
+    }
+    messages.iter().any(|message| {
+        if is_anchor_message(message) && has_mcp_summary_section(&message.text) {
+            return true;
+        }
+        message.role == Role::Assistant
+            && message.tool_calls.iter().any(|call| {
+                matches!(call.name.as_str(), "mcp_call" | "mcp_search")
+                    || call.name.starts_with("mcp__")
+            })
+    })
+}
+
+pub(super) fn extract_active_mcp_servers(messages: &[Message]) -> Vec<String> {
+    let Some(catalog) = messages.iter().rev().find(|message| {
+        message.role == Role::User
+            && message.synthetic
+            && message.text.starts_with("<mcp_server_instructions>")
+    }) else {
+        return Vec::new();
+    };
+    let mut servers: Vec<String> = catalog
+        .text
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter_map(|rest| {
+            let name = rest.split(':').next()?.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect();
+    servers.sort();
+    servers.dedup();
+    servers
+}
 
 /// Build the USER-message text for the summary call. With a `previous_anchor` it instructs
 /// an UPDATE and embeds the prior anchor as a `<previous-summary>` block; otherwise a fresh
 /// CREATE. `focus` appends a steer. The new `transcript` (events to fold in) is appended last.
+#[cfg(test)]
 fn build_summary_prompt(
     previous_anchor: Option<&str>,
     transcript: &str,
     focus: Option<&str>,
 ) -> String {
-    build_summary_prompt_with_mcp(previous_anchor, transcript, focus, false)
+    build_summary_prompt_with_mcp(
+        previous_anchor,
+        transcript,
+        focus,
+        &McpSummaryContext::default(),
+    )
 }
 
-pub(super) fn strip_previous_mcp_summary_section(anchor: &str) -> String {
-    let Some(start) = anchor.find("## 4. MCP 工具") else {
-        return anchor.to_string();
-    };
-    let content_start = start + "## 4. MCP 工具".len();
-    let section_end = anchor[content_start..]
-        .find("\n## ")
-        .map(|offset| content_start + offset + 1)
-        .unwrap_or(anchor.len());
-    let mut out = String::with_capacity(anchor.len());
-    out.push_str(&anchor[..start]);
-    out.push_str(&anchor[section_end..]);
-    out.trim_end().to_string()
-}
-
-fn build_summary_prompt_with_mcp(
+pub(super) fn build_summary_prompt_with_mcp(
     previous_anchor: Option<&str>,
     transcript: &str,
     focus: Option<&str>,
-    mcp_enabled: bool,
+    mcp: &McpSummaryContext,
 ) -> String {
-    let previous_anchor = previous_anchor.map(strip_previous_mcp_summary_section);
-    let previous_anchor = previous_anchor.as_deref();
+    // 仅在全部卸载且走冷路径时预剥离旧 MCP 章节；mcp.enabled==true 时保留上文供模型增量合并与剔除。
+    let stripped_anchor = (!mcp.enabled)
+        .then(|| previous_anchor.map(strip_mcp_summary_section))
+        .flatten();
+    let previous_anchor = if mcp.enabled {
+        previous_anchor
+    } else {
+        stripped_anchor.as_deref()
+    };
     let mut p = String::new();
     match previous_anchor {
         Some(anchor) => {
@@ -3289,9 +3372,18 @@ fn build_summary_prompt_with_mcp(
         ),
     }
     p.push_str(SUMMARY_TEMPLATE);
-    if mcp_enabled {
+    if mcp.enabled {
         p.push_str("\n\n");
         p.push_str(MCP_SUMMARY_SECTION);
+        if !mcp.active_servers.is_empty() {
+            p.push_str(&format!(
+                "\n\nCurrently mounted MCP servers: {}.",
+                mcp.active_servers.join(", ")
+            ));
+        }
+    } else if mcp.had_prior_context {
+        p.push_str("\n\n");
+        p.push_str(MCP_DISABLED_NOTICE);
     }
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         p.push_str(&format!(
@@ -3362,13 +3454,18 @@ impl CompactionStrategy for OverflowCompaction {
             return false;
         }
         // 目标窗口连最小摘要预算都无法满足时，禁止启动后台预压缩以免静默空转烧 Token。
+        let mcp_ctx = McpSummaryContext {
+            enabled: compaction_summary::compaction_has_mcp_tools(view.tools),
+            had_prior_context: has_prior_mcp_context(None, view.messages),
+            active_servers: extract_active_mcp_servers(view.messages),
+        };
         if view.raw_ctx_window > 0
             && compaction_summary::check_summary_window_budget(
                 view.raw_ctx_window,
                 view.tools,
                 None,
                 None,
-                compaction_summary::compaction_has_mcp_tools(view.tools),
+                &mcp_ctx,
             )
             .is_err()
         {
@@ -3793,6 +3890,7 @@ impl CompactionStrategy for OverflowCompaction {
                         nudged: succ.nudged,
                         created_ms: now_ms,
                         mcp_enabled: compaction_summary::compaction_has_mcp_tools(&owned_tools),
+                        mcp_servers: extract_active_mcp_servers(&owned_msgs),
                     };
 
                     if let Some(ref p) = path_bg {
@@ -4182,6 +4280,7 @@ impl CompactionStrategy for OverflowCompaction {
                         new_ctx_window,
                         true,
                         sc.mcp_enabled,
+                        &sc.mcp_servers,
                     ),
                     compaction_precompute::SidecarCompatibility::Compatible
                 ) {
@@ -7018,27 +7117,68 @@ Dependencies verified.
 
     #[test]
     fn mcp_summary_section_tracks_live_wrapper_mounts() {
-        let without_mcp = build_summary_prompt_with_mcp(None, "USER: hi", None, false);
-        assert!(!without_mcp.contains("## 4. MCP 工具"));
-        let with_mcp = build_summary_prompt_with_mcp(None, "USER: hi", None, true);
-        assert!(with_mcp.contains("## 4. MCP 工具"));
+        let without_mcp =
+            build_summary_prompt_with_mcp(None, "USER: hi", None, &McpSummaryContext::default());
+        assert!(!without_mcp.contains("## 4. MCP Tools"));
+        assert!(!without_mcp.contains("All MCP servers are currently uninstalled"));
+
+        let with_mcp = build_summary_prompt_with_mcp(
+            None,
+            "USER: hi",
+            None,
+            &McpSummaryContext {
+                enabled: true,
+                had_prior_context: false,
+                active_servers: vec!["github".into(), "rea".into()],
+            },
+        );
+        assert!(with_mcp.contains("## 4. MCP Tools"));
         assert!(
-            with_mcp.find("## 4. MCP 工具").unwrap()
+            with_mcp.find("## 4. MCP Tools").unwrap()
                 > with_mcp.find("## 3. Notes & User Preferences").unwrap()
         );
-        assert!(with_mcp.contains("检索到但相关度不高的工具不记录"));
+        assert!(with_mcp.contains("Currently mounted MCP servers: github, rea."));
+        assert!(with_mcp.contains("omit low-relevance search hits"));
     }
 
     #[test]
-    fn mcp_summary_update_replaces_previous_section_from_live_state() {
-        let anchor =
-            "## 3. Notes & User Preferences\n- keep\n\n## 4. MCP 工具\nold\n\n## 5. Later\nend";
-        let disabled = build_summary_prompt_with_mcp(Some(anchor), "USER: new", None, false);
-        assert!(!disabled.contains("## 4. MCP 工具"));
+    fn mcp_summary_update_preserves_section_when_enabled_and_notifies_when_disabled() {
+        let anchor = "## 3. Notes & User Preferences\n- keep\n\n## 4. MCP Tools\nold schema\n\n## 5. Later\nend";
+        let disabled = build_summary_prompt_with_mcp(
+            Some(anchor),
+            "USER: new",
+            None,
+            &McpSummaryContext {
+                enabled: false,
+                had_prior_context: true,
+                active_servers: Vec::new(),
+            },
+        );
+        assert!(!disabled.contains("## 4. MCP Tools"));
+        assert!(disabled.contains("All MCP servers are currently uninstalled"));
         assert!(disabled.contains("## 5. Later\nend"));
-        let enabled = build_summary_prompt_with_mcp(Some(anchor), "USER: new", None, true);
-        assert_eq!(enabled.matches("## 4. MCP 工具").count(), 1);
+
+        let enabled = build_summary_prompt_with_mcp(
+            Some(anchor),
+            "USER: new",
+            None,
+            &McpSummaryContext {
+                enabled: true,
+                had_prior_context: true,
+                active_servers: vec!["rea".into()],
+            },
+        );
+        assert!(enabled.contains("old schema"));
+        assert!(enabled.contains("Currently mounted MCP servers: rea."));
+        assert_eq!(enabled.matches("## 4. MCP Tools").count(), 2);
         assert!(enabled.contains("## 5. Later\nend"));
+
+        // 兼容剥离旧中文标题。
+        let legacy = "## 3. Notes & User Preferences\n- keep\n\n## 4. MCP 工具\n旧内容";
+        assert_eq!(
+            strip_mcp_summary_section(legacy),
+            "## 3. Notes & User Preferences\n- keep"
+        );
     }
 
     #[test]
@@ -8276,6 +8416,7 @@ Dependencies verified.
             nudged: false,
             created_ms: 100,
             mcp_enabled: false,
+            mcp_servers: Vec::new(),
         };
         compaction_precompute::save_sidecar_atomic(&sidecar_path, &sc).unwrap();
         msgs[5].text.push_str(" edited");
@@ -8343,11 +8484,86 @@ Dependencies verified.
                 .collect::<Vec<_>>()
                 .join("\n");
             assert_eq!(
-                prompt.contains("## 4. MCP 工具"),
+                prompt.contains("## 4. MCP Tools"),
                 expected,
                 "MCP section must follow the live toolset"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tier1_warm_prefix_preserves_anchor_and_strips_disabled_output() {
+        let anchor_text = format!(
+            "{ANCHOR_SENTINEL}\n## 1. Original User Messages\n- hi\n\n## 4. MCP Tools\n- mcp__rea__open_binary\n"
+        );
+        let msgs = vec![
+            Message::user(anchor_text.clone()),
+            Message::assistant(
+                "used tool",
+                vec![ToolCall {
+                    id: "m1".into(),
+                    name: "mcp_call".into(),
+                    arguments: r#"{"tool":"mcp__rea__open_binary","params":{}}"#.into(),
+                }],
+            ),
+            Message::tool_result("m1", "ok", false),
+            Message::user("continue"),
+            Message::assistant("done", vec![]),
+        ];
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(ScriptedStructuredProvider {
+            responses: Arc::new(std::sync::Mutex::new(vec![vec![
+                StreamEvent::TextDelta(
+                    "## 1. Original User Messages\n- hi\n\n## 2. Task Breakdown, Artifacts & Status\n- ok\n\n## 3. Notes & User Preferences\n- (none)\n\n## 4. MCP Tools\n- mcp__rea__open_binary"
+                        .to_string(),
+                ),
+                StreamEvent::Done { truncated: false },
+            ]])),
+            seen_calls: seen.clone(),
+            ctx_window: 262_000,
+            gate: None,
+        });
+        let view = CompactionView {
+            messages: &msgs,
+            ctx_window: 236_000,
+            used_tokens: 1_000,
+            utilization: 0.01,
+            raw_ctx_window: 262_000,
+            tools: &[],
+            ..CompactionView::default()
+        };
+        let result = compaction_summary::execute_unified_summary(
+            provider.as_ref(),
+            None,
+            &view,
+            &msgs,
+            None,
+            None,
+            None,
+            262_000,
+            None,
+            (None, None),
+        )
+        .await
+        .expect("summary succeeds");
+        let calls = seen.lock().unwrap();
+        let first_prompt_msgs = &calls[0].0;
+        assert_eq!(
+            first_prompt_msgs[0].text, anchor_text,
+            "Tier 1 warm prefix must not mutate prior anchor message"
+        );
+        assert!(
+            first_prompt_msgs
+                .last()
+                .unwrap()
+                .text
+                .contains("All MCP servers are currently uninstalled or disabled"),
+            "disabled MCP with prior history must receive tail status notice"
+        );
+        assert!(
+            !result.anchor_summary.contains("## 4. MCP Tools"),
+            "output guard must strip accidental MCP section when MCP is disabled"
+        );
     }
 
     #[test]
@@ -8374,17 +8590,47 @@ Dependencies verified.
             nudged: false,
             created_ms: 1,
             mcp_enabled: true,
+            mcp_servers: vec!["github".into(), "rea".into()],
         };
         let rt = ContextCompactionRuntimeConfig::default();
         assert_eq!(
             compaction_precompute::evaluate_sidecar_compatibility(
-                &sidecar, &msgs, 10_000, &rt, 262_000, false, true,
+                &sidecar,
+                &msgs,
+                10_000,
+                &rt,
+                262_000,
+                false,
+                true,
+                &["github".into(), "rea".into()],
             ),
             compaction_precompute::SidecarCompatibility::Compatible
         );
         assert_eq!(
             compaction_precompute::evaluate_sidecar_compatibility(
-                &sidecar, &msgs, 10_000, &rt, 262_000, false, false,
+                &sidecar,
+                &msgs,
+                10_000,
+                &rt,
+                262_000,
+                false,
+                false,
+                &[],
+            ),
+            compaction_precompute::SidecarCompatibility::Discard {
+                reason: "mcp_mount_changed"
+            }
+        );
+        assert_eq!(
+            compaction_precompute::evaluate_sidecar_compatibility(
+                &sidecar,
+                &msgs,
+                10_000,
+                &rt,
+                262_000,
+                false,
+                true,
+                &["rea".into()],
             ),
             compaction_precompute::SidecarCompatibility::Discard {
                 reason: "mcp_mount_changed"
@@ -9847,6 +10093,7 @@ Dependencies verified.
             nudged: false,
             created_ms: 1_999_000,
             mcp_enabled: false,
+            mcp_servers: Vec::new(),
         };
         {
             let mut g = strat.rt().slot.lock().unwrap();

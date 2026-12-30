@@ -80,6 +80,111 @@ impl ProjectMcpPool {
         registry
     }
 
+    /// 从已有缓存注册表按 `(name, spawn_identity)` 复用实时状态与工具缓存，
+    /// 避免打开全局设置页时为已连接的 MCP 重复拉起进程。
+    pub async fn find_cached_server_snapshot(
+        &self,
+        preferred_project: Option<&Path>,
+        name: &str,
+        spawn_identity: &str,
+    ) -> Option<(super::types::ServerStatus, Vec<super::client::McpToolInfo>)> {
+        let mut candidates: Vec<Arc<McpRegistry>> = Vec::new();
+        {
+            let slots = self.slots.read().await;
+            if let Some(dir) = preferred_project {
+                let key = project_key(dir);
+                if let Some(slot) = slots.get(&key) {
+                    candidates.push(slot.registry.clone());
+                }
+            }
+            for slot in slots.values() {
+                if !candidates
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &slot.registry))
+                {
+                    candidates.push(slot.registry.clone());
+                }
+            }
+        }
+        if let Some(global) = self.global_slot.read().await.clone() {
+            if !candidates
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &global))
+            {
+                candidates.push(global);
+            }
+        }
+        for reg in candidates {
+            if !reg.has_matching_config(name, spawn_identity) {
+                continue;
+            }
+            let status = reg
+                .server_statuses()
+                .await
+                .into_iter()
+                .find(|(server, _)| server == name)
+                .map(|(_, status)| status)
+                .unwrap_or(super::types::ServerStatus::Connecting);
+            let tools = if matches!(status, super::types::ServerStatus::Connected) {
+                let cached = reg.cached_tools_for_server_nonblocking(name).await;
+                if cached.is_empty() {
+                    reg.list_tools_for_server(name).await
+                } else {
+                    cached
+                }
+            } else {
+                Vec::new()
+            };
+            return Some((status, tools));
+        }
+        None
+    }
+
+    /// 仅针对未被任何已有项目槽位覆盖的全局非 session MCP 按需维护 `global_slot`。
+    pub async fn ensure_global_uncovered_registry(
+        &self,
+        uncovered: Vec<super::config::McpServerConfig>,
+    ) -> Arc<McpRegistry> {
+        let target_ids: std::collections::BTreeMap<String, String> = uncovered
+            .iter()
+            .map(|config| (config.name.clone(), config.spawn_identity()))
+            .collect();
+        if let Some(existing) = self.global_slot.read().await.clone() {
+            if existing.matches_configured_identities(&target_ids) {
+                return existing;
+            }
+        }
+        let _lifecycle = self.global_lifecycle.lock().await;
+        if let Some(existing) = self.global_slot.read().await.clone() {
+            if existing.matches_configured_identities(&target_ids) {
+                return existing;
+            }
+        }
+        let registry = Arc::new(McpRegistry::from_non_session_configs_background(uncovered));
+        spawn_mcp_registry_warmup(registry.clone());
+        let stale = {
+            let mut slot = self.global_slot.write().await;
+            std::mem::replace(&mut *slot, Some(registry.clone()))
+        };
+        if let Some(stale) = stale {
+            if !Arc::ptr_eq(&stale, &registry) {
+                stale.shutdown().await;
+            }
+        }
+        registry
+    }
+
+    /// 释放旧 `global_slot` 并清空全局/按身份共享的 session 探测缓存，
+    /// 避免紧随其后的 `reload_all()` 触发双重拉起与双重探测。
+    pub async fn evict_global(&self) {
+        super::schema_cache::invalidate_global_session_mcp_schema().await;
+        let _lifecycle = self.global_lifecycle.lock().await;
+        let stale = self.global_slot.write().await.take();
+        if let Some(stale) = stale {
+            stale.shutdown().await;
+        }
+    }
+
     /// 重建纯全局 MCP 注册表并清除陈旧的全局 `scope = "session"` 探针快照。
     pub async fn reload_global(&self) -> Arc<McpRegistry> {
         super::GlobalMcpPool::global().reconcile_from_disk().await;
@@ -256,7 +361,7 @@ impl ProjectMcpPool {
         tokio::spawn({
             let project_dir = project_dir.to_path_buf();
             async move {
-                let _ = super::schema_cache::refresh_session_mcp_schema(&project_dir).await;
+                let _ = super::schema_cache::ensure_session_mcp_schema(&project_dir).await;
             }
         });
         let evicted = {
@@ -479,5 +584,46 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         let after = pool.global_registry().await;
         assert!(Arc::ptr_eq(&second, &after));
+    }
+
+    #[tokio::test]
+    async fn find_cached_server_snapshot_reuses_matching_project_slot_without_global_slot() {
+        let pool = Arc::new(ProjectMcpPool::new());
+        let project = tempfile::tempdir().unwrap();
+        let cfg = super::super::config::McpServerConfig {
+            name: "docs".to_string(),
+            disabled: false,
+            description: String::new(),
+            config: super::super::config::McpTransportConfig::Stdio {
+                command: "jeikcode-nonexistent-mcp-test-binary".to_string(),
+                args: vec![],
+                env: Default::default(),
+                timeout_ms: Some(50),
+            },
+            source: super::super::config::McpConfigSource::User,
+            trust: false,
+            auto_approve: vec![],
+            max_concurrent_calls: 1,
+            scope: super::super::config::McpScope::Project,
+        };
+        let identity = cfg.spawn_identity();
+        let reg = Arc::new(McpRegistry::new());
+        let _ = reg.add_server(cfg).await;
+        pool.replace(project.path(), reg).await;
+
+        assert!(pool.global_slot.read().await.is_none());
+        let hit = pool
+            .find_cached_server_snapshot(Some(project.path()), "docs", &identity)
+            .await;
+        assert!(hit.is_some(), "matching project slot should be reused");
+        assert!(
+            pool.global_slot.read().await.is_none(),
+            "reusing project slot must not create global_slot"
+        );
+
+        let miss = pool
+            .find_cached_server_snapshot(Some(project.path()), "docs", "other-identity")
+            .await;
+        assert!(miss.is_none(), "mismatched identity must not reuse");
     }
 }

@@ -1,9 +1,12 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jeikcode_capabilities::mcp::McpRegistry;
-use jeikcode_kernel::hook::LifecycleHooks;
-use jeikcode_kernel::message::Conversation;
+use jeikcode_kernel::hook::{LifecycleHooks, TurnCtx};
+use jeikcode_kernel::message::{Conversation, Message};
+use jeikcode_kernel::provider::ChatOptions;
+use jeikcode_kernel::tool::ToolDef;
 
 pub const MCP_INSTRUCTIONS_HEADER: &str = "<mcp_server_instructions>";
 
@@ -13,6 +16,9 @@ pub const MCP_INSTRUCTIONS_HEADER: &str = "<mcp_server_instructions>";
 pub(crate) struct McpInstructionsHook {
     registries: Vec<Arc<McpRegistry>>,
     last_block: Mutex<Option<Option<String>>>,
+    /// 热缓存窗口内冻结已注入的目录前缀，防止慢启动 MCP 完成后在 Turn 2 击穿 KV 缓存。
+    frozen: AtomicBool,
+    last_request_at_ms: AtomicU64,
 }
 
 impl McpInstructionsHook {
@@ -20,6 +26,8 @@ impl McpInstructionsHook {
         Self {
             registries,
             last_block: Mutex::new(None),
+            frozen: AtomicBool::new(false),
+            last_request_at_ms: AtomicU64::new(0),
         }
     }
 
@@ -53,6 +61,16 @@ impl McpInstructionsHook {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if last.as_ref() == Some(&next) {
+                return;
+            }
+            // 服务全部移除时必须立即清除目录；仅在热缓存窗口内延迟目录扩充/更新，mcp_search 仍实时可见。
+            let is_frozen = self.frozen.load(Ordering::Acquire);
+            let last_ms = self.last_request_at_ms.load(Ordering::Acquire);
+            let now_ms = jeikcode_capabilities::session::now_ms().max(0) as u64;
+            let is_cold = last_ms > 0
+                && now_ms.saturating_sub(last_ms)
+                    >= jeikcode_capabilities::compaction::COLD_CACHE_IDLE_MS;
+            if is_frozen && !is_cold && next.is_some() && matches!(last.as_ref(), Some(Some(_))) {
                 return;
             }
             *last = Some(next.clone());
@@ -118,6 +136,20 @@ impl LifecycleHooks for McpInstructionsHook {
 
     async fn turn_start(&self, convo: &mut Conversation) {
         self.refresh_in_place(convo).await;
+    }
+
+    async fn on_request(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolDef],
+        _options: &ChatOptions,
+        _ctx: &TurnCtx,
+    ) {
+        self.frozen.store(true, Ordering::Release);
+        self.last_request_at_ms.store(
+            jeikcode_capabilities::session::now_ms().max(0) as u64,
+            Ordering::Release,
+        );
     }
 }
 
@@ -191,5 +223,62 @@ mod tests {
         assert!(convo.messages[1].synthetic);
         assert!(convo.messages[1].text.starts_with(MCP_INSTRUCTIONS_HEADER));
         assert_eq!(convo.sacred_floor(), 3);
+    }
+
+    #[tokio::test]
+    async fn warm_cache_defers_catalog_updates_until_cold_boundary() {
+        let registry = Arc::new(McpRegistry::new());
+        registry
+            .add_server(jeikcode_capabilities::mcp::McpServerConfig {
+                name: "rea".to_string(),
+                disabled: false,
+                description: "Reverse engineering".to_string(),
+                config: jeikcode_capabilities::mcp::McpTransportConfig::Stdio {
+                    command: "jeikcode-nonexistent-mcp-test-binary".to_string(),
+                    args: vec![],
+                    env: Default::default(),
+                    timeout_ms: Some(50),
+                },
+                source: jeikcode_capabilities::mcp::config::McpConfigSource::User,
+                trust: false,
+                auto_approve: vec![],
+                max_concurrent_calls: 1,
+                scope: jeikcode_capabilities::mcp::McpScope::Project,
+            })
+            .await
+            .ok();
+        let hook = McpInstructionsHook::new(vec![Arc::clone(&registry)]);
+        let mut convo = convo_with_persona();
+        hook.session_start(&mut convo, false).await;
+        hook.on_request(&[], &[], &ChatOptions::default(), &TurnCtx::default())
+            .await;
+
+        registry
+            .register_discovered_tool_alias("rea", "analyze_function")
+            .unwrap();
+        hook.turn_start(&mut convo).await;
+        assert!(
+            !convo.messages[1].text.contains("analyze_function"),
+            "warm cache must keep Block 4 frozen"
+        );
+
+        let cold_ts = (jeikcode_capabilities::session::now_ms().max(0) as u64)
+            .saturating_sub(jeikcode_capabilities::compaction::COLD_CACHE_IDLE_MS + 1_000);
+        hook.last_request_at_ms.store(cold_ts, Ordering::Release);
+        hook.turn_start(&mut convo).await;
+        assert!(
+            convo.messages[1].text.contains("analyze_function"),
+            "cold boundary must flush discovered tool names"
+        );
+
+        // 全部服务移除时即使处于热缓存窗口也必须立即清理目录。
+        hook.on_request(&[], &[], &ChatOptions::default(), &TurnCtx::default())
+            .await;
+        registry.shutdown().await;
+        hook.turn_start(&mut convo).await;
+        assert!(convo
+            .messages
+            .iter()
+            .all(|message| !message.text.starts_with(MCP_INSTRUCTIONS_HEADER)));
     }
 }

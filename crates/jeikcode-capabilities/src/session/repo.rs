@@ -111,6 +111,8 @@ pub trait SessionRepo {
         used_tokens: u32,
         rt: &ContextCompactionRuntimeConfig,
         budget: u32,
+        mcp_enabled: bool,
+        mcp_servers: &[String],
     ) -> bool;
     fn invalidate_precompact_if_stale(&self, id: &str, messages: &[Message]);
     fn remove_precompact(&self, id: &str);
@@ -360,11 +362,21 @@ impl SessionRepo for SessionManager {
         used_tokens: u32,
         rt: &ContextCompactionRuntimeConfig,
         budget: u32,
+        mcp_enabled: bool,
+        mcp_servers: &[String],
     ) -> bool {
         let Ok(pre_path) = self.precompact_path(id) else {
             return false;
         };
-        crate::compaction::has_ready_sidecar_on_disk(&pre_path, messages, used_tokens, rt, budget)
+        crate::compaction::has_ready_sidecar_on_disk(
+            &pre_path,
+            messages,
+            used_tokens,
+            rt,
+            budget,
+            mcp_enabled,
+            mcp_servers,
+        )
     }
 
     fn invalidate_precompact_if_stale(&self, id: &str, messages: &[Message]) {

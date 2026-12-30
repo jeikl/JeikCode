@@ -23,11 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     active_edited_latest_read_indices, build_compact_stub, build_summary_prompt_with_mcp,
-    build_tier_rewrites, collect_tool_call_meta, find_prior_anchor, is_anchor_message,
-    render_transcript, span_has_non_anchor, strip_archive_pointer,
-    strip_previous_mcp_summary_section, ANCHOR_SENTINEL, COLD_CACHE_IDLE_MS, MAX_SUMMARY_BYTES,
-    MAX_SUMMARY_TOKENS, MCP_SUMMARY_SECTION, MIN_COLLAPSE_SIZE, SUMMARY_FRAMING,
-    SUMMARY_SYSTEM_PROMPT, SUMMARY_TEMPLATE,
+    build_tier_rewrites, collect_tool_call_meta, extract_active_mcp_servers, find_prior_anchor,
+    has_prior_mcp_context, is_anchor_message, render_transcript, span_has_non_anchor,
+    strip_archive_pointer, strip_mcp_summary_section, McpSummaryContext, ANCHOR_SENTINEL,
+    COLD_CACHE_IDLE_MS, MAX_SUMMARY_BYTES, MAX_SUMMARY_TOKENS, MCP_DISABLED_NOTICE,
+    MCP_SUMMARY_SECTION, MIN_COLLAPSE_SIZE, SUMMARY_FRAMING, SUMMARY_SYSTEM_PROMPT,
+    SUMMARY_TEMPLATE,
 };
 #[cfg(test)]
 use super::{build_summary_prompt, pointer_only_summary};
@@ -851,16 +852,11 @@ pub(super) fn check_summary_window_budget(
     tools: &[ToolDef],
     prev_anchor: Option<&str>,
     focus: Option<&str>,
-    mcp_enabled: bool,
+    mcp: &McpSummaryContext,
 ) -> Result<WindowBudgetCheck, (usize, usize)> {
     let sys_est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize;
-    let wrapper_est = Message::user(build_summary_prompt_with_mcp(
-        prev_anchor,
-        "",
-        focus,
-        mcp_enabled,
-    ))
-    .estimate_tokens() as usize;
+    let wrapper_est = Message::user(build_summary_prompt_with_mcp(prev_anchor, "", focus, mcp))
+        .estimate_tokens() as usize;
     let summary_overhead = sys_est.saturating_add(wrapper_est);
     let tool_overhead = estimate_tool_defs_tokens(tools);
     let base_overhead = summary_overhead.saturating_add(tool_overhead);
@@ -906,10 +902,10 @@ fn build_natural_aligned_instruction(
     previous_anchor: Option<&str>,
     focus: Option<&str>,
     include_prev_block: bool,
-    mcp_enabled: bool,
+    mcp: &McpSummaryContext,
 ) -> String {
     if include_prev_block {
-        let mut s = build_summary_prompt_with_mcp(previous_anchor, "", focus, mcp_enabled);
+        let mut s = build_summary_prompt_with_mcp(previous_anchor, "", focus, mcp);
         if let Some(pos) = s.find("Conversation history to summarize:") {
             s.truncate(pos);
         }
@@ -919,9 +915,12 @@ fn build_natural_aligned_instruction(
         "Now produce a comprehensive anchored summary of the conversation so far so a successor assistant can continue seamlessly.\n\n",
     );
     p.push_str(SUMMARY_TEMPLATE);
-    if mcp_enabled {
+    if mcp.enabled {
         p.push_str("\n\n");
         p.push_str(MCP_SUMMARY_SECTION);
+    } else if mcp.had_prior_context {
+        p.push_str("\n\n");
+        p.push_str(MCP_DISABLED_NOTICE);
     }
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         p.push_str(&format!(
@@ -1872,14 +1871,26 @@ pub(super) async fn execute_unified_summary(
         raw_ctx
     };
     let (prev_anchor_precheck, sanitized_span) = sanitize_cold_natural_messages(span);
-    let mcp_enabled = compaction_has_mcp_tools(view.tools);
+    let full_base_raw = view.wire_messages.unwrap_or(view.messages);
+    let mcp_ctx = McpSummaryContext {
+        enabled: compaction_has_mcp_tools(view.tools),
+        had_prior_context: has_prior_mcp_context(
+            prev_anchor_precheck.as_deref(),
+            if full_base_raw.is_empty() {
+                span
+            } else {
+                full_base_raw
+            },
+        ),
+        active_servers: extract_active_mcp_servers(view.messages),
+    };
     if raw_ctx > 0 {
         if let Err((base_overhead, usable_budget)) = check_summary_window_budget(
             raw_ctx,
             view.tools,
             prev_anchor_precheck.as_deref(),
             focus,
-            mcp_enabled,
+            &mcp_ctx,
         ) {
             tracing::warn!(
                 session_id = telemetry.1.unwrap_or("-"),
@@ -1948,9 +1959,8 @@ pub(super) async fn execute_unified_summary(
     // （Responses/Chat/Anthropic 省略 tool_choice、Gemini 发送 AUTO，与主对话前缀一致），
     // 依靠系统/模板提示词禁止调用工具 + `called_tool` 检测与至多一次 Nudge 兜底，避免网关拒收 `"none"`。
     // 估算上叠加实测基线（防低估），一旦已经超过物理窗口上限（如 272k/262k），直接跳过本档进草稿瘦身/分块急救。
-    let full_base_raw = view.wire_messages.unwrap_or(view.messages);
     if !full_base_raw.is_empty() {
-        let aligned_prompt = build_natural_aligned_instruction(None, focus, false, mcp_enabled);
+        let aligned_prompt = build_natural_aligned_instruction(None, focus, false, &mcp_ctx);
         let prompt_tokens = Message::user(&aligned_prompt).estimate_tokens() as usize;
         let tool_tokens = estimate_tool_defs_tokens(view.tools);
         let local_est = span_tokens(full_base_raw).saturating_add(tool_tokens);
@@ -1960,12 +1970,8 @@ pub(super) async fn execute_unified_summary(
         let fits_raw =
             raw_ctx == 0 || est_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) <= raw_ctx as usize;
         if fits_raw {
+            // 绝不改写 Tier 1 热前缀中的旧 anchor；状态变更通过尾部提示词通知并在输出侧兜底裁剪。
             let mut full_msgs = truncate_trailing_incomplete_tool_call(full_base_raw);
-            for message in &mut full_msgs {
-                if is_anchor_message(message) {
-                    message.text = strip_previous_mcp_summary_section(&message.text);
-                }
-            }
             full_msgs.push(Message::user(aligned_prompt));
             let full_opts = ChatOptions {
                 reasoning_effort: base_chat_opts.reasoning_effort.clone(),
@@ -1981,6 +1987,11 @@ pub(super) async fn execute_unified_summary(
             };
             match run_once_with_nudge(full_msgs, view.tools.to_vec(), full_opts).await {
                 Ok((body, usage, nudged)) => {
+                    let body = if mcp_ctx.enabled {
+                        body
+                    } else {
+                        strip_mcp_summary_section(&body)
+                    };
                     let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
                     return Ok(SummarizeSuccess {
                         anchor_summary: summary,
@@ -2034,7 +2045,7 @@ pub(super) async fn execute_unified_summary(
                             prev_anchor_precheck.as_deref(),
                             "",
                             focus,
-                            mcp_enabled,
+                            &mcp_ctx,
                         ))
                         .estimate_tokens() as usize;
                     let clipped = if raw_ctx > 0 {
@@ -2051,7 +2062,7 @@ pub(super) async fn execute_unified_summary(
                         prev_anchor_precheck.as_deref(),
                         &clipped,
                         focus,
-                        mcp_enabled,
+                        &mcp_ctx,
                     ));
                     let est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
                         + user_msg.estimate_tokens() as usize;
@@ -2075,6 +2086,11 @@ pub(super) async fn execute_unified_summary(
                     .await
                     {
                         Ok((body, usage, nudged)) => {
+                            let body = if mcp_ctx.enabled {
+                                body
+                            } else {
+                                strip_mcp_summary_section(&body)
+                            };
                             let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
                             return Ok(SummarizeSuccess {
                                 anchor_summary: summary,
@@ -2188,7 +2204,7 @@ pub(super) async fn execute_unified_summary(
         prev_anchor.as_deref(),
         focus,
         prev_anchor.is_some(),
-        mcp_enabled,
+        &mcp_ctx,
     );
     let tool_tokens = estimate_tool_defs_tokens(view.tools);
     let natural_has_tools = natural_span
@@ -2237,7 +2253,7 @@ pub(super) async fn execute_unified_summary(
                     prev_anchor.as_deref(),
                     &transcript,
                     focus,
-                    mcp_enabled,
+                    &mcp_ctx,
                 ));
                 let est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
                     + user_msg.estimate_tokens() as usize;
@@ -2273,6 +2289,11 @@ pub(super) async fn execute_unified_summary(
             let sent_tools = !pass_tools.is_empty();
             match run_once_with_nudge(msgs, pass_tools, opts).await {
                 Ok((body, usage, nudged)) => {
+                    let body = if mcp_ctx.enabled {
+                        body
+                    } else {
+                        strip_mcp_summary_section(&body)
+                    };
                     let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
                     return Ok(SummarizeSuccess {
                         anchor_summary: summary,
@@ -2429,7 +2450,7 @@ pub(super) async fn execute_unified_summary(
         started,
         deadline,
         telemetry,
-        mcp_enabled,
+        &mcp_ctx,
     )
     .await
 }
@@ -2599,7 +2620,7 @@ fn chunk_recursive_summarize<'a>(
     started: Instant,
     deadline: Instant,
     telemetry: (Option<&'a std::path::Path>, Option<&'a str>),
-    mcp_enabled: bool,
+    mcp: &'a McpSummaryContext,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<SummarizeSuccess, SummarizeFailure>> + Send + 'a>>
 {
     Box::pin(async move {
@@ -2609,13 +2630,8 @@ fn chunk_recursive_summarize<'a>(
         // 按有效窗口与提示词开销进一步收紧单块上限，防止任意单块越过 raw_ctx 触发整批失败。
         let sys_est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize;
         let base_prompt_overhead = sys_est.saturating_add(
-            Message::user(build_summary_prompt_with_mcp(
-                prev_anchor,
-                "",
-                focus,
-                mcp_enabled,
-            ))
-            .estimate_tokens() as usize,
+            Message::user(build_summary_prompt_with_mcp(prev_anchor, "", focus, mcp))
+                .estimate_tokens() as usize,
         );
         let safe_chunk_budget = if raw_ctx > 0 {
             let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
@@ -2676,12 +2692,8 @@ fn chunk_recursive_summarize<'a>(
         if chunks.len() <= 1 || depth >= CHUNK_MAX_DEPTH {
             // 单块末尾：折叠工具并用文本形式最终汇总；若单条巨消息仍超窗则安全截断首尾。
             let compact = shrink_natural_messages_for_pass(natural_span, 2, effective_chunk_target);
-            let prompt_txt = build_natural_aligned_instruction(
-                prev_anchor,
-                focus,
-                prev_anchor.is_some(),
-                mcp_enabled,
-            );
+            let prompt_txt =
+                build_natural_aligned_instruction(prev_anchor, focus, prev_anchor.is_some(), mcp);
             let mut est_in = sys_est
                 + span_tokens(&compact)
                 + Message::user(&prompt_txt).estimate_tokens() as usize;
@@ -2689,13 +2701,8 @@ fn chunk_recursive_summarize<'a>(
             if raw_ctx > 0 && est_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) > raw_ctx as usize {
                 let raw_text = render_transcript(&compact);
                 let wrapper_est = sys_est.saturating_add(
-                    Message::user(build_summary_prompt_with_mcp(
-                        prev_anchor,
-                        "",
-                        focus,
-                        mcp_enabled,
-                    ))
-                    .estimate_tokens() as usize,
+                    Message::user(build_summary_prompt_with_mcp(prev_anchor, "", focus, mcp))
+                        .estimate_tokens() as usize,
                 );
                 let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
                 let avail_tokens = (raw_ctx as usize)
@@ -2707,7 +2714,7 @@ fn chunk_recursive_summarize<'a>(
                     prev_anchor,
                     &clipped,
                     focus,
-                    mcp_enabled,
+                    mcp,
                 ));
                 est_in = sys_est.saturating_add(user_msg.estimate_tokens() as usize);
                 msgs.push(Message::system(SUMMARY_SYSTEM_PROMPT));
@@ -2741,6 +2748,11 @@ fn chunk_recursive_summarize<'a>(
                 telemetry,
             )
             .await?;
+            let body = if mcp.enabled {
+                body
+            } else {
+                strip_mcp_summary_section(&body)
+            };
             let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
             return Ok(SummarizeSuccess {
                 anchor_summary: summary,
@@ -2792,7 +2804,7 @@ fn chunk_recursive_summarize<'a>(
                 );
                 let mut text = render_transcript(&slice);
                 let mut user_prompt =
-                    build_summary_prompt_with_mcp(chunk_anchor, &text, focus, mcp_enabled);
+                    build_summary_prompt_with_mcp(chunk_anchor, &text, focus, mcp);
                 if raw_ctx > 0 {
                     let margin = (raw_ctx / 20).clamp(1_024, 4_096) as usize;
                     let sys_tokens =
@@ -2807,7 +2819,7 @@ fn chunk_recursive_summarize<'a>(
                             chunk_anchor,
                             "",
                             focus,
-                            mcp_enabled,
+                            mcp,
                         ))
                         .estimate_tokens() as usize;
                         let avail_tokens = (raw_ctx as usize)
@@ -2817,7 +2829,7 @@ fn chunk_recursive_summarize<'a>(
                             .saturating_sub(wrapper_tokens);
                         text = clip_transcript_to_token_budget(&text, avail_tokens);
                         user_prompt =
-                            build_summary_prompt_with_mcp(chunk_anchor, &text, focus, mcp_enabled);
+                            build_summary_prompt_with_mcp(chunk_anchor, &text, focus, mcp);
                     }
                 }
                 let prompt = vec![
@@ -2926,7 +2938,7 @@ fn chunk_recursive_summarize<'a>(
             started,
             deadline,
             telemetry,
-            mcp_enabled,
+            mcp,
         )
         .await?;
         merged_usage.merge_max(next.usage);
@@ -3191,9 +3203,11 @@ mod tests {
 
     #[test]
     fn check_summary_window_budget_rejects_infeasible_tiny_window_and_allows_262k() {
-        let tiny = check_summary_window_budget(8_000, &[], None, None, false);
+        let tiny =
+            check_summary_window_budget(8_000, &[], None, None, &McpSummaryContext::default());
         assert!(tiny.is_err(), "8K window must be rejected as infeasible");
-        let solvable = check_summary_window_budget(262_000, &[], None, None, false);
+        let solvable =
+            check_summary_window_budget(262_000, &[], None, None, &McpSummaryContext::default());
         assert!(solvable.is_ok(), "262K window must remain feasible");
     }
 

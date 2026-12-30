@@ -72,16 +72,22 @@ export function PermissionCard({
   /** Delivery failure that is still worth retrying (transport / timeout / wedged turn). */
   const [error, setError] = useState('');
 
+  const rawArgs = typeof req.arguments === 'string'
+    ? req.arguments
+    : JSON.stringify(req.arguments ?? {});
+  const display = unwrapMcpToolCall(req.tool_name, rawArgs);
+  const argsDisplay = formatArgs(display.args);
+
   async function decide(decision: 'allow' | 'deny' | 'always_allow' | 'allow_persist') {
     if (loading) return;
     setLoading(true);
     setError('');
     try {
       if (onDecide) {
-        await onDecide(decision, req.tool_name);
+        await onDecide(decision, display.name);
       } else {
         if (!req.approval_id) throw new Error('missing approval identity');
-        const result = await respondPermission(req.session_id, req.approval_id, decision, req.tool_name);
+        const result = await respondPermission(req.session_id, req.approval_id, decision, display.name);
         const retired = permissionRetiredInfo(result);
         if (retired) {
           // The approval is gone for good (expired, or applied elsewhere): retrying
@@ -108,12 +114,6 @@ export function PermissionCard({
       setLoading(false);
     }
   }
-
-  const rawArgs = typeof req.arguments === 'string'
-    ? req.arguments
-    : JSON.stringify(req.arguments ?? {});
-  const display = unwrapMcpToolCall(req.tool_name, rawArgs);
-  const argsDisplay = formatArgs(display.args);
 
   const centerTransform =
     center && dragOffset && (dragOffset.x !== 0 || dragOffset.y !== 0)
@@ -189,7 +189,7 @@ export function PermissionCard({
           <button class="btn" disabled={loading} onClick={() => decide('always_allow')}>
             {t('perm.alwaysAllow')}
           </button>
-          {req.tool_name.startsWith('mcp__') && (
+          {display.name.startsWith('mcp__') && (
             <button class="btn" disabled={loading} onClick={() => decide('allow_persist')}>
               {t('perm.allowPersist')}
             </button>

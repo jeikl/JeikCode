@@ -1731,6 +1731,8 @@ export const fr: Record<keyof typeof en, string> = {
   'settings.undoReset': 'Annuler',
   'settings.enableToggle': 'Activer/désactiver',
   'settings.mcpName': 'Nom du serveur',
+  'settings.mcpDescription': 'Description',
+  'settings.mcpDescriptionPlaceholder': 'Décrivez en une phrase le rôle de ce serveur MCP',
   'settings.mcpTransport': 'Transport',
   'settings.sourcePlugin': 'Extension',
   'settings.sourceBuiltin': 'Intégré',

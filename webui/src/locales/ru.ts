@@ -1731,6 +1731,8 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.undoReset': 'Отменить',
   'settings.enableToggle': 'Включить/выключить',
   'settings.mcpName': 'Имя сервера',
+  'settings.mcpDescription': 'Описание',
+  'settings.mcpDescriptionPlaceholder': 'Опишите в одном предложении назначение этого MCP',
   'settings.mcpTransport': 'Транспорт',
   'settings.sourcePlugin': 'Плагин',
   'settings.sourceBuiltin': 'Встроенный',

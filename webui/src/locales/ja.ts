@@ -1731,6 +1731,8 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.undoReset': '元に戻す',
   'settings.enableToggle': '有効/無効',
   'settings.mcpName': 'サーバー名',
+  'settings.mcpDescription': '説明',
+  'settings.mcpDescriptionPlaceholder': 'この MCP の用途を一文で簡潔に記入',
   'settings.mcpTransport': 'トランスポート',
   'settings.sourcePlugin': 'プラグイン',
   'settings.sourceBuiltin': '組み込み',

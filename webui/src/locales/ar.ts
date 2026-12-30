@@ -1731,6 +1731,8 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.undoReset': 'تراجع',
   'settings.enableToggle': 'تفعيل/تعطيل',
   'settings.mcpName': 'اسم الخادم',
+  'settings.mcpDescription': 'الوصف',
+  'settings.mcpDescriptionPlaceholder': 'صف في جملة واحدة وظيفة خادم MCP هذا',
   'settings.mcpTransport': 'النقل',
   'settings.sourcePlugin': 'إضافة',
   'settings.sourceBuiltin': 'مدمج',

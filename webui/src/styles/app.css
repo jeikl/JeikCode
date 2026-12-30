@@ -28968,6 +28968,24 @@ select option {
 .mcp-field.is-span-2 {
   grid-column: span 2;
 }
+.mcp-field.is-inline-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.mcp-field.is-inline-row > span {
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mcp-field.is-inline-row > .mcp-field-input {
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+  height: 30px;
+}
 .mcp-checkbox-field {
   display: inline-flex;
   flex-direction: row;
@@ -29952,6 +29970,14 @@ button.prompt-tag-chip.is-copyable.is-copied {
   }
   .mcp-field.is-span-2 {
     grid-column: span 1;
+  }
+  .mcp-field.is-inline-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+  .mcp-field.is-inline-row > .mcp-field-input {
+    min-width: 0;
   }
   .mcp-compact-row {
     gap: 8px 10px;
