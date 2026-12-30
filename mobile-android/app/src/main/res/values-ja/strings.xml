@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">JeikCode WebUI に接続</string>
+    <string name="label_server_url">サーバーアドレスまたはドメイン</string>
+    <string name="hint_server_url">192.168.1.10:13457 または https://example.com</string>
+    <string name="label_token">アクセストークン（任意）</string>
+    <string name="hint_token">セッションが有効な場合は空欄のままにできます</string>
+    <string name="label_alias">表示名（任意）</string>
+    <string name="hint_alias">ワークステーション</string>
+    <string name="btn_connect">接続</string>
+    <string name="btn_scan_qr">QR コードをスキャン</string>
+    <string name="section_saved_hosts">保存済みホスト</string>
+    <string name="empty_saved_hosts">保存済みホストはありません</string>
+    <string name="btn_delete">削除</string>
+    <string name="error_invalid_url">有効な HTTP または HTTPS アドレスを入力してください</string>
+    <string name="error_qr_invalid">対応していない QR コードです</string>
+    <string name="qr_prompt">JeikCode WebUI の QR コードを枠内に合わせてください</string>
+    <string name="http_warning_title">暗号化されていない HTTP 接続</string>
+    <string name="http_warning_message">このアドレスはローカルネットワークではありません。通信とトークンは TLS なしで送信されます。続行しますか？</string>
+    <string name="ssl_error_title">証明書の検証に失敗しました</string>
+    <string name="ssl_error_message">サーバーの TLS 証明書が信頼できないため、安全のため接続を中止しました。</string>
+    <string name="action_continue">続行</string>
+    <string name="action_cancel">キャンセル</string>
+    <string name="action_ok">OK</string>
+    <string name="error_load_title">接続できません</string>
+    <string name="error_auth_message">セッションの期限が切れたか、アクセスが拒否されました。戻って有効なトークンで再接続してください。</string>
+    <string name="btn_retry">再試行</string>
+    <string name="btn_switch_host">ホストを切替</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">再読み込み</string>
+    <string name="menu_switch_host">ホストを切替</string>
+    <string name="menu_clear_session">セッションを消去して再接続</string>
+    <string name="menu_exit">アプリを終了</string>
+    <string name="btn_file_chooser_error">ファイル選択画面を開けません</string>
+    <string name="toast_download_started">ダウンロードを開始しました</string>
+    <string name="toast_download_failed">ダウンロードを開始できません</string>
+    <string name="toast_qr_filled">QR コードからアドレスを読み込みました</string>
+</resources>

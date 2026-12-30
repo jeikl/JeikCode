@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">Kết nối đến JeikCode WebUI của bạn</string>
+    <string name="label_server_url">Địa chỉ máy chủ hoặc tên miền</string>
+    <string name="hint_server_url">192.168.1.10:13457 hoặc https://example.com</string>
+    <string name="label_token">Mã truy cập (tùy chọn)</string>
+    <string name="hint_token">Để trống nếu phiên vẫn còn hiệu lực</string>
+    <string name="label_alias">Tên hiển thị (tùy chọn)</string>
+    <string name="hint_alias">Máy trạm</string>
+    <string name="btn_connect">Kết nối</string>
+    <string name="btn_scan_qr">Quét mã QR</string>
+    <string name="section_saved_hosts">Máy chủ đã lưu</string>
+    <string name="empty_saved_hosts">Chưa có máy chủ nào được lưu</string>
+    <string name="btn_delete">Xóa</string>
+    <string name="error_invalid_url">Vui lòng nhập địa chỉ HTTP hoặc HTTPS hợp lệ</string>
+    <string name="error_qr_invalid">Nội dung mã QR không được hỗ trợ</string>
+    <string name="qr_prompt">Đặt mã QR JeikCode WebUI vào khung quét</string>
+    <string name="http_warning_title">Kết nối HTTP không mã hóa</string>
+    <string name="http_warning_message">Địa chỉ này không thuộc mạng nội bộ hoặc loopback. Lưu lượng và mã truy cập sẽ gửi không qua TLS. Tiếp tục?</string>
+    <string name="ssl_error_title">Xác minh chứng chỉ thất bại</string>
+    <string name="ssl_error_message">Chứng chỉ TLS của máy chủ không đáng tin cậy. Kết nối đã bị hủy để bảo vệ phiên của bạn.</string>
+    <string name="action_continue">Tiếp tục</string>
+    <string name="action_cancel">Hủy</string>
+    <string name="action_ok">Đồng ý</string>
+    <string name="error_load_title">Không thể kết nối</string>
+    <string name="error_auth_message">Phiên đã hết hạn hoặc bị từ chối truy cập. Vui lòng quay lại và nhập mã hợp lệ.</string>
+    <string name="btn_retry">Thử lại</string>
+    <string name="btn_switch_host">Đổi máy chủ</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">Tải lại</string>
+    <string name="menu_switch_host">Đổi máy chủ</string>
+    <string name="menu_clear_session">Xóa phiên và kết nối lại</string>
+    <string name="menu_exit">Thoát ứng dụng</string>
+    <string name="btn_file_chooser_error">Không thể mở trình chọn tệp</string>
+    <string name="toast_download_started">Đã bắt đầu tải xuống</string>
+    <string name="toast_download_failed">Không thể bắt đầu tải xuống</string>
+    <string name="toast_qr_filled">Đã điền địa chỉ từ mã QR</string>
+</resources>

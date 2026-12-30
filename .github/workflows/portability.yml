@@ -9,6 +9,7 @@ on:
       - 'docs-site/**'
       - 'notifications/**'
       - 'desktop/**'
+      - 'mobile-android/**'
       - '.vscode/**'
       - 'LICENSE*'
   push:
@@ -19,6 +20,7 @@ on:
       - 'docs-site/**'
       - 'notifications/**'
       - 'desktop/**'
+      - 'mobile-android/**'
       - '.vscode/**'
       - 'LICENSE*'
   workflow_dispatch:

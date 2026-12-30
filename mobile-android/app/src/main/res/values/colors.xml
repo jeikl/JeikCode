@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0f141e</color>
+    <color name="jc_bg">#ebedf0</color>
+    <color name="jc_surface">#f6f8fa</color>
+    <color name="jc_border">#c8cdd4</color>
+    <color name="jc_text_primary">#0f172a</color>
+    <color name="jc_text_secondary">#334155</color>
+    <color name="jc_brand">#2563eb</color>
+    <color name="jc_brand_text">#ffffff</color>
+    <color name="jc_danger">#b91c1c</color>
+</resources>

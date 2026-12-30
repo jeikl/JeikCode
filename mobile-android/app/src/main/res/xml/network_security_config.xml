@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Allow plain HTTP so users can connect to arbitrary LAN/EasyTier/Tailscale IPv4/IPv6 hosts;
+  ConnectActivity explicitly warns before opening non-private HTTP endpoints.
+  TLS certificate validation stays strictly enforced (no user/untrusted CAs added).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

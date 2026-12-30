@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">Connect to your JeikCode WebUI</string>
+    <string name="label_server_url">Server address or domain</string>
+    <string name="hint_server_url">192.168.1.10:13457 or https://example.com</string>
+    <string name="label_token">Access token (optional)</string>
+    <string name="hint_token">Leave blank if your session is still active</string>
+    <string name="label_alias">Display name (optional)</string>
+    <string name="hint_alias">Workstation</string>
+    <string name="btn_connect">Connect</string>
+    <string name="btn_scan_qr">Scan QR Code</string>
+    <string name="section_saved_hosts">Saved hosts</string>
+    <string name="empty_saved_hosts">No saved hosts yet</string>
+    <string name="btn_delete">Delete</string>
+    <string name="error_invalid_url">Enter a valid HTTP or HTTPS host address</string>
+    <string name="error_qr_invalid">Unsupported QR code content</string>
+    <string name="qr_prompt">Align the JeikCode WebUI QR code inside the frame</string>
+    <string name="http_warning_title">Unencrypted HTTP connection</string>
+    <string name="http_warning_message">This address is not a private LAN or loopback host. Traffic and tokens will be sent without TLS encryption. Continue?</string>
+    <string name="ssl_error_title">Certificate verification failed</string>
+    <string name="ssl_error_message">The server TLS certificate is not trusted. Connection was cancelled to protect your session.</string>
+    <string name="action_continue">Continue</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_ok">OK</string>
+    <string name="error_load_title">Unable to connect</string>
+    <string name="error_auth_message">Your session expired or access was denied. Return to reconnect with a valid token.</string>
+    <string name="btn_retry">Retry</string>
+    <string name="btn_switch_host">Switch host</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">Reload</string>
+    <string name="menu_switch_host">Switch host</string>
+    <string name="menu_clear_session">Clear session and reconnect</string>
+    <string name="menu_exit">Exit app</string>
+    <string name="btn_file_chooser_error">Unable to open file picker</string>
+    <string name="toast_download_started">Download started</string>
+    <string name="toast_download_failed">Unable to start download</string>
+    <string name="toast_qr_filled">Address loaded from QR code</string>
+</resources>

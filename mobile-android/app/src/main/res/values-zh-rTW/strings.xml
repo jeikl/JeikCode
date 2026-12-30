@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">連線至你的 JeikCode WebUI</string>
+    <string name="label_server_url">伺服器位址或網域</string>
+    <string name="hint_server_url">192.168.1.10:13457 或 https://example.com</string>
+    <string name="label_token">存取權杖（選填）</string>
+    <string name="hint_token">若工作階段仍在有效期內可留白</string>
+    <string name="label_alias">顯示名稱（選填）</string>
+    <string name="hint_alias">工作站</string>
+    <string name="btn_connect">連線</string>
+    <string name="btn_scan_qr">掃描 QR 碼</string>
+    <string name="section_saved_hosts">已儲存的主機</string>
+    <string name="empty_saved_hosts">尚無已儲存主機</string>
+    <string name="btn_delete">刪除</string>
+    <string name="error_invalid_url">請輸入有效的 HTTP 或 HTTPS 主機位址</string>
+    <string name="error_qr_invalid">無法辨識的 QR 碼內容</string>
+    <string name="qr_prompt">請將 JeikCode WebUI QR 碼對準取景框</string>
+    <string name="http_warning_title">未加密的 HTTP 連線</string>
+    <string name="http_warning_message">此位址不屬於區網或本機位址，流量與權杖將以明文傳輸。確定繼續嗎？</string>
+    <string name="ssl_error_title">憑證驗證失敗</string>
+    <string name="ssl_error_message">目標伺服器的 TLS 憑證不受信任，為保護工作階段安全已取消連線。</string>
+    <string name="action_continue">繼續</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_ok">確定</string>
+    <string name="error_load_title">無法連線</string>
+    <string name="error_auth_message">工作階段已過期或存取被拒絕，請返回並使用有效權杖重新連線。</string>
+    <string name="btn_retry">重試</string>
+    <string name="btn_switch_host">切換主機</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">重新載入</string>
+    <string name="menu_switch_host">切換主機</string>
+    <string name="menu_clear_session">清除工作階段並重連</string>
+    <string name="menu_exit">結束應用程式</string>
+    <string name="btn_file_chooser_error">無法開啟檔案選擇器</string>
+    <string name="toast_download_started">已開始下載</string>
+    <string name="toast_download_failed">無法開始下載</string>
+    <string name="toast_qr_filled">已從 QR 碼填入位址</string>
+</resources>

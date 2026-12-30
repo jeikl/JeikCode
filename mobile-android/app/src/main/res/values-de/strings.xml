@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JeikCode</string>
+    <string name="connect_subtitle">Mit deiner JeikCode WebUI verbinden</string>
+    <string name="label_server_url">Serveradresse oder Domain</string>
+    <string name="hint_server_url">192.168.1.10:13457 oder https://example.com</string>
+    <string name="label_token">Zugriffstoken (optional)</string>
+    <string name="hint_token">Leer lassen, falls die Sitzung noch aktiv ist</string>
+    <string name="label_alias">Anzeigename (optional)</string>
+    <string name="hint_alias">Arbeitsrechner</string>
+    <string name="btn_connect">Verbinden</string>
+    <string name="btn_scan_qr">QR-Code scannen</string>
+    <string name="section_saved_hosts">Gespeicherte Hosts</string>
+    <string name="empty_saved_hosts">Noch keine gespeicherten Hosts</string>
+    <string name="btn_delete">Löschen</string>
+    <string name="error_invalid_url">Gib eine gültige HTTP- oder HTTPS-Adresse ein</string>
+    <string name="error_qr_invalid">Nicht unterstützter QR-Code-Inhalt</string>
+    <string name="qr_prompt">Richte den JeikCode WebUI QR-Code im Rahmen aus</string>
+    <string name="http_warning_title">Unverschlüsselte HTTP-Verbindung</string>
+    <string name="http_warning_message">Diese Adresse gehört nicht zu einem privaten Netzwerk. Daten und Token werden ohne TLS übertragen. Fortfahren?</string>
+    <string name="ssl_error_title">Zertifikatsprüfung fehlgeschlagen</string>
+    <string name="ssl_error_message">Das TLS-Zertifikat des Servers ist nicht vertrauenswürdig. Verbindung wurde zum Schutz der Sitzung abgebrochen.</string>
+    <string name="action_continue">Fortfahren</string>
+    <string name="action_cancel">Abbrechen</string>
+    <string name="action_ok">OK</string>
+    <string name="error_load_title">Verbindung fehlgeschlagen</string>
+    <string name="error_auth_message">Die Sitzung ist abgelaufen oder der Zugriff wurde verweigert. Kehre zurück und verbinde dich mit einem gültigen Token neu.</string>
+    <string name="btn_retry">Erneut versuchen</string>
+    <string name="btn_switch_host">Host wechseln</string>
+    <string name="menu_title">JeikCode</string>
+    <string name="menu_reload">Neu laden</string>
+    <string name="menu_switch_host">Host wechseln</string>
+    <string name="menu_clear_session">Sitzung löschen und neu verbinden</string>
+    <string name="menu_exit">App beenden</string>
+    <string name="btn_file_chooser_error">Dateiauswahl konnte nicht geöffnet werden</string>
+    <string name="toast_download_started">Download gestartet</string>
+    <string name="toast_download_failed">Download konnte nicht gestartet werden</string>
+    <string name="toast_qr_filled">Adresse aus QR-Code übernommen</string>
+</resources>
