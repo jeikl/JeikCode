@@ -329,14 +329,14 @@ jobs:
           path: desktop-release-files/*
           if-no-files-found: warn
 
-  # --- macOS 构建：双 Apple Silicon 并行（macos-15 编 arm64，macos-latest 交叉编 x86_64，复用同台 runner 顺带打桌面安装包） ---
+  # --- macOS 构建：双 Apple Silicon 并行（macos-latest 编 arm64 与交叉编 x86_64，复用同台 runner 顺带打桌面安装包） ---
   build-macos:
     needs: [plan, build-webui]
     if: always() && needs.build-webui.result == 'success' && needs.plan.result == 'success'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
-      # 显式统一两套 SDK（macos-15 / macos-latest）的最低系统版本，避免 Xcode 26 抬高目标或触发 10.13 警告
+      # 显式统一 macOS 最低系统版本，避免 Xcode 26 抬高目标或触发 10.13 警告
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
       fail-fast: false
