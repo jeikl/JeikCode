@@ -330,6 +330,7 @@ export class MockSettingsStore {
     header_fold_enabled: false,
     github_coauthor: true,
     runtime_model_switch: false,
+    show_provider_in_model_label: false,
     autostart: false,
     hide_taskbar_icon: false,
     hide_taskbar_icon_supported: true,

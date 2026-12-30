@@ -828,6 +828,8 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': '実行中にモデルを切り替え、次のラウンドで反映',
   'settings.runtimeModelSwitchLabel': '実行中のモデル切り替えを許可',
   'settings.runtimeModelSwitchHint': '次のモデルラウンド境界で切り替え',
+  'settings.showProviderInModelLabelTitle': 'モデル名の右側にプロバイダーを表示',
+  'settings.showProviderInModelLabelDesc': '上部のヘッダーと入力欄のモデル名の右側にプロバイダーバッジを表示します',
   'settings.shortcutBehaviorTitle': 'ショートカットの動作',
   'settings.escUndoLabel': 'ESC クイック取り消し',
   'settings.escUndoDesc': '待機カードのキャンセル、生成停止、または編集終了',

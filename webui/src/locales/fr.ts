@@ -828,6 +828,8 @@ export const fr: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'Bascule de modèle à la manche suivante en cours de tour',
   'settings.runtimeModelSwitchLabel': "Autoriser le changement de modèle pendant l'exécution",
   'settings.runtimeModelSwitchHint': 'Appliqué à la manche suivante',
+  'settings.showProviderInModelLabelTitle': 'Afficher le fournisseur à droite du modèle',
+  'settings.showProviderInModelLabelDesc': "Afficher le badge du fournisseur à droite du nom du modèle dans l'en-tête et la zone de saisie",
   'settings.shortcutBehaviorTitle': 'Comportement des raccourcis',
   'settings.escUndoLabel': 'Annulation rapide par ESC',
   'settings.escUndoDesc': 'Annuler les cartes en attente, arrêter la réponse ou quitter l’édition',

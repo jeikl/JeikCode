@@ -7395,6 +7395,12 @@ html[data-keyboard-open] .chat-landing {
 .input-footer-primary .composer-model-controls .effort-prefix {
   display: none !important;
 }
+.input-footer-primary .composer-model-controls .model-capsule-trigger.is-show-provider .model-capsule-provider-badge {
+  display: inline-flex !important;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 96px;
+}
 .input-footer-primary .composer-model-controls .effort-capsule-trigger {
   height: 28px !important;
   min-height: 28px !important;
@@ -26956,6 +26962,17 @@ select option {
 .top-nav-model-slot .model-capsule-name { font-size: 12px !important; font-weight: 500 !important; }
 .top-nav-model-slot .model-capsule-provider-badge,
 .top-nav-model-slot .model-trigger-icon { display: none !important; }
+.top-nav-model-slot .model-capsule-trigger.is-show-provider .model-capsule-provider-badge {
+  display: inline-flex !important;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 84px;
+}
+@media (max-width: 768px) {
+  .top-nav-model-slot .model-capsule-trigger.is-show-provider .model-capsule-provider-badge {
+    max-width: 64px;
+  }
+}
 .top-nav-model-slot .effort-value-label { font-size: 11px !important; font-weight: 500 !important; }
 .top-nav-model-slot .effort-prefix { color: var(--app-text-muted) !important; }
 .top-nav-model-slot .model-controls { gap: 2px !important; }

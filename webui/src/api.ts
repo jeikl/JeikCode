@@ -3087,6 +3087,7 @@ export interface DesktopSettings {
   header_fold_enabled?: boolean;
   github_coauthor?: boolean;
   runtime_model_switch?: boolean;
+  show_provider_in_model_label?: boolean;
   autostart?: boolean;
   autostart_error?: string;
   hide_taskbar_icon?: boolean;
@@ -3111,6 +3112,7 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       header_fold_enabled: false,
       github_coauthor: true,
       runtime_model_switch: false,
+      show_provider_in_model_label: false,
       autostart: false,
       hide_taskbar_icon: false,
       hide_taskbar_icon_supported: true,

@@ -828,6 +828,8 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'التبديل إلى نموذج جديد في الجولة التالية أثناء التشغيل',
   'settings.runtimeModelSwitchLabel': 'السماح بتبديل النموذج أثناء التشغيل',
   'settings.runtimeModelSwitchHint': 'يُطبّق عند حد الجولة التالية',
+  'settings.showProviderInModelLabelTitle': 'إظهار المزوّد بجانب اسم النموذج',
+  'settings.showProviderInModelLabelDesc': 'إظهار شارة المزوّد بجانب اسم النموذج الحالي في الشريط العلوي ومربع الإدخال',
   'settings.shortcutBehaviorTitle': 'سلوك الاختصارات',
   'settings.escUndoLabel': 'تراجع سريع بزر ESC',
   'settings.escUndoDesc': 'إلغاء البطاقات المعلقة أو إيقاف التوليد أو إنهاء التحرير',
