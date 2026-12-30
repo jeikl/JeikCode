@@ -200,6 +200,7 @@ export function ModelSelector({
   >(new Map());
   // 允许运行中切换模型（与系统设置共享并全局持久化/广播）
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
+  const [showProviderInModelLabel, setShowProviderInModelLabel] = useState(false);
   const [savingRuntimeSwitch, setSavingRuntimeSwitch] = useState(false);
 
   // 执行单个模型探活，供单行点击测活与提供商一键批量测试共用，并用计数避免并发释放状态冲突
@@ -510,6 +511,9 @@ export function ModelSelector({
         if (!cancelled && typeof settings.runtime_model_switch === 'boolean') {
           setRuntimeModelSwitch(settings.runtime_model_switch);
         }
+        if (!cancelled && typeof settings.show_provider_in_model_label === 'boolean') {
+          setShowProviderInModelLabel(settings.show_provider_in_model_label);
+        }
       })
       .catch(() => {});
     return () => {
@@ -526,12 +530,18 @@ export function ModelSelector({
         if (active && typeof settings.runtime_model_switch === 'boolean') {
           setRuntimeModelSwitch(settings.runtime_model_switch);
         }
+        if (active && typeof settings.show_provider_in_model_label === 'boolean') {
+          setShowProviderInModelLabel(settings.show_provider_in_model_label);
+        }
       })
       .catch(() => {});
     const onDesktopSettingsChanged = (event: Event) => {
       const settings = (event as CustomEvent<{ settings?: Partial<DesktopSettings> }>).detail?.settings;
       if (typeof settings?.runtime_model_switch === 'boolean') {
         setRuntimeModelSwitch(settings.runtime_model_switch);
+      }
+      if (typeof settings?.show_provider_in_model_label === 'boolean') {
+        setShowProviderInModelLabel(settings.show_provider_in_model_label);
       }
     };
     window.addEventListener('jeikcode:desktop_settings_changed', onDesktopSettingsChanged);
@@ -1126,12 +1136,14 @@ export function ModelSelector({
     </div>
   );
 
+  const showProviderBadge = isComposer && showProviderInModelLabel;
   const modelTriggerBlock = (
     <div class={`model-selector ${direction === 'down' ? 'model-selector-down' : 'model-selector-up'}`} ref={ref}>
       <button
         class={
           'model-selector-trigger model-capsule-trigger' +
           (open ? ' is-active' : '') +
+          (showProviderBadge ? ' is-show-provider' : '') +
           (missingModelName ? ' is-missing' : '')
         }
         onClick={() => {

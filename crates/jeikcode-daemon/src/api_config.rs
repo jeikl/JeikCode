@@ -2409,6 +2409,9 @@ pub struct DesktopSettingsPayload {
     /// 保留当前上下文；关闭时沿用“下一轮生效/延后”的旧行为。
     #[serde(default)]
     pub runtime_model_switch: bool,
+    /// 聊天输入栏与顶部模型按钮右侧是否显示提供商标签（默认关闭）
+    #[serde(default)]
+    pub show_provider_in_model_label: bool,
     /// 开机自启（静默到托盘，不闪窗口）。
     #[serde(default)]
     pub autostart: bool,
@@ -2440,6 +2443,7 @@ impl Default for DesktopSettingsPayload {
             header_fold_enabled: false,
             github_coauthor: default_github_coauthor(),
             runtime_model_switch: false,
+            show_provider_in_model_label: false,
             autostart: false,
             autostart_error: None,
             hide_taskbar_icon: false,
@@ -2471,6 +2475,8 @@ pub struct DesktopSettingsUpdate {
     pub github_coauthor: Option<bool>,
     #[serde(default)]
     pub runtime_model_switch: Option<bool>,
+    #[serde(default)]
+    pub show_provider_in_model_label: Option<bool>,
     #[serde(default)]
     pub autostart: Option<bool>,
     #[serde(default)]
@@ -2627,6 +2633,10 @@ fn desktop_settings_from_object(
             .get("runtime_model_switch")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        show_provider_in_model_label: root
+            .get("show_provider_in_model_label")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         autostart: root
             .get("autostart")
             .and_then(serde_json::Value::as_bool)
@@ -2708,6 +2718,9 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(enabled) = update.runtime_model_switch {
         current.runtime_model_switch = enabled;
     }
+    if let Some(enabled) = update.show_provider_in_model_label {
+        current.show_provider_in_model_label = enabled;
+    }
     if let Some(enabled) = update.autostart {
         current.autostart = enabled;
         current.autostart_error = None;
@@ -2761,6 +2774,10 @@ pub(crate) fn merge_desktop_settings_at(
     root.insert(
         "runtime_model_switch".to_string(),
         serde_json::Value::Bool(normalized.runtime_model_switch),
+    );
+    root.insert(
+        "show_provider_in_model_label".to_string(),
+        serde_json::Value::Bool(normalized.show_provider_in_model_label),
     );
     root.insert(
         "autostart".to_string(),
@@ -3696,6 +3713,34 @@ mod tests {
         assert_eq!(cleared.toggle_shortcut, "");
         let reloaded = super::load_desktop_settings_payload_at(&path);
         assert_eq!(reloaded.toggle_shortcut, "");
+    }
+
+    #[test]
+    fn desktop_settings_provider_label_defaults_off_and_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+        std::fs::write(&path, r#"{"close_action":"tray"}"#).unwrap();
+        assert!(!super::load_desktop_settings_payload_at(&path).show_provider_in_model_label);
+
+        for enabled in [true, false] {
+            let update = serde_json::from_value(serde_json::json!({
+                "show_provider_in_model_label": enabled,
+            }))
+            .unwrap();
+            let saved = super::merge_desktop_settings_at(&path, &update);
+            assert_eq!(saved.show_provider_in_model_label, enabled);
+            assert_eq!(saved.close_action, "tray");
+
+            super::merge_desktop_settings_at(
+                &path,
+                &super::DesktopSettingsUpdate {
+                    header_fold_enabled: Some(true),
+                    ..Default::default()
+                },
+            );
+            let reloaded = super::load_desktop_settings_payload_at(&path);
+            assert_eq!(reloaded.show_provider_in_model_label, enabled);
+        }
     }
 
     #[test]

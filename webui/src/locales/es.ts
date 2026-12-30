@@ -828,6 +828,8 @@ export const es: Record<keyof typeof en, string> = {
   'settings.runtimeModelSwitchDesc': 'Cambia de modelo en la siguiente ronda del turno',
   'settings.runtimeModelSwitchLabel': 'Permitir cambiar de modelo durante la ejecución',
   'settings.runtimeModelSwitchHint': 'Se aplica en la siguiente ronda del modelo',
+  'settings.showProviderInModelLabelTitle': 'Mostrar el proveedor junto al modelo',
+  'settings.showProviderInModelLabelDesc': 'Mostrar la insignia del proveedor a la derecha del nombre del modelo en el encabezado y el cuadro de entrada',
   'settings.shortcutBehaviorTitle': 'Comportamiento de atajos',
   'settings.escUndoLabel': 'Deshacer rápido con ESC',
   'settings.escUndoDesc': 'Cancelar tarjetas pendientes, detener generación o salir de edición',

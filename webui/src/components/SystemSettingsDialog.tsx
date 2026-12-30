@@ -211,6 +211,7 @@ export function SystemSettingsDialog({
   );
   const [githubCoauthor, setGithubCoauthor] = useState(true);
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
+  const [showProviderInModelLabel, setShowProviderInModelLabel] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const savedAutostartRef = useRef(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
@@ -372,6 +373,7 @@ export function SystemSettingsDialog({
           if (nextProcessMode) setProcessDisplayMode(nextProcessMode);
           if (typeof res.github_coauthor === 'boolean') setGithubCoauthor(res.github_coauthor);
           if (typeof res.runtime_model_switch === 'boolean') setRuntimeModelSwitch(res.runtime_model_switch);
+          if (typeof res.show_provider_in_model_label === 'boolean') setShowProviderInModelLabel(res.show_provider_in_model_label);
           if (typeof res.autostart === 'boolean') {
             savedAutostartRef.current = res.autostart;
             setAutostart(res.autostart);
@@ -481,6 +483,7 @@ export function SystemSettingsDialog({
           process_display_mode: processDisplayMode,
           github_coauthor: githubCoauthor,
           runtime_model_switch: runtimeModelSwitch,
+          show_provider_in_model_label: showProviderInModelLabel,
           autostart,
           hide_taskbar_icon: hideTaskbarIcon,
           toggle_shortcut: toggleShortcut,
@@ -535,6 +538,7 @@ export function SystemSettingsDialog({
               process_display_mode: processDisplayMode,
               github_coauthor: githubCoauthor,
               runtime_model_switch: runtimeModelSwitch,
+              show_provider_in_model_label: showProviderInModelLabel,
               autostart,
               hide_taskbar_icon: hideTaskbarIcon,
               toggle_shortcut: toggleShortcut,
@@ -579,6 +583,9 @@ export function SystemSettingsDialog({
       }
       if (typeof settings.runtime_model_switch === 'boolean') {
         setRuntimeModelSwitch(settings.runtime_model_switch);
+      }
+      if (typeof settings.show_provider_in_model_label === 'boolean') {
+        setShowProviderInModelLabel(settings.show_provider_in_model_label);
       }
       if (typeof settings.autostart === 'boolean') {
         savedAutostartRef.current = settings.autostart;
@@ -959,6 +966,22 @@ export function SystemSettingsDialog({
                           <span class="ds-switch-thumb" />
                         </span>
                       </label>
+                    </div>
+                  </div>
+
+                  {/* 聊天输入栏的模型标签 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.showProviderInModelLabelTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.showProviderInModelLabelDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <SettingsToggleSwitch
+                        ariaLabel={t('settings.showProviderInModelLabelTitle')}
+                        checked={showProviderInModelLabel}
+                        disabled={loading || saving}
+                        onChange={setShowProviderInModelLabel}
+                      />
                     </div>
                   </div>
 
