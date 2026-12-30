@@ -1295,8 +1295,17 @@ pub fn update_session_compat(
     update_session_compat_in(&mut guard, &dir, sid, scope, f);
 }
 
-/// 幂等拼接协议端点路径，避免网关 `base_url` 已自带 `/chat/completions` 或 `/responses` 时重复拼接，
-/// 同时完整保留原 URL 的查询参数（例如 Azure `?api-version=...`）。
+fn is_host_root_url(clean_base: &str) -> bool {
+    let Some((_, rest)) = clean_base.split_once("://") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/')
+}
+
+/// 幂等拼接协议端点路径：
+/// - 已自带目标后缀（如 `/chat/completions`、`/responses`）时不再重复拼接；
+/// - 非自定义（`full_url = false`）且仅为无查询参数的主机根路径（如 `https://hk.junv.top`）时自动补齐 `/v1`；
+/// - 已带 `/v1`、`/v4`、`/v1beta` 等版本段或其他非根路径/查询参数时原样保留并仅追加目标后缀。
 pub(crate) fn append_endpoint_path_idempotent(base_url: &str, suffix: &str) -> String {
     let (path_raw, query_opt) = match base_url.trim().split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -1313,6 +1322,8 @@ pub(crate) fn append_endpoint_path_idempotent(base_url: &str, suffix: &str) -> S
         .ends_with(&norm_suffix.to_ascii_lowercase())
     {
         clean_base.to_string()
+    } else if query_opt.is_none() && is_host_root_url(clean_base) {
+        format!("{clean_base}/v1{norm_suffix}")
     } else {
         format!("{clean_base}{norm_suffix}")
     };
@@ -2286,6 +2297,32 @@ mod l1_shared_compat_tests {
                 "/responses"
             ),
             "https://api.example.com/v1/responses?api-version=preview"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent("https://hk.junv.top", "/chat/completions"),
+            "https://hk.junv.top/v1/chat/completions"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent("https://hk.junv.top/", "/responses"),
+            "https://hk.junv.top/v1/responses"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent(
+                "https://open.bigmodel.cn/api/paas/v4",
+                "/chat/completions"
+            ),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent("https://proxy.example.com/v1beta", "/responses"),
+            "https://proxy.example.com/v1beta/responses"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent(
+                "https://hk.junv.top?api-version=2025-01-01",
+                "/chat/completions"
+            ),
+            "https://hk.junv.top/chat/completions?api-version=2025-01-01"
         );
     }
 

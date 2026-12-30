@@ -2427,6 +2427,7 @@ export function App() {
             liveRunning={Boolean(sessionId && liveRunningIds.has(sessionId))}
             onSessionId={handleSessionAssigned}
             cwd={cwd}
+            projectHash={projectHash}
             projects={sidebarProjectsList}
             onSelectSession={handleSelectSession}
             onPermission={setPending}

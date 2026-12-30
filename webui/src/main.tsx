@@ -54,6 +54,21 @@ installNativeContextMenuSuppression();
 registerPerfCacheStats('session_cache', getSessionCacheStats);
 autoStartPerfMonitorIfFlagged();
 
+// 仅在生产环境的安全浏览器上下文注册极简 Service Worker（启用 PWA 安装），
+// 跳过桌面 Tauri 壳与本地开发服务器，避免干扰 HMR 或桌面内嵌页面。
+if (
+  import.meta.env.PROD &&
+  typeof window !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  window.isSecureContext &&
+  !(window as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown }).__TAURI__ &&
+  !(window as { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+  });
+}
+
 render(
   <ErrorBoundary scope="app">
     <SettingsProvider>

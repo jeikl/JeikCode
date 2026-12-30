@@ -20,7 +20,7 @@ use std::time::Duration;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const CHAT_PATH: &str = "/chat/completions";
+const CHAT_PATH: &str = "/v1/chat/completions";
 
 /// A final-answer SSE response (text + stop + usage + [DONE]).
 const FINAL_SSE: &str = "data: {\"id\":\"resp-final\",\"choices\":[{\"delta\":{\"content\":\"It is noon.\"}}]}\n\

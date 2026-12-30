@@ -981,7 +981,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                   <div class="git-section-title">1. {t('schedules.secBasicTitle')}</div>
                   <div class="git-form-item">
                     <label class="git-form-label">
-                      {t('schedules.titleLabel')} <span style={{ color: '#ef4444' }}>*</span>
+                      {t('schedules.titleLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                     </label>
                     <input
                       type="text"
@@ -993,7 +993,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                   </div>
                   <div class="git-form-item">
                     <label class="git-form-label">
-                      {t('schedules.promptLabel')} <span style={{ color: '#ef4444' }}>*</span>
+                      {t('schedules.promptLabel')} <span style={{ color: 'var(--app-error-foreground)' }}>*</span>
                     </label>
                     <textarea
                       class="git-textarea"

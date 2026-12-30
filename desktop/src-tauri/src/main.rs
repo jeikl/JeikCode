@@ -30,6 +30,7 @@ static MIGRATION_QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 /// 仅当子进程因「软件更新」或「小地球更换端口/地址立即重启」主动以该退出码退出时，
 /// 桌面壳才重新拉起新实例，避免异常崩溃时陷入无条件死循环。
 const RESTART_REQUESTED_EXIT_CODE: i32 = 75;
+const DESKTOP_RESTART_ENV: &str = "JEIKCODE_DESKTOP_RESTART";
 
 /// 这次桌面壳拉起的 WebUI。端口可能因占用从 13457 顺延。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,7 +466,11 @@ fn resolve_migration_quit_texts(lang_raw: &str) -> MigrationQuitTexts {
     }
 }
 
-fn confirm_quit_during_migration(app: &tauri::AppHandle, window: Option<&tauri::WebviewWindow>) {
+fn confirm_quit_during_migration(
+    app: &tauri::AppHandle,
+    window: Option<&tauri::WebviewWindow>,
+    restart: bool,
+) {
     #[cfg(target_os = "windows")]
     {
         let _ = window;
@@ -516,13 +521,17 @@ fn confirm_quit_during_migration(app: &tauri::AppHandle, window: Option<&tauri::
             MIGRATION_QUIT_PROMPT_OPEN.store(false, Ordering::Release);
             if result == IDYES {
                 terminate_managed_child(&app_clone);
-                app_clone.exit(0);
+                if restart {
+                    restart_desktop_process(&app_clone);
+                } else {
+                    app_clone.exit(0);
+                }
             }
         });
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = MIGRATION_QUIT_PROMPT_OPEN;
+        let _ = (MIGRATION_QUIT_PROMPT_OPEN, restart);
         let target = window.cloned().or_else(|| app.get_webview_window("main"));
         if let Some(win) = target {
             show_main_window(&win);
@@ -637,6 +646,23 @@ fn terminate_managed_child(app: &tauri::AppHandle) {
     // 兜底 2：在 Windows 上，强力清理属于本桌面壳 PID 的后台子进程，彻底消除改参数重启后脱离的孤儿子进程
     #[cfg(target_os = "windows")]
     cleanup_desktop_owned_children_windows();
+}
+
+fn restart_desktop_process(app: &tauri::AppHandle) -> ! {
+    // Tauri restart 会继承当前命令行。用环境变量让新进程等待旧实例释放互斥体，
+    // 避免带 --minimized 启动的托盘实例被单实例检查当成重复启动后直接退出
+    std::env::set_var(DESKTOP_RESTART_ENV, "1");
+    app.restart();
+}
+
+fn restart_desktop_app(app: &tauri::AppHandle) {
+    if is_migration_busy_for_desktop(app) {
+        let window = app.get_webview_window("main");
+        confirm_quit_during_migration(app, window.as_ref(), true);
+    } else {
+        terminate_managed_child(app);
+        restart_desktop_process(app);
+    }
 }
 
 fn handle_desktop_shell_action(url: &tauri::Url, app: &tauri::AppHandle) -> bool {
@@ -798,7 +824,7 @@ fn open_in_external_browser(url: &str) {
 }
 
 #[cfg(target_os = "windows")]
-fn ensure_single_instance_windows(silent_start: bool) -> bool {
+fn ensure_single_instance_windows(silent_start: bool, restarting: bool) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -815,6 +841,7 @@ fn ensure_single_instance_windows(silent_start: bool) -> bool {
             lpName: *const u16,
         ) -> *mut std::ffi::c_void;
         fn SetEvent(hEvent: *mut std::ffi::c_void) -> i32;
+        fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
         fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
     }
@@ -834,10 +861,22 @@ fn ensure_single_instance_windows(silent_start: bool) -> bool {
     let mutex_name = wide("Local\\JeikCode_Desktop_SingleInstance_Mutex");
     let event_name = wide("Local\\JeikCode_Desktop_Activate_Event");
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED_0: u32 = 0x0000_0080;
+    const RESTART_MUTEX_WAIT_MS: u32 = 15_000;
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
 
     let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
     if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if restarting {
+            // Tauri 会先启动新进程再退出旧进程。等待旧进程释放互斥体后，
+            // 当前句柄即可取得所有权并继续正常启动
+            let wait_result = unsafe { WaitForSingleObject(handle, RESTART_MUTEX_WAIT_MS) };
+            if wait_result == WAIT_OBJECT_0 || wait_result == WAIT_ABANDONED_0 {
+                let _ = handle;
+                return false;
+            }
+        }
         if silent_start {
             unsafe {
                 CloseHandle(handle);
@@ -1372,10 +1411,15 @@ fn allow_multi_instance() -> bool {
 
 fn main() {
     let silent_start = is_silent_start(std::env::args().skip(1));
+    let restarting = std::env::var(DESKTOP_RESTART_ENV).ok().as_deref() == Some("1");
+    if restarting {
+        // 只消费本次桌面端重启标记，避免后续托管子进程继承无关状态
+        std::env::remove_var(DESKTOP_RESTART_ENV);
+    }
     #[cfg(target_os = "windows")]
     let multi_instance = allow_multi_instance();
     #[cfg(target_os = "windows")]
-    if !multi_instance && ensure_single_instance_windows(silent_start) {
+    if !multi_instance && ensure_single_instance_windows(silent_start, restarting) {
         return;
     }
 
@@ -1539,6 +1583,7 @@ fn main() {
                                 confirm_quit_during_migration(
                                     &app_handle_for_close,
                                     Some(&close_window),
+                                    false,
                                 );
                             } else {
                                 terminate_managed_child(&app_handle_for_close);
@@ -1656,6 +1701,7 @@ fn main() {
 struct TrayTexts {
     tooltip: &'static str,
     show_window: &'static str,
+    restart: &'static str,
     quit: &'static str,
 }
 
@@ -1665,18 +1711,21 @@ fn resolve_tray_texts() -> TrayTexts {
         TrayTexts {
             tooltip: "JeikCode",
             show_window: "显示主界面",
+            restart: "重启",
             quit: "退出",
         }
     } else if lang.starts_with("vi") {
         TrayTexts {
             tooltip: "JeikCode",
             show_window: "Hiển thị giao diện",
+            restart: "Khởi động lại",
             quit: "Thoát",
         }
     } else {
         TrayTexts {
             tooltip: "JeikCode",
             show_window: "Show Window",
+            restart: "Restart",
             quit: "Quit",
         }
     }
@@ -1733,9 +1782,11 @@ fn detect_user_language() -> String {
 fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let texts = resolve_tray_texts();
     let show_item = MenuItemBuilder::with_id("show", texts.show_window).build(app)?;
+    let restart_item = MenuItemBuilder::with_id("restart", texts.restart).build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", texts.quit).build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&show_item)
+        .item(&restart_item)
         .separator()
         .item(&quit_item)
         .build()?;
@@ -1756,10 +1807,13 @@ fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
                     show_main_window(&window);
                 }
             }
+            "restart" => {
+                restart_desktop_app(app);
+            }
             "quit" => {
                 if is_migration_busy_for_desktop(app) {
                     let win = app.get_webview_window("main");
-                    confirm_quit_during_migration(app, win.as_ref());
+                    confirm_quit_during_migration(app, win.as_ref(), false);
                 } else {
                     terminate_managed_child(app);
                     app.exit(0);

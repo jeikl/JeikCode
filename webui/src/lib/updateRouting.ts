@@ -195,8 +195,6 @@ export function resolveUpdatePlan(input: {
     defaultMode = 'binary';
   } else if (legacyStep2Ready) {
     defaultMode = 'desktop';
-  } else if (desktopHost?.shell_changed && desktopHost?.shell_has_update && canPathB) {
-    defaultMode = 'desktop';
   } else if (canPathA) {
     defaultMode = 'binary';
   } else if (canPathB) {
