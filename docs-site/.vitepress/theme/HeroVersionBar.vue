@@ -7,7 +7,7 @@ const { lang, localeIndex } = useData()
 const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 
 const stableVersion = ref('v7.6.0')
-const betaVersion = ref('v7.8.0-beta.3')
+const betaVersion = ref('v7.8.0-beta.4')
 
 onMounted(async () => {
   try {

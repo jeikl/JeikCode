@@ -21,6 +21,22 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.8.0-beta.4 (2026-12-30)
+
+- **[Desktop Installers] Restored Linux and macOS Desktop Builds**:
+  - Fixed a non-Windows desktop compilation error that prevented Linux (`.deb`, `.AppImage`) and macOS (`.dmg`, `.app.tar.gz`) desktop installers from shipping in `v7.8.0-beta.3`.
+
+- **[Release Pipeline] Reliable Multi-Stage Publishing**:
+  - Prevented secondary platform publish jobs (`darwin-arm64`, `darwin-x64`, `windows-arm64`) from cancelling each other when updating the same GitHub Release concurrently.
+
+---
+
+- **[桌面端安装包] 恢复 Linux 与 macOS 桌面包构建**：
+  - 修复非 Windows 平台桌面端编译错误，补齐 `v7.8.0-beta.3` 中缺失的 Linux（`.deb`、`.AppImage`）与 macOS（`.dmg`、`.app.tar.gz`）桌面安装包。
+
+- **[发布流水线] 提升分段补发稳定性**：
+  - 修复多个补发任务（`darwin-arm64`、`darwin-x64`、`windows-arm64`）同时更新同一个 GitHub Release 时互相取消的问题。
+
 ## v7.8.0-beta.3 (2026-12-30)
 
 - **[Desktop & Self-Update] Reliable Cross-Platform Hot and Full Updates**:
